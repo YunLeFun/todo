@@ -1,0 +1,286 @@
+import Foundation
+import XCTest
+@testable import YunleTodo
+
+nonisolated final class TodoJsonAndDateTests: XCTestCase {
+    func testParsesAndUpdatesChecklistItemsWhilePreservingUnknownFields() throws {
+        let raw = """
+        {
+          "title": "写月报",
+          "status": "inProgress",
+          "checklistItems": [
+            {"id": "step-1", "displayName": "收集数据", "isChecked": true, "createdDateTime": "2026-12-01T08:00:00Z", "extraMeta": "keep-edited"},
+            {"id": "step-2", "displayName": "   ", "isChecked": false, "hiddenCode": 42},
+            {"id": "step-sib", "displayName": "核对数据", "isChecked": false, "createdDateTime": "2026-12-01T09:00:00Z", "siblingTag": "keep-sibling"}
+          ],
+          "linkedResources": [
+            {"id": "r1", "webUrl": "https://life.yunle.fun/note/1", "displayName": "云生笔记"},
+            {"id": "r2", "webUrl": "http://insecure.example.com", "displayName": "Insecure"},
+            {"id": "r3", "webUrl": "javascript:alert(1)", "displayName": "XSS"}
+          ],
+          "recurrence": {"pattern": {"type": "weekly", "interval": 1, "daysOfWeek": ["tuesday"]}, "range": {"type": "noEnd", "startDate": "2026-12-01"}},
+          "reminderDateTime": {"dateTime": "2026-12-02T09:00:00", "timeZone": "Asia/Shanghai"},
+          "isReminderOn": true,
+          "myDayDate": "2026-12-01"
+        }
+        """
+
+        let parsed = try XCTUnwrap(TodoJson.parseTaskValue(raw))
+        XCTAssertEqual(parsed.checklistTotal, 2)
+        XCTAssertEqual(parsed.checklistDone, 1)
+        XCTAssertEqual(parsed.checklistItems[0].displayName, "收集数据")
+        XCTAssertEqual(parsed.linkedResources.count, 3)
+        XCTAssertEqual(parsed.safeLinkedResources.count, 1)
+        XCTAssertEqual(parsed.safeLinkedResources.first?.safeHttpsURL?.absoluteString, "https://life.yunle.fun/note/1")
+        XCTAssertTrue(parsed.isReminderOn)
+        XCTAssertEqual(parsed.reminderDateTime?.dateTime, "2026-12-02T09:00:00")
+        XCTAssertEqual(parsed.recurrence?.preset, .weekly)
+        XCTAssertEqual(parsed.myDayDate, "2026-12-01")
+
+        var editedFirst = parsed.checklistItems[0]
+        editedFirst.isChecked = false
+        let sibling = parsed.checklistItems[1]
+
+        let updatedJson = TodoJson.updateTaskJson(
+            existingRawJson: raw,
+            checklistItems: .set([
+                editedFirst,
+                sibling,
+                TodoChecklistItem(id: "step-3", displayName: "发送邮件", isChecked: false),
+            ])
+        )
+        let obj = try XCTUnwrap(TodoJson.jsonObject(from: updatedJson))
+        let arr = try XCTUnwrap(obj["checklistItems"] as? [[String: Any]])
+        XCTAssertEqual(arr.count, 4)
+        XCTAssertEqual(arr[0]["extraMeta"] as? String, "keep-edited")
+        XCTAssertEqual(arr[0]["createdDateTime"] as? String, "2026-12-01T08:00:00Z")
+        XCTAssertEqual(arr[0]["isChecked"] as? Bool, false)
+        XCTAssertEqual(arr[1]["siblingTag"] as? String, "keep-sibling")
+        XCTAssertEqual((arr[3]["hiddenCode"] as? NSNumber)?.intValue, 42)
+        XCTAssertNotNil(obj["recurrence"])
+        XCTAssertNotNil(obj["reminderDateTime"])
+        XCTAssertNotNil(obj["linkedResources"])
+
+        let simpleRaw = #"{"title":"无隐藏项","status":"notStarted","checklistItems":[{"id":"s1","displayName":"唯一","isChecked":false}]}"#
+        let clearedJson = TodoJson.updateTaskJson(existingRawJson: simpleRaw, checklistItems: .set([]))
+        let clearedObj = try XCTUnwrap(TodoJson.jsonObject(from: clearedJson))
+        XCTAssertNil(clearedObj["checklistItems"])
+    }
+
+    func testPgJsonbSizeCheckAllows61KbNoteAndRejectsDenseChecklistOver65536Bytes() throws {
+        let note61k = String(repeating: "a", count: 61_000)
+        let validJson = TodoJson.buildNewTaskJson(title: "大备注测试", noteText: note61k)
+        XCTAssertTrue(TodoJson.fitsMutationPayloadLimit(validJson))
+
+        let denseItems = (1 ... 1205).map { i in
+            TodoChecklistItem(id: "\(i)", displayName: "a", isChecked: false)
+        }
+        let denseTask = TodoJson.updateTaskJson(
+            existingRawJson: TodoJson.buildNewTaskJson(title: "清单"),
+            checklistItems: .set(denseItems)
+        )
+        let compactBytes = denseTask.utf8.count
+        let pgJsonbBytes = try XCTUnwrap(TodoJson.estimatePgJsonbTextBytes(denseTask))
+        XCTAssertLessThanOrEqual(compactBytes, 60_000)
+        XCTAssertGreaterThan(pgJsonbBytes, 65_536)
+        XCTAssertFalse(TodoJson.fitsMutationPayloadLimit(denseTask))
+    }
+
+    func testBuildListJsonPreservesExactGroupIdWhitespaceAndRestrictsKeys() throws {
+        let paddedId = " grp-spaced "
+        let initialRaw = #"{"title":"旧清单","extraKey":"should-drop","group":{"id":"\#(paddedId)","name":"工作"}}"#
+
+        let renamedKeepGroup = try XCTUnwrap(TodoJson.jsonObject(from: TodoJson.buildListJson(title: "新清单", existingRawJson: initialRaw)))
+        XCTAssertEqual(renamedKeepGroup["title"] as? String, "新清单")
+        XCTAssertNil(renamedKeepGroup["extraKey"])
+        XCTAssertEqual((renamedKeepGroup["group"] as? [String: Any])?["id"] as? String, paddedId)
+        XCTAssertEqual((renamedKeepGroup["group"] as? [String: Any])?["name"] as? String, "工作")
+
+        let emojiId = String(repeating: "🚀", count: 128)
+        XCTAssertEqual(emojiId.unicodeScalars.count, 128)
+        let unicodeList = try XCTUnwrap(
+            TodoJson.jsonObject(
+                from: TodoJson.buildListJson(
+                    title: "Unicode",
+                    group: .set(TodoListGroupRef(id: emojiId, name: "分组"))
+                )
+            )
+        )
+        XCTAssertEqual((unicodeList["group"] as? [String: Any])?["id"] as? String, emojiId)
+
+        let ungrouped = try XCTUnwrap(
+            TodoJson.jsonObject(
+                from: TodoJson.buildListJson(title: "新清单", existingRawJson: initialRaw, group: .set(nil))
+            )
+        )
+        XCTAssertEqual(ungrouped["title"] as? String, "新清单")
+        XCTAssertNil(ungrouped["group"])
+    }
+
+    func testDateBucketsUseGregorianEvenWhenPassedBuddhistCalendar() throws {
+        var buddhist = Calendar(identifier: .buddhist)
+        buddhist.timeZone = TimeZone(identifier: "Asia/Bangkok")!
+        let gregorian = TodoDateUtils.gregorianCalendar(timeZone: buddhist.timeZone)
+        let today = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-01", calendar: gregorian))
+
+        // Passing a non-Gregorian calendar must still produce Gregorian YYYY-MM-DD (not 2569-12-01).
+        XCTAssertEqual(TodoDateUtils.dateKey(from: today, calendar: buddhist), "2026-12-01")
+        XCTAssertEqual(TodoDateUtils.todayKey(today: today, calendar: buddhist), "2026-12-01")
+        XCTAssertEqual(TodoDateUtils.tomorrowKey(today: today, calendar: buddhist), "2026-12-02")
+
+        XCTAssertEqual(TodoDateUtils.bucketForDueDate("2026-11-30", today: today, calendar: buddhist), .overdue)
+        XCTAssertEqual(TodoDateUtils.bucketForDueDate("2026-12-01", today: today, calendar: buddhist), .today)
+        XCTAssertEqual(TodoDateUtils.bucketForDueDate("2026-12-02", today: today, calendar: buddhist), .tomorrow)
+        XCTAssertEqual(TodoDateUtils.bucketForDueDate("2026-12-03", today: today, calendar: buddhist), .later)
+        XCTAssertNil(TodoDateUtils.bucketForDueDate(nil, today: today, calendar: buddhist))
+
+        let dayAfterTomorrow = TodoDateUtils.formatDueDisplay("2026-12-03", today: today, calendar: buddhist)
+        XCTAssertEqual(dayAfterTomorrow?.label, "后天")
+        XCTAssertEqual(dayAfterTomorrow?.tone, .upcoming)
+
+        XCTAssertEqual(TodoDateUtils.formatHeaderDate(today: today, calendar: buddhist), "12月1日 周二")
+    }
+
+    func testRecurrenceEngineComputesNextOccurrencesAndShiftsReminders() throws {
+        let friday = "2026-12-04"
+        let weekdays = try XCTUnwrap(TodoRecurrenceEngine.buildRecurrence(preset: .weekdays, baseDateKey: friday))
+        // Friday -> Monday
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: friday, recurrence: weekdays), "2026-12-07")
+
+        let daily = try XCTUnwrap(TodoRecurrenceEngine.buildRecurrence(preset: .daily, baseDateKey: "2026-12-31"))
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2026-12-31", recurrence: daily), "2027-01-01")
+
+        let monthly = try XCTUnwrap(TodoRecurrenceEngine.buildRecurrence(preset: .monthly, baseDateKey: "2026-01-31"))
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2026-01-31", recurrence: monthly), "2026-02-28")
+
+        let reminder = TodoDateTime(dateTime: "2026-12-04T09:30:00", timeZone: TimeZone.current.identifier)
+        let shifted = try XCTUnwrap(
+            TodoRecurrenceEngine.shiftedReminderDateTime(
+                from: reminder,
+                oldDueKey: "2026-12-04",
+                nextDueKey: "2026-12-07"
+            )
+        )
+        XCTAssertTrue(shifted.dateTime.hasPrefix("2026-12-07T09:30:00"))
+    }
+
+    func testRecurrenceEndDateNumberedRelativeMonthlyYearlyFirstDayAndLeadReminder() throws {
+        // 1) endDate stops after final occurrence (inclusive)
+        let endDateRec = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "daily", interval: 2),
+            range: TodoRecurrenceRange(type: "endDate", startDate: "2026-12-01", endDate: "2026-12-05", numberOfOccurrences: nil),
+            rawJson: #"{"pattern":{"type":"daily","interval":2},"range":{"type":"endDate","startDate":"2026-12-01","endDate":"2026-12-05"}}"#
+        )
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2026-12-03", recurrence: endDateRec), "2026-12-05")
+        XCTAssertNil(TodoRecurrenceEngine.nextDueDateKey(from: "2026-12-05", recurrence: endDateRec))
+
+        // 2) numbered stops after final occurrence
+        let numberedRec = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "daily", interval: 1),
+            range: TodoRecurrenceRange(type: "numbered", startDate: "2026-12-01", endDate: nil, numberOfOccurrences: 3),
+            rawJson: #"{"pattern":{"type":"daily","interval":1},"range":{"type":"numbered","startDate":"2026-12-01","numberOfOccurrences":3}}"#
+        )
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2026-12-02", recurrence: numberedRec), "2026-12-03")
+        XCTAssertNil(TodoRecurrenceEngine.nextDueDateKey(from: "2026-12-03", recurrence: numberedRec))
+
+        // 3) relativeMonthly: 2nd Monday of next month (Jan 2027 -> Feb 2027)
+        let relMonthly = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "relativeMonthly", interval: 1, daysOfWeek: ["monday"], index: "second"),
+            range: nil,
+            rawJson: #"{"pattern":{"type":"relativeMonthly","interval":1,"daysOfWeek":["monday"],"index":"second"}}"#
+        )
+        // Jan 11 2027 -> 2nd Monday of Feb 2027 is Feb 8, 2027
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2027-01-11", recurrence: relMonthly), "2027-02-08")
+
+        // 4) relativeYearly: last Friday of November
+        let relYearly = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "relativeYearly", interval: 1, daysOfWeek: ["friday"], month: 11, index: "last"),
+            range: nil,
+            rawJson: #"{"pattern":{"type":"relativeYearly","interval":1,"daysOfWeek":["friday"],"month":11,"index":"last"}}"#
+        )
+        // 2026 -> Nov 26, 2027 is last Friday of Nov 2027
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2026-11-27", recurrence: relYearly), "2027-11-26")
+
+        // 5) multi-week weekly with firstDayOfWeek = monday
+        // Sunday 2026-12-06 is the LAST day of Mon..Sun week, so interval=2 jumps to Wednesday 2026-12-16
+        let biweeklyMon = TodoRecurrence(
+            pattern: TodoRecurrencePattern(
+                type: "weekly",
+                interval: 2,
+                daysOfWeek: ["sunday", "wednesday"],
+                firstDayOfWeek: "monday"
+            ),
+            range: nil,
+            rawJson: #"{"pattern":{"type":"weekly","interval":2,"daysOfWeek":["sunday","wednesday"],"firstDayOfWeek":"monday"}}"#
+        )
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2026-12-06", recurrence: biweeklyMon), "2026-12-16")
+
+        // 6) reminder lead time (-1 day) preserved + Windows time zone resolution
+        let leadReminder = TodoDateTime(dateTime: "2026-12-06T09:00:00", timeZone: "China Standard Time")
+        let shiftedLead = try XCTUnwrap(
+            TodoRecurrenceEngine.shiftedReminderDateTime(
+                from: leadReminder,
+                oldDueKey: "2026-12-07",
+                nextDueKey: "2026-12-14"
+            )
+        )
+        let cal = TodoDateUtils.gregorianCalendar()
+        let shiftedInstant = try XCTUnwrap(TodoDateUtils.parseLocalDateTime(shiftedLead))
+        XCTAssertEqual(TodoDateUtils.dateKey(from: shiftedInstant, calendar: cal), "2026-12-13")
+        XCTAssertNotNil(TodoDateUtils.parseLocalDateTime(TodoDateTime(dateTime: "2026-12-06T09:00:00", timeZone: "Pacific Standard Time")))
+    }
+
+    func testResolveSharedDatabaseURLThrowsWhenAppGroupRequiredButUnavailable() {
+        XCTAssertThrowsError(
+            try TodoConfig.resolveSharedDatabaseURL(
+                fileName: "test.sqlite",
+                requireAppGroup: true,
+                containerURLProvider: { _ in nil }
+            )
+        ) { error in
+            guard case TodoSharedStorageError.appGroupUnavailable = error else {
+                XCTFail("Expected appGroupUnavailable, got \(error)")
+                return
+            }
+        }
+    }
+
+    func testUnresolvedActiveUidAndDstSafeReminderAndOver2000NumberedSeries() throws {
+        // 1) Unresolved active UID must return nil from strict reader
+        let suite = "yunle.todo.test.strict.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        TodoConfig.writeSharedActiveUidUnresolved(defaults: defaults)
+        XCTAssertNil(TodoConfig.readSharedActiveUidStrict(defaults: defaults))
+        TodoConfig.writeSharedActiveUid("uid-real-1", defaults: defaults)
+        XCTAssertEqual(TodoConfig.readSharedActiveUidStrict(defaults: defaults), "uid-real-1")
+
+        // 2) DST transition in America/New_York (spring forward on 2027-03-14) preserves 09:00 NY time
+        let nyReminder = TodoDateTime(dateTime: "2027-03-08T09:00:00", timeZone: "America/New_York")
+        let shiftedNY = try XCTUnwrap(
+            TodoRecurrenceEngine.shiftedReminderDateTime(
+                from: nyReminder,
+                oldDueKey: "2027-03-08",
+                nextDueKey: "2027-03-15"
+            )
+        )
+        XCTAssertEqual(shiftedNY.dateTime, "2027-03-15T09:00:00")
+        XCTAssertEqual(shiftedNY.timeZone, "America/New_York")
+
+        // 3) Numbered series > 2000 occurrences terminates accurately at final occurrence
+        let longNumbered = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "daily", interval: 1),
+            range: TodoRecurrenceRange(type: "numbered", startDate: "2026-01-01", endDate: nil, numberOfOccurrences: 2005),
+            rawJson: #"{"pattern":{"type":"daily","interval":1},"range":{"type":"numbered","startDate":"2026-01-01","numberOfOccurrences":2005}}"#
+        )
+        // Occurrence 2005 for startDate 2026-01-01 (+2004 days): 2031-06-28
+        let cal = TodoDateUtils.gregorianCalendar()
+        let start = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-01-01", calendar: cal))
+        let lastOccDate = try XCTUnwrap(cal.date(byAdding: .day, value: 2004, to: start))
+        let prevOccDate = try XCTUnwrap(cal.date(byAdding: .day, value: 2003, to: start))
+        let prevKey = TodoDateUtils.dateKey(from: prevOccDate, calendar: cal)
+        let lastKey = TodoDateUtils.dateKey(from: lastOccDate, calendar: cal)
+        XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: prevKey, recurrence: longNumbered), lastKey)
+        XCTAssertNil(TodoRecurrenceEngine.nextDueDateKey(from: lastKey, recurrence: longNumbered))
+    }
+}

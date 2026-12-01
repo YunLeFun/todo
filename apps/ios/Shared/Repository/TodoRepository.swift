@@ -1,0 +1,1159 @@
+import CryptoKit
+import Foundation
+import Observation
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
+
+nonisolated struct TodoUiSnapshot: Equatable, Sendable {
+    var activeUid: String = TodoConfig.localUid
+    var lists: [TodoListItem] = []
+    var tasks: [TodoTaskItem] = []
+    var pendingMutationCount: Int = 0
+    var lastSyncedAt: Int64?
+
+    func listTitle(byId listId: String?) -> String? {
+        guard let listId = listId?.trimmingCharacters(in: .whitespacesAndNewlines), !listId.isEmpty else {
+            return nil
+        }
+        let normalized = listId.lowercased()
+        return lists.first { $0.id == normalized }?.value.title
+    }
+}
+
+nonisolated struct SyncUiState: Equatable, Sendable {
+    var isSyncing: Bool = false
+    var lastError: String?
+    var notices: [SyncNotice] = []
+}
+
+nonisolated struct TaskCompletionOutcome: Equatable, Sendable {
+    var task: TodoTaskItem
+    var spawnedNextId: String?
+}
+
+nonisolated struct GuestMigrationOutcome: Equatable, Sendable {
+    var listsMigrated: Int
+    var tasksMigrated: Int
+}
+
+@MainActor
+@Observable
+final class TodoRepository {
+    nonisolated static let maxTitleLength = 512
+    nonisolated static let maxGroupIdLength = 128
+    nonisolated static let maxRecordBytes = TodoJson.maxMutationJsonbBytes
+
+    private let localStore: TodoLocalStore
+    private let syncEngine: TodoSyncEngine
+    private let activeUidDefaults: UserDefaults
+    private let onDataChanged: () -> Void
+    private let onSyncRequested: () -> Void
+    private let onReauthRequired: (_ message: String?, _ uid: String, _ sessionId: String?) -> Void
+
+    private(set) var snapshot: TodoUiSnapshot = TodoUiSnapshot()
+    private(set) var syncState: SyncUiState = SyncUiState()
+    private(set) var activeUid: String = TodoConfig.localUid
+    private(set) var activeSessionId: String?
+    private(set) var lastActionError: String?
+
+    private var isLocalOnly: Bool {
+        activeUid == TodoConfig.localUid
+    }
+
+    init(
+        localStore: TodoLocalStore,
+        syncEngine: TodoSyncEngine,
+        activeUidDefaults: UserDefaults? = nil,
+        publishInitialActiveUid: Bool = false,
+        onDataChanged: @escaping () -> Void = {
+            #if canImport(WidgetKit)
+            WidgetCenter.shared.reloadAllTimelines()
+            #endif
+        },
+        onSyncRequested: @escaping () -> Void = {},
+        onReauthRequired: @escaping (_ message: String?, _ uid: String, _ sessionId: String?) -> Void = { _, _, _ in }
+    ) {
+        self.localStore = localStore
+        self.syncEngine = syncEngine
+        self.activeUidDefaults = activeUidDefaults ?? TodoConfig.sharedDefaults
+        self.onDataChanged = onDataChanged
+        self.onSyncRequested = onSyncRequested
+        self.onReauthRequired = onReauthRequired
+        if publishInitialActiveUid {
+            TodoConfig.writeSharedActiveUid(TodoConfig.localUid, defaults: self.activeUidDefaults)
+        }
+        refreshSnapshot(notifyWidgets: false)
+    }
+
+    func setUnresolvedSession() {
+        TodoConfig.writeSharedActiveUidUnresolved(defaults: activeUidDefaults)
+        activeUid = TodoConfig.localUid
+        activeSessionId = nil
+        syncState = SyncUiState()
+        lastActionError = nil
+        snapshot = TodoUiSnapshot(activeUid: TodoConfig.localUid)
+        onDataChanged()
+    }
+
+    func clearActionError() {
+        lastActionError = nil
+    }
+
+    func setActiveSession(uid: String, sessionId: String?) {
+        let targetUid = uid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? TodoConfig.localUid : uid
+        let normalizedSessionId = targetUid == TodoConfig.localUid ? nil : sessionId
+        TodoConfig.writeSharedActiveUid(targetUid, defaults: activeUidDefaults)
+        if activeUid == targetUid && activeSessionId == normalizedSessionId {
+            return
+        }
+        activeUid = targetUid
+        activeSessionId = normalizedSessionId
+        syncState = SyncUiState()
+        lastActionError = nil
+        snapshot = buildSnapshot(uid: targetUid)
+        onDataChanged()
+    }
+
+    func refreshSnapshot(notifyWidgets: Bool = false) {
+        snapshot = buildSnapshot(uid: activeUid)
+        if notifyWidgets {
+            onDataChanged()
+        }
+    }
+
+    func clearSyncNotices() {
+        syncState.lastError = nil
+        syncState.notices = []
+    }
+
+    @discardableResult
+    func syncNow() async -> Result<SyncRunResult, Error> {
+        let uid = activeUid
+        let sessionId = activeSessionId
+        if uid == TodoConfig.localUid {
+            return .failure(NSError(domain: "YunleTodo", code: 0, userInfo: [NSLocalizedDescriptionKey: "当前处于本地离线模式"]))
+        }
+
+        syncState.isSyncing = true
+        syncState.lastError = nil
+
+        do {
+            let result = try await syncEngine.syncPartition(uid: uid, expectedSessionId: sessionId)
+            if activeUid == uid && activeSessionId == sessionId {
+                snapshot = buildSnapshot(uid: uid)
+                syncState = SyncUiState(
+                    isSyncing: false,
+                    lastError: nil,
+                    notices: result.notices
+                )
+                onDataChanged()
+            }
+            return .success(result)
+        } catch let failure as SyncRunFailure {
+            let underlying = failure.underlying
+            if underlying is SessionSwitchedError {
+                return .failure(underlying)
+            }
+            if let reauth = underlying as? ReauthRequiredError {
+                onReauthRequired(reauth.message, uid, sessionId)
+            } else if let mismatch = underlying as? SubjectMismatchError {
+                onReauthRequired(mismatch.errorDescription, uid, sessionId)
+            } else if let apiError = underlying as? TodoApiError, apiError.status == 401 {
+                onReauthRequired(apiError.message, uid, sessionId)
+            }
+            updateSyncFailureIfActive(
+                uid: uid,
+                sessionId: sessionId,
+                errorMessage: failure.errorDescription,
+                additionalNotices: failure.notices
+            )
+            return .failure(failure)
+        } catch let error as SessionSwitchedError {
+            return .failure(error)
+        } catch let error as ReauthRequiredError {
+            onReauthRequired(error.message, uid, sessionId)
+            updateSyncFailureIfActive(uid: uid, sessionId: sessionId, errorMessage: error.message)
+            return .failure(error)
+        } catch let error as SubjectMismatchError {
+            onReauthRequired(error.errorDescription, uid, sessionId)
+            updateSyncFailureIfActive(uid: uid, sessionId: sessionId, errorMessage: error.errorDescription)
+            return .failure(error)
+        } catch let error as TodoApiError {
+            if error.status == 401 {
+                onReauthRequired(error.message, uid, sessionId)
+            }
+            updateSyncFailureIfActive(uid: uid, sessionId: sessionId, errorMessage: error.message)
+            return .failure(error)
+        } catch {
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            updateSyncFailureIfActive(uid: uid, sessionId: sessionId, errorMessage: message)
+            return .failure(error)
+        }
+    }
+
+    private func updateSyncFailureIfActive(
+        uid: String,
+        sessionId: String?,
+        errorMessage: String?,
+        additionalNotices: [SyncNotice] = []
+    ) {
+        guard activeUid == uid && activeSessionId == sessionId else { return }
+        snapshot = buildSnapshot(uid: uid)
+        syncState.isSyncing = false
+        syncState.lastError = errorMessage
+        if !additionalNotices.isEmpty {
+            syncState.notices.append(contentsOf: additionalNotices)
+        }
+    }
+
+    // MARK: - Local -> Cloud Migration
+
+    func localGuestListCount() -> Int {
+        let targetUid = activeUid
+        guard targetUid != TodoConfig.localUid else { return 0 }
+        return loadSnapshotLists(uid: TodoConfig.localUid).filter { list in
+            let destId = Self.deterministicMigrationId(namespace: targetUid, sourceId: list.id)
+            return localStore.getRecord(uid: targetUid, id: destId) == nil
+        }.count
+    }
+
+    func localGuestTaskCount() -> Int {
+        let targetUid = activeUid
+        guard targetUid != TodoConfig.localUid else { return 0 }
+        return loadSnapshotTasks(uid: TodoConfig.localUid).filter { task in
+            let destId = Self.deterministicMigrationId(namespace: targetUid, sourceId: task.id)
+            return localStore.getRecord(uid: targetUid, id: destId) == nil
+        }.count
+    }
+
+    func localGuestMigratableCount() -> Int {
+        localGuestListCount() + localGuestTaskCount()
+    }
+
+    @discardableResult
+    func migrateLocalTasksToActiveAccount() -> Int {
+        migrateLocalGuestDataToActiveAccount().tasksMigrated
+    }
+
+    @discardableResult
+    func migrateLocalGuestDataToActiveAccount() -> GuestMigrationOutcome {
+        let targetUid = activeUid
+        guard targetUid != TodoConfig.localUid else {
+            return GuestMigrationOutcome(listsMigrated: 0, tasksMigrated: 0)
+        }
+
+        let localLists = loadSnapshotLists(uid: TodoConfig.localUid)
+        let localTasks = loadSnapshotTasks(uid: TodoConfig.localUid)
+        guard !localLists.isEmpty || !localTasks.isEmpty else {
+            return GuestMigrationOutcome(listsMigrated: 0, tasksMigrated: 0)
+        }
+
+        var liveListIdMap: [String: String] = [:]
+        var listsMigrated = 0
+        var tasksMigrated = 0
+        do {
+            for list in localLists {
+                let destListId = Self.deterministicMigrationId(namespace: targetUid, sourceId: list.id)
+                let existing = localStore.getRecord(uid: targetUid, id: destListId)
+                if existing == nil {
+                    try syncEngine.enqueueMutation(
+                        uid: targetUid,
+                        id: destListId,
+                        kind: .list,
+                        expectedVersion: 0,
+                        valueJson: list.value.rawJson,
+                        localOnly: false,
+                        mutationIdOverride: Self.deterministicMigrationId(namespace: "\(targetUid):mut", sourceId: list.id)
+                    )
+                    liveListIdMap[list.id] = destListId
+                    listsMigrated += 1
+                } else if let existing, existing.deletedAt == nil, existing.valueJson != nil {
+                    liveListIdMap[list.id] = destListId
+                }
+            }
+
+            for task in localTasks {
+                let destTaskId = Self.deterministicMigrationId(namespace: targetUid, sourceId: task.id)
+                if localStore.getRecord(uid: targetUid, id: destTaskId) != nil {
+                    continue
+                }
+                let mappedListId = task.value.listId.flatMap { liveListIdMap[$0] }
+                let valueJson: String = if task.value.listId != mappedListId {
+                    TodoJson.updateTaskJson(
+                        existingRawJson: task.value.rawJson,
+                        listId: .set(mappedListId)
+                    )
+                } else {
+                    task.value.rawJson
+                }
+                try syncEngine.enqueueMutation(
+                    uid: targetUid,
+                    id: destTaskId,
+                    kind: .task,
+                    expectedVersion: 0,
+                    valueJson: valueJson,
+                    localOnly: false,
+                    mutationIdOverride: Self.deterministicMigrationId(namespace: "\(targetUid):mut", sourceId: task.id)
+                )
+                tasksMigrated += 1
+            }
+
+            snapshot = buildSnapshot(uid: targetUid)
+            if listsMigrated > 0 || tasksMigrated > 0 {
+                notifyMutated()
+            }
+            return GuestMigrationOutcome(listsMigrated: listsMigrated, tasksMigrated: tasksMigrated)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            snapshot = buildSnapshot(uid: targetUid)
+            if listsMigrated > 0 || tasksMigrated > 0 {
+                notifyMutated()
+            }
+            return GuestMigrationOutcome(listsMigrated: listsMigrated, tasksMigrated: tasksMigrated)
+        }
+    }
+
+    // MARK: - Task CRUD
+
+    func getTask(taskId: String) -> TodoTaskItem? {
+        let normalized = taskId.lowercased()
+        return snapshot.tasks.first { $0.id == normalized }
+            ?? loadSnapshotTasks(uid: activeUid).first { $0.id == normalized }
+    }
+
+    @discardableResult
+    func createTask(
+        title: String,
+        listId: String? = nil,
+        important: Bool = false,
+        dueDateKey: String? = nil,
+        noteText: String? = nil,
+        reminderDateTime: TodoDateTime? = nil,
+        isReminderOn: Bool = false,
+        recurrence: TodoRecurrence? = nil,
+        myDayDate: String? = nil,
+        linkedResources: [TodoLinkedResource] = []
+    ) -> TodoTaskItem? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastActionError = "待办标题不能为空"
+            return nil
+        }
+        guard trimmed.unicodeScalars.count <= Self.maxTitleLength else {
+            lastActionError = "待办标题不能超过 \(Self.maxTitleLength) 个字符"
+            return nil
+        }
+        let valueJson = TodoJson.buildNewTaskJson(
+            title: trimmed,
+            listId: listId,
+            importance: important ? .high : .normal,
+            dueDateKey: dueDateKey,
+            noteText: noteText,
+            reminderDateTime: reminderDateTime,
+            isReminderOn: isReminderOn,
+            recurrence: recurrence,
+            myDayDate: myDayDate,
+            linkedResources: linkedResources
+        )
+        guard TodoJson.fitsMutationPayloadLimit(valueJson) else {
+            lastActionError = "待办内容超过云同步单条大小限制（64 KB）"
+            return nil
+        }
+
+        do {
+            let id = UUID().uuidString.lowercased()
+            let record = try syncEngine.enqueueMutation(
+                uid: activeUid,
+                id: id,
+                kind: .task,
+                expectedVersion: 0,
+                valueJson: valueJson,
+                localOnly: isLocalOnly
+            )
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return toTaskItem(record)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func toggleTaskCompleted(taskId: String, today: Date = Date()) -> TodoTaskItem? {
+        toggleTaskCompletedWithOutcome(taskId: taskId, today: today)?.task
+    }
+
+    func toggleTaskCompletedWithOutcome(taskId: String, today: Date = Date()) -> TaskCompletionOutcome? {
+        do {
+            let result = try syncEngine.applyTaskCompletionTransition(
+                uid: activeUid,
+                taskId: taskId,
+                localOnly: isLocalOnly,
+                targetStatus: nil,
+                today: today
+            )
+            guard let result, let parentTask = toTaskItem(result.updatedParent) else {
+                lastActionError = "待办内容超出大小限制或记录不存在"
+                return nil
+            }
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return TaskCompletionOutcome(
+                task: parentTask,
+                spawnedNextId: result.spawnedSuccessor?.id
+            )
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func setTaskStatus(taskId: String, status: TodoStatus, today: Date = Date()) -> TodoTaskItem? {
+        do {
+            let result = try syncEngine.applyTaskCompletionTransition(
+                uid: activeUid,
+                taskId: taskId,
+                localOnly: isLocalOnly,
+                targetStatus: status,
+                today: today
+            )
+            guard let result, let task = toTaskItem(result.updatedParent) else {
+                return nil
+            }
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return task
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func toggleTaskImportant(taskId: String) -> TodoTaskItem? {
+        do {
+            let record = try syncEngine.enqueuePatch(
+                uid: activeUid,
+                id: taskId,
+                kind: .task,
+                localOnly: isLocalOnly
+            ) { persisted in
+                guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                      let parsed = TodoJson.parseTaskValue(rawJson)
+                else {
+                    return .abort
+                }
+                let nextImportance: TodoImportance = parsed.isImportant ? .normal : .high
+                let nextJson = TodoJson.updateTaskJson(existingRawJson: rawJson, importance: nextImportance)
+                guard TodoJson.fitsMutationPayloadLimit(nextJson) else { return .abort }
+                return .apply(valueJson: nextJson)
+            }
+            guard let record else {
+                lastActionError = "无法更新重要状态（内容可能超出大小限制）"
+                return nil
+            }
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return toTaskItem(record)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func toggleTaskMyDay(taskId: String, today: Date = Date()) -> TodoTaskItem? {
+        let todayKey = TodoDateUtils.todayKey(today: today)
+        do {
+            let record = try syncEngine.enqueuePatch(
+                uid: activeUid,
+                id: taskId,
+                kind: .task,
+                localOnly: isLocalOnly
+            ) { persisted in
+                guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                      let parsed = TodoJson.parseTaskValue(rawJson)
+                else {
+                    return .abort
+                }
+                let nextMyDay: String? = parsed.isInMyDay(today: today) ? nil : todayKey
+                let nextJson = TodoJson.updateTaskJson(existingRawJson: rawJson, myDayDate: .set(nextMyDay))
+                guard TodoJson.fitsMutationPayloadLimit(nextJson) else { return .abort }
+                return .apply(valueJson: nextJson)
+            }
+            guard let record else {
+                lastActionError = "无法更新「我的一天」状态"
+                return nil
+            }
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return toTaskItem(record)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func updateTask(
+        taskId: String,
+        title: String? = nil,
+        completed: Bool? = nil,
+        important: Bool? = nil,
+        listId: OptionalPatch<String?> = .unchanged,
+        dueDateKey: OptionalPatch<String?> = .unchanged,
+        noteText: OptionalPatch<String?> = .unchanged,
+        reminderDateTime: OptionalPatch<TodoDateTime?> = .unchanged,
+        isReminderOn: OptionalPatch<Bool> = .unchanged,
+        recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
+        myDayDate: OptionalPatch<String?> = .unchanged,
+        checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
+        checklistChanges: [TodoChecklistChange] = [],
+        today: Date = Date()
+    ) -> TodoTaskItem? {
+        if let title {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else {
+                lastActionError = "待办标题不能为空"
+                return nil
+            }
+            guard trimmed.unicodeScalars.count <= Self.maxTitleLength else {
+                lastActionError = "待办标题不能超过 \(Self.maxTitleLength) 个字符"
+                return nil
+            }
+        }
+
+        do {
+            var rejectedBySize = false
+            let result = try syncEngine.mutateTaskAndSpawnRecurrenceIfNeeded(
+                uid: activeUid,
+                taskId: taskId,
+                localOnly: isLocalOnly,
+                today: today
+            ) { persisted in
+                guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                      let currentParsed = TodoJson.parseTaskValue(rawJson)
+                else {
+                    return .abort
+                }
+
+                let resolvedChecklistPatch: OptionalPatch<[TodoChecklistItem]>
+                if !checklistChanges.isEmpty {
+                    let merged = Self.applyChecklistChanges(checklistChanges, to: currentParsed.checklistItems)
+                    resolvedChecklistPatch = .set(merged)
+                } else {
+                    resolvedChecklistPatch = checklistItems
+                }
+
+                let nextJson = TodoJson.updateTaskJson(
+                    existingRawJson: rawJson,
+                    title: title,
+                    status: completed.map { $0 ? .completed : .notStarted },
+                    listId: listId,
+                    importance: important.map { $0 ? .high : .normal },
+                    dueDateKey: dueDateKey,
+                    noteText: noteText,
+                    reminderDateTime: reminderDateTime,
+                    isReminderOn: isReminderOn,
+                    recurrence: recurrence,
+                    myDayDate: myDayDate,
+                    checklistItems: resolvedChecklistPatch
+                )
+                guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                    rejectedBySize = true
+                    return .abort
+                }
+
+                return .apply(valueJson: nextJson)
+            }
+            guard let result else {
+                lastActionError = rejectedBySize
+                    ? "保存失败：待办内容超过云同步单条大小限制（64 KB）"
+                    : "保存失败：原待办记录已不存在"
+                return nil
+            }
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return toTaskItem(result.updatedParent)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func addChecklistItem(taskId: String, displayName: String) -> TodoTaskItem? {
+        let trimmed = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidTitle(trimmed) else { return nil }
+        return mutateTaskChecklist(taskId: taskId) { existing in
+            existing + [TodoChecklistItem(id: UUID().uuidString.lowercased(), displayName: trimmed, isChecked: false)]
+        }
+    }
+
+    @discardableResult
+    func toggleChecklistItem(taskId: String, itemIndex: Int) -> TodoTaskItem? {
+        mutateTaskChecklist(taskId: taskId) { existing in
+            guard existing.indices.contains(itemIndex) else { return nil }
+            var copy = existing
+            copy[itemIndex].isChecked.toggle()
+            return copy
+        }
+    }
+
+    @discardableResult
+    func removeChecklistItem(taskId: String, itemIndex: Int) -> TodoTaskItem? {
+        mutateTaskChecklist(taskId: taskId) { existing in
+            guard existing.indices.contains(itemIndex) else { return nil }
+            var copy = existing
+            copy.remove(at: itemIndex)
+            return copy
+        }
+    }
+
+    private func mutateTaskChecklist(
+        taskId: String,
+        transform: ([TodoChecklistItem]) -> [TodoChecklistItem]?
+    ) -> TodoTaskItem? {
+        do {
+            let record = try syncEngine.enqueuePatch(
+                uid: activeUid,
+                id: taskId,
+                kind: .task,
+                localOnly: isLocalOnly
+            ) { persisted in
+                guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                      let parsed = TodoJson.parseTaskValue(rawJson),
+                      let nextItems = transform(parsed.checklistItems)
+                else {
+                    return .abort
+                }
+                let nextJson = TodoJson.updateTaskJson(
+                    existingRawJson: rawJson,
+                    checklistItems: .set(nextItems)
+                )
+                guard TodoJson.fitsMutationPayloadLimit(nextJson) else { return .abort }
+                return .apply(valueJson: nextJson)
+            }
+            guard let record else { return nil }
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return toTaskItem(record)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func deleteTask(taskId: String) -> Bool {
+        do {
+            let deleted = try syncEngine.enqueuePatch(
+                uid: activeUid,
+                id: taskId,
+                kind: .task,
+                localOnly: isLocalOnly
+            ) { persisted in
+                guard let persisted, persisted.deletedAt == nil else {
+                    return .abort
+                }
+                return .apply(valueJson: nil)
+            }
+            if deleted != nil {
+                lastActionError = nil
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+                return true
+            }
+            return false
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return false
+        }
+    }
+
+    @discardableResult
+    func undoStatusTransition(
+        taskId: String,
+        previousStatus: TodoStatus,
+        spawnedChildId: String?
+    ) -> Bool {
+        guard let restored = setTaskStatus(taskId: taskId, status: previousStatus) else {
+            return false
+        }
+        if let spawnedChildId,
+           previousStatus != .completed,
+           let child = getTask(taskId: spawnedChildId),
+           !child.value.isCompleted
+        {
+            _ = deleteTask(taskId: child.id)
+        }
+        return restored.value.status == previousStatus
+    }
+
+    /// Restore a previously deleted task (used for undo delete).
+    @discardableResult
+    func restoreDeletedTask(_ task: TodoTaskItem) -> TodoTaskItem? {
+        guard TodoJson.fitsMutationPayloadLimit(task.value.rawJson) else { return nil }
+        do {
+            let id = UUID().uuidString.lowercased()
+            let record = try syncEngine.enqueueMutation(
+                uid: activeUid,
+                id: id,
+                kind: .task,
+                expectedVersion: 0,
+                valueJson: task.value.rawJson,
+                localOnly: isLocalOnly
+            )
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return toTaskItem(record)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    // MARK: - List & Group CRUD
+
+    @discardableResult
+    func createList(title: String, group: TodoListGroupRef? = nil) -> TodoListItem? {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidTitle(trimmed) else { return nil }
+        var normalizedGroup: TodoListGroupRef?
+        if let group {
+            guard let sanitized = sanitizeGroupRef(group) else { return nil }
+            normalizedGroup = sanitized
+        }
+        let valueJson = TodoJson.buildListJson(
+            title: trimmed,
+            group: normalizedGroup != nil ? .set(normalizedGroup) : .unchanged
+        )
+        guard TodoJson.fitsMutationPayloadLimit(valueJson) else { return nil }
+
+        do {
+            let id = UUID().uuidString.lowercased()
+            let created = try syncEngine.enqueueMutation(
+                uid: activeUid,
+                id: id,
+                kind: .list,
+                expectedVersion: 0,
+                valueJson: valueJson,
+                localOnly: isLocalOnly
+            )
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+            return toListItem(created)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func renameList(listId: String, title: String) -> TodoListItem? {
+        updateList(listId: listId, title: title, group: .unchanged)
+    }
+
+    @discardableResult
+    func setListGroup(listId: String, group: TodoListGroupRef?) -> TodoListItem? {
+        updateList(listId: listId, title: nil, group: .set(group))
+    }
+
+    @discardableResult
+    func updateList(
+        listId: String,
+        title: String? = nil,
+        group: OptionalPatch<TodoListGroupRef?> = .unchanged
+    ) -> TodoListItem? {
+        let trimmedTitle = title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedTitle, !isValidTitle(trimmedTitle) {
+            return nil
+        }
+        let resolvedGroupPatch: OptionalPatch<TodoListGroupRef?>
+        switch group {
+        case .unchanged:
+            resolvedGroupPatch = .unchanged
+        case .set(let value):
+            if let value {
+                guard let sanitized = sanitizeGroupRef(value) else { return nil }
+                resolvedGroupPatch = .set(sanitized)
+            } else {
+                resolvedGroupPatch = .set(nil)
+            }
+        }
+
+        do {
+            var unchangedRecord: TodoRecord?
+            let updated = try syncEngine.enqueuePatch(
+                uid: activeUid,
+                id: listId,
+                kind: .list,
+                localOnly: isLocalOnly
+            ) { persisted in
+                guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                      let parsed = TodoJson.parseListValue(rawJson)
+                else {
+                    return .abort
+                }
+                let targetTitle = trimmedTitle ?? parsed.title
+                let titleChanged = trimmedTitle != nil && targetTitle != parsed.title
+                let groupChanged: Bool = switch resolvedGroupPatch {
+                case .unchanged: false
+                case .set(let nextG):
+                    parsed.groupId != nextG?.id || parsed.groupName != nextG?.name
+                }
+                if !titleChanged && !groupChanged {
+                    unchangedRecord = persisted
+                    return .abort
+                }
+                let nextJson = TodoJson.buildListJson(
+                    title: targetTitle,
+                    existingRawJson: rawJson,
+                    group: resolvedGroupPatch
+                )
+                guard TodoJson.fitsMutationPayloadLimit(nextJson) else { return .abort }
+                let removeGroup: Bool = if case .set(nil) = resolvedGroupPatch { true } else { false }
+                return .apply(valueJson: nextJson, removeGroup: removeGroup)
+            }
+
+            if let updated {
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+                return toListItem(updated)
+            }
+            return unchangedRecord.flatMap { toListItem($0) }
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return nil
+        }
+    }
+
+    @discardableResult
+    func renameListGroup(groupId: String, newName: String) -> Int {
+        let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidGroupId(groupId), isValidTitle(trimmedName) else { return 0 }
+        let groupRef = TodoListGroupRef(id: groupId, name: trimmedName)
+        let lists = loadSnapshotLists(uid: activeUid)
+        var count = 0
+        do {
+            for list in lists where list.value.groupId == groupId {
+                let patched = try syncEngine.enqueuePatch(
+                    uid: activeUid,
+                    id: list.id,
+                    kind: .list,
+                    localOnly: isLocalOnly
+                ) { persisted in
+                    guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                          let parsed = TodoJson.parseListValue(rawJson),
+                          parsed.groupId == groupId
+                    else {
+                        return .abort
+                    }
+                    let nextJson = TodoJson.buildListJson(
+                        title: parsed.title,
+                        existingRawJson: rawJson,
+                        group: .set(groupRef)
+                    )
+                    guard TodoJson.fitsMutationPayloadLimit(nextJson) else { return .abort }
+                    return .apply(valueJson: nextJson, removeGroup: false)
+                }
+                if patched != nil {
+                    count += 1
+                }
+            }
+            lastActionError = nil
+            if count > 0 {
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+            return count
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            if count > 0 {
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+            return count
+        }
+    }
+
+    @discardableResult
+    func ungroupLists(groupId: String) -> Int {
+        guard !groupId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return 0 }
+        let lists = loadSnapshotLists(uid: activeUid)
+        var count = 0
+        do {
+            for list in lists where list.value.groupId == groupId {
+                let patched = try syncEngine.enqueuePatch(
+                    uid: activeUid,
+                    id: list.id,
+                    kind: .list,
+                    localOnly: isLocalOnly
+                ) { persisted in
+                    guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                          let parsed = TodoJson.parseListValue(rawJson),
+                          parsed.groupId == groupId
+                    else {
+                        return .abort
+                    }
+                    let nextJson = TodoJson.buildListJson(
+                        title: parsed.title,
+                        existingRawJson: rawJson,
+                        group: .set(nil)
+                    )
+                    return .apply(valueJson: nextJson, removeGroup: true)
+                }
+                if patched != nil {
+                    count += 1
+                }
+            }
+            lastActionError = nil
+            if count > 0 {
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+            return count
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            if count > 0 {
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+            return count
+        }
+    }
+
+    func deleteList(listId: String) {
+        do {
+            let deleted = try syncEngine.deleteListAndMoveTasksToInbox(
+                uid: activeUid,
+                listId: listId,
+                localOnly: isLocalOnly
+            )
+            if deleted {
+                lastActionError = nil
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
+    func tryExportBackupJson() throws -> String {
+        try localStore.tryExportLocalSnapshotJson(uid: activeUid)
+    }
+
+    func exportBackupJson() -> String {
+        do {
+            return try tryExportBackupJson()
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return ""
+        }
+    }
+
+    func getWidgetTasks(limit: Int = 15, today: Date = Date()) -> [TodoTaskItem] {
+        Self.sortTasksForWidget(snapshot.tasks, today: today, limit: limit)
+    }
+
+    // MARK: - Helpers
+
+    nonisolated static func applyChecklistChanges(
+        _ changes: [TodoChecklistChange],
+        to base: [TodoChecklistItem]
+    ) -> [TodoChecklistItem] {
+        var result = base
+        for change in changes {
+            switch change {
+            case .added(let item):
+                if let itemId = item.id, result.contains(where: { $0.id == itemId }) {
+                    continue
+                }
+                result.append(item)
+            case .setChecked(let id, let isChecked):
+                if let idx = result.firstIndex(where: { $0.id == id }) {
+                    result[idx].isChecked = isChecked
+                }
+            case .removed(let id):
+                result.removeAll { $0.id == id }
+            }
+        }
+        return result
+    }
+
+    private func notifyMutated() {
+        onDataChanged()
+        if !isLocalOnly {
+            onSyncRequested()
+        }
+    }
+
+    private func isValidTitle(_ trimmed: String) -> Bool {
+        !trimmed.isEmpty && trimmed.unicodeScalars.count <= Self.maxTitleLength
+    }
+
+    private func isValidGroupId(_ id: String) -> Bool {
+        !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && id.unicodeScalars.count <= Self.maxGroupIdLength
+    }
+
+    private func sanitizeGroupRef(_ group: TodoListGroupRef) -> TodoListGroupRef? {
+        let name = group.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidGroupId(group.id), isValidTitle(name) else { return nil }
+        return TodoListGroupRef(id: group.id, name: name)
+    }
+
+    private func buildSnapshot(uid: String) -> TodoUiSnapshot {
+        let records: [TodoRecord]
+        do {
+            records = try localStore.tryListRecords(uid: uid)
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let meta = localStore.getMeta(uid: uid)
+            return TodoUiSnapshot(
+                activeUid: uid,
+                lists: snapshot.activeUid == uid ? snapshot.lists : [],
+                tasks: snapshot.activeUid == uid ? snapshot.tasks : [],
+                pendingMutationCount: localStore.countMutations(uid: uid),
+                lastSyncedAt: meta.lastSyncedAt
+            )
+        }
+
+        var lists: [TodoListItem] = []
+        var tasks: [TodoTaskItem] = []
+
+        for record in records where record.deletedAt == nil && record.valueJson != nil {
+            switch record.kind {
+            case .list:
+                if let item = toListItem(record) { lists.append(item) }
+            case .task:
+                if let item = toTaskItem(record) { tasks.append(item) }
+            }
+        }
+
+        lists.sort { $0.value.title.localizedCaseInsensitiveCompare($1.value.title) == .orderedAscending }
+        tasks.sort { $0.updatedAt > $1.updatedAt }
+
+        let pendingCount = localStore.countMutations(uid: uid)
+        let meta = localStore.getMeta(uid: uid)
+
+        return TodoUiSnapshot(
+            activeUid: uid,
+            lists: lists,
+            tasks: tasks,
+            pendingMutationCount: pendingCount,
+            lastSyncedAt: meta.lastSyncedAt
+        )
+    }
+
+    private func loadSnapshotLists(uid: String) -> [TodoListItem] {
+        do {
+            return try localStore.tryListRecords(uid: uid)
+                .filter { $0.kind == .list && $0.deletedAt == nil && $0.valueJson != nil }
+                .compactMap { toListItem($0) }
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return []
+        }
+    }
+
+    private func loadSnapshotTasks(uid: String) -> [TodoTaskItem] {
+        do {
+            return try localStore.tryListRecords(uid: uid)
+                .filter { $0.kind == .task && $0.deletedAt == nil && $0.valueJson != nil }
+                .compactMap { toTaskItem($0) }
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return []
+        }
+    }
+
+    private func toListItem(_ record: TodoRecord) -> TodoListItem? {
+        guard record.deletedAt == nil,
+              let raw = record.valueJson,
+              let parsed = TodoJson.parseListValue(raw)
+        else {
+            return nil
+        }
+        return TodoListItem(id: record.id, version: record.version, value: parsed, updatedAt: record.updatedAt)
+    }
+
+    private func toTaskItem(_ record: TodoRecord) -> TodoTaskItem? {
+        guard record.deletedAt == nil,
+              let raw = record.valueJson,
+              let parsed = TodoJson.parseTaskValue(raw)
+        else {
+            return nil
+        }
+        return TodoTaskItem(id: record.id, version: record.version, value: parsed, updatedAt: record.updatedAt)
+    }
+
+    nonisolated static func deterministicMigrationId(namespace: String, sourceId: String) -> String {
+        let input = "yunle-todo-migrate-v1:\(namespace):\(sourceId)"
+        let digest = SHA256.hash(data: Data(input.utf8))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        let uuid = UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+        return uuid.uuidString.lowercased()
+    }
+
+    nonisolated static func exceedsRecordSizeLimit(
+        title: String,
+        noteText: String?,
+        listId: String? = nil,
+        important: Bool = false,
+        dueDateKey: String? = nil
+    ) -> Bool {
+        let payload = TodoJson.buildNewTaskJson(
+            title: title.trimmingCharacters(in: .whitespacesAndNewlines),
+            listId: listId,
+            importance: important ? .high : .normal,
+            dueDateKey: dueDateKey,
+            noteText: noteText
+        )
+        return !TodoJson.fitsMutationPayloadLimit(payload)
+    }
+
+    nonisolated static func sortTasksForWidget(
+        _ tasks: [TodoTaskItem],
+        today: Date = Date(),
+        limit: Int = 15
+    ) -> [TodoTaskItem] {
+        let active = tasks.filter { !$0.value.isCompleted }
+        let sorted = active.sorted { lhs, rhs in
+            let lFocus = lhs.value.isTodayOrMyDay(today: today)
+            let rFocus = rhs.value.isTodayOrMyDay(today: today)
+            if lFocus != rFocus { return lFocus }
+
+            let lDueToday = TodoDateUtils.isDueTodayOrOverdue(lhs.value.dueDateKey, today: today)
+            let rDueToday = TodoDateUtils.isDueTodayOrOverdue(rhs.value.dueDateKey, today: today)
+            if lDueToday != rDueToday { return lDueToday }
+
+            let lDate = lhs.value.dueDateKey ?? "9999-99-99"
+            let rDate = rhs.value.dueDateKey ?? "9999-99-99"
+            if lDate != rDate { return lDate < rDate }
+
+            if lhs.value.isImportant != rhs.value.isImportant {
+                return lhs.value.isImportant
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+        return Array(sorted.prefix(limit))
+    }
+}

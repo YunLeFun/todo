@@ -1,0 +1,478 @@
+import Foundation
+
+nonisolated final class TodoAuthManager: @unchecked Sendable {
+    private struct MemoryAccessToken: Sendable {
+        let uid: String
+        let sessionId: String
+        let token: String
+        let expiresAtMs: Int64
+    }
+
+    private static let tokenSkewMs: Int64 = 15_000
+
+    private let storage: AuthSessionStorage
+    private let oauthClient: OAuthClient
+    private let nowMs: @Sendable () -> Int64
+    private let lock = NSLock()
+
+    private var callbackGeneration: Int64 = 0
+    private var activeCallbackGeneration: Int64?
+    private var sessionGeneration: Int64 = 0
+    private var memoryAccessToken: MemoryAccessToken?
+    private var inFlightRefresh: (generation: Int64, task: Task<String, Error>)?
+    private var _snapshot: AuthSnapshot
+    private var snapshotObservers: [UUID: @Sendable (AuthSnapshot) -> Void] = [:]
+
+    var snapshot: AuthSnapshot {
+        withLock { _snapshot }
+    }
+
+    init(
+        storage: AuthSessionStorage,
+        oauthClient: OAuthClient = OAuthClient(),
+        nowMs: @escaping @Sendable () -> Int64 = { TodoDateUtils.currentEpochMillis() }
+    ) {
+        self.storage = storage
+        self.oauthClient = oauthClient
+        self.nowMs = nowMs
+        self._snapshot = Self.readInitialSnapshot(storage: storage)
+    }
+
+    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body()
+    }
+
+    @discardableResult
+    func observeSnapshot(_ handler: @escaping @Sendable (AuthSnapshot) -> Void) -> UUID {
+        let id = UUID()
+        let current = withLock {
+            snapshotObservers[id] = handler
+            return _snapshot
+        }
+        handler(current)
+        return id
+    }
+
+    func removeObserver(_ id: UUID) {
+        _ = withLock {
+            snapshotObservers.removeValue(forKey: id)
+        }
+    }
+
+    func beginAuthUrl(switchAccount: Bool = false) -> URL? {
+        let state = PkceUtils.generateRandomToken(byteCount: 24)
+        let nonce = PkceUtils.generateRandomToken(byteCount: 24)
+        let codeVerifier = PkceUtils.generateRandomToken(byteCount: 32)
+        let codeChallenge = PkceUtils.computeCodeChallenge(codeVerifier)
+        let redirectUri = TodoConfig.redirectUri
+
+        do {
+            try withLock {
+                callbackGeneration += 1
+                try storage.writePendingFlow(
+                    PendingAuthFlow(
+                        state: state,
+                        nonce: nonce,
+                        codeVerifier: codeVerifier,
+                        redirectUri: redirectUri,
+                        createdAt: nowMs()
+                    )
+                )
+            }
+        } catch {
+            withLock {
+                updateSnapshotLocked(_snapshot.with(busy: false, errorMessage: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription))
+            }
+            return nil
+        }
+
+        // Custom-scheme native client requires explicit consent per `YunLeFun/api` policy.
+        let prompt = "login consent select_account"
+        return oauthClient.buildAuthorizeUrl(
+            redirectUri: redirectUri,
+            state: state,
+            nonce: nonce,
+            codeChallenge: codeChallenge,
+            prompt: prompt
+        )
+    }
+
+    @discardableResult
+    func completeCallback(url: URL) async -> Result<AuthSnapshot, Error> {
+        switch oauthClient.parseCallbackUrl(url) {
+        case .failure(let message, let failureState, let isProviderError):
+            withLock {
+                if let failureState {
+                    do {
+                        if try storage.consumePendingFlow(state: failureState) != nil {
+                            activeCallbackGeneration = nil
+                            updateSnapshotLocked(_snapshot.with(busy: false, errorMessage: message))
+                        }
+                    } catch {
+                        activeCallbackGeneration = nil
+                        updateSnapshotLocked(_snapshot.with(busy: false, errorMessage: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription))
+                    }
+                } else if activeCallbackGeneration == nil && !_snapshot.busy {
+                    let diagnostic = isProviderError ? "授权回调缺少状态校验，请重新发起登录" : message
+                    updateSnapshotLocked(_snapshot.with(errorMessage: diagnostic))
+                }
+            }
+            return .failure(OAuthTokenError(status: 400, code: "invalid_callback", message: message))
+
+        case .success(let code, let state):
+            let preparedResult: Result<(flow: PendingAuthFlow, startGeneration: Int64)?, Error> = withLock {
+                do {
+                    guard let consumed = try storage.consumePendingFlow(state: state) else {
+                        let msg = "授权会话已过期或状态不匹配，请重新发起登录"
+                        if activeCallbackGeneration == nil && !_snapshot.busy {
+                            updateSnapshotLocked(_snapshot.with(errorMessage: msg))
+                        }
+                        return .success(nil)
+                    }
+                    let gen = callbackGeneration
+                    activeCallbackGeneration = gen
+                    updateSnapshotLocked(_snapshot.with(busy: true, errorMessage: .set(nil)))
+                    return .success((consumed, gen))
+                } catch {
+                    let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    activeCallbackGeneration = nil
+                    updateSnapshotLocked(_snapshot.with(busy: false, errorMessage: msg))
+                    return .failure(error)
+                }
+            }
+
+            let prepared: (flow: PendingAuthFlow, startGeneration: Int64)?
+            switch preparedResult {
+            case .failure(let error):
+                return .failure(error)
+            case .success(let value):
+                prepared = value
+            }
+
+            guard let prepared else {
+                return .failure(OAuthTokenError(status: 400, code: "state_mismatch", message: "授权会话已过期或状态不匹配，请重新发起登录"))
+            }
+
+            do {
+                let tokens = try await oauthClient.exchangeAuthorizationCode(
+                    code: code,
+                    redirectUri: prepared.flow.redirectUri,
+                    codeVerifier: prepared.flow.codeVerifier
+                )
+                let uid = try await oauthClient.probeSubject(accessToken: tokens.accessToken)
+                guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
+                    throw OAuthTokenError(status: 502, code: "missing_refresh_token", message: "认证服务未返回离线刷新令牌")
+                }
+                let sessionId = UUID().uuidString.lowercased()
+
+                let outcome: Result<AuthSnapshot, Error> = try withLock {
+                    if callbackGeneration != prepared.startGeneration {
+                        return .failure(SessionSwitchedError())
+                    }
+                    try storage.writeSession(
+                        PersistedAuthSession(
+                            uid: uid,
+                            sessionId: sessionId,
+                            refreshToken: refreshToken,
+                            reauthRequired: false,
+                            updatedAt: nowMs()
+                        )
+                    )
+                    callbackGeneration += 1
+                    activeCallbackGeneration = nil
+                    sessionGeneration += 1
+                    inFlightRefresh = nil
+                    memoryAccessToken = MemoryAccessToken(
+                        uid: uid,
+                        sessionId: sessionId,
+                        token: tokens.accessToken,
+                        expiresAtMs: nowMs() + tokens.expiresIn * 1000
+                    )
+                    let authenticated = AuthSnapshot(status: .authenticated, uid: uid, sessionId: sessionId)
+                    updateSnapshotLocked(authenticated)
+                    return .success(authenticated)
+                }
+                return outcome
+            } catch {
+                withLock {
+                    if activeCallbackGeneration == prepared.startGeneration {
+                        activeCallbackGeneration = nil
+                        var fallback = Self.readInitialSnapshot(storage: storage)
+                        fallback.busy = false
+                        fallback.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                        updateSnapshotLocked(fallback)
+                    }
+                }
+                return .failure(error)
+            }
+        }
+    }
+
+    func getAccessToken(
+        forceRefresh: Bool = false,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) async throws -> String {
+        enum AccessLookup {
+            case cached(String)
+            case refresh(Task<String, Error>)
+        }
+
+        let lookup: AccessLookup = try withLock {
+            guard let session = try storage.readSession() else {
+                throw ReauthRequiredError(message: "尚未登录云乐坊账号")
+            }
+            try assertSessionMatches(session, expectedUid: expectedUid, expectedSessionId: expectedSessionId)
+            if session.reauthRequired || session.refreshToken.isEmpty {
+                throw ReauthRequiredError()
+            }
+            if !forceRefresh,
+               let current = memoryAccessToken,
+               current.uid == session.uid,
+               current.sessionId == session.sessionId,
+               current.expiresAtMs - Self.tokenSkewMs > nowMs()
+            {
+                return .cached(current.token)
+            }
+            if let existing = inFlightRefresh, existing.generation == sessionGeneration {
+                return .refresh(existing.task)
+            }
+            let uid = session.uid
+            let sessionId = session.sessionId
+            let refreshToken = session.refreshToken
+            let generation = sessionGeneration
+            let task = Task<String, Error> { [self] in
+                try await performRefresh(
+                    uid: uid,
+                    sessionId: sessionId,
+                    refreshToken: refreshToken,
+                    generation: generation
+                )
+            }
+            inFlightRefresh = (generation: generation, task: task)
+            return .refresh(task)
+        }
+
+        switch lookup {
+        case .cached(let token):
+            return token
+        case .refresh(let task):
+            return try await task.value
+        }
+    }
+
+    private func performRefresh(
+        uid: String,
+        sessionId: String,
+        refreshToken: String,
+        generation: Int64
+    ) async throws -> String {
+        defer {
+            withLock {
+                if inFlightRefresh?.generation == generation {
+                    inFlightRefresh = nil
+                }
+            }
+        }
+
+        do {
+            let refreshed = try await oauthClient.refreshAccessToken(refreshToken: refreshToken)
+            return try withLock {
+                let currentAfter = try storage.readSession()
+                guard sessionGeneration == generation,
+                      let currentAfter,
+                      currentAfter.uid == uid,
+                      currentAfter.sessionId == sessionId
+                else {
+                    throw SessionSwitchedError()
+                }
+
+                let nextRefresh = refreshed.refreshToken ?? currentAfter.refreshToken
+                try storage.writeSession(
+                    PersistedAuthSession(
+                        uid: currentAfter.uid,
+                        sessionId: currentAfter.sessionId,
+                        refreshToken: nextRefresh,
+                        reauthRequired: false,
+                        updatedAt: nowMs()
+                    )
+                )
+                memoryAccessToken = MemoryAccessToken(
+                    uid: uid,
+                    sessionId: sessionId,
+                    token: refreshed.accessToken,
+                    expiresAtMs: nowMs() + refreshed.expiresIn * 1000
+                )
+                updateSnapshotLocked(
+                    AuthSnapshot(
+                        status: .authenticated,
+                        uid: uid,
+                        sessionId: sessionId,
+                        busy: activeCallbackGeneration != nil,
+                        errorMessage: activeCallbackGeneration != nil ? _snapshot.errorMessage : nil
+                    )
+                )
+                return refreshed.accessToken
+            }
+        } catch let tokenError as OAuthTokenError {
+            let mappedError: Error = withLock {
+                let currentAfter = try? storage.readSession()
+                guard sessionGeneration == generation,
+                      let currentAfter,
+                      currentAfter.uid == uid,
+                      currentAfter.sessionId == sessionId
+                else {
+                    return SessionSwitchedError()
+                }
+                if tokenError.status == 400 || tokenError.status == 401 || tokenError.code == "invalid_grant" || tokenError.code == "unauthorized_client" {
+                    markReauthRequiredLocked(
+                        errorMessage: tokenError.message,
+                        expectedUid: uid,
+                        expectedSessionId: sessionId
+                    )
+                    return ReauthRequiredError()
+                }
+                return tokenError
+            }
+            throw mappedError
+        }
+    }
+
+    func markReauthRequired(
+        errorMessage: String? = nil,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) {
+        withLock {
+            markReauthRequiredLocked(errorMessage: errorMessage, expectedUid: expectedUid, expectedSessionId: expectedSessionId)
+        }
+    }
+
+    func reloadSessionFromStorage() {
+        withLock {
+            updateSnapshotLocked(Self.readInitialSnapshot(storage: storage))
+        }
+    }
+
+    func clearError() {
+        withLock {
+            updateSnapshotLocked(_snapshot.with(errorMessage: .set(nil)))
+        }
+    }
+
+    @discardableResult
+    func signOut() -> Bool {
+        withLock {
+            do {
+                try storage.writeSession(nil)
+                callbackGeneration += 1
+                activeCallbackGeneration = nil
+                sessionGeneration += 1
+                memoryAccessToken = nil
+                inFlightRefresh = nil
+                storage.clearPendingFlow()
+                updateSnapshotLocked(AuthSnapshot(status: .guest, uid: nil, sessionId: nil))
+                return true
+            } catch {
+                updateSnapshotLocked(
+                    _snapshot.with(
+                        busy: activeCallbackGeneration != nil,
+                        errorMessage: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    )
+                )
+                return false
+            }
+        }
+    }
+
+    private func markReauthRequiredLocked(
+        errorMessage: String?,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) {
+        guard let existing = try? storage.readSession() else { return }
+        if let expectedUid, existing.uid != expectedUid { return }
+        if let expectedSessionId, existing.sessionId != expectedSessionId { return }
+        memoryAccessToken = nil
+        var updated = existing
+        updated.reauthRequired = true
+        updated.updatedAt = nowMs()
+        try? storage.writeSession(updated)
+        updateSnapshotLocked(
+            AuthSnapshot(
+                status: .reauthRequired,
+                uid: existing.uid,
+                sessionId: existing.sessionId,
+                busy: false,
+                errorMessage: errorMessage
+            )
+        )
+    }
+
+    private func assertSessionMatches(
+        _ session: PersistedAuthSession,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) throws {
+        if let expectedUid, session.uid != expectedUid {
+            throw SessionSwitchedError()
+        }
+        if let expectedSessionId, session.sessionId != expectedSessionId {
+            throw SessionSwitchedError()
+        }
+    }
+
+    private func updateSnapshotLocked(_ next: AuthSnapshot) {
+        _snapshot = next
+        let observers = Array(snapshotObservers.values)
+        for observer in observers {
+            observer(next)
+        }
+    }
+
+    private static func readInitialSnapshot(storage: AuthSessionStorage) -> AuthSnapshot {
+        do {
+            guard let persisted = try storage.readSession() else {
+                return AuthSnapshot(status: .guest)
+            }
+            if persisted.reauthRequired || persisted.refreshToken.isEmpty {
+                return AuthSnapshot(status: .reauthRequired, uid: persisted.uid, sessionId: persisted.sessionId)
+            }
+            return AuthSnapshot(status: .authenticated, uid: persisted.uid, sessionId: persisted.sessionId)
+        } catch {
+            return AuthSnapshot(
+                status: .reauthRequired,
+                uid: nil,
+                sessionId: nil,
+                busy: false,
+                errorMessage: (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            )
+        }
+    }
+}
+
+private extension AuthSnapshot {
+    nonisolated func with(
+        busy: Bool? = nil,
+        errorMessage: String?
+    ) -> AuthSnapshot {
+        var copy = self
+        if let busy { copy.busy = busy }
+        copy.errorMessage = errorMessage
+        return copy
+    }
+
+    nonisolated func with(
+        busy: Bool? = nil,
+        errorMessage: OptionalPatch<String?> = .unchanged
+    ) -> AuthSnapshot {
+        var copy = self
+        if let busy { copy.busy = busy }
+        if case let .set(value) = errorMessage {
+            copy.errorMessage = value
+        }
+        return copy
+    }
+}

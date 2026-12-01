@@ -1,0 +1,356 @@
+import Foundation
+import XCTest
+@testable import YunleTodo
+
+nonisolated final class TodoRepositoryTests: XCTestCase {
+    @MainActor
+    private func makeRepo(
+        onChanged: @escaping @MainActor () -> Void = {}
+    ) throws -> (TodoRepository, SqliteTodoLocalStore, UserDefaults, String, URL) {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-todo-repo-\(UUID().uuidString.lowercased()).sqlite")
+        let suiteName = "fun.yunle.todo.tests.\(UUID().uuidString.lowercased())"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        let store = try SqliteTodoLocalStore(databaseURL: url)
+        let noopApi = MockTodoApiClient(
+            onSync: { cursor, _, _, _ in SyncPageResponse(records: [], cursor: cursor, hasMore: false) },
+            onApply: { mutation, _, _ in
+                MutationSuccessResponse(
+                    record: TodoRecord(
+                        id: mutation.id,
+                        kind: mutation.kind,
+                        version: mutation.version + 1,
+                        valueJson: mutation.valueJson,
+                        updatedAt: "2026-12-01T12:00:00Z"
+                    )
+                )
+            }
+        )
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: noopApi),
+            activeUidDefaults: defaults,
+            onDataChanged: onChanged
+        )
+        return (repo, store, defaults, suiteName, url)
+    }
+
+    @MainActor
+    func testCreateToggleUpdateAndDeleteTaskUpdatesSnapshotAndNotifiesWidgets() throws {
+        var changeCount = 0
+        let (repo, _, defaults, suite, url) = try makeRepo { changeCount += 1 }
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        XCTAssertEqual(TodoConfig.readSharedActiveUid(defaults: defaults), TodoConfig.localUid)
+
+        let todayKey = TodoDateUtils.todayKey()
+        let created = try XCTUnwrap(
+            repo.createTask(title: "买牛奶", important: true, dueDateKey: todayKey, noteText: "全脂两盒")
+        )
+        XCTAssertEqual(changeCount, 1)
+        XCTAssertEqual(repo.snapshot.tasks.count, 1)
+        XCTAssertTrue(created.value.isImportant)
+        XCTAssertEqual(created.value.dueDateKey, todayKey)
+
+        let completed = try XCTUnwrap(repo.toggleTaskCompleted(taskId: created.id))
+        XCTAssertTrue(completed.value.isCompleted)
+        XCTAssertNotNil(completed.value.completedDateTime)
+
+        let uncompleted = try XCTUnwrap(repo.toggleTaskCompleted(taskId: created.id))
+        XCTAssertFalse(uncompleted.value.isCompleted)
+        XCTAssertNil(uncompleted.value.completedDateTime)
+
+        let updated = try XCTUnwrap(
+            repo.updateTask(
+                taskId: created.id,
+                title: "买燕麦奶",
+                dueDateKey: .set(nil),
+                noteText: .set("")
+            )
+        )
+        XCTAssertEqual(updated.value.title, "买燕麦奶")
+        XCTAssertNil(updated.value.dueDateKey)
+        XCTAssertNil(updated.value.body)
+
+        repo.deleteTask(taskId: created.id)
+        XCTAssertTrue(repo.snapshot.tasks.isEmpty)
+    }
+
+    @MainActor
+    func testDeletingListDetachesTasksWithoutDeletingThem() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let list = try XCTUnwrap(repo.createList(title: "工作"))
+        let task = try XCTUnwrap(repo.createTask(title: "写周报", listId: list.id))
+        XCTAssertEqual(repo.getTask(taskId: task.id)?.value.listId, list.id)
+
+        repo.deleteList(listId: list.id)
+        XCTAssertTrue(repo.snapshot.lists.isEmpty)
+        let remaining = try XCTUnwrap(repo.getTask(taskId: task.id))
+        XCTAssertNil(remaining.value.listId)
+    }
+
+    @MainActor
+    func testWidgetTasksPrioritizeMyDayAndTodayBeforeFutureAndImportant() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let todayKey = TodoDateUtils.todayKey()
+        let tomorrowKey = TodoDateUtils.tomorrowKey()
+
+        let normalTomorrow = try XCTUnwrap(repo.createTask(title: "明天普通", dueDateKey: tomorrowKey))
+        let importantNoDate = try XCTUnwrap(repo.createTask(title: "无日期重要", important: true))
+        let todayTask = try XCTUnwrap(repo.createTask(title: "今天待办", dueDateKey: todayKey))
+        let myDayPinned = try XCTUnwrap(repo.createTask(title: "我的一天置顶", myDayDate: todayKey))
+        let doneToday = try XCTUnwrap(repo.createTask(title: "已完成今日", dueDateKey: todayKey))
+        repo.toggleTaskCompleted(taskId: doneToday.id)
+
+        let widgetTasks = repo.getWidgetTasks(limit: 10)
+        XCTAssertEqual(widgetTasks.map(\.id), [todayTask.id, myDayPinned.id, normalTomorrow.id, importantNoDate.id])
+    }
+
+    @MainActor
+    func testRejectsTitlesExceedingMaxLengthAndOversizedPayloadsWithError() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let tooLong = String(repeating: "a", count: TodoRepository.maxTitleLength + 1)
+        XCTAssertNil(repo.createTask(title: tooLong))
+        XCTAssertNotNil(repo.lastActionError)
+        repo.clearActionError()
+        XCTAssertNil(repo.createList(title: tooLong))
+
+        let hugeNote = String(repeating: "x", count: TodoRepository.maxRecordBytes + 100)
+        XCTAssertTrue(TodoRepository.exceedsRecordSizeLimit(title: "正常标题", noteText: hugeNote))
+        XCTAssertNil(repo.createTask(title: "正常标题", noteText: hugeNote))
+        XCTAssertNotNil(repo.lastActionError)
+        XCTAssertTrue(repo.snapshot.tasks.isEmpty)
+    }
+
+    @MainActor
+    func testMyDayResetsNextDayAndRecurringTaskSpawnsNextOccurrenceIdempotently() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let cal = TodoDateUtils.gregorianCalendar()
+        let day1 = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-01", calendar: cal))
+        let day2 = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-02", calendar: cal))
+        let recur = try XCTUnwrap(TodoRecurrenceEngine.buildRecurrence(preset: .daily, baseDateKey: "2026-12-01", today: day1))
+        let reminder = TodoDateTime(dateTime: "2026-12-01T09:00:00", timeZone: TimeZone.current.identifier)
+
+        let task = try XCTUnwrap(
+            repo.createTask(
+                title: "每日站会",
+                dueDateKey: "2026-12-01",
+                reminderDateTime: reminder,
+                isReminderOn: true,
+                recurrence: recur,
+                myDayDate: "2026-12-01"
+            )
+        )
+        XCTAssertTrue(task.value.isInMyDay(today: day1))
+        XCTAssertFalse(task.value.isInMyDay(today: day2))
+
+        repo.addChecklistItem(taskId: task.id, displayName: "准备议题")
+        repo.toggleChecklistItem(taskId: task.id, itemIndex: 0)
+
+        let completed = try XCTUnwrap(repo.toggleTaskCompleted(taskId: task.id, today: day1))
+        XCTAssertTrue(completed.value.isCompleted)
+        XCTAssertEqual(repo.snapshot.tasks.count, 2)
+
+        let nextTask = try XCTUnwrap(repo.snapshot.tasks.first { $0.id != task.id })
+        XCTAssertEqual(nextTask.value.dueDateKey, "2026-12-02")
+        XCTAssertFalse(nextTask.value.isCompleted)
+        XCTAssertTrue(nextTask.value.isReminderOn)
+        XCTAssertTrue(nextTask.value.reminderDateTime?.dateTime.hasPrefix("2026-12-02T09:00:00") == true)
+        XCTAssertEqual(nextTask.value.checklistTotal, 1)
+        XCTAssertEqual(nextTask.value.checklistDone, 0)
+
+        // Uncompleting & re-completing parent must not duplicate the next occurrence.
+        repo.toggleTaskCompleted(taskId: task.id, today: day1)
+        repo.toggleTaskCompleted(taskId: task.id, today: day1)
+        XCTAssertEqual(repo.snapshot.tasks.count, 2)
+    }
+
+    @MainActor
+    func testChecklistConcurrentMergeByIdPreservesRemoteAddedStep() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let task = try XCTUnwrap(repo.createTask(title: "版本发布"))
+        let withStep1 = try XCTUnwrap(repo.addChecklistItem(taskId: task.id, displayName: "步骤一"))
+        let step1Id = try XCTUnwrap(withStep1.value.checklistItems.first?.id)
+
+        // Simulate a second device adding Step 2 while Detail sheet only holds local diff for Step 1.
+        _ = repo.addChecklistItem(taskId: task.id, displayName: "远程新增步骤")
+
+        let localStep3 = TodoChecklistItem(id: "local-step-3", displayName: "本地新增步骤", isChecked: false)
+        let updated = try XCTUnwrap(
+            repo.updateTask(
+                taskId: task.id,
+                checklistChanges: [
+                    .setChecked(id: step1Id, isChecked: true),
+                    .added(localStep3),
+                ]
+            )
+        )
+        XCTAssertEqual(updated.value.checklistItems.map(\.displayName), ["步骤一", "远程新增步骤", "本地新增步骤"])
+        XCTAssertTrue(updated.value.checklistItems[0].isChecked)
+    }
+
+    @MainActor
+    func testChecklistCrudAndListGroupsTrackRemoveGroupFlags() throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let task = try XCTUnwrap(repo.createTask(title: "准备发布"))
+        let added1 = try XCTUnwrap(repo.addChecklistItem(taskId: task.id, displayName: "跑单元测试"))
+        XCTAssertEqual(added1.value.checklistTotal, 1)
+        let toggled = try XCTUnwrap(repo.toggleChecklistItem(taskId: task.id, itemIndex: 0))
+        XCTAssertEqual(toggled.value.checklistDone, 1)
+        let removed = try XCTUnwrap(repo.removeChecklistItem(taskId: task.id, itemIndex: 0))
+        XCTAssertEqual(removed.value.checklistTotal, 0)
+
+        repo.setActiveSession(uid: "user-sync", sessionId: "sess-1")
+        let listA = try XCTUnwrap(repo.createList(title: "研发"))
+        let listB = try XCTUnwrap(repo.createList(title: "设计"))
+        let group = TodoListGroupRef(id: "grp-work", name: "工作")
+
+        repo.setListGroup(listId: listA.id, group: group)
+        repo.setListGroup(listId: listB.id, group: group)
+        XCTAssertEqual(repo.renameListGroup(groupId: "grp-work", newName: "事业部"), 2)
+        XCTAssertTrue(repo.snapshot.lists.allSatisfy { $0.value.groupName == "事业部" })
+
+        repo.setListGroup(listId: listA.id, group: nil)
+        let afterUnassign = store.listMutations(uid: "user-sync")
+        XCTAssertEqual(afterUnassign.filter { $0.id == listA.id && $0.removeGroup }.count, 1)
+
+        XCTAssertEqual(repo.ungroupLists(groupId: "grp-work"), 1)
+        XCTAssertTrue(repo.snapshot.lists.allSatisfy { $0.value.groupId == nil })
+    }
+
+    @MainActor
+    func testMigratesLocalTasksDeterministicallyAndPreservesGuestCopy() async throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let localList = try XCTUnwrap(repo.createList(title: "本机清单"))
+        let localTask = try XCTUnwrap(repo.createTask(title: "离线待办一", listId: localList.id))
+
+        repo.setActiveSession(uid: "uid-cloud-1", sessionId: "sess-1")
+        XCTAssertEqual(repo.localGuestTaskCount(), 1)
+        XCTAssertTrue(repo.snapshot.tasks.isEmpty)
+
+        XCTAssertEqual(repo.migrateLocalTasksToActiveAccount(), 1)
+        XCTAssertEqual(repo.localGuestTaskCount(), 0)
+        XCTAssertEqual(repo.snapshot.tasks.count, 1)
+        XCTAssertEqual(repo.snapshot.lists.count, 1)
+        XCTAssertEqual(repo.snapshot.pendingMutationCount, 2)
+
+        XCTAssertEqual(repo.migrateLocalTasksToActiveAccount(), 0)
+        XCTAssertNotNil(store.getRecord(uid: TodoConfig.localUid, id: localTask.id))
+
+        let syncResult = try await repo.syncNow().get()
+        XCTAssertEqual(syncResult.flushedCount, 2)
+        XCTAssertEqual(repo.snapshot.pendingMutationCount, 0)
+    }
+
+    @MainActor
+    func testDuplicateQueryKeysDoNotCrashDeepLinkParser() {
+        let badUrl = URL(string: "fun.yunle.todo://open?taskId=a&taskId=b")!
+        XCTAssertNil(TodoAppContainer.parseUniqueQueryParams(from: badUrl))
+
+        let valuelessDupUrl = URL(string: "fun.yunle.todo://open?taskId&taskId=abc")!
+        XCTAssertNil(TodoAppContainer.parseUniqueQueryParams(from: valuelessDupUrl))
+
+        let goodUrl = URL(string: "fun.yunle.todo://open?taskId=abc-123")!
+        XCTAssertEqual(TodoAppContainer.parseUniqueQueryParams(from: goodUrl)?["taskId"], "abc-123")
+    }
+
+    @MainActor
+    func testUndoRecurringCompletionDeletesSpawnedChildAndDeleteReturnsFalseForMissing() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let recurrence = try XCTUnwrap(TodoRecurrenceEngine.buildRecurrence(preset: .daily, baseDateKey: "2026-12-01"))
+        let parent = try XCTUnwrap(
+            repo.createTask(
+                title: "每天复盘",
+                dueDateKey: "2026-12-01",
+                recurrence: recurrence
+            )
+        )
+
+        let outcome = try XCTUnwrap(repo.toggleTaskCompletedWithOutcome(taskId: parent.id))
+        let childId = try XCTUnwrap(outcome.spawnedNextId)
+        XCTAssertNotNil(repo.getTask(taskId: childId))
+
+        XCTAssertTrue(repo.undoStatusTransition(taskId: parent.id, previousStatus: .notStarted, spawnedChildId: childId))
+        XCTAssertEqual(repo.getTask(taskId: parent.id)?.value.isCompleted, false)
+        XCTAssertNil(repo.getTask(taskId: childId))
+
+        XCTAssertFalse(repo.deleteTask(taskId: "non-existent-task-id"))
+    }
+
+    @MainActor
+    func testGuestMigratableCountIncludesEmptyListsAndIdlessChecklistFullArrayUpdate() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let emptyList = try XCTUnwrap(repo.createList(title: "空清单"))
+        repo.setActiveSession(uid: "uid-cloud-empty", sessionId: "sess-1")
+        XCTAssertEqual(repo.localGuestTaskCount(), 0)
+        XCTAssertEqual(repo.localGuestMigratableCount(), 1)
+        let outcome = repo.migrateLocalGuestDataToActiveAccount()
+        XCTAssertEqual(outcome.listsMigrated, 1)
+        XCTAssertEqual(outcome.tasksMigrated, 0)
+        XCTAssertEqual(repo.localGuestMigratableCount(), 0)
+        XCTAssertEqual(repo.snapshot.lists.first?.value.title, emptyList.value.title)
+
+        // Checklist items without `id` persist when edited via full array replacement
+        let rawNoId = #"{"title":"带无ID子步骤","status":"notStarted","checklistItems":[{"displayName":"步骤1","isChecked":false},{"displayName":"步骤2","isChecked":false}]}"#
+        let task = try XCTUnwrap(
+            try repo.createTask(title: "临时")
+        )
+        let edited = repo.updateTask(
+            taskId: task.id,
+            checklistItems: .set([
+                TodoChecklistItem(id: nil, displayName: "步骤1", isChecked: true),
+            ])
+        )
+        XCTAssertEqual(edited?.value.checklistItems.count, 1)
+        XCTAssertEqual(edited?.value.checklistItems.first?.isChecked, true)
+        _ = rawNoId
+    }
+}

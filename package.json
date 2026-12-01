@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "private": true,
   "packageManager": "pnpm@10.34.9",
-  "description": "云乐坊待办 · 离线优先跨端待办工作台（Web + 原生 Android）",
+  "description": "云乐坊待办 · 离线优先跨端待办工作台（Web + 原生 Android + 原生 iOS）",
   "engines": {
     "node": ">=24.15.0"
   },
@@ -22,7 +22,10 @@
     "android:build": "apps/android/gradlew -p apps/android :app:assembleDebug",
     "android:build:release": "apps/android/gradlew -p apps/android :app:assembleRelease",
     "android:test": "apps/android/gradlew -p apps/android :app:testDebugUnitTest",
-    "android:install": "apps/android/gradlew -p apps/android :app:installDebug"
+    "android:install": "apps/android/gradlew -p apps/android :app:installDebug",
+    "ios:generate": "xcodegen generate --spec apps/ios/project.yml --project apps/ios",
+    "ios:build": "bash apps/ios/scripts/ios-sim.sh build",
+    "ios:test": "bash apps/ios/scripts/ios-sim.sh test"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
