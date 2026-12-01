@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { SmartViewKey } from './store'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
-import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
@@ -12,6 +12,7 @@ import { useToast } from './use-toast'
 
 const TaskDetailDrawer = defineAsyncComponent(() => import('./TaskDetailDrawer.vue'))
 const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue'))
+const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
 
 const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
   'inbox',
@@ -27,12 +28,22 @@ const { dismissToast } = useToast()
 
 const mobileSidebarOpen = ref(false)
 const shortcutsOpen = ref(false)
+const microsoftImportOpen = ref(false)
 const shortcutsEnabled = useStorage('ylf-todo-shortcuts-enabled', true)
 const keyboardTaskId = ref<string | null>(null)
 const listPaneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
 
 // Start loading the local IndexedDB partition immediately instead of waiting for mount.
 void store.switchPartition(uid.value)
+
+let stopExternalGroupSync: (() => void) | null = null
+onMounted(() => {
+  stopExternalGroupSync = store.subscribeExternalGroupChanges()
+})
+onBeforeUnmount(() => {
+  stopExternalGroupSync?.()
+  stopExternalGroupSync = null
+})
 
 watch(uid, async (nextUid, prevUid) => {
   if (nextUid !== prevUid) {
@@ -210,7 +221,10 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 <template>
   <div class="font-ui text-fg bg-bg flex w-full overflow-hidden h-svh">
     <div class="h-full hidden md:block">
-      <AppSidebar @open-shortcuts="shortcutsOpen = true" />
+      <AppSidebar
+        @open-shortcuts="shortcutsOpen = true"
+        @open-microsoft-import="microsoftImportOpen = true"
+      />
     </div>
 
     <Transition name="fade-backdrop">
@@ -229,6 +243,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         <AppSidebar
           @navigate="mobileSidebarOpen = false"
           @open-shortcuts="mobileSidebarOpen = false; shortcutsOpen = true"
+          @open-microsoft-import="mobileSidebarOpen = false; microsoftImportOpen = true"
         />
       </div>
     </Transition>
@@ -256,6 +271,11 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       v-if="shortcutsOpen"
       v-model:open="shortcutsOpen"
       v-model:shortcuts-enabled="shortcutsEnabled"
+    />
+
+    <MicrosoftImportDialog
+      v-if="microsoftImportOpen"
+      v-model:open="microsoftImportOpen"
     />
   </div>
 </template>

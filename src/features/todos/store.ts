@@ -1,11 +1,14 @@
 import type { PlannedHorizonBucket } from './date-utils'
+import type { GroupStorage } from './group-storage'
 import type { AuthStatus } from '@/features/auth'
 import type {
+  LocalListGroup,
   SyncEngine,
   SyncNotice,
   TaskUpdatePatch,
   TodoChecklistItem,
   TodoExportSnapshot,
+  TodoListGroupRef,
   TodoListValue,
   TodoRecord,
   TodoStatus,
@@ -26,6 +29,7 @@ import {
   TodoApiError,
 } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
+import { createDefaultGroupStorage } from './group-storage'
 import { useToast } from './use-toast'
 
 export type SmartViewKey = 'inbox' | 'important' | 'planned' | 'all' | 'completed'
@@ -49,7 +53,18 @@ export interface TodoListItem {
   id: string
   version: number
   title: string
+  group: TodoListGroupRef | null
+  value: TodoListValue
   updatedAt: string
+}
+
+export interface TodoListGroupView {
+  id: string
+  name: string
+  order: number
+  isExpanded: boolean
+  lists: TodoListItem[]
+  openTaskCount: number
 }
 
 export interface TodoTaskItem {
@@ -72,6 +87,17 @@ export interface ViewProgress {
   percent: number
 }
 
+export type ImportRecordInput
+  = | { id: string, kind: 'list', value: TodoListValue }
+    | { id: string, kind: 'task', value: TodoTaskValue }
+
+export interface ImportCommitResult {
+  importedLists: number
+  importedTasks: number
+  skipped: number
+  aborted: boolean
+}
+
 export const GUEST_PARTITION = 'guest'
 
 export const STATUS_LABELS: Record<TodoStatus, string> = {
@@ -84,10 +110,26 @@ export const STATUS_LABELS: Record<TodoStatus, string> = {
 
 export interface CreateTodoStoreDeps {
   storage?: TodoStorage
+  groupStorage?: GroupStorage
   syncEngine?: SyncEngine
   getAuthSnapshot?: () => { status: AuthStatus, uid: string | null, sessionId?: string | null }
   markReauthRequired?: (uid?: string, expectedSessionId?: string) => void
   isOnline?: () => boolean
+}
+
+export function normalizeListGroup(raw: unknown): TodoListGroupRef | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw))
+    return null
+  const record = raw as { id?: unknown, name?: unknown }
+  if (typeof record.id !== 'string' || typeof record.name !== 'string')
+    return null
+  const id = record.id.trim()
+  const name = record.name.trim()
+  const idLen = [...id].length
+  const nameLen = [...name].length
+  if (idLen < 1 || idLen > 128 || nameLen < 1 || nameLen > 512)
+    return null
+  return { id, name }
 }
 
 function compareAsc(a: string, b: string): number {
@@ -138,6 +180,7 @@ function getSearchableNoteText(taskValue: TodoTaskValue): string {
 export const useTodoStore = defineStore('todo', () => {
   let deps: CreateTodoStoreDeps = {}
   let storage = createDefaultStorage()
+  let groupStorage = createDefaultGroupStorage()
   let engine = createDefaultSyncEngine(storage)
   let inFlightSync: Promise<SyncOutcome> | null = null
   let partitionEpoch = 0
@@ -146,6 +189,7 @@ export const useTodoStore = defineStore('todo', () => {
 
   const activeUid = ref<string>(GUEST_PARTITION)
   const recordsMap = shallowRef<Map<string, TodoRecord>>(new Map())
+  const localGroups = ref<LocalListGroup[]>([])
   const pendingCount = ref(0)
   const lastSyncedAt = ref<number | null>(null)
   const syncing = ref(false)
@@ -166,8 +210,8 @@ export const useTodoStore = defineStore('todo', () => {
       : sharedTokenManager.getSnapshot()
   }
 
-  function isLocalOnlyMode() {
-    return activeUid.value === GUEST_PARTITION
+  function isLocalOnlyMode(uid = activeUid.value) {
+    return uid === GUEST_PARTITION
   }
 
   function canSyncRemotely() {
@@ -179,6 +223,8 @@ export const useTodoStore = defineStore('todo', () => {
     deps = custom
     if (custom.storage)
       storage = custom.storage
+    if (custom.groupStorage)
+      groupStorage = custom.groupStorage
     engine = custom.syncEngine ?? createDefaultSyncEngine(storage)
   }
 
@@ -203,6 +249,8 @@ export const useTodoStore = defineStore('todo', () => {
       id: record.id,
       version: record.version,
       title: value.title,
+      group: normalizeListGroup(value.group),
+      value,
       updatedAt: record.updatedAt,
     }
   }
@@ -216,6 +264,8 @@ export const useTodoStore = defineStore('todo', () => {
           id: record.id,
           version: record.version,
           title: value.title,
+          group: normalizeListGroup(value.group),
+          value,
           updatedAt: record.updatedAt,
         })
       }
@@ -279,6 +329,41 @@ export const useTodoStore = defineStore('todo', () => {
       counts.set(task.value.listId, (counts.get(task.value.listId) ?? 0) + 1)
     }
     return counts
+  })
+
+  const listGroups = computed<TodoListGroupView[]>(() => {
+    const groupedLists = new Map<string, TodoListItem[]>()
+    for (const list of lists.value) {
+      if (!list.group)
+        continue
+      const members = groupedLists.get(list.group.id)
+      if (members)
+        members.push(list)
+      else
+        groupedLists.set(list.group.id, [list])
+    }
+
+    return [...localGroups.value]
+      .sort((a, b) => a.order - b.order)
+      .map((group) => {
+        const members = groupedLists.get(group.id) ?? []
+        let openTaskCount = 0
+        for (const list of members)
+          openTaskCount += listTaskCounts.value.get(list.id) ?? 0
+        return {
+          id: group.id,
+          name: group.name,
+          order: group.order,
+          isExpanded: group.isExpanded,
+          lists: members,
+          openTaskCount,
+        }
+      })
+  })
+
+  const ungroupedLists = computed<TodoListItem[]>(() => {
+    const knownGroupIds = new Set(localGroups.value.map(group => group.id))
+    return lists.value.filter(list => !list.group || !knownGroupIds.has(list.group.id))
   })
 
   const filteredTasks = computed(() => {
@@ -451,6 +536,94 @@ export const useTodoStore = defineStore('todo', () => {
     notices.value = notices.value.filter(item => item.id !== id)
   }
 
+  function resolveGroupMembersFromRecords(records: Iterable<TodoRecord>): Map<string, { name: string, updatedAt: string, listId: string }> {
+    const observed = new Map<string, { name: string, updatedAt: string, listId: string }>()
+    for (const record of records) {
+      if (record.kind !== 'list' || record.deletedAt !== null || !record.value)
+        continue
+      const group = normalizeListGroup((record.value as TodoListValue).group)
+      if (!group)
+        continue
+
+      const existing = observed.get(group.id)
+      if (!existing
+        || record.updatedAt > existing.updatedAt
+        || (record.updatedAt === existing.updatedAt && record.id < existing.listId)) {
+        observed.set(group.id, {
+          name: group.name,
+          updatedAt: record.updatedAt,
+          listId: record.id,
+        })
+      }
+    }
+    return observed
+  }
+
+  function reconcileGroupsFromLists(options: { authoritative: boolean, uid?: string, epoch?: number }) {
+    const targetUid = options.uid ?? activeUid.value
+    if (options.epoch !== undefined && (partitionEpoch !== options.epoch || activeUid.value !== targetUid))
+      return
+
+    const observed = resolveGroupMembersFromRecords(recordsMap.value.values())
+    const isRemoteUid = !isLocalOnlyMode(targetUid)
+    const canPrune = options.authoritative && isRemoteUid && pendingCount.value === 0
+
+    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
+      const next: LocalListGroup[] = []
+      const seen = new Set<string>()
+
+      for (const existing of current) {
+        const remote = observed.get(existing.id)
+        if (remote) {
+          seen.add(existing.id)
+          next.push({
+            ...existing,
+            name: remote.name,
+            synced: existing.synced || (options.authoritative && isRemoteUid),
+          })
+        }
+        else if (!canPrune || existing.synced !== true) {
+          seen.add(existing.id)
+          next.push(existing)
+        }
+      }
+
+      const added = [
+        ...observed.entries(),
+      ]
+        .filter(([id]) => !seen.has(id))
+        .sort((a, b) => a[1].name.localeCompare(b[1].name, 'zh-CN') || a[0].localeCompare(b[0]))
+
+      for (const [id, info] of added) {
+        next.push({
+          id,
+          name: info.name,
+          order: next.length,
+          isExpanded: true,
+          ...(options.authoritative && isRemoteUid
+            ? { synced: true }
+            : {}),
+        })
+      }
+
+      return next.map((group, index) => ({
+        ...group,
+        order: index,
+      }))
+    })
+  }
+
+  function subscribeExternalGroupChanges(): () => void {
+    if (!groupStorage.subscribe)
+      return () => {}
+    return groupStorage.subscribe((uid) => {
+      if (uid !== activeUid.value)
+        return
+      localGroups.value = groupStorage.loadGroups(uid)
+      reconcileGroupsFromLists({ authoritative: false, uid, epoch: partitionEpoch })
+    })
+  }
+
   async function refreshFromStorage(expectedEpoch = partitionEpoch, expectedUid = activeUid.value) {
     const loaded = await engine.loadPartition(expectedUid)
     if (partitionEpoch !== expectedEpoch || activeUid.value !== expectedUid)
@@ -458,6 +631,7 @@ export const useTodoStore = defineStore('todo', () => {
     recordsMap.value = new Map(loaded.records.map(record => [record.id, record]))
     pendingCount.value = loaded.mutations.length
     lastSyncedAt.value = loaded.meta.lastSyncedAt
+    reconcileGroupsFromLists({ authoritative: false, uid: expectedUid, epoch: expectedEpoch })
   }
 
   async function switchPartition(uid: string | null) {
@@ -471,6 +645,7 @@ export const useTodoStore = defineStore('todo', () => {
     initialized.value = false
     activeUid.value = nextUid
     recordsMap.value = new Map()
+    localGroups.value = groupStorage.loadGroups(nextUid)
     pendingCount.value = 0
     lastSyncedAt.value = null
     selectedTaskId.value = null
@@ -579,6 +754,7 @@ export const useTodoStore = defineStore('todo', () => {
           needsFollowUpSync = true
           return 'pending'
         }
+        reconcileGroupsFromLists({ authoritative: true, uid: targetUid, epoch: targetEpoch })
         return 'synced'
       }
       catch (error) {
@@ -642,6 +818,24 @@ export const useTodoStore = defineStore('todo', () => {
     return run
   }
 
+  function withActiveTask<T>(
+    persisted: TodoRecord | null,
+    fn: (task: TodoTaskValue) => T | undefined,
+  ): T | undefined {
+    if (!persisted || persisted.kind !== 'task' || persisted.deletedAt !== null || !persisted.value)
+      return undefined
+    return fn(persisted.value as TodoTaskValue)
+  }
+
+  function withActiveList<T>(
+    persisted: TodoRecord | null,
+    fn: (list: TodoListValue) => T | undefined,
+  ): T | undefined {
+    if (!persisted || persisted.kind !== 'list' || persisted.deletedAt !== null || !persisted.value)
+      return undefined
+    return fn(persisted.value as TodoListValue)
+  }
+
   async function commitMutation(
     id: string,
     kind: 'list' | 'task',
@@ -649,13 +843,39 @@ export const useTodoStore = defineStore('todo', () => {
     value: TodoListValue | TodoTaskValue | null,
     targetUid = activeUid.value,
     targetEpoch = partitionEpoch,
+    buildValue?: (persisted: TodoRecord | null) => TodoListValue | TodoTaskValue | null | undefined,
+    options?: { removeGroup?: boolean },
   ): Promise<boolean> {
     const localOnly = targetUid === GUEST_PARTITION
-    const { record } = await engine.enqueueMutation(
-      targetUid,
-      { id, kind, expectedVersion, value },
-      { localOnly },
-    )
+    const removeGroupFlag = options?.removeGroup === true
+      ? { removeGroup: true }
+      : {}
+    const res = buildValue
+      ? await engine.enqueueMutation(
+          targetUid,
+          {
+            id,
+            kind,
+            expectedVersion,
+            buildValue,
+            ...removeGroupFlag,
+          },
+          { localOnly },
+        )
+      : await engine.enqueueMutation(
+          targetUid,
+          {
+            id,
+            kind,
+            expectedVersion,
+            value,
+            ...removeGroupFlag,
+          },
+          { localOnly },
+        )
+    if (res.skipped)
+      return false
+    const { record } = res
     if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
       return false
     if (kind === 'task') {
@@ -667,6 +887,8 @@ export const useTodoStore = defineStore('todo', () => {
     recordsMap.value = next
     if (!localOnly)
       pendingCount.value += 1
+    if (kind === 'list')
+      reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
     if (canSyncRemotely())
       void syncNow()
     return true
@@ -724,8 +946,15 @@ export const useTodoStore = defineStore('todo', () => {
       if (patch.title !== undefined && !patch.title.trim())
         return false
 
-      const nextValue = buildUpdatedTaskValue(current.value, patch)
-      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, task => buildUpdatedTaskValue(task, patch)),
+      )
     })
     return Boolean(committed)
   }
@@ -735,9 +964,21 @@ export const useTodoStore = defineStore('todo', () => {
       const current = getTaskById(taskId)
       if (!current || current.value.status === 'completed')
         return null
-      const previousStatus = current.value.status
-      const nextValue = buildUpdatedTaskValue(current.value, { status: 'completed' })
-      const committed = await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      let previousStatus: TodoStatus = current.value.status
+      const committed = await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          if (task.status === 'completed')
+            return undefined
+          previousStatus = task.status
+          return buildUpdatedTaskValue(task, { status: 'completed' })
+        }),
+      )
       if (!committed)
         return null
       return {
@@ -755,8 +996,19 @@ export const useTodoStore = defineStore('todo', () => {
       const current = getTaskById(taskId)
       if (!current || current.value.status !== 'completed')
         return false
-      const nextValue = buildUpdatedTaskValue(current.value, { status: previousStatus })
-      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          if (task.status !== 'completed')
+            return undefined
+          return buildUpdatedTaskValue(task, { status: previousStatus })
+        }),
+      )
     })
     return Boolean(committed)
   }
@@ -766,11 +1018,20 @@ export const useTodoStore = defineStore('todo', () => {
       const current = getTaskById(taskId)
       if (!current)
         return false
-      const nextStatus: TodoStatus = current.value.status === 'completed'
-        ? 'notStarted'
-        : 'completed'
-      const nextValue = buildUpdatedTaskValue(current.value, { status: nextStatus })
-      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          const nextStatus: TodoStatus = task.status === 'completed'
+            ? 'notStarted'
+            : 'completed'
+          return buildUpdatedTaskValue(task, { status: nextStatus })
+        }),
+      )
     })
     return Boolean(committed)
   }
@@ -780,12 +1041,19 @@ export const useTodoStore = defineStore('todo', () => {
       const current = getTaskById(taskId)
       if (!current)
         return false
-      const nextValue = buildUpdatedTaskValue(current.value, {
-        importance: current.value.importance === 'high'
-          ? 'normal'
-          : 'high',
-      })
-      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, task => buildUpdatedTaskValue(task, {
+          importance: task.importance === 'high'
+            ? 'normal'
+            : 'high',
+        })),
+      )
     })
     return Boolean(committed)
   }
@@ -798,16 +1066,25 @@ export const useTodoStore = defineStore('todo', () => {
       const current = getTaskById(taskId)
       if (!current)
         return false
-      const items: TodoChecklistItem[] = [
-        ...(current.value.checklistItems ?? []),
-        {
-          id: crypto.randomUUID(),
-          displayName: trimmed,
-          isChecked: false,
-        },
-      ]
-      const nextValue = buildUpdatedTaskValue(current.value, { checklistItems: items })
-      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          const items: TodoChecklistItem[] = [
+            ...(task.checklistItems ?? []),
+            {
+              id: crypto.randomUUID(),
+              displayName: trimmed,
+              isChecked: false,
+            },
+          ]
+          return buildUpdatedTaskValue(task, { checklistItems: items })
+        }),
+      )
     })
     return Boolean(committed)
   }
@@ -840,16 +1117,28 @@ export const useTodoStore = defineStore('todo', () => {
       const list = current?.value.checklistItems
       if (!current || !list)
         return false
-      const index = resolveChecklistIndex(list, selector)
-      if (index === -1)
-        return false
-      const items = list.map((item, idx) =>
-        idx === index
-          ? { ...item, isChecked: !item.isChecked }
-          : item,
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          const persistedList = task.checklistItems
+          if (!persistedList)
+            return undefined
+          const index = resolveChecklistIndex(persistedList, selector)
+          if (index === -1)
+            return undefined
+          const items = persistedList.map((item, idx) =>
+            idx === index
+              ? { ...item, isChecked: !item.isChecked }
+              : item,
+          )
+          return buildUpdatedTaskValue(task, { checklistItems: items })
+        }),
       )
-      const nextValue = buildUpdatedTaskValue(current.value, { checklistItems: items })
-      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
     })
     return Boolean(committed)
   }
@@ -860,12 +1149,24 @@ export const useTodoStore = defineStore('todo', () => {
       const list = current?.value.checklistItems
       if (!current || !list)
         return false
-      const index = resolveChecklistIndex(list, selector)
-      if (index === -1)
-        return false
-      const items = list.filter((_, idx) => idx !== index)
-      const nextValue = buildUpdatedTaskValue(current.value, { checklistItems: items })
-      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          const persistedList = task.checklistItems
+          if (!persistedList)
+            return undefined
+          const index = resolveChecklistIndex(persistedList, selector)
+          if (index === -1)
+            return undefined
+          const items = persistedList.filter((_, idx) => idx !== index)
+          return buildUpdatedTaskValue(task, { checklistItems: items })
+        }),
+      )
     })
     return Boolean(committed)
   }
@@ -877,30 +1178,254 @@ export const useTodoStore = defineStore('todo', () => {
         return false
       if (selectedTaskId.value === taskId)
         selectedTaskId.value = null
-      return await commitMutation(current.id, 'task', current.version, null, targetUid, targetEpoch)
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        (persisted) => {
+          if (!persisted || persisted.kind !== 'task' || persisted.deletedAt !== null)
+            return undefined
+          return null
+        },
+      )
     })
     return Boolean(committed)
   }
 
-  async function createList(title: string) {
+  function ensureGroupExpanded(uid: string, groupId: string) {
+    let changed = false
+    const updated = groupStorage.updateGroups(uid, current =>
+      current.map((group) => {
+        if (group.id === groupId && !group.isExpanded) {
+          changed = true
+          return { ...group, isExpanded: true }
+        }
+        return group
+      }))
+    if (changed && activeUid.value === uid)
+      localGroups.value = updated
+  }
+
+  async function createList(title: string, groupId?: string | null) {
     const trimmed = title.trim()
     if (!trimmed)
       return
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const targetGroup = groupId
+      ? localGroups.value.find(group => group.id === groupId) ?? null
+      : null
+    if (groupId && !targetGroup)
+      return
+
     const id = crypto.randomUUID()
-    await commitMutation(id, 'list', 0, { title: trimmed })
+    const value: TodoListValue = targetGroup
+      ? {
+          title: trimmed,
+          group: { id: targetGroup.id, name: targetGroup.name },
+        }
+      : { title: trimmed }
+    const committed = await commitMutation(id, 'list', 0, value, targetUid, targetEpoch)
+    if (!committed)
+      return
+    if (targetGroup)
+      ensureGroupExpanded(targetUid, targetGroup.id)
     activeNav.value = { type: 'list', listId: id }
   }
 
-  async function renameList(listId: string, title: string) {
-    const trimmed = title.trim()
-    if (!trimmed)
-      return
-    await serializeRecordOp(listId, async (targetUid, targetEpoch) => {
+  async function updateList(
+    listId: string,
+    patch: { title?: string, groupId?: string | null },
+  ): Promise<boolean> {
+    const trimmedTitle = patch.title !== undefined
+      ? patch.title.trim()
+      : undefined
+    if (trimmedTitle !== undefined && !trimmedTitle)
+      return false
+
+    const committed = await serializeRecordOp(listId, async (targetUid, targetEpoch) => {
       const current = getListById(listId)
       if (!current)
-        return
-      await commitMutation(current.id, 'list', current.version, { title: trimmed }, targetUid, targetEpoch)
+        return false
+
+      const targetGroup = typeof patch.groupId === 'string'
+        ? localGroups.value.find(group => group.id === patch.groupId) ?? null
+        : null
+      if (typeof patch.groupId === 'string' && !targetGroup)
+        return false
+
+      const ok = await commitMutation(
+        current.id,
+        'list',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveList(persisted, (list) => {
+          const nextValue: TodoListValue = { ...list }
+          if (trimmedTitle !== undefined)
+            nextValue.title = trimmedTitle
+          if (patch.groupId !== undefined) {
+            if (patch.groupId === null)
+              delete nextValue.group
+            else if (targetGroup)
+              nextValue.group = { id: targetGroup.id, name: targetGroup.name }
+          }
+          return nextValue
+        }),
+        patch.groupId === null
+          ? { removeGroup: true }
+          : undefined,
+      )
+      if (ok && targetGroup)
+        ensureGroupExpanded(targetUid, targetGroup.id)
+      return ok
     })
+    return Boolean(committed)
+  }
+
+  async function renameList(listId: string, title: string): Promise<boolean> {
+    return await updateList(listId, { title })
+  }
+
+  async function assignListToGroup(listId: string, groupId: string | null): Promise<boolean> {
+    return await updateList(listId, { groupId })
+  }
+
+  function createGroup(name: string): LocalListGroup | null {
+    const trimmed = name.trim()
+    const nameLen = [...trimmed].length
+    if (nameLen < 1 || nameLen > 512)
+      return null
+
+    const targetUid = activeUid.value
+    const id = crypto.randomUUID()
+    let created: LocalListGroup | null = null
+    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
+      const item: LocalListGroup = {
+        id,
+        name: trimmed,
+        order: current.length,
+        isExpanded: true,
+      }
+      created = item
+      return [...current, item]
+    })
+    return created
+  }
+
+  async function renameGroup(groupId: string, name: string): Promise<boolean> {
+    const trimmed = name.trim()
+    const nameLen = [...trimmed].length
+    if (nameLen < 1 || nameLen > 512)
+      return false
+
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    if (!localGroups.value.some(group => group.id === groupId))
+      return false
+
+    localGroups.value = groupStorage.updateGroups(targetUid, current =>
+      current.map(group =>
+        group.id === groupId
+          ? { ...group, name: trimmed }
+          : group,
+      ))
+
+    const memberIds = lists.value
+      .filter(list => list.group?.id === groupId)
+      .map(list => list.id)
+
+    for (const listId of memberIds) {
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+        return false
+      await serializeRecordOp(listId, async (opUid, opEpoch) => {
+        if (opEpoch !== targetEpoch || opUid !== targetUid)
+          return false
+        const current = getListById(listId)
+        if (!current || current.group?.id !== groupId)
+          return false
+        return await commitMutation(
+          current.id,
+          'list',
+          current.version,
+          null,
+          opUid,
+          opEpoch,
+          persisted => withActiveList(persisted, (list) => {
+            const persistedGroup = normalizeListGroup(list.group)
+            if (persistedGroup?.id !== groupId)
+              return undefined
+            return {
+              ...list,
+              group: { id: groupId, name: trimmed },
+            }
+          }),
+        )
+      })
+    }
+
+    return partitionEpoch === targetEpoch && activeUid.value === targetUid
+  }
+
+  async function ungroupLists(groupId: string): Promise<boolean> {
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const memberIds = lists.value
+      .filter(list => list.group?.id === groupId)
+      .map(list => list.id)
+
+    for (const listId of memberIds) {
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+        return false
+      await serializeRecordOp(listId, async (opUid, opEpoch) => {
+        if (opEpoch !== targetEpoch || opUid !== targetUid)
+          return false
+        const current = getListById(listId)
+        if (!current || current.group?.id !== groupId)
+          return false
+        return await commitMutation(
+          current.id,
+          'list',
+          current.version,
+          null,
+          opUid,
+          opEpoch,
+          persisted => withActiveList(persisted, (list) => {
+            const persistedGroup = normalizeListGroup(list.group)
+            if (persistedGroup?.id !== groupId)
+              return undefined
+            const nextValue: TodoListValue = { ...list }
+            delete nextValue.group
+            return nextValue
+          }),
+          { removeGroup: true },
+        )
+      })
+    }
+
+    if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+      return false
+
+    const stillHasMembers = lists.value.some(list => list.group?.id === groupId)
+    if (!stillHasMembers) {
+      localGroups.value = groupStorage.updateGroups(targetUid, current =>
+        current.filter(group => group.id !== groupId))
+    }
+    return true
+  }
+
+  function toggleGroupExpanded(groupId: string) {
+    const targetUid = activeUid.value
+    localGroups.value = groupStorage.updateGroups(targetUid, current =>
+      current.map(group =>
+        group.id === groupId
+          ? { ...group, isExpanded: !group.isExpanded }
+          : group,
+      ))
   }
 
   async function deleteList(listId: string) {
@@ -915,13 +1440,122 @@ export const useTodoStore = defineStore('todo', () => {
       }
       if (activeNav.value.type === 'list' && activeNav.value.listId === listId)
         activeNav.value = { type: 'smart', key: 'inbox' }
-      await commitMutation(current.id, 'list', current.version, null, targetUid, targetEpoch)
+      await commitMutation(
+        current.id,
+        'list',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        (persisted) => {
+          if (!persisted || persisted.kind !== 'list' || persisted.deletedAt !== null)
+            return undefined
+          return null
+        },
+      )
     })
   }
 
   async function exportJson(): Promise<TodoExportSnapshot> {
     const auth = getAuth()
     return engine.exportSnapshot(activeUid.value, canSyncRemotely(), auth.sessionId ?? undefined)
+  }
+
+  function getAllRecords(): TodoRecord[] {
+    return [
+      ...recordsMap.value.values(),
+    ]
+  }
+
+  async function importRecords(
+    items: ImportRecordInput[],
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<ImportCommitResult> {
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const localOnly = targetUid === GUEST_PARTITION
+    const nextRecords = new Map(recordsMap.value)
+
+    let importedLists = 0
+    let importedTasks = 0
+    let skipped = 0
+
+    for (let i = 0; i < items.length; i++) {
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid) {
+        return {
+          importedLists,
+          importedTasks,
+          skipped,
+          aborted: true,
+        }
+      }
+
+      const item = items[i]
+      const normalizedId = item.id.toLowerCase()
+      if (nextRecords.has(normalizedId)) {
+        skipped += 1
+        onProgress?.(i + 1, items.length)
+        continue
+      }
+
+      const { record } = await engine.enqueueMutation(
+        targetUid,
+        {
+          id: normalizedId,
+          kind: item.kind,
+          expectedVersion: 0,
+          value: item.value,
+        },
+        { localOnly },
+      )
+
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid) {
+        return {
+          importedLists,
+          importedTasks,
+          skipped,
+          aborted: true,
+        }
+      }
+
+      nextRecords.set(record.id, record)
+      if (item.kind === 'list')
+        importedLists += 1
+      else
+        importedTasks += 1
+
+      onProgress?.(i + 1, items.length)
+
+      if ((i + 1) % 20 === 0 && i + 1 < items.length)
+        await new Promise(resolve => setTimeout(resolve, 0))
+    }
+
+    if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid) {
+      return {
+        importedLists,
+        importedTasks,
+        skipped,
+        aborted: true,
+      }
+    }
+
+    const totalImported = importedLists + importedTasks
+    if (totalImported > 0) {
+      recordsMap.value = nextRecords
+      if (!localOnly)
+        pendingCount.value += totalImported
+      if (importedLists > 0)
+        reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
+      if (canSyncRemotely())
+        void syncNow()
+    }
+
+    return {
+      importedLists,
+      importedTasks,
+      skipped,
+      aborted: false,
+    }
   }
 
   return {
@@ -940,6 +1574,8 @@ export const useTodoStore = defineStore('todo', () => {
     searchQuery,
     notices,
     lists,
+    listGroups,
+    ungroupedLists,
     tasks,
     listTitleMap,
     smartCounts,
@@ -952,6 +1588,7 @@ export const useTodoStore = defineStore('todo', () => {
     currentHeading,
     configureDeps,
     refreshFromStorage,
+    subscribeExternalGroupChanges,
     switchPartition,
     retryLoadPartition,
     syncNow,
@@ -966,9 +1603,17 @@ export const useTodoStore = defineStore('todo', () => {
     removeChecklistItem,
     deleteTask,
     createList,
+    updateList,
     renameList,
+    assignListToGroup,
+    createGroup,
+    renameGroup,
+    ungroupLists,
+    toggleGroupExpanded,
     deleteList,
     exportJson,
+    getAllRecords,
+    importRecords,
     refreshTodayKey,
     dismissNotice,
   }

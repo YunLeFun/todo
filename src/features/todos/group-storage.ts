@@ -1,0 +1,185 @@
+import type { LocalListGroup } from '@/features/sync'
+
+const GROUP_STORAGE_PREFIX = 'yunlefun-todo:groups:'
+
+export interface GroupStorage {
+  loadGroups: (uid: string) => LocalListGroup[]
+  saveGroups: (uid: string, groups: LocalListGroup[]) => void
+  updateGroups: (uid: string, updater: (current: LocalListGroup[]) => LocalListGroup[]) => LocalListGroup[]
+  subscribe?: (listener: (uid: string) => void) => () => void
+}
+
+function isValidCodePointLength(value: string, min: number, max: number): boolean {
+  const len = [...value].length
+  return len >= min && len <= max
+}
+
+export function normalizeLocalGroups(raw: unknown): LocalListGroup[] {
+  if (!Array.isArray(raw))
+    return []
+
+  const seen = new Set<string>()
+  const normalized: LocalListGroup[] = []
+
+  for (let index = 0; index < raw.length; index++) {
+    const item = raw[index] as Partial<LocalListGroup> | null | undefined
+    if (!item || typeof item !== 'object')
+      continue
+    if (typeof item.id !== 'string' || typeof item.name !== 'string')
+      continue
+
+    const id = item.id.trim()
+    const name = item.name.trim()
+    if (!isValidCodePointLength(id, 1, 128) || !isValidCodePointLength(name, 1, 512))
+      continue
+    if (seen.has(id))
+      continue
+    seen.add(id)
+
+    normalized.push({
+      id,
+      name,
+      order: typeof item.order === 'number' && Number.isFinite(item.order)
+        ? item.order
+        : index,
+      isExpanded: typeof item.isExpanded === 'boolean'
+        ? item.isExpanded
+        : true,
+      ...(item.synced === true
+        ? { synced: true }
+        : {}),
+    })
+  }
+
+  return normalized
+    .sort((a, b) => a.order - b.order)
+    .map((group, index) => ({
+      ...group,
+      order: index,
+    }))
+}
+
+function cloneGroups(groups: LocalListGroup[]): LocalListGroup[] {
+  return groups.map(group => ({ ...group }))
+}
+
+/**
+ * Create a per-UID localStorage-backed GroupStorage with safe in-memory fallback.
+ */
+export function createLocalGroupStorage(): GroupStorage {
+  const memoryFallback = new Map<string, LocalListGroup[]>()
+
+  function storageKey(uid: string): string {
+    return `${GROUP_STORAGE_PREFIX}${uid}`
+  }
+
+  function loadGroups(uid: string): LocalListGroup[] {
+    try {
+      const raw = window.localStorage.getItem(storageKey(uid))
+      if (!raw) {
+        const fallback = memoryFallback.get(uid)
+        return fallback
+          ? cloneGroups(fallback)
+          : []
+      }
+      const parsed = JSON.parse(raw) as unknown
+      const normalized = normalizeLocalGroups(parsed)
+      memoryFallback.set(uid, cloneGroups(normalized))
+      return normalized
+    }
+    catch {
+      const fallback = memoryFallback.get(uid)
+      return fallback
+        ? cloneGroups(fallback)
+        : []
+    }
+  }
+
+  function saveGroups(uid: string, groups: LocalListGroup[]) {
+    const normalized = normalizeLocalGroups(groups)
+    memoryFallback.set(uid, cloneGroups(normalized))
+    try {
+      window.localStorage.setItem(storageKey(uid), JSON.stringify(normalized))
+    }
+    catch {
+      // Ignore quota or private-browsing storage errors; in-memory fallback stays active.
+    }
+  }
+
+  function updateGroups(
+    uid: string,
+    updater: (current: LocalListGroup[]) => LocalListGroup[],
+  ): LocalListGroup[] {
+    const current = loadGroups(uid)
+    const next = normalizeLocalGroups(updater(cloneGroups(current)))
+    saveGroups(uid, next)
+    return cloneGroups(next)
+  }
+
+  function subscribe(listener: (uid: string) => void): () => void {
+    if (typeof window === 'undefined')
+      return () => {}
+
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea !== window.localStorage || !event.key)
+        return
+      if (!event.key.startsWith(GROUP_STORAGE_PREFIX))
+        return
+      const uid = event.key.slice(GROUP_STORAGE_PREFIX.length)
+      if (uid)
+        listener(uid)
+    }
+
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+    }
+  }
+
+  return {
+    loadGroups,
+    saveGroups,
+    updateGroups,
+    subscribe,
+  }
+}
+
+/**
+ * Create an in-memory GroupStorage for unit tests or SSR environments.
+ */
+export function createMemoryGroupStorage(): GroupStorage {
+  const byUid = new Map<string, LocalListGroup[]>()
+
+  function loadGroups(uid: string): LocalListGroup[] {
+    return cloneGroups(byUid.get(uid) ?? [])
+  }
+
+  function saveGroups(uid: string, groups: LocalListGroup[]) {
+    byUid.set(uid, normalizeLocalGroups(groups))
+  }
+
+  function updateGroups(
+    uid: string,
+    updater: (current: LocalListGroup[]) => LocalListGroup[],
+  ): LocalListGroup[] {
+    const current = loadGroups(uid)
+    const next = normalizeLocalGroups(updater(cloneGroups(current)))
+    saveGroups(uid, next)
+    return cloneGroups(next)
+  }
+
+  return {
+    loadGroups,
+    saveGroups,
+    updateGroups,
+  }
+}
+
+/**
+ * Resolve localStorage-backed GroupStorage in browsers with an in-memory fallback.
+ */
+export function createDefaultGroupStorage(): GroupStorage {
+  if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined')
+    return createLocalGroupStorage()
+  return createMemoryGroupStorage()
+}
