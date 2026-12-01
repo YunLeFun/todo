@@ -47,7 +47,7 @@
       ]
     },
     {
-      "source": "/auth/callback",
+      "source": "/auth/callback*",
       "headers": [
         {
           "key": "Cache-Control",
