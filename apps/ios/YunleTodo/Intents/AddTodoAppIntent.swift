@@ -6,7 +6,7 @@ import WidgetKit
 
 struct AddTodoIntent: AppIntent {
     static let title: LocalizedStringResource = "添加待办"
-    static let description = IntentDescription("快速将一条待办保存到云乐坊待办。")
+    static let description = IntentDescription("快速将一条待办保存到云待办。")
     static let openAppWhenRun: Bool = false
 
     @Parameter(title: "标题", requestValueDialog: "想记下什么待办？")
@@ -36,7 +36,7 @@ struct AddTodoIntent: AppIntent {
         }
 
         guard let uid = TodoConfig.readSharedActiveUidStrict() else {
-            return .result(dialog: "账号状态暂未就绪，请先打开云乐坊待办确认登录状态。")
+            return .result(dialog: "账号状态暂未就绪，请先打开云待办确认登录状态。")
         }
         let localOnly = (uid == TodoConfig.localUid)
         let today = Date()

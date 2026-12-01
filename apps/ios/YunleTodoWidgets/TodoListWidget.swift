@@ -10,7 +10,7 @@ struct TodoListWidget: Widget {
             TodoListWidgetView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
         }
-        .configurationDisplayName("云乐坊待办")
+        .configurationDisplayName("云待办")
         .description("随时查看并勾选今日与待办清单任务。")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }

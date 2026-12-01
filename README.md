@@ -1,6 +1,6 @@
-# 云乐坊待办 · todo.yunle.fun
+# 云待办 · todo.yunle.fun
 
-离线优先的云乐坊待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios`），与云生 iOS、Augma macOS 共用同一套 `/v1/todos` 同步协议与 Better Auth OAuth2 PKCE 授权底座。
+离线优先的云待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios`），与云生 iOS、Augma macOS 共用同一套 `/v1/todos` 同步协议与 Better Auth OAuth2 PKCE 授权底座。
 
 ## 仓库结构
 

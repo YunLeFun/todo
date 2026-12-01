@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name">云乐坊待办</string>
+    <string name="app_name">云待办</string>
     <string name="quick_add_label">添加待办</string>
     <string name="shortcut_quick_add_short">添加待办</string>
     <string name="shortcut_quick_add_long">快速记录一条待办</string>

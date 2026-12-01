@@ -196,7 +196,7 @@ struct ListsOverviewView: View {
         }
         .listStyle(.insetGrouped)
         .searchable(text: $searchText, prompt: "搜索待办、备注或子步骤")
-        .navigationTitle("云乐坊待办")
+        .navigationTitle("云待办")
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
                 Button {

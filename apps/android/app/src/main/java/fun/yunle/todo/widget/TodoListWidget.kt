@@ -126,7 +126,7 @@ private fun TodoListWidgetContent(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "云乐坊待办",
+                    text = "云待办",
                     style = TextStyle(
                         color = GlanceTheme.colors.onSurface,
                         fontSize = 15.sp,

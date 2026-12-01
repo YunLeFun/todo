@@ -35,8 +35,8 @@ export default defineConfig({
         'theme-init.js',
       ],
       manifest: {
-        name: '云乐坊待办',
-        short_name: '云乐坊待办',
+        name: '云待办',
+        short_name: '云待办',
         description: '简洁、离线优先的跨端待办工作台',
         theme_color: '#2563eb',
         background_color: '#f8fafc',

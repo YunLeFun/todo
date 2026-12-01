@@ -17,7 +17,7 @@ final class ShareViewController: UIViewController {
             let loadResult: (lists: [TodoListItem], errorMessage: String?) = if let capturedUid {
                 self.loadAvailableLists(uid: capturedUid)
             } else {
-                ([], "账号状态暂未就绪，请先打开云乐坊待办确认登录状态")
+                ([], "账号状态暂未就绪，请先打开云待办确认登录状态")
             }
 
             let captureView = ShareCaptureView(
@@ -31,7 +31,7 @@ final class ShareViewController: UIViewController {
                 onSave: { [weak self] title, listId, important, addToToday in
                     guard let self else { return "本地数据库暂时不可用" }
                     guard let capturedUid else {
-                        return "账号状态暂未就绪，请先打开云乐坊待办确认登录状态"
+                        return "账号状态暂未就绪，请先打开云待办确认登录状态"
                     }
                     return self.saveSharedTask(
                         title: title,
@@ -286,7 +286,7 @@ private struct ShareCaptureView: View {
                     }
                 }
             }
-            .navigationTitle("存为云乐坊待办")
+            .navigationTitle("存为云待办")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

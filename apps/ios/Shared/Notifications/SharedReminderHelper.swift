@@ -16,7 +16,7 @@ nonisolated enum SharedReminderHelper {
     static func makeRequest(for task: TodoTaskItem, fireDate: Date) -> UNNotificationRequest {
         let cal = TodoDateUtils.gregorianCalendar()
         let content = UNMutableNotificationContent()
-        content.title = "云乐坊待办提醒"
+        content.title = "云待办提醒"
         content.body = task.value.title
         content.sound = .default
         content.userInfo = ["taskId": task.id]

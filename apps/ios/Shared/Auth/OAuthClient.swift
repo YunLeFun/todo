@@ -174,7 +174,7 @@ nonisolated final class OAuthClient: Sendable {
         }
         guard (200 ..< 300).contains(http.statusCode) else {
             if http.statusCode == 403 {
-                throw OAuthTokenError(status: 403, code: "forbidden", message: "当前账号尚未开通云乐坊待办访问权限，请确认账号准入状态")
+                throw OAuthTokenError(status: 403, code: "forbidden", message: "当前账号尚未开通云待办访问权限，请确认账号准入状态")
             }
             throw OAuthTokenError(status: http.statusCode, code: "probe_failed", message: "核对账号主体失败（HTTP \(http.statusCode)）")
         }

@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <title>云乐坊待办</title>
+  <title>云待办</title>
   <defs>
     <clipPath id="todo-fav-clip">
       <rect width="64" height="64" rx="14.5" />

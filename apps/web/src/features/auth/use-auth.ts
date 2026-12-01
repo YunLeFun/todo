@@ -87,7 +87,7 @@ export function useAuth() {
 
     if (!probe.ok) {
       if (probe.status === 403)
-        throw new Error('当前账号尚未开通云乐坊待办访问权限，请确认生产白名单或账号状态')
+        throw new Error('当前账号尚未开通云待办访问权限，请确认生产白名单或账号状态')
       throw new Error(`核对账号主体失败（HTTP ${probe.status}）`)
     }
 

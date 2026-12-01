@@ -11,7 +11,7 @@ struct QuickAddWidget: Widget {
                 .widgetURL(URL(string: "fun.yunle.todo://quick-add"))
         }
         .configurationDisplayName("快速添加待办")
-        .description("一键打开云乐坊待办快速记录。")
+        .description("一键打开云待办快速记录。")
         .supportedFamilies([.systemSmall, .accessoryCircular])
     }
 }

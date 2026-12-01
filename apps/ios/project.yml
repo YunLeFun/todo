@@ -35,7 +35,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Config/App-Info.plist
         CODE_SIGN_ENTITLEMENTS: Config/YunleTodo.entitlements
-        INFOPLIST_KEY_CFBundleDisplayName: 云乐坊待办
+        INFOPLIST_KEY_CFBundleDisplayName: 云待办
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: UIInterfaceOrientationPortrait
@@ -64,7 +64,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Config/Widget-Info.plist
         CODE_SIGN_ENTITLEMENTS: Config/YunleTodoWidgets.entitlements
-        INFOPLIST_KEY_CFBundleDisplayName: 云乐坊待办小组件
+        INFOPLIST_KEY_CFBundleDisplayName: 云待办小组件
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 1
@@ -87,7 +87,7 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Config/Share-Info.plist
         CODE_SIGN_ENTITLEMENTS: Config/YunleTodoShare.entitlements
-        INFOPLIST_KEY_CFBundleDisplayName: 存为云乐坊待办
+        INFOPLIST_KEY_CFBundleDisplayName: 存为云待办
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 1

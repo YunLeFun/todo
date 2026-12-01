@@ -34,7 +34,7 @@ struct TodoRootView: View {
                         }
                         .buttonStyle(.borderedProminent)
                     }
-                    .navigationTitle("云乐坊待办")
+                    .navigationTitle("云待办")
                 }
             } else if horizontalSizeClass == .regular {
                 NavigationSplitView {

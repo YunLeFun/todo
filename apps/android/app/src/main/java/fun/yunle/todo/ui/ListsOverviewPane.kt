@@ -576,7 +576,7 @@ private fun OverviewTopHeader(
         pendingMutationCount > 0 ||
         authSnapshot.status == AuthStatus.REAUTH_REQUIRED
     val titleText = if (authSnapshot.status == AuthStatus.GUEST) {
-        "云乐坊待办"
+        "云待办"
     } else {
         activeUid
     }
