@@ -180,8 +180,13 @@ async function onUngroupedDrop(event: DragEvent) {
   <aside class="border-r border-border bg-surface flex flex-col h-full w-272px select-none">
     <div class="px-4 pb-3 pt-4 flex items-center justify-between">
       <div class="flex gap-2.5 items-center">
-        <span class="rounded-ylf-sm text-fg-onAccent grid h-8.5 w-8.5 place-items-center relative bg-hero shadow-soft-sm">
-          <span class="i-lucide-check text-base font-bold" />
+        <span class="rounded-ylf-sm shrink-0 h-8.5 w-8.5 block relative shadow-soft-sm">
+          <img
+            src="/todo-app-icon.svg"
+            alt=""
+            aria-hidden="true"
+            class="rounded-ylf-sm h-full w-full block"
+          >
           <span
             v-if="isAuthenticated || needsReauth"
             class="rounded-ylf-pill h-2.5 w-2.5 ring-2 ring-surface absolute -bottom-0.5 -right-0.5"
