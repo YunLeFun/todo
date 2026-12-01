@@ -6,6 +6,10 @@ import { formatRelativeTimestamp } from './date-utils'
 import { useTodoStore } from './store'
 import { useToast } from './use-toast'
 
+const emit = defineEmits<{
+  openMicrosoftImport: []
+}>()
+
 const store = useTodoStore()
 const { status, uid, sessionId, isAuthenticated, needsReauth, startLogin, switchAccount, signOut } = useAuth()
 const { showToast } = useToast()
@@ -171,6 +175,16 @@ async function handleSignOut() {
               : ['i-lucide-refresh-cw', store.syncing ? 'animate-spin' : '']"
           />
           <span>{{ !isOnline ? '当前离线，无法同步' : store.syncing ? '正在同步…' : '立即同步云端' }}</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="rounded-ylf-sm text-fg px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
+          @click="closeMenu(); emit('openMicrosoftImport')"
+        >
+          <span class="i-lucide-cloud-download text-base shrink-0" />
+          <span>从微软 To Do 导入</span>
         </button>
 
         <button

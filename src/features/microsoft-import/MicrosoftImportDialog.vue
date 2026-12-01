@@ -1,0 +1,185 @@
+<script setup lang="ts">
+import { useOnline } from '@vueuse/core'
+import {
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogOverlay,
+  DialogPortal,
+  DialogRoot,
+  DialogTitle,
+} from 'reka-ui'
+import { computed, ref } from 'vue'
+import { getMicrosoftImportConfig } from '@/config/env'
+import { useAuth } from '@/features/auth'
+import { useTodoStore } from '@/features/todos/store'
+import { useToast } from '@/features/todos/use-toast'
+import { MS_IMPORT_CALLBACK_PATH, startMicrosoftImportAuth } from './oauth'
+
+const open = defineModel<boolean>('open', { required: true })
+
+const store = useTodoStore()
+const { isAuthenticated, uid } = useAuth()
+const { showToast } = useToast()
+const isOnline = useOnline()
+
+const config = getMicrosoftImportConfig()
+const isConfigured = computed(() => Boolean(config.clientId))
+const callbackUrl = computed(() => {
+  if (typeof window === 'undefined')
+    return MS_IMPORT_CALLBACK_PATH
+  return `${window.location.origin}${MS_IMPORT_CALLBACK_PATH}`
+})
+
+const starting = ref(false)
+const errorMessage = ref<string | null>(null)
+
+async function handleStartAuth() {
+  if (starting.value || !isConfigured.value)
+    return
+  errorMessage.value = null
+  starting.value = true
+  try {
+    await startMicrosoftImportAuth(config, store.activeUid)
+  }
+  catch (error) {
+    errorMessage.value = error instanceof Error
+      ? error.message
+      : '无法启动微软账号授权，请稍后重试。'
+    starting.value = false
+  }
+}
+
+async function copyCallbackUrl() {
+  try {
+    await navigator.clipboard.writeText(callbackUrl.value)
+    showToast({ message: '已复制回调地址', tone: 'success' })
+  }
+  catch {
+    showToast({ message: '复制失败，请手动选中复制', tone: 'warning' })
+  }
+}
+</script>
+
+<template>
+  <DialogRoot v-model:open="open">
+    <DialogPortal>
+      <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
+      <DialogContent
+        class="rounded-ylf-lg p-6 border border-border bg-surface max-w-460px w-[calc(100vw-2rem)] left-1/2 top-1/2 fixed shadow-panel z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+      >
+        <div class="flex gap-3 items-start justify-between">
+          <div class="flex gap-3 items-center">
+            <span class="rounded-ylf text-brand bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
+              <span class="i-lucide-cloud-download text-lg" />
+            </span>
+            <div>
+              <DialogTitle class="text-base text-fg font-semibold font-heading">
+                从微软 To Do 导入
+              </DialogTitle>
+              <DialogDescription class="text-xs text-fg-muted mt-0.5">
+                通过微软官方 OAuth2 只读授权，一键迁移清单与待办
+              </DialogDescription>
+            </div>
+          </div>
+
+          <DialogClose as-child>
+            <button
+              type="button"
+              aria-label="关闭导入弹窗"
+              class="rounded-ylf-xs text-fg-muted grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-bg-soft"
+            >
+              <span class="i-lucide-x text-base" />
+            </button>
+          </DialogClose>
+        </div>
+
+        <div class="mt-4 space-y-3">
+          <div class="rounded-ylf p-3.5 border border-border bg-bg/70 space-y-2">
+            <div class="text-xs text-fg flex gap-2 items-start">
+              <span class="i-lucide-shield-check text-sm text-accent-green-text mt-0.5 shrink-0" />
+              <span>仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code>），不会修改或删除你在微软 To Do 中的任何数据，也不会保存微软登录令牌。</span>
+            </div>
+            <div class="text-xs text-fg flex gap-2 items-start">
+              <span class="i-lucide-layers text-sm text-brand mt-0.5 shrink-0" />
+              <span>自动迁移自定义清单、默认「任务」并入收件箱、重要标记、截止日期、子步骤、备注和关联链接，并自动去重避免重复导入。</span>
+            </div>
+          </div>
+
+          <div
+            class="rounded-ylf-sm text-xs px-3.5 py-2.5 border flex gap-2 items-center"
+            :class="isAuthenticated && uid
+              ? 'border-brand/25 bg-brand-soft/60 text-fg'
+              : 'border-border bg-bg-soft/70 text-fg-muted'"
+          >
+            <span
+              class="text-sm shrink-0"
+              :class="isAuthenticated && uid ? 'i-lucide-cloud text-brand' : 'i-lucide-hard-drive text-fg-muted'"
+            />
+            <span v-if="isAuthenticated && uid">
+              将导入到当前云乐坊账号（<strong class="text-fg font-medium">{{ uid }}</strong>）并自动同步到各端。
+            </span>
+            <span v-else>
+              当前处于本地离线模式，数据将先导入本机浏览器，后续登录云乐坊账号时可继续保留或单独迁移。
+            </span>
+          </div>
+
+          <div
+            v-if="!isConfigured"
+            class="rounded-ylf p-3.5 border border-warning/35 bg-warning-soft/60 space-y-2"
+          >
+            <p class="text-xs text-warning-text font-semibold flex gap-1.5 items-center">
+              <span class="i-lucide-wrench text-sm shrink-0" />
+              尚未配置微软应用客户端 ID（VITE_MS_TODO_CLIENT_ID）
+            </p>
+            <p class="text-xs text-fg-muted leading-relaxed">
+              请在 Microsoft Entra 管理中心注册 SPA 应用、添加 Microsoft Graph 委派权限 <code class="text-[11px] font-mono px-1 rounded bg-surface">Tasks.Read</code>，并配置如下回调地址：
+            </p>
+            <div class="flex gap-1.5 items-center">
+              <code class="rounded-ylf-xs text-[11px] text-fg font-mono px-2.5 py-1.5 border border-border bg-surface flex-1 truncate">
+                {{ callbackUrl }}
+              </code>
+              <button
+                type="button"
+                class="rounded-ylf-xs text-xs text-fg px-2.5 py-1.5 border border-border bg-surface shrink-0 cursor-pointer transition hover:bg-bg-soft"
+                @click="copyCallbackUrl"
+              >
+                复制
+              </button>
+            </div>
+          </div>
+
+          <p
+            v-if="errorMessage"
+            class="rounded-ylf-sm text-xs text-danger-text px-3 py-2 border border-danger/25 bg-danger-soft"
+          >
+            {{ errorMessage }}
+          </p>
+        </div>
+
+        <div class="mt-5 flex gap-2 items-center justify-end">
+          <DialogClose as-child>
+            <button
+              type="button"
+              class="rounded-ylf-sm text-sm text-fg-muted font-medium px-3.5 py-2 border border-border bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft"
+            >
+              取消
+            </button>
+          </DialogClose>
+
+          <button
+            v-if="isConfigured"
+            type="button"
+            :disabled="starting || !isOnline"
+            class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2 bg-brand inline-flex gap-2 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-50 disabled:cursor-not-allowed"
+            @click="handleStartAuth"
+          >
+            <span v-if="starting" class="i-lucide-loader-2 text-base animate-spin" />
+            <span v-else class="i-lucide-arrow-right text-base" />
+            <span>{{ !isOnline ? '当前离线，无法连接微软' : starting ? '正在跳转微软授权…' : '授权并读取微软 To Do' }}</span>
+          </button>
+        </div>
+      </DialogContent>
+    </DialogPortal>
+  </DialogRoot>
+</template>

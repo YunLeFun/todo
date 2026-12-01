@@ -8,6 +8,10 @@
     {
       "source": "/auth/callback",
       "destination": "/index.html"
+    },
+    {
+      "source": "/import/microsoft/callback",
+      "destination": "/index.html"
     }
   ],
   "headers": [
@@ -60,6 +64,23 @@
       ]
     },
     {
+      "source": "/import/microsoft/callback",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "no-referrer"
+        },
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow, noarchive"
+        }
+      ]
+    },
+    {
       "source": "/*",
       "headers": [
         {
@@ -84,7 +105,7 @@
         },
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' https://auth.yunle.fun https://todo-api.yunle.fun; worker-src 'self'; manifest-src 'self'; upgrade-insecure-requests"
+          "value": "default-src 'self'; base-uri 'self'; object-src 'none'; frame-ancestors 'none'; form-action 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' https://auth.yunle.fun https://todo-api.yunle.fun https://login.microsoftonline.com https://graph.microsoft.com; worker-src 'self'; manifest-src 'self'; upgrade-insecure-requests"
         }
       ]
     }

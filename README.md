@@ -22,3 +22,14 @@ pnpm dev
 ```bash
 pnpm check
 ```
+
+## 微软 To Do 一键授权导入配置
+
+前端内置了基于 Microsoft Entra ID（OAuth2 PKCE SPA）+ Microsoft Graph API 的微软 To Do 一键只读迁移向导：
+
+1. 在 [Microsoft Entra admin center](https://entra.microsoft.com/) 注册应用，受支持账户类型建议选择「任何组织目录中的账户和个人 Microsoft 账户（`common`）」。
+2. 在 **Authentication → Add a platform → Single-page application (SPA)** 添加回调地址：
+   - 线上：`https://todo.yunle.fun/import/microsoft/callback`
+   - 本地开发：`http://localhost:5173/import/microsoft/callback`
+3. 在 **API permissions** 添加 Microsoft Graph 委派权限 `Tasks.Read`（仅只读拉取清单、待办、子步骤和关联链接）。
+4. `VITE_MS_TODO_CLIENT_ID` 默认使用官方 `todo.yunle.fun` 的公开 SPA Client ID（`f0724970-3af8-4449-aea0-c6f982275072`）；自建部署可通过环境变量 `VITE_MS_TODO_CLIENT_ID`（及可选 `VITE_MS_TODO_TENANT`，默认为 `common`）覆盖。
