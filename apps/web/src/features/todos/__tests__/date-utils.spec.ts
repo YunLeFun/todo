@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   addDaysToKey,
   diffDateKeys,
+  formatCustomDueDateLabel,
   formatDueDateMeta,
   formatRelativeTimestamp,
   getNextMondayKey,
@@ -60,5 +61,10 @@ describe('date-utils', () => {
     expect(formatRelativeTimestamp(now - 20_000, now).label).toBe('刚刚')
     expect(formatRelativeTimestamp(now - 5 * 60_000, now).label).toBe('5 分钟前')
     expect(formatRelativeTimestamp('invalid', now).label).toBe('未知时间')
+  })
+
+  it('formats custom due date labels for same-year and cross-year dates', () => {
+    expect(formatCustomDueDateLabel('2026-12-05', '2026-12-01')).toBe('12月5日 周六')
+    expect(formatCustomDueDateLabel('2027-01-05', '2026-12-01')).toBe('2027年1月5日')
   })
 })

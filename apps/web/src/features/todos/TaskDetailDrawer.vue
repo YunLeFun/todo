@@ -26,7 +26,8 @@ import {
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import { extractDueDateInput, extractPlainTextNote, TODO_STATUSES } from '@/features/sync'
-import { addDaysToKey, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
+import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
+import { parseListTitle } from './list-title'
 import { STATUS_LABELS, useTodoStore } from './store'
 import { useToast } from './use-toast'
 
@@ -39,6 +40,7 @@ const task = computed(() => store.selectedTask)
 const nonEmptyListGroups = computed(() => store.listGroups.filter(group => group.lists.length > 0))
 
 const titleTextareaRef = ref<HTMLTextAreaElement | null>(null)
+const dateInputRef = ref<HTMLInputElement | null>(null)
 const titleDraft = ref('')
 const noteDraft = ref('')
 const titleDirty = ref(false)
@@ -93,12 +95,25 @@ watch(
 )
 
 const selectedListValue = computed(() => task.value?.value.listId || INBOX_SENTINEL)
+const selectedListDisplay = computed(() => {
+  const listId = task.value?.value.listId
+  if (!listId)
+    return { isInbox: true, emoji: null as string | null, label: '收件箱' }
+  const rawTitle = store.listTitleMap.get(listId) ?? ''
+  const parsed = parseListTitle(rawTitle)
+  return { isInbox: false, emoji: parsed.emoji, label: parsed.label }
+})
 const isCompleted = computed(() => task.value?.value.status === 'completed')
 const isImportant = computed(() => task.value?.value.importance === 'high')
 
 const todayStr = computed(() => store.todayKey)
 const tomorrowStr = computed(() => addDaysToKey(store.todayKey, 1))
 const nextMondayStr = computed(() => getNextMondayKey(store.todayKey))
+const dueDateLabel = computed(() => {
+  if (!dueDateDraft.value)
+    return null
+  return formatCustomDueDateLabel(dueDateDraft.value, store.todayKey)
+})
 
 const checklistProgress = computed(() => {
   const items = task.value?.value.checklistItems
@@ -193,6 +208,23 @@ async function commitDueDate(value: string) {
     markSaved()
 }
 
+function openDatePicker(event?: MouseEvent) {
+  const el = dateInputRef.value
+  if (!el)
+    return
+  if (typeof el.showPicker === 'function') {
+    event?.preventDefault()
+    try {
+      el.showPicker()
+      return
+    }
+    catch {
+      // Fall through to focus if browser rejects showPicker()
+    }
+  }
+  el.focus()
+}
+
 async function commitStatus(next: string) {
   if (!task.value)
     return
@@ -251,37 +283,37 @@ async function handleDeleteTask() {
   <aside
     v-if="task"
     aria-label="待办详情"
-    class="border-l border-border bg-surface flex flex-col h-full w-full lg:w-372px"
+    class="border-border bg-surface flex flex-col h-full w-full lg:border-l lg:w-372px"
   >
-    <div class="px-4 py-3 border-b border-border flex items-center justify-between">
+    <div class="px-4 py-3 border-b border-border/60 flex items-center justify-between">
       <div class="flex gap-2 items-center">
         <button
           type="button"
-          class="rounded-ylf-xs text-xs text-fg-muted font-medium px-2 py-1 inline-flex gap-1 cursor-pointer items-center hover:text-fg hover:bg-bg-soft lg:hidden"
+          class="text-xs text-fg-muted font-medium px-2 rounded-ylf-sm inline-flex gap-1 h-8 cursor-pointer transition items-center hover:text-fg hover:bg-fg/5 lg:hidden"
           @click="store.selectedTaskId = null"
         >
-          <span class="i-lucide-arrow-left text-sm" />
+          <span class="i-lucide-arrow-left size-4" />
           返回列表
         </button>
         <span class="text-xs text-fg-muted font-medium hidden lg:inline">任务详情</span>
         <span
           v-if="savedIndicator"
-          class="rounded-ylf-pill text-[11px] text-accent-green-text px-2 py-0.5 bg-accent-green-soft inline-flex gap-1 items-center"
+          class="text-[11px] text-accent-green-text px-2 py-0.5 rounded-ylf-pill bg-accent-green-soft inline-flex gap-1 items-center"
         >
-          <span class="i-lucide-check text-[10px]" />
+          <span class="i-lucide-check size-2.5" />
           已保存
         </span>
       </div>
 
       <div class="flex gap-2 items-center">
-        <kbd class="rounded-ylf-2xs text-[10px] text-fg-subtle font-mono px-1.5 py-0.5 bg-bg-soft hidden lg:inline">Esc</kbd>
+        <kbd class="text-[10px] text-fg-subtle font-mono px-1.5 py-0.5 rounded-ylf-2xs bg-bg-soft hidden lg:inline">Esc</kbd>
         <button
           type="button"
           aria-label="关闭详情面板"
-          class="rounded-ylf-xs text-fg-muted h-7 w-7 hidden cursor-pointer transition place-items-center hover:text-fg hover:bg-bg-soft lg:grid"
+          class="text-fg-muted rounded-ylf-sm h-8 w-8 hidden cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 lg:grid"
           @click="store.selectedTaskId = null"
         >
-          <span class="i-lucide-x text-base" />
+          <span class="i-lucide-x size-4.5" />
         </button>
       </div>
     </div>
@@ -294,7 +326,7 @@ async function handleDeleteTask() {
           rows="1"
           maxlength="512"
           aria-label="待办标题"
-          class="rounded-ylf-sm text-base text-fg leading-snug font-semibold px-1.5 py-1 outline-none bg-transparent w-full resize-none transition overflow-hidden font-heading focus:bg-bg-soft focus:ring-2 focus:ring-brand/20"
+          class="text-base text-fg leading-snug font-heading font-semibold px-1.5 py-1 outline-none rounded-ylf-sm bg-transparent w-full resize-none transition overflow-hidden focus:bg-bg-soft focus:ring-2 focus:ring-brand/20"
           @input="handleTitleInput"
           @blur="commitTitle"
           @keydown="handleTitleKeydown"
@@ -303,50 +335,50 @@ async function handleDeleteTask() {
         <div class="flex flex-wrap gap-2">
           <button
             type="button"
-            class="rounded-ylf-sm text-xs font-medium px-2.5 py-1.5 border inline-flex gap-1.5 cursor-pointer transition items-center"
+            class="text-xs font-medium px-2.5 py-1.5 border rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center"
             :class="isCompleted
-              ? 'border-brand/30 bg-brand-soft text-brand'
-              : 'border-border bg-surface text-fg-muted hover:bg-bg-soft hover:text-fg'"
+              ? 'border-brand/25 bg-brand-soft text-brand'
+              : 'border-transparent bg-bg-soft/80 text-fg-muted hover:bg-fg/6 hover:text-fg'"
             @click="store.toggleTaskComplete(task.id)"
           >
-            <span class="i-lucide-check-circle-2 text-sm" />
+            <span class="i-lucide-check-circle-2 size-4" />
             {{ isCompleted ? '已完成' : '标记完成' }}
           </button>
 
           <button
             type="button"
-            class="rounded-ylf-sm text-xs font-medium px-2.5 py-1.5 border inline-flex gap-1.5 cursor-pointer transition items-center"
+            class="text-xs font-medium px-2.5 py-1.5 border rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center"
             :class="isImportant
-              ? 'border-warning/35 bg-warning-soft text-warning-text'
-              : 'border-border bg-surface text-fg-muted hover:bg-bg-soft hover:text-fg'"
+              ? 'border-warning/30 bg-warning-soft text-warning-text'
+              : 'border-transparent bg-bg-soft/80 text-fg-muted hover:bg-fg/6 hover:text-fg'"
             @click="store.toggleTaskImportant(task.id)"
           >
-            <span class="i-lucide-star text-sm" />
+            <span class="i-lucide-star size-4" />
             {{ isImportant ? '已标为重要' : '标为重要' }}
           </button>
         </div>
       </div>
 
-      <div class="pt-4 border-t border-border gap-3.5 grid">
-        <label class="gap-1 grid">
-          <span class="text-xs text-fg-muted">状态</span>
+      <div class="pt-4 border-t border-border/60 gap-3.5 grid">
+        <label class="gap-1.5 grid">
+          <span class="text-[11px] text-fg-muted font-medium">状态</span>
           <SelectRoot :model-value="task.value.status" @update:model-value="commitStatus">
-            <SelectTrigger class="rounded-ylf-sm text-sm text-fg px-3 py-2 outline-none border border-border bg-bg flex w-full cursor-pointer items-center justify-between focus:border-brand">
+            <SelectTrigger class="text-sm text-fg px-3 py-2 outline-none border border-transparent rounded-ylf-sm bg-bg-soft/75 flex w-full cursor-pointer transition items-center justify-between data-[state=open]:border-brand focus:border-brand data-[state=open]:bg-surface focus:bg-surface hover:bg-bg-soft">
               <SelectValue />
-              <span class="i-lucide-chevron-down text-sm text-fg-subtle" />
+              <span class="i-lucide-chevron-down text-fg-subtle size-4" />
             </SelectTrigger>
             <SelectPortal>
-              <SelectContent class="rounded-ylf p-1 border border-border bg-surface shadow-panel z-ylf-popover">
+              <SelectContent class="p-1 border border-border rounded-ylf bg-surface shadow-panel z-ylf-popover">
                 <SelectViewport>
                   <SelectItem
                     v-for="status in TODO_STATUSES"
                     :key="status"
                     :value="status"
-                    class="rounded-ylf-xs text-sm text-fg px-2.5 py-1.5 outline-none flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                    class="text-sm text-fg px-2.5 py-1.5 outline-none rounded-ylf-xs flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
                   >
                     <SelectItemText>{{ STATUS_LABELS[status] }}</SelectItemText>
                     <SelectItemIndicator>
-                      <span class="i-lucide-check text-xs" />
+                      <span class="i-lucide-check size-3.5" />
                     </SelectItemIndicator>
                   </SelectItem>
                 </SelectViewport>
@@ -355,23 +387,42 @@ async function handleDeleteTask() {
           </SelectRoot>
         </label>
 
-        <label class="gap-1 grid">
-          <span class="text-xs text-fg-muted">所属清单</span>
+        <label class="gap-1.5 grid">
+          <span class="text-[11px] text-fg-muted font-medium">所属清单</span>
           <SelectRoot :model-value="selectedListValue" @update:model-value="commitList">
-            <SelectTrigger class="rounded-ylf-sm text-sm text-fg px-3 py-2 outline-none border border-border bg-bg flex w-full cursor-pointer items-center justify-between focus:border-brand">
-              <SelectValue />
-              <span class="i-lucide-chevron-down text-sm text-fg-subtle" />
+            <SelectTrigger class="text-sm text-fg px-3 py-2 outline-none border border-transparent rounded-ylf-sm bg-bg-soft/75 flex gap-2 w-full cursor-pointer transition items-center justify-between data-[state=open]:border-brand focus:border-brand data-[state=open]:bg-surface focus:bg-surface hover:bg-bg-soft">
+              <span class="flex flex-1 gap-2 min-w-0 items-center">
+                <span class="shrink-0 grid size-4.5 place-items-center">
+                  <span
+                    v-if="selectedListDisplay.emoji"
+                    class="text-sm leading-none"
+                    aria-hidden="true"
+                  >{{ selectedListDisplay.emoji }}</span>
+                  <span
+                    v-else
+                    class="text-fg-muted size-3.5"
+                    :class="selectedListDisplay.isInbox ? 'i-lucide-inbox' : 'i-lucide-list'"
+                  />
+                </span>
+                <SelectValue class="truncate" />
+              </span>
+              <span class="i-lucide-chevron-down text-fg-subtle shrink-0 size-4" />
             </SelectTrigger>
             <SelectPortal>
-              <SelectContent class="rounded-ylf p-1 border border-border bg-surface shadow-panel z-ylf-popover">
+              <SelectContent class="p-1 border border-border rounded-ylf bg-surface shadow-panel z-ylf-popover">
                 <SelectViewport>
                   <SelectItem
                     :value="INBOX_SENTINEL"
-                    class="rounded-ylf-xs text-sm text-fg px-2.5 py-1.5 outline-none flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                    class="text-sm text-fg px-2.5 py-1.5 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
                   >
-                    <SelectItemText>收件箱</SelectItemText>
+                    <span class="flex gap-2 min-w-0 items-center">
+                      <span class="shrink-0 grid size-4.5 place-items-center">
+                        <span class="i-lucide-inbox text-fg-muted size-3.5" />
+                      </span>
+                      <SelectItemText class="truncate">收件箱</SelectItemText>
+                    </span>
                     <SelectItemIndicator>
-                      <span class="i-lucide-check text-xs" />
+                      <span class="i-lucide-check size-3.5" />
                     </SelectItemIndicator>
                   </SelectItem>
                   <SelectGroup v-for="group in nonEmptyListGroups" :key="group.id">
@@ -382,11 +433,21 @@ async function handleDeleteTask() {
                       v-for="list in group.lists"
                       :key="list.id"
                       :value="list.id"
-                      class="rounded-ylf-xs text-sm text-fg px-2.5 py-1.5 pl-4 outline-none flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                      class="text-sm text-fg px-2.5 py-1.5 pl-4 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
                     >
-                      <SelectItemText>{{ list.title }}</SelectItemText>
+                      <span class="flex gap-2 min-w-0 items-center">
+                        <span class="shrink-0 grid size-4.5 place-items-center">
+                          <span
+                            v-if="parseListTitle(list.title).emoji"
+                            class="text-sm leading-none"
+                            aria-hidden="true"
+                          >{{ parseListTitle(list.title).emoji }}</span>
+                          <span v-else class="i-lucide-list text-fg-muted size-3.5" />
+                        </span>
+                        <SelectItemText class="truncate">{{ parseListTitle(list.title).label }}</SelectItemText>
+                      </span>
                       <SelectItemIndicator>
-                        <span class="i-lucide-check text-xs" />
+                        <span class="i-lucide-check size-3.5" />
                       </SelectItemIndicator>
                     </SelectItem>
                   </SelectGroup>
@@ -398,11 +459,21 @@ async function handleDeleteTask() {
                     v-for="list in store.ungroupedLists"
                     :key="list.id"
                     :value="list.id"
-                    class="rounded-ylf-xs text-sm text-fg px-2.5 py-1.5 outline-none flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                    class="text-sm text-fg px-2.5 py-1.5 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
                   >
-                    <SelectItemText>{{ list.title }}</SelectItemText>
+                    <span class="flex gap-2 min-w-0 items-center">
+                      <span class="shrink-0 grid size-4.5 place-items-center">
+                        <span
+                          v-if="parseListTitle(list.title).emoji"
+                          class="text-sm leading-none"
+                          aria-hidden="true"
+                        >{{ parseListTitle(list.title).emoji }}</span>
+                        <span v-else class="i-lucide-list text-fg-muted size-3.5" />
+                      </span>
+                      <SelectItemText class="truncate">{{ parseListTitle(list.title).label }}</SelectItemText>
+                    </span>
                     <SelectItemIndicator>
-                      <span class="i-lucide-check text-xs" />
+                      <span class="i-lucide-check size-3.5" />
                     </SelectItemIndicator>
                   </SelectItem>
                 </SelectViewport>
@@ -412,60 +483,91 @@ async function handleDeleteTask() {
         </label>
 
         <div class="gap-1.5 grid">
-          <span class="text-xs text-fg-muted">截止日期</span>
+          <span class="text-[11px] text-fg-muted font-medium">截止日期</span>
           <div class="flex flex-wrap gap-1.5 items-center">
             <button
               type="button"
-              class="rounded-ylf-xs text-xs px-2.5 py-1 cursor-pointer transition"
-              :class="dueDateDraft === todayStr ? 'bg-brand-soft text-brand font-medium' : 'bg-bg-soft text-fg-muted hover:text-fg'"
+              :aria-pressed="dueDateDraft === todayStr"
+              class="text-xs px-2.5 rounded-ylf-xs h-7 cursor-pointer transition"
+              :class="dueDateDraft === todayStr ? 'bg-brand-soft text-brand font-medium' : 'bg-bg-soft/80 text-fg-muted hover:bg-fg/6 hover:text-fg'"
               @click="commitDueDate(dueDateDraft === todayStr ? '' : todayStr)"
             >
               今天
             </button>
             <button
               type="button"
-              class="rounded-ylf-xs text-xs px-2.5 py-1 cursor-pointer transition"
-              :class="dueDateDraft === tomorrowStr ? 'bg-accent-cyan-soft text-accent-cyan-text font-medium' : 'bg-bg-soft text-fg-muted hover:text-fg'"
+              :aria-pressed="dueDateDraft === tomorrowStr"
+              class="text-xs px-2.5 rounded-ylf-xs h-7 cursor-pointer transition"
+              :class="dueDateDraft === tomorrowStr ? 'bg-accent-cyan-soft text-accent-cyan-text font-medium' : 'bg-bg-soft/80 text-fg-muted hover:bg-fg/6 hover:text-fg'"
               @click="commitDueDate(dueDateDraft === tomorrowStr ? '' : tomorrowStr)"
             >
               明天
             </button>
             <button
               type="button"
-              class="rounded-ylf-xs text-xs px-2.5 py-1 cursor-pointer transition"
-              :class="dueDateDraft === nextMondayStr ? 'bg-brand-soft text-brand font-medium' : 'bg-bg-soft text-fg-muted hover:text-fg'"
+              :aria-pressed="dueDateDraft === nextMondayStr"
+              class="text-xs px-2.5 rounded-ylf-xs h-7 cursor-pointer transition"
+              :class="dueDateDraft === nextMondayStr ? 'bg-brand-soft text-brand font-medium' : 'bg-bg-soft/80 text-fg-muted hover:bg-fg/6 hover:text-fg'"
               @click="commitDueDate(dueDateDraft === nextMondayStr ? '' : nextMondayStr)"
             >
               下周一
             </button>
+          </div>
+          <div
+            class="border border-transparent rounded-ylf-sm bg-bg-soft/75 flex h-9 transition items-center focus-within:border-brand focus-within:bg-surface hover:bg-bg-soft"
+          >
+            <div class="flex-1 h-full min-w-0 relative">
+              <button
+                type="button"
+                title="选择具体截止日期"
+                class="text-sm px-3 text-left rounded-ylf-sm flex gap-2 h-full w-full cursor-pointer items-center"
+                @click="openDatePicker()"
+              >
+                <span
+                  class="i-lucide-calendar shrink-0 size-4"
+                  :class="dueDateDraft ? 'text-brand' : 'text-fg-subtle'"
+                />
+                <span
+                  class="truncate"
+                  :class="dueDateDraft ? 'text-fg font-medium tabular-nums' : 'text-fg-muted'"
+                >
+                  {{ dueDateLabel ?? '选择具体日期' }}
+                </span>
+              </button>
+              <input
+                ref="dateInputRef"
+                :value="dueDateDraft"
+                type="date"
+                tabindex="-1"
+                aria-label="选择截止日期"
+                class="opacity-0 cursor-pointer inset-0 absolute"
+                @click="openDatePicker($event)"
+                @input="commitDueDate(($event.target as HTMLInputElement).value)"
+              >
+            </div>
             <button
               v-if="dueDateDraft"
               type="button"
-              class="rounded-ylf-xs text-xs text-fg-muted px-2 py-1 cursor-pointer transition hover:text-danger-text hover:bg-danger-soft"
+              aria-label="清除截止日期"
+              title="清除截止日期"
+              class="text-fg-muted mr-1 rounded-ylf-xs shrink-0 grid h-7 w-7 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft"
               @click="commitDueDate('')"
             >
-              清除
+              <span class="i-lucide-x size-3.5" />
             </button>
           </div>
-          <input
-            :value="dueDateDraft"
-            type="date"
-            aria-label="选择截止日期"
-            class="rounded-ylf-sm text-sm text-fg px-3 py-1.5 outline-none border border-border bg-bg w-full focus:border-brand"
-            @change="commitDueDate(($event.target as HTMLInputElement).value)"
-          >
         </div>
       </div>
 
-      <div class="pt-4 border-t border-border">
+      <div class="pt-4 border-t border-border/60">
         <div class="mb-2 flex items-center justify-between">
-          <span class="text-xs text-fg-muted">子步骤</span>
+          <span class="text-[11px] text-fg-muted font-medium">子步骤</span>
           <span v-if="checklistProgress" class="text-[11px] text-fg-subtle tabular-nums">
             {{ checklistProgress.done }}/{{ checklistProgress.total }} 已完成
           </span>
         </div>
 
-        <div v-if="checklistProgress" class="rounded-ylf-pill mb-2.5 bg-bg-soft h-1.5 w-full overflow-hidden">
+        <div v-if="checklistProgress" class="mb-2.5 rounded-ylf-pill bg-bg-soft h-1.5 w-full overflow-hidden">
           <div
             class="rounded-ylf-pill bg-brand h-full transition-all duration-300"
             :style="{ width: `${checklistProgress.percent}%` }"
@@ -476,32 +578,38 @@ async function handleDeleteTask() {
           <li
             v-for="(item, index) in task.value.checklistItems"
             :key="item.id ?? index"
-            class="group rounded-ylf-xs px-1.5 py-1 flex gap-2 items-center hover:bg-bg-soft"
+            class="group px-1.5 py-1 rounded-ylf-xs flex gap-2 items-center hover:bg-bg-soft/75"
           >
             <button
               type="button"
               role="checkbox"
               :aria-checked="item.isChecked"
               :aria-label="`切换子步骤 ${item.displayName}`"
-              class="rounded-ylf-2xs border shrink-0 grid h-4.5 w-4.5 cursor-pointer transition place-items-center"
-              :class="item.isChecked ? 'border-brand bg-brand text-fg-onAccent' : 'border-border-strong bg-surface hover:border-brand'"
+              class="group/check rounded-ylf-xs shrink-0 grid h-7 w-7 cursor-pointer transition-transform place-items-center -m-[5px] active:scale-90"
               @click="store.toggleChecklistItem(task.id, getChecklistSelector(task.value.checklistItems, index))"
             >
-              <span v-if="item.isChecked" class="i-lucide-check text-[10px]" />
+              <span
+                class="border-[1.5px] rounded-ylf-2xs grid size-4.5 transition-colors place-items-center"
+                :class="item.isChecked
+                  ? 'border-brand bg-brand text-fg-onAccent'
+                  : 'border-border-strong bg-surface group-hover/check:border-brand'"
+              >
+                <span v-if="item.isChecked" class="i-lucide-check size-2.5" />
+              </span>
             </button>
             <span
-              class="text-sm flex-1 break-words"
-              :class="item.isChecked ? 'text-fg-subtle line-through' : 'text-fg'"
+              class="text-sm flex-1 break-words transition-colors"
+              :class="item.isChecked ? 'text-fg-subtle line-through decoration-fg-subtle/50' : 'text-fg'"
             >
               {{ item.displayName }}
             </span>
             <button
               type="button"
               aria-label="删除子步骤"
-              class="touch-visible rounded-ylf-2xs text-fg-subtle opacity-0 grid h-6 w-6 cursor-pointer place-items-center hover:text-danger-text hover:bg-danger-soft focus-visible:opacity-100 group-hover:opacity-100"
+              class="touch-visible text-fg-subtle rounded-ylf-2xs opacity-0 grid h-7 w-7 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft focus-visible:opacity-100 group-hover:opacity-100"
               @click="store.removeChecklistItem(task.id, getChecklistSelector(task.value.checklistItems, index))"
             >
-              <span class="i-lucide-x text-xs" />
+              <span class="i-lucide-x size-3.5" />
             </button>
           </li>
         </ul>
@@ -511,43 +619,43 @@ async function handleDeleteTask() {
             v-model="newStepTitle"
             type="text"
             placeholder="添加下一步…"
-            class="rounded-ylf-sm text-sm text-fg px-3 py-1.5 outline-none border border-border bg-bg flex-1 focus:border-brand"
+            class="text-sm text-fg px-3 py-1.5 outline-none border border-transparent rounded-ylf-sm bg-bg-soft/75 flex-1 transition placeholder:text-fg-subtle focus:border-brand focus:bg-surface hover:bg-bg-soft"
           >
           <button
             type="submit"
             :disabled="!newStepTitle.trim()"
-            class="rounded-ylf-sm text-xs text-fg font-medium px-3 py-1.5 border border-border bg-surface cursor-pointer transition hover:bg-bg-soft disabled:opacity-40 disabled:cursor-not-allowed"
+            class="text-xs text-fg-onAccent font-medium px-3 py-1.5 rounded-ylf-sm bg-brand cursor-pointer transition disabled:text-fg-subtle disabled:bg-bg-soft hover:bg-brand-hover disabled:opacity-100 disabled:cursor-not-allowed disabled:hover:bg-bg-soft"
           >
             添加
           </button>
         </form>
       </div>
 
-      <div class="pt-4 border-t border-border">
+      <div class="pt-4 border-t border-border/60">
         <label class="gap-1.5 grid">
-          <span class="text-xs text-fg-muted">备注</span>
+          <span class="text-[11px] text-fg-muted font-medium">备注</span>
           <textarea
             v-model="noteDraft"
             rows="5"
             placeholder="补充任务背景、链接或备忘…"
-            class="rounded-ylf-sm text-sm text-fg leading-relaxed p-3 outline-none border border-border bg-bg w-full resize-y focus:border-brand"
+            class="text-sm text-fg leading-relaxed p-3 outline-none border border-transparent rounded-ylf-sm bg-bg-soft/75 w-full resize-y transition placeholder:text-fg-subtle focus:border-brand focus:bg-surface hover:bg-bg-soft"
             @input="noteDirty = true"
             @blur="commitNote"
           />
         </label>
       </div>
 
-      <div v-if="safeLinkedResources.length" class="pt-4 border-t border-border">
-        <span class="text-xs text-fg-muted mb-2 block">关联链接</span>
+      <div v-if="safeLinkedResources.length" class="pt-4 border-t border-border/60">
+        <span class="text-[11px] text-fg-muted font-medium mb-2 block">关联链接</span>
         <ul class="space-y-1.5">
           <li v-for="link in safeLinkedResources" :key="link.key">
             <a
               :href="link.href"
               target="_blank"
               rel="noopener noreferrer"
-              class="rounded-ylf-sm text-xs text-brand px-3 py-2 border border-border bg-bg flex gap-2 transition items-center hover:border-brand/40 hover:bg-brand-soft/40"
+              class="text-xs text-brand px-3 py-2 border border-transparent rounded-ylf-sm bg-bg-soft/75 flex gap-2 transition items-center hover:border-brand/30 hover:bg-brand-soft/45"
             >
-              <span class="i-lucide-external-link text-xs shrink-0" />
+              <span class="i-lucide-external-link shrink-0 size-3.5" />
               <span class="truncate">{{ link.label }}</span>
             </a>
           </li>
@@ -555,23 +663,23 @@ async function handleDeleteTask() {
       </div>
     </div>
 
-    <div class="safe-bottom text-xs text-fg-muted px-4 py-3 border-t border-border flex items-center justify-between">
+    <div class="safe-bottom text-xs text-fg-muted px-4 py-3 border-t border-border/60 flex items-center justify-between">
       <span :title="updatedTimeMeta.full" class="tabular-nums">更新于 {{ updatedTimeMeta.label }}</span>
 
       <AlertDialogRoot>
         <AlertDialogTrigger as-child>
           <button
             type="button"
-            class="rounded-ylf-xs text-danger-text px-2 py-1 inline-flex gap-1 cursor-pointer transition items-center hover:bg-danger-soft"
+            class="text-danger-text px-2.5 rounded-ylf-sm inline-flex gap-1.5 h-8 cursor-pointer transition items-center hover:bg-danger-soft"
           >
-            <span class="i-lucide-trash-2 text-sm" />
+            <span class="i-lucide-trash-2 size-4" />
             删除待办
           </button>
         </AlertDialogTrigger>
         <AlertDialogPortal>
           <AlertDialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
           <AlertDialogContent
-            class="rounded-ylf-lg p-6 border border-border bg-surface max-w-400px w-[calc(100vw-2rem)] left-1/2 top-1/2 fixed shadow-panel z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+            class="p-6 border border-border rounded-ylf-lg bg-surface max-w-400px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
           >
             <AlertDialogTitle class="text-base text-fg font-semibold">
               确认删除这条待办？
@@ -583,7 +691,7 @@ async function handleDeleteTask() {
               <AlertDialogCancel as-child>
                 <button
                   type="button"
-                  class="rounded-ylf-sm text-sm text-fg-muted px-3.5 py-2 border border-border bg-surface cursor-pointer hover:bg-bg-soft"
+                  class="text-sm text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer hover:bg-bg-soft"
                 >
                   取消
                 </button>
@@ -591,7 +699,7 @@ async function handleDeleteTask() {
               <AlertDialogAction as-child>
                 <button
                   type="button"
-                  class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2 bg-danger cursor-pointer hover:bg-danger-hover"
+                  class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-danger cursor-pointer hover:bg-danger-hover"
                   @click="handleDeleteTask"
                 >
                   删除

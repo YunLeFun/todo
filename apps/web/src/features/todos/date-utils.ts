@@ -154,11 +154,37 @@ export function formatDueDateMeta(dueDateKey: string, todayKey: string): DueDate
   }
 }
 
+const WEEKDAY_LABELS = [
+  '周日',
+  '周一',
+  '周二',
+  '周三',
+  '周四',
+  '周五',
+  '周六',
+] as const
+
 /**
  * Format the header subtitle date derived from the reactive `todayKey`.
  */
 export function formatHeaderDate(todayKey: string): string {
   return headerDateFmt.format(parseDateKeyToLocal(todayKey))
+}
+
+/**
+ * Format a custom due date key (`YYYY-MM-DD`) for the QuickAddBar date picker chip,
+ * e.g. `12月5日 周六` within the current year or `2027年1月5日` across years.
+ */
+export function formatCustomDueDateLabel(dueDateKey: string, todayKey: string): string {
+  const date = parseDateKeyToLocal(dueDateKey)
+  if (Number.isNaN(date.getTime()))
+    return dueDateKey
+  const year = date.getFullYear()
+  const month = date.getMonth() + 1
+  const day = date.getDate()
+  if (dueDateKey.slice(0, 4) === todayKey.slice(0, 4))
+    return `${month}月${day}日 ${WEEKDAY_LABELS[date.getDay()]}`
+  return `${year}年${month}月${day}日`
 }
 
 /**

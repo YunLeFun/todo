@@ -1,13 +1,11 @@
 import type { SmartViewKey } from './store'
 
-export type AccentTone = 'blue' | 'sun' | 'cyan' | 'green' | 'coral' | 'pink'
+export type AccentTone = 'blue' | 'sun' | 'cyan' | 'green' | 'coral' | 'pink' | 'neutral'
 
 export interface AccentStyleSpec {
   canvasClass: string
   iconBgClass: string
   iconTextClass: string
-  activeNavClass: string
-  dotClass: string
   ringStrokeVar: string
 }
 
@@ -24,49 +22,43 @@ export const ACCENT_STYLES: Record<AccentTone, AccentStyleSpec> = {
     canvasClass: 'canvas-tone-blue',
     iconBgClass: 'bg-accent-blue-soft',
     iconTextClass: 'text-accent-blue-text',
-    activeNavClass: 'bg-accent-blue-soft text-accent-blue-text font-medium',
-    dotClass: 'bg-palette-blue',
-    ringStrokeVar: 'var(--ylf-palette-blue)',
+    ringStrokeVar: 'var(--ylf-c-brand)',
   },
   sun: {
     canvasClass: 'canvas-tone-sun',
     iconBgClass: 'bg-accent-sun-soft',
     iconTextClass: 'text-accent-sun-text',
-    activeNavClass: 'bg-accent-sun-soft text-accent-sun-text font-medium',
-    dotClass: 'bg-palette-sun',
     ringStrokeVar: 'var(--ylf-palette-sun)',
   },
   cyan: {
     canvasClass: 'canvas-tone-cyan',
     iconBgClass: 'bg-accent-cyan-soft',
     iconTextClass: 'text-accent-cyan-text',
-    activeNavClass: 'bg-accent-cyan-soft text-accent-cyan-text font-medium',
-    dotClass: 'bg-palette-cyan',
     ringStrokeVar: 'var(--ylf-palette-cyan)',
   },
   green: {
     canvasClass: 'canvas-tone-green',
     iconBgClass: 'bg-accent-green-soft',
     iconTextClass: 'text-accent-green-text',
-    activeNavClass: 'bg-accent-green-soft text-accent-green-text font-medium',
-    dotClass: 'bg-palette-green',
     ringStrokeVar: 'var(--ylf-palette-green)',
   },
   coral: {
     canvasClass: 'canvas-tone-coral',
     iconBgClass: 'bg-accent-coral-soft',
     iconTextClass: 'text-accent-coral-text',
-    activeNavClass: 'bg-accent-coral-soft text-accent-coral-text font-medium',
-    dotClass: 'bg-palette-coral',
     ringStrokeVar: 'var(--ylf-palette-coral)',
   },
   pink: {
     canvasClass: 'canvas-tone-pink',
     iconBgClass: 'bg-accent-pink-soft',
     iconTextClass: 'text-accent-pink-text',
-    activeNavClass: 'bg-accent-pink-soft text-accent-pink-text font-medium',
-    dotClass: 'bg-palette-pink',
     ringStrokeVar: 'var(--ylf-palette-pink)',
+  },
+  neutral: {
+    canvasClass: 'canvas-tone-blue',
+    iconBgClass: 'bg-bg-soft',
+    iconTextClass: 'text-fg',
+    ringStrokeVar: 'var(--ylf-c-text-2)',
   },
 }
 
@@ -101,7 +93,7 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
     icon: 'i-lucide-layers',
     emptyTitle: '所有待办都已妥当',
     emptyDescription: '当前工作区还没有待办事项，随时按 N 键快速记录',
-    ...ACCENT_STYLES.blue,
+    ...ACCENT_STYLES.neutral,
   },
   {
     key: 'completed',
@@ -119,24 +111,4 @@ export const SMART_VIEW_META: Record<SmartViewKey, SmartViewMeta> = {
   planned: SMART_VIEW_LIST[2],
   all: SMART_VIEW_LIST[3],
   completed: SMART_VIEW_LIST[4],
-}
-
-const LIST_TONES: AccentTone[] = [
-  'blue',
-  'cyan',
-  'green',
-  'sun',
-  'coral',
-  'pink',
-]
-
-/**
- * Deterministically assign one of the 6 `@yunlefun/ui` palette tones to a custom list.
- */
-export function getListAccentTone(seed: string): AccentTone {
-  let hash = 0
-  for (let i = 0; i < seed.length; i++) {
-    hash = ((hash << 5) - hash + seed.charCodeAt(i)) | 0
-  }
-  return LIST_TONES[Math.abs(hash) % LIST_TONES.length]
 }

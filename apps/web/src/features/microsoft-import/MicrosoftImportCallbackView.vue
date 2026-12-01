@@ -338,17 +338,17 @@ onMounted(async () => {
 
 <template>
   <main class="text-fg px-4 py-8 bg-bg grid place-items-center min-h-svh">
-    <section class="rounded-ylf-lg p-6 border border-border bg-surface max-w-600px w-full shadow-panel sm:p-7">
+    <section class="p-6 border border-border rounded-ylf-lg bg-surface max-w-600px w-full shadow-panel sm:p-7">
       <div class="mb-5 flex gap-3 items-center">
-        <span class="rounded-ylf text-brand bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
-          <span v-if="phase === 'loading' || phase === 'importing'" class="i-lucide-loader-2 text-lg animate-spin" />
-          <span v-else-if="phase === 'error'" class="i-lucide-alert-circle text-lg text-danger" />
-          <span v-else-if="phase === 'done'" class="i-lucide-check text-lg text-accent-green-text" />
-          <span v-else class="i-lucide-cloud-download text-lg" />
+        <span class="text-brand rounded-ylf bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
+          <span v-if="phase === 'loading' || phase === 'importing'" class="i-lucide-loader-2 size-5 animate-spin" />
+          <span v-else-if="phase === 'error'" class="i-lucide-alert-circle text-danger size-5" />
+          <span v-else-if="phase === 'done'" class="i-lucide-check text-accent-green-text size-5" />
+          <span v-else class="i-lucide-cloud-download size-5" />
         </span>
 
         <div class="min-w-0">
-          <h1 class="text-base text-fg font-semibold font-heading">
+          <h1 class="text-base text-fg font-heading font-semibold">
             <template v-if="phase === 'loading'">
               正在读取微软 To Do…
             </template>
@@ -386,7 +386,7 @@ onMounted(async () => {
       </div>
 
       <template v-if="phase === 'loading'">
-        <div class="rounded-ylf p-4 border border-border bg-bg/60 space-y-2">
+        <div class="p-4 border border-border rounded-ylf bg-bg/60 space-y-2">
           <div class="text-xs text-fg-muted flex items-center justify-between">
             <span>{{ loadingProgressText }}</span>
             <span v-if="fetchProgress.totalLists > 0" class="tabular-nums">
@@ -411,15 +411,15 @@ onMounted(async () => {
       <template v-else-if="phase === 'preview' && plan">
         <div class="space-y-4">
           <div class="gap-2.5 grid grid-cols-3">
-            <div class="rounded-ylf px-3 py-2.5 border border-border bg-bg/60">
+            <div class="px-3 py-2.5 border border-border rounded-ylf bg-bg/60">
               <span class="text-[11px] text-fg-muted block">新增清单</span>
               <span class="text-lg text-fg font-semibold tabular-nums">{{ plan.newListsCount }}</span>
             </div>
-            <div class="rounded-ylf px-3 py-2.5 border border-border bg-bg/60">
+            <div class="px-3 py-2.5 border border-border rounded-ylf bg-bg/60">
               <span class="text-[11px] text-fg-muted block">新增待办</span>
               <span class="text-lg text-brand font-semibold tabular-nums">{{ plan.newTasksCount }}</span>
             </div>
-            <div class="rounded-ylf px-3 py-2.5 border border-border bg-bg/60">
+            <div class="px-3 py-2.5 border border-border rounded-ylf bg-bg/60">
               <span class="text-[11px] text-fg-muted block">自动跳过重复</span>
               <span class="text-lg text-fg-muted font-semibold tabular-nums">{{ plan.skippedTasksCount }}</span>
             </div>
@@ -447,7 +447,7 @@ onMounted(async () => {
             </button>
           </div>
 
-          <div class="rounded-ylf border border-border bg-bg/50 max-h-280px overflow-y-auto divide-border divide-y">
+          <div class="border border-border rounded-ylf bg-bg/50 max-h-280px overflow-y-auto divide-border divide-y">
             <label
               v-for="item in plan.listSummaries"
               :key="item.msListId"
@@ -464,19 +464,19 @@ onMounted(async () => {
                   <span class="text-sm text-fg font-medium truncate">{{ item.title }}</span>
                   <span
                     v-if="item.isDefaultInbox"
-                    class="rounded-ylf-pill text-[10px] text-brand px-1.5 py-0.5 bg-brand-soft shrink-0"
+                    class="text-[10px] text-brand px-1.5 py-0.5 rounded-ylf-pill bg-brand-soft shrink-0"
                   >
                     并入收件箱
                   </span>
                   <span
                     v-else-if="item.reusedExistingList"
-                    class="rounded-ylf-pill text-[10px] text-fg-muted px-1.5 py-0.5 bg-bg-soft shrink-0"
+                    class="text-[10px] text-fg-muted px-1.5 py-0.5 rounded-ylf-pill bg-bg-soft shrink-0"
                   >
                     复用已有清单
                   </span>
                   <span
                     v-if="item.ambiguousTitleMatch"
-                    class="rounded-ylf-pill text-[10px] text-warning-text px-1.5 py-0.5 bg-warning-soft shrink-0"
+                    class="text-[10px] text-warning-text px-1.5 py-0.5 rounded-ylf-pill bg-warning-soft shrink-0"
                   >
                     存在同名清单，已选首条
                   </span>
@@ -500,10 +500,10 @@ onMounted(async () => {
 
           <div
             v-if="plan.oversizedTasksCount > 0"
-            class="rounded-ylf-sm text-xs text-warning-text p-3 border border-warning/35 bg-warning-soft/60 space-y-1"
+            class="text-xs text-warning-text p-3 border border-warning/35 rounded-ylf-sm bg-warning-soft/60 space-y-1"
           >
             <p class="font-medium flex gap-1.5 items-center">
-              <span class="i-lucide-alert-triangle text-sm shrink-0" />
+              <span class="i-lucide-alert-triangle shrink-0 size-4" />
               <span>有 {{ plan.oversizedTasksCount }} 条待办元数据体积超过云端单条 64KB 限制，已自动排除：</span>
             </p>
             <p class="text-fg-muted truncate">
@@ -515,7 +515,7 @@ onMounted(async () => {
             <button
               type="button"
               :disabled="confirming"
-              class="rounded-ylf-sm text-sm text-fg-muted font-medium px-4 py-2 border border-border bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-45"
+              class="text-sm text-fg-muted font-medium px-4 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-45"
               @click="router.replace('/')"
             >
               取消并返回
@@ -523,10 +523,10 @@ onMounted(async () => {
             <button
               type="button"
               :disabled="!plan.items.length || confirming"
-              class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2 bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
+              class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
               @click="handleConfirmImport"
             >
-              <span class="i-lucide-check text-base" />
+              <span class="i-lucide-check size-4.5" />
               <span>{{ plan.items.length ? `确认导入 ${plan.items.length} 条记录` : '没有需要导入的新记录' }}</span>
             </button>
           </div>
@@ -534,7 +534,7 @@ onMounted(async () => {
       </template>
 
       <template v-else-if="phase === 'importing'">
-        <div class="rounded-ylf p-4 border border-border bg-bg/60 space-y-2">
+        <div class="p-4 border border-border rounded-ylf bg-bg/60 space-y-2">
           <div class="text-xs text-fg-muted flex items-center justify-between tabular-nums">
             <span>正在写入本地待办…</span>
             <span>{{ importProgress.done }} / {{ importProgress.total }}（{{ importProgressPercent }}%）</span>
@@ -550,7 +550,7 @@ onMounted(async () => {
 
       <template v-else-if="phase === 'done' && commitResult">
         <div class="space-y-4">
-          <div class="rounded-ylf text-sm p-4 border border-border bg-bg/60 space-y-2.5">
+          <div class="text-sm p-4 border border-border rounded-ylf bg-bg/60 space-y-2.5">
             <p class="text-fg">
               本地已保存 <strong class="font-semibold">{{ commitResult.importedLists }}</strong> 个清单与
               <strong class="text-brand font-semibold">{{ commitResult.importedTasks }}</strong> 条待办。
@@ -561,16 +561,16 @@ onMounted(async () => {
 
             <template v-if="expectedTargetUid && expectedTargetUid !== GUEST_PARTITION">
               <p v-if="syncingCloud || store.syncing" class="text-xs text-fg-muted flex gap-1.5 items-center">
-                <span class="i-lucide-refresh-cw text-sm text-brand shrink-0 animate-spin" />
+                <span class="i-lucide-refresh-cw text-brand shrink-0 size-4 animate-spin" />
                 <span>正在上传到云乐坊云端（待发送 {{ store.pendingCount }} 条）…</span>
               </p>
 
               <div
                 v-else-if="rejectedCount > 0 || syncOutcome === 'error' || syncOutcome === 'conflict'"
-                class="rounded-ylf-sm text-xs text-danger-text p-3 border border-danger/25 bg-danger-soft space-y-1"
+                class="text-xs text-danger-text p-3 border border-danger/25 rounded-ylf-sm bg-danger-soft space-y-1"
               >
                 <p class="font-medium flex gap-1.5 items-center">
-                  <span class="i-lucide-alert-triangle text-sm shrink-0" />
+                  <span class="i-lucide-alert-triangle shrink-0 size-4" />
                   <span v-if="rejectedCount > 0">
                     其中 {{ rejectedCount }} 条记录未通过云端校验并已被移除（本地保留 {{ Math.max(0, commitResult.importedIds.length - rejectedCount) }} 条）。
                   </span>
@@ -584,17 +584,17 @@ onMounted(async () => {
               </div>
 
               <p v-else-if="syncOutcome === 'reauth_required' || needsReauth" class="text-xs text-warning-text flex gap-1.5 items-center">
-                <span class="i-lucide-key-round text-sm shrink-0" />
+                <span class="i-lucide-key-round shrink-0 size-4" />
                 <span>云乐坊登录授权已过期，待上传 {{ store.pendingCount }} 条更改已保存在本地，重新登录后自动同步。</span>
               </p>
 
               <p v-else-if="syncOutcome === 'offline' || store.pendingCount > 0" class="text-xs text-fg-muted flex gap-1.5 items-center">
-                <span class="i-lucide-clock text-sm text-warning-text shrink-0" />
+                <span class="i-lucide-clock text-warning-text shrink-0 size-4" />
                 <span>当前待上传 {{ store.pendingCount }} 条变更，恢复连接后将在工作台自动同步。</span>
               </p>
 
               <p v-else-if="syncOutcome === 'synced'" class="text-xs text-accent-green-text flex gap-1.5 items-center">
-                <span class="i-lucide-cloud text-sm shrink-0" />
+                <span class="i-lucide-cloud shrink-0 size-4" />
                 <span>云端已确认同步完成（共确认 {{ commitResult.importedIds.length }} 条记录）。</span>
               </p>
             </template>
@@ -603,18 +603,18 @@ onMounted(async () => {
           <div class="flex justify-end">
             <button
               type="button"
-              class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2.5 bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover"
+              class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover"
               @click="router.replace('/')"
             >
               <span>进入待办工作台</span>
-              <span class="i-lucide-arrow-right text-base" />
+              <span class="i-lucide-arrow-right size-4.5" />
             </button>
           </div>
         </div>
       </template>
 
       <template v-else>
-        <p v-if="errorMessage" class="rounded-ylf-sm text-sm text-danger-text mb-5 px-3.5 py-2.5 border border-danger/25 bg-danger-soft">
+        <p v-if="errorMessage" class="text-sm text-danger-text mb-5 px-3.5 py-2.5 border border-danger/25 rounded-ylf-sm bg-danger-soft">
           {{ errorMessage }}
         </p>
 
@@ -622,15 +622,15 @@ onMounted(async () => {
           <button
             v-if="config.clientId"
             type="button"
-            class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2.5 bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
+            class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
             @click="handleRetryAuth"
           >
-            <span class="i-lucide-refresh-cw text-base" />
+            <span class="i-lucide-refresh-cw size-4.5" />
             重新授权导入
           </button>
           <button
             type="button"
-            class="rounded-ylf-sm text-sm text-fg font-medium px-4 py-2.5 border border-border bg-surface inline-flex cursor-pointer transition items-center justify-center hover:bg-bg-soft"
+            class="text-sm text-fg font-medium px-4 py-2.5 border border-border rounded-ylf-sm bg-surface inline-flex cursor-pointer transition items-center justify-center hover:bg-bg-soft"
             @click="router.replace('/')"
           >
             返回待办

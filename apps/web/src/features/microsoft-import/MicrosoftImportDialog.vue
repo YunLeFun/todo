@@ -66,15 +66,15 @@ async function copyCallbackUrl() {
     <DialogPortal>
       <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
       <DialogContent
-        class="rounded-ylf-lg p-6 border border-border bg-surface max-w-460px w-[calc(100vw-2rem)] left-1/2 top-1/2 fixed shadow-panel z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        class="p-6 border border-border rounded-ylf-lg bg-surface max-w-460px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
       >
         <div class="flex gap-3 items-start justify-between">
           <div class="flex gap-3 items-center">
-            <span class="rounded-ylf text-brand bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
-              <span class="i-lucide-cloud-download text-lg" />
+            <span class="text-brand rounded-ylf bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
+              <span class="i-lucide-cloud-download size-5" />
             </span>
             <div>
-              <DialogTitle class="text-base text-fg font-semibold font-heading">
+              <DialogTitle class="text-base text-fg font-heading font-semibold">
                 从微软 To Do 导入
               </DialogTitle>
               <DialogDescription class="text-xs text-fg-muted mt-0.5">
@@ -87,27 +87,27 @@ async function copyCallbackUrl() {
             <button
               type="button"
               aria-label="关闭导入弹窗"
-              class="rounded-ylf-xs text-fg-muted grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-bg-soft"
+              class="text-fg-muted rounded-ylf-sm grid h-8 w-8 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
             >
-              <span class="i-lucide-x text-base" />
+              <span class="i-lucide-x size-4.5" />
             </button>
           </DialogClose>
         </div>
 
         <div class="mt-4 space-y-3">
-          <div class="rounded-ylf p-3.5 border border-border bg-bg/70 space-y-2">
+          <div class="p-3.5 border border-border rounded-ylf bg-bg/70 space-y-2">
             <div class="text-xs text-fg flex gap-2 items-start">
-              <span class="i-lucide-shield-check text-sm text-accent-green-text mt-0.5 shrink-0" />
+              <span class="i-lucide-shield-check text-accent-green-text mt-0.5 shrink-0 size-4" />
               <span>仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code>），不会修改或删除你在微软 To Do 中的任何数据，也不会保存微软登录令牌。</span>
             </div>
             <div class="text-xs text-fg flex gap-2 items-start">
-              <span class="i-lucide-layers text-sm text-brand mt-0.5 shrink-0" />
+              <span class="i-lucide-layers text-brand mt-0.5 shrink-0 size-4" />
               <span>自动迁移自定义清单、默认「任务」并入收件箱、重要标记、截止日期、子步骤、备注和关联链接，并按记录 ID 自动跳过已导入的未移动待办。</span>
             </div>
           </div>
 
           <div
-            class="rounded-ylf-sm text-xs px-3.5 py-2.5 border flex gap-2 items-center"
+            class="text-xs px-3.5 py-2.5 border rounded-ylf-sm flex gap-2 items-center"
             :class="isAuthenticated && uid
               ? 'border-brand/25 bg-brand-soft/60 text-fg'
               : needsReauth && uid
@@ -115,7 +115,7 @@ async function copyCallbackUrl() {
                 : 'border-border bg-bg-soft/70 text-fg-muted'"
           >
             <span
-              class="text-sm shrink-0"
+              class="shrink-0 size-4"
               :class="isAuthenticated && uid
                 ? 'i-lucide-cloud text-brand'
                 : needsReauth && uid
@@ -135,22 +135,22 @@ async function copyCallbackUrl() {
 
           <div
             v-if="!isConfigured"
-            class="rounded-ylf p-3.5 border border-warning/35 bg-warning-soft/60 space-y-2"
+            class="p-3.5 border border-warning/35 rounded-ylf bg-warning-soft/60 space-y-2"
           >
             <p class="text-xs text-warning-text font-semibold flex gap-1.5 items-center">
-              <span class="i-lucide-wrench text-sm shrink-0" />
+              <span class="i-lucide-wrench shrink-0 size-4" />
               尚未配置微软应用客户端 ID（VITE_MS_TODO_CLIENT_ID）
             </p>
             <p class="text-xs text-fg-muted leading-relaxed">
               请在 Microsoft Entra 管理中心注册 SPA 应用、添加 Microsoft Graph 委派权限 <code class="text-[11px] font-mono px-1 rounded bg-surface">Tasks.Read</code>，并配置如下回调地址：
             </p>
             <div class="flex gap-1.5 items-center">
-              <code class="rounded-ylf-xs text-[11px] text-fg font-mono px-2.5 py-1.5 border border-border bg-surface flex-1 truncate">
+              <code class="text-[11px] text-fg font-mono px-2.5 py-1.5 border border-border rounded-ylf-xs bg-surface flex-1 truncate">
                 {{ callbackUrl }}
               </code>
               <button
                 type="button"
-                class="rounded-ylf-xs text-xs text-fg px-2.5 py-1.5 border border-border bg-surface shrink-0 cursor-pointer transition hover:bg-bg-soft"
+                class="text-xs text-fg px-2.5 py-1.5 border border-border rounded-ylf-xs bg-surface shrink-0 cursor-pointer transition hover:bg-bg-soft"
                 @click="copyCallbackUrl"
               >
                 复制
@@ -160,7 +160,7 @@ async function copyCallbackUrl() {
 
           <p
             v-if="errorMessage"
-            class="rounded-ylf-sm text-xs text-danger-text px-3 py-2 border border-danger/25 bg-danger-soft"
+            class="text-xs text-danger-text px-3 py-2 border border-danger/25 rounded-ylf-sm bg-danger-soft"
           >
             {{ errorMessage }}
           </p>
@@ -170,7 +170,7 @@ async function copyCallbackUrl() {
           <DialogClose as-child>
             <button
               type="button"
-              class="rounded-ylf-sm text-sm text-fg-muted font-medium px-3.5 py-2 border border-border bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft"
+              class="text-sm text-fg-muted font-medium px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft"
             >
               取消
             </button>
@@ -180,11 +180,11 @@ async function copyCallbackUrl() {
             v-if="isConfigured"
             type="button"
             :disabled="starting || !isOnline"
-            class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2 bg-brand inline-flex gap-2 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-50 disabled:cursor-not-allowed"
+            class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand inline-flex gap-2 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-50 disabled:cursor-not-allowed"
             @click="handleStartAuth"
           >
-            <span v-if="starting" class="i-lucide-loader-2 text-base animate-spin" />
-            <span v-else class="i-lucide-arrow-right text-base" />
+            <span v-if="starting" class="i-lucide-loader-2 size-4.5 animate-spin" />
+            <span v-else class="i-lucide-arrow-right size-4.5" />
             <span>{{ !isOnline ? '当前离线，无法连接微软' : starting ? '正在跳转微软授权…' : '授权并读取微软 To Do' }}</span>
           </button>
         </div>

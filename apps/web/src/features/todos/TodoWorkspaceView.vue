@@ -219,7 +219,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 </script>
 
 <template>
-  <div class="font-ui text-fg bg-bg flex w-full overflow-hidden h-svh">
+  <div class="text-fg font-ui bg-bg flex w-full overflow-hidden h-svh">
     <div class="h-full hidden md:block">
       <AppSidebar
         @open-shortcuts="shortcutsOpen = true"
@@ -238,7 +238,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <Transition name="sidebar-slide">
       <div
         v-if="mobileSidebarOpen"
-        class="h-full left-0 top-0 fixed z-ylf-modal md:hidden"
+        class="h-full max-w-[85vw] shadow-panel left-0 top-0 fixed z-ylf-modal md:hidden"
       >
         <AppSidebar
           @navigate="mobileSidebarOpen = false"

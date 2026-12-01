@@ -2,7 +2,6 @@
 import type { SmartViewKey, TodoListGroupView, TodoListItem } from './store'
 import { useDark, useToggle } from '@vueuse/core'
 import { computed, defineAsyncComponent, ref } from 'vue'
-import { useAuth } from '@/features/auth'
 import AccountMenu from './AccountMenu.vue'
 import SidebarListItem from './SidebarListItem.vue'
 import { useTodoStore } from './store'
@@ -20,7 +19,6 @@ const GroupDialog = defineAsyncComponent(() => import('./GroupDialog.vue'))
 const UngroupDialog = defineAsyncComponent(() => import('./UngroupDialog.vue'))
 
 const store = useTodoStore()
-const { isAuthenticated, needsReauth } = useAuth()
 
 const isDark = useDark({
   selector: 'html',
@@ -177,24 +175,19 @@ async function onUngroupedDrop(event: DragEvent) {
 </script>
 
 <template>
-  <aside class="border-r border-border bg-surface flex flex-col h-full w-272px select-none">
+  <aside class="border-r border-border bg-bg-soft flex flex-col h-full w-272px select-none">
     <div class="px-4 pb-3 pt-4 flex items-center justify-between">
       <div class="flex gap-2.5 items-center">
-        <span class="rounded-ylf-sm shrink-0 h-8.5 w-8.5 block relative shadow-soft-sm">
+        <span class="rounded-ylf-sm shrink-0 h-8.5 w-8.5 block shadow-soft-sm">
           <img
             src="/todo-app-icon.svg"
             alt=""
             aria-hidden="true"
             class="rounded-ylf-sm h-full w-full block"
           >
-          <span
-            v-if="isAuthenticated || needsReauth"
-            class="rounded-ylf-pill h-2.5 w-2.5 ring-2 ring-surface absolute -bottom-0.5 -right-0.5"
-            :class="needsReauth ? 'bg-palette-sun' : store.syncing ? 'bg-palette-cyan animate-pulse' : 'bg-palette-green'"
-          />
         </span>
         <div>
-          <span class="text-sm text-fg leading-tight font-semibold block font-heading">云乐坊待办</span>
+          <span class="text-sm text-fg leading-tight font-heading font-semibold block">云待办</span>
           <span class="text-[11px] text-fg-muted block">todo.yunle.fun</span>
         </div>
       </div>
@@ -204,20 +197,20 @@ async function onUngroupedDrop(event: DragEvent) {
           type="button"
           aria-label="查看键盘快捷键"
           title="键盘快捷键 (?)"
-          class="rounded-ylf-sm text-fg-muted border border-border bg-bg-soft/60 grid h-8 w-8 cursor-pointer transition place-items-center hover:text-fg hover:border-border-strong hover:bg-bg-soft"
+          class="text-fg-muted rounded-ylf-sm grid h-8 w-8 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
           @click="emit('openShortcuts')"
         >
-          <span class="i-lucide-keyboard text-sm" />
+          <span class="i-lucide-keyboard size-4" />
         </button>
 
         <button
           type="button"
           :aria-label="isDark ? '切换亮色模式' : '切换暗色模式'"
           :title="isDark ? '切换亮色模式' : '切换暗色模式'"
-          class="rounded-ylf-sm text-fg-muted border border-border bg-bg-soft/60 grid h-8 w-8 cursor-pointer transition place-items-center hover:text-fg hover:border-border-strong hover:bg-bg-soft"
+          class="text-fg-muted rounded-ylf-sm grid h-8 w-8 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
           @click="toggleDark()"
         >
-          <span :class="isDark ? 'i-lucide-sun text-sm text-palette-sun' : 'i-lucide-moon text-sm'" />
+          <span :class="isDark ? 'i-lucide-sun size-4' : 'i-lucide-moon size-4'" />
         </button>
       </div>
     </div>
@@ -227,25 +220,28 @@ async function onUngroupedDrop(event: DragEvent) {
         <li v-for="view in SMART_VIEW_LIST" :key="view.key">
           <button
             type="button"
-            class="rounded-ylf-sm text-sm px-2.5 py-1.5 flex gap-2.5 min-h-40px w-full cursor-pointer transition items-center relative"
+            class="group text-sm px-2.5 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center max-md:min-h-11"
             :class="store.activeNav.type === 'smart' && store.activeNav.key === view.key
-              ? view.activeNavClass
-              : 'text-fg hover:bg-bg-soft'"
+              ? 'bg-surface text-fg font-medium shadow-soft-sm ring-1 ring-border/60 dark:bg-surface-raised dark:ring-border'
+              : 'text-fg hover:bg-fg/5'"
             @click="selectSmart(view.key)"
           >
-            <span
-              class="rounded-ylf-xs shrink-0 grid h-6.5 w-6.5 transition-colors place-items-center"
-              :class="store.activeNav.type === 'smart' && store.activeNav.key === view.key
-                ? [view.iconBgClass, view.iconTextClass]
-                : 'bg-bg-soft/80 text-fg-muted'"
-            >
-              <span class="text-sm" :class="view.icon" />
+            <span class="shrink-0 grid h-5 w-5 place-items-center">
+              <span
+                class="size-4 transition-colors"
+                :class="[
+                  view.icon,
+                  store.activeNav.type === 'smart' && store.activeNav.key === view.key
+                    ? view.iconTextClass
+                    : 'text-fg-muted group-hover:text-fg',
+                ]"
+              />
             </span>
             <span class="text-left flex-1 truncate">{{ view.label }}</span>
             <span
               v-if="store.smartCounts[view.key] > 0"
-              class="text-xs px-1.5 py-0.5 tabular-nums"
-              :class="store.activeNav.type === 'smart' && store.activeNav.key === view.key ? 'opacity-90 font-semibold' : 'text-fg-muted'"
+              class="text-xs ml-auto tabular-nums"
+              :class="store.activeNav.type === 'smart' && store.activeNav.key === view.key ? 'text-fg-muted' : 'text-fg-subtle'"
             >
               {{ store.smartCounts[view.key] }}
             </span>
@@ -261,19 +257,19 @@ async function onUngroupedDrop(event: DragEvent) {
               type="button"
               aria-label="新建分组"
               title="新建分组"
-              class="rounded-ylf-2xs text-fg-muted grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-bg-soft"
+              class="text-fg-muted rounded-ylf-2xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
               @click="openCreateGroup"
             >
-              <span class="i-lucide-folder-plus text-sm" />
+              <span class="i-lucide-folder-plus size-4" />
             </button>
             <button
               type="button"
               aria-label="新建清单"
               title="新建清单"
-              class="rounded-ylf-2xs text-fg-muted grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-bg-soft"
+              class="text-fg-muted rounded-ylf-2xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
               @click="openCreateList()"
             >
-              <span class="i-lucide-plus text-sm" />
+              <span class="i-lucide-plus size-4" />
             </button>
           </div>
         </div>
@@ -297,58 +293,58 @@ async function onUngroupedDrop(event: DragEvent) {
                 <button
                   type="button"
                   :aria-expanded="group.isExpanded"
-                  class="rounded-ylf-sm text-sm text-fg px-2 py-1.5 pr-22 flex gap-2 min-h-36px w-full cursor-pointer transition items-center hover:bg-bg-soft"
+                  class="text-sm text-fg px-2.5 pr-22 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center hover:bg-fg/5 max-md:min-h-11"
                   @click="store.toggleGroupExpanded(group.id)"
                 >
-                  <span
-                    class="i-lucide-chevron-right text-xs text-fg-subtle shrink-0 transition-transform duration-150"
-                    :class="group.isExpanded ? 'rotate-90' : ''"
-                  />
-                  <span
-                    class="text-sm text-fg-muted shrink-0"
-                    :class="group.isExpanded ? 'i-lucide-folder-open' : 'i-lucide-folder'"
-                  />
+                  <span class="shrink-0 grid h-5 w-5 place-items-center">
+                    <span
+                      class="i-lucide-chevron-right text-fg-subtle size-3.5 transition-transform duration-150"
+                      :class="group.isExpanded ? 'rotate-90' : ''"
+                    />
+                  </span>
                   <span class="font-medium text-left flex-1 truncate">{{ group.name }}</span>
                 </button>
 
                 <div class="flex gap-0.5 items-center right-1.5 absolute">
                   <span
                     v-if="!group.isExpanded && group.openTaskCount > 0"
-                    class="text-xs text-fg-muted px-1.5 tabular-nums group-hover:hidden"
+                    class="text-xs text-fg-subtle pr-1 tabular-nums group-focus-within:hidden group-hover:hidden"
                   >
                     {{ group.openTaskCount }}
                   </span>
-                  <button
-                    type="button"
-                    aria-label="在此分组新建清单"
-                    title="在此分组新建清单"
-                    class="touch-visible rounded-ylf-2xs text-fg-muted opacity-0 grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-surface focus-visible:opacity-100 group-hover:opacity-100"
-                    @click.stop="openCreateList(group.id)"
-                  >
-                    <span class="i-lucide-plus text-xs" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="重命名分组"
-                    title="重命名分组"
-                    class="touch-visible rounded-ylf-2xs text-fg-muted opacity-0 grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-surface focus-visible:opacity-100 group-hover:opacity-100"
-                    @click.stop="openRenameGroup(group)"
-                  >
-                    <span class="i-lucide-pencil text-xs" />
-                  </button>
-                  <button
-                    type="button"
-                    aria-label="解散分组"
-                    title="解散分组"
-                    class="touch-visible rounded-ylf-2xs text-fg-muted opacity-0 grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft focus-visible:opacity-100 group-hover:opacity-100"
-                    @click.stop="pendingUngroup = group"
-                  >
-                    <span class="i-lucide-folder-x text-xs" />
-                  </button>
+                  <div class="gap-0.5 hidden items-center [@media(hover:none)]:flex group-focus-within:flex group-hover:flex">
+                    <button
+                      type="button"
+                      aria-label="在此分组新建清单"
+                      title="在此分组新建清单"
+                      class="text-fg-muted rounded-ylf-2xs grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
+                      @click.stop="openCreateList(group.id)"
+                    >
+                      <span class="i-lucide-plus size-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="重命名分组"
+                      title="重命名分组"
+                      class="text-fg-muted rounded-ylf-2xs grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
+                      @click.stop="openRenameGroup(group)"
+                    >
+                      <span class="i-lucide-pencil size-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="解散分组"
+                      title="解散分组"
+                      class="text-fg-muted rounded-ylf-2xs grid h-6.5 w-6.5 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft"
+                      @click.stop="pendingUngroup = group"
+                    >
+                      <span class="i-lucide-folder-x size-3.5" />
+                    </button>
+                  </div>
                 </div>
               </div>
 
-              <div v-if="group.isExpanded" class="ml-3 mt-0.5 pl-3 border-l border-border/60">
+              <div v-if="group.isExpanded" class="ml-5 mt-0.5 pl-9px border-l border-border/50">
                 <p v-if="!group.lists.length" class="text-[11px] text-fg-subtle px-2.5 py-1.5">
                   暂无清单
                 </p>
@@ -372,13 +368,13 @@ async function onUngroupedDrop(event: DragEvent) {
 
           <div
             v-if="draggingListHasGroup"
-            class="rounded-ylf-sm text-xs text-fg-muted px-3 py-2 border border-dashed flex gap-1.5 transition-colors items-center justify-center"
-            :class="dropTargetUngrouped ? 'border-brand text-brand bg-brand-soft/60' : 'border-border-strong bg-bg-soft/40'"
+            class="text-xs text-fg-muted px-3 py-2 border rounded-ylf-sm border-dashed flex gap-1.5 transition-colors items-center justify-center"
+            :class="dropTargetUngrouped ? 'border-brand text-brand bg-brand-soft/60' : 'border-border-strong bg-surface/60'"
             @dragover.prevent="dropTargetUngrouped = true; dropTargetGroupId = null"
             @dragleave="dropTargetUngrouped = false"
             @drop.prevent="onUngroupedDrop($event)"
           >
-            <span class="i-lucide-folder-output text-xs" />
+            <span class="i-lucide-folder-output size-3.5" />
             <span>拖到此处移出分组</span>
           </div>
 
@@ -400,7 +396,7 @@ async function onUngroupedDrop(event: DragEvent) {
       </div>
     </nav>
 
-    <div class="safe-bottom p-3 border-t border-border">
+    <div class="safe-bottom p-3 border-t border-border/70">
       <AccountMenu @open-microsoft-import="emit('openMicrosoftImport')" />
     </div>
 

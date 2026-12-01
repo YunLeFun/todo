@@ -146,17 +146,17 @@ async function handleSignOut() {
         ref="menuRef"
         role="menu"
         aria-label="账号与数据操作"
-        class="rounded-ylf text-sm text-fg mb-2 p-1.5 border border-border bg-surface min-w-232px w-full bottom-full left-0 absolute shadow-panel z-ylf-popover"
+        class="text-sm text-fg mb-2 p-1.5 border border-border rounded-ylf bg-surface min-w-232px w-full shadow-panel bottom-full left-0 absolute z-ylf-popover"
         @keydown="handleMenuKeydown"
       >
         <button
           v-if="!isAuthenticated"
           type="button"
           role="menuitem"
-          class="rounded-ylf-sm text-fg px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
           @click="closeMenu(); startLogin()"
         >
-          <span class="i-lucide-log-in text-base shrink-0" />
+          <span class="i-lucide-log-in shrink-0 size-4.5" />
           <span>{{ needsReauth ? '重新授权云乐坊账号' : '登录云乐坊账号同步' }}</span>
         </button>
 
@@ -165,11 +165,11 @@ async function handleSignOut() {
           type="button"
           role="menuitem"
           :disabled="store.syncing || !isOnline"
-          class="rounded-ylf-sm text-fg px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft disabled:opacity-55 disabled:cursor-not-allowed"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft disabled:opacity-55 disabled:cursor-not-allowed"
           @click="handleSync"
         >
           <span
-            class="text-base shrink-0"
+            class="shrink-0 size-4.5"
             :class="!isOnline
               ? 'i-lucide-wifi-off text-palette-coral'
               : ['i-lucide-refresh-cw', store.syncing ? 'animate-spin' : '']"
@@ -180,20 +180,20 @@ async function handleSignOut() {
         <button
           type="button"
           role="menuitem"
-          class="rounded-ylf-sm text-fg px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
           @click="closeMenu(); emit('openMicrosoftImport')"
         >
-          <span class="i-lucide-cloud-download text-base shrink-0" />
+          <span class="i-lucide-cloud-download shrink-0 size-4.5" />
           <span>从微软 To Do 导入</span>
         </button>
 
         <button
           type="button"
           role="menuitem"
-          class="rounded-ylf-sm text-fg px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
           @click="handleExport"
         >
-          <span class="i-lucide-download text-base shrink-0" />
+          <span class="i-lucide-download shrink-0 size-4.5" />
           <span>导出 JSON 备份</span>
         </button>
 
@@ -201,10 +201,10 @@ async function handleSignOut() {
           v-if="isAuthenticated"
           type="button"
           role="menuitem"
-          class="rounded-ylf-sm text-fg px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
           @click="closeMenu(); switchAccount()"
         >
-          <span class="i-lucide-arrow-left-right text-base shrink-0" />
+          <span class="i-lucide-arrow-left-right shrink-0 size-4.5" />
           <span>切换云乐坊账号</span>
         </button>
 
@@ -213,10 +213,10 @@ async function handleSignOut() {
           <button
             type="button"
             role="menuitem"
-            class="rounded-ylf-sm text-danger-text px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-danger-soft hover:bg-danger-soft"
+            class="text-danger-text px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-danger-soft hover:bg-danger-soft"
             @click="handleSignOut"
           >
-            <span class="i-lucide-log-out text-base shrink-0" />
+            <span class="i-lucide-log-out shrink-0 size-4.5" />
             <span>退出账号（切回本地）</span>
           </button>
         </template>
@@ -228,16 +228,16 @@ async function handleSignOut() {
       type="button"
       aria-haspopup="menu"
       :aria-expanded="menuOpen"
-      class="rounded-ylf px-3 py-2 text-left border border-border bg-surface flex gap-2.5 w-full cursor-pointer transition items-center hover:border-border-strong hover:bg-surface-raised"
+      class="px-2.5 py-2 text-left rounded-ylf flex gap-2.5 w-full cursor-pointer transition items-center hover:bg-fg/5"
       @click="toggleMenu"
     >
       <span
-        class="rounded-ylf-pill text-sm font-semibold shrink-0 grid h-8 w-8 place-items-center"
-        :class="isAuthenticated ? 'bg-brand-soft text-brand' : needsReauth ? 'bg-warning-soft text-warning-text' : 'bg-bg-soft text-fg-muted'"
+        class="text-sm font-semibold rounded-ylf-pill shrink-0 grid h-8 w-8 place-items-center"
+        :class="isAuthenticated ? 'bg-brand-soft text-brand' : needsReauth ? 'bg-warning-soft text-warning-text' : 'bg-fg/8 text-fg-muted'"
       >
-        <span v-if="isAuthenticated" class="i-lucide-cloud text-base" />
-        <span v-else-if="needsReauth" class="i-lucide-key-round text-base" />
-        <span v-else class="i-lucide-hard-drive text-base" />
+        <span v-if="isAuthenticated" class="i-lucide-cloud size-4.5" />
+        <span v-else-if="needsReauth" class="i-lucide-key-round size-4.5" />
+        <span v-else class="i-lucide-hard-drive size-4.5" />
       </span>
 
       <span class="flex-1 min-w-0">
@@ -246,7 +246,7 @@ async function handleSignOut() {
       </span>
 
       <span
-        class="i-lucide-chevrons-up-down text-sm text-fg-subtle shrink-0 transition-transform"
+        class="i-lucide-chevrons-up-down text-fg-subtle shrink-0 size-4 transition-transform"
         :class="{ 'rotate-180 text-fg': menuOpen }"
       />
     </button>

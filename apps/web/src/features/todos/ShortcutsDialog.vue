@@ -92,11 +92,11 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
     <DialogPortal>
       <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
       <DialogContent
-        class="rounded-ylf-lg p-6 border border-border bg-surface max-w-520px w-[calc(100vw-2rem)] left-1/2 top-1/2 fixed shadow-panel z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        class="p-6 border border-border rounded-ylf-lg bg-surface max-w-520px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
       >
         <div class="flex gap-3 items-start justify-between">
           <div>
-            <DialogTitle class="text-base text-fg font-semibold font-heading">
+            <DialogTitle class="text-base text-fg font-heading font-semibold">
               键盘快捷键
             </DialogTitle>
             <DialogDescription class="text-xs text-fg-muted mt-1">
@@ -107,9 +107,9 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
             <button
               type="button"
               aria-label="关闭快捷键指南"
-              class="rounded-ylf-xs text-fg-muted grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-bg-soft"
+              class="text-fg-muted rounded-ylf-sm grid h-8 w-8 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
             >
-              <span class="i-lucide-x text-base" />
+              <span class="i-lucide-x size-4.5" />
             </button>
           </DialogClose>
         </div>
@@ -118,7 +118,7 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
           <div
             v-for="group in shortcutGroups"
             :key="group.title"
-            class="rounded-ylf p-3.5 border border-border/80 bg-bg/60 space-y-2.5"
+            class="p-3.5 border border-border/80 rounded-ylf bg-bg/60 space-y-2.5"
             :class="group.title === '智能视图切换' ? 'sm:col-span-2' : ''"
           >
             <h3 class="text-xs text-fg-muted font-medium">
@@ -138,7 +138,7 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
                   <kbd
                     v-for="key in item.keys"
                     :key="key"
-                    class="rounded-ylf-2xs text-[11px] text-fg-muted font-mono px-1.5 py-0.5 text-center border border-border bg-surface min-w-22px shadow-2xs"
+                    class="text-[11px] text-fg-muted font-mono px-1.5 py-0.5 text-center border border-border rounded-ylf-2xs bg-surface min-w-22px shadow-2xs"
                   >
                     {{ key }}
                   </kbd>
@@ -161,7 +161,7 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
             role="switch"
             :aria-checked="shortcutsEnabled"
             aria-label="启用单键快捷键"
-            class="rounded-ylf-pill p-0.5 flex shrink-0 h-6 w-11 cursor-pointer transition-colors items-center"
+            class="p-0.5 rounded-ylf-pill flex shrink-0 h-6 w-11 cursor-pointer transition-colors items-center"
             :class="shortcutsEnabled ? 'bg-brand justify-end' : 'bg-bg-mute justify-start'"
             @click="shortcutsEnabled = !shortcutsEnabled"
           >

@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import type { TodoSortMode } from './store'
-import { refDebounced, useOnline } from '@vueuse/core'
+import { refDebounced, useOnline, useScroll } from '@vueuse/core'
 import { computed, nextTick, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import { formatHeaderDate } from './date-utils'
+import { parseListTitle } from './list-title'
 import QuickAddBar from './QuickAddBar.vue'
 import { useTodoStore } from './store'
 import TaskItem from './TaskItem.vue'
 import { useToast } from './use-toast'
-import { ACCENT_STYLES, getListAccentTone, SMART_VIEW_META } from './view-theme'
+import { ACCENT_STYLES, SMART_VIEW_META } from './view-theme'
 
 interface Props {
   keyboardTaskId?: string | null
@@ -26,9 +27,13 @@ const RING_RADIUS = 9
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
 
 const store = useTodoStore()
-const { sessionId, isAuthenticated, needsReauth, startLogin } = useAuth()
+const { sessionId, needsReauth, startLogin } = useAuth()
 const { showToast } = useToast()
 const isOnline = useOnline()
+
+const scrollContainerRef = ref<HTMLElement | null>(null)
+const { arrivedState } = useScroll(scrollContainerRef)
+const isScrolled = computed(() => !arrivedState.top)
 
 const quickAddRef = ref<InstanceType<typeof QuickAddBar> | null>(null)
 const searchInputRef = ref<HTMLInputElement | null>(null)
@@ -57,36 +62,32 @@ function cycleSortMode() {
 const isCompletedView = computed(() => store.activeNav.type === 'smart' && store.activeNav.key === 'completed')
 const showListBadges = computed(() => store.activeNav.type === 'smart')
 
+const parsedCurrentListTitle = computed(() => {
+  if (store.activeNav.type !== 'list')
+    return null
+  return parseListTitle(store.currentHeading)
+})
+
+const headerTitle = computed(() => {
+  return parsedCurrentListTitle.value
+    ? parsedCurrentListTitle.value.label
+    : store.currentHeading
+})
+
 const activeTheme = computed(() => {
   const nav = store.activeNav
   if (nav.type === 'smart') {
-    const meta = SMART_VIEW_META[nav.key]
-    return {
-      icon: meta.icon,
-      ...ACCENT_STYLES[
-        nav.key === 'important'
-          ? 'sun'
-          : nav.key === 'planned'
-            ? 'cyan'
-            : nav.key === 'completed'
-              ? 'green'
-              : 'blue'
-      ],
-      emptyTitle: meta.emptyTitle,
-      emptyDescription: meta.emptyDescription,
-    }
+    return SMART_VIEW_META[nav.key]
   }
-  const tone = getListAccentTone(nav.listId)
   return {
-    icon: 'i-lucide-list-todo',
-    ...ACCENT_STYLES[tone],
+    icon: 'i-lucide-list',
+    canvasClass: ACCENT_STYLES.blue.canvasClass,
+    iconBgClass: 'bg-bg-soft',
+    iconTextClass: 'text-fg-muted',
+    ringStrokeVar: 'var(--ylf-c-brand)',
     emptyTitle: '这个清单还是空的',
     emptyDescription: '在上方写下第一件事，它会自动归类到此清单中',
   }
-})
-
-const visibleActiveCount = computed(() => {
-  return isCompletedView.value ? store.completedTasks.length : store.activeTasks.length
 })
 
 const ringDashoffset = computed(() => {
@@ -94,14 +95,7 @@ const ringDashoffset = computed(() => {
   return RING_CIRCUMFERENCE * (1 - pct / 100)
 })
 
-const todaySummary = computed(() => {
-  const dateText = formatHeaderDate(store.todayKey)
-  if (!isOnline.value)
-    return `${dateText} · 当前离线，更改保存在本地`
-  if (isAuthenticated.value && store.pendingCount > 0)
-    return `${dateText} · 有 ${store.pendingCount} 条待上传更改`
-  return dateText
-})
+const todaySummary = computed(() => formatHeaderDate(store.todayKey))
 
 const groupToneClasses: Record<'coral' | 'blue' | 'cyan' | 'neutral', { badge: string, dot: string }> = {
   coral: { badge: 'text-danger-text', dot: 'bg-palette-coral' },
@@ -114,12 +108,6 @@ function getTaskListName(listId?: string): string | undefined {
   return listId
     ? store.listTitleMap.get(listId)
     : undefined
-}
-
-function getTaskListTone(listId?: string) {
-  return listId
-    ? getListAccentTone(listId)
-    : 'blue'
 }
 
 function clearSearch() {
@@ -159,20 +147,6 @@ async function toggleCompleteWithUndo(taskId: string) {
   })
 }
 
-async function handleManualSync() {
-  const originUid = store.activeUid
-  const originSessionId = sessionId.value
-  const outcome = await store.syncNow()
-  if (store.activeUid !== originUid || sessionId.value !== originSessionId)
-    return
-  if (outcome === 'synced' && store.pendingCount === 0)
-    showToast({ message: '已与云端保持同步', tone: 'success' })
-  else if (outcome === 'offline')
-    showToast({ message: '当前处于离线状态，恢复网络后将自动同步', tone: 'warning' })
-  else if (outcome === 'reauth_required')
-    showToast({ message: '登录授权已过期，请重新授权后再同步', tone: 'warning' })
-}
-
 function focusQuickAdd() {
   quickAddRef.value?.focus()
 }
@@ -204,40 +178,49 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
 <template>
   <section class="todo-canvas-bg flex flex-1 flex-col min-w-0" :class="activeTheme.canvasClass">
-    <header class="px-4 py-3 border-b border-border bg-surface/85 backdrop-blur-md sm:px-6">
+    <header
+      class="px-4 py-3 border-b transition-colors duration-150 sm:px-6"
+      :class="isScrolled
+        ? 'border-border/70 bg-bg/75 backdrop-blur-md'
+        : 'border-transparent bg-transparent'"
+    >
       <div class="mx-auto flex gap-3 max-w-780px items-center justify-between">
-        <div class="flex gap-2.5 min-w-0 items-center">
+        <div class="flex flex-1 gap-2.5 min-w-0 items-center">
           <button
             type="button"
             aria-label="打开侧边栏"
-            class="rounded-ylf-sm text-fg-muted border border-border bg-surface shrink-0 grid h-9 w-9 cursor-pointer place-items-center hover:text-fg hover:bg-bg-soft md:hidden"
+            class="text-fg-muted rounded-ylf-sm shrink-0 grid h-9 w-9 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 md:hidden"
             @click="emit('openSidebar')"
           >
-            <span class="i-lucide-menu text-base" />
+            <span class="i-lucide-menu size-4.5" />
           </button>
 
           <span
             class="rounded-ylf-sm shrink-0 h-9 w-9 hidden place-items-center sm:grid"
             :class="[activeTheme.iconBgClass, activeTheme.iconTextClass]"
           >
-            <span class="text-lg" :class="activeTheme.icon" />
+            <span
+              v-if="parsedCurrentListTitle?.emoji"
+              class="text-lg leading-none"
+              aria-hidden="true"
+            >
+              {{ parsedCurrentListTitle.emoji }}
+            </span>
+            <span v-else class="size-5" :class="activeTheme.icon" />
           </span>
 
           <div class="min-w-0">
             <div class="flex gap-2 items-center">
-              <h1 class="text-lg text-fg leading-tight font-semibold truncate font-heading">
-                {{ store.currentHeading }}
+              <h1 class="text-lg text-fg leading-tight font-heading font-semibold truncate">
+                {{ headerTitle }}
               </h1>
-              <span class="rounded-ylf-pill text-xs text-fg-muted px-2 py-0.5 bg-bg-soft tabular-nums">
-                {{ visibleActiveCount }}
-              </span>
 
               <span
                 v-if="store.initialized && store.viewProgress.total > 0 && !isCompletedView"
                 :title="`当前视图已完成 ${store.viewProgress.completed} / ${store.viewProgress.total} 项 (${store.viewProgress.percent}%)`"
-                class="rounded-ylf-pill text-[11px] text-fg-muted px-2 py-0.5 bg-bg-soft/90 gap-1.5 hidden items-center tabular-nums sm:inline-flex"
+                class="text-xs text-fg-subtle gap-1.5 hidden items-center tabular-nums sm:inline-flex"
               >
-                <svg viewBox="0 0 24 24" class="h-4 w-4 -rotate-90" aria-hidden="true">
+                <svg viewBox="0 0 24 24" class="size-4.5 -rotate-90" aria-hidden="true">
                   <circle
                     cx="12"
                     cy="12"
@@ -268,33 +251,33 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
           </div>
         </div>
 
-        <div class="flex gap-1.5 items-center sm:gap-2">
+        <div class="flex shrink-0 gap-1.5 items-center sm:gap-2">
           <button
             type="button"
             aria-label="搜索待办"
-            class="rounded-ylf-sm text-fg-muted border border-border bg-surface grid h-8.5 w-8.5 cursor-pointer place-items-center hover:text-fg hover:bg-bg-soft sm:hidden"
+            class="text-fg-muted rounded-ylf-sm grid h-8.5 w-8.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 sm:hidden"
             @click="toggleMobileSearch"
           >
-            <span :class="mobileSearchOpen ? 'i-lucide-x text-sm' : 'i-lucide-search text-sm'" />
+            <span :class="mobileSearchOpen ? 'i-lucide-x size-4' : 'i-lucide-search size-4'" />
           </button>
 
           <label class="hidden relative sm:block">
-            <span class="i-lucide-search text-sm text-fg-subtle pointer-events-none left-2.5 top-1/2 absolute -translate-y-1/2" />
+            <span class="i-lucide-search text-fg-subtle size-4 pointer-events-none left-2.5 top-1/2 absolute -translate-y-1/2" />
             <input
               ref="searchInputRef"
               v-model="rawSearch"
               type="search"
               placeholder="搜索待办 (/)"
-              class="rounded-ylf-sm text-xs text-fg pl-8 pr-7 outline-none border border-border bg-bg h-8.5 w-40 transition focus:border-brand focus:w-54"
+              class="text-xs text-fg pl-8 pr-7 outline-none border border-transparent rounded-ylf-sm bg-fg/5 h-8.5 w-40 transition focus:border-brand focus:bg-surface focus:w-54"
             >
             <button
               v-if="rawSearch"
               type="button"
               aria-label="清空搜索"
-              class="rounded-ylf-2xs text-fg-muted grid h-5 w-5 cursor-pointer right-1.5 top-1/2 place-items-center absolute hover:text-fg hover:bg-bg-soft -translate-y-1/2"
+              class="text-fg-muted rounded-ylf-2xs grid h-5 w-5 cursor-pointer right-1.5 top-1/2 place-items-center absolute hover:text-fg hover:bg-fg/5 -translate-y-1/2"
               @click="clearSearch"
             >
-              <span class="i-lucide-x text-xs" />
+              <span class="i-lucide-x size-3.5" />
             </button>
           </label>
 
@@ -302,27 +285,31 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             v-if="!isCompletedView"
             type="button"
             title="切换排序方式"
-            class="rounded-ylf-sm text-xs text-fg-muted px-2.5 border border-border bg-surface inline-flex gap-1 h-8.5 cursor-pointer transition items-center hover:text-fg hover:bg-bg-soft"
+            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center hover:text-fg sm:px-2.5 hover:bg-fg/5 sm:w-auto"
             @click="cycleSortMode"
           >
-            <span class="i-lucide-arrow-up-down text-xs" />
+            <span class="i-lucide-arrow-up-down size-3.5" />
             <span class="hidden sm:inline">{{ sortLabels[store.sortMode] }}</span>
           </button>
 
-          <button
-            v-if="isAuthenticated"
-            type="button"
-            :disabled="store.syncing || !isOnline"
-            :title="isOnline ? '立即同步' : '当前离线'"
-            class="rounded-ylf-sm text-xs text-fg-muted font-medium px-2.5 border border-border bg-surface inline-flex gap-1.5 h-8.5 cursor-pointer transition items-center hover:text-fg hover:bg-bg-soft disabled:opacity-55 disabled:cursor-not-allowed"
-            @click="handleManualSync"
+          <span
+            v-if="!isOnline"
+            title="当前离线，更改保存在本地"
+            class="text-xs text-warning-text px-2 rounded-ylf-pill bg-warning-soft/60 inline-flex shrink-0 gap-1 h-7 items-center"
           >
-            <span
-              :class="isOnline
-                ? ['i-lucide-refresh-cw text-sm', store.syncing ? 'animate-spin text-brand' : '']
-                : 'i-lucide-wifi-off text-sm text-palette-coral'"
-            />
-            <span class="hidden sm:inline">{{ !isOnline ? '离线' : store.syncing ? '同步中' : '同步' }}</span>
+            <span class="i-lucide-cloud-off size-3.5" />
+            <span>离线</span>
+          </span>
+
+          <button
+            v-else-if="needsReauth"
+            type="button"
+            title="登录授权已过期，点击重新授权"
+            class="text-xs text-warning-text px-2 rounded-ylf-pill bg-warning-soft/60 inline-flex shrink-0 gap-1 h-7 cursor-pointer transition items-center hover:bg-warning-soft"
+            @click="startLogin"
+          >
+            <span class="i-lucide-cloud-off size-3.5" />
+            <span>需重新授权</span>
           </button>
         </div>
       </div>
@@ -333,33 +320,33 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
           v-model="rawSearch"
           type="search"
           placeholder="搜索待办关键词…"
-          class="rounded-ylf-sm text-sm text-fg px-3 py-2 pr-8 outline-none border border-border bg-bg w-full focus:border-brand"
+          class="text-sm text-fg px-3 py-2 pr-8 outline-none border border-transparent rounded-ylf-sm bg-fg/5 w-full transition focus:border-brand focus:bg-surface"
         >
         <button
           v-if="rawSearch"
           type="button"
           aria-label="清空搜索"
-          class="rounded-ylf-2xs text-fg-muted grid h-6 w-6 cursor-pointer right-2 top-1/2 place-items-center absolute hover:text-fg -translate-y-1/2"
+          class="text-fg-muted rounded-ylf-2xs grid h-6 w-6 cursor-pointer right-2 top-1/2 place-items-center absolute hover:text-fg -translate-y-1/2"
           @click="clearSearch"
         >
-          <span class="i-lucide-x text-xs" />
+          <span class="i-lucide-x size-3.5" />
         </button>
       </div>
     </header>
 
-    <div class="px-4 pb-24 pt-5 flex-1 overflow-y-auto sm:px-6 md:pb-8">
+    <div ref="scrollContainerRef" class="px-4 pb-24 pt-5 flex-1 overflow-y-auto sm:px-6 md:pb-8">
       <div class="mx-auto max-w-780px space-y-4">
         <div
           v-if="needsReauth"
-          class="rounded-ylf text-sm text-warning-text px-4 py-3 border border-warning/35 bg-warning-soft flex flex-wrap gap-3 items-center justify-between"
+          class="text-sm text-warning-text px-4 py-3 border border-warning/35 rounded-ylf bg-warning-soft flex flex-wrap gap-3 items-center justify-between"
         >
           <div class="flex gap-2.5 items-center">
-            <span class="i-lucide-key-round text-base shrink-0" />
+            <span class="i-lucide-key-round shrink-0 size-4.5" />
             <span>云乐坊登录授权已过期。你离线编辑的 {{ store.pendingCount }} 条更改已安全保留，重新登录后继续提交。</span>
           </div>
           <button
             type="button"
-            class="rounded-ylf-sm text-xs text-fg-onAccent font-medium px-3 py-1.5 bg-brand cursor-pointer hover:bg-brand-hover"
+            class="text-xs text-fg-onAccent font-medium px-3 py-1.5 rounded-ylf-sm bg-brand cursor-pointer hover:bg-brand-hover"
             @click="startLogin"
           >
             重新授权
@@ -369,7 +356,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
         <div
           v-for="notice in store.notices"
           :key="notice.id"
-          class="rounded-ylf text-xs px-3.5 py-2.5 border flex gap-3 items-center justify-between"
+          class="text-xs px-3.5 py-2.5 border rounded-ylf flex gap-3 items-center justify-between"
           :class="notice.kind === 'conflict'
             ? 'border-warning/35 bg-warning-soft text-warning-text'
             : 'border-danger/30 bg-danger-soft text-danger-text'"
@@ -381,7 +368,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             class="rounded-ylf-2xs grid h-6 w-6 cursor-pointer place-items-center hover:bg-black/5"
             @click="store.dismissNotice(notice.id)"
           >
-            <span class="i-lucide-x text-xs" />
+            <span class="i-lucide-x size-3.5" />
           </button>
         </div>
 
@@ -395,7 +382,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
         <div
           v-if="store.loading"
           aria-hidden="true"
-          class="rounded-ylf border border-border bg-surface overflow-hidden divide-border divide-y"
+          class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y"
         >
           <div v-for="n in 4" :key="n" class="px-3.5 py-3.5 flex gap-3 items-center animate-pulse">
             <span class="rounded-ylf-pill bg-bg-soft shrink-0 h-5 w-5" />
@@ -408,9 +395,9 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
         <div
           v-else-if="store.loadError"
-          class="rounded-ylf px-6 py-12 text-center border border-danger/30 bg-surface shadow-soft-sm"
+          class="px-6 py-12 text-center border border-danger/30 rounded-ylf bg-surface shadow-soft-sm"
         >
-          <span class="i-lucide-alert-triangle text-2xl text-danger-text mx-auto mb-2 block" />
+          <span class="i-lucide-alert-triangle text-danger-text mx-auto mb-2 size-6 block" />
           <p class="text-sm text-fg font-medium">
             读取本地待办数据时出现异常
           </p>
@@ -419,7 +406,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
           </p>
           <button
             type="button"
-            class="rounded-ylf-sm text-xs text-fg-onAccent font-medium mt-4 px-4 py-2 bg-brand cursor-pointer transition hover:bg-brand-hover"
+            class="text-xs text-fg-onAccent font-medium mt-4 px-4 py-2 rounded-ylf-sm bg-brand cursor-pointer transition hover:bg-brand-hover"
             @click="store.retryLoadPartition()"
           >
             重试加载
@@ -428,10 +415,10 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
         <div
           v-else-if="isCompletedView"
-          class="rounded-ylf border border-border bg-surface overflow-hidden divide-border divide-y shadow-soft-sm"
+          class="border border-border rounded-ylf bg-surface shadow-soft-sm overflow-hidden divide-border divide-y"
         >
           <div v-if="!store.completedTasks.length" class="px-6 py-12 text-center">
-            <span class="i-lucide-check-circle-2 text-2xl text-accent-green-text/75 mx-auto mb-2 block" />
+            <span class="i-lucide-check-circle-2 text-accent-green-text/75 mx-auto mb-2 size-6 block" />
             <p class="text-sm text-fg font-medium">
               {{ store.searchQuery ? '没有匹配的已完成记录' : activeTheme.emptyTitle }}
             </p>
@@ -441,7 +428,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             <button
               v-if="store.searchQuery"
               type="button"
-              class="rounded-ylf-sm text-xs text-brand font-medium mt-3 px-3 py-1.5 bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
+              class="text-xs text-brand font-medium mt-3 px-3 py-1.5 rounded-ylf-sm bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
               @click="clearSearch"
             >
               清空搜索
@@ -466,7 +453,6 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             :keyboard-focused="keyboardTaskId === task.id"
             :today-key="store.todayKey"
             :list-name="getTaskListName(task.value.listId)"
-            :list-tone="getTaskListTone(task.value.listId)"
             :show-list-badge="showListBadges"
             @select="id => store.selectedTaskId = id"
             @toggle-complete="toggleCompleteWithUndo"
@@ -486,7 +472,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                 <span class="text-[11px] text-fg-subtle tabular-nums">{{ group.tasks.length }}</span>
               </div>
 
-              <div class="rounded-ylf border border-border bg-surface overflow-hidden divide-border divide-y shadow-soft-sm">
+              <div class="border border-border rounded-ylf bg-surface shadow-soft-sm overflow-hidden divide-border divide-y">
                 <TaskItem
                   v-for="task in group.tasks"
                   :key="task.id"
@@ -495,7 +481,6 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                   :keyboard-focused="keyboardTaskId === task.id"
                   :today-key="store.todayKey"
                   :list-name="getTaskListName(task.value.listId)"
-                  :list-tone="getTaskListTone(task.value.listId)"
                   :show-list-badge="true"
                   @select="id => store.selectedTaskId = id"
                   @toggle-complete="toggleCompleteWithUndo"
@@ -507,7 +492,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
           <div
             v-else-if="store.activeTasks.length"
-            class="rounded-ylf border border-border bg-surface overflow-hidden divide-border divide-y shadow-soft-sm"
+            class="border border-border rounded-ylf bg-surface shadow-soft-sm overflow-hidden divide-border divide-y"
           >
             <TaskItem
               v-for="task in store.activeTasks"
@@ -527,7 +512,6 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
               :keyboard-focused="keyboardTaskId === task.id"
               :today-key="store.todayKey"
               :list-name="getTaskListName(task.value.listId)"
-              :list-tone="getTaskListTone(task.value.listId)"
               :show-list-badge="showListBadges"
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
@@ -537,7 +521,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
           <div
             v-else
-            class="rounded-ylf px-6 py-12 text-center border border-border border-dashed bg-surface/65"
+            class="px-6 py-12 text-center border border-border rounded-ylf border-dashed bg-surface/65"
           >
             <svg viewBox="0 0 64 48" class="text-brand/60 mx-auto mb-3 h-11 w-14" fill="none" aria-hidden="true">
               <rect x="6" y="8" width="52" height="32" rx="8" stroke="currentColor" stroke-width="2" stroke-dasharray="4 3" />
@@ -553,7 +537,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
               <button
                 v-if="store.searchQuery"
                 type="button"
-                class="rounded-ylf-sm text-xs text-brand font-medium px-3.5 py-1.5 bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
+                class="text-xs text-brand font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
                 @click="clearSearch"
               >
                 清空搜索
@@ -561,10 +545,10 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
               <button
                 v-else
                 type="button"
-                class="rounded-ylf-sm text-xs text-brand font-medium px-3.5 py-1.5 bg-brand-soft inline-flex gap-1.5 cursor-pointer transition items-center hover:text-fg-onAccent hover:bg-brand"
+                class="text-xs text-brand font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand-soft inline-flex gap-1.5 cursor-pointer transition items-center hover:text-fg-onAccent hover:bg-brand"
                 @click="focusQuickAdd"
               >
-                <span class="i-lucide-plus text-xs" />
+                <span class="i-lucide-plus size-3.5" />
                 新建待办
               </button>
             </div>
@@ -573,11 +557,11 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
           <div v-if="store.completedTasks.length" class="pt-2">
             <button
               type="button"
-              class="rounded-ylf-sm text-xs text-fg-muted font-medium mb-2 px-2 py-1 inline-flex gap-1.5 cursor-pointer transition items-center hover:text-fg hover:bg-bg-soft"
+              class="text-xs text-fg-muted font-medium mb-2 px-2 py-1 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center hover:text-fg hover:bg-bg-soft"
               @click="showCompleted = !showCompleted"
             >
               <span
-                class="i-lucide-chevron-right text-sm transition-transform"
+                class="i-lucide-chevron-right size-4 transition-transform"
                 :class="{ 'rotate-90': showCompleted }"
               />
               <span>已完成</span>
@@ -586,7 +570,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
             <div
               v-if="showCompleted"
-              class="rounded-ylf border border-border bg-surface overflow-hidden divide-border divide-y"
+              class="border border-border/80 rounded-ylf bg-surface/80 overflow-hidden divide-border divide-y"
             >
               <TaskItem
                 v-for="task in store.completedTasks"
@@ -606,7 +590,6 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                 :keyboard-focused="keyboardTaskId === task.id"
                 :today-key="store.todayKey"
                 :list-name="getTaskListName(task.value.listId)"
-                :list-tone="getTaskListTone(task.value.listId)"
                 :show-list-badge="showListBadges"
                 @select="id => store.selectedTaskId = id"
                 @toggle-complete="toggleCompleteWithUndo"

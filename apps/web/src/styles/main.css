@@ -25,6 +25,21 @@ body,
   outline-offset: 2px;
 }
 
+[data-task-id]:focus-visible {
+  outline-offset: -2px;
+  border-radius: inherit;
+}
+
+[data-task-id]:first-child:focus-visible {
+  border-top-left-radius: calc(var(--ylf-radius) - 1px);
+  border-top-right-radius: calc(var(--ylf-radius) - 1px);
+}
+
+[data-task-id]:last-child:focus-visible {
+  border-bottom-left-radius: calc(var(--ylf-radius) - 1px);
+  border-bottom-right-radius: calc(var(--ylf-radius) - 1px);
+}
+
 /* Per-view atmospheric canvas tints */
 .todo-canvas-bg {
   --canvas-glow: color-mix(in srgb, var(--ylf-c-sky) 55%, transparent);
@@ -148,6 +163,21 @@ html.dark .canvas-tone-pink {
   animation: todoStarPop 280ms var(--ylf-ease-bounce);
 }
 
+.todo-check-preview {
+  opacity: 0;
+  transition: opacity 150ms var(--ylf-ease-standard);
+}
+
+@media (hover: hover) {
+  .todo-check-btn:hover .todo-check-circle {
+    border-color: var(--ylf-c-brand);
+  }
+
+  .todo-check-btn:hover .todo-check-preview {
+    opacity: 0.35;
+  }
+}
+
 /* Vue transitions for drawers, sidebars, backdrops, menus, and toasts */
 .fade-backdrop-enter-active,
 .fade-backdrop-leave-active {
@@ -221,6 +251,7 @@ html.dark .canvas-tone-pink {
   .todo-canvas-bg,
   .todo-check-pop,
   .todo-check-stroke,
+  .todo-check-preview,
   .todo-star-pop,
   .fade-backdrop-enter-active,
   .fade-backdrop-leave-active,

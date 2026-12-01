@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { TodoListItem } from './store'
-import { ACCENT_STYLES, getListAccentTone } from './view-theme'
+import { computed } from 'vue'
+import { parseListTitle } from './list-title'
 
 interface Props {
   list: TodoListItem
@@ -8,7 +9,7 @@ interface Props {
   taskCount?: number
 }
 
-defineProps<Props>()
+const props = defineProps<Props>()
 
 const emit = defineEmits<{
   select: [listId: string]
@@ -17,6 +18,8 @@ const emit = defineEmits<{
   dragstart: [event: DragEvent, listId: string]
   dragend: []
 }>()
+
+const parsedTitle = computed(() => parseListTitle(props.list.title))
 </script>
 
 <template>
@@ -28,42 +31,55 @@ const emit = defineEmits<{
   >
     <button
       type="button"
-      class="rounded-ylf-sm text-sm px-2.5 py-2 pr-16 flex gap-2.5 min-h-40px w-full cursor-pointer transition items-center"
+      class="text-sm px-2.5 pr-16 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center max-md:min-h-11"
       :class="active
-        ? ACCENT_STYLES[getListAccentTone(list.id)].activeNavClass
-        : 'text-fg hover:bg-bg-soft'"
+        ? 'bg-surface text-fg font-medium shadow-soft-sm ring-1 ring-border/60 dark:bg-surface-raised dark:ring-border'
+        : 'text-fg hover:bg-fg/5'"
       @click="emit('select', list.id)"
     >
-      <span
-        class="rounded-ylf-pill shrink-0 h-2 w-2"
-        :class="ACCENT_STYLES[getListAccentTone(list.id)].dotClass"
-      />
-      <span class="text-left flex-1 truncate">{{ list.title }}</span>
+      <span class="shrink-0 grid h-5 w-5 place-items-center">
+        <span
+          v-if="parsedTitle.emoji"
+          class="text-[15px] leading-none"
+          aria-hidden="true"
+        >
+          {{ parsedTitle.emoji }}
+        </span>
+        <span
+          v-else
+          class="i-lucide-list size-4 transition-colors"
+          :class="active ? 'text-brand' : 'text-fg-muted group-hover:text-fg'"
+        />
+      </span>
+      <span class="text-left flex-1 truncate">{{ parsedTitle.label }}</span>
     </button>
 
     <div class="flex gap-0.5 items-center right-1.5 absolute">
       <span
         v-if="taskCount"
-        class="text-xs text-fg-muted px-1.5 tabular-nums group-hover:hidden"
+        class="text-xs pr-1 tabular-nums group-focus-within:hidden group-hover:hidden"
+        :class="active ? 'text-fg-muted' : 'text-fg-subtle'"
       >
         {{ taskCount }}
       </span>
-      <button
-        type="button"
-        aria-label="编辑清单"
-        class="touch-visible rounded-ylf-2xs text-fg-muted opacity-0 grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-surface focus-visible:opacity-100 group-hover:opacity-100"
-        @click.stop="emit('edit', list)"
-      >
-        <span class="i-lucide-pencil text-xs" />
-      </button>
-      <button
-        type="button"
-        aria-label="删除清单"
-        class="touch-visible rounded-ylf-2xs text-fg-muted opacity-0 grid h-7 w-7 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft focus-visible:opacity-100 group-hover:opacity-100"
-        @click.stop="emit('delete', list)"
-      >
-        <span class="i-lucide-trash-2 text-xs" />
-      </button>
+      <div class="gap-0.5 hidden items-center [@media(hover:none)]:flex group-focus-within:flex group-hover:flex">
+        <button
+          type="button"
+          aria-label="编辑清单"
+          class="text-fg-muted rounded-ylf-2xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
+          @click.stop="emit('edit', list)"
+        >
+          <span class="i-lucide-pencil size-3.5" />
+        </button>
+        <button
+          type="button"
+          aria-label="删除清单"
+          class="text-fg-muted rounded-ylf-2xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft"
+          @click.stop="emit('delete', list)"
+        >
+          <span class="i-lucide-trash-2 size-3.5" />
+        </button>
+      </div>
     </div>
   </li>
 </template>

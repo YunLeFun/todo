@@ -1,25 +1,22 @@
 <script setup lang="ts">
 import type { TodoTaskItem } from './store'
-import type { AccentTone } from './view-theme'
 import { computed } from 'vue'
 import { extractDueDateInput } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
+import { parseListTitle } from './list-title'
 import { STATUS_LABELS } from './store'
-import { ACCENT_STYLES } from './view-theme'
 
 interface Props {
   task: TodoTaskItem
   selected: boolean
   todayKey: string
   listName?: string
-  listTone?: AccentTone
   showListBadge?: boolean
   keyboardFocused?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   listName: undefined,
-  listTone: 'blue',
   showListBadge: false,
   keyboardFocused: false,
 })
@@ -85,6 +82,12 @@ const hasNote = computed(() => {
     : body.content
   return Boolean(text?.trim())
 })
+
+const parsedListBadge = computed(() => {
+  if (!props.showListBadge || !props.listName)
+    return null
+  return parseListTitle(props.listName)
+})
 </script>
 
 <template>
@@ -95,84 +98,96 @@ const hasNote = computed(() => {
     :aria-current="selected ? 'true' : undefined"
     class="todo-row-virtual group px-3.5 py-3 flex gap-3 min-h-48px cursor-pointer transition-colors items-start relative"
     :class="selected
-      ? 'bg-brand-soft/70'
+      ? 'bg-brand-soft'
       : keyboardFocused
         ? 'bg-bg-soft/90'
         : 'hover:bg-bg-soft/65'"
     @click="emit('select', task.id)"
     @keydown.enter.self="emit('select', task.id)"
   >
-    <span
-      v-if="selected || keyboardFocused"
-      aria-hidden="true"
-      class="w-3px inset-y-2 left-0 absolute rounded-r-ylf-pill"
-      :class="selected ? 'bg-brand' : 'bg-brand/55'"
-    />
-
     <button
       type="button"
       role="checkbox"
       :aria-checked="isCompleted"
       aria-label="切换待办完成状态"
-      class="rounded-ylf-pill mt-0.5 border shrink-0 grid h-5 w-5 cursor-pointer transition-all place-items-center active:scale-90"
-      :class="isCompleted
-        ? 'border-brand bg-brand text-fg-onAccent todo-check-pop'
-        : 'border-border-strong bg-surface hover:border-brand hover:bg-brand-soft/40'"
+      class="todo-check-btn rounded-ylf-pill shrink-0 grid h-8 w-8 cursor-pointer transition-transform place-items-center -m-1.5 active:scale-90"
       @click.stop="emit('toggleComplete', task.id)"
     >
-      <svg
-        v-if="isCompleted"
-        viewBox="0 0 16 16"
-        class="h-3.5 w-3.5"
-        fill="none"
-        aria-hidden="true"
+      <span
+        class="border-[1.5px] rounded-ylf-pill grid h-5 w-5 transition-colors place-items-center"
+        :class="isCompleted
+          ? 'border-brand bg-brand text-fg-onAccent todo-check-pop'
+          : 'todo-check-circle border-border-strong bg-surface'"
       >
-        <path
-          d="M3.5 8.5L6.5 11.5L12.5 4.5"
-          stroke="currentColor"
-          stroke-width="2.2"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          class="todo-check-stroke"
-        />
-      </svg>
+        <svg
+          v-if="isCompleted"
+          viewBox="0 0 16 16"
+          class="size-3.5"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M3.5 8.5L6.5 11.5L12.5 4.5"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            class="todo-check-stroke"
+          />
+        </svg>
+        <svg
+          v-else
+          viewBox="0 0 16 16"
+          class="todo-check-preview text-brand size-3.5"
+          fill="none"
+          aria-hidden="true"
+        >
+          <path
+            d="M3.5 8.5L6.5 11.5L12.5 4.5"
+            stroke="currentColor"
+            stroke-width="2.2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </span>
     </button>
 
     <div class="flex-1 min-w-0">
       <p
         class="text-sm leading-snug break-words transition-colors"
-        :class="isCompleted ? 'text-fg-subtle line-through' : 'text-fg font-medium'"
+        :class="isCompleted ? 'text-fg-subtle line-through decoration-fg-subtle/50' : 'text-fg font-medium'"
       >
         {{ task.value.title }}
       </p>
 
       <div
-        v-if="dueMeta || secondaryStatusLabel || checklistProgress || hasNote || (showListBadge && listName)"
+        v-if="dueMeta || secondaryStatusLabel || checklistProgress || hasNote || parsedListBadge"
         class="text-xs text-fg-muted mt-1.5 flex flex-wrap gap-1.5 items-center"
       >
         <span
           v-if="dueMeta"
           :title="dueDate"
-          class="rounded-ylf-2xs px-1.5 py-0.5 inline-flex gap-1 items-center tabular-nums"
+          class="px-1.5 py-0.5 rounded-ylf-2xs inline-flex gap-1 items-center tabular-nums"
           :class="duePillClass"
         >
-          <span class="i-lucide-calendar text-[11px]" />
+          <span class="i-lucide-calendar size-3" />
           {{ dueMeta.label }}
         </span>
 
         <span
           v-if="secondaryStatusLabel"
-          class="rounded-ylf-2xs text-accent-cyan-text px-1.5 py-0.5 bg-accent-cyan-soft/75 inline-flex gap-1 items-center"
+          class="text-accent-cyan-text px-1.5 py-0.5 rounded-ylf-2xs bg-accent-cyan-soft/75 inline-flex gap-1 items-center"
         >
-          <span class="i-lucide-clock text-[11px]" />
+          <span class="i-lucide-clock size-3" />
           {{ secondaryStatusLabel }}
         </span>
 
         <span
           v-if="checklistProgress"
-          class="rounded-ylf-2xs text-fg-muted px-1.5 py-0.5 bg-bg-soft inline-flex gap-1.5 items-center tabular-nums"
+          class="text-fg-muted px-1.5 py-0.5 rounded-ylf-2xs bg-bg-soft inline-flex gap-1.5 items-center tabular-nums"
         >
-          <span class="i-lucide-list-checks text-[11px]" />
+          <span class="i-lucide-list-checks size-3" />
           <span>{{ checklistProgress.done }}/{{ checklistProgress.total }}</span>
           <span class="rounded-ylf-pill bg-border-strong/60 h-1 w-7 overflow-hidden">
             <span
@@ -187,15 +202,15 @@ const hasNote = computed(() => {
           title="包含备注"
           class="text-fg-subtle inline-flex items-center"
         >
-          <span class="i-lucide-file-text text-xs" />
+          <span class="i-lucide-file-text size-3.5" />
         </span>
 
         <span
-          v-if="showListBadge && listName"
-          class="rounded-ylf-2xs text-fg-muted px-1.5 py-0.5 bg-bg-soft inline-flex gap-1.5 items-center"
+          v-if="parsedListBadge"
+          class="text-fg-muted px-1.5 py-0.5 rounded-ylf-2xs bg-bg-soft inline-flex gap-1 items-center"
         >
-          <span class="rounded-ylf-pill shrink-0 h-1.5 w-1.5" :class="ACCENT_STYLES[listTone].dotClass" />
-          <span class="max-w-120px truncate">{{ listName }}</span>
+          <span v-if="parsedListBadge.emoji" class="leading-none" aria-hidden="true">{{ parsedListBadge.emoji }}</span>
+          <span class="max-w-120px truncate">{{ parsedListBadge.label }}</span>
         </span>
       </div>
     </div>
@@ -207,7 +222,7 @@ const hasNote = computed(() => {
       class="touch-visible rounded-ylf-xs shrink-0 grid h-8 w-8 cursor-pointer transition place-items-center"
       :class="isImportant
         ? 'text-palette-sun opacity-100 todo-star-pop hover:bg-warning-soft/50'
-        : 'text-fg-subtle opacity-0 group-hover:opacity-100 hover:bg-surface hover:text-fg focus-visible:opacity-100'"
+        : 'text-fg-subtle opacity-0 group-hover:opacity-100 hover:bg-fg/6 hover:text-fg focus-visible:opacity-100'"
       @click.stop="emit('toggleImportant', task.id)"
     >
       <svg viewBox="0 0 24 24" class="h-4.5 w-4.5" aria-hidden="true">

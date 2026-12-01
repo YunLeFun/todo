@@ -28,12 +28,12 @@ onMounted(async () => {
 
 <template>
   <main class="text-fg px-4 bg-bg grid place-items-center min-h-svh">
-    <section class="rounded-ylf-lg p-7 border border-border bg-surface max-w-420px w-full shadow-panel">
+    <section class="p-7 border border-border rounded-ylf-lg bg-surface max-w-420px w-full shadow-panel">
       <div class="mb-4 flex gap-3 items-center">
-        <span class="rounded-ylf text-brand bg-brand-soft grid h-10 w-10 place-items-center">
-          <span v-if="loading" class="i-lucide-loader-2 text-lg animate-spin" />
-          <span v-else-if="errorMessage" class="i-lucide-alert-circle text-lg text-danger" />
-          <span v-else class="i-lucide-check text-lg" />
+        <span class="text-brand rounded-ylf bg-brand-soft grid h-10 w-10 place-items-center">
+          <span v-if="loading" class="i-lucide-loader-2 size-5 animate-spin" />
+          <span v-else-if="errorMessage" class="i-lucide-alert-circle text-danger size-5" />
+          <span v-else class="i-lucide-check size-5" />
         </span>
         <div>
           <h1 class="text-base text-fg font-semibold">
@@ -45,22 +45,22 @@ onMounted(async () => {
         </div>
       </div>
 
-      <p v-if="errorMessage" class="rounded-ylf-sm text-sm text-danger-text mb-5 px-3.5 py-2.5 border border-danger/25 bg-danger-soft">
+      <p v-if="errorMessage" class="text-sm text-danger-text mb-5 px-3.5 py-2.5 border border-danger/25 rounded-ylf-sm bg-danger-soft">
         {{ errorMessage }}
       </p>
 
       <div v-if="!loading" class="flex gap-2.5 items-center">
         <button
           type="button"
-          class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2.5 bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
+          class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
           @click="startLogin"
         >
-          <span class="i-lucide-refresh-cw text-base" />
+          <span class="i-lucide-refresh-cw size-4.5" />
           重新授权
         </button>
         <button
           type="button"
-          class="rounded-ylf-sm text-sm text-fg font-medium px-4 py-2.5 border border-border bg-surface inline-flex cursor-pointer transition items-center justify-center hover:bg-bg-soft"
+          class="text-sm text-fg font-medium px-4 py-2.5 border border-border rounded-ylf-sm bg-surface inline-flex cursor-pointer transition items-center justify-center hover:bg-bg-soft"
           @click="router.replace('/')"
         >
           返回本地模式
