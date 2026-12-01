@@ -3,9 +3,21 @@ import vue from '@vitejs/plugin-vue'
 import UnoCSS from 'unocss/vite'
 import { defineConfig } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
+import edgeone from './edgeone.json'
 
 export default defineConfig({
   plugins: [
+    {
+      name: 'edgeone-direct-upload',
+      generateBundle() {
+        const { rewrites, headers } = edgeone
+        this.emitFile({
+          type: 'asset',
+          fileName: 'edgeone.json',
+          source: `${JSON.stringify({ rewrites, headers }, null, 2)}\n`,
+        })
+      },
+    },
     vue(),
     UnoCSS(),
     VitePWA({
