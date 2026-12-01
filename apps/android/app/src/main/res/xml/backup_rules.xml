@@ -1,0 +1,4 @@
+<full-backup-content>
+    <exclude domain="sharedpref" path="yunle_todo_auth_secure.xml" />
+    <exclude domain="sharedpref" path="yunle_todo_auth_flow.xml" />
+</full-backup-content>

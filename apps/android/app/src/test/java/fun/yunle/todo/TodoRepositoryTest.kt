@@ -27,10 +27,10 @@ class TodoRepositoryTest {
     private fun createRepository(onChanged: () -> Unit = {}): TodoRepository {
         val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
         val noopApi = object : TodoApiClient {
-            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?) =
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
                 SyncPageResponse(emptyList(), cursor, false)
 
-            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?) =
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
                 error("not used in local-only mode")
         }
         return TodoRepository(
@@ -113,5 +113,14 @@ class TodoRepositoryTest {
             listOf(todayTask.id, normalTomorrow.id, importantNoDate.id),
             widgetTasks.map { it.id },
         )
+    }
+
+    @Test
+    fun rejectsTitlesExceedingMaxLength() {
+        val repo = createRepository()
+        val tooLong = "a".repeat(TodoRepository.MAX_TITLE_LENGTH + 1)
+        assertNull(repo.createTask(tooLong))
+        assertNull(repo.createList(tooLong))
+        assertTrue(repo.snapshot.value.tasks.isEmpty())
     }
 }

@@ -147,4 +147,37 @@ class TodoLocalStoreTest {
         assertNull(store.getRecord(uid, "task-2"))
         assertEquals("0", store.getMeta(uid).cursor)
     }
+
+    @Test
+    fun ordersMutationsByDurableSequenceEvenAfterClockRollback() {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val uid = "uid-seq"
+        val mutFirst = QueuedMutation(
+            uid = uid,
+            mutationId = "m-first",
+            id = "list-1",
+            kind = TodoRecordKind.LIST,
+            version = 0,
+            valueJson = TodoJson.buildListJson("清单"),
+            createdAt = 5_000_000L,
+        )
+        val recFirst = TodoRecord("list-1", TodoRecordKind.LIST, 0, mutFirst.valueJson, "2026-12-01T08:00:00Z")
+        store.enqueueMutationAndRecord(uid, mutFirst, recFirst)
+
+        // Simulate wall-clock rollback on next process run where createdAt is earlier than mutFirst.
+        val mutSecond = QueuedMutation(
+            uid = uid,
+            mutationId = "m-second",
+            id = "task-1",
+            kind = TodoRecordKind.TASK,
+            version = 0,
+            valueJson = TodoJson.buildNewTaskJson("子任务", listId = "list-1"),
+            createdAt = 1_000L,
+        )
+        val recSecond = TodoRecord("task-1", TodoRecordKind.TASK, 0, mutSecond.valueJson, "2026-12-01T07:00:00Z")
+        store.enqueueMutationAndRecord(uid, mutSecond, recSecond)
+
+        val ordered = store.listMutations(uid)
+        assertEquals(listOf("m-first", "m-second"), ordered.map { it.mutationId })
+    }
 }

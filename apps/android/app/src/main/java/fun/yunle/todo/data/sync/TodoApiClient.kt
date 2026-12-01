@@ -27,47 +27,62 @@ class TodoApiException(
 ) : RuntimeException(message)
 
 interface TodoApiClient {
-    suspend fun sync(cursor: String, limit: Int = 100, expectedUid: String? = null): SyncPageResponse
-    suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String? = mutation.uid): MutationSuccessResponse
+    suspend fun sync(
+        cursor: String,
+        limit: Int = 100,
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+    ): SyncPageResponse
+
+    suspend fun applyMutation(
+        mutation: QueuedMutation,
+        expectedUid: String? = mutation.uid,
+        expectedSessionId: String? = null,
+    ): MutationSuccessResponse
 }
 
 class HttpTodoApiClient(
     private val apiOrigin: String = TodoConfig.API_ORIGIN,
-    private val tokenProvider: suspend (forceRefresh: Boolean) -> String?,
+    private val tokenProvider: suspend (forceRefresh: Boolean, expectedUid: String?, expectedSessionId: String?) -> String?,
     private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
 ) : TodoApiClient {
 
-    override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse =
-        withContext(Dispatchers.IO) {
-            val encodedCursor = URLEncoder.encode(cursor, Charsets.UTF_8.name())
-            val path = "/v1/todos/sync?cursor=$encodedCursor&limit=$limit"
-            val response = requestWithAuth(path, "GET", null)
-            if (response.status !in 200..299) {
-                throw parseApiError(response.status, response.body)
-            }
-
-            val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
-            if (expectedUid != null && subject != expectedUid) {
-                throw SubjectMismatchException(expectedUid, subject)
-            }
-
-            val obj = JSONObject(response.body)
-            val arr = obj.getJSONArray("records")
-            val records = buildList(arr.length()) {
-                for (i in 0 until arr.length()) {
-                    add(TodoJson.parseRecord(arr.getJSONObject(i)))
-                }
-            }
-            SyncPageResponse(
-                records = records,
-                cursor = obj.getString("cursor"),
-                hasMore = obj.optBoolean("hasMore", false),
-            )
+    override suspend fun sync(
+        cursor: String,
+        limit: Int,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): SyncPageResponse = withContext(Dispatchers.IO) {
+        val encodedCursor = URLEncoder.encode(cursor, Charsets.UTF_8.name())
+        val path = "/v1/todos/sync?cursor=$encodedCursor&limit=$limit"
+        val response = requestWithAuth(path, "GET", null, expectedUid, expectedSessionId)
+        if (response.status !in 200..299) {
+            throw parseApiError(response.status, response.body)
         }
+
+        val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedUid != null && subject != expectedUid) {
+            throw SubjectMismatchException(expectedUid, subject)
+        }
+
+        val obj = JSONObject(response.body)
+        val arr = obj.getJSONArray("records")
+        val records = buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                add(TodoJson.parseRecord(arr.getJSONObject(i)))
+            }
+        }
+        SyncPageResponse(
+            records = records,
+            cursor = obj.getString("cursor"),
+            hasMore = obj.optBoolean("hasMore", false),
+        )
+    }
 
     override suspend fun applyMutation(
         mutation: QueuedMutation,
         expectedUid: String?,
+        expectedSessionId: String?,
     ): MutationSuccessResponse = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply {
             put("mutationId", mutation.mutationId)
@@ -77,7 +92,7 @@ class HttpTodoApiClient(
             put("value", mutation.valueJson?.let { JSONObject(it) } ?: JSONObject.NULL)
         }.toString()
 
-        val response = requestWithAuth("/v1/todos/mutations", "POST", payload)
+        val response = requestWithAuth("/v1/todos/mutations", "POST", payload, expectedUid, expectedSessionId)
         if (response.status !in 200..299) {
             throw parseApiError(response.status, response.body)
         }
@@ -90,11 +105,14 @@ class HttpTodoApiClient(
         path: String,
         method: String,
         jsonBody: String?,
+        expectedUid: String?,
+        expectedSessionId: String?,
     ): HttpResponse {
-        val token = tokenProvider(false) ?: throw TodoApiException(401, "unauthenticated", "尚未登录云乐坊账号")
+        val token = tokenProvider(false, expectedUid, expectedSessionId)
+            ?: throw TodoApiException(401, "unauthenticated", "尚未登录云乐坊账号")
         val first = execute(path, method, token, jsonBody)
         if (first.status == 401) {
-            val refreshed = tokenProvider(true) ?: return first
+            val refreshed = tokenProvider(true, expectedUid, expectedSessionId) ?: return first
             return execute(path, method, refreshed, jsonBody)
         }
         return first

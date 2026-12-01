@@ -38,7 +38,7 @@ class TodoSyncEngineTest {
         var pullCalls = 0
 
         val fakeApi = object : TodoApiClient {
-            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse {
                 pullCalls += 1
                 return if (cursor == "0") {
                     // Includes an outdated version of task-abc that should be skipped while pending mutation exists.
@@ -60,7 +60,7 @@ class TodoSyncEngineTest {
                 }
             }
 
-            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?): MutationSuccessResponse {
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
                 appliedOrder.add(mutation.id)
                 return MutationSuccessResponse(
                     record = TodoRecord(
@@ -113,10 +113,10 @@ class TodoSyncEngineTest {
         )
 
         val fakeApi = object : TodoApiClient {
-            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse =
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse =
                 SyncPageResponse(records = emptyList(), cursor = "1", hasMore = false)
 
-            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?): MutationSuccessResponse {
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
                 throw TodoApiException(
                     status = 409,
                     code = "version_conflict",
@@ -150,10 +150,10 @@ class TodoSyncEngineTest {
     fun retriable503PreservesMutationIdAndIncrementsAttempts() = runTest {
         val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
         val fakeApi = object : TodoApiClient {
-            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse =
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse =
                 SyncPageResponse(records = emptyList(), cursor = cursor, hasMore = false)
 
-            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?): MutationSuccessResponse {
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
                 throw TodoApiException(status = 503, code = "service_unavailable", message = "上游暂不可用")
             }
         }
@@ -185,10 +185,48 @@ class TodoSyncEngineTest {
     }
 
     @Test
+    fun twoOfflineEditsToSameTaskRebaseVersionAndPreserveCompletion() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val appliedVersions = mutableListOf<Int>()
+
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse =
+                SyncPageResponse(emptyList(), "1", false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
+                appliedVersions.add(mutation.version)
+                return MutationSuccessResponse(
+                    TodoRecord(
+                        id = mutation.id,
+                        kind = mutation.kind,
+                        version = mutation.version + 1,
+                        valueJson = mutation.valueJson,
+                        updatedAt = "2026-12-01T11:00:00Z",
+                    ),
+                )
+            }
+        }
+
+        val engine = TodoSyncEngine(store, fakeApi)
+        val createJson = TodoJson.buildNewTaskJson("买咖啡")
+        engine.enqueueMutation("uid-multi", "task-m1", TodoRecordKind.TASK, 0, createJson, localOnly = false)
+        val completeJson = TodoJson.updateTaskJson(createJson, status = `fun`.yunle.todo.data.model.TodoStatus.COMPLETED)
+        engine.enqueueMutation("uid-multi", "task-m1", TodoRecordKind.TASK, 0, completeJson, localOnly = false)
+
+        val result = engine.syncPartition("uid-multi")
+        assertEquals(2, result.flushedCount)
+        assertEquals(listOf(0, 1), appliedVersions)
+        assertTrue(result.notices.isEmpty())
+        val finalRec = store.getRecord("uid-multi", "task-m1")!!
+        assertEquals(2, finalRec.version)
+        assertTrue(TodoJson.parseTaskValue(finalRec.valueJson!!).isCompleted)
+    }
+
+    @Test
     fun httpClientRejectsMismatchedYunleTodoSubjectHeader() = runTest {
         val mockClient = HttpTodoApiClient(
             apiOrigin = "https://todo-api.yunle.fun",
-            tokenProvider = { "test-token" },
+            tokenProvider = { _, _, _ -> "test-token" },
             connectionFactory = { url ->
                 object : HttpURLConnection(url) {
                     override fun connect() = Unit

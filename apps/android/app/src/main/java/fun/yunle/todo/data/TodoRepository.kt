@@ -1,6 +1,7 @@
 package `fun`.yunle.todo.data
 
 import `fun`.yunle.todo.auth.ReauthRequiredException
+import `fun`.yunle.todo.auth.SessionSwitchedException
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.local.TodoLocalStore
 import `fun`.yunle.todo.data.model.OptionalPatch
@@ -46,7 +47,7 @@ class TodoRepository(
     private val syncEngine: TodoSyncEngine,
     private val onDataChanged: () -> Unit = {},
     private val onSyncRequested: () -> Unit = {},
-    private val onReauthRequired: (String?) -> Unit = {},
+    private val onReauthRequired: (message: String?, uid: String, sessionId: String?) -> Unit = { _, _, _ -> },
 ) {
     private val lock = Any()
     private val _snapshot = MutableStateFlow(TodoUiSnapshot())
@@ -59,6 +60,10 @@ class TodoRepository(
     var activeUid: String = TodoConfig.LOCAL_UID
         private set
 
+    @Volatile
+    var activeSessionId: String? = null
+        private set
+
     init {
         refreshSnapshot(notifyWidgets = false)
     }
@@ -67,10 +72,15 @@ class TodoRepository(
         get() = activeUid == TodoConfig.LOCAL_UID
 
     fun setActiveUid(uid: String) {
+        setActiveSession(uid, null)
+    }
+
+    fun setActiveSession(uid: String, sessionId: String?) {
         val targetUid = uid.ifBlank { TodoConfig.LOCAL_UID }
         synchronized(lock) {
-            if (activeUid == targetUid) return
+            if (activeUid == targetUid && activeSessionId == sessionId) return
             activeUid = targetUid
+            activeSessionId = if (targetUid == TodoConfig.LOCAL_UID) null else sessionId
             _snapshot.value = buildSnapshot(targetUid)
         }
         _syncState.value = SyncUiState()
@@ -78,8 +88,9 @@ class TodoRepository(
     }
 
     fun refreshSnapshot(notifyWidgets: Boolean = false) {
-        val next = synchronized(lock) { buildSnapshot(activeUid) }
-        _snapshot.value = next
+        synchronized(lock) {
+            _snapshot.value = buildSnapshot(activeUid)
+        }
         if (notifyWidgets) {
             onDataChanged()
         }
@@ -90,34 +101,49 @@ class TodoRepository(
     }
 
     suspend fun syncNow(): Result<SyncRunResult> {
-        val uid = activeUid
+        val uid: String
+        val sessionId: String?
+        synchronized(lock) {
+            uid = activeUid
+            sessionId = activeSessionId
+        }
         if (uid == TodoConfig.LOCAL_UID) {
             return Result.failure(IllegalStateException("当前处于本地离线模式"))
         }
         _syncState.value = _syncState.value.copy(isSyncing = true, lastError = null)
         return try {
-            val result = syncEngine.syncPartition(uid)
-            synchronized(lock) {
-                if (activeUid == uid) {
+            val result = syncEngine.syncPartition(uid, sessionId)
+            val stillSamePartition = synchronized(lock) {
+                if (activeUid == uid && activeSessionId == sessionId) {
                     _snapshot.value = buildSnapshot(uid)
+                    true
+                } else {
+                    false
                 }
             }
-            _syncState.value = SyncUiState(
-                isSyncing = false,
-                lastError = null,
-                notices = result.notices,
-            )
-            onDataChanged()
+            if (stillSamePartition) {
+                _syncState.value = SyncUiState(
+                    isSyncing = false,
+                    lastError = null,
+                    notices = result.notices,
+                )
+                onDataChanged()
+            } else {
+                _syncState.value = _syncState.value.copy(isSyncing = false)
+            }
             Result.success(result)
+        } catch (e: SessionSwitchedException) {
+            _syncState.value = _syncState.value.copy(isSyncing = false)
+            Result.failure(e)
         } catch (e: ReauthRequiredException) {
-            onReauthRequired(e.message)
+            onReauthRequired(e.message, uid, sessionId)
             _syncState.value = _syncState.value.copy(
                 isSyncing = false,
                 lastError = e.message,
             )
             Result.failure(e)
         } catch (e: SubjectMismatchException) {
-            onReauthRequired(e.message)
+            onReauthRequired(e.message, uid, sessionId)
             _syncState.value = _syncState.value.copy(
                 isSyncing = false,
                 lastError = e.message,
@@ -125,10 +151,10 @@ class TodoRepository(
             Result.failure(e)
         } catch (e: TodoApiException) {
             if (e.status == 401) {
-                onReauthRequired(e.message)
+                onReauthRequired(e.message, uid, sessionId)
             }
             synchronized(lock) {
-                if (activeUid == uid) {
+                if (activeUid == uid && activeSessionId == sessionId) {
                     _snapshot.value = buildSnapshot(uid)
                 }
             }
@@ -139,7 +165,7 @@ class TodoRepository(
             Result.failure(e)
         } catch (e: Exception) {
             synchronized(lock) {
-                if (activeUid == uid) {
+                if (activeUid == uid && activeSessionId == sessionId) {
                     _snapshot.value = buildSnapshot(uid)
                 }
             }
@@ -152,8 +178,12 @@ class TodoRepository(
     }
 
     fun localGuestTaskCount(): Int = synchronized(lock) {
-        if (activeUid == TodoConfig.LOCAL_UID) return 0
-        loadSnapshotTasks(TodoConfig.LOCAL_UID).size
+        val targetUid = activeUid
+        if (targetUid == TodoConfig.LOCAL_UID) return 0
+        loadSnapshotTasks(TodoConfig.LOCAL_UID).count { task ->
+            val destId = deterministicMigrationId(targetUid, task.id)
+            localStore.getRecord(targetUid, destId) == null
+        }
     }
 
     fun migrateLocalTasksToActiveAccount(): Int {
@@ -167,19 +197,27 @@ class TodoRepository(
 
             val listIdMap = mutableMapOf<String, String>()
             for (list in localLists) {
-                val newListId = UUID.randomUUID().toString().lowercase()
-                listIdMap[list.id] = newListId
-                syncEngine.enqueueMutation(
-                    uid = targetUid,
-                    id = newListId,
-                    kind = TodoRecordKind.LIST,
-                    expectedVersion = 0,
-                    valueJson = list.value.rawJson,
-                    localOnly = false,
-                )
+                val destListId = deterministicMigrationId(targetUid, list.id)
+                listIdMap[list.id] = destListId
+                if (localStore.getRecord(targetUid, destListId) == null) {
+                    syncEngine.enqueueMutation(
+                        uid = targetUid,
+                        id = destListId,
+                        kind = TodoRecordKind.LIST,
+                        expectedVersion = 0,
+                        valueJson = list.value.rawJson,
+                        localOnly = false,
+                        mutationIdOverride = deterministicMigrationId("$targetUid:mut", list.id),
+                    )
+                }
             }
 
+            var count = 0
             for (task in localTasks) {
+                val destTaskId = deterministicMigrationId(targetUid, task.id)
+                if (localStore.getRecord(targetUid, destTaskId) != null) {
+                    continue
+                }
                 val mappedListId = task.value.listId?.let { listIdMap[it] }
                 val valueJson = if (task.value.listId != mappedListId) {
                     TodoJson.updateTaskJson(
@@ -189,43 +227,24 @@ class TodoRepository(
                 } else {
                     task.value.rawJson
                 }
-                val newTaskId = UUID.randomUUID().toString().lowercase()
                 syncEngine.enqueueMutation(
                     uid = targetUid,
-                    id = newTaskId,
+                    id = destTaskId,
                     kind = TodoRecordKind.TASK,
                     expectedVersion = 0,
                     valueJson = valueJson,
                     localOnly = false,
+                    mutationIdOverride = deterministicMigrationId("$targetUid:mut", task.id),
                 )
-                syncEngine.enqueueMutation(
-                    uid = TodoConfig.LOCAL_UID,
-                    id = task.id,
-                    kind = TodoRecordKind.TASK,
-                    expectedVersion = task.version,
-                    valueJson = null,
-                    localOnly = true,
-                )
-            }
-
-            for (list in localLists) {
-                syncEngine.enqueueMutation(
-                    uid = TodoConfig.LOCAL_UID,
-                    id = list.id,
-                    kind = TodoRecordKind.LIST,
-                    expectedVersion = list.version,
-                    valueJson = null,
-                    localOnly = true,
-                )
+                count += 1
             }
 
             _snapshot.value = buildSnapshot(targetUid)
-            localTasks.size
+            count
         }
 
         if (migratedCount > 0) {
-            onDataChanged()
-            onSyncRequested()
+            notifyMutated()
         }
         return migratedCount
     }
@@ -244,7 +263,7 @@ class TodoRepository(
         noteText: String? = null,
     ): TodoTaskItem? {
         val trimmed = title.trim()
-        if (trimmed.isEmpty()) return null
+        if (!isValidTitle(trimmed)) return null
 
         val record = synchronized(lock) {
             val uid = activeUid
@@ -332,7 +351,7 @@ class TodoRepository(
         dueDateKey: OptionalPatch<String?> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
     ): TodoTaskItem? {
-        if (title != null && title.trim().isEmpty()) return null
+        if (title != null && !isValidTitle(title.trim())) return null
         val record = synchronized(lock) {
             val uid = activeUid
             val current = localStore.getRecord(uid, taskId.lowercase()) ?: return null
@@ -380,7 +399,7 @@ class TodoRepository(
 
     fun createList(title: String): TodoListItem? {
         val trimmed = title.trim()
-        if (trimmed.isEmpty()) return null
+        if (!isValidTitle(trimmed)) return null
         val record = synchronized(lock) {
             val uid = activeUid
             val id = UUID.randomUUID().toString().lowercase()
@@ -402,7 +421,7 @@ class TodoRepository(
 
     fun renameList(listId: String, title: String): TodoListItem? {
         val trimmed = title.trim()
-        if (trimmed.isEmpty()) return null
+        if (!isValidTitle(trimmed)) return null
         val record = synchronized(lock) {
             val uid = activeUid
             val current = localStore.getRecord(uid, listId.lowercase()) ?: return null
@@ -481,6 +500,14 @@ class TodoRepository(
         }
     }
 
+    private fun isValidTitle(trimmed: String): Boolean =
+        trimmed.isNotEmpty() && trimmed.codePointCount(0, trimmed.length) <= MAX_TITLE_LENGTH
+
+    private fun deterministicMigrationId(namespace: String, sourceId: String): String =
+        UUID.nameUUIDFromBytes("yunle-todo-migrate-v1:$namespace:$sourceId".toByteArray(Charsets.UTF_8))
+            .toString()
+            .lowercase()
+
     private fun buildSnapshot(uid: String): TodoUiSnapshot {
         val records = localStore.listRecords(uid)
         val lists = records
@@ -539,5 +566,9 @@ class TodoRepository(
                 updatedAt = updatedAt,
             )
         }.getOrNull()
+    }
+
+    companion object {
+        const val MAX_TITLE_LENGTH = 512
     }
 }

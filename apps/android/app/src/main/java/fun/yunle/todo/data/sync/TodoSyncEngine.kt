@@ -1,5 +1,7 @@
 package `fun`.yunle.todo.data.sync
 
+import `fun`.yunle.todo.auth.ReauthRequiredException
+import `fun`.yunle.todo.auth.SessionSwitchedException
 import `fun`.yunle.todo.data.local.TodoLocalStore
 import `fun`.yunle.todo.data.model.PartitionMeta
 import `fun`.yunle.todo.data.model.QueuedMutation
@@ -32,6 +34,7 @@ class TodoSyncEngine(
         expectedVersion: Int,
         valueJson: String?,
         localOnly: Boolean = false,
+        mutationIdOverride: String? = null,
     ): TodoRecord {
         val nowMs = System.currentTimeMillis()
         val createdAt = lastCreatedAt.updateAndGet { prev -> maxOf(nowMs, prev + 1L) }
@@ -45,10 +48,12 @@ class TodoSyncEngine(
             expectedVersion
         }
 
-        if (!localOnly) {
-            val mutation = QueuedMutation(
+        val mutation = if (localOnly) {
+            null
+        } else {
+            QueuedMutation(
                 uid = uid,
-                mutationId = UUID.randomUUID().toString(),
+                mutationId = mutationIdOverride ?: UUID.randomUUID().toString(),
                 id = normalizedId,
                 kind = kind,
                 version = effectiveVersion,
@@ -56,8 +61,6 @@ class TodoSyncEngine(
                 createdAt = createdAt,
                 attempts = 0,
             )
-            // Persist the mutation before updating optimistic local state so kills/crashes never lose writes.
-            localStore.putMutation(mutation)
         }
 
         val optimisticRecord = TodoRecord(
@@ -68,24 +71,26 @@ class TodoSyncEngine(
             updatedAt = nowIso,
             deletedAt = if (valueJson == null) nowIso else null,
         )
-        localStore.putRecords(uid, listOf(optimisticRecord))
+
+        // Commit both the queued mutation and optimistic record inside one SQLite transaction.
+        localStore.enqueueMutationAndRecord(uid, mutation, optimisticRecord)
         return optimisticRecord
     }
 
-    suspend fun syncPartition(uid: String): SyncRunResult {
+    suspend fun syncPartition(uid: String, expectedSessionId: String? = null): SyncRunResult {
         val mutex = partitionMutexes.getOrPut(uid) { Mutex() }
         return mutex.withLock {
             val pendingBefore = localStore.listMutations(uid)
             val pendingIds = pendingBefore.mapTo(mutableSetOf()) { it.id }
 
-            val initialPull = pullAll(uid, pendingIds)
-            val flushed = flushQueue(uid)
+            val initialPull = pullAll(uid, expectedSessionId, pendingIds)
+            val flushed = flushQueue(uid, expectedSessionId)
 
             var afterPull = initialPull
             var totalPulled = initialPull.pulledCount
             if (flushed.flushedCount > 0 || flushed.notices.isNotEmpty() || flushed.needsReconcile) {
                 val remainingIds = localStore.listMutations(uid).mapTo(mutableSetOf()) { it.id }
-                afterPull = pullAll(uid, remainingIds)
+                afterPull = pullAll(uid, expectedSessionId, remainingIds)
                 totalPulled += afterPull.pulledCount
             }
 
@@ -100,13 +105,19 @@ class TodoSyncEngine(
 
     private suspend fun pullAll(
         uid: String,
+        expectedSessionId: String?,
         skipPendingIds: Set<String>,
     ): PullResult {
         var meta = localStore.getMeta(uid)
         var pulledCount = 0
 
         while (true) {
-            val page = apiClient.sync(cursor = meta.cursor, limit = 100, expectedUid = uid)
+            val page = apiClient.sync(
+                cursor = meta.cursor,
+                limit = 100,
+                expectedUid = uid,
+                expectedSessionId = expectedSessionId,
+            )
             val filtered = if (skipPendingIds.isEmpty()) {
                 page.records
             } else {
@@ -128,7 +139,7 @@ class TodoSyncEngine(
         return PullResult(pulledCount = pulledCount, meta = meta)
     }
 
-    private suspend fun flushQueue(uid: String): FlushResult {
+    private suspend fun flushQueue(uid: String, expectedSessionId: String?): FlushResult {
         val notices = mutableListOf<SyncNotice>()
         var flushedCount = 0
         var needsReconcile = false
@@ -139,8 +150,12 @@ class TodoSyncEngine(
 
             val mutation = queue.first()
             val response = try {
-                apiClient.applyMutation(mutation, uid)
+                apiClient.applyMutation(mutation, uid, expectedSessionId)
             } catch (e: Exception) {
+                if (e is SessionSwitchedException || e is ReauthRequiredException) {
+                    throw e
+                }
+
                 if (isRetriable(e)) {
                     localStore.putMutation(
                         mutation.copy(

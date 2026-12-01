@@ -7,3 +7,10 @@
 -keepclassmembers class * implements androidx.glance.appwidget.action.ActionCallback {
     public <init>();
 }
+-keep class * extends androidx.room.RoomDatabase {
+    public <init>();
+}
+-keep class androidx.work.impl.WorkDatabase_Impl { *; }
+-keep class fun.yunle.todo.data.sync.TodoSyncWorker {
+    public <init>(android.content.Context, androidx.work.WorkerParameters);
+}

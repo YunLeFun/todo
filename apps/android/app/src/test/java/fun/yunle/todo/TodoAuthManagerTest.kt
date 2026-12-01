@@ -1,12 +1,16 @@
 package `fun`.yunle.todo
 
 import android.net.Uri
+import `fun`.yunle.todo.auth.AuthSessionStorage
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.auth.CallbackParseResult
 import `fun`.yunle.todo.auth.KeystoreAuthSessionStorage
 import `fun`.yunle.todo.auth.OAuthClient
+import `fun`.yunle.todo.auth.PendingAuthFlow
+import `fun`.yunle.todo.auth.PersistedAuthSession
 import `fun`.yunle.todo.auth.PkceUtils
 import `fun`.yunle.todo.auth.ReauthRequiredException
+import `fun`.yunle.todo.auth.SessionSwitchedException
 import `fun`.yunle.todo.auth.TodoAuthManager
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.TodoRepository
@@ -17,10 +21,15 @@ import `fun`.yunle.todo.data.model.SyncPageResponse
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
+import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -46,7 +55,27 @@ class TodoAuthManagerTest {
     }
 
     @Test
-    fun parseCallbackUriValidatesSchemePathIssuerAndState() {
+    fun keystoreStorageFailsClosedWhenKeystoreUnavailable() {
+        val context = RuntimeEnvironment.getApplication()
+        val storage = KeystoreAuthSessionStorage(context)
+        var failedClosed = false
+        try {
+            storage.writeSession(
+                PersistedAuthSession(
+                    uid = "uid-1",
+                    sessionId = "sess-1",
+                    refreshToken = "rt-1",
+                    updatedAt = 1_000L,
+                ),
+            )
+        } catch (_: SecurityException) {
+            failedClosed = true
+        }
+        assertTrue(failedClosed)
+    }
+
+    @Test
+    fun parseCallbackUriValidatesAuthorityMalformedEncodingIssuerAndState() {
         val client = OAuthClient()
         val ok = client.parseCallbackUri(
             Uri.parse("fun.yunle.todo:/oauth/callback?code=auth-code-1&state=st-1&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth"),
@@ -55,6 +84,16 @@ class TodoAuthManagerTest {
         ok as CallbackParseResult.Success
         assertEquals("auth-code-1", ok.code)
         assertEquals("st-1", ok.state)
+
+        val badAuthority = client.parseCallbackUri(
+            Uri.parse("fun.yunle.todo://evil.example/oauth/callback?code=c&state=s"),
+        )
+        assertTrue(badAuthority is CallbackParseResult.Failure)
+
+        val malformedPercent = client.parseCallbackUri(
+            Uri.parse("fun.yunle.todo:/oauth/callback?code=%ZZ&state=s"),
+        )
+        assertTrue(malformedPercent is CallbackParseResult.Failure)
 
         val badIssuer = client.parseCallbackUri(
             Uri.parse("fun.yunle.todo:/oauth/callback?code=c&state=s&iss=https%3A%2F%2Fevil.example"),
@@ -68,10 +107,45 @@ class TodoAuthManagerTest {
     }
 
     @Test
-    fun completeCallbackExchangesCodeProbesSubjectAndRotatesRefreshToken() = runTest {
-        val context = RuntimeEnvironment.getApplication()
+    fun mismatchedCallbackDoesNotCancelNewerPendingFlow() = runTest {
         var now = 1_000_000L
-        val storage = KeystoreAuthSessionStorage(context, nowMs = { now })
+        val storage = InMemoryAuthSessionStorage { now }
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"access_token":"acc-new","refresh_token":"ref-new","token_type":"Bearer","expires_in":300}""")
+                    }
+                    url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-new"))
+                    }
+                    else -> error("Unexpected URL: $url")
+                }
+            },
+        )
+        val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+
+        val url = manager.beginAuthUrl()
+        val validState = Uri.parse(url).getQueryParameter("state")!!
+
+        // Delayed callback from an older login attempt with mismatched state must fail without wiping active flow.
+        val staleRes = manager.completeCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c-old&state=wrong-state"))
+        assertTrue(staleRes.isFailure)
+
+        // Malformed %ZZ callback must fail gracefully without uncaught exception or wiping active flow.
+        val malformedRes = manager.completeCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=%ZZ&state=$validState"))
+        assertTrue(malformedRes.isFailure)
+
+        // Legitimate callback still succeeds because the newer pending flow was preserved.
+        val okRes = manager.completeCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c-new&state=$validState"))
+        assertTrue(okRes.isSuccess)
+        assertEquals("uid-new", okRes.getOrThrow().uid)
+    }
+
+    @Test
+    fun completeCallbackExchangesCodeProbesSubjectAndRotatesRefreshToken() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
         var refreshStatus = 200
 
         val oauthClient = OAuthClient(
@@ -107,11 +181,7 @@ class TodoAuthManagerTest {
             },
         )
 
-        val authManager = TodoAuthManager(
-            storage = storage,
-            oauthClient = oauthClient,
-            nowMs = { now },
-        )
+        val authManager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
 
         val authorizeUrl = authManager.beginAuthUrl(switchAccount = false)
         assertTrue(authorizeUrl.contains("client_id=todo-android"))
@@ -121,16 +191,18 @@ class TodoAuthManagerTest {
         val callbackUri = Uri.parse("fun.yunle.todo:/oauth/callback?code=code-123&state=$state")
         val result = authManager.completeCallback(callbackUri)
         assertTrue(result.isSuccess)
-        assertEquals("uid-android-1", result.getOrNull())
+        val snap = result.getOrThrow()
+        assertEquals("uid-android-1", snap.uid)
+        assertNotNull(snap.sessionId)
         assertEquals(AuthStatus.AUTHENTICATED, authManager.snapshot.value.status)
 
-        assertEquals("acc-1", authManager.getAccessToken(forceRefresh = false))
-        assertEquals("acc-2", authManager.getAccessToken(forceRefresh = true))
+        assertEquals("acc-1", authManager.getAccessToken(forceRefresh = false, expectedUid = "uid-android-1", expectedSessionId = snap.sessionId))
+        assertEquals("acc-2", authManager.getAccessToken(forceRefresh = true, expectedUid = "uid-android-1", expectedSessionId = snap.sessionId))
 
         refreshStatus = 400
         var reauthThrown = false
         try {
-            authManager.getAccessToken(forceRefresh = true)
+            authManager.getAccessToken(forceRefresh = true, expectedUid = "uid-android-1", expectedSessionId = snap.sessionId)
         } catch (_: ReauthRequiredException) {
             reauthThrown = true
         }
@@ -139,16 +211,73 @@ class TodoAuthManagerTest {
     }
 
     @Test
-    fun repositoryMigratesLocalGuestTasksToAuthenticatedPartitionAndSyncs() = runTest {
+    fun accountSwitchDuringInflightRefreshDoesNotOverwriteNewSession() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        val refreshGate = CompletableDeferred<Unit>()
+        val refreshStarted = CompletableDeferred<Unit>()
+
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeHttpConnection(url) { reqBody ->
+                        if (reqBody.contains("refresh_token=ref-a")) {
+                            refreshStarted.complete(Unit)
+                            kotlinx.coroutines.runBlocking { refreshGate.await() }
+                            FakeResponse(400, """{"error":"invalid_grant","error_description":"stale"}""")
+                        } else {
+                            FakeResponse(200, """{"access_token":"acc-b","refresh_token":"ref-b","token_type":"Bearer","expires_in":300}""")
+                        }
+                    }
+                    url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-b"))
+                    }
+                    else -> error("Unexpected URL: $url")
+                }
+            },
+        )
+
+        storage.writeSession(PersistedAuthSession(uid = "uid-a", sessionId = "sess-a", refreshToken = "ref-a", updatedAt = now))
+        val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+
+        var refreshError: Throwable? = null
+        val refreshJob = launch {
+            try {
+                manager.getAccessToken(forceRefresh = true, expectedUid = "uid-a", expectedSessionId = "sess-a")
+            } catch (t: Throwable) {
+                refreshError = t
+            }
+        }
+
+        refreshStarted.await()
+        // Switch directly to account B while A's refresh network request is in flight.
+        val urlB = manager.beginAuthUrl(switchAccount = true)
+        val stateB = Uri.parse(urlB).getQueryParameter("state")!!
+        val resB = manager.completeCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=code-b&state=$stateB"))
+        assertTrue(resB.isSuccess)
+        val sessB = resB.getOrThrow().sessionId
+
+        refreshGate.complete(Unit)
+        refreshJob.join()
+
+        assertTrue(refreshError is SessionSwitchedException)
+        assertEquals(AuthStatus.AUTHENTICATED, manager.snapshot.value.status)
+        assertEquals("uid-b", manager.snapshot.value.uid)
+        assertEquals(sessB, storage.readSession()?.sessionId)
+        assertEquals("ref-b", storage.readSession()?.refreshToken)
+    }
+
+    @Test
+    fun repositoryMigratesLocalTasksDeterministicallyAndPreservesGuestCopy() = runTest {
         val context = RuntimeEnvironment.getApplication()
         val store = SqliteTodoLocalStore(context)
         val pushed = mutableListOf<QueuedMutation>()
 
         val fakeApi = object : TodoApiClient {
-            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse =
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse =
                 SyncPageResponse(emptyList(), "1", false)
 
-            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?): MutationSuccessResponse {
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
                 pushed.add(mutation)
                 return MutationSuccessResponse(
                     TodoRecord(
@@ -164,9 +293,9 @@ class TodoAuthManagerTest {
 
         val repo = TodoRepository(store, TodoSyncEngine(store, fakeApi))
         val localList = repo.createList("本机清单")!!
-        repo.createTask(title = "离线待办一", listId = localList.id)
+        val localTask = repo.createTask(title = "离线待办一", listId = localList.id)!!
 
-        repo.setActiveUid("uid-cloud-1")
+        repo.setActiveSession("uid-cloud-1", "sess-1")
         assertEquals(1, repo.localGuestTaskCount())
         assertTrue(repo.snapshot.value.tasks.isEmpty())
 
@@ -177,6 +306,13 @@ class TodoAuthManagerTest {
         assertEquals(1, repo.snapshot.value.lists.size)
         assertEquals(2, repo.snapshot.value.pendingMutationCount)
 
+        // Re-running migration must not duplicate records.
+        assertEquals(0, repo.migrateLocalTasksToActiveAccount())
+
+        // Original guest records remain preserved safely in LOCAL_UID.
+        assertNotNull(store.getRecord(TodoConfig.LOCAL_UID, localTask.id))
+        assertNull(store.getRecord(TodoConfig.LOCAL_UID, localTask.id)?.deletedAt)
+
         val syncRes = repo.syncNow()
         assertTrue(syncRes.isSuccess)
         assertEquals(2, syncRes.getOrThrow().flushedCount)
@@ -184,8 +320,69 @@ class TodoAuthManagerTest {
         assertEquals(2, pushed.size)
         assertEquals(TodoRecordKind.LIST, pushed[0].kind)
         assertEquals(TodoRecordKind.TASK, pushed[1].kind)
-        assertEquals(TodoConfig.LOCAL_UID, store.listRecords(TodoConfig.LOCAL_UID).firstOrNull()?.let { TodoConfig.LOCAL_UID } ?: TodoConfig.LOCAL_UID)
         assertTrue(TodoJson.parseTaskValue(pushed[1].valueJson!!).title == "离线待办一")
+    }
+
+    @Test
+    fun httpApiClientPassesExpectedUidAndSessionIdTo401Retry() = runTest {
+        val calls = mutableListOf<Triple<Boolean, String?, String?>>()
+        val client = HttpTodoApiClient(
+            apiOrigin = "https://todo-api.yunle.fun",
+            tokenProvider = { forceRefresh, expectedUid, expectedSessionId ->
+                calls.add(Triple(forceRefresh, expectedUid, expectedSessionId))
+                if (forceRefresh) "fresh-tok" else "expired-tok"
+            },
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    if (calls.size == 1) {
+                        FakeResponse(401, """{"error":"unauthorized"}""")
+                    } else {
+                        FakeResponse(200, """{"records":[],"cursor":"1","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-x"))
+                    }
+                }
+            },
+        )
+        val res = client.sync(cursor = "0", limit = 10, expectedUid = "uid-x", expectedSessionId = "sess-x")
+        assertEquals("1", res.cursor)
+        assertEquals(
+            listOf(
+                Triple(false, "uid-x", "sess-x"),
+                Triple(true, "uid-x", "sess-x"),
+            ),
+            calls,
+        )
+    }
+
+    private class InMemoryAuthSessionStorage(
+        private val nowMs: () -> Long,
+    ) : AuthSessionStorage {
+        private var session: PersistedAuthSession? = null
+        private var pendingFlow: PendingAuthFlow? = null
+
+        override fun readSession(): PersistedAuthSession? = session
+        override fun writeSession(session: PersistedAuthSession?) {
+            this.session = session
+        }
+
+        override fun writePendingFlow(flow: PendingAuthFlow) {
+            pendingFlow = flow
+        }
+
+        override fun consumePendingFlow(state: String): PendingAuthFlow? {
+            val flow = pendingFlow ?: return null
+            val age = nowMs() - flow.createdAt
+            if (age < 0L || age > 15 * 60 * 1000L) {
+                pendingFlow = null
+                return null
+            }
+            if (flow.state != state) return null
+            pendingFlow = null
+            return flow
+        }
+
+        override fun clearPendingFlow() {
+            pendingFlow = null
+        }
     }
 
     private data class FakeResponse(

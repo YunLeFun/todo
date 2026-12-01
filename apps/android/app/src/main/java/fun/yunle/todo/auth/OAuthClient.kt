@@ -55,12 +55,17 @@ class OAuthClient(
         if (!uri.scheme.equals("fun.yunle.todo", ignoreCase = true)) {
             return CallbackParseResult.Failure("未知的回调协议")
         }
+        if (!uri.authority.isNullOrEmpty()) {
+            return CallbackParseResult.Failure("回调地址格式无效")
+        }
         val path = uri.path ?: uri.schemeSpecificPart?.substringBefore('?')
         if (path != "/oauth/callback") {
             return CallbackParseResult.Failure("回调路径不匹配")
         }
 
-        val params = parseQueryParams(uri)
+        val params = parseQueryParamsSafely(uri)
+            ?: return CallbackParseResult.Failure("回调参数格式无效")
+
         val oauthError = params["error"]
         if (!oauthError.isNullOrBlank()) {
             val desc = params["error_description"]?.takeIf { it.isNotBlank() } ?: oauthError
@@ -180,9 +185,9 @@ class OAuthClient(
         }
     }
 
-    private fun parseQueryParams(uri: Uri): Map<String, String> {
+    private fun parseQueryParamsSafely(uri: Uri): Map<String, String>? = runCatching {
         val rawQuery = uri.encodedQuery ?: uri.schemeSpecificPart?.substringAfter('?', "") ?: ""
-        if (rawQuery.isBlank()) return emptyMap()
+        if (rawQuery.isBlank()) return@runCatching emptyMap()
         val result = linkedMapOf<String, String>()
         for (pair in rawQuery.split('&')) {
             if (pair.isBlank()) continue
@@ -191,8 +196,8 @@ class OAuthClient(
             val value = if (idx >= 0) decodeQueryComponent(pair.substring(idx + 1)) else ""
             result[key] = value
         }
-        return result
-    }
+        result
+    }.getOrNull()
 
     private fun decodeQueryComponent(raw: String): String =
         URLDecoder.decode(raw, Charsets.UTF_8.name())

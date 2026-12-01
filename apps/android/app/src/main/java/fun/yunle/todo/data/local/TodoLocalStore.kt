@@ -20,6 +20,7 @@ interface TodoLocalStore {
 
     fun listMutations(uid: String): List<QueuedMutation>
     fun putMutation(mutation: QueuedMutation)
+    fun enqueueMutationAndRecord(uid: String, mutation: QueuedMutation?, record: TodoRecord)
 
     fun confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord)
     fun resolveDroppedMutation(
@@ -97,7 +98,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             arrayOf(uid),
             null,
             null,
-            "created_at ASC",
+            "seq ASC, created_at ASC",
         ).use { cursor ->
             while (cursor.moveToNext()) {
                 list.add(cursor.toQueuedMutation())
@@ -108,21 +109,33 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
 
     override fun putMutation(mutation: QueuedMutation) {
         val db = dbHelper.writableDatabase
-        val cv = ContentValues().apply {
-            put("uid", mutation.uid)
-            put("mutation_id", mutation.mutationId)
-            put("id", mutation.id.lowercase())
-            put("kind", mutation.kind.wireValue)
-            put("version", mutation.version)
-            if (mutation.valueJson != null) put("value_json", mutation.valueJson) else putNull("value_json")
-            put("created_at", mutation.createdAt)
-            put("attempts", mutation.attempts)
-            if (mutation.lastError != null) put("last_error", mutation.lastError) else putNull("last_error")
+        db.beginTransaction()
+        try {
+            val seq = resolveSequenceForMutation(db, mutation)
+            insertOrReplaceMutation(db, mutation, seq)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
         }
-        db.insertWithOnConflict(TABLE_MUTATIONS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun enqueueMutationAndRecord(uid: String, mutation: QueuedMutation?, record: TodoRecord) {
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            if (mutation != null) {
+                val nextSeq = allocateNextSequence(db, uid)
+                insertOrReplaceMutation(db, mutation, nextSeq)
+            }
+            upsertRecord(db, uid, record)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     override fun confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord) {
+        val normalizedId = serverRecord.id.lowercase()
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
@@ -131,7 +144,35 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 "uid = ? AND mutation_id = ?",
                 arrayOf(uid, mutationId),
             )
-            upsertRecord(db, uid, serverRecord)
+
+            // Rebase any queued follow-up mutations for the same record onto the confirmed server version,
+            // and keep the optimistic local record value intact until all follow-ups flush.
+            val followupsCount = db.rawQuery(
+                "SELECT COUNT(*) FROM $TABLE_MUTATIONS WHERE uid = ? AND id = ?",
+                arrayOf(uid, normalizedId),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            }
+
+            if (followupsCount > 0) {
+                val rebaseValues = ContentValues().apply {
+                    put("version", serverRecord.version)
+                }
+                db.update(
+                    TABLE_MUTATIONS,
+                    rebaseValues,
+                    "uid = ? AND id = ?",
+                    arrayOf(uid, normalizedId),
+                )
+                db.update(
+                    TABLE_RECORDS,
+                    ContentValues().apply { put("version", serverRecord.version) },
+                    "uid = ? AND id = ?",
+                    arrayOf(uid, normalizedId),
+                )
+            } else {
+                upsertRecord(db, uid, serverRecord)
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -194,6 +235,41 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             put("exportedAt", Instant.now().toString())
             put("records", arr)
         }.toString(2)
+    }
+
+    private fun resolveSequenceForMutation(db: SQLiteDatabase, mutation: QueuedMutation): Long {
+        db.rawQuery(
+            "SELECT seq FROM $TABLE_MUTATIONS WHERE mutation_id = ?",
+            arrayOf(mutation.mutationId),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) return cursor.getLong(0)
+        }
+        return allocateNextSequence(db, mutation.uid)
+    }
+
+    private fun allocateNextSequence(db: SQLiteDatabase, uid: String): Long {
+        db.rawQuery(
+            "SELECT COALESCE(MAX(seq), 0) + 1 FROM $TABLE_MUTATIONS WHERE uid = ?",
+            arrayOf(uid),
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.getLong(0) else 1L
+        }
+    }
+
+    private fun insertOrReplaceMutation(db: SQLiteDatabase, mutation: QueuedMutation, seq: Long) {
+        val cv = ContentValues().apply {
+            put("uid", mutation.uid)
+            put("mutation_id", mutation.mutationId)
+            put("id", mutation.id.lowercase())
+            put("kind", mutation.kind.wireValue)
+            put("version", mutation.version)
+            if (mutation.valueJson != null) put("value_json", mutation.valueJson) else putNull("value_json")
+            put("created_at", mutation.createdAt)
+            put("seq", seq)
+            put("attempts", mutation.attempts)
+            if (mutation.lastError != null) put("last_error", mutation.lastError) else putNull("last_error")
+        }
+        db.insertWithOnConflict(TABLE_MUTATIONS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     private fun readMeta(db: SQLiteDatabase, uid: String): PartitionMeta {

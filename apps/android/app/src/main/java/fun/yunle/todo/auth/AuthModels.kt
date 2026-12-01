@@ -9,12 +9,14 @@ enum class AuthStatus {
 data class AuthSnapshot(
     val status: AuthStatus = AuthStatus.GUEST,
     val uid: String? = null,
+    val sessionId: String? = null,
     val busy: Boolean = false,
     val errorMessage: String? = null,
 )
 
 data class PersistedAuthSession(
     val uid: String,
+    val sessionId: String,
     val refreshToken: String,
     val reauthRequired: Boolean = false,
     val updatedAt: Long,
@@ -43,4 +45,8 @@ class OAuthTokenException(
 
 class ReauthRequiredException(
     override val message: String = "需要重新授权云乐坊账号",
+) : RuntimeException(message)
+
+class SessionSwitchedException(
+    override val message: String = "账号会话已切换",
 ) : RuntimeException(message)

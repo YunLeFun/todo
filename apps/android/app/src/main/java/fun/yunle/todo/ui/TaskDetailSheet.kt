@@ -32,10 +32,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.TodoDateUtils
+import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListItem
@@ -49,9 +51,9 @@ fun TaskDetailSheet(
     lists: List<TodoListItem>,
     onDismiss: () -> Unit,
     onSave: (
-        title: String,
-        completed: Boolean,
-        important: Boolean,
+        title: String?,
+        completed: Boolean?,
+        important: Boolean?,
         listId: OptionalPatch<String?>,
         dueDateKey: OptionalPatch<String?>,
         noteText: OptionalPatch<String?>,
@@ -59,18 +61,27 @@ fun TaskDetailSheet(
     onDelete: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var title by remember(task.id, task.version) { mutableStateOf(task.value.title) }
-    var completed by remember(task.id, task.version) { mutableStateOf(task.value.isCompleted) }
-    var important by remember(task.id, task.version) { mutableStateOf(task.value.isImportant) }
-    var selectedListId by remember(task.id, task.version) { mutableStateOf(task.value.listId) }
-    var selectedDueDate by remember(task.id, task.version) { mutableStateOf(task.value.dueDateKey) }
-    var noteText by remember(task.id, task.version) {
-        mutableStateOf(TodoJson.extractPlainTextNote(task.value.body))
-    }
+    val initialTitle = remember(task.id, task.version) { task.value.title }
+    val initialCompleted = remember(task.id, task.version) { task.value.isCompleted }
+    val initialImportant = remember(task.id, task.version) { task.value.isImportant }
+    val initialListId = remember(task.id, task.version) { task.value.listId }
+    val initialDueDate = remember(task.id, task.version) { task.value.dueDateKey }
+    val initialNote = remember(task.id, task.version) { TodoJson.extractPlainTextNote(task.value.body) }
+
+    var title by remember(task.id, task.version) { mutableStateOf(initialTitle) }
+    var completed by remember(task.id, task.version) { mutableStateOf(initialCompleted) }
+    var important by remember(task.id, task.version) { mutableStateOf(initialImportant) }
+    var selectedListId by remember(task.id, task.version) { mutableStateOf(initialListId) }
+    var selectedDueDate by remember(task.id, task.version) { mutableStateOf(initialDueDate) }
+    var noteText by remember(task.id, task.version) { mutableStateOf(initialNote) }
 
     val todayKey = remember { TodoDateUtils.todayKey() }
     val tomorrowKey = remember { TodoDateUtils.tomorrowKey() }
     val nextMondayKey = remember { TodoDateUtils.nextMondayKey() }
+
+    val trimmedTitle = title.trim()
+    val titleLength = trimmedTitle.codePointCount(0, trimmedTitle.length)
+    val titleTooLong = titleLength > TodoRepository.MAX_TITLE_LENGTH
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -98,7 +109,7 @@ fun TaskDetailSheet(
                                 if (completed) R.drawable.ic_checkbox_checked else R.drawable.ic_checkbox_unchecked,
                             ),
                             contentDescription = if (completed) "标记为未完成" else "标记为已完成",
-                            tint = androidx.compose.ui.graphics.Color.Unspecified,
+                            tint = Color.Unspecified,
                             modifier = Modifier.size(24.dp),
                         )
                     }
@@ -134,6 +145,12 @@ fun TaskDetailSheet(
                 value = title,
                 onValueChange = { title = it },
                 label = { Text("标题") },
+                isError = titleTooLong,
+                supportingText = if (titleTooLong) {
+                    { Text("标题最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $titleLength）") }
+                } else {
+                    null
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -220,16 +237,46 @@ fun TaskDetailSheet(
                 Spacer(Modifier.size(8.dp))
                 Button(
                     onClick = {
-                        onSave(
-                            title,
-                            completed,
-                            important,
-                            OptionalPatch.Set(selectedListId),
-                            OptionalPatch.Set(selectedDueDate),
-                            OptionalPatch.Set(noteText),
-                        )
+                        val titlePatch = if (trimmedTitle != initialTitle.trim()) trimmedTitle else null
+                        val completedPatch = if (completed != initialCompleted) completed else null
+                        val importantPatch = if (important != initialImportant) important else null
+                        val listPatch = if (selectedListId != initialListId) {
+                            OptionalPatch.Set(selectedListId)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
+                        val dueDatePatch = if (selectedDueDate != initialDueDate) {
+                            OptionalPatch.Set(selectedDueDate)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
+                        val notePatch = if (noteText != initialNote) {
+                            OptionalPatch.Set(noteText)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
+
+                        if (
+                            titlePatch == null &&
+                            completedPatch == null &&
+                            importantPatch == null &&
+                            listPatch is OptionalPatch.Unchanged &&
+                            dueDatePatch is OptionalPatch.Unchanged &&
+                            notePatch is OptionalPatch.Unchanged
+                        ) {
+                            onDismiss()
+                        } else {
+                            onSave(
+                                titlePatch,
+                                completedPatch,
+                                importantPatch,
+                                listPatch,
+                                dueDatePatch,
+                                notePatch,
+                            )
+                        }
                     },
-                    enabled = title.trim().isNotEmpty(),
+                    enabled = trimmedTitle.isNotEmpty() && !titleTooLong,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
                     ),

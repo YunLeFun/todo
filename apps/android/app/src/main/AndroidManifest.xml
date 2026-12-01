@@ -4,7 +4,9 @@
 
     <application
         android:name=".TodoApplication"
-        android:allowBackup="true"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
@@ -50,7 +52,7 @@
 
         <receiver
             android:name=".widget.TodoListWidgetReceiver"
-            android:exported="true"
+            android:exported="false"
             android:label="待办清单">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
@@ -62,7 +64,7 @@
 
         <receiver
             android:name=".widget.QuickAddWidgetReceiver"
-            android:exported="true"
+            android:exported="false"
             android:label="快速添加">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />

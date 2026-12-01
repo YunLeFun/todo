@@ -5,6 +5,8 @@ import android.content.Intent
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -79,15 +81,24 @@ class TodoListWidget : GlanceAppWidget() {
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val repository = (context.applicationContext as TodoApplication).repository
         repository.refreshSnapshot(notifyWidgets = false)
-        val tasks = repository.getWidgetTasks(limit = 15)
-        val totalRemaining = repository.snapshot.value.tasks.count { !it.value.isCompleted }
 
         provideContent {
+            val snapshot by repository.snapshot.collectAsState()
+            val today = LocalDate.now()
+            val incomplete = snapshot.tasks.filter { !it.value.isCompleted }
+            val tasks = incomplete.sortedWith(
+                compareByDescending<TodoTaskItem> { TodoDateUtils.isDueTodayOrOverdue(it.value.dueDateKey, today) }
+                    .thenBy { it.value.dueDateKey ?: "9999-99-99" }
+                    .thenByDescending { it.value.isImportant }
+                    .thenByDescending { it.updatedAt },
+            ).take(15)
+
             GlanceTheme(colors = TodoGlanceColorProviders) {
                 TodoListWidgetContent(
                     context = context,
                     tasks = tasks,
-                    totalRemaining = totalRemaining,
+                    totalRemaining = incomplete.size,
+                    today = today,
                 )
             }
         }
@@ -99,9 +110,8 @@ private fun TodoListWidgetContent(
     context: Context,
     tasks: List<TodoTaskItem>,
     totalRemaining: Int,
+    today: LocalDate,
 ) {
-    val today = LocalDate.now()
-
     Column(
         modifier = GlanceModifier
             .fillMaxSize()

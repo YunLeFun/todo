@@ -720,9 +720,12 @@ private fun DockedQuickAddBar(
     var dueToday by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Today) }
     var important by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Important) }
 
+    val trimmed = text.trim()
+    val titleLength = trimmed.codePointCount(0, trimmed.length)
+    val titleTooLong = titleLength > TodoRepository.MAX_TITLE_LENGTH
+
     fun submit() {
-        val trimmed = text.trim()
-        if (trimmed.isEmpty()) return
+        if (trimmed.isEmpty() || titleTooLong) return
         onSubmit(trimmed, dueToday, important)
         text = ""
     }
@@ -812,7 +815,7 @@ private fun DockedQuickAddBar(
                     )
                 }
 
-                val canSubmit = text.trim().isNotEmpty()
+                val canSubmit = trimmed.isNotEmpty() && !titleTooLong
                 IconButton(
                     onClick = { submit() },
                     enabled = canSubmit,
@@ -839,6 +842,14 @@ private fun DockedQuickAddBar(
                     )
                 }
             }
+            if (titleTooLong) {
+                Text(
+                    text = "标题最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $titleLength）",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = 8.dp),
+                )
+            }
         }
     }
 }
@@ -849,6 +860,8 @@ private fun CreateListDialog(
     onCreate: (String) -> Unit,
 ) {
     var title by remember { mutableStateOf("") }
+    val trimmed = title.trim()
+    val tooLong = trimmed.codePointCount(0, trimmed.length) > TodoRepository.MAX_TITLE_LENGTH
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("新建清单") },
@@ -857,14 +870,20 @@ private fun CreateListDialog(
                 value = title,
                 onValueChange = { title = it },
                 label = { Text("清单名称") },
+                isError = tooLong,
+                supportingText = if (tooLong) {
+                    { Text("清单名称最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符") }
+                } else {
+                    null
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
         },
         confirmButton = {
             TextButton(
-                onClick = { onCreate(title) },
-                enabled = title.trim().isNotEmpty(),
+                onClick = { onCreate(trimmed) },
+                enabled = trimmed.isNotEmpty() && !tooLong,
             ) {
                 Text("创建")
             }
@@ -885,6 +904,8 @@ private fun ManageListDialog(
     onDelete: () -> Unit,
 ) {
     var title by remember(list.id) { mutableStateOf(list.value.title) }
+    val trimmed = title.trim()
+    val tooLong = trimmed.codePointCount(0, trimmed.length) > TodoRepository.MAX_TITLE_LENGTH
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("管理清单") },
@@ -893,14 +914,20 @@ private fun ManageListDialog(
                 value = title,
                 onValueChange = { title = it },
                 label = { Text("清单名称") },
+                isError = tooLong,
+                supportingText = if (tooLong) {
+                    { Text("清单名称最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符") }
+                } else {
+                    null
+                },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
         },
         confirmButton = {
             TextButton(
-                onClick = { onRename(title) },
-                enabled = title.trim().isNotEmpty(),
+                onClick = { onRename(trimmed) },
+                enabled = trimmed.isNotEmpty() && !tooLong,
             ) {
                 Text("重命名")
             }

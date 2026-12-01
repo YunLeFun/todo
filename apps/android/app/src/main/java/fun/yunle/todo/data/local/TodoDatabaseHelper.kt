@@ -43,13 +43,14 @@ class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 version INTEGER NOT NULL,
                 value_json TEXT,
                 created_at INTEGER NOT NULL,
+                seq INTEGER NOT NULL DEFAULT 0,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT
             )
             """.trimIndent(),
         )
         db.execSQL(
-            "CREATE INDEX idx_mutations_uid_created ON queued_mutations(uid, created_at)",
+            "CREATE INDEX idx_mutations_uid_seq ON queued_mutations(uid, seq, created_at)",
         )
 
         db.execSQL(
@@ -63,10 +64,16 @@ class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL("ALTER TABLE queued_mutations ADD COLUMN seq INTEGER NOT NULL DEFAULT 0")
+            db.execSQL("DROP INDEX IF EXISTS idx_mutations_uid_created")
+            db.execSQL("CREATE INDEX IF NOT EXISTS idx_mutations_uid_seq ON queued_mutations(uid, seq, created_at)")
+        }
+    }
 
     companion object {
         private const val DB_NAME = "yunle_todo.db"
-        private const val DB_VERSION = 1
+        private const val DB_VERSION = 2
     }
 }

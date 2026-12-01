@@ -11,6 +11,7 @@ import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
+import `fun`.yunle.todo.data.sync.TodoSyncScheduler
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,8 +34,12 @@ class TodoApplication : Application() {
     val repository: TodoRepository by lazy {
         val localStore = SqliteTodoLocalStore(this)
         val apiClient = HttpTodoApiClient(
-            tokenProvider = { forceRefresh ->
-                authManager.getAccessToken(forceRefresh = forceRefresh)
+            tokenProvider = { forceRefresh, expectedUid, expectedSessionId ->
+                authManager.getAccessToken(
+                    forceRefresh = forceRefresh,
+                    expectedUid = expectedUid,
+                    expectedSessionId = expectedSessionId,
+                )
             },
         )
         val syncEngine = TodoSyncEngine(localStore = localStore, apiClient = apiClient)
@@ -47,35 +52,46 @@ class TodoApplication : Application() {
                 }
             },
             onSyncRequested = {
+                TodoSyncScheduler.enqueue(this@TodoApplication, replaceExisting = true)
                 triggerBackgroundSync(debounceMs = 400L)
             },
-            onReauthRequired = { msg ->
-                authManager.markReauthRequired(msg)
+            onReauthRequired = { msg, uid, sessionId ->
+                authManager.markReauthRequired(
+                    errorMessage = msg,
+                    expectedUid = uid,
+                    expectedSessionId = sessionId,
+                )
             },
         )
-        val savedUid = authManager.snapshot.value.uid
+        val initialAuth = authManager.snapshot.value
+        val savedUid = initialAuth.uid
         if (!savedUid.isNullOrBlank()) {
-            repo.setActiveUid(savedUid)
+            repo.setActiveSession(savedUid, initialAuth.sessionId)
         }
         repo
     }
 
     fun triggerBackgroundSync(debounceMs: Long = 0L) {
         if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
+        TodoSyncScheduler.enqueue(this, replaceExisting = false)
         debouncedSyncJob?.cancel()
         debouncedSyncJob = appScope.launch {
             if (debounceMs > 0L) {
                 delay(debounceMs)
             }
-            repository.syncNow()
+            val result = repository.syncNow()
+            if (result.isFailure && repository.snapshot.value.pendingMutationCount > 0) {
+                TodoSyncScheduler.enqueue(this@TodoApplication, replaceExisting = false)
+            }
         }
     }
 
     fun handleAuthCallback(uri: Uri) {
         appScope.launch {
             val result = authManager.completeCallback(uri)
-            result.onSuccess { uid ->
-                repository.setActiveUid(uid)
+            result.onSuccess { snapshot ->
+                val uid = snapshot.uid ?: return@onSuccess
+                repository.setActiveSession(uid, snapshot.sessionId)
                 repository.syncNow()
             }
         }
@@ -84,6 +100,6 @@ class TodoApplication : Application() {
     fun signOut() {
         debouncedSyncJob?.cancel()
         authManager.signOut()
-        repository.setActiveUid(TodoConfig.LOCAL_UID)
+        repository.setActiveSession(TodoConfig.LOCAL_UID, null)
     }
 }
