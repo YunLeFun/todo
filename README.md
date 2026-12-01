@@ -1,29 +1,44 @@
 # 云乐坊待办 · todo.yunle.fun
 
-纯静态、离线优先的云乐坊待办 Web 客户端（PWA）。与云生 iOS、Augma macOS 共用同一套 `/v1/todos` 同步协议与 Better Auth OAuth2 PKCE 授权底座。
+离线优先的云乐坊待办跨端工作台（Monorepo：`apps/web` + `apps/android`），与云生 iOS、Augma macOS 共用同一套 `/v1/todos` 同步协议与 Better Auth OAuth2 PKCE 授权底座。
 
-## 技术栈
+## 仓库结构
 
-- **框架**：Vue 3（`<script setup lang="ts">`）+ Vite + TypeScript + Pinia + Vue Router + VueUse
-- **视觉与无障碍原语**：`@yunlefun/ui`（`tokens.css` + `presetYunlefun`）+ UnoCSS + Reka UI
-- **离线与同步**：IndexedDB 按 UID 分区持久化 + `mutationId` 幂等发送队列 + `navigator.locks` 跨标签页串行令牌刷新
-- **托管**：EdgeOne Pages 纯静态产物（`dist/`）+ 严格 CSP（`script-src 'self'`）
+- `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），部署于 EdgeOne Pages（产物 `apps/web/dist/`）
+- `apps/android`：极简原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + Jetpack Glance 桌面小组件 + SQLite 离线存储）
 
 ## 本地开发
 
+### Web 客户端
+
 ```bash
 pnpm install
-cp .env.example .env.local
+cp apps/web/.env.example apps/web/.env.local
 pnpm dev
 ```
+
+### Android 客户端
+
+需配置 JDK 21 与 Android SDK（`ANDROID_HOME`），已启用 Jetpack Glance 桌面列表小组件、1×1 快速添加小组件与系统分享接收：
+
+```bash
+pnpm android:build         # 构建 Debug APK (apps/android/app/build/outputs/apk/debug/app-debug.apk)
+pnpm android:build:release # 构建启用 R8 + 资源压缩的 Release APK
+pnpm android:test          # 运行 Android 本地单元测试 (Robolectric)
+pnpm android:install       # 安装 Debug APK 到已连接的设备或模拟器
+```
+
+> 注：Android 端已接入基于 Custom Tabs OAuth2 S256 PKCE（`todo-android` / `fun.yunle.todo:/oauth/callback`）+ Android Keystore AES-GCM 密钥存储 + `/v1/todos` 增量同步的完整云同步链路，未登录时也可纯本地离线使用。
 
 ## 质量校验
 
 ```bash
-pnpm check
+pnpm check         # ESLint + vue-tsc + Vitest + Web 构建
+pnpm android:test  # Android 单元测试
+pnpm android:build # Android Debug 构建
 ```
 
-## 微软 To Do 一键授权导入配置
+## 微软 To Do 一键授权导入配置（Web）
 
 前端内置了基于 Microsoft Entra ID（OAuth2 PKCE SPA）+ Microsoft Graph API 的微软 To Do 一键只读迁移向导：
 
@@ -32,4 +47,4 @@ pnpm check
    - 线上：`https://todo.yunle.fun/import/microsoft/callback`
    - 本地开发：`http://localhost:5173/import/microsoft/callback`
 3. 在 **API permissions** 添加 Microsoft Graph 委派权限 `Tasks.Read`（仅只读拉取清单、待办、子步骤和关联链接）。
-4. `VITE_MS_TODO_CLIENT_ID` 默认使用官方 `todo.yunle.fun` 的公开 SPA Client ID（`f0724970-3af8-4449-aea0-c6f982275072`）；自建部署可通过环境变量 `VITE_MS_TODO_CLIENT_ID`（及可选 `VITE_MS_TODO_TENANT`，默认为 `common`）覆盖。
+4. `VITE_MS_TODO_CLIENT_ID` 默认使用官方 `todo.yunle.fun` 公开 SPA Client ID（`f0724970-3af8-4449-aea0-c6f982275072`）；自建部署可在 `apps/web/.env.local` 中覆盖 `VITE_MS_TODO_CLIENT_ID`（可选 `VITE_MS_TODO_TENANT`，默认为 `common`）。

@@ -1,0 +1,216 @@
+package `fun`.yunle.todo
+
+import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
+import `fun`.yunle.todo.data.model.MutationSuccessResponse
+import `fun`.yunle.todo.data.model.QueuedMutation
+import `fun`.yunle.todo.data.model.SyncNotice
+import `fun`.yunle.todo.data.model.SyncPageResponse
+import `fun`.yunle.todo.data.model.TodoJson
+import `fun`.yunle.todo.data.model.TodoRecord
+import `fun`.yunle.todo.data.model.TodoRecordKind
+import `fun`.yunle.todo.data.sync.HttpTodoApiClient
+import `fun`.yunle.todo.data.sync.SubjectMismatchException
+import `fun`.yunle.todo.data.sync.TodoApiClient
+import `fun`.yunle.todo.data.sync.TodoApiException
+import `fun`.yunle.todo.data.sync.TodoSyncEngine
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class TodoSyncEngineTest {
+
+    @Test
+    fun enqueueMutationWritesQueueWithLowercaseIdAndSyncFlushesFifo() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val appliedOrder = mutableListOf<String>()
+        var pullCalls = 0
+
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse {
+                pullCalls += 1
+                return if (cursor == "0") {
+                    // Includes an outdated version of task-abc that should be skipped while pending mutation exists.
+                    SyncPageResponse(
+                        records = listOf(
+                            TodoRecord(
+                                id = "task-abc",
+                                kind = TodoRecordKind.TASK,
+                                version = 0,
+                                valueJson = TodoJson.buildNewTaskJson("云端旧值"),
+                                updatedAt = "2026-12-01T07:00:00Z",
+                            ),
+                        ),
+                        cursor = "1",
+                        hasMore = false,
+                    )
+                } else {
+                    SyncPageResponse(records = emptyList(), cursor = cursor, hasMore = false)
+                }
+            }
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?): MutationSuccessResponse {
+                appliedOrder.add(mutation.id)
+                return MutationSuccessResponse(
+                    record = TodoRecord(
+                        id = mutation.id,
+                        kind = mutation.kind,
+                        version = mutation.version + 1,
+                        valueJson = mutation.valueJson,
+                        updatedAt = "2026-12-01T08:00:00Z",
+                    ),
+                )
+            }
+        }
+
+        val engine = TodoSyncEngine(store, fakeApi)
+        val optimistic = engine.enqueueMutation(
+            uid = "uid-1",
+            id = "TASK-ABC",
+            kind = TodoRecordKind.TASK,
+            expectedVersion = 0,
+            valueJson = TodoJson.buildNewTaskJson("本地新值"),
+            localOnly = false,
+        )
+        assertEquals("task-abc", optimistic.id)
+
+        val queued = store.listMutations("uid-1")
+        assertEquals(1, queued.size)
+        val stableMutationId = queued.first().mutationId
+        assertTrue(stableMutationId.isNotBlank())
+
+        val result = engine.syncPartition("uid-1")
+        assertEquals(1, result.flushedCount)
+        assertEquals(listOf("task-abc"), appliedOrder)
+        assertEquals(2, pullCalls)
+        assertTrue(store.listMutations("uid-1").isEmpty())
+        val finalRecord = store.getRecord("uid-1", "task-abc")
+        assertNotNull(finalRecord)
+        assertEquals(1, finalRecord!!.version)
+        assertEquals("本地新值", TodoJson.parseTaskValue(finalRecord.valueJson!!).title)
+    }
+
+    @Test
+    fun versionConflictResolvesToServerRecordWithNotice() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val serverWinner = TodoRecord(
+            id = "task-conflict",
+            kind = TodoRecordKind.TASK,
+            version = 3,
+            valueJson = TodoJson.buildNewTaskJson("云端胜出版本"),
+            updatedAt = "2026-12-01T10:00:00Z",
+        )
+
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse =
+                SyncPageResponse(records = emptyList(), cursor = "1", hasMore = false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?): MutationSuccessResponse {
+                throw TodoApiException(
+                    status = 409,
+                    code = "version_conflict",
+                    message = "conflict",
+                    conflictRecord = serverWinner,
+                )
+            }
+        }
+
+        val engine = TodoSyncEngine(store, fakeApi)
+        engine.enqueueMutation(
+            uid = "uid-conflict",
+            id = "task-conflict",
+            kind = TodoRecordKind.TASK,
+            expectedVersion = 1,
+            valueJson = TodoJson.buildNewTaskJson("本地旧版本修改"),
+            localOnly = false,
+        )
+
+        val result = engine.syncPartition("uid-conflict")
+        assertEquals(0, result.flushedCount)
+        assertEquals(1, result.notices.size)
+        assertEquals(SyncNotice.Kind.CONFLICT, result.notices.first().kind)
+        assertTrue(store.listMutations("uid-conflict").isEmpty())
+        val saved = store.getRecord("uid-conflict", "task-conflict")
+        assertEquals(3, saved?.version)
+        assertEquals("云端胜出版本", TodoJson.parseTaskValue(saved!!.valueJson!!).title)
+    }
+
+    @Test
+    fun retriable503PreservesMutationIdAndIncrementsAttempts() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse =
+                SyncPageResponse(records = emptyList(), cursor = cursor, hasMore = false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?): MutationSuccessResponse {
+                throw TodoApiException(status = 503, code = "service_unavailable", message = "上游暂不可用")
+            }
+        }
+
+        val engine = TodoSyncEngine(store, fakeApi)
+        engine.enqueueMutation(
+            uid = "uid-retry",
+            id = "task-retry",
+            kind = TodoRecordKind.TASK,
+            expectedVersion = 0,
+            valueJson = TodoJson.buildNewTaskJson("待重试"),
+            localOnly = false,
+        )
+        val originalMutationId = store.listMutations("uid-retry").single().mutationId
+
+        var caught: TodoApiException? = null
+        try {
+            engine.syncPartition("uid-retry")
+        } catch (e: TodoApiException) {
+            caught = e
+        }
+
+        assertNotNull(caught)
+        assertEquals(503, caught!!.status)
+        val after = store.listMutations("uid-retry").single()
+        assertEquals(originalMutationId, after.mutationId)
+        assertEquals(1, after.attempts)
+        assertEquals("上游暂不可用", after.lastError)
+    }
+
+    @Test
+    fun httpClientRejectsMismatchedYunleTodoSubjectHeader() = runTest {
+        val mockClient = HttpTodoApiClient(
+            apiOrigin = "https://todo-api.yunle.fun",
+            tokenProvider = { "test-token" },
+            connectionFactory = { url ->
+                object : HttpURLConnection(url) {
+                    override fun connect() = Unit
+                    override fun disconnect() = Unit
+                    override fun usingProxy(): Boolean = false
+                    override fun getResponseCode(): Int = 200
+                    override fun getInputStream(): InputStream =
+                        ByteArrayInputStream("""{"records":[],"cursor":"0","hasMore":false}""".toByteArray())
+
+                    override fun getHeaderField(name: String?): String? =
+                        if (name.equals("Yunle-Todo-Subject", ignoreCase = true)) "other-uid" else null
+                }
+            },
+        )
+        var mismatch: SubjectMismatchException? = null
+        try {
+            mockClient.sync(cursor = "0", limit = 100, expectedUid = "expected-uid")
+        } catch (e: SubjectMismatchException) {
+            mismatch = e
+        }
+        assertNotNull(mismatch)
+        assertEquals("expected-uid", mismatch!!.expectedUid)
+        assertEquals("other-uid", mismatch.actualUid)
+    }
+}

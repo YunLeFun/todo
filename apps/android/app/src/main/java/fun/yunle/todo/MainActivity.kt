@@ -1,0 +1,74 @@
+package `fun`.yunle.todo
+
+import android.content.Intent
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import `fun`.yunle.todo.auth.AuthStatus
+import `fun`.yunle.todo.ui.TodoHomeScreen
+import `fun`.yunle.todo.ui.theme.TodoTheme
+
+class MainActivity : ComponentActivity() {
+    private var requestedTaskId by mutableStateOf<String?>(null)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        val app = application as TodoApplication
+        handleIncomingIntent(intent, app)
+
+        setContent {
+            TodoTheme {
+                TodoHomeScreen(
+                    repository = app.repository,
+                    authManager = app.authManager,
+                    initialTaskId = requestedTaskId,
+                    onConsumedInitialTask = { requestedTaskId = null },
+                    onStartLogin = { switchAccount ->
+                        app.authManager.launchCustomTab(this, switchAccount = switchAccount)
+                    },
+                    onSyncNow = {
+                        app.triggerBackgroundSync(debounceMs = 0L)
+                    },
+                    onSignOut = {
+                        app.signOut()
+                    },
+                )
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val app = application as TodoApplication
+        if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
+            app.triggerBackgroundSync(debounceMs = 0L)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent, application as TodoApplication)
+    }
+
+    private fun handleIncomingIntent(intent: Intent?, app: TodoApplication) {
+        val data = intent?.data
+        if (data != null && data.scheme.equals("fun.yunle.todo", ignoreCase = true)) {
+            app.handleAuthCallback(data)
+            return
+        }
+        intent?.getStringExtra(EXTRA_TASK_ID)?.let { taskId ->
+            requestedTaskId = taskId
+        }
+    }
+
+    companion object {
+        const val EXTRA_TASK_ID = "extra_task_id"
+    }
+}

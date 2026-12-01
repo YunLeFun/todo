@@ -1,0 +1,155 @@
+package `fun`.yunle.todo.data.sync
+
+import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.model.MutationSuccessResponse
+import `fun`.yunle.todo.data.model.QueuedMutation
+import `fun`.yunle.todo.data.model.SyncPageResponse
+import `fun`.yunle.todo.data.model.TodoJson
+import `fun`.yunle.todo.data.model.TodoRecord
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+
+class SubjectMismatchException(
+    val expectedUid: String,
+    val actualUid: String?,
+) : RuntimeException("待办接口返回的主体 UID (${actualUid ?: "无"}) 与当前会话 ($expectedUid) 不一致")
+
+class TodoApiException(
+    val status: Int,
+    val code: String,
+    override val message: String,
+    val conflictRecord: TodoRecord? = null,
+) : RuntimeException(message)
+
+interface TodoApiClient {
+    suspend fun sync(cursor: String, limit: Int = 100, expectedUid: String? = null): SyncPageResponse
+    suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String? = mutation.uid): MutationSuccessResponse
+}
+
+class HttpTodoApiClient(
+    private val apiOrigin: String = TodoConfig.API_ORIGIN,
+    private val tokenProvider: suspend (forceRefresh: Boolean) -> String?,
+    private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+) : TodoApiClient {
+
+    override suspend fun sync(cursor: String, limit: Int, expectedUid: String?): SyncPageResponse =
+        withContext(Dispatchers.IO) {
+            val encodedCursor = URLEncoder.encode(cursor, Charsets.UTF_8.name())
+            val path = "/v1/todos/sync?cursor=$encodedCursor&limit=$limit"
+            val response = requestWithAuth(path, "GET", null)
+            if (response.status !in 200..299) {
+                throw parseApiError(response.status, response.body)
+            }
+
+            val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
+            if (expectedUid != null && subject != expectedUid) {
+                throw SubjectMismatchException(expectedUid, subject)
+            }
+
+            val obj = JSONObject(response.body)
+            val arr = obj.getJSONArray("records")
+            val records = buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    add(TodoJson.parseRecord(arr.getJSONObject(i)))
+                }
+            }
+            SyncPageResponse(
+                records = records,
+                cursor = obj.getString("cursor"),
+                hasMore = obj.optBoolean("hasMore", false),
+            )
+        }
+
+    override suspend fun applyMutation(
+        mutation: QueuedMutation,
+        expectedUid: String?,
+    ): MutationSuccessResponse = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("mutationId", mutation.mutationId)
+            put("id", mutation.id)
+            put("kind", mutation.kind.wireValue)
+            put("version", mutation.version)
+            put("value", mutation.valueJson?.let { JSONObject(it) } ?: JSONObject.NULL)
+        }.toString()
+
+        val response = requestWithAuth("/v1/todos/mutations", "POST", payload)
+        if (response.status !in 200..299) {
+            throw parseApiError(response.status, response.body)
+        }
+
+        val obj = JSONObject(response.body)
+        MutationSuccessResponse(record = TodoJson.parseRecord(obj.getJSONObject("record")))
+    }
+
+    private suspend fun requestWithAuth(
+        path: String,
+        method: String,
+        jsonBody: String?,
+    ): HttpResponse {
+        val token = tokenProvider(false) ?: throw TodoApiException(401, "unauthenticated", "尚未登录云乐坊账号")
+        val first = execute(path, method, token, jsonBody)
+        if (first.status == 401) {
+            val refreshed = tokenProvider(true) ?: return first
+            return execute(path, method, refreshed, jsonBody)
+        }
+        return first
+    }
+
+    private fun execute(
+        path: String,
+        method: String,
+        token: String,
+        jsonBody: String?,
+    ): HttpResponse {
+        val url = URL("${apiOrigin.trimEnd('/')}$path")
+        val conn = connectionFactory(url).apply {
+            requestMethod = method
+            connectTimeout = 12_000
+            readTimeout = 20_000
+            setRequestProperty("Authorization", "Bearer $token")
+            setRequestProperty("Accept", "application/json")
+            if (jsonBody != null) {
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+        }
+        return try {
+            if (jsonBody != null) {
+                conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
+            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            val subjectHeader = conn.getHeaderField("Yunle-Todo-Subject")
+            HttpResponse(status = code, body = body, subjectHeader = subjectHeader)
+        } catch (e: IOException) {
+            throw e
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun parseApiError(status: Int, body: String): TodoApiException {
+        return try {
+            val obj = JSONObject(body)
+            val code = obj.optString("error", "http_$status").ifBlank { "http_$status" }
+            val msg = obj.optString("message", code).ifBlank { code }
+            val recordObj = obj.optJSONObject("record")
+            val record = recordObj?.let { TodoJson.parseRecord(it) }
+            TodoApiException(status = status, code = code, message = msg, conflictRecord = record)
+        } catch (_: Exception) {
+            TodoApiException(status = status, code = "http_$status", message = "请求失败 (HTTP $status)")
+        }
+    }
+
+    private data class HttpResponse(
+        val status: Int,
+        val body: String,
+        val subjectHeader: String?,
+    )
+}

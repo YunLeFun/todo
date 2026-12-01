@@ -1,0 +1,167 @@
+package `fun`.yunle.todo.auth
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+
+interface AuthSessionStorage {
+    fun readSession(): PersistedAuthSession?
+    fun writeSession(session: PersistedAuthSession?)
+    fun readPendingFlow(state: String): PendingAuthFlow?
+    fun writePendingFlow(flow: PendingAuthFlow)
+    fun clearPendingFlow()
+}
+
+/**
+ * Persists OAuth refresh credentials encrypted via AndroidKeyStore AES-256-GCM.
+ */
+class KeystoreAuthSessionStorage(
+    context: Context,
+    private val nowMs: () -> Long = { System.currentTimeMillis() },
+) : AuthSessionStorage {
+    private val appContext = context.applicationContext
+    private val sessionPrefs = appContext.getSharedPreferences(PREFS_SESSION, Context.MODE_PRIVATE)
+    private val flowPrefs = appContext.getSharedPreferences(PREFS_FLOW, Context.MODE_PRIVATE)
+
+    override fun readSession(): PersistedAuthSession? {
+        val raw = sessionPrefs.getString(KEY_SESSION_BLOB, null) ?: return null
+        val json = decryptString(raw) ?: return null
+        return runCatching {
+            val obj = JSONObject(json)
+            val uid = obj.optString("uid", "").trim()
+            val refreshToken = obj.optString("refreshToken", "")
+            if (uid.isEmpty()) return@runCatching null
+            PersistedAuthSession(
+                uid = uid,
+                refreshToken = refreshToken,
+                reauthRequired = obj.optBoolean("reauthRequired", false),
+                updatedAt = obj.optLong("updatedAt", 0L),
+            )
+        }.getOrNull()
+    }
+
+    override fun writeSession(session: PersistedAuthSession?) {
+        if (session == null) {
+            sessionPrefs.edit().remove(KEY_SESSION_BLOB).apply()
+            return
+        }
+        val json = JSONObject().apply {
+            put("uid", session.uid)
+            put("refreshToken", session.refreshToken)
+            put("reauthRequired", session.reauthRequired)
+            put("updatedAt", session.updatedAt)
+        }.toString()
+        val encrypted = encryptString(json)
+        sessionPrefs.edit().putString(KEY_SESSION_BLOB, encrypted).apply()
+    }
+
+    override fun readPendingFlow(state: String): PendingAuthFlow? {
+        val raw = flowPrefs.getString(KEY_PENDING_FLOW, null) ?: return null
+        val parsed = runCatching {
+            val obj = JSONObject(raw)
+            PendingAuthFlow(
+                state = obj.getString("state"),
+                nonce = obj.getString("nonce"),
+                codeVerifier = obj.getString("codeVerifier"),
+                redirectUri = obj.getString("redirectUri"),
+                createdAt = obj.getLong("createdAt"),
+            )
+        }.getOrNull() ?: return null
+
+        val ageMs = nowMs() - parsed.createdAt
+        if (parsed.state != state || ageMs < 0L || ageMs > FLOW_TTL_MS) {
+            return null
+        }
+        return parsed
+    }
+
+    override fun writePendingFlow(flow: PendingAuthFlow) {
+        val json = JSONObject().apply {
+            put("state", flow.state)
+            put("nonce", flow.nonce)
+            put("codeVerifier", flow.codeVerifier)
+            put("redirectUri", flow.redirectUri)
+            put("createdAt", flow.createdAt)
+        }.toString()
+        flowPrefs.edit().putString(KEY_PENDING_FLOW, json).apply()
+    }
+
+    override fun clearPendingFlow() {
+        flowPrefs.edit().remove(KEY_PENDING_FLOW).apply()
+    }
+
+    private fun encryptString(plaintext: String): String {
+        val secretKey = getOrCreateSecretKey()
+        if (secretKey == null) {
+            // Robolectric / environments without AndroidKeyStore fall back to Base64 wrapping.
+            return PREFIX_PLAIN + Base64.encodeToString(plaintext.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+        }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        val iv = cipher.iv
+        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + ciphertext.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
+        return PREFIX_GCM + Base64.encodeToString(combined, Base64.NO_WRAP)
+    }
+
+    private fun decryptString(blob: String): String? {
+        if (blob.startsWith(PREFIX_PLAIN)) {
+            val bytes = Base64.decode(blob.removePrefix(PREFIX_PLAIN), Base64.NO_WRAP)
+            return bytes.toString(Charsets.UTF_8)
+        }
+        if (!blob.startsWith(PREFIX_GCM)) return null
+        val secretKey = getOrCreateSecretKey() ?: return null
+        return runCatching {
+            val combined = Base64.decode(blob.removePrefix(PREFIX_GCM), Base64.NO_WRAP)
+            if (combined.size <= GCM_IV_LENGTH) return@runCatching null
+            val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
+            val ciphertext = combined.copyOfRange(GCM_IV_LENGTH, combined.size)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_BITS, iv))
+            cipher.doFinal(ciphertext).toString(Charsets.UTF_8)
+        }.getOrNull()
+    }
+
+    private fun getOrCreateSecretKey(): SecretKey? = runCatching {
+        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+        val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return@runCatching existing
+
+        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
+        generator.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        generator.generateKey()
+    }.getOrNull()
+
+    companion object {
+        private const val ANDROID_KEYSTORE = "AndroidKeyStore"
+        private const val KEY_ALIAS = "yunle_todo_auth_key_v1"
+        private const val TRANSFORMATION = "AES/GCM/NoPadding"
+        private const val GCM_IV_LENGTH = 12
+        private const val GCM_TAG_BITS = 128
+        private const val PREFIX_GCM = "gcm:v1:"
+        private const val PREFIX_PLAIN = "plain:v1:"
+        private const val PREFS_SESSION = "yunle_todo_auth_secure"
+        private const val PREFS_FLOW = "yunle_todo_auth_flow"
+        private const val KEY_SESSION_BLOB = "session_v1"
+        private const val KEY_PENDING_FLOW = "pending_flow_v1"
+        private const val FLOW_TTL_MS = 15 * 60 * 1000L
+    }
+}

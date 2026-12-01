@@ -1,0 +1,8 @@
+<resources>
+    <string name="app_name">云乐坊待办</string>
+    <string name="quick_add_label">添加待办</string>
+    <string name="shortcut_quick_add_short">添加待办</string>
+    <string name="shortcut_quick_add_long">快速记录一条待办</string>
+    <string name="widget_list_description">在桌面查看并勾选今日与待办任务</string>
+    <string name="widget_quick_add_description">一键打开快速添加待办浮层</string>
+</resources>
