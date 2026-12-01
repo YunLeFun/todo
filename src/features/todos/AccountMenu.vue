@@ -7,7 +7,7 @@ import { useTodoStore } from './store'
 import { useToast } from './use-toast'
 
 const store = useTodoStore()
-const { status, uid, sessionId, isAuthenticated, needsReauth, startLogin, signOut } = useAuth()
+const { status, uid, sessionId, isAuthenticated, needsReauth, startLogin, switchAccount, signOut } = useAuth()
 const { showToast } = useToast()
 const isOnline = useOnline()
 
@@ -181,6 +181,17 @@ async function handleSignOut() {
         >
           <span class="i-lucide-download text-base shrink-0" />
           <span>导出 JSON 备份</span>
+        </button>
+
+        <button
+          v-if="isAuthenticated"
+          type="button"
+          role="menuitem"
+          class="rounded-ylf-sm text-fg px-2.5 py-2 text-left outline-none flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
+          @click="closeMenu(); switchAccount()"
+        >
+          <span class="i-lucide-arrow-left-right text-base shrink-0" />
+          <span>切换云乐坊账号</span>
         </button>
 
         <template v-if="isAuthenticated || needsReauth">

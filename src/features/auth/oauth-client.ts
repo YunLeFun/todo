@@ -17,6 +17,7 @@ export interface AuthorizeUrlParams {
   state: string
   nonce: string
   codeChallenge: string
+  prompt?: 'login select_account'
 }
 
 export interface CodeExchangeParams {
@@ -37,10 +38,11 @@ export function buildAuthorizeUrl(config: AuthConfig, params: AuthorizeUrlParams
     scope: config.scopes,
     state: params.state,
     nonce: params.nonce,
-    prompt: 'login select_account',
     code_challenge_method: 'S256',
     code_challenge: params.codeChallenge,
   })
+  if (params.prompt)
+    query.set('prompt', params.prompt)
   return `${config.authOrigin}/api/auth/oauth2/authorize?${query.toString()}`
 }
 

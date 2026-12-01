@@ -53,6 +53,21 @@ describe('pkce and OAuth authorize helpers', () => {
     expect(url.searchParams.get('client_id')).toBe('todo-web')
     expect(url.searchParams.get('resource')).toBe('https://todo-api.yunle.fun')
     expect(url.searchParams.get('code_challenge_method')).toBe('S256')
-    expect(url.searchParams.get('prompt')).toBe('login select_account')
+    expect(url.searchParams.get('prompt')).toBeNull()
+
+    const switchUrl = new URL(buildAuthorizeUrl({
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-web',
+      resource: 'https://todo-api.yunle.fun',
+      scopes: 'openid offline_access todos:read todos:write',
+    }, {
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      state: 's2',
+      nonce: 'n2',
+      codeChallenge: 'c2',
+      prompt: 'login select_account',
+    }))
+    expect(switchUrl.searchParams.get('prompt')).toBe('login select_account')
   })
 })

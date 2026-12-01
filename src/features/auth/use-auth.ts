@@ -22,7 +22,7 @@ export function useAuth() {
   const isAuthenticated = computed(() => snapshot.value.status === 'authenticated')
   const needsReauth = computed(() => snapshot.value.status === 'reauth_required')
 
-  async function startLogin(): Promise<void> {
+  async function beginAuthFlow(prompt?: 'login select_account'): Promise<void> {
     const redirectUri = `${window.location.origin}/auth/callback`
     const state = generateRandomToken(24)
     const nonce = generateRandomToken(24)
@@ -42,7 +42,16 @@ export function useAuth() {
       state,
       nonce,
       codeChallenge,
+      prompt,
     }))
+  }
+
+  async function startLogin(): Promise<void> {
+    return beginAuthFlow()
+  }
+
+  async function switchAccount(): Promise<void> {
+    return beginAuthFlow('login select_account')
   }
 
   async function completeCallback(searchParams: URLSearchParams): Promise<string> {
@@ -102,6 +111,7 @@ export function useAuth() {
     isAuthenticated,
     needsReauth,
     startLogin,
+    switchAccount,
     completeCallback,
     signOut,
   }
