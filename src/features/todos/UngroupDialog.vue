@@ -50,7 +50,7 @@ const open = defineModel<boolean>('open', { required: true })
             <button
               type="button"
               class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2 bg-danger cursor-pointer transition hover:bg-danger-hover"
-              @click="emit('confirm')"
+              @click.capture="emit('confirm')"
             >
               确认解散
             </button>
