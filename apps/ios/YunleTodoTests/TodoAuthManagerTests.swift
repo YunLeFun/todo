@@ -1,0 +1,304 @@
+import Foundation
+import XCTest
+@testable import YunleTodo
+
+nonisolated final class TodoAuthManagerTests: XCTestCase {
+    func testPkceChallengeMatchesRfc7636TestVector() {
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+        let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        XCTAssertEqual(PkceUtils.computeCodeChallenge(verifier), expected)
+    }
+
+    func testParseCallbackUrlValidatesSchemeHostPathIssuerAndState() {
+        let client = OAuthClient()
+
+        let ok = client.parseCallbackUrl(
+            URL(string: "fun.yunle.todo:/oauth/callback?code=auth-code-1&state=st-1&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!
+        )
+        XCTAssertEqual(ok, .success(code: "auth-code-1", state: "st-1"))
+
+        let badAuthority = client.parseCallbackUrl(
+            URL(string: "fun.yunle.todo://evil.example/oauth/callback?code=c&state=s")!
+        )
+        if case .failure = badAuthority {} else { XCTFail("Expected failure for non-empty host") }
+
+        let badIssuer = client.parseCallbackUrl(
+            URL(string: "fun.yunle.todo:/oauth/callback?code=c&state=s&iss=https%3A%2F%2Fevil.example")!
+        )
+        if case .failure = badIssuer {} else { XCTFail("Expected failure for mismatched iss") }
+
+        let denied = client.parseCallbackUrl(
+            URL(string: "fun.yunle.todo:/oauth/callback?error=access_denied&error_description=User+cancelled")!
+        )
+        if case .failure(_, _, let isProviderError) = denied {
+            XCTAssertTrue(isProviderError)
+        } else {
+            XCTFail("Expected provider error")
+        }
+    }
+
+    func testCompleteCallbackExchangesCodeProbesSubjectAndRotatesRefreshToken() async throws {
+        let storage = InMemoryAuthStorage(nowMs: { 1_000_000 })
+        let refreshStatus = StatusBox(200)
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = request.url!
+            if url.path.hasSuffix("/oauth2/token") {
+                let body = request.httpBody.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                if body.contains("grant_type=authorization_code") {
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"access_token":"acc-1","refresh_token":"ref-1","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+                }
+                let status = await refreshStatus.get()
+                if status == 200 {
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"access_token":"acc-2","refresh_token":"ref-2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"error":"invalid_grant","error_description":"refresh expired"}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/v1/todos/sync") {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Yunle-Todo-Subject": "uid-ios-1"]
+                )!
+                return (Data(#"{"records":[],"cursor":"0","hasMore":false}"#.utf8), resp)
+            }
+            XCTFail("Unexpected URL: \(url)")
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { 1_000_000 })
+        let authURL = try XCTUnwrap(manager.beginAuthUrl(switchAccount: false))
+        let components = try XCTUnwrap(URLComponents(url: authURL, resolvingAgainstBaseURL: false))
+        let state = try XCTUnwrap(components.queryItems?.first(where: { $0.name == "state" })?.value)
+        XCTAssertTrue(authURL.absoluteString.contains("client_id=todo-ios"))
+        XCTAssertTrue(authURL.absoluteString.contains("code_challenge_method=S256"))
+
+        let callback = URL(string: "fun.yunle.todo:/oauth/callback?code=code-123&state=\(state)")!
+        let snap = try await manager.completeCallback(url: callback).get()
+        XCTAssertEqual(snap.uid, "uid-ios-1")
+        XCTAssertEqual(manager.snapshot.status, .authenticated)
+
+        let tok1 = try await manager.getAccessToken(forceRefresh: false, expectedUid: "uid-ios-1", expectedSessionId: snap.sessionId)
+        XCTAssertEqual(tok1, "acc-1")
+        let tok2 = try await manager.getAccessToken(forceRefresh: true, expectedUid: "uid-ios-1", expectedSessionId: snap.sessionId)
+        XCTAssertEqual(tok2, "acc-2")
+
+        await refreshStatus.set(400)
+        do {
+            _ = try await manager.getAccessToken(forceRefresh: true, expectedUid: "uid-ios-1", expectedSessionId: snap.sessionId)
+            XCTFail("Expected ReauthRequiredError")
+        } catch is ReauthRequiredError {
+            XCTAssertEqual(manager.snapshot.status, .reauthRequired)
+        }
+    }
+
+    func testPendingFlowExpiresAfter15MinutesAndRejectsFutureDatedFlow() throws {
+        let clock = ClockBox(10_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+
+        try storage.writePendingFlow(
+            PendingAuthFlow(state: "s-expired", nonce: "n", codeVerifier: "v", redirectUri: TodoConfig.redirectUri, createdAt: 10_000_000)
+        )
+        clock.set(10_000_000 + KeychainAuthStorage.flowTtlMs + 1)
+        XCTAssertNil(try storage.consumePendingFlow(state: "s-expired"))
+
+        try storage.writePendingFlow(
+            PendingAuthFlow(state: "s-future", nonce: "n", codeVerifier: "v", redirectUri: TodoConfig.redirectUri, createdAt: 99_999_999)
+        )
+        XCTAssertNil(try storage.consumePendingFlow(state: "s-future"))
+    }
+
+    func testAccountSwitchDuringInflightRefreshDoesNotOverwriteNewSession() async throws {
+        let storage = InMemoryAuthStorage(nowMs: { 1_000 })
+        let refreshStarted = TestSignal()
+        let refreshGate = TestSignal()
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = request.url!
+            if url.path.hasSuffix("/oauth2/token") {
+                let body = request.httpBody.map { String(decoding: $0, as: UTF8.self) } ?? ""
+                if body.contains("refresh_token=ref-a") {
+                    await refreshStarted.signal()
+                    await refreshGate.wait()
+                    let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":"invalid_grant","error_description":"stale"}"#.utf8), resp)
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"acc-b","refresh_token":"ref-b","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/v1/todos/sync") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Yunle-Todo-Subject": "uid-b"])!
+                return (Data(#"{"records":[],"cursor":"0","hasMore":false}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        try storage.writeSession(PersistedAuthSession(uid: "uid-a", sessionId: "sess-a", refreshToken: "ref-a", updatedAt: 1_000))
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { 1_000 })
+
+        let refreshTask = Task { () -> Error? in
+            do {
+                _ = try await manager.getAccessToken(forceRefresh: true, expectedUid: "uid-a", expectedSessionId: "sess-a")
+                return nil
+            } catch {
+                return error
+            }
+        }
+
+        await refreshStarted.wait()
+        let urlB = try XCTUnwrap(manager.beginAuthUrl(switchAccount: true))
+        let stateB = try XCTUnwrap(URLComponents(url: urlB, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
+        let resB = try await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=code-b&state=\(stateB)")!).get()
+        await refreshGate.signal()
+
+        let refreshError = await refreshTask.value
+        XCTAssertTrue(refreshError is SessionSwitchedError)
+        XCTAssertEqual(manager.snapshot.status, .authenticated)
+        XCTAssertEqual(manager.snapshot.uid, "uid-b")
+        XCTAssertEqual(try storage.readSession()?.sessionId, resB.sessionId)
+        XCTAssertEqual(try storage.readSession()?.refreshToken, "ref-b")
+    }
+
+    func testStorageWriteFailureSurfacesErrorOnBeginAuthAndCallback() async throws {
+        let storage = InMemoryAuthStorage()
+        storage.writeError = KeychainStorageError(status: -25300)
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: OAuthClient(), nowMs: { 1_000 })
+        XCTAssertNil(manager.beginAuthUrl())
+        XCTAssertNotNil(manager.snapshot.errorMessage)
+    }
+
+    func testKeychainReadErrorStartsInReauthRequiredAndSignOutFailurePreservesSession() async throws {
+        let storage = InMemoryAuthStorage()
+        try storage.writeSession(
+            PersistedAuthSession(uid: "uid-k", sessionId: "sess-k", refreshToken: "ref-k", updatedAt: 1_000)
+        )
+        storage.readError = KeychainStorageError(status: -25308) // errSecInteractionNotAllowed
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: OAuthClient(), nowMs: { 2_000 })
+        XCTAssertEqual(manager.snapshot.status, .reauthRequired)
+        XCTAssertNotNil(manager.snapshot.errorMessage)
+
+        storage.readError = nil
+        manager.reloadSessionFromStorage()
+        XCTAssertEqual(manager.snapshot.status, .authenticated)
+        XCTAssertEqual(manager.snapshot.uid, "uid-k")
+
+        // Failed Keychain delete on signOut must keep the authenticated session intact
+        storage.writeError = KeychainStorageError(status: -25300)
+        XCTAssertFalse(manager.signOut())
+        XCTAssertEqual(manager.snapshot.status, .authenticated)
+        XCTAssertEqual(manager.snapshot.uid, "uid-k")
+
+        storage.writeError = nil
+        XCTAssertTrue(manager.signOut())
+        XCTAssertEqual(manager.snapshot.status, .guest)
+
+        // Consume failure must abort callback before exchanging authorization code
+        let authorizeUrl = try XCTUnwrap(manager.beginAuthUrl())
+        let state = try XCTUnwrap(URLComponents(url: authorizeUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
+        storage.consumeError = KeychainStorageError(status: -25300)
+        let failed = await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c1&state=\(state)")!)
+        if case .failure = failed {} else { XCTFail("Expected consume error to abort callback") }
+    }
+
+    func testStatelessOAuthErrorNeverSurfacesProviderDescription() async {
+        let storage = InMemoryAuthStorage()
+        let manager = TodoAuthManager(storage: storage, oauthClient: OAuthClient(), nowMs: { 1_000_000 })
+
+        let res = await manager.completeCallback(
+            url: URL(string: "fun.yunle.todo:/oauth/callback?error=access_denied&error_description=FakePhishingPrompt")!
+        )
+        if case .failure = res {} else { XCTFail("Expected failure") }
+        let shown = manager.snapshot.errorMessage ?? ""
+        XCTAssertFalse(shown.isEmpty)
+        XCTAssertFalse(shown.contains("FakePhishingPrompt"))
+    }
+
+    func testInflightRefreshDuringFailedAccountSwitchDoesNotHideSwitchError() async throws {
+        let storage = InMemoryAuthStorage(nowMs: { 1_000 })
+        try storage.writeSession(PersistedAuthSession(uid: "uid-a", sessionId: "sess-a", refreshToken: "ref-a", updatedAt: 1_000))
+
+        let refreshStarted = TestSignal()
+        let allowRefreshFinish = TestSignal()
+        let exchangeStarted = TestSignal()
+        let allowExchangeFail = TestSignal()
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            let bodyStr = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+            if url.path.hasSuffix("/oauth2/token"), bodyStr.contains("grant_type=refresh_token") {
+                await refreshStarted.signal()
+                await allowRefreshFinish.wait()
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"acc-a2","refresh_token":"ref-a2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/token"), bodyStr.contains("grant_type=authorization_code") {
+                await exchangeStarted.signal()
+                await allowExchangeFail.wait()
+                let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"error":"invalid_grant","error_description":"expired"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { 1_000 })
+        let authUrl = try XCTUnwrap(manager.beginAuthUrl(switchAccount: true))
+        let state = try XCTUnwrap(URLComponents(url: authUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
+
+        let refreshTask = Task {
+            try await manager.getAccessToken(forceRefresh: true, expectedUid: "uid-a", expectedSessionId: "sess-a")
+        }
+        await refreshStarted.wait()
+
+        let callbackTask = Task {
+            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=code-b&state=\(state)")!)
+        }
+        await exchangeStarted.wait()
+
+        await allowRefreshFinish.signal()
+        _ = try await refreshTask.value
+        XCTAssertTrue(manager.snapshot.busy)
+
+        await allowExchangeFail.signal()
+        let callbackResult = await callbackTask.value
+        if case .failure = callbackResult {} else { XCTFail("Expected callback failure") }
+        XCTAssertFalse(manager.snapshot.busy)
+        XCTAssertNotNil(manager.snapshot.errorMessage)
+    }
+}
+
+private actor StatusBox {
+    private var value: Int
+    init(_ value: Int) { self.value = value }
+    func get() -> Int { value }
+    func set(_ next: Int) { value = next }
+}
+
+private nonisolated final class ClockBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Int64
+    init(_ value: Int64) { self.value = value }
+    func get() -> Int64 { lock.lock(); defer { lock.unlock() }; return value }
+    func set(_ next: Int64) { lock.lock(); defer { lock.unlock() }; value = next }
+}
+
+private actor TestSignal {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func signal() {
+        signaled = true
+        for w in waiters { w.resume() }
+        waiters.removeAll()
+    }
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { cont in
+            waiters.append(cont)
+        }
+    }
+}

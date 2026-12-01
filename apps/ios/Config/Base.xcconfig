@@ -1,0 +1,7 @@
+// 共享签名与标识配置。个人覆盖写在 Local.xcconfig（已忽略，不提交）。
+DEVELOPMENT_TEAM = QT792GAY4C
+CODE_SIGN_STYLE = Automatic
+APP_BUNDLE_IDENTIFIER = fun.yunle.todo
+TODO_APP_GROUP = group.fun.yunle.todo
+
+#include? "Local.xcconfig"

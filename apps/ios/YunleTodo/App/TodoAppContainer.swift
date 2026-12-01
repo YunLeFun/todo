@@ -1,0 +1,535 @@
+import AuthenticationServices
+import BackgroundTasks
+import Foundation
+import Network
+import Observation
+import SwiftUI
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
+
+@MainActor
+@Observable
+final class TodoAppContainer {
+    private static var backgroundHandlerRegistered = false
+
+    private(set) var localStore: SqliteTodoLocalStore?
+    private(set) var authManager: TodoAuthManager
+    private(set) var syncEngine: TodoSyncEngine?
+    let notificationScheduler = TodoNotificationScheduler()
+    private(set) var repository: TodoRepository
+    private let webAuthPresenter = WebAuthSessionPresenter()
+
+    private(set) var storageUnavailableError: String?
+    private(set) var authSnapshot: AuthSnapshot
+    var pendingDeepLinkTaskId: String?
+    var isQuickAddPresented: Bool = false
+    var isAccountSheetPresented: Bool = false
+    var requestedFilterKey: String?
+
+    private var syncTask: Task<Void, Never>?
+    private var authObserverId: UUID?
+    private var lastAppliedAuthKey: (status: AuthStatus, uid: String?, sessionId: String?)?
+    private var pathMonitor: NWPathMonitor?
+    private var wasOffline = false
+
+    init() {
+        let isXCTest = TodoConfig.isRunningUnderXCTest
+        let authStorage: AuthSessionStorage = isXCTest ? InMemoryAuthStorage() : KeychainAuthStorage()
+        let authManager = TodoAuthManager(storage: authStorage)
+        self.authManager = authManager
+        self.authSnapshot = authManager.snapshot
+
+        let initResult = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
+        self.localStore = initResult.store
+        self.syncEngine = initResult.engine
+        self.storageUnavailableError = initResult.error
+
+        let isolatedDefaults: UserDefaults? = isXCTest
+            ? UserDefaults(suiteName: "fun.yunle.todo.xctest.\(UUID().uuidString)")
+            : nil
+
+        var syncHandler: (@MainActor () -> Void)?
+        var notifyReconcileHandler: (@MainActor () -> Void)?
+
+        if let store = initResult.store, let engine = initResult.engine {
+            self.repository = TodoRepository(
+                localStore: store,
+                syncEngine: engine,
+                activeUidDefaults: isolatedDefaults,
+                publishInitialActiveUid: false,
+                onDataChanged: {
+                    if !isXCTest {
+                        #if canImport(WidgetKit)
+                        WidgetCenter.shared.reloadAllTimelines()
+                        #endif
+                    }
+                    notifyReconcileHandler?()
+                },
+                onSyncRequested: {
+                    syncHandler?()
+                },
+                onReauthRequired: { [weak authManager] message, uid, sessionId in
+                    authManager?.markReauthRequired(
+                        errorMessage: message,
+                        expectedUid: uid,
+                        expectedSessionId: sessionId
+                    )
+                }
+            )
+        } else {
+            let noopStore = InMemoryFallbackTodoStore()
+            let noopApi = URLSessionTodoApiClient(tokenProvider: { _, _, _ in nil })
+            self.repository = TodoRepository(
+                localStore: noopStore,
+                syncEngine: TodoSyncEngine(localStore: noopStore, apiClient: noopApi),
+                activeUidDefaults: isolatedDefaults,
+                publishInitialActiveUid: false,
+                onDataChanged: {},
+                onSyncRequested: {}
+            )
+        }
+
+        syncHandler = { [weak self] in
+            self?.scheduleSync(debounced: true)
+        }
+        notifyReconcileHandler = { [weak self] in
+            self?.reconcileLocalReminders()
+        }
+
+        notificationScheduler.activeUidProvider = { [weak self] in
+            self?.repository.activeUid ?? TodoConfig.localUid
+        }
+        notificationScheduler.onOpenTask = { [weak self] taskId in
+            self?.pendingDeepLinkTaskId = taskId
+        }
+        notificationScheduler.configure()
+
+        applyAuthSnapshotToRepository(authManager.snapshot)
+
+        self.authObserverId = authManager.observeSnapshot { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.authSnapshot = snapshot
+                self.applyAuthSnapshotToRepository(snapshot)
+            }
+        }
+
+        if !isXCTest {
+            startNetworkMonitor()
+            registerBackgroundSync()
+            startExternalStoreObserver()
+        }
+    }
+
+    deinit {
+        CFNotificationCenterRemoveEveryObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            Unmanaged.passUnretained(self).toOpaque()
+        )
+    }
+
+    func retryOpenStorage() {
+        let isXCTest = TodoConfig.isRunningUnderXCTest
+        let reopened = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
+        self.localStore = reopened.store
+        self.syncEngine = reopened.engine
+        self.storageUnavailableError = reopened.error
+        guard let store = reopened.store, let engine = reopened.engine else { return }
+
+        self.repository = TodoRepository(
+            localStore: store,
+            syncEngine: engine,
+            publishInitialActiveUid: false,
+            onDataChanged: { [weak self] in
+                #if canImport(WidgetKit)
+                WidgetCenter.shared.reloadAllTimelines()
+                #endif
+                self?.reconcileLocalReminders()
+            },
+            onSyncRequested: { [weak self] in
+                self?.scheduleSync(debounced: true)
+            },
+            onReauthRequired: { [weak authManager] message, uid, sessionId in
+                authManager?.markReauthRequired(
+                    errorMessage: message,
+                    expectedUid: uid,
+                    expectedSessionId: sessionId
+                )
+            }
+        )
+        lastAppliedAuthKey = nil
+        applyAuthSnapshotToRepository(authSnapshot)
+    }
+
+    private static func openDurableStore(
+        authManager: TodoAuthManager,
+        isXCTest: Bool = TodoConfig.isRunningUnderXCTest
+    ) -> (store: SqliteTodoLocalStore?, engine: TodoSyncEngine?, error: String?) {
+        do {
+            let store: SqliteTodoLocalStore
+            let apiClient: URLSessionTodoApiClient
+            if isXCTest {
+                let tempURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("yunle-todo-xctest-host-\(UUID().uuidString).sqlite")
+                store = try SqliteTodoLocalStore(databaseURL: tempURL)
+                apiClient = URLSessionTodoApiClient(tokenProvider: { _, _, _ in nil })
+            } else {
+                store = try SqliteTodoLocalStore.openShared(requireAppGroup: true)
+                apiClient = URLSessionTodoApiClient(tokenProvider: { [weak authManager] forceRefresh, expectedUid, expectedSessionId in
+                    try await authManager?.getAccessToken(
+                        forceRefresh: forceRefresh,
+                        expectedUid: expectedUid,
+                        expectedSessionId: expectedSessionId
+                    )
+                })
+            }
+            let engine = TodoSyncEngine(localStore: store, apiClient: apiClient)
+            return (store, engine, nil)
+        } catch {
+            let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return (nil, nil, msg)
+        }
+    }
+
+    private func applyAuthSnapshotToRepository(_ snapshot: AuthSnapshot) {
+        let nextKey: (status: AuthStatus, uid: String?, sessionId: String?) = (snapshot.status, snapshot.uid, snapshot.sessionId)
+        if let last = lastAppliedAuthKey,
+           last.status == nextKey.status && last.uid == nextKey.uid && last.sessionId == nextKey.sessionId
+        {
+            // Token refresh re-emits `.authenticated` for the same `(uid, sessionId)`; do not cancel in-flight sync.
+            return
+        }
+        lastAppliedAuthKey = nextKey
+        notificationScheduler.invalidatePendingPasses()
+
+        switch snapshot.status {
+        case .authenticated:
+            if let uid = snapshot.uid, !uid.isEmpty {
+                repository.setActiveSession(uid: uid, sessionId: snapshot.sessionId)
+                scheduleSync(debounced: false)
+                scheduleBackgroundSync()
+            } else {
+                repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+            }
+        case .reauthRequired:
+            if let uid = snapshot.uid, !uid.isEmpty {
+                repository.setActiveSession(uid: uid, sessionId: snapshot.sessionId)
+            } else {
+                repository.setUnresolvedSession()
+            }
+        case .guest:
+            repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+        }
+        reconcileLocalReminders()
+    }
+
+    func onBecomeActive() {
+        if authSnapshot.status == .reauthRequired && authSnapshot.uid == nil {
+            authManager.reloadSessionFromStorage()
+        }
+        guard storageUnavailableError == nil else { return }
+        repository.refreshSnapshot(notifyWidgets: true)
+        reconcileLocalReminders()
+        if authSnapshot.status == .authenticated {
+            scheduleSync(debounced: false)
+        }
+    }
+
+    func reconcileLocalReminders() {
+        guard storageUnavailableError == nil else { return }
+        Task { @MainActor [weak self] in
+            await self?.reconcileLocalRemindersAsync()
+        }
+    }
+
+    func reconcileLocalRemindersAsync() async {
+        guard storageUnavailableError == nil else { return }
+        let uid = repository.activeUid
+        let tasks = repository.snapshot.tasks
+        await notificationScheduler.reconcileReminders(for: tasks, uid: uid)
+    }
+
+    private func startExternalStoreObserver() {
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        let observerPtr = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            center,
+            observerPtr,
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let container = Unmanaged<TodoAppContainer>.fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor in
+                    container.handleExternalStoreChange()
+                }
+            },
+            TodoConfig.darwinStoreChangedNotification as CFString,
+            nil,
+            .deliverImmediately
+        )
+    }
+
+    private func handleExternalStoreChange() {
+        guard storageUnavailableError == nil else { return }
+        repository.refreshSnapshot(notifyWidgets: false)
+        reconcileLocalReminders()
+        if authSnapshot.status == .authenticated {
+            scheduleSync(debounced: true)
+        }
+    }
+
+    func scheduleSync(debounced: Bool) {
+        guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
+        syncTask?.cancel()
+        syncTask = Task { @MainActor [weak self] in
+            if debounced {
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+            guard !Task.isCancelled, let self else { return }
+            _ = await self.repository.syncNow()
+        }
+    }
+
+    func syncNow() async {
+        guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
+        syncTask?.cancel()
+        _ = await repository.syncNow()
+    }
+
+    func startLogin(switchAccount: Bool = false) async {
+        authManager.clearError()
+        guard let url = authManager.beginAuthUrl(switchAccount: switchAccount) else { return }
+        do {
+            let callbackURL = try await webAuthPresenter.authenticate(
+                url: url,
+                callbackScheme: TodoConfig.callbackScheme,
+                ephemeral: switchAccount
+            )
+            await authManager.completeCallback(url: callbackURL)
+        } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
+            // User dismissed system login sheet
+        } catch {
+            // Unexpected WebAuth failure
+        }
+    }
+
+    func signOut() {
+        guard authManager.signOut() else { return }
+        syncTask?.cancel()
+        notificationScheduler.invalidatePendingPasses()
+        repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+    }
+
+    func handleIncomingURL(_ url: URL) {
+        guard let scheme = url.scheme,
+              scheme.caseInsensitiveCompare(TodoConfig.callbackScheme) == .orderedSame
+        else {
+            return
+        }
+
+        if url.host == nil || url.host?.isEmpty == true, url.path == "/oauth/callback" {
+            Task {
+                await authManager.completeCallback(url: url)
+            }
+            return
+        }
+
+        guard storageUnavailableError == nil else { return }
+
+        let host = url.host?.lowercased() ?? ""
+        let query = Self.parseUniqueQueryParams(from: url)
+
+        switch host {
+        case "quick-add":
+            isQuickAddPresented = true
+        case "open":
+            if let taskId = query?["taskId"]?.trimmingCharacters(in: .whitespacesAndNewlines), !taskId.isEmpty {
+                pendingDeepLinkTaskId = taskId.lowercased()
+            }
+        case "filter":
+            if let key = query?["key"]?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+                requestedFilterKey = key
+            }
+        case "sync":
+            isAccountSheetPresented = true
+        default:
+            break
+        }
+    }
+
+    nonisolated static func parseUniqueQueryParams(from url: URL) -> [String: String]? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        var seenKeys = Set<String>()
+        var result: [String: String] = [:]
+        for item in components.queryItems ?? [] {
+            if !seenKeys.insert(item.name).inserted {
+                return nil
+            }
+            if let value = item.value {
+                result[item.name] = value
+            }
+        }
+        return result
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let isSatisfied = (path.status == .satisfied)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if isSatisfied {
+                    if self.wasOffline,
+                       self.authSnapshot.status == .authenticated,
+                       self.repository.snapshot.pendingMutationCount > 0
+                    {
+                        self.scheduleSync(debounced: false)
+                    }
+                    self.wasOffline = false
+                } else {
+                    self.wasOffline = true
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "fun.yunle.todo.network-monitor"))
+        self.pathMonitor = monitor
+    }
+
+    private func registerBackgroundSync() {
+        guard !Self.backgroundHandlerRegistered else { return }
+        Self.backgroundHandlerRegistered = true
+        // Pass `.main` explicitly so Swift 6 MainActor-isolated launchHandler executes on the main queue.
+        BGTaskScheduler.shared.register(
+            forTaskWithIdentifier: TodoConfig.backgroundSyncTaskIdentifier,
+            using: .main
+        ) { [weak self] task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            guard let self else {
+                refreshTask.setTaskCompleted(success: false)
+                return
+            }
+            let bgWork = Task { @MainActor in
+                guard self.storageUnavailableError == nil,
+                      self.authSnapshot.status == .authenticated
+                else {
+                    return true
+                }
+                let result = await self.repository.syncNow()
+                return (try? result.get()) != nil
+            }
+            refreshTask.expirationHandler = {
+                bgWork.cancel()
+            }
+            Task { @MainActor in
+                let ok = await bgWork.value
+                await self.reconcileLocalRemindersAsync()
+                self.scheduleBackgroundSync()
+                refreshTask.setTaskCompleted(success: ok)
+            }
+        }
+    }
+
+    func scheduleBackgroundSync() {
+        guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
+        let request = BGAppRefreshTaskRequest(identifier: TodoConfig.backgroundSyncTaskIdentifier)
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
+        try? BGTaskScheduler.shared.submit(request)
+    }
+}
+
+private nonisolated final class InMemoryFallbackTodoStore: TodoLocalStore, @unchecked Sendable {
+    private var unavailableError: SqliteStoreError {
+        .openFailed("本地数据库暂不可用")
+    }
+
+    func tryListRecords(uid: String) throws -> [TodoRecord] { throw unavailableError }
+    func listRecords(uid: String) -> [TodoRecord] { [] }
+    func getRecord(uid: String, id: String) -> TodoRecord? { nil }
+    func putRecords(uid: String, records: [TodoRecord]) throws { throw unavailableError }
+    func putPulledRecordsSkippingPending(uid: String, records: [TodoRecord]) throws -> PulledApplyResult {
+        throw unavailableError
+    }
+    func tryListMutations(uid: String) throws -> [QueuedMutation] { throw unavailableError }
+    func listMutations(uid: String) -> [QueuedMutation] { [] }
+    func countMutations(uid: String) -> Int { 0 }
+    func tryPeekFirstMutation(uid: String) throws -> QueuedMutation? { throw unavailableError }
+    func peekFirstMutation(uid: String) -> QueuedMutation? { nil }
+    func putMutation(_ mutation: QueuedMutation) throws { throw unavailableError }
+    func enqueueMutationAndRecord(uid: String, mutation: QueuedMutation?, record: TodoRecord) throws {
+        throw unavailableError
+    }
+    func mutateRecordAndEnqueue(
+        uid: String,
+        id: String,
+        kind: TodoRecordKind,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String,
+        mutationIdOverride: String?,
+        transform: (TodoRecord?) -> MutationDraft
+    ) throws -> TodoRecord? {
+        throw unavailableError
+    }
+    func applyTaskCompletionTransition(
+        uid: String,
+        taskId: String,
+        localOnly: Bool,
+        targetStatus: TodoStatus?,
+        createdAt: Int64,
+        nowIso: String,
+        today: Date
+    ) throws -> RecurringCompletionResult? {
+        throw unavailableError
+    }
+    func mutateTaskAndSpawnRecurrenceIfNeeded(
+        uid: String,
+        taskId: String,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String,
+        today: Date,
+        transform: (TodoRecord?) -> MutationDraft
+    ) throws -> RecurringCompletionResult? {
+        throw unavailableError
+    }
+    func confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord) throws { throw unavailableError }
+    func deleteListAndMoveTasksToInbox(
+        uid: String,
+        listId: String,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String
+    ) throws -> Bool {
+        throw unavailableError
+    }
+    func createSharedTaskValidatingList(
+        uid: String,
+        taskId: String,
+        listId: String?,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String,
+        buildValueJson: (_ validatedListId: String?) -> String?
+    ) throws -> TodoRecord? {
+        throw unavailableError
+    }
+    func resolveDroppedMutation(
+        uid: String,
+        mutationId: String,
+        upsertRecord: TodoRecord?,
+        deleteRecordId: String?,
+        resetCursor: Bool,
+        cancelDependents: Bool
+    ) throws {
+        throw unavailableError
+    }
+    func getMeta(uid: String) -> PartitionMeta { PartitionMeta(uid: uid) }
+    func putMeta(_ meta: PartitionMeta) throws { throw unavailableError }
+    func tryExportLocalSnapshotJson(uid: String) throws -> String { throw unavailableError }
+    func exportLocalSnapshotJson(uid: String) -> String { "" }
+}

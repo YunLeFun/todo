@@ -1,0 +1,348 @@
+import Foundation
+import SQLite3
+import XCTest
+@testable import YunleTodo
+
+nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
+    private func makeTempDBURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-todo-test-\(UUID().uuidString.lowercased()).sqlite")
+    }
+
+    func testPersistsRecordsAcrossTwoConnectionsAndIsolatesPartitionsByUid() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let storeA = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let storeB = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let recordA = TodoRecord(
+            id: "task-1",
+            kind: .task,
+            version: 1,
+            valueJson: TodoJson.buildNewTaskJson(title: "用户 A 的待办"),
+            updatedAt: "2026-12-01T08:00:00Z"
+        )
+        let recordB = TodoRecord(
+            id: "task-1",
+            kind: .task,
+            version: 2,
+            valueJson: TodoJson.buildNewTaskJson(title: "用户 B 的待办"),
+            updatedAt: "2026-12-01T09:00:00Z"
+        )
+
+        try storeA.putRecords(uid: "user-a", records: [recordA])
+        try storeB.putRecords(uid: "user-b", records: [recordB])
+        try storeA.putMeta(PartitionMeta(uid: "user-a", cursor: "42", lastSyncedAt: 123_456))
+
+        let loadedA = try XCTUnwrap(storeB.getRecord(uid: "user-a", id: "TASK-1"))
+        let loadedB = try XCTUnwrap(storeA.getRecord(uid: "user-b", id: "task-1"))
+        XCTAssertEqual(TodoJson.parseTaskValue(loadedA.valueJson ?? "")?.title, "用户 A 的待办")
+        XCTAssertEqual(TodoJson.parseTaskValue(loadedB.valueJson ?? "")?.title, "用户 B 的待办")
+        XCTAssertEqual(storeB.getMeta(uid: "user-a").cursor, "42")
+        XCTAssertEqual(storeA.getMeta(uid: "user-b").cursor, "0")
+    }
+
+    func testConfirmsAndDropsMutationsTransactionally() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let uid = "user-1"
+        let valueJson = TodoJson.buildNewTaskJson(title: "离线任务")
+        let mut1 = QueuedMutation(
+            uid: uid,
+            mutationId: "mut-1",
+            id: "task-1",
+            kind: .task,
+            version: 0,
+            valueJson: valueJson,
+            createdAt: 100
+        )
+        try store.putMutation(mut1)
+        try store.putRecords(
+            uid: uid,
+            records: [
+                TodoRecord(id: "task-1", kind: .task, version: 0, valueJson: valueJson, updatedAt: "2026-12-01T08:00:00Z"),
+            ]
+        )
+        XCTAssertEqual(store.countMutations(uid: uid), 1)
+        XCTAssertEqual(store.peekFirstMutation(uid: uid)?.mutationId, "mut-1")
+
+        let serverRecord = TodoRecord(
+            id: "task-1",
+            kind: .task,
+            version: 1,
+            valueJson: valueJson,
+            updatedAt: "2026-12-01T08:00:01Z"
+        )
+        try store.confirmMutation(uid: uid, mutationId: "mut-1", serverRecord: serverRecord)
+        XCTAssertEqual(store.countMutations(uid: uid), 0)
+        XCTAssertNil(store.peekFirstMutation(uid: uid))
+        XCTAssertEqual(store.getRecord(uid: uid, id: "task-1")?.version, 1)
+
+        var mut2 = mut1
+        mut2.mutationId = "mut-2"
+        mut2.id = "task-2"
+        mut2.createdAt = 200
+        try store.putMutation(mut2)
+        try store.putRecords(
+            uid: uid,
+            records: [
+                TodoRecord(id: "task-2", kind: .task, version: 0, valueJson: valueJson, updatedAt: "2026-12-01T08:05:00Z"),
+            ]
+        )
+        try store.resolveDroppedMutation(uid: uid, mutationId: "mut-2", deleteRecordId: "task-2", resetCursor: true)
+        XCTAssertTrue(store.listMutations(uid: uid).isEmpty)
+        XCTAssertNil(store.getRecord(uid: uid, id: "task-2"))
+        XCTAssertEqual(store.getMeta(uid: uid).cursor, "0")
+    }
+
+    func testOrdersMutationsByDurableSequenceEvenAfterClockRollback() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let uid = "uid-seq"
+        let mutFirst = QueuedMutation(
+            uid: uid,
+            mutationId: "m-first",
+            id: "list-1",
+            kind: .list,
+            version: 0,
+            valueJson: TodoJson.buildListJson(title: "清单"),
+            createdAt: 5_000_000
+        )
+        let recFirst = TodoRecord(id: "list-1", kind: .list, version: 0, valueJson: mutFirst.valueJson, updatedAt: "2026-12-01T08:00:00Z")
+        try store.enqueueMutationAndRecord(uid: uid, mutation: mutFirst, record: recFirst)
+
+        let mutSecond = QueuedMutation(
+            uid: uid,
+            mutationId: "m-second",
+            id: "task-1",
+            kind: .task,
+            version: 0,
+            valueJson: TodoJson.buildNewTaskJson(title: "子任务", listId: "list-1"),
+            createdAt: 1_000
+        )
+        let recSecond = TodoRecord(id: "task-1", kind: .task, version: 0, valueJson: mutSecond.valueJson, updatedAt: "2026-12-01T07:00:00Z")
+        try store.enqueueMutationAndRecord(uid: uid, mutation: mutSecond, record: recSecond)
+
+        let ordered = store.listMutations(uid: uid)
+        XCTAssertEqual(ordered.map(\.mutationId), ["m-first", "m-second"])
+        XCTAssertEqual(store.peekFirstMutation(uid: uid)?.mutationId, "m-first")
+    }
+
+    func testPersistsRemoveGroupFlagAcrossReopen() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let mut = QueuedMutation(
+            uid: "u-grp",
+            mutationId: "m-ungroup",
+            id: "list-1",
+            kind: .list,
+            version: 2,
+            valueJson: TodoJson.buildListJson(title: "工作"),
+            createdAt: 500,
+            removeGroup: true
+        )
+        try store.putMutation(mut)
+
+        let reopened = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let loaded = try XCTUnwrap(reopened.listMutations(uid: "u-grp").first)
+        XCTAssertTrue(loaded.removeGroup)
+    }
+
+    func testThrowsOnWriteToReadOnlyDatabaseWithoutSilentSuccess() throws {
+        let dbURL = makeTempDBURL()
+        defer {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: dbURL.path)
+            try? FileManager.default.removeItem(at: dbURL)
+        }
+        let writable = try SqliteTodoLocalStore(databaseURL: dbURL)
+        try writable.putRecords(
+            uid: "u1",
+            records: [
+                TodoRecord(id: "t1", kind: .task, version: 1, valueJson: TodoJson.buildNewTaskJson(title: "初始"), updatedAt: "2026-12-01T08:00:00Z"),
+            ]
+        )
+        try FileManager.default.setAttributes([.posixPermissions: 0o444], ofItemAtPath: dbURL.path)
+        let roStore = try SqliteTodoLocalStore(databaseURL: dbURL)
+        XCTAssertThrowsError(
+            try roStore.putRecords(
+                uid: "u1",
+                records: [TodoRecord(id: "t2", kind: .task, version: 1, valueJson: TodoJson.buildNewTaskJson(title: "失败"), updatedAt: "2026-12-01T09:00:00Z")]
+            )
+        )
+    }
+
+    func testThrowingReadsPropagateSqliteErrorsAndAtomicRecurringCompletionCommitsTogether() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let rec = try XCTUnwrap(TodoRecurrenceEngine.buildRecurrence(preset: .daily, baseDateKey: "2026-12-01"))
+        let parentJson = TodoJson.buildNewTaskJson(title: "原子循环", dueDateKey: "2026-12-01", recurrence: rec)
+        _ = try store.mutateRecordAndEnqueue(
+            uid: "u-atomic",
+            id: "task-atomic-1",
+            kind: .task,
+            localOnly: false,
+            createdAt: 100,
+            nowIso: "2026-12-01T08:00:00Z"
+        ) { _ in .apply(valueJson: parentJson) }
+
+        let result = try XCTUnwrap(
+            store.applyTaskCompletionTransition(
+                uid: "u-atomic",
+                taskId: "task-atomic-1",
+                localOnly: false,
+                targetStatus: .completed,
+                createdAt: 200,
+                nowIso: "2026-12-01T09:00:00Z",
+                today: TodoDateUtils.date(fromKey: "2026-12-01")!
+            )
+        )
+        XCTAssertNotNil(result.spawnedSuccessor)
+        let child = try XCTUnwrap(result.spawnedSuccessor)
+        let records = try store.tryListRecords(uid: "u-atomic")
+        XCTAssertEqual(records.count, 2)
+        let mutations = try store.tryListMutations(uid: "u-atomic")
+        // Initial create + parent completion + child create
+        XCTAssertEqual(mutations.count, 3)
+        XCTAssertEqual(mutations.last?.id, child.id)
+
+        // Verify read errors propagate instead of looking like empty results
+        var rawDb: OpaquePointer?
+        XCTAssertEqual(sqlite3_open_v2(dbURL.path, &rawDb, SQLITE_OPEN_READWRITE, nil), SQLITE_OK)
+        defer { if let rawDb { sqlite3_close(rawDb) } }
+        XCTAssertEqual(sqlite3_exec(rawDb, "DROP TABLE queued_mutations; DROP TABLE todo_records;", nil, nil, nil), SQLITE_OK)
+
+        XCTAssertThrowsError(try store.tryListRecords(uid: "u-atomic"))
+        XCTAssertThrowsError(try store.tryPeekFirstMutation(uid: "u-atomic"))
+        XCTAssertThrowsError(try store.tryExportLocalSnapshotJson(uid: "u-atomic"))
+    }
+
+    func testRecurringTombstoneRecompletionSpawnsAttempt1AndPreservesHtmlAndCategories() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let importedJson = #"{"title":"月报归档","status":"notStarted","dueDateTime":{"dateTime":"2026-12-01T00:00:00.0000000","timeZone":"UTC"},"body":{"content":"<p>详情 <a href=\"https://yunle.fun\">链接</a></p>","contentType":"html"},"categories":["工作","重要"],"recurrence":{"pattern":{"type":"daily","interval":1},"range":{"type":"noEnd","startDate":"2026-12-01"}}}"#
+        _ = try store.mutateRecordAndEnqueue(
+            uid: "u-recur",
+            id: "task-parent-html",
+            kind: .task,
+            localOnly: false,
+            createdAt: 10,
+            nowIso: "2026-12-01T08:00:00Z"
+        ) { _ in .apply(valueJson: importedJson) }
+
+        // Complete once -> spawns attempt 0
+        let firstOutcome = try XCTUnwrap(
+            store.applyTaskCompletionTransition(
+                uid: "u-recur",
+                taskId: "task-parent-html",
+                localOnly: false,
+                targetStatus: .completed,
+                createdAt: 20,
+                nowIso: "2026-12-01T09:00:00Z",
+                today: TodoDateUtils.date(fromKey: "2026-12-01")!
+            )
+        )
+        let firstChild = try XCTUnwrap(firstOutcome.spawnedSuccessor)
+        let childObj = try XCTUnwrap(TodoJson.jsonObject(from: try XCTUnwrap(firstChild.valueJson)))
+        XCTAssertEqual((childObj["body"] as? [String: Any])?["contentType"] as? String, "html")
+        XCTAssertEqual(childObj["categories"] as? [String], ["工作", "重要"])
+
+        // Undo -> reopen parent and tombstone child
+        _ = try store.applyTaskCompletionTransition(
+            uid: "u-recur",
+            taskId: "task-parent-html",
+            localOnly: false,
+            targetStatus: .notStarted,
+            createdAt: 30,
+            nowIso: "2026-12-01T09:01:00Z",
+            today: TodoDateUtils.date(fromKey: "2026-12-01")!
+        )
+        _ = try store.mutateRecordAndEnqueue(
+            uid: "u-recur",
+            id: firstChild.id,
+            kind: .task,
+            localOnly: false,
+            createdAt: 31,
+            nowIso: "2026-12-01T09:01:01Z"
+        ) { _ in .apply(valueJson: nil) }
+
+        // Complete again -> skips tombstoned attempt 0 and spawns attempt 1
+        let secondOutcome = try XCTUnwrap(
+            store.applyTaskCompletionTransition(
+                uid: "u-recur",
+                taskId: "task-parent-html",
+                localOnly: false,
+                targetStatus: .completed,
+                createdAt: 40,
+                nowIso: "2026-12-01T09:02:00Z",
+                today: TodoDateUtils.date(fromKey: "2026-12-01")!
+            )
+        )
+        let secondChild = try XCTUnwrap(secondOutcome.spawnedSuccessor)
+        XCTAssertNotEqual(secondChild.id, firstChild.id)
+        XCTAssertEqual(
+            secondChild.id,
+            TodoRecurrenceEngine.deterministicNextTaskId(parentTaskId: "task-parent-html", nextDueKey: "2026-12-02", attempt: 1)
+        )
+    }
+
+    func testAtomicListDeleteMovesTasksAndShareValidatesDeletedList() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        _ = try store.mutateRecordAndEnqueue(
+            uid: "u-list",
+            id: "list-a",
+            kind: .list,
+            localOnly: false,
+            createdAt: 10,
+            nowIso: "2026-12-01T08:00:00Z"
+        ) { _ in .apply(valueJson: TodoJson.buildListJson(title: "项目A")) }
+        _ = try store.mutateRecordAndEnqueue(
+            uid: "u-list",
+            id: "task-a",
+            kind: .task,
+            localOnly: false,
+            createdAt: 11,
+            nowIso: "2026-12-01T08:01:00Z"
+        ) { _ in .apply(valueJson: TodoJson.buildNewTaskJson(title: "在项目A", listId: "list-a")) }
+
+        XCTAssertTrue(
+            try store.deleteListAndMoveTasksToInbox(
+                uid: "u-list",
+                listId: "list-a",
+                localOnly: false,
+                createdAt: 20,
+                nowIso: "2026-12-01T08:05:00Z"
+            )
+        )
+        let movedTask = try XCTUnwrap(store.getRecord(uid: "u-list", id: "task-a"))
+        XCTAssertNil(TodoJson.parseTaskValue(try XCTUnwrap(movedTask.valueJson))?.listId)
+        XCTAssertNotNil(store.getRecord(uid: "u-list", id: "list-a")?.deletedAt)
+
+        // Capturing to deleted list falls back cleanly to Inbox (listId == nil)
+        let shared = try XCTUnwrap(
+            store.createSharedTaskValidatingList(
+                uid: "u-list",
+                taskId: "task-shared",
+                listId: "list-a",
+                localOnly: false,
+                createdAt: 30,
+                nowIso: "2026-12-01T08:06:00Z"
+            ) { validatedListId in
+                TodoJson.buildNewTaskJson(title: "分享任务", listId: validatedListId)
+            }
+        )
+        XCTAssertNil(TodoJson.parseTaskValue(try XCTUnwrap(shared.valueJson))?.listId)
+    }
+}

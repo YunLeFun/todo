@@ -1,0 +1,5 @@
+#include "Base.xcconfig"
+
+// Debug 使用独立标识与 App Group，可与正式版同时安装在一台设备上
+PRODUCT_BUNDLE_IDENTIFIER = $(APP_BUNDLE_IDENTIFIER).dev
+TODO_APP_GROUP = group.$(APP_BUNDLE_IDENTIFIER).dev

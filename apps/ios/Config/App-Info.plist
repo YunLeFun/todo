@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>TodoAppGroup</key>
+  <string>$(TODO_APP_GROUP)</string>
+  <key>ITSAppUsesNonExemptEncryption</key>
+  <false/>
+  <key>BGTaskSchedulerPermittedIdentifiers</key>
+  <array>
+    <string>fun.yunle.todo.sync</string>
+  </array>
+  <key>UIBackgroundModes</key>
+  <array>
+    <string>fetch</string>
+  </array>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>CFBundleURLName</key>
+      <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>fun.yunle.todo</string>
+      </array>
+    </dict>
+  </array>
+</dict>
+</plist>
