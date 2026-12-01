@@ -3,7 +3,7 @@
   "nodeVersion": "24.18.0",
   "installCommand": "pnpm install --frozen-lockfile",
   "buildCommand": "pnpm build",
-  "outputDirectory": "dist",
+  "outputDirectory": "apps/web/dist",
   "rewrites": [
     {
       "source": "/auth/callback",
@@ -64,7 +64,7 @@
       ]
     },
     {
-      "source": "/import/microsoft/callback",
+      "source": "/import/microsoft/callback*",
       "headers": [
         {
           "key": "Cache-Control",

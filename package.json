@@ -4,40 +4,31 @@
   "version": "0.1.0",
   "private": true,
   "packageManager": "pnpm@10.34.9",
-  "description": "云乐坊待办 · 纯静态离线优先 Web 客户端",
+  "description": "云乐坊待办 · 离线优先跨端待办工作台（Web + 原生 Android）",
   "engines": {
     "node": ">=24.15.0"
   },
   "scripts": {
-    "dev": "vite",
-    "build": "vite build",
-    "preview": "vite preview",
-    "typecheck": "vue-tsc --noEmit",
+    "dev": "pnpm -C apps/web dev",
+    "build": "pnpm -C apps/web build",
+    "preview": "pnpm -C apps/web preview",
+    "web:dev": "pnpm -C apps/web dev",
+    "web:build": "pnpm -C apps/web build",
+    "web:preview": "pnpm -C apps/web preview",
+    "typecheck": "pnpm -r --if-present run typecheck",
     "lint": "eslint .",
-    "test": "vitest run",
-    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build"
-  },
-  "dependencies": {
-    "@vueuse/core": "^15.0.0",
-    "@yunlefun/ui": "^0.1.0",
-    "pinia": "^3.0.4",
-    "reka-ui": "^2.12.0",
-    "vue": "^3.5.32",
-    "vue-router": "^5.0.3"
+    "test": "pnpm -r --if-present run test",
+    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build",
+    "android:build": "apps/android/gradlew -p apps/android :app:assembleDebug",
+    "android:build:release": "apps/android/gradlew -p apps/android :app:assembleRelease",
+    "android:test": "apps/android/gradlew -p apps/android :app:testDebugUnitTest",
+    "android:install": "apps/android/gradlew -p apps/android :app:installDebug"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",
-    "@iconify-json/lucide": "^1.2.157",
-    "@types/node": "^24.19.4",
     "@unocss/eslint-plugin": "^66.6.0",
-    "@vitejs/plugin-vue": "^6.0.5",
     "eslint": "^10.15.0",
-    "happy-dom": "^21.0.4",
     "typescript": "^6.0.3",
-    "unocss": "^66.6.0",
-    "vite": "^8.0.0",
-    "vite-plugin-pwa": "^1.2.0",
-    "vitest": "^4.1.12",
-    "vue-tsc": "^3.3.14"
+    "unocss": "^66.6.0"
   }
 }

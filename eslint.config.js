@@ -9,8 +9,18 @@ export default antfu({
     'ts/consistent-type-imports': 'off',
     'test/prefer-lowercase-title': 'off',
   },
+  settings: {
+    unocss: {
+      configPath: 'apps/web/uno.config.ts',
+    },
+  },
   ignores: [
     'dist',
+    'apps/web/dist',
+    'apps/android/**/build',
+    'apps/android/.gradle',
+    'apps/android/.kotlin',
+    'apps/android/gradle',
     '**/*.md',
     '.edgeone',
   ],

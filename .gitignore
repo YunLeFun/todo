@@ -1,5 +1,6 @@
 node_modules
 dist
+apps/web/dist
 .DS_Store
 *.local
 .env
@@ -8,3 +9,6 @@ dist
 coverage
 .vite
 .edgeone
+apps/android/.gradle
+apps/android/**/build
+apps/android/local.properties
