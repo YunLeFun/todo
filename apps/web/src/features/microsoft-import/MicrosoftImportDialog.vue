@@ -19,7 +19,7 @@ import { MS_IMPORT_CALLBACK_PATH, startMicrosoftImportAuth } from './oauth'
 const open = defineModel<boolean>('open', { required: true })
 
 const store = useTodoStore()
-const { isAuthenticated, uid } = useAuth()
+const { isAuthenticated, needsReauth, uid } = useAuth()
 const { showToast } = useToast()
 const isOnline = useOnline()
 
@@ -102,7 +102,7 @@ async function copyCallbackUrl() {
             </div>
             <div class="text-xs text-fg flex gap-2 items-start">
               <span class="i-lucide-layers text-sm text-brand mt-0.5 shrink-0" />
-              <span>自动迁移自定义清单、默认「任务」并入收件箱、重要标记、截止日期、子步骤、备注和关联链接，并自动去重避免重复导入。</span>
+              <span>自动迁移自定义清单、默认「任务」并入收件箱、重要标记、截止日期、子步骤、备注和关联链接，并按记录 ID 自动跳过已导入的未移动待办。</span>
             </div>
           </div>
 
@@ -110,17 +110,26 @@ async function copyCallbackUrl() {
             class="rounded-ylf-sm text-xs px-3.5 py-2.5 border flex gap-2 items-center"
             :class="isAuthenticated && uid
               ? 'border-brand/25 bg-brand-soft/60 text-fg'
-              : 'border-border bg-bg-soft/70 text-fg-muted'"
+              : needsReauth && uid
+                ? 'border-warning/35 bg-warning-soft/60 text-fg'
+                : 'border-border bg-bg-soft/70 text-fg-muted'"
           >
             <span
               class="text-sm shrink-0"
-              :class="isAuthenticated && uid ? 'i-lucide-cloud text-brand' : 'i-lucide-hard-drive text-fg-muted'"
+              :class="isAuthenticated && uid
+                ? 'i-lucide-cloud text-brand'
+                : needsReauth && uid
+                  ? 'i-lucide-key-round text-warning-text'
+                  : 'i-lucide-hard-drive text-fg-muted'"
             />
             <span v-if="isAuthenticated && uid">
               将导入到当前云乐坊账号（<strong class="text-fg font-medium">{{ uid }}</strong>）并自动同步到各端。
             </span>
+            <span v-else-if="needsReauth && uid">
+              当前云乐坊账号（<strong class="text-fg font-medium">{{ uid }}</strong>）授权已过期：数据将先导入到该账号的本地待同步队列，重新授权登录后自动上传。
+            </span>
             <span v-else>
-              当前处于本地离线模式，数据将先导入本机浏览器，后续登录云乐坊账号时可继续保留或单独迁移。
+              当前处于本地离线模式，数据将保存在本机浏览器，后续登录云乐坊账号时可继续保留或单独迁移。
             </span>
           </div>
 

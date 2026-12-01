@@ -1,12 +1,18 @@
 import type { PartitionMeta, QueuedMutation, TodoRecord } from './types'
 
 const DB_NAME = 'yunlefun-todo-v1'
-const DB_VERSION = 1
+const DB_VERSION = 2
 
 export interface DroppedMutationReconciliation {
   deleteRecordId?: string
   upsertRecord?: TodoRecord
   resetCursor?: boolean
+}
+
+export interface EnqueueCreateOnlyResult {
+  created: boolean
+  mutation: QueuedMutation | null
+  record: TodoRecord | null
 }
 
 export interface TodoStorage {
@@ -16,6 +22,11 @@ export interface TodoStorage {
   deleteRecord: (uid: string, id: string) => Promise<void>
   listMutations: (uid: string) => Promise<QueuedMutation[]>
   putMutation: (mutation: QueuedMutation) => Promise<void>
+  enqueueCreateOnlyMutation: (
+    mutation: QueuedMutation,
+    optimisticRecord: TodoRecord,
+    options?: { localOnly?: boolean },
+  ) => Promise<EnqueueCreateOnlyResult>
   deleteMutation: (uid: string, mutationId: string) => Promise<void>
   confirmMutation: (
     uid: string,
@@ -82,12 +93,17 @@ export function createIndexedDbStorage(): TodoStorage {
             })
             records.createIndex('by_uid', 'uid', { unique: false })
           }
-          if (!db.objectStoreNames.contains('mutations')) {
-            const mutations = db.createObjectStore('mutations', {
-              keyPath: ['uid', 'mutationId'],
-            })
+          const mutations = db.objectStoreNames.contains('mutations')
+            ? request.transaction!.objectStore('mutations')
+            : db.createObjectStore('mutations', {
+                keyPath: ['uid', 'mutationId'],
+              })
+          if (!mutations.indexNames.contains('by_uid'))
             mutations.createIndex('by_uid', 'uid', { unique: false })
-          }
+          if (!mutations.indexNames.contains('by_uid_id'))
+            mutations.createIndex('by_uid_id', ['uid', 'id'], { unique: false })
+          if (!mutations.indexNames.contains('by_uid_createdAt'))
+            mutations.createIndex('by_uid_createdAt', ['uid', 'createdAt'], { unique: false })
           if (!db.objectStoreNames.contains('meta'))
             db.createObjectStore('meta', { keyPath: 'uid' })
         }
@@ -154,6 +170,56 @@ export function createIndexedDbStorage(): TodoStorage {
       const tx = db.transaction('mutations', 'readwrite')
       tx.objectStore('mutations').put(cloneJson(mutation))
       await transactionPromise(tx)
+    },
+
+    async enqueueCreateOnlyMutation(mutation, optimisticRecord, options) {
+      const db = await openDb()
+      const tx = db.transaction(['records', 'mutations'], 'readwrite')
+      const recordsStore = tx.objectStore('records')
+      const mutationsStore = tx.objectStore('mutations')
+
+      const existingRecord = (await requestPromise(recordsStore.get([mutation.uid, optimisticRecord.id]))) as StoredRecordRow | undefined
+      if (existingRecord) {
+        await transactionPromise(tx)
+        return { created: false, mutation: null, record: null }
+      }
+
+      const existingMutationKey = await requestPromise(
+        mutationsStore.index('by_uid_id').getKey([mutation.uid, optimisticRecord.id]),
+      )
+      if (existingMutationKey !== undefined) {
+        await transactionPromise(tx)
+        return { created: false, mutation: null, record: null }
+      }
+
+      const maxCursor = await requestPromise(
+        mutationsStore
+          .index('by_uid_createdAt')
+          .openKeyCursor(IDBKeyRange.bound([mutation.uid, -Infinity], [mutation.uid, Infinity]), 'prev'),
+      )
+      const maxCreatedAt = maxCursor && Array.isArray(maxCursor.key) && typeof maxCursor.key[1] === 'number'
+        ? maxCursor.key[1]
+        : 0
+      const nextMutation: QueuedMutation = {
+        ...cloneJson(mutation),
+        createdAt: Math.max(mutation.createdAt, maxCreatedAt + 1),
+      }
+      const nextRecord = cloneJson(optimisticRecord)
+
+      if (!options?.localOnly)
+        mutationsStore.put(nextMutation)
+
+      recordsStore.put({
+        ...nextRecord,
+        uid: mutation.uid,
+      })
+
+      await transactionPromise(tx)
+      return {
+        created: true,
+        mutation: nextMutation,
+        record: nextRecord,
+      }
     },
 
     async deleteMutation(uid, mutationId) {
@@ -280,6 +346,37 @@ export function createMemoryStorage(): TodoStorage {
 
     async putMutation(mutation) {
       getMutationMap(mutation.uid).set(mutation.mutationId, cloneJson(mutation))
+    },
+
+    async enqueueCreateOnlyMutation(mutation, optimisticRecord, options) {
+      const recordMap = getRecordMap(mutation.uid)
+      const mutationMap = getMutationMap(mutation.uid)
+      if (recordMap.has(optimisticRecord.id))
+        return { created: false, mutation: null, record: null }
+
+      let maxCreatedAt = 0
+      for (const existing of mutationMap.values()) {
+        if (existing.id === optimisticRecord.id)
+          return { created: false, mutation: null, record: null }
+        if (existing.createdAt > maxCreatedAt)
+          maxCreatedAt = existing.createdAt
+      }
+
+      const nextMutation: QueuedMutation = {
+        ...cloneJson(mutation),
+        createdAt: Math.max(mutation.createdAt, maxCreatedAt + 1),
+      }
+      const nextRecord = cloneJson(optimisticRecord)
+
+      if (!options?.localOnly)
+        mutationMap.set(nextMutation.mutationId, nextMutation)
+      recordMap.set(nextRecord.id, stripUid(nextRecord))
+
+      return {
+        created: true,
+        mutation: nextMutation,
+        record: nextRecord,
+      }
     },
 
     async deleteMutation(uid, mutationId) {

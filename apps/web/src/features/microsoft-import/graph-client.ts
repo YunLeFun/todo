@@ -10,9 +10,9 @@ import type {
 import { MICROSOFT_GRAPH_ORIGIN } from '@/config/env'
 
 const MAX_RETRIES = 2
-const MAX_RETRY_AFTER_MS = 5000
+const MAX_RETRY_AFTER_MS = 30_000
 const DETAIL_CONCURRENCY = 4
-const EXPAND_FALLBACK_STATUSES = new Set([400, 500, 501, 503])
+const EXPAND_FALLBACK_STATUSES = new Set([400, 500, 501])
 
 interface GraphCollectionResponse<T> {
   'value'?: T[]
@@ -34,21 +34,67 @@ export class MicrosoftGraphError extends Error {
 export interface FetchMicrosoftWorkspaceOptions {
   graphOrigin?: string
   fetchImpl?: typeof fetch
-  sleep?: (ms: number) => Promise<void>
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+  signal?: AbortSignal
   onProgress?: (progress: MsImportFetchProgress) => void
 }
 
-function defaultSleep(ms: number): Promise<void> {
-  return new Promise(resolve => setTimeout(resolve, ms))
+function createAbortError(): Error {
+  const error = new Error('已取消读取微软 To Do 数据。')
+  error.name = 'AbortError'
+  return error
 }
 
-function parseRetryAfterMs(headerValue: string | null, attempt: number): number {
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted)
+    return Promise.reject(createAbortError())
+
+  return new Promise((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout>
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(createAbortError())
+    }
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function parseRetryAfterMs(headerValue: string | null, attempt: number): number | null {
   if (headerValue) {
-    const seconds = Number(headerValue.trim())
-    if (Number.isFinite(seconds) && seconds >= 0)
-      return Math.min(MAX_RETRY_AFTER_MS, Math.max(100, Math.round(seconds * 1000)))
+    const trimmed = headerValue.trim()
+    const seconds = Number(trimmed)
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      const ms = Math.max(100, Math.round(seconds * 1000))
+      return ms > MAX_RETRY_AFTER_MS
+        ? null
+        : ms
+    }
+    const dateMs = Date.parse(trimmed)
+    if (!Number.isNaN(dateMs)) {
+      const delta = Math.max(100, dateMs - Date.now())
+      return delta > MAX_RETRY_AFTER_MS
+        ? null
+        : delta
+    }
   }
   return Math.min(MAX_RETRY_AFTER_MS, 800 * (attempt + 1))
+}
+
+function parseRetryAfterSeconds(headerValue: string | null): number | null {
+  if (!headerValue)
+    return null
+  const trimmed = headerValue.trim()
+  const seconds = Number(trimmed)
+  if (Number.isFinite(seconds) && seconds > 0)
+    return Math.ceil(seconds)
+  const dateMs = Date.parse(trimmed)
+  if (!Number.isNaN(dateMs) && dateMs > Date.now())
+    return Math.ceil((dateMs - Date.now()) / 1000)
+  return null
 }
 
 async function fetchGraphJson<T>(
@@ -56,7 +102,8 @@ async function fetchGraphJson<T>(
   accessToken: string,
   expectedOrigin: string,
   fetchImpl: typeof fetch,
-  sleep: (ms: number) => Promise<void>,
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<T> {
   let parsedUrl: URL
   try {
@@ -75,18 +122,36 @@ async function fetchGraphJson<T>(
   }
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+    if (signal?.aborted)
+      throw createAbortError()
+
     const response = await fetchImpl(parsedUrl.toString(), {
       method: 'GET',
       credentials: 'omit',
+      signal,
       headers: {
         Authorization: `Bearer ${accessToken}`,
         Accept: 'application/json',
       },
     })
 
-    if ((response.status === 429 || response.status === 503) && attempt < MAX_RETRIES) {
-      await sleep(parseRetryAfterMs(response.headers.get('Retry-After'), attempt))
-      continue
+    if (response.status === 429 || response.status === 503) {
+      const retryHeader = response.headers.get('Retry-After')
+      const delayMs = parseRetryAfterMs(retryHeader, attempt)
+      if (delayMs === null) {
+        const waitSec = parseRetryAfterSeconds(retryHeader)
+        throw new MicrosoftGraphError(
+          response.status,
+          'graph_throttled',
+          waitSec
+            ? `微软 Graph 请求限流中，请约 ${waitSec} 秒后再试。`
+            : '微软 Graph 服务限流中，请稍后再试。',
+        )
+      }
+      if (attempt < MAX_RETRIES) {
+        await sleep(delayMs, signal)
+        continue
+      }
     }
 
     if (!response.ok) {
@@ -118,7 +183,8 @@ async function fetchAllPages<T>(
   accessToken: string,
   expectedOrigin: string,
   fetchImpl: typeof fetch,
-  sleep: (ms: number) => Promise<void>,
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void>,
+  signal?: AbortSignal,
 ): Promise<T[]> {
   const results: T[] = []
   let nextUrl: string | undefined = initialUrl
@@ -130,42 +196,88 @@ async function fetchAllPages<T>(
       expectedOrigin,
       fetchImpl,
       sleep,
+      signal,
     )
-    if (Array.isArray(page.value))
-      results.push(...page.value)
-    nextUrl = typeof page['@odata.nextLink'] === 'string' && page['@odata.nextLink']
-      ? page['@odata.nextLink']
-      : undefined
+    if (!page || typeof page !== 'object' || !Array.isArray(page.value)) {
+      throw new MicrosoftGraphError(502, 'invalid_graph_response', 'Microsoft Graph 返回了无效的列表数据结构。')
+    }
+    results.push(...page.value)
+    const rawNextLink = page['@odata.nextLink']
+    if (rawNextLink === undefined || rawNextLink === null) {
+      nextUrl = undefined
+    }
+    else if (typeof rawNextLink === 'string' && rawNextLink.trim().length > 0) {
+      nextUrl = rawNextLink
+    }
+    else {
+      throw new MicrosoftGraphError(502, 'invalid_graph_response', 'Microsoft Graph 返回了无效的分页链接。')
+    }
   }
 
   return results
 }
 
+function validateNonEmptyId(record: { id?: unknown } | null | undefined, label: string): string {
+  if (!record || typeof record.id !== 'string' || !record.id.trim()) {
+    throw new MicrosoftGraphError(502, 'invalid_graph_record', `Microsoft Graph 返回了缺少有效 ID 的${label}。`)
+  }
+  return record.id
+}
+
 async function runWithConcurrency<T>(
   items: T[],
   concurrency: number,
-  worker: (item: T) => Promise<void>,
+  parentSignal: AbortSignal | undefined,
+  worker: (item: T, signal: AbortSignal) => Promise<void>,
 ): Promise<void> {
+  if (parentSignal?.aborted)
+    throw createAbortError()
   if (!items.length)
     return
+
+  const controller = new AbortController()
+  const onParentAbort = () => controller.abort()
+  parentSignal?.addEventListener('abort', onParentAbort, { once: true })
+
   let cursor = 0
+  let firstError: unknown = null
   const workerCount = Math.min(concurrency, items.length)
-  await Promise.all(
-    Array.from({ length: workerCount }, async () => {
-      while (true) {
-        const index = cursor++
-        if (index >= items.length)
-          break
-        await worker(items[index])
-      }
-    }),
-  )
+
+  try {
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (!controller.signal.aborted) {
+          const index = cursor++
+          if (index >= items.length)
+            break
+          try {
+            await worker(items[index], controller.signal)
+          }
+          catch (error) {
+            if (!firstError)
+              firstError = error
+            controller.abort()
+            break
+          }
+        }
+      }),
+    )
+  }
+  finally {
+    parentSignal?.removeEventListener('abort', onParentAbort)
+  }
+
+  if (firstError)
+    throw firstError
+  if (parentSignal?.aborted)
+    throw createAbortError()
 }
 
 /**
  * Fetch all Microsoft To Do lists, tasks, checklist items, and linked resources via Graph API.
- * Attempts `$expand=checklistItems,linkedResources` first and falls back to per-task sub-resource
- * requests when personal Microsoft accounts reject `$expand`.
+ * Attempts `$expand=checklistItems,linkedResources`, follows OData `@odata.nextLink` on both root
+ * and expanded child collections, and falls back to per-task sub-resource requests when personal
+ * Microsoft accounts reject `$expand`.
  */
 export async function fetchMicrosoftTodoWorkspace(
   accessToken: string,
@@ -175,6 +287,7 @@ export async function fetchMicrosoftTodoWorkspace(
   const expectedOrigin = new URL(graphOrigin).origin
   const fetchImpl = options.fetchImpl ?? fetch
   const sleep = options.sleep ?? defaultSleep
+  const signal = options.signal
   const onProgress = options.onProgress
 
   onProgress?.({
@@ -191,7 +304,11 @@ export async function fetchMicrosoftTodoWorkspace(
     expectedOrigin,
     fetchImpl,
     sleep,
+    signal,
   )
+
+  for (const list of lists)
+    validateNonEmptyId(list, '清单')
 
   const bundles: MsTodoListBundle[] = []
   let completedLists = 0
@@ -207,8 +324,8 @@ export async function fetchMicrosoftTodoWorkspace(
   interface DetailJob {
     listId: string
     task: MsTodoTask
-    needChecklist: boolean
-    needLinkedResources: boolean
+    checklistUrl?: string
+    linkedResourcesUrl?: string
   }
 
   const detailJobs: DetailJob[] = []
@@ -226,16 +343,23 @@ export async function fetchMicrosoftTodoWorkspace(
         expectedOrigin,
         fetchImpl,
         sleep,
+        signal,
       )
     }
     catch (error) {
-      if (error instanceof MicrosoftGraphError && EXPAND_FALLBACK_STATUSES.has(error.status)) {
+      if (
+        error instanceof MicrosoftGraphError
+        && EXPAND_FALLBACK_STATUSES.has(error.status)
+        && error.code !== 'graph_throttled'
+        && error.code !== 'graph_retry_exhausted'
+      ) {
         tasks = await fetchAllPages<MsTodoTask>(
           plainUrl,
           accessToken,
           expectedOrigin,
           fetchImpl,
           sleep,
+          signal,
         )
       }
       else {
@@ -243,15 +367,39 @@ export async function fetchMicrosoftTodoWorkspace(
       }
     }
 
+    const encodedList = encodeURIComponent(list.id)
     for (const task of tasks) {
-      const needChecklist = !Array.isArray(task.checklistItems)
-      const needLinkedResources = !Array.isArray(task.linkedResources)
-      if (needChecklist || needLinkedResources) {
+      validateNonEmptyId(task, '待办')
+      const baseTaskUrl = `${graphOrigin}/v1.0/me/todo/lists/${encodedList}/tasks/${encodeURIComponent(task.id)}`
+      const rawChecklistNext = task['checklistItems@odata.nextLink']
+      let checklistNext: string | undefined
+      if (rawChecklistNext !== undefined && rawChecklistNext !== null) {
+        if (typeof rawChecklistNext !== 'string' || !rawChecklistNext.trim())
+          throw new MicrosoftGraphError(502, 'invalid_graph_response', 'Microsoft Graph 返回了无效的子步骤分页链接。')
+        checklistNext = rawChecklistNext
+      }
+
+      const rawLinkedNext = task['linkedResources@odata.nextLink']
+      let linkedNext: string | undefined
+      if (rawLinkedNext !== undefined && rawLinkedNext !== null) {
+        if (typeof rawLinkedNext !== 'string' || !rawLinkedNext.trim())
+          throw new MicrosoftGraphError(502, 'invalid_graph_response', 'Microsoft Graph 返回了无效的关联链接分页地址。')
+        linkedNext = rawLinkedNext
+      }
+
+      const checklistUrl = !Array.isArray(task.checklistItems)
+        ? `${baseTaskUrl}/checklistItems`
+        : checklistNext
+      const linkedResourcesUrl = !Array.isArray(task.linkedResources)
+        ? `${baseTaskUrl}/linkedResources`
+        : linkedNext
+
+      if (checklistUrl || linkedResourcesUrl) {
         detailJobs.push({
           listId: list.id,
           task,
-          needChecklist,
-          needLinkedResources,
+          checklistUrl,
+          linkedResourcesUrl,
         })
       }
     }
@@ -277,29 +425,39 @@ export async function fetchMicrosoftTodoWorkspace(
       totalDetails: detailJobs.length,
     })
 
-    await runWithConcurrency(detailJobs, DETAIL_CONCURRENCY, async (job) => {
-      const encodedListId = encodeURIComponent(job.listId)
-      const encodedTaskId = encodeURIComponent(job.task.id)
-      const baseTaskUrl = `${graphOrigin}/v1.0/me/todo/lists/${encodedListId}/tasks/${encodedTaskId}`
-
-      if (job.needChecklist) {
-        job.task.checklistItems = await fetchAllPages<MsTodoChecklistItem>(
-          `${baseTaskUrl}/checklistItems`,
+    await runWithConcurrency(detailJobs, DETAIL_CONCURRENCY, signal, async (job, workerSignal) => {
+      if (job.checklistUrl) {
+        const extraChecklist = await fetchAllPages<MsTodoChecklistItem>(
+          job.checklistUrl,
           accessToken,
           expectedOrigin,
           fetchImpl,
           sleep,
+          workerSignal,
         )
+        job.task.checklistItems = Array.isArray(job.task.checklistItems)
+          ? [
+              ...job.task.checklistItems,
+              ...extraChecklist,
+            ]
+          : extraChecklist
       }
 
-      if (job.needLinkedResources) {
-        job.task.linkedResources = await fetchAllPages<MsTodoLinkedResource>(
-          `${baseTaskUrl}/linkedResources`,
+      if (job.linkedResourcesUrl) {
+        const extraLinks = await fetchAllPages<MsTodoLinkedResource>(
+          job.linkedResourcesUrl,
           accessToken,
           expectedOrigin,
           fetchImpl,
           sleep,
+          workerSignal,
         )
+        job.task.linkedResources = Array.isArray(job.task.linkedResources)
+          ? [
+              ...job.task.linkedResources,
+              ...extraLinks,
+            ]
+          : extraLinks
       }
 
       completedDetails += 1
@@ -312,6 +470,9 @@ export async function fetchMicrosoftTodoWorkspace(
       })
     })
   }
+
+  if (signal?.aborted)
+    throw createAbortError()
 
   return {
     lists: bundles,

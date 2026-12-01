@@ -19,19 +19,28 @@ export interface EnqueueMutationBaseInput {
   kind: TodoRecordKind
   expectedVersion: number
   removeGroup?: boolean
+  createOnly?: boolean
 }
 
 export interface EnqueueMutationValueInput extends EnqueueMutationBaseInput {
   value: TodoListValue | TodoTaskValue | null
   buildValue?: undefined
+  createOnly?: false
+}
+
+export interface EnqueueMutationCreateOnlyInput extends EnqueueMutationBaseInput {
+  value: TodoListValue | TodoTaskValue | null
+  buildValue?: undefined
+  createOnly: true
 }
 
 export interface EnqueueMutationBuilderInput extends EnqueueMutationBaseInput {
   value?: undefined
   buildValue: (persisted: TodoRecord | null) => TodoListValue | TodoTaskValue | null | undefined
+  createOnly?: false
 }
 
-export type EnqueueMutationInput = EnqueueMutationValueInput | EnqueueMutationBuilderInput
+export type EnqueueMutationInput = EnqueueMutationValueInput | EnqueueMutationCreateOnlyInput | EnqueueMutationBuilderInput
 
 export interface EnqueueMutationResult {
   record: TodoRecord
@@ -43,6 +52,16 @@ export interface SkippedMutationResult {
   record: null
   mutation: null
   skipped: true
+}
+
+export interface SyncMutationOutcome {
+  id: string
+  status: 'confirmed' | 'rejected' | 'conflict'
+}
+
+export interface SyncPartitionHooks {
+  onNotice?: (notice: SyncNotice) => void
+  onMutationOutcome?: (outcome: SyncMutationOutcome) => void
 }
 
 export interface SyncRunResult {
@@ -60,10 +79,11 @@ export interface SyncEngine {
   }>
   enqueueMutation: {
     (uid: string, input: EnqueueMutationValueInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult>
+    (uid: string, input: EnqueueMutationCreateOnlyInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
     (uid: string, input: EnqueueMutationBuilderInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
     (uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
   }
-  syncPartition: (uid: string, expectedSessionId?: string) => Promise<SyncRunResult>
+  syncPartition: (uid: string, expectedSessionId?: string, hooks?: SyncPartitionHooks) => Promise<SyncRunResult>
   exportSnapshot: (uid: string, remote: boolean, expectedSessionId?: string) => Promise<TodoExportSnapshot>
 }
 
@@ -98,10 +118,15 @@ export function createSyncEngine(deps: {
       storage.listMutations(uid),
       storage.getMeta(uid),
     ])
+    for (const mutation of mutations) {
+      if (mutation.createdAt > lastCreatedAt)
+        lastCreatedAt = mutation.createdAt
+    }
     return { records, mutations, meta }
   }
 
   function enqueueMutation(uid: string, input: EnqueueMutationValueInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult>
+  function enqueueMutation(uid: string, input: EnqueueMutationCreateOnlyInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
   function enqueueMutation(uid: string, input: EnqueueMutationBuilderInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
   function enqueueMutation(uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
   async function enqueueMutation(uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult> {
@@ -110,6 +135,44 @@ export function createSyncEngine(deps: {
     lastCreatedAt = createdAt
     const nowIso = new Date(now).toISOString()
     const recordId = input.id.toLowerCase()
+
+    if (input.createOnly) {
+      const mutation: QueuedMutation = {
+        uid,
+        mutationId: crypto.randomUUID(),
+        id: recordId,
+        kind: input.kind,
+        version: 0,
+        value: input.value
+          ? cloneJson(input.value)
+          : null,
+        ...(input.removeGroup === true
+          ? { removeGroup: true }
+          : {}),
+        createdAt,
+        attempts: 0,
+      }
+      const optimisticRecord: TodoRecord = {
+        id: recordId,
+        kind: mutation.kind,
+        version: options?.localOnly
+          ? 1
+          : 0,
+        value: mutation.value,
+        updatedAt: nowIso,
+        deletedAt: mutation.value === null
+          ? nowIso
+          : null,
+      }
+
+      const res = await storage.enqueueCreateOnlyMutation(mutation, optimisticRecord, options)
+      if (!res.created || !res.mutation || !res.record)
+        return { record: null, mutation: null, skipped: true }
+      if (res.mutation.createdAt > lastCreatedAt)
+        lastCreatedAt = res.mutation.createdAt
+      return { record: res.record, mutation: res.mutation }
+    }
+
     const persisted = (await storage.getRecord?.(uid, recordId)) ?? null
     const effectiveVersion = persisted && persisted.version > input.expectedVersion
       ? persisted.version
@@ -192,6 +255,7 @@ export function createSyncEngine(deps: {
   async function flushQueue(
     uid: string,
     expectedSessionId?: string,
+    hooks?: SyncPartitionHooks,
   ): Promise<{ flushedCount: number, notices: SyncNotice[], needsReconcile: boolean }> {
     const notices: SyncNotice[] = []
     let flushedCount = 0
@@ -228,11 +292,14 @@ export function createSyncEngine(deps: {
             await storage.resolveDroppedMutation(uid, mutation.mutationId, error.record
               ? { upsertRecord: error.record }
               : { deleteRecordId: mutation.id })
-            notices.push({
+            const notice: SyncNotice = {
               id: crypto.randomUUID(),
               kind: 'conflict',
               message: '检测到多端并发修改冲突，已按云端最新版本合并。',
-            })
+            }
+            notices.push(notice)
+            hooks?.onNotice?.(notice)
+            hooks?.onMutationOutcome?.({ id: mutation.id, status: 'conflict' })
           }
           else {
             await storage.resolveDroppedMutation(uid, mutation.mutationId, {
@@ -242,7 +309,7 @@ export function createSyncEngine(deps: {
               resetCursor: mutation.version > 0 || error.code === 'list_not_empty' || error.code === 'list_not_found',
             })
             needsReconcile = true
-            notices.push({
+            const notice: SyncNotice = {
               id: crypto.randomUUID(),
               kind: 'conflict',
               message: error.code === 'list_not_empty'
@@ -250,7 +317,10 @@ export function createSyncEngine(deps: {
                 : error.code === 'list_not_found'
                   ? '目标清单已在其他设备删除，已同步最新清单状态。'
                   : `操作冲突（${error.code}），已跳过该待发送变更。`,
-            })
+            }
+            notices.push(notice)
+            hooks?.onNotice?.(notice)
+            hooks?.onMutationOutcome?.({ id: mutation.id, status: 'conflict' })
           }
           continue
         }
@@ -264,11 +334,14 @@ export function createSyncEngine(deps: {
           })
           if (mutation.version > 0)
             needsReconcile = true
-          notices.push({
+          const notice: SyncNotice = {
             id: crypto.randomUUID(),
             kind: 'error',
             message: error.message || '提交待办变更失败',
-          })
+          }
+          notices.push(notice)
+          hooks?.onNotice?.(notice)
+          hooks?.onMutationOutcome?.({ id: mutation.id, status: 'rejected' })
           continue
         }
 
@@ -277,13 +350,18 @@ export function createSyncEngine(deps: {
 
       // Confirm outside the API catch so a local storage failure (e.g. QuotaExceededError) preserves the mutationId.
       await storage.confirmMutation(uid, mutation.mutationId, result.record)
+      hooks?.onMutationOutcome?.({ id: mutation.id, status: 'confirmed' })
       flushedCount++
     }
 
     return { flushedCount, notices, needsReconcile }
   }
 
-  async function syncPartition(uid: string, expectedSessionId?: string): Promise<SyncRunResult> {
+  async function syncPartition(
+    uid: string,
+    expectedSessionId?: string,
+    hooks?: SyncPartitionHooks,
+  ): Promise<SyncRunResult> {
     const key = `${uid}:${expectedSessionId ?? ''}`
     const existing = activeSyncs.get(key)
     if (existing)
@@ -293,7 +371,7 @@ export function createSyncEngine(deps: {
       const pendingBefore = await storage.listMutations(uid)
       const pendingIds = new Set(pendingBefore.map(m => m.id))
       const initialPull = await pullAll(uid, expectedSessionId, pendingIds)
-      const flushed = await flushQueue(uid, expectedSessionId)
+      const flushed = await flushQueue(uid, expectedSessionId, hooks)
 
       let afterPull = initialPull
       if (flushed.flushedCount > 0 || flushed.notices.length > 0 || flushed.needsReconcile) {

@@ -96,6 +96,14 @@ export interface ImportCommitResult {
   importedTasks: number
   skipped: number
   aborted: boolean
+  error?: string
+  importedIds: string[]
+  syncPromise?: Promise<SyncOutcome> | null
+}
+
+export interface ImportRecordsOptions {
+  expectedUid?: string
+  onProgress?: (done: number, total: number) => void
 }
 
 export const GUEST_PARTITION = 'guest'
@@ -203,6 +211,8 @@ export const useTodoStore = defineStore('todo', () => {
   const selectedTaskId = ref<string | null>(null)
   const searchQuery = ref('')
   const notices = ref<SyncNotice[]>([])
+  const lastSyncNotices = shallowRef<SyncNotice[]>([])
+  const lastSyncOutcomes = shallowRef<Map<string, 'confirmed' | 'rejected' | 'conflict'>>(new Map())
 
   function getAuth() {
     return deps.getAuthSnapshot
@@ -650,6 +660,8 @@ export const useTodoStore = defineStore('todo', () => {
     lastSyncedAt.value = null
     selectedTaskId.value = null
     notices.value = []
+    lastSyncNotices.value = []
+    lastSyncOutcomes.value = new Map()
     activeNav.value = { type: 'smart', key: 'inbox' }
 
     try {
@@ -719,12 +731,42 @@ export const useTodoStore = defineStore('todo', () => {
     let run: Promise<SyncOutcome> | null = null
     run = (async (): Promise<SyncOutcome> => {
       syncing.value = true
+      const runNotices: SyncNotice[] = []
+      const runOutcomes = new Map<string, 'confirmed' | 'rejected' | 'conflict'>()
+      const seenNoticeIds = new Set<string>()
+      lastSyncNotices.value = []
+      lastSyncOutcomes.value = new Map()
+
+      function recordRunNotice(notice: SyncNotice) {
+        if (seenNoticeIds.has(notice.id))
+          return
+        seenNoticeIds.add(notice.id)
+        runNotices.push(notice)
+        lastSyncNotices.value = [
+          ...runNotices,
+        ]
+        if (isSameSession())
+          pushNotice(notice)
+      }
+
       try {
         let hasErrorNotice = false
         let hasConflictNotice = false
 
         for (let pass = 0; pass < 2; pass++) {
-          const result = await engine.syncPartition(targetUid, targetSessionId)
+          const result = await engine.syncPartition(targetUid, targetSessionId, {
+            onNotice(notice) {
+              recordRunNotice(notice)
+              if (notice.kind === 'error')
+                hasErrorNotice = true
+              else if (notice.kind === 'conflict')
+                hasConflictNotice = true
+            },
+            onMutationOutcome(outcome) {
+              runOutcomes.set(outcome.id, outcome.status)
+              lastSyncOutcomes.value = new Map(runOutcomes)
+            },
+          })
           if (!isSameSession())
             return 'aborted'
 
@@ -733,7 +775,7 @@ export const useTodoStore = defineStore('todo', () => {
             return 'aborted'
 
           for (const notice of result.notices) {
-            pushNotice(notice)
+            recordRunNotice(notice)
             if (notice.kind === 'error')
               hasErrorNotice = true
             else if (notice.kind === 'conflict')
@@ -758,6 +800,9 @@ export const useTodoStore = defineStore('todo', () => {
         return 'synced'
       }
       catch (error) {
+        if (partitionEpoch === targetEpoch && activeUid.value === targetUid)
+          await refreshFromStorage(targetEpoch, targetUid).catch(() => {})
+
         if (error instanceof ReauthRequiredError) {
           if (deps.markReauthRequired)
             deps.markReauthRequired(targetUid, targetSessionId)
@@ -768,10 +813,15 @@ export const useTodoStore = defineStore('todo', () => {
         if (!isSameSession())
           return 'aborted'
         if (error instanceof TodoApiError && error.status === 403) {
-          pushNotice({ kind: 'error', message: '账号权限受限或尚未加入允许名单，本地待发更改已保留。' })
+          recordRunNotice({
+            id: crypto.randomUUID(),
+            kind: 'error',
+            message: '账号权限受限或尚未加入允许名单，本地待发更改已保留。',
+          })
           return 'error'
         }
-        pushNotice({
+        recordRunNotice({
+          id: crypto.randomUUID(),
           kind: 'error',
           message: error instanceof Error
             ? error.message
@@ -1469,77 +1519,131 @@ export const useTodoStore = defineStore('todo', () => {
 
   async function importRecords(
     items: ImportRecordInput[],
-    onProgress?: (done: number, total: number) => void,
+    onProgressOrOptions?: ((done: number, total: number) => void) | ImportRecordsOptions,
   ): Promise<ImportCommitResult> {
+    const resolvedOptions = typeof onProgressOrOptions === 'function'
+      ? { onProgress: onProgressOrOptions }
+      : (onProgressOrOptions ?? {})
+    const onProgress = resolvedOptions.onProgress
     const targetUid = activeUid.value
     const targetEpoch = partitionEpoch
     const localOnly = targetUid === GUEST_PARTITION
-    const nextRecords = new Map(recordsMap.value)
 
+    if (resolvedOptions.expectedUid && resolvedOptions.expectedUid !== targetUid) {
+      return {
+        importedLists: 0,
+        importedTasks: 0,
+        skipped: 0,
+        aborted: true,
+        importedIds: [],
+      }
+    }
+
+    const nextRecords = new Map(recordsMap.value)
+    const importedIds: string[] = []
     let importedLists = 0
     let importedTasks = 0
     let skipped = 0
+    let aborted = false
 
-    for (let i = 0; i < items.length; i++) {
-      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid) {
-        return {
-          importedLists,
-          importedTasks,
-          skipped,
-          aborted: true,
-        }
-      }
-
-      const item = items[i]
-      const normalizedId = item.id.toLowerCase()
-      if (nextRecords.has(normalizedId)) {
-        skipped += 1
-        onProgress?.(i + 1, items.length)
-        continue
-      }
-
-      const { record } = await engine.enqueueMutation(
-        targetUid,
-        {
-          id: normalizedId,
-          kind: item.kind,
-          expectedVersion: 0,
-          value: item.value,
-        },
-        { localOnly },
-      )
-
-      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid) {
-        return {
-          importedLists,
-          importedTasks,
-          skipped,
-          aborted: true,
-        }
-      }
-
-      nextRecords.set(record.id, record)
-      if (item.kind === 'list')
-        importedLists += 1
-      else
-        importedTasks += 1
-
-      onProgress?.(i + 1, items.length)
-
-      if ((i + 1) % 20 === 0 && i + 1 < items.length)
-        await new Promise(resolve => setTimeout(resolve, 0))
+    function hasContextChanged(): boolean {
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+        return true
+      if (resolvedOptions.expectedUid && activeUid.value !== resolvedOptions.expectedUid)
+        return true
+      const authUid = getAuth().uid ?? GUEST_PARTITION
+      if (authUid !== targetUid)
+        return true
+      return false
     }
 
-    if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid) {
+    let writeError: string | undefined
+    try {
+      for (let i = 0; i < items.length; i++) {
+        if (hasContextChanged()) {
+          aborted = true
+          break
+        }
+
+        const item = items[i]
+        const normalizedId = item.id.toLowerCase()
+        if (nextRecords.has(normalizedId)) {
+          skipped += 1
+          onProgress?.(i + 1, items.length)
+          continue
+        }
+
+        const res = await engine.enqueueMutation(
+          targetUid,
+          {
+            id: normalizedId,
+            kind: item.kind,
+            expectedVersion: 0,
+            value: item.value,
+            createOnly: true,
+          },
+          { localOnly },
+        )
+
+        if (res.skipped) {
+          skipped += 1
+        }
+        else {
+          nextRecords.set(res.record.id, res.record)
+          importedIds.push(res.record.id)
+          if (item.kind === 'list')
+            importedLists += 1
+          else
+            importedTasks += 1
+        }
+
+        onProgress?.(i + 1, items.length)
+
+        if (hasContextChanged()) {
+          aborted = true
+          break
+        }
+
+        if ((i + 1) % 20 === 0 && i + 1 < items.length)
+          await new Promise(resolve => setTimeout(resolve, 0))
+      }
+    }
+    catch (error) {
+      writeError = error instanceof Error
+        ? error.message
+        : '写入本地待办失败，请稍后重试。'
+      if (partitionEpoch === targetEpoch && activeUid.value === targetUid) {
+        await refreshFromStorage(targetEpoch, targetUid).catch(() => {})
+        if (importedLists > 0)
+          reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
+      }
       return {
         importedLists,
         importedTasks,
         skipped,
         aborted: true,
+        error: writeError,
+        importedIds,
+      }
+    }
+
+    if (aborted || hasContextChanged()) {
+      if (partitionEpoch === targetEpoch && activeUid.value === targetUid) {
+        await refreshFromStorage(targetEpoch, targetUid).catch(() => {})
+        if (importedLists > 0)
+          reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
+      }
+      return {
+        importedLists,
+        importedTasks,
+        skipped,
+        aborted: true,
+        importedIds,
       }
     }
 
     const totalImported = importedLists + importedTasks
+    let syncPromise: Promise<SyncOutcome> | null = null
     if (totalImported > 0) {
       recordsMap.value = nextRecords
       if (!localOnly)
@@ -1547,7 +1651,7 @@ export const useTodoStore = defineStore('todo', () => {
       if (importedLists > 0)
         reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
       if (canSyncRemotely())
-        void syncNow()
+        syncPromise = syncNow()
     }
 
     return {
@@ -1555,6 +1659,8 @@ export const useTodoStore = defineStore('todo', () => {
       importedTasks,
       skipped,
       aborted: false,
+      importedIds,
+      syncPromise,
     }
   }
 
@@ -1573,6 +1679,8 @@ export const useTodoStore = defineStore('todo', () => {
     selectedTaskId,
     searchQuery,
     notices,
+    lastSyncNotices,
+    lastSyncOutcomes,
     lists,
     listGroups,
     ungroupedLists,

@@ -18,10 +18,14 @@ import type {
 import { extractPlainTextNote, TODO_STATUSES } from '@/features/sync'
 
 export const MS_TODO_UUID_NAMESPACE = '9e3f7c2a-5b4d-4a1e-8c6b-2d7f9a1c3e50'
+export const LEGACY_CLI_BACKUP_FORMAT = 'yunlefun/microsoft-todo-backup'
+const LIST_MAP_STORAGE_PREFIX = 'yunlefun.todo.ms-import.list-map.v1:'
+const SAFE_RECORD_VALUE_BYTES = 60_000
 
 const VALID_STATUSES = new Set<string>(TODO_STATUSES)
 const VALID_IMPORTANCES = new Set<string>(['low', 'normal', 'high'])
 const ISO_DATETIME_PREFIX_RE = /^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2}))?/
+const utf8Encoder = new TextEncoder()
 
 function parseUuidHex(uuid: string): Uint8Array {
   const hex = uuid.replace(/-/g, '').toLowerCase()
@@ -43,7 +47,7 @@ function formatUuidBytes(bytes: Uint8Array): string {
  */
 export async function uuidv5(namespaceUuid: string, name: string): Promise<string> {
   const nsBytes = parseUuidHex(namespaceUuid)
-  const nameBytes = new TextEncoder().encode(name)
+  const nameBytes = utf8Encoder.encode(name)
   const payload = new Uint8Array(nsBytes.length + nameBytes.length)
   payload.set(nsBytes, 0)
   payload.set(nameBytes, nsBytes.length)
@@ -56,13 +60,24 @@ export async function uuidv5(namespaceUuid: string, name: string): Promise<strin
 }
 
 /**
+ * Compute the deterministic record ID used by `api/scripts/import-todo-backup.mjs` so workspaces
+ * previously migrated via the CLI importer are deduplicated instead of imported a second time.
+ */
+export async function legacyCliStableId(input: unknown): Promise<string> {
+  const payload = utf8Encoder.encode(JSON.stringify(input))
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', payload))
+  const hex = [...digest].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 32)
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20)}`
+}
+
+/**
  * Normalize a Microsoft Graph `dateTimeTimeZone` due date into `@yunlefun/todo`'s `YYYY-MM-DDT00:00:00.0000000` format.
- * When Microsoft returns a UTC timestamp whose time is not midnight (e.g. `16:00:00` for UTC+8 local midnight),
- * shift by the provided local timezone offset so the user's calendar date is preserved.
+ * When Microsoft returns a UTC timestamp whose time is not midnight, resolve the local calendar date
+ * using the timezone offset at that specific instant (handling DST accurately).
  */
 export function normalizeMicrosoftDueDate(
   dt: MsTodoDateTime | null | undefined,
-  tzOffsetMinutes: number = new Date().getTimezoneOffset(),
+  tzOffsetMinutes?: number,
 ): TodoDateTime | undefined {
   const raw = dt?.dateTime?.trim()
   if (!raw)
@@ -92,11 +107,20 @@ export function normalizeMicrosoftDueDate(
   let dateKey = `${match[1]}-${match[2]}-${match[3]}`
   if (isUtc && !isMidnight) {
     const utcMs = Date.UTC(year, month - 1, day, hour, minute, second)
-    const localShifted = new Date(utcMs - tzOffsetMinutes * 60_000)
-    const y = localShifted.getUTCFullYear()
-    const m = String(localShifted.getUTCMonth() + 1).padStart(2, '0')
-    const d = String(localShifted.getUTCDate()).padStart(2, '0')
-    dateKey = `${y}-${m}-${d}`
+    if (tzOffsetMinutes === undefined) {
+      const localDate = new Date(utcMs)
+      const y = localDate.getFullYear()
+      const m = String(localDate.getMonth() + 1).padStart(2, '0')
+      const d = String(localDate.getDate()).padStart(2, '0')
+      dateKey = `${y}-${m}-${d}`
+    }
+    else {
+      const shifted = new Date(utcMs - tzOffsetMinutes * 60_000)
+      const y = shifted.getUTCFullYear()
+      const m = String(shifted.getUTCMonth() + 1).padStart(2, '0')
+      const d = String(shifted.getUTCDate()).padStart(2, '0')
+      dateKey = `${y}-${m}-${d}`
+    }
   }
 
   return {
@@ -122,6 +146,29 @@ function normalizeOptionalDateTime(dt: MsTodoDateTime | null | undefined): TodoD
     ...(dt.timeZone
       ? { timeZone: dt.timeZone }
       : {}),
+  }
+}
+
+function fitBodyWithinRecordLimit(value: TodoTaskValue, plainNote: string): void {
+  const byteLength = (candidate: TodoTaskValue) => utf8Encoder.encode(JSON.stringify(candidate)).length
+  if (byteLength(value) <= SAFE_RECORD_VALUE_BYTES)
+    return
+
+  if (value.body) {
+    value.body = { content: plainNote, contentType: 'text' }
+    if (byteLength(value) <= SAFE_RECORD_VALUE_BYTES)
+      return
+
+    const suffix = '\n…（备注过长已截断）'
+    let end = plainNote.length
+    while (end > 0 && byteLength(value) > SAFE_RECORD_VALUE_BYTES) {
+      end = Math.floor(end * 0.7)
+      if (end === 0) {
+        delete value.body
+        break
+      }
+      value.body = { content: `${plainNote.slice(0, end)}${suffix}`, contentType: 'text' }
+    }
   }
 }
 
@@ -180,26 +227,24 @@ export async function mapMicrosoftTaskToValue(
   if (msTask.recurrence !== undefined && msTask.recurrence !== null)
     value.recurrence = msTask.recurrence
 
+  let plainNote = ''
   if (msTask.body) {
     const rawBody = typeof msTask.body === 'string'
       ? msTask.body
       : (msTask.body.content ?? '')
-    const plainNote = extractPlainTextNote({
-      content: rawBody,
-      contentType: typeof msTask.body === 'string'
-        ? (/<[a-z][\s\S]*>/i.test(rawBody)
-            ? 'html'
-            : 'text')
-        : (msTask.body.contentType?.toLowerCase() === 'html'
-            ? 'html'
-            : 'text'),
-    })
+    const contentType: 'html' | 'text' = typeof msTask.body === 'string'
+      ? (/<[a-z][\s\S]*>/i.test(rawBody)
+          ? 'html'
+          : 'text')
+      : (msTask.body.contentType?.toLowerCase() === 'html'
+          ? 'html'
+          : 'text')
+
+    plainNote = extractPlainTextNote({ content: rawBody, contentType })
     if (plainNote) {
       value.body = {
         content: rawBody,
-        contentType: typeof msTask.body !== 'string' && msTask.body.contentType?.toLowerCase() === 'html'
-          ? 'html'
-          : 'text',
+        contentType,
       }
     }
   }
@@ -247,13 +292,64 @@ export async function mapMicrosoftTaskToValue(
       value.linkedResources = linkedResources
   }
 
+  fitBodyWithinRecordLimit(value, plainNote)
   return value
+}
+
+export function loadPersistedListMapping(uid: string, storage: Storage | undefined = typeof localStorage !== 'undefined'
+  ? localStorage
+  : undefined): Record<string, string> {
+  if (!storage)
+    return {}
+  try {
+    const raw = storage.getItem(`${LIST_MAP_STORAGE_PREFIX}${uid}`)
+    if (!raw)
+      return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return {}
+    const out: Record<string, string> = {}
+    for (const [key, val] of Object.entries(parsed)) {
+      if (typeof val === 'string' && val)
+        out[key] = val.toLowerCase()
+    }
+    return out
+  }
+  catch {
+    return {}
+  }
+}
+
+export function savePersistedListMapping(
+  uid: string,
+  mapping: Record<string, string>,
+  storage: Storage | undefined = typeof localStorage !== 'undefined'
+    ? localStorage
+    : undefined,
+): void {
+  if (!storage)
+    return
+  try {
+    const merged = {
+      ...loadPersistedListMapping(uid, storage),
+      ...mapping,
+    }
+    storage.setItem(`${LIST_MAP_STORAGE_PREFIX}${uid}`, JSON.stringify(merged))
+  }
+  catch {
+    // Ignore storage quota or private browsing errors for non-critical convenience cache.
+  }
 }
 
 export interface BuildMicrosoftImportPlanOptions {
   selectedListIds: Set<string>
   includeCompleted: boolean
   tzOffsetMinutes?: number
+  listIdMapping?: Record<string, string>
+}
+
+export interface BuiltMicrosoftImportPlan extends MsImportPlan {
+  resolvedListMappings: Record<string, string>
 }
 
 /**
@@ -263,9 +359,9 @@ export async function buildMicrosoftImportPlan(
   workspace: MsFetchedWorkspace,
   existingRecords: TodoRecord[],
   options: BuildMicrosoftImportPlanOptions,
-): Promise<MsImportPlan> {
+): Promise<BuiltMicrosoftImportPlan> {
   const existingById = new Map<string, TodoRecord>()
-  const activeListByTitle = new Map<string, TodoRecord>()
+  const activeListsByTitle = new Map<string, TodoRecord[]>()
 
   for (const record of existingRecords) {
     const lowerId = record.id.toLowerCase()
@@ -277,8 +373,11 @@ export async function buildMicrosoftImportPlan(
       && 'title' in record.value
     ) {
       const titleKey = record.value.title.trim()
-      if (titleKey && !activeListByTitle.has(titleKey))
-        activeListByTitle.set(titleKey, record)
+      if (titleKey) {
+        const list = activeListsByTitle.get(titleKey) ?? []
+        list.push(record)
+        activeListsByTitle.set(titleKey, list)
+      }
     }
   }
 
@@ -286,9 +385,12 @@ export async function buildMicrosoftImportPlan(
   const tasksToCreate: MsImportRecordInput[] = []
   const listSummaries: MsImportListSummary[] = []
   const scheduledTaskIds = new Set<string>()
+  const resolvedListMappings: Record<string, string> = {}
 
   let skippedTasksCount = 0
   let filteredCompletedCount = 0
+  let oversizedTasksCount = 0
+  const oversizedTaskTitles: string[] = []
 
   for (const bundle of workspace.lists) {
     const msList = bundle.list
@@ -298,36 +400,68 @@ export async function buildMicrosoftImportPlan(
 
     let targetListId: string | undefined
     let reusedExistingList = false
+    let ambiguousTitleMatch = false
     let needsCreateList = false
 
     if (!isDefaultInbox) {
       const derivedListId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}`)
-      const existingAtDerived = existingById.get(derivedListId)
-      const existingByTitle = activeListByTitle.get(listTitle)
+      const legacyListId = await legacyCliStableId([LEGACY_CLI_BACKUP_FORMAT, 'list', msList.id])
+      const mappedListId = options.listIdMapping?.[msList.id]?.toLowerCase()
 
-      if (existingAtDerived && existingAtDerived.deletedAt === null && existingAtDerived.kind === 'list') {
+      const existingAtMapped = mappedListId
+        ? existingById.get(mappedListId)
+        : undefined
+      const existingAtDerived = existingById.get(derivedListId)
+      const existingAtLegacy = existingById.get(legacyListId)
+      const titleMatches = activeListsByTitle.get(listTitle) ?? []
+
+      if (existingAtMapped && existingAtMapped.deletedAt === null && existingAtMapped.kind === 'list') {
+        targetListId = mappedListId
+        reusedExistingList = true
+      }
+      else if (existingAtDerived && existingAtDerived.deletedAt === null && existingAtDerived.kind === 'list') {
         targetListId = derivedListId
         reusedExistingList = true
       }
-      else if (existingByTitle) {
-        targetListId = existingByTitle.id.toLowerCase()
+      else if (existingAtLegacy && existingAtLegacy.deletedAt === null && existingAtLegacy.kind === 'list') {
+        targetListId = legacyListId
         reusedExistingList = true
       }
+      else if (titleMatches.length > 0) {
+        targetListId = titleMatches[0].id.toLowerCase()
+        reusedExistingList = true
+        ambiguousTitleMatch = titleMatches.length > 1
+      }
       else if (existingAtDerived) {
-        // Tombstone exists at deterministic ID; allocate a fresh UUID so server does not reject version 0.
-        targetListId = crypto.randomUUID().toLowerCase()
-        needsCreateList = true
+        // Tombstone exists at deterministic ID; derive a deterministic replacement ID so concurrent tabs converge.
+        let versionOffset = existingAtDerived.version
+        let candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
+        while (existingById.has(candidateId)) {
+          const existingCandidate = existingById.get(candidateId)
+          if (existingCandidate && existingCandidate.deletedAt === null && existingCandidate.kind === 'list') {
+            reusedExistingList = true
+            break
+          }
+          versionOffset += 1
+          candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
+        }
+        targetListId = candidateId
+        needsCreateList = !reusedExistingList
       }
       else {
         targetListId = derivedListId
         needsCreateList = true
       }
+
+      if (isSelected && targetListId)
+        resolvedListMappings[msList.id] = targetListId
     }
 
     let completedTasks = 0
     let activeTasks = 0
     let listNewTasks = 0
     let listSkippedDuplicates = 0
+    let listOversizedTasks = 0
 
     for (const msTask of bundle.tasks) {
       const isDone = msTask.status === 'completed'
@@ -345,15 +479,32 @@ export async function buildMicrosoftImportPlan(
       }
 
       const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask.id}`)
-      if (existingById.has(taskId) || scheduledTaskIds.has(taskId)) {
+      const legacyTaskId = await legacyCliStableId([
+        LEGACY_CLI_BACKUP_FORMAT,
+        'task',
+        msList.id,
+        msTask.id,
+      ])
+      if (
+        existingById.has(taskId)
+        || existingById.has(legacyTaskId)
+        || scheduledTaskIds.has(taskId)
+      ) {
         listSkippedDuplicates += 1
         skippedTasksCount += 1
         continue
       }
 
+      const taskValue = await mapMicrosoftTaskToValue(msTask, targetListId, options.tzOffsetMinutes)
+      if (utf8Encoder.encode(JSON.stringify(taskValue)).length > SAFE_RECORD_VALUE_BYTES) {
+        listOversizedTasks += 1
+        oversizedTasksCount += 1
+        oversizedTaskTitles.push(taskValue.title)
+        continue
+      }
+
       scheduledTaskIds.add(taskId)
       listNewTasks += 1
-      const taskValue = await mapMicrosoftTaskToValue(msTask, targetListId, options.tzOffsetMinutes)
       tasksToCreate.push({
         id: taskId,
         kind: 'task',
@@ -374,11 +525,15 @@ export async function buildMicrosoftImportPlan(
       title: listTitle,
       isDefaultInbox,
       reusedExistingList,
+      ...(ambiguousTitleMatch
+        ? { ambiguousTitleMatch }
+        : {}),
       totalTasks: bundle.tasks.length,
       activeTasks,
       completedTasks,
       newTasks: listNewTasks,
       skippedDuplicates: listSkippedDuplicates,
+      oversizedTasks: listOversizedTasks,
     })
   }
 
@@ -391,6 +546,9 @@ export async function buildMicrosoftImportPlan(
     newTasksCount: tasksToCreate.length,
     skippedTasksCount,
     filteredCompletedCount,
+    oversizedTasksCount,
+    oversizedTaskTitles,
     listSummaries,
+    resolvedListMappings,
   }
 }

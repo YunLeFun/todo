@@ -25,22 +25,24 @@ export interface MsTodoLinkedResource {
 }
 
 export interface MsTodoTask {
-  id: string
-  title?: string
-  status?: string
-  importance?: string
-  body?: MsTodoBody | string | null
-  dueDateTime?: MsTodoDateTime | null
-  completedDateTime?: MsTodoDateTime | null
-  startDateTime?: MsTodoDateTime | null
-  reminderDateTime?: MsTodoDateTime | null
-  isReminderOn?: boolean
-  categories?: string[]
-  recurrence?: unknown
-  checklistItems?: MsTodoChecklistItem[]
-  linkedResources?: MsTodoLinkedResource[]
-  createdDateTime?: string
-  lastModifiedDateTime?: string
+  'id': string
+  'title'?: string
+  'status'?: string
+  'importance'?: string
+  'body'?: MsTodoBody | string | null
+  'dueDateTime'?: MsTodoDateTime | null
+  'completedDateTime'?: MsTodoDateTime | null
+  'startDateTime'?: MsTodoDateTime | null
+  'reminderDateTime'?: MsTodoDateTime | null
+  'isReminderOn'?: boolean
+  'categories'?: string[]
+  'recurrence'?: unknown
+  'checklistItems'?: MsTodoChecklistItem[]
+  'checklistItems@odata.nextLink'?: string
+  'linkedResources'?: MsTodoLinkedResource[]
+  'linkedResources@odata.nextLink'?: string
+  'createdDateTime'?: string
+  'lastModifiedDateTime'?: string
 }
 
 export interface MsTodoTaskList {
@@ -89,11 +91,13 @@ export interface MsImportListSummary {
   title: string
   isDefaultInbox: boolean
   reusedExistingList: boolean
+  ambiguousTitleMatch?: boolean
   totalTasks: number
   activeTasks: number
   completedTasks: number
   newTasks: number
   skippedDuplicates: number
+  oversizedTasks: number
 }
 
 export type MsImportRecordInput
@@ -106,5 +110,7 @@ export interface MsImportPlan {
   newTasksCount: number
   skippedTasksCount: number
   filteredCompletedCount: number
+  oversizedTasksCount: number
+  oversizedTaskTitles: string[]
   listSummaries: MsImportListSummary[]
 }

@@ -6,9 +6,14 @@ export {
 export {
   buildMicrosoftImportPlan,
   type BuildMicrosoftImportPlanOptions,
+  type BuiltMicrosoftImportPlan,
+  LEGACY_CLI_BACKUP_FORMAT,
+  legacyCliStableId,
+  loadPersistedListMapping,
   mapMicrosoftTaskToValue,
   MS_TODO_UUID_NAMESPACE,
   normalizeMicrosoftDueDate,
+  savePersistedListMapping,
   uuidv5,
 } from './mapper'
 export {

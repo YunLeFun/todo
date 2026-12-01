@@ -1,13 +1,18 @@
 <script setup lang="ts">
-import type { MsFetchedWorkspace, MsImportFetchProgress, MsImportPlan } from './types'
-import type { ImportCommitResult } from '@/features/todos/store'
-import { computed, onMounted, ref, shallowRef, watch } from 'vue'
+import type { BuiltMicrosoftImportPlan } from './mapper'
+import type { MsFetchedWorkspace, MsImportFetchProgress } from './types'
+import type { ImportCommitResult, SyncOutcome } from '@/features/todos/store'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getMicrosoftImportConfig } from '@/config/env'
 import { useAuth } from '@/features/auth'
-import { useTodoStore } from '@/features/todos/store'
+import { GUEST_PARTITION, useTodoStore } from '@/features/todos/store'
 import { fetchMicrosoftTodoWorkspace } from './graph-client'
-import { buildMicrosoftImportPlan } from './mapper'
+import {
+  buildMicrosoftImportPlan,
+  loadPersistedListMapping,
+  savePersistedListMapping,
+} from './mapper'
 import {
   consumePendingMsImportFlow,
   exchangeMicrosoftCode,
@@ -19,7 +24,7 @@ type WizardPhase = 'loading' | 'preview' | 'importing' | 'done' | 'error'
 
 const router = useRouter()
 const store = useTodoStore()
-const { uid, isAuthenticated } = useAuth()
+const { uid, isAuthenticated, needsReauth } = useAuth()
 const config = getMicrosoftImportConfig()
 
 const phase = ref<WizardPhase>('loading')
@@ -33,14 +38,50 @@ const fetchProgress = ref<MsImportFetchProgress>({
   totalDetails: 0,
 })
 
+const expectedTargetUid = ref<string | null>(null)
 const workspace = shallowRef<MsFetchedWorkspace | null>(null)
 const selectedListIds = ref<Set<string>>(new Set())
 const includeCompleted = ref(true)
-const plan = shallowRef<MsImportPlan | null>(null)
+const plan = shallowRef<BuiltMicrosoftImportPlan | null>(null)
 const planToken = ref(0)
+const confirming = ref(false)
 
 const importProgress = ref({ done: 0, total: 0 })
 const commitResult = ref<ImportCommitResult | null>(null)
+const syncOutcome = ref<SyncOutcome | null>(null)
+const syncingCloud = ref(false)
+const rejectedCount = ref(0)
+const syncErrorMessages = ref<string[]>([])
+
+let fetchController: AbortController | null = null
+
+function getCurrentPartitionUid(): string {
+  return uid.value || GUEST_PARTITION
+}
+
+function isTargetAccountMatched(targetUid: string | null): boolean {
+  if (!targetUid)
+    return false
+  return getCurrentPartitionUid() === targetUid
+}
+
+watch(uid, () => {
+  const targetUid = expectedTargetUid.value
+  if (!targetUid)
+    return
+  if (phase.value === 'loading' || phase.value === 'preview' || phase.value === 'importing') {
+    if (!isTargetAccountMatched(targetUid)) {
+      fetchController?.abort()
+      errorMessage.value = '检测到云乐坊账号登录状态已变更，为避免串号已中止本次导入，请重新发起。'
+      phase.value = 'error'
+    }
+  }
+})
+
+onBeforeUnmount(() => {
+  fetchController?.abort()
+  fetchController = null
+})
 
 const loadingProgressText = computed(() => {
   const p = fetchProgress.value
@@ -59,14 +100,25 @@ const importProgressPercent = computed(() => {
 
 const selectedListCount = computed(() => selectedListIds.value.size)
 
+const destinationSummary = computed(() => {
+  const target = expectedTargetUid.value
+  if (!target || target === GUEST_PARTITION)
+    return '本地离线模式（本机浏览器）'
+  if (needsReauth.value)
+    return `云乐坊账号 ${target}（授权已过期，将先入本地队列）`
+  return `云乐坊账号 ${target}`
+})
+
 async function recomputePlan() {
   const currentWorkspace = workspace.value
+  const targetUid = expectedTargetUid.value ?? store.activeUid
   if (!currentWorkspace)
     return
   const token = ++planToken.value
   const nextPlan = await buildMicrosoftImportPlan(currentWorkspace, store.getAllRecords(), {
     selectedListIds: selectedListIds.value,
     includeCompleted: includeCompleted.value,
+    listIdMapping: loadPersistedListMapping(targetUid),
   })
   if (token === planToken.value)
     plan.value = nextPlan
@@ -98,43 +150,94 @@ function toggleSelectAllLists() {
 
 async function handleConfirmImport() {
   const currentWorkspace = workspace.value
-  if (!currentWorkspace || phase.value !== 'preview')
+  const targetUid = expectedTargetUid.value
+  if (confirming.value || !currentWorkspace || !targetUid || phase.value !== 'preview')
     return
 
-  const latestPlan = await buildMicrosoftImportPlan(currentWorkspace, store.getAllRecords(), {
-    selectedListIds: selectedListIds.value,
-    includeCompleted: includeCompleted.value,
-  })
-  plan.value = latestPlan
-  if (!latestPlan.items.length)
+  if (!isTargetAccountMatched(targetUid) || store.activeUid !== targetUid) {
+    errorMessage.value = '当前云乐坊账号与发起导入时的目标账号不一致，已中止导入。'
+    phase.value = 'error'
     return
+  }
 
-  phase.value = 'importing'
-  importProgress.value = { done: 0, total: latestPlan.items.length }
-
+  confirming.value = true
   try {
-    const result = await store.importRecords(latestPlan.items, (done, total) => {
-      importProgress.value = { done, total }
+    const latestPlan = await buildMicrosoftImportPlan(currentWorkspace, store.getAllRecords(), {
+      selectedListIds: selectedListIds.value,
+      includeCompleted: includeCompleted.value,
+      listIdMapping: loadPersistedListMapping(targetUid),
+    })
+    plan.value = latestPlan
+    if (!latestPlan.items.length)
+      return
+
+    phase.value = 'importing'
+    importProgress.value = { done: 0, total: latestPlan.items.length }
+    rejectedCount.value = 0
+    syncOutcome.value = null
+    syncErrorMessages.value = []
+
+    const result = await store.importRecords(latestPlan.items, {
+      expectedUid: targetUid,
+      onProgress: (done, total) => {
+        importProgress.value = { done, total }
+      },
     })
     commitResult.value = result
+
+    if (result.importedLists > 0 || result.importedTasks > 0)
+      savePersistedListMapping(targetUid, latestPlan.resolvedListMappings)
+
     if (result.aborted) {
-      errorMessage.value = '导入过程中检测到账号分区切换，已中止本次导入。'
+      const savedTotal = result.importedLists + result.importedTasks
+      if (result.error) {
+        errorMessage.value = savedTotal > 0
+          ? `${result.error}（此前已有 ${savedTotal} 条记录写入目标分区，重新发起将继续导入剩余记录）`
+          : result.error
+      }
+      else {
+        errorMessage.value = savedTotal > 0
+          ? `导入过程中检测到账号切换，已中止。此前已有 ${savedTotal} 条记录写入目标分区，未写入的数据可重新发起继续导入。`
+          : '导入过程中检测到账号切换，已中止本次导入。'
+      }
       phase.value = 'error'
       return
     }
+
     phase.value = 'done'
+
+    if (result.syncPromise) {
+      syncingCloud.value = true
+      try {
+        const outcome = await result.syncPromise
+        syncOutcome.value = outcome
+        const currentIds = new Set(store.getAllRecords().filter(r => r.deletedAt === null).map(r => r.id))
+        const outcomeRejected = result.importedIds.filter((id) => {
+          const status = store.lastSyncOutcomes.get(id)
+          return status === 'rejected' || status === 'conflict' || !currentIds.has(id)
+        }).length
+        rejectedCount.value = outcomeRejected
+        syncErrorMessages.value = store.lastSyncNotices.map(item => item.message)
+      }
+      finally {
+        syncingCloud.value = false
+      }
+    }
   }
   catch (error) {
     errorMessage.value = error instanceof Error
       ? error.message
-      : '写入本地待办失败，请稍后重试。'
+      : '写入本地待办失败，请稍后重试（已写入部分已保留，可重新发起继续）。'
     phase.value = 'error'
+  }
+  finally {
+    confirming.value = false
   }
 }
 
 async function handleRetryAuth() {
   try {
-    await startMicrosoftImportAuth(config, store.activeUid)
+    await startMicrosoftImportAuth(config, getCurrentPartitionUid())
   }
   catch (error) {
     errorMessage.value = error instanceof Error
@@ -168,10 +271,25 @@ onMounted(async () => {
     if (!pendingFlow)
       throw new Error('微软导入授权会话已过期或与当前页面不匹配，请重新发起导入。')
 
+    if (!isTargetAccountMatched(pendingFlow.targetUid)) {
+      throw new Error('当前云乐坊账号与发起授权时不一致，已取消导入以防止数据写入错误账号。')
+    }
+    expectedTargetUid.value = pendingFlow.targetUid
+
     const preparePartition = (async () => {
-      await store.switchPartition(uid.value)
-      if (isAuthenticated.value && navigator.onLine)
-        await store.syncNow()
+      await store.switchPartition(pendingFlow.targetUid)
+      if (pendingFlow.targetUid !== GUEST_PARTITION) {
+        if (!isAuthenticated.value || uid.value !== pendingFlow.targetUid) {
+          throw new Error('云乐坊账号登录授权已过期或不可用，请先完成云乐坊账号登录后再导入，以避免与云端历史记录重复。')
+        }
+        if (!navigator.onLine) {
+          throw new Error('当前处于离线状态，无法拉取云端最新数据以完成去重校验，请恢复网络后重试。')
+        }
+        const initialSync = await store.syncNow()
+        if (initialSync !== 'synced') {
+          throw new Error('无法同步云乐坊云端最新数据以完成去重校验，为避免重复导入已暂停，请稍后重试。')
+        }
+      }
     })()
 
     loadingStep.value = '正在向微软换取临时只读凭证…'
@@ -181,9 +299,14 @@ onMounted(async () => {
       codeVerifier: pendingFlow.codeVerifier,
     })
 
+    if (!isTargetAccountMatched(pendingFlow.targetUid))
+      throw new Error('检测到云乐坊账号状态已变更，已中止本次导入。')
+
     loadingStep.value = '正在读取微软 To Do 清单与任务…'
+    fetchController = new AbortController()
     const fetched = await fetchMicrosoftTodoWorkspace(tokenRes.access_token, {
       graphOrigin: config.graphOrigin,
+      signal: fetchController.signal,
       onProgress: (progress) => {
         fetchProgress.value = progress
       },
@@ -191,16 +314,24 @@ onMounted(async () => {
 
     await preparePartition
 
+    if (!isTargetAccountMatched(pendingFlow.targetUid) || store.activeUid !== pendingFlow.targetUid)
+      throw new Error('检测到云乐坊账号状态已变更，已中止本次导入。')
+
     workspace.value = fetched
     selectedListIds.value = new Set(fetched.lists.map(bundle => bundle.list.id))
     await recomputePlan()
     phase.value = 'preview'
   }
   catch (error) {
+    if (error instanceof Error && error.name === 'AbortError' && errorMessage.value)
+      return
     errorMessage.value = error instanceof Error
       ? error.message
       : '读取微软 To Do 数据失败，请稍后重试。'
     phase.value = 'error'
+  }
+  finally {
+    fetchController = null
   }
 })
 </script>
@@ -228,7 +359,7 @@ onMounted(async () => {
               正在写入待办…
             </template>
             <template v-else-if="phase === 'done'">
-              微软 To Do 迁移完成
+              微软 To Do 迁移已处理
             </template>
             <template v-else>
               未能完成微软 To Do 导入
@@ -239,13 +370,13 @@ onMounted(async () => {
               {{ loadingProgressText }}
             </template>
             <template v-else-if="phase === 'preview'">
-              请确认要迁移的清单与选项，已有记录将自动跳过
+              目标空间：{{ destinationSummary }}
             </template>
             <template v-else-if="phase === 'importing'">
               正在写入本地数据库（{{ importProgress.done }}/{{ importProgress.total }}），请勿关闭页面
             </template>
             <template v-else-if="phase === 'done'">
-              {{ isAuthenticated && uid ? '已写入本地并触发云端同步' : '已保存到本机浏览器离线空间' }}
+              目标空间：{{ destinationSummary }}
             </template>
             <template v-else>
               你可以重新发起微软授权或直接返回待办工作台
@@ -329,7 +460,7 @@ onMounted(async () => {
                 @change="toggleListSelection(item.msListId)"
               >
               <div class="flex-1 min-w-0">
-                <div class="flex gap-1.5 items-center">
+                <div class="flex flex-wrap gap-1.5 items-center">
                   <span class="text-sm text-fg font-medium truncate">{{ item.title }}</span>
                   <span
                     v-if="item.isDefaultInbox"
@@ -342,6 +473,12 @@ onMounted(async () => {
                     class="rounded-ylf-pill text-[10px] text-fg-muted px-1.5 py-0.5 bg-bg-soft shrink-0"
                   >
                     复用已有清单
+                  </span>
+                  <span
+                    v-if="item.ambiguousTitleMatch"
+                    class="rounded-ylf-pill text-[10px] text-warning-text px-1.5 py-0.5 bg-warning-soft shrink-0"
+                  >
+                    存在同名清单，已选首条
                   </span>
                 </div>
                 <p class="text-[11px] text-fg-muted mt-0.5 tabular-nums">
@@ -361,17 +498,31 @@ onMounted(async () => {
             </p>
           </div>
 
+          <div
+            v-if="plan.oversizedTasksCount > 0"
+            class="rounded-ylf-sm text-xs text-warning-text p-3 border border-warning/35 bg-warning-soft/60 space-y-1"
+          >
+            <p class="font-medium flex gap-1.5 items-center">
+              <span class="i-lucide-alert-triangle text-sm shrink-0" />
+              <span>有 {{ plan.oversizedTasksCount }} 条待办元数据体积超过云端单条 64KB 限制，已自动排除：</span>
+            </p>
+            <p class="text-fg-muted truncate">
+              {{ plan.oversizedTaskTitles.slice(0, 3).join('、') }}{{ plan.oversizedTaskTitles.length > 3 ? ' 等' : '' }}
+            </p>
+          </div>
+
           <div class="pt-1 flex gap-2.5 items-center justify-end">
             <button
               type="button"
-              class="rounded-ylf-sm text-sm text-fg-muted font-medium px-4 py-2 border border-border bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft"
+              :disabled="confirming"
+              class="rounded-ylf-sm text-sm text-fg-muted font-medium px-4 py-2 border border-border bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-45"
               @click="router.replace('/')"
             >
               取消并返回
             </button>
             <button
               type="button"
-              :disabled="!plan.items.length"
+              :disabled="!plan.items.length || confirming"
               class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2 bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
               @click="handleConfirmImport"
             >
@@ -399,23 +550,54 @@ onMounted(async () => {
 
       <template v-else-if="phase === 'done' && commitResult">
         <div class="space-y-4">
-          <div class="rounded-ylf text-sm p-4 border border-border bg-bg/60 space-y-2">
+          <div class="rounded-ylf text-sm p-4 border border-border bg-bg/60 space-y-2.5">
             <p class="text-fg">
-              本次成功导入 <strong class="font-semibold">{{ commitResult.importedLists }}</strong> 个清单与
+              本地已保存 <strong class="font-semibold">{{ commitResult.importedLists }}</strong> 个清单与
               <strong class="text-brand font-semibold">{{ commitResult.importedTasks }}</strong> 条待办。
             </p>
             <p v-if="commitResult.skipped > 0" class="text-xs text-fg-muted">
               另有 {{ commitResult.skipped }} 条已存在的记录被自动跳过。
             </p>
-            <p v-if="isAuthenticated && uid" class="text-xs text-fg-muted flex gap-1.5 items-center">
-              <span
-                class="text-sm shrink-0"
-                :class="store.syncing ? 'i-lucide-refresh-cw animate-spin text-brand' : store.pendingCount > 0 ? 'i-lucide-clock text-warning-text' : 'i-lucide-cloud text-accent-green-text'"
-              />
-              <span v-if="store.syncing">正在同步到云乐坊云端（剩余 {{ store.pendingCount }} 条）…</span>
-              <span v-else-if="store.pendingCount > 0">待同步 {{ store.pendingCount }} 条变更，工作台将继续在后台完成同步。</span>
-              <span v-else>已全部同步到云乐坊云端。</span>
-            </p>
+
+            <template v-if="expectedTargetUid && expectedTargetUid !== GUEST_PARTITION">
+              <p v-if="syncingCloud || store.syncing" class="text-xs text-fg-muted flex gap-1.5 items-center">
+                <span class="i-lucide-refresh-cw text-sm text-brand shrink-0 animate-spin" />
+                <span>正在上传到云乐坊云端（待发送 {{ store.pendingCount }} 条）…</span>
+              </p>
+
+              <div
+                v-else-if="rejectedCount > 0 || syncOutcome === 'error' || syncOutcome === 'conflict'"
+                class="rounded-ylf-sm text-xs text-danger-text p-3 border border-danger/25 bg-danger-soft space-y-1"
+              >
+                <p class="font-medium flex gap-1.5 items-center">
+                  <span class="i-lucide-alert-triangle text-sm shrink-0" />
+                  <span v-if="rejectedCount > 0">
+                    其中 {{ rejectedCount }} 条记录未通过云端校验并已被移除（本地保留 {{ Math.max(0, commitResult.importedIds.length - rejectedCount) }} 条）。
+                  </span>
+                  <span v-else>
+                    部分更改在同步到云端时遇到问题，本地待发送 {{ store.pendingCount }} 条。
+                  </span>
+                </p>
+                <p v-for="(msg, idx) in syncErrorMessages" :key="idx" class="opacity-90">
+                  · {{ msg }}
+                </p>
+              </div>
+
+              <p v-else-if="syncOutcome === 'reauth_required' || needsReauth" class="text-xs text-warning-text flex gap-1.5 items-center">
+                <span class="i-lucide-key-round text-sm shrink-0" />
+                <span>云乐坊登录授权已过期，待上传 {{ store.pendingCount }} 条更改已保存在本地，重新登录后自动同步。</span>
+              </p>
+
+              <p v-else-if="syncOutcome === 'offline' || store.pendingCount > 0" class="text-xs text-fg-muted flex gap-1.5 items-center">
+                <span class="i-lucide-clock text-sm text-warning-text shrink-0" />
+                <span>当前待上传 {{ store.pendingCount }} 条变更，恢复连接后将在工作台自动同步。</span>
+              </p>
+
+              <p v-else-if="syncOutcome === 'synced'" class="text-xs text-accent-green-text flex gap-1.5 items-center">
+                <span class="i-lucide-cloud text-sm shrink-0" />
+                <span>云端已确认同步完成（共确认 {{ commitResult.importedIds.length }} 条记录）。</span>
+              </p>
+            </template>
           </div>
 
           <div class="flex justify-end">

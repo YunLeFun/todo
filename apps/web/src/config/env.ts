@@ -40,7 +40,7 @@ export interface MicrosoftImportConfig {
  * Resolve Microsoft Entra ID SPA OAuth2 configuration for one-click Microsoft To Do import.
  */
 export function getMicrosoftImportConfig(): MicrosoftImportConfig {
-  const clientId = (import.meta.env.VITE_MS_TODO_CLIENT_ID || DEFAULT_MS_TODO_CLIENT_ID).trim()
+  const clientId = (import.meta.env.VITE_MS_TODO_CLIENT_ID || DEFAULT_MS_TODO_CLIENT_ID).trim() || DEFAULT_MS_TODO_CLIENT_ID
   const tenant = (import.meta.env.VITE_MS_TODO_TENANT || DEFAULT_MS_TODO_TENANT).trim() || DEFAULT_MS_TODO_TENANT
 
   return {
