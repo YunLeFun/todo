@@ -1,0 +1,301 @@
+import type { TodoApiClient } from './api-client'
+import type { TodoStorage } from './storage'
+import type {
+  MutationSuccessResponse,
+  PartitionMeta,
+  QueuedMutation,
+  SyncNotice,
+  TodoExportSnapshot,
+  TodoListValue,
+  TodoRecord,
+  TodoRecordKind,
+  TodoTaskValue,
+} from './types'
+import { OAuthTokenError, ReauthRequiredError } from '@/features/auth'
+import { TodoApiError } from './api-client'
+
+export interface EnqueueMutationInput {
+  id: string
+  kind: TodoRecordKind
+  expectedVersion: number
+  value: TodoListValue | TodoTaskValue | null
+}
+
+export interface SyncRunResult {
+  pulledCount: number
+  flushedCount: number
+  notices: SyncNotice[]
+  meta: PartitionMeta
+}
+
+export interface SyncEngine {
+  loadPartition: (uid: string) => Promise<{
+    records: TodoRecord[]
+    mutations: QueuedMutation[]
+    meta: PartitionMeta
+  }>
+  enqueueMutation: (uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }) => Promise<{
+    record: TodoRecord
+    mutation: QueuedMutation
+  }>
+  syncPartition: (uid: string, expectedSessionId?: string) => Promise<SyncRunResult>
+  exportSnapshot: (uid: string, remote: boolean, expectedSessionId?: string) => Promise<TodoExportSnapshot>
+}
+
+function cloneJson<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
+function isRetriableError(error: unknown): boolean {
+  if (error instanceof TodoApiError || error instanceof OAuthTokenError)
+    return error.status === 503 || error.status === 429 || error.status >= 500
+  return error instanceof TypeError || (error instanceof Error && error.name === 'AbortError')
+}
+
+function isPermanentMutationRejection(error: unknown): error is TodoApiError {
+  return error instanceof TodoApiError && [400, 404, 413, 422].includes(error.status)
+}
+
+/**
+ * Create an offline-first sync engine operating strictly inside a per-UID partition.
+ */
+export function createSyncEngine(deps: {
+  storage: TodoStorage
+  apiClient: TodoApiClient
+}): SyncEngine {
+  const { storage, apiClient } = deps
+  const activeSyncs = new Map<string, Promise<SyncRunResult>>()
+
+  async function loadPartition(uid: string) {
+    const [records, mutations, meta] = await Promise.all([
+      storage.listRecords(uid),
+      storage.listMutations(uid),
+      storage.getMeta(uid),
+    ])
+    return { records, mutations, meta }
+  }
+
+  async function enqueueMutation(uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }) {
+    const now = Date.now()
+    const nowIso = new Date(now).toISOString()
+    const recordId = input.id.toLowerCase()
+    const mutation: QueuedMutation = {
+      uid,
+      mutationId: crypto.randomUUID(),
+      id: recordId,
+      kind: input.kind,
+      version: input.expectedVersion,
+      value: input.value
+        ? cloneJson(input.value)
+        : null,
+      createdAt: now,
+      attempts: 0,
+    }
+
+    if (!options?.localOnly) {
+      // Persist the mutation before updating optimistic UI state so offline reloads never lose writes.
+      await storage.putMutation(mutation)
+    }
+
+    const optimisticRecord: TodoRecord = {
+      id: recordId,
+      kind: mutation.kind,
+      version: options?.localOnly
+        ? input.expectedVersion + 1
+        : input.expectedVersion,
+      value: mutation.value,
+      updatedAt: nowIso,
+      deletedAt: mutation.value === null
+        ? nowIso
+        : null,
+    }
+    await storage.putRecords(uid, [optimisticRecord])
+    return { record: optimisticRecord, mutation }
+  }
+
+  async function pullAll(
+    uid: string,
+    expectedSessionId?: string,
+    skipPendingIds?: Set<string>,
+  ): Promise<{ pulledCount: number, meta: PartitionMeta }> {
+    let meta = await storage.getMeta(uid)
+    let pulledCount = 0
+
+    while (true) {
+      const page = await apiClient.sync(meta.cursor, 100, uid, expectedSessionId)
+      const filtered = skipPendingIds?.size
+        ? page.records.filter(record => !skipPendingIds.has(record.id))
+        : page.records
+      if (filtered.length) {
+        await storage.putRecords(uid, filtered)
+        pulledCount += filtered.length
+      }
+      meta = {
+        uid,
+        cursor: page.cursor,
+        lastSyncedAt: Date.now(),
+      }
+      await storage.putMeta(meta)
+      if (!page.hasMore)
+        break
+    }
+
+    return { pulledCount, meta }
+  }
+
+  async function flushQueue(
+    uid: string,
+    expectedSessionId?: string,
+  ): Promise<{ flushedCount: number, notices: SyncNotice[], needsReconcile: boolean }> {
+    const notices: SyncNotice[] = []
+    let flushedCount = 0
+    let needsReconcile = false
+
+    while (true) {
+      const queue = await storage.listMutations(uid)
+      if (!queue.length)
+        break
+
+      const mutation = queue[0]
+      let result: MutationSuccessResponse | null = null
+      try {
+        result = await apiClient.applyMutation(mutation, uid, expectedSessionId)
+      }
+      catch (error) {
+        if (error instanceof ReauthRequiredError)
+          throw error
+
+        if (isRetriableError(error)) {
+          mutation.attempts += 1
+          mutation.lastError = error instanceof Error
+            ? error.message
+            : '网络不可用'
+          await storage.putMutation(mutation)
+          throw error
+        }
+
+        if (error instanceof TodoApiError && (error.status === 401 || error.status === 403))
+          throw error
+
+        if (error instanceof TodoApiError && error.status === 409) {
+          if (error.code === 'version_conflict') {
+            await storage.resolveDroppedMutation(uid, mutation.mutationId, error.record
+              ? { upsertRecord: error.record }
+              : { deleteRecordId: mutation.id })
+            notices.push({
+              id: crypto.randomUUID(),
+              kind: 'conflict',
+              message: '检测到多端并发修改冲突，已按云端最新版本合并。',
+            })
+          }
+          else {
+            await storage.resolveDroppedMutation(uid, mutation.mutationId, {
+              deleteRecordId: mutation.version === 0
+                ? mutation.id
+                : undefined,
+              resetCursor: mutation.version > 0 || error.code === 'list_not_empty' || error.code === 'list_not_found',
+            })
+            needsReconcile = true
+            notices.push({
+              id: crypto.randomUUID(),
+              kind: 'conflict',
+              message: error.code === 'list_not_empty'
+                ? '清单中仍有未完成的云端待办，已恢复该清单并同步最新状态。'
+                : error.code === 'list_not_found'
+                  ? '目标清单已在其他设备删除，已同步最新清单状态。'
+                  : `操作冲突（${error.code}），已跳过该待发送变更。`,
+            })
+          }
+          continue
+        }
+
+        if (isPermanentMutationRejection(error)) {
+          await storage.resolveDroppedMutation(uid, mutation.mutationId, {
+            deleteRecordId: mutation.version === 0
+              ? mutation.id
+              : undefined,
+            resetCursor: mutation.version > 0,
+          })
+          if (mutation.version > 0)
+            needsReconcile = true
+          notices.push({
+            id: crypto.randomUUID(),
+            kind: 'error',
+            message: error.message || '提交待办变更失败',
+          })
+          continue
+        }
+
+        throw error
+      }
+
+      // Confirm outside the API catch so a local storage failure (e.g. QuotaExceededError) preserves the mutationId.
+      await storage.confirmMutation(uid, mutation.mutationId, result.record)
+      flushedCount++
+    }
+
+    return { flushedCount, notices, needsReconcile }
+  }
+
+  async function syncPartition(uid: string, expectedSessionId?: string): Promise<SyncRunResult> {
+    const key = `${uid}:${expectedSessionId ?? ''}`
+    const existing = activeSyncs.get(key)
+    if (existing)
+      return existing
+
+    const run = (async (): Promise<SyncRunResult> => {
+      const pendingBefore = await storage.listMutations(uid)
+      const pendingIds = new Set(pendingBefore.map(m => m.id))
+      const initialPull = await pullAll(uid, expectedSessionId, pendingIds)
+      const flushed = await flushQueue(uid, expectedSessionId)
+
+      let afterPull = initialPull
+      if (flushed.flushedCount > 0 || flushed.notices.length > 0 || flushed.needsReconcile) {
+        const remaining = await storage.listMutations(uid)
+        const remainingIds = new Set(remaining.map(m => m.id))
+        afterPull = await pullAll(uid, expectedSessionId, remainingIds)
+      }
+
+      return {
+        pulledCount: initialPull.pulledCount + (afterPull === initialPull
+          ? 0
+          : afterPull.pulledCount),
+        flushedCount: flushed.flushedCount,
+        notices: flushed.notices,
+        meta: afterPull.meta,
+      }
+    })()
+
+    activeSyncs.set(key, run)
+    try {
+      return await run
+    }
+    finally {
+      if (activeSyncs.get(key) === run)
+        activeSyncs.delete(key)
+    }
+  }
+
+  async function exportSnapshot(uid: string, remote: boolean, expectedSessionId?: string): Promise<TodoExportSnapshot> {
+    if (remote)
+      return apiClient.exportSnapshot(uid, expectedSessionId)
+
+    const records = (await storage.listRecords(uid))
+      .filter(record => record.deletedAt === null && record.value !== null)
+      .sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id))
+
+    return {
+      format: 'yunlefun/todo-backup',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      records,
+    }
+  }
+
+  return {
+    loadPartition,
+    enqueueMutation,
+    syncPartition,
+    exportSnapshot,
+  }
+}

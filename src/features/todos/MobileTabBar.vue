@@ -1,0 +1,62 @@
+<script setup lang="ts">
+import type { SmartViewKey } from './store'
+import { useTodoStore } from './store'
+
+const emit = defineEmits<{
+  openLists: []
+}>()
+
+const store = useTodoStore()
+
+const tabs: Array<{ key: SmartViewKey, label: string, icon: string }> = [
+  { key: 'inbox', label: '收件箱', icon: 'i-lucide-inbox' },
+  { key: 'important', label: '重要', icon: 'i-lucide-star' },
+  { key: 'planned', label: '计划中', icon: 'i-lucide-calendar-days' },
+]
+
+function selectTab(key: SmartViewKey) {
+  store.activeNav = { type: 'smart', key }
+  store.selectedTaskId = null
+}
+</script>
+
+<template>
+  <nav
+    aria-label="移动端快捷导航"
+    class="safe-bottom px-2 pt-1.5 border-t border-border flex items-center inset-x-0 bottom-0 justify-around fixed ylf-glass z-ylf-sticky md:hidden"
+  >
+    <button
+      v-for="tab in tabs"
+      :key="tab.key"
+      type="button"
+      class="rounded-ylf-sm text-[11px] px-2.5 py-1 flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center relative"
+      :class="store.activeNav.type === 'smart' && store.activeNav.key === tab.key
+        ? 'text-brand font-semibold'
+        : 'text-fg-muted hover:text-fg'"
+      @click="selectTab(tab.key)"
+    >
+      <span class="relative">
+        <span class="text-lg" :class="tab.icon" />
+        <span
+          v-if="store.smartCounts[tab.key] > 0"
+          class="rounded-ylf-pill text-[10px] text-fg-onAccent leading-14px px-1 text-center bg-brand min-w-16px absolute tabular-nums -right-3 -top-1"
+        >
+          {{ store.smartCounts[tab.key] > 99 ? '99+' : store.smartCounts[tab.key] }}
+        </span>
+      </span>
+      <span>{{ tab.label }}</span>
+    </button>
+
+    <button
+      type="button"
+      class="rounded-ylf-sm text-[11px] px-2.5 py-1 flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center"
+      :class="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'all' || store.activeNav.key === 'completed'))
+        ? 'text-brand font-semibold'
+        : 'text-fg-muted hover:text-fg'"
+      @click="emit('openLists')"
+    >
+      <span class="i-lucide-layout-list text-lg" />
+      <span>清单</span>
+    </button>
+  </nav>
+</template>

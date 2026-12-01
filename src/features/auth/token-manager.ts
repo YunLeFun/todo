@@ -1,0 +1,355 @@
+import type { AuthConfig, AuthSnapshot, OAuthTokenResponse, PersistedAuthSession } from './types'
+import { OAuthTokenError, refreshAccessToken } from './oauth-client'
+
+const SESSION_KEY = 'yunlefun.todo.session.v1'
+const CHANNEL_NAME = 'yunlefun-todo-auth'
+const LOCK_NAME = 'yunlefun-todo-refresh'
+const TOKEN_SKEW_MS = 15_000
+
+export class ReauthRequiredError extends Error {
+  constructor(message = '需要重新授权云乐坊账号') {
+    super(message)
+    this.name = 'ReauthRequiredError'
+  }
+}
+
+export interface TokenManagerOptions {
+  config: AuthConfig
+  storage?: Storage
+  locks?: Pick<LockManager, 'request'> | null
+  createChannel?: (name: string) => BroadcastChannel
+  fetchImpl?: typeof fetch
+  now?: () => number
+}
+
+interface MemoryAccessToken {
+  token: string
+  expiresAt: number
+  uid: string
+  sessionId: string
+}
+
+type AuthBroadcastMessage
+  = | { type: 'session-updated', uid: string, sessionId: string }
+    | { type: 'reauth-required', uid: string, sessionId: string }
+    | { type: 'session-cleared' }
+
+export interface GetAccessTokenOptions {
+  forceRefresh?: boolean
+  expectedUid?: string
+  expectedSessionId?: string
+}
+
+export interface TokenManager {
+  getSnapshot: () => AuthSnapshot
+  getAccessToken: (options?: GetAccessTokenOptions) => Promise<string>
+  setSession: (uid: string, tokenResponse: OAuthTokenResponse) => void
+  markReauthRequired: (uid?: string, expectedSessionId?: string) => void
+  clearSession: () => void
+  subscribe: (listener: (snapshot: AuthSnapshot) => void) => () => void
+  dispose: () => void
+}
+
+/**
+ * Manage short-lived in-memory access tokens and multi-tab serialized refresh token rotation.
+ */
+export function createTokenManager(options: TokenManagerOptions): TokenManager {
+  const storage = options.storage ?? (typeof window !== 'undefined'
+    ? window.localStorage
+    : undefined)
+  const locks = options.locks === undefined
+    ? (typeof navigator !== 'undefined' && navigator.locks
+        ? navigator.locks
+        : null)
+    : options.locks
+  const fetchImpl = options.fetchImpl ?? fetch
+  const now = options.now ?? (() => Date.now())
+
+  let memoryToken: MemoryAccessToken | null = null
+  let inProcessMutex: Promise<void> = Promise.resolve()
+  const listeners = new Set<(snapshot: AuthSnapshot) => void>()
+
+  let channel: BroadcastChannel | null = null
+  if (options.createChannel) {
+    channel = options.createChannel(CHANNEL_NAME)
+  }
+  else if (typeof BroadcastChannel !== 'undefined') {
+    channel = new BroadcastChannel(CHANNEL_NAME)
+  }
+
+  function readPersisted(): PersistedAuthSession | null {
+    if (!storage)
+      return null
+    const raw = storage.getItem(SESSION_KEY)
+    if (!raw)
+      return null
+    try {
+      const parsed = JSON.parse(raw) as Partial<PersistedAuthSession>
+      if (typeof parsed.uid !== 'string' || !parsed.uid || typeof parsed.refreshToken !== 'string')
+        return null
+      return {
+        uid: parsed.uid,
+        sessionId: typeof parsed.sessionId === 'string' && parsed.sessionId
+          ? parsed.sessionId
+          : 'legacy',
+        refreshToken: parsed.refreshToken,
+        reauthRequired: Boolean(parsed.reauthRequired),
+        updatedAt: typeof parsed.updatedAt === 'number'
+          ? parsed.updatedAt
+          : 0,
+      }
+    }
+    catch {
+      return null
+    }
+  }
+
+  function writePersisted(session: PersistedAuthSession | null): void {
+    if (!storage)
+      return
+    if (!session)
+      storage.removeItem(SESSION_KEY)
+    else
+      storage.setItem(SESSION_KEY, JSON.stringify(session))
+  }
+
+  function getSnapshot(): AuthSnapshot {
+    const persisted = readPersisted()
+    if (!persisted)
+      return { status: 'guest', uid: null, sessionId: null }
+    if (persisted.reauthRequired || !persisted.refreshToken)
+      return { status: 'reauth_required', uid: persisted.uid, sessionId: persisted.sessionId }
+    return { status: 'authenticated', uid: persisted.uid, sessionId: persisted.sessionId }
+  }
+
+  function notify(): void {
+    const snapshot = getSnapshot()
+    for (const listener of listeners)
+      listener(snapshot)
+  }
+
+  function broadcast(message: AuthBroadcastMessage): void {
+    channel?.postMessage(message)
+  }
+
+  const onBroadcast = (event: MessageEvent<AuthBroadcastMessage>) => {
+    const msg = event.data
+    // Same-session refresh token rotation leaves existing stateless JWT access tokens valid;
+    // only drop cached memoryToken when the session identity changes or expires.
+    if (
+      msg?.type === 'session-updated'
+      && memoryToken
+      && memoryToken.uid === msg.uid
+      && memoryToken.sessionId === msg.sessionId
+    ) {
+      notify()
+      return
+    }
+    memoryToken = null
+    notify()
+  }
+
+  if (channel)
+    channel.addEventListener('message', onBroadcast)
+
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== SESSION_KEY)
+      return
+    const persisted = readPersisted()
+    if (
+      !persisted
+      || !memoryToken
+      || persisted.uid !== memoryToken.uid
+      || persisted.sessionId !== memoryToken.sessionId
+      || persisted.reauthRequired
+      || !persisted.refreshToken
+    ) {
+      memoryToken = null
+    }
+    notify()
+  }
+
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function')
+    window.addEventListener('storage', onStorage)
+
+  async function runWithLock<T>(task: () => Promise<T>): Promise<T> {
+    if (locks)
+      return locks.request(LOCK_NAME, task)
+
+    let release!: () => void
+    const prev = inProcessMutex
+    inProcessMutex = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    await prev
+    try {
+      return await task()
+    }
+    finally {
+      release()
+    }
+  }
+
+  function assertExpectedSession(session: PersistedAuthSession | null, opts?: GetAccessTokenOptions): PersistedAuthSession {
+    if (!session)
+      throw new ReauthRequiredError('尚未登录云乐坊账号')
+    if (opts?.expectedUid && session.uid !== opts.expectedUid)
+      throw new ReauthRequiredError('账号已切换，请使用当前会话重试')
+    if (opts?.expectedSessionId && session.sessionId !== opts.expectedSessionId)
+      throw new ReauthRequiredError('登录会话已变更，请重新同步')
+    if (session.reauthRequired || !session.refreshToken)
+      throw new ReauthRequiredError('登录凭据已失效，请重新授权')
+    return session
+  }
+
+  async function getAccessToken(opts?: GetAccessTokenOptions): Promise<string> {
+    const observed = assertExpectedSession(readPersisted(), opts)
+
+    if (
+      !opts?.forceRefresh
+      && memoryToken
+      && memoryToken.uid === observed.uid
+      && memoryToken.sessionId === observed.sessionId
+      && memoryToken.expiresAt - now() > TOKEN_SKEW_MS
+    ) {
+      return memoryToken.token
+    }
+
+    return runWithLock(async () => {
+      const latest = assertExpectedSession(readPersisted(), opts)
+      if (latest.sessionId !== observed.sessionId) {
+        if (memoryToken?.sessionId === observed.sessionId)
+          memoryToken = null
+        throw new ReauthRequiredError('登录会话已变更，请重新操作')
+      }
+
+      if (
+        !opts?.forceRefresh
+        && memoryToken
+        && memoryToken.uid === latest.uid
+        && memoryToken.sessionId === latest.sessionId
+        && memoryToken.expiresAt - now() > TOKEN_SKEW_MS
+      ) {
+        return memoryToken.token
+      }
+
+      try {
+        const refreshed = await refreshAccessToken(options.config, latest.refreshToken, fetchImpl)
+        const after = readPersisted()
+        if (!after || after.uid !== latest.uid || after.sessionId !== latest.sessionId) {
+          if (memoryToken?.sessionId === latest.sessionId)
+            memoryToken = null
+          throw new ReauthRequiredError('账号状态已变更，请重新登录')
+        }
+        const nextRefreshToken = refreshed.refresh_token || latest.refreshToken
+        writePersisted({
+          uid: latest.uid,
+          sessionId: latest.sessionId,
+          refreshToken: nextRefreshToken,
+          reauthRequired: false,
+          updatedAt: now(),
+        })
+        memoryToken = {
+          token: refreshed.access_token,
+          expiresAt: now() + (refreshed.expires_in ?? 300) * 1000,
+          uid: latest.uid,
+          sessionId: latest.sessionId,
+        }
+        broadcast({ type: 'session-updated', uid: latest.uid, sessionId: latest.sessionId })
+        notify()
+        return refreshed.access_token
+      }
+      catch (error) {
+        if (error instanceof OAuthTokenError && (error.status === 400 || error.status === 401 || error.status === 403)) {
+          const after = readPersisted()
+          if (after && after.uid === latest.uid && after.sessionId === latest.sessionId) {
+            memoryToken = null
+            writePersisted({
+              uid: latest.uid,
+              sessionId: latest.sessionId,
+              refreshToken: '',
+              reauthRequired: true,
+              updatedAt: now(),
+            })
+            broadcast({ type: 'reauth-required', uid: latest.uid, sessionId: latest.sessionId })
+            notify()
+          }
+          throw new ReauthRequiredError(error.message)
+        }
+        throw error
+      }
+    })
+  }
+
+  function setSession(uid: string, tokenResponse: OAuthTokenResponse): void {
+    const sessionId = crypto.randomUUID()
+    const refreshToken = tokenResponse.refresh_token ?? ''
+    memoryToken = {
+      token: tokenResponse.access_token,
+      expiresAt: now() + (tokenResponse.expires_in ?? 300) * 1000,
+      uid,
+      sessionId,
+    }
+    writePersisted({
+      uid,
+      sessionId,
+      refreshToken,
+      reauthRequired: !refreshToken,
+      updatedAt: now(),
+    })
+    broadcast({ type: 'session-updated', uid, sessionId })
+    notify()
+  }
+
+  function markReauthRequired(uid?: string, expectedSessionId?: string): void {
+    const current = readPersisted()
+    if (!current)
+      return
+    if (uid && current.uid !== uid)
+      return
+    if (expectedSessionId && current.sessionId !== expectedSessionId)
+      return
+    memoryToken = null
+    writePersisted({
+      uid: current.uid,
+      sessionId: current.sessionId,
+      refreshToken: '',
+      reauthRequired: true,
+      updatedAt: now(),
+    })
+    broadcast({ type: 'reauth-required', uid: current.uid, sessionId: current.sessionId })
+    notify()
+  }
+
+  function clearSession(): void {
+    memoryToken = null
+    writePersisted(null)
+    broadcast({ type: 'session-cleared' })
+    notify()
+  }
+
+  function subscribe(listener: (snapshot: AuthSnapshot) => void): () => void {
+    listeners.add(listener)
+    return () => {
+      listeners.delete(listener)
+    }
+  }
+
+  function dispose(): void {
+    channel?.removeEventListener('message', onBroadcast)
+    channel?.close()
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function')
+      window.removeEventListener('storage', onStorage)
+    listeners.clear()
+  }
+
+  return {
+    getSnapshot,
+    getAccessToken,
+    setSession,
+    markReauthRequired,
+    clearSession,
+    subscribe,
+    dispose,
+  }
+}

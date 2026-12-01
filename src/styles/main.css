@@ -1,0 +1,49 @@
+@import '@yunlefun/ui/tokens.css';
+
+:root {
+  color-scheme: light;
+}
+
+html.dark {
+  color-scheme: dark;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  background-color: var(--ylf-c-bg);
+  color: var(--ylf-c-text);
+  font-family: var(--ylf-font-ui);
+  -webkit-font-smoothing: antialiased;
+}
+
+.todo-canvas-bg {
+  background-color: var(--ylf-c-bg);
+  background-image: radial-gradient(720px 380px at 82% -10%, color-mix(in srgb, var(--ylf-c-sky) 55%, transparent), transparent 72%);
+}
+
+html.dark .todo-canvas-bg {
+  background-image: radial-gradient(720px 380px at 82% -10%, rgba(96, 165, 250, 0.08), transparent 72%);
+}
+
+.todo-row-virtual {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 58px;
+}
+
+.safe-bottom {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+@media (hover: none) {
+  .touch-visible {
+    opacity: 1 !important;
+  }
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--ylf-c-border-strong) transparent;
+}
