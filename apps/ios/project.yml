@@ -44,7 +44,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 1
+        CURRENT_PROJECT_VERSION: 2
         CODE_SIGN_IDENTITY[sdk=iphoneos*]: Apple Development
   YunleTodoWidgets:
     type: app-extension
@@ -67,7 +67,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: 云待办小组件
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 1
+        CURRENT_PROJECT_VERSION: 2
         CODE_SIGN_IDENTITY[sdk=iphoneos*]: Apple Development
   YunleTodoShare:
     type: app-extension
@@ -90,7 +90,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: 存为云待办
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 1
+        CURRENT_PROJECT_VERSION: 2
         CODE_SIGN_IDENTITY[sdk=iphoneos*]: Apple Development
   YunleTodoTests:
     type: bundle.unit-test
