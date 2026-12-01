@@ -8,10 +8,29 @@ import {
 } from 'unocss'
 
 export default defineConfig({
+  content: {
+    pipeline: {
+      include: [
+        /\.(vue|svelte|[jt]sx|mdx?|astro|elm|php|phtml|html)($|\?)/,
+        'src/features/todos/view-theme.ts',
+      ],
+    },
+  },
   rules: [
     [
       /^z-ylf-(base|sticky|overlay|modal|popover|tooltip|toast)$/,
       ([, name]) => ({ 'z-index': `var(--ylf-z-${name})` }),
+    ],
+    [
+      'font-heading',
+      { 'font-family': 'var(--ylf-font-heading)' },
+    ],
+    [
+      'rounded-r-ylf-pill',
+      {
+        'border-top-right-radius': 'var(--ylf-radius-pill)',
+        'border-bottom-right-radius': 'var(--ylf-radius-pill)',
+      },
     ],
   ],
   presets: [

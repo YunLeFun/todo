@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { TodoStatus } from '@/features/sync'
+import type { TodoChecklistItem, TodoStatus } from '@/features/sync'
 import {
   AlertDialogAction,
   AlertDialogCancel,
@@ -10,8 +10,6 @@ import {
   AlertDialogRoot,
   AlertDialogTitle,
   AlertDialogTrigger,
-  CheckboxIndicator,
-  CheckboxRoot,
   SelectContent,
   SelectItem,
   SelectItemIndicator,
@@ -22,25 +20,55 @@ import {
   SelectValue,
   SelectViewport,
 } from 'reka-ui'
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { useAuth } from '@/features/auth'
 import { extractDueDateInput, extractPlainTextNote, TODO_STATUSES } from '@/features/sync'
+import { addDaysToKey, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
 import { STATUS_LABELS, useTodoStore } from './store'
+import { useToast } from './use-toast'
 
 const INBOX_SENTINEL = '__inbox__'
 
 const store = useTodoStore()
+const { sessionId } = useAuth()
+const { showToast } = useToast()
 const task = computed(() => store.selectedTask)
 
+const titleTextareaRef = ref<HTMLTextAreaElement | null>(null)
 const titleDraft = ref('')
 const noteDraft = ref('')
 const titleDirty = ref(false)
 const noteDirty = ref(false)
 const newStepTitle = ref('')
 const dueDateDraft = ref('')
+const savedIndicator = ref(false)
+let savedTimer: ReturnType<typeof setTimeout> | null = null
+
+function markSaved() {
+  savedIndicator.value = true
+  if (savedTimer !== null)
+    clearTimeout(savedTimer)
+  savedTimer = setTimeout(() => {
+    savedIndicator.value = false
+  }, 1800)
+}
+
+onBeforeUnmount(() => {
+  if (savedTimer !== null)
+    clearTimeout(savedTimer)
+})
+
+function resizeTitleTextarea() {
+  const el = titleTextareaRef.value
+  if (!el)
+    return
+  el.style.height = 'auto'
+  el.style.height = `${el.scrollHeight}px`
+}
 
 watch(
   () => [task.value?.id, task.value?.version, task.value?.updatedAt] as const,
-  ([nextId], prev) => {
+  async ([nextId], prev) => {
     const prevId = prev?.[0]
     const current = task.value
     if (!current)
@@ -54,6 +82,8 @@ watch(
     if (!noteDirty.value)
       noteDraft.value = extractPlainTextNote(current.value.body)
     dueDateDraft.value = extractDueDateInput(current.value)
+    await nextTick()
+    resizeTitleTextarea()
   },
   { immediate: true },
 )
@@ -61,6 +91,28 @@ watch(
 const selectedListValue = computed(() => task.value?.value.listId || INBOX_SENTINEL)
 const isCompleted = computed(() => task.value?.value.status === 'completed')
 const isImportant = computed(() => task.value?.value.importance === 'high')
+
+const todayStr = computed(() => store.todayKey)
+const tomorrowStr = computed(() => addDaysToKey(store.todayKey, 1))
+const nextMondayStr = computed(() => getNextMondayKey(store.todayKey))
+
+const checklistProgress = computed(() => {
+  const items = task.value?.value.checklistItems
+  if (!items?.length)
+    return null
+  const done = items.filter(item => item.isChecked).length
+  return {
+    done,
+    total: items.length,
+    percent: Math.round((done / items.length) * 100),
+  }
+})
+
+const updatedTimeMeta = computed(() => {
+  if (!task.value)
+    return { label: '', full: '' }
+  return formatRelativeTimestamp(task.value.updatedAt, store.nowMs)
+})
 
 const safeLinkedResources = computed(() => {
   const resources = task.value?.value.linkedResources
@@ -87,6 +139,20 @@ const safeLinkedResources = computed(() => {
   })
 })
 
+function handleTitleInput() {
+  titleDirty.value = true
+  resizeTitleTextarea()
+}
+
+function handleTitleKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Enter')
+    return
+  if (event.isComposing || event.keyCode === 229)
+    return
+  event.preventDefault()
+  ;(event.target as HTMLTextAreaElement).blur()
+}
+
 async function commitTitle() {
   if (!task.value || !titleDirty.value)
     return
@@ -94,10 +160,14 @@ async function commitTitle() {
   const trimmed = titleDraft.value.trim()
   if (!trimmed) {
     titleDraft.value = task.value.value.title
+    await nextTick()
+    resizeTitleTextarea()
     return
   }
-  if (trimmed !== task.value.value.title)
-    await store.updateTask(task.value.id, { title: trimmed })
+  if (trimmed !== task.value.value.title) {
+    if (await store.updateTask(task.value.id, { title: trimmed }))
+      markSaved()
+  }
 }
 
 async function commitNote() {
@@ -105,38 +175,71 @@ async function commitNote() {
     return
   noteDirty.value = false
   const original = extractPlainTextNote(task.value.value.body)
-  if (noteDraft.value !== original)
-    await store.updateTask(task.value.id, { noteText: noteDraft.value })
+  if (noteDraft.value !== original) {
+    if (await store.updateTask(task.value.id, { noteText: noteDraft.value }))
+      markSaved()
+  }
 }
 
 async function commitDueDate(value: string) {
   if (!task.value)
     return
   dueDateDraft.value = value
-  await store.updateTask(task.value.id, { dueDate: value || null })
+  if (await store.updateTask(task.value.id, { dueDate: value || null }))
+    markSaved()
 }
 
 async function commitStatus(next: string) {
   if (!task.value)
     return
-  await store.updateTask(task.value.id, { status: next as TodoStatus })
+  if (await store.updateTask(task.value.id, { status: next as TodoStatus }))
+    markSaved()
 }
 
 async function commitList(next: string) {
   if (!task.value)
     return
-  await store.updateTask(task.value.id, {
+  const ok = await store.updateTask(task.value.id, {
     listId: next === INBOX_SENTINEL
       ? null
       : next,
   })
+  if (ok)
+    markSaved()
 }
 
 async function handleAddStep() {
   if (!task.value || !newStepTitle.value.trim())
     return
-  await store.addChecklistItem(task.value.id, newStepTitle.value)
-  newStepTitle.value = ''
+  const ok = await store.addChecklistItem(task.value.id, newStepTitle.value)
+  if (ok) {
+    newStepTitle.value = ''
+    markSaved()
+  }
+}
+
+function getChecklistSelector(items: TodoChecklistItem[], index: number) {
+  const item = items[index]
+  if (item.id)
+    return { id: item.id, displayName: item.displayName }
+  let occurrence = 0
+  for (let i = 0; i < index; i++) {
+    if (!items[i].id && items[i].displayName === item.displayName)
+      occurrence++
+  }
+  return { displayName: item.displayName, occurrence }
+}
+
+async function handleDeleteTask() {
+  if (!task.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  const targetId = task.value.id
+  const title = task.value.value.title
+  const deleted = await store.deleteTask(targetId)
+  if (deleted && store.activeUid === originUid && sessionId.value === originSessionId)
+    showToast({ message: `已删除「${title}」` })
 }
 </script>
 
@@ -144,7 +247,7 @@ async function handleAddStep() {
   <aside
     v-if="task"
     aria-label="待办详情"
-    class="border-l border-border bg-surface flex flex-col h-full w-full lg:w-360px"
+    class="border-l border-border bg-surface flex flex-col h-full w-full lg:w-372px"
   >
     <div class="px-4 py-3 border-b border-border flex items-center justify-between">
       <div class="flex gap-2 items-center">
@@ -156,11 +259,18 @@ async function handleAddStep() {
           <span class="i-lucide-arrow-left text-sm" />
           返回列表
         </button>
-        <span class="text-xs text-fg-muted font-medium hidden lg:inline">任务详情 · v{{ task.version }}</span>
+        <span class="text-xs text-fg-muted font-medium hidden lg:inline">任务详情</span>
+        <span
+          v-if="savedIndicator"
+          class="rounded-ylf-pill text-[11px] text-accent-green-text px-2 py-0.5 bg-accent-green-soft inline-flex gap-1 items-center"
+        >
+          <span class="i-lucide-check text-[10px]" />
+          已保存
+        </span>
       </div>
 
       <div class="flex gap-2 items-center">
-        <span class="rounded-ylf-2xs text-[10px] text-fg-subtle px-1.5 py-0.5 bg-bg-soft hidden lg:inline">Esc</span>
+        <kbd class="rounded-ylf-2xs text-[10px] text-fg-subtle font-mono px-1.5 py-0.5 bg-bg-soft hidden lg:inline">Esc</kbd>
         <button
           type="button"
           aria-label="关闭详情面板"
@@ -174,16 +284,17 @@ async function handleAddStep() {
 
     <div class="p-4 flex-1 overflow-y-auto space-y-5">
       <div class="space-y-2.5">
-        <input
+        <textarea
+          ref="titleTextareaRef"
           v-model="titleDraft"
-          type="text"
+          rows="1"
           maxlength="512"
           aria-label="待办标题"
-          class="rounded-ylf-sm text-base text-fg font-semibold px-1 py-1 outline-none bg-transparent w-full transition focus:bg-bg-soft focus:ring-2 focus:ring-brand/20"
-          @input="titleDirty = true"
+          class="rounded-ylf-sm text-base text-fg leading-snug font-semibold px-1.5 py-1 outline-none bg-transparent w-full resize-none transition overflow-hidden font-heading focus:bg-bg-soft focus:ring-2 focus:ring-brand/20"
+          @input="handleTitleInput"
           @blur="commitTitle"
-          @keydown.enter="($event.target as HTMLInputElement).blur()"
-        >
+          @keydown="handleTitleKeydown"
+        />
 
         <div class="flex flex-wrap gap-2">
           <button
@@ -212,7 +323,7 @@ async function handleAddStep() {
         </div>
       </div>
 
-      <div class="pt-4 border-t border-border gap-3 grid">
+      <div class="pt-4 border-t border-border gap-3.5 grid">
         <label class="gap-1 grid">
           <span class="text-xs text-fg-muted">状态</span>
           <SelectRoot :model-value="task.value.status" @update:model-value="commitStatus">
@@ -276,47 +387,86 @@ async function handleAddStep() {
           </SelectRoot>
         </label>
 
-        <label class="gap-1 grid">
+        <div class="gap-1.5 grid">
           <span class="text-xs text-fg-muted">截止日期</span>
-          <div class="flex gap-2 items-center">
-            <input
-              :value="dueDateDraft"
-              type="date"
-              class="rounded-ylf-sm text-sm text-fg px-3 py-1.5 outline-none border border-border bg-bg flex-1 focus:border-brand"
-              @change="commitDueDate(($event.target as HTMLInputElement).value)"
+          <div class="flex flex-wrap gap-1.5 items-center">
+            <button
+              type="button"
+              class="rounded-ylf-xs text-xs px-2.5 py-1 cursor-pointer transition"
+              :class="dueDateDraft === todayStr ? 'bg-brand-soft text-brand font-medium' : 'bg-bg-soft text-fg-muted hover:text-fg'"
+              @click="commitDueDate(dueDateDraft === todayStr ? '' : todayStr)"
             >
+              今天
+            </button>
+            <button
+              type="button"
+              class="rounded-ylf-xs text-xs px-2.5 py-1 cursor-pointer transition"
+              :class="dueDateDraft === tomorrowStr ? 'bg-accent-cyan-soft text-accent-cyan-text font-medium' : 'bg-bg-soft text-fg-muted hover:text-fg'"
+              @click="commitDueDate(dueDateDraft === tomorrowStr ? '' : tomorrowStr)"
+            >
+              明天
+            </button>
+            <button
+              type="button"
+              class="rounded-ylf-xs text-xs px-2.5 py-1 cursor-pointer transition"
+              :class="dueDateDraft === nextMondayStr ? 'bg-brand-soft text-brand font-medium' : 'bg-bg-soft text-fg-muted hover:text-fg'"
+              @click="commitDueDate(dueDateDraft === nextMondayStr ? '' : nextMondayStr)"
+            >
+              下周一
+            </button>
             <button
               v-if="dueDateDraft"
               type="button"
-              class="rounded-ylf-sm text-xs text-fg-muted px-2.5 py-1.5 border border-border cursor-pointer hover:bg-bg-soft"
+              class="rounded-ylf-xs text-xs text-fg-muted px-2 py-1 cursor-pointer transition hover:text-danger-text hover:bg-danger-soft"
               @click="commitDueDate('')"
             >
               清除
             </button>
           </div>
-        </label>
+          <input
+            :value="dueDateDraft"
+            type="date"
+            aria-label="选择截止日期"
+            class="rounded-ylf-sm text-sm text-fg px-3 py-1.5 outline-none border border-border bg-bg w-full focus:border-brand"
+            @change="commitDueDate(($event.target as HTMLInputElement).value)"
+          >
+        </div>
       </div>
 
       <div class="pt-4 border-t border-border">
-        <span class="text-xs text-fg-muted mb-2 block">子步骤</span>
-        <ul v-if="task.value.checklistItems?.length" class="mb-2.5 space-y-1.5">
+        <div class="mb-2 flex items-center justify-between">
+          <span class="text-xs text-fg-muted">子步骤</span>
+          <span v-if="checklistProgress" class="text-[11px] text-fg-subtle tabular-nums">
+            {{ checklistProgress.done }}/{{ checklistProgress.total }} 已完成
+          </span>
+        </div>
+
+        <div v-if="checklistProgress" class="rounded-ylf-pill mb-2.5 bg-bg-soft h-1.5 w-full overflow-hidden">
+          <div
+            class="rounded-ylf-pill bg-brand h-full transition-all duration-300"
+            :style="{ width: `${checklistProgress.percent}%` }"
+          />
+        </div>
+
+        <ul v-if="task.value.checklistItems?.length" class="mb-2.5 space-y-1">
           <li
             v-for="(item, index) in task.value.checklistItems"
             :key="item.id ?? index"
             class="group rounded-ylf-xs px-1.5 py-1 flex gap-2 items-center hover:bg-bg-soft"
           >
-            <CheckboxRoot
-              :model-value="item.isChecked"
+            <button
+              type="button"
+              role="checkbox"
+              :aria-checked="item.isChecked"
+              :aria-label="`切换子步骤 ${item.displayName}`"
               class="rounded-ylf-2xs border shrink-0 grid h-4.5 w-4.5 cursor-pointer transition place-items-center"
-              :class="item.isChecked ? 'border-brand bg-brand text-fg-onAccent' : 'border-border-strong bg-surface'"
-              @update:model-value="store.toggleChecklistItem(task.id, index)"
+              :class="item.isChecked ? 'border-brand bg-brand text-fg-onAccent' : 'border-border-strong bg-surface hover:border-brand'"
+              @click="store.toggleChecklistItem(task.id, getChecklistSelector(task.value.checklistItems, index))"
             >
-              <CheckboxIndicator class="grid place-items-center">
-                <span class="i-lucide-check text-[10px]" />
-              </CheckboxIndicator>
-            </CheckboxRoot>
+              <span v-if="item.isChecked" class="i-lucide-check text-[10px]" />
+            </button>
             <span
-              class="text-sm flex-1"
+              class="text-sm flex-1 break-words"
               :class="item.isChecked ? 'text-fg-subtle line-through' : 'text-fg'"
             >
               {{ item.displayName }}
@@ -324,8 +474,8 @@ async function handleAddStep() {
             <button
               type="button"
               aria-label="删除子步骤"
-              class="touch-visible rounded-ylf-2xs text-fg-subtle opacity-0 grid h-6 w-6 cursor-pointer place-items-center hover:text-danger-text hover:bg-danger-soft group-hover:opacity-100"
-              @click="store.removeChecklistItem(task.id, index)"
+              class="touch-visible rounded-ylf-2xs text-fg-subtle opacity-0 grid h-6 w-6 cursor-pointer place-items-center hover:text-danger-text hover:bg-danger-soft focus-visible:opacity-100 group-hover:opacity-100"
+              @click="store.removeChecklistItem(task.id, getChecklistSelector(task.value.checklistItems, index))"
             >
               <span class="i-lucide-x text-xs" />
             </button>
@@ -351,7 +501,7 @@ async function handleAddStep() {
 
       <div class="pt-4 border-t border-border">
         <label class="gap-1.5 grid">
-          <span class="text-xs text-fg-muted">备注（纯文本安全展示）</span>
+          <span class="text-xs text-fg-muted">备注</span>
           <textarea
             v-model="noteDraft"
             rows="5"
@@ -382,7 +532,7 @@ async function handleAddStep() {
     </div>
 
     <div class="safe-bottom text-xs text-fg-muted px-4 py-3 border-t border-border flex items-center justify-between">
-      <span class="tabular-nums">更新于 {{ task.updatedAt.slice(0, 16).replace('T', ' ') }}</span>
+      <span :title="updatedTimeMeta.full" class="tabular-nums">更新于 {{ updatedTimeMeta.label }}</span>
 
       <AlertDialogRoot>
         <AlertDialogTrigger as-child>
@@ -418,7 +568,7 @@ async function handleAddStep() {
                 <button
                   type="button"
                   class="rounded-ylf-sm text-sm text-fg-onAccent font-medium px-4 py-2 bg-danger cursor-pointer hover:bg-danger-hover"
-                  @click="store.deleteTask(task.id)"
+                  @click="handleDeleteTask"
                 >
                   删除
                 </button>

@@ -1,51 +1,123 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
+import { addDaysToKey, getNextMondayKey } from './date-utils'
 import { useTodoStore } from './store'
+import { useToast } from './use-toast'
 
-const emit = defineEmits<{
-  create: [payload: { title: string, important: boolean, dueDate?: string }]
-}>()
+interface Props {
+  disabled?: boolean
+}
+
+const props = withDefaults(defineProps<Props>(), {
+  disabled: false,
+})
 
 const store = useTodoStore()
+const { showToast } = useToast()
 const title = ref('')
 const important = ref(false)
 const dueDate = ref('')
+const isAutoDueDate = ref(false)
+const isFocused = ref(false)
+const submitting = ref(false)
+const formRef = ref<HTMLFormElement | null>(null)
 const inputRef = ref<HTMLInputElement | null>(null)
 
-function addDays(baseKey: string, days: number): string {
-  const [y, m, d] = baseKey.split('-').map(Number)
-  const date = new Date(y, m - 1, d + days)
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
+const todayStr = computed(() => store.todayKey)
+const tomorrowStr = computed(() => addDaysToKey(store.todayKey, 1))
+const nextMondayStr = computed(() => getNextMondayKey(store.todayKey))
+
+function applyViewDefaults() {
+  const nav = store.activeNav
+  important.value = nav.type === 'smart' && nav.key === 'important'
+  if (nav.type === 'smart' && nav.key === 'planned') {
+    dueDate.value = store.todayKey
+    isAutoDueDate.value = true
+  }
+  else {
+    dueDate.value = ''
+    isAutoDueDate.value = false
+  }
 }
 
-const todayStr = computed(() => store.todayKey)
-const tomorrowStr = computed(() => addDays(store.todayKey, 1))
+watch(
+  () => store.activeNav,
+  () => {
+    applyViewDefaults()
+  },
+  { immediate: true, deep: true },
+)
+
+watch(
+  () => store.todayKey,
+  (nextToday) => {
+    if (isAutoDueDate.value && store.activeNav.type === 'smart' && store.activeNav.key === 'planned')
+      dueDate.value = nextToday
+  },
+)
+
+const destinationLabel = computed(() => {
+  const nav = store.activeNav
+  if (nav.type === 'list')
+    return store.listTitleMap.get(nav.listId) ?? '当前清单'
+  if (nav.key === 'important')
+    return '重要 · 收件箱'
+  if (nav.key === 'planned')
+    return '计划中 · 收件箱'
+  return '收件箱'
+})
+
+const showOptions = computed(() => {
+  return isFocused.value || Boolean(title.value.trim()) || important.value || Boolean(dueDate.value)
+})
 
 function focus() {
   inputRef.value?.focus()
 }
 
 function togglePreset(target: string) {
+  isAutoDueDate.value = false
   dueDate.value = dueDate.value === target
     ? ''
     : target
 }
 
-function submit() {
+function handleDateInput(value: string) {
+  isAutoDueDate.value = false
+  dueDate.value = value
+}
+
+function handleFocusOut(event: FocusEvent) {
+  const nextTarget = event.relatedTarget as Node | null
+  if (nextTarget && formRef.value?.contains(nextTarget))
+    return
+  isFocused.value = false
+}
+
+async function submit() {
+  if (props.disabled || submitting.value)
+    return
   const trimmed = title.value.trim()
   if (!trimmed)
     return
-  emit('create', {
-    title: trimmed,
-    important: important.value,
-    dueDate: dueDate.value || undefined,
-  })
-  title.value = ''
-  important.value = false
-  dueDate.value = ''
+  submitting.value = true
+  try {
+    const created = await store.createTask({
+      title: trimmed,
+      important: important.value,
+      dueDate: dueDate.value || undefined,
+    })
+    if (!created) {
+      showToast({ message: '保存待办失败，已为你保留输入内容', tone: 'warning' })
+      return
+    }
+    title.value = ''
+    applyViewDefaults()
+    inputRef.value?.focus()
+  }
+  finally {
+    submitting.value = false
+  }
 }
 
 defineExpose({ focus })
@@ -53,72 +125,101 @@ defineExpose({ focus })
 
 <template>
   <form
-    class="rounded-ylf px-3.5 py-2.5 border border-border bg-surface transition-all shadow-soft-sm focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15"
+    ref="formRef"
+    class="rounded-ylf px-3.5 py-2.5 border border-border bg-surface transition-all shadow-control focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15"
+    @focusin="isFocused = true"
+    @focusout="handleFocusOut"
     @submit.prevent="submit"
   >
     <div class="flex gap-2.5 items-center">
-      <span class="i-lucide-plus text-lg text-brand shrink-0" />
+      <span
+        class="rounded-ylf-pill shrink-0 grid h-5.5 w-5.5 transition-colors place-items-center"
+        :class="isFocused || title.trim() ? 'bg-brand text-fg-onAccent' : 'bg-brand-soft text-brand'"
+      >
+        <span class="i-lucide-plus text-sm" />
+      </span>
       <input
         ref="inputRef"
         v-model="title"
         type="text"
         maxlength="512"
-        placeholder="添加待办，按 Enter 创建（快捷键 N）"
-        class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle"
+        :disabled="disabled"
+        placeholder="添加待办，按 Enter 创建"
+        class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle disabled:opacity-55 disabled:cursor-not-allowed"
       >
       <button
         type="submit"
-        :disabled="!title.trim()"
+        :disabled="disabled || submitting || !title.trim()"
         class="rounded-ylf-sm text-xs text-fg-onAccent font-medium px-3.5 bg-brand shrink-0 h-8 cursor-pointer transition hover:bg-brand-hover disabled:opacity-40 disabled:cursor-not-allowed"
       >
         添加
       </button>
     </div>
 
-    <div class="mt-2 pt-2 border-t border-border/60 flex flex-wrap gap-1.5 items-center">
-      <button
-        type="button"
-        :aria-pressed="important"
-        class="rounded-ylf-xs text-xs px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center"
-        :class="important ? 'bg-warning-soft text-warning-text font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-        @click="important = !important"
-      >
-        <span class="i-lucide-star text-xs" />
-        <span>重要</span>
-      </button>
-
-      <button
-        type="button"
-        :aria-pressed="dueDate === todayStr"
-        class="rounded-ylf-xs text-xs px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center"
-        :class="dueDate === todayStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-        @click="togglePreset(todayStr)"
-      >
-        <span>今天</span>
-      </button>
-
-      <button
-        type="button"
-        :aria-pressed="dueDate === tomorrowStr"
-        class="rounded-ylf-xs text-xs px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center"
-        :class="dueDate === tomorrowStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-        @click="togglePreset(tomorrowStr)"
-      >
-        <span>明天</span>
-      </button>
-
-      <label
-        title="选择自定义日期"
-        class="rounded-ylf-xs text-xs text-fg-muted px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center hover:text-fg hover:bg-bg-soft"
-      >
-        <span class="i-lucide-calendar text-xs" />
-        <input
-          v-model="dueDate"
-          type="date"
-          aria-label="截止日期"
-          class="text-xs text-fg outline-none bg-transparent w-25 cursor-pointer"
+    <div
+      v-if="showOptions"
+      class="mt-2.5 pt-2 border-t border-border/60 flex flex-wrap gap-1.5 items-center justify-between"
+    >
+      <div class="flex flex-wrap gap-1.5 items-center">
+        <button
+          type="button"
+          :aria-pressed="important"
+          class="rounded-ylf-xs text-xs px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center"
+          :class="important ? 'bg-warning-soft text-warning-text font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
+          @click="important = !important"
         >
-      </label>
+          <span class="i-lucide-star text-xs" />
+          <span>重要</span>
+        </button>
+
+        <button
+          type="button"
+          :aria-pressed="dueDate === todayStr"
+          class="rounded-ylf-xs text-xs px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center"
+          :class="dueDate === todayStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
+          @click="togglePreset(todayStr)"
+        >
+          <span>今天</span>
+        </button>
+
+        <button
+          type="button"
+          :aria-pressed="dueDate === tomorrowStr"
+          class="rounded-ylf-xs text-xs px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center"
+          :class="dueDate === tomorrowStr ? 'bg-accent-cyan-soft text-accent-cyan-text font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
+          @click="togglePreset(tomorrowStr)"
+        >
+          <span>明天</span>
+        </button>
+
+        <button
+          type="button"
+          :aria-pressed="dueDate === nextMondayStr"
+          class="rounded-ylf-xs text-xs px-2 h-7 hidden cursor-pointer transition items-center sm:inline-flex"
+          :class="dueDate === nextMondayStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
+          @click="togglePreset(nextMondayStr)"
+        >
+          <span>下周一</span>
+        </button>
+
+        <label
+          title="选择自定义日期"
+          class="rounded-ylf-xs text-xs text-fg-muted px-2 inline-flex gap-1 h-7 cursor-pointer transition items-center hover:text-fg hover:bg-bg-soft"
+        >
+          <span class="i-lucide-calendar text-xs" />
+          <input
+            :value="dueDate"
+            type="date"
+            aria-label="截止日期"
+            class="text-xs text-fg outline-none bg-transparent w-25 cursor-pointer"
+            @input="handleDateInput(($event.target as HTMLInputElement).value)"
+          >
+        </label>
+      </div>
+
+      <span class="text-[11px] text-fg-subtle hidden truncate sm:inline">
+        存入 {{ destinationLabel }}
+      </span>
     </div>
   </form>
 </template>

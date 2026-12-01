@@ -12,5 +12,6 @@ export default antfu({
   ignores: [
     'dist',
     '**/*.md',
+    '.edgeone',
   ],
 })

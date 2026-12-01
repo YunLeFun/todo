@@ -10,6 +10,7 @@ export interface DroppedMutationReconciliation {
 }
 
 export interface TodoStorage {
+  getRecord?: (uid: string, id: string) => Promise<TodoRecord | null>
   listRecords: (uid: string) => Promise<TodoRecord[]>
   putRecords: (uid: string, records: TodoRecord[]) => Promise<void>
   deleteRecord: (uid: string, id: string) => Promise<void>
@@ -43,6 +44,11 @@ function stripUid(row: TodoRecord & { uid?: string }): TodoRecord {
   return record
 }
 
+function stripUidShallow(row: StoredRecordRow): TodoRecord {
+  const { uid: _uid, ...record } = row
+  return record
+}
+
 function requestPromise<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result)
@@ -66,7 +72,7 @@ export function createIndexedDbStorage(): TodoStorage {
 
   function openDb(): Promise<IDBDatabase> {
     if (!dbPromise) {
-      dbPromise = new Promise((resolve, reject) => {
+      dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
         const request = indexedDB.open(DB_NAME, DB_VERSION)
         request.onupgradeneeded = () => {
           const db = request.result
@@ -87,18 +93,30 @@ export function createIndexedDbStorage(): TodoStorage {
         }
         request.onsuccess = () => resolve(request.result)
         request.onerror = () => reject(request.error ?? new Error('Failed to open IndexedDB'))
+      }).catch((error) => {
+        dbPromise = null
+        throw error
       })
     }
     return dbPromise
   }
 
   return {
+    async getRecord(uid, id) {
+      const db = await openDb()
+      const tx = db.transaction('records', 'readonly')
+      const row = (await requestPromise(tx.objectStore('records').get([uid, id]))) as StoredRecordRow | undefined
+      return row
+        ? stripUidShallow(row)
+        : null
+    },
+
     async listRecords(uid) {
       const db = await openDb()
       const tx = db.transaction('records', 'readonly')
       const index = tx.objectStore('records').index('by_uid')
       const rows = (await requestPromise(index.getAll(uid))) as StoredRecordRow[]
-      return rows.map(row => stripUid(row))
+      return rows.map(row => stripUidShallow(row))
     },
 
     async putRecords(uid, records) {
@@ -128,7 +146,7 @@ export function createIndexedDbStorage(): TodoStorage {
       const tx = db.transaction('mutations', 'readonly')
       const index = tx.objectStore('mutations').index('by_uid')
       const rows = (await requestPromise(index.getAll(uid))) as QueuedMutation[]
-      return rows.map(m => cloneJson(m)).sort((a, b) => a.createdAt - b.createdAt)
+      return rows.sort((a, b) => a.createdAt - b.createdAt)
     },
 
     async putMutation(mutation) {
@@ -229,6 +247,13 @@ export function createMemoryStorage(): TodoStorage {
   }
 
   return {
+    async getRecord(uid, id) {
+      const found = recordsByUid.get(uid)?.get(id)
+      return found
+        ? stripUid(found)
+        : null
+    },
+
     async listRecords(uid) {
       return [
         ...(recordsByUid.get(uid)?.values() ?? []),

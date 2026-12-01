@@ -1,27 +1,61 @@
 <script setup lang="ts">
-import { useEventListener, useIntervalFn } from '@vueuse/core'
-import { defineAsyncComponent, onMounted, ref, watch } from 'vue'
+import type { SmartViewKey } from './store'
+import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
+import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
 import { useTodoStore } from './store'
 import TaskListPane from './TaskListPane.vue'
+import TodoToast from './TodoToast.vue'
+import { useToast } from './use-toast'
 
 const TaskDetailDrawer = defineAsyncComponent(() => import('./TaskDetailDrawer.vue'))
+const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue'))
+
+const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
+  'inbox',
+  'important',
+  'planned',
+  'all',
+  'completed',
+]
 
 const store = useTodoStore()
 const { uid } = useAuth()
+const { dismissToast } = useToast()
 
 const mobileSidebarOpen = ref(false)
+const shortcutsOpen = ref(false)
+const shortcutsEnabled = useStorage('ylf-todo-shortcuts-enabled', true)
+const keyboardTaskId = ref<string | null>(null)
 const listPaneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
 
-onMounted(async () => {
-  await store.switchPartition(uid.value)
-})
+// Start loading the local IndexedDB partition immediately instead of waiting for mount.
+void store.switchPartition(uid.value)
 
 watch(uid, async (nextUid, prevUid) => {
-  if (nextUid !== prevUid)
+  if (nextUid !== prevUid) {
+    dismissToast()
     await store.switchPartition(nextUid)
+  }
+})
+
+const navigableTasks = computed(() => {
+  if (store.activeNav.type === 'smart' && store.activeNav.key === 'completed')
+    return store.completedTasks
+  if (store.plannedGroups.length)
+    return store.plannedGroups.flatMap(group => group.tasks)
+  return store.activeTasks
+})
+
+watch(() => store.activeNav, () => {
+  keyboardTaskId.value = null
+}, { deep: true })
+
+watch(navigableTasks, (list) => {
+  if (keyboardTaskId.value && !list.some(item => item.id === keyboardTaskId.value))
+    keyboardTaskId.value = null
 })
 
 useEventListener(window, 'online', () => {
@@ -39,27 +73,136 @@ useEventListener(document, 'visibilitychange', () => {
   }
 })
 
-useEventListener(window, 'keydown', (event: KeyboardEvent) => {
+async function moveKeyboardCursor(step: 1 | -1) {
+  const list = navigableTasks.value
+  if (!list.length)
+    return
+  const currentId = keyboardTaskId.value ?? store.selectedTaskId
+  const currentIndex = currentId
+    ? list.findIndex(item => item.id === currentId)
+    : -1
+  const nextIndex = currentIndex === -1
+    ? (step === 1
+        ? 0
+        : list.length - 1)
+    : Math.min(list.length - 1, Math.max(0, currentIndex + step))
+
+  const nextId = list[nextIndex].id
+  keyboardTaskId.value = nextId
+  await nextTick()
+  const rowEl = document.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(nextId)}"]`)
+  rowEl?.focus({ preventScroll: true })
+  rowEl?.scrollIntoView({ block: 'nearest' })
+}
+
+useEventListener(document, 'focusin', (event: FocusEvent) => {
   const target = event.target as HTMLElement | null
-  const isTyping = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.isContentEditable
+  const rowEl = target?.closest<HTMLElement>('[data-task-id]')
+  if (rowEl?.dataset.taskId)
+    keyboardTaskId.value = rowEl.dataset.taskId
+})
+
+useEventListener(window, 'keydown', (event: KeyboardEvent) => {
+  if (event.defaultPrevented)
+    return
+
+  const target = event.target as HTMLElement | null
+  const tagName = target?.tagName
+  const isTyping = tagName === 'INPUT' || tagName === 'TEXTAREA' || tagName === 'SELECT' || Boolean(target?.isContentEditable)
+  const hasPopup = Boolean(document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]'))
 
   if (event.key === 'Escape') {
-    if (store.selectedTaskId)
+    if (shortcutsOpen.value) {
+      shortcutsOpen.value = false
+      return
+    }
+    if (hasPopup)
+      return
+    if (mobileSidebarOpen.value) {
+      mobileSidebarOpen.value = false
+      return
+    }
+    if (store.selectedTaskId) {
       store.selectedTaskId = null
-    mobileSidebarOpen.value = false
+      return
+    }
+    keyboardTaskId.value = null
     return
   }
 
-  if (isTyping || event.metaKey || event.ctrlKey || event.altKey)
+  if (isTyping || mobileSidebarOpen.value || event.metaKey || event.ctrlKey || event.altKey)
+    return
+
+  if (event.key === '?' && shortcutsEnabled.value && (!hasPopup || shortcutsOpen.value)) {
+    event.preventDefault()
+    shortcutsOpen.value = !shortcutsOpen.value
+    return
+  }
+
+  if (hasPopup || !shortcutsEnabled.value)
     return
 
   if (event.key === '/') {
     event.preventDefault()
     void listPaneRef.value?.focusSearch()
+    return
   }
-  else if (event.key.toLowerCase() === 'n') {
+
+  const lower = event.key.toLowerCase()
+  if (lower === 'n') {
     event.preventDefault()
     listPaneRef.value?.focusQuickAdd()
+    return
+  }
+
+  if (event.key >= '1' && event.key <= '5') {
+    event.preventDefault()
+    const viewKey = SMART_VIEW_SHORTCUTS[Number(event.key) - 1]
+    store.activeNav = { type: 'smart', key: viewKey }
+    store.selectedTaskId = null
+    return
+  }
+
+  if (lower === 'j' || event.key === 'ArrowDown') {
+    event.preventDefault()
+    void moveKeyboardCursor(1)
+    return
+  }
+
+  if (lower === 'k' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    void moveKeyboardCursor(-1)
+    return
+  }
+
+  if (event.key === 'Enter' && keyboardTaskId.value && target === document.body) {
+    event.preventDefault()
+    store.selectedTaskId = keyboardTaskId.value
+    return
+  }
+
+  if (event.key === ' ') {
+    const rowEl = target?.closest<HTMLElement>('[data-task-id]')
+    const isTaskRowFocus = Boolean(rowEl) && !target?.closest('button, a, input, textarea, select, [role="checkbox"]')
+    const targetId = isTaskRowFocus
+      ? rowEl?.dataset.taskId
+      : (target === document.body
+          ? keyboardTaskId.value
+          : null)
+    if (targetId) {
+      event.preventDefault()
+      void listPaneRef.value?.toggleCompleteWithUndo(targetId)
+    }
+    return
+  }
+
+  if (lower === 's') {
+    const focusedRowId = target?.closest<HTMLElement>('[data-task-id]')?.dataset.taskId
+    const activeId = focusedRowId ?? keyboardTaskId.value ?? store.selectedTaskId
+    if (activeId) {
+      event.preventDefault()
+      void store.toggleTaskImportant(activeId)
+    }
   }
 })
 </script>
@@ -67,34 +210,52 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 <template>
   <div class="font-ui text-fg bg-bg flex w-full overflow-hidden h-svh">
     <div class="h-full hidden md:block">
-      <AppSidebar />
+      <AppSidebar @open-shortcuts="shortcutsOpen = true" />
     </div>
 
-    <div
-      v-if="mobileSidebarOpen"
-      class="flex inset-0 fixed z-ylf-overlay md:hidden"
-    >
+    <Transition name="fade-backdrop">
       <div
-        class="bg-black/35 inset-0 fixed backdrop-blur-xs"
+        v-if="mobileSidebarOpen"
+        class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay md:hidden"
         @click="mobileSidebarOpen = false"
       />
-      <div class="h-full relative z-10">
-        <AppSidebar @navigate="mobileSidebarOpen = false" />
+    </Transition>
+
+    <Transition name="sidebar-slide">
+      <div
+        v-if="mobileSidebarOpen"
+        class="h-full left-0 top-0 fixed z-ylf-modal md:hidden"
+      >
+        <AppSidebar
+          @navigate="mobileSidebarOpen = false"
+          @open-shortcuts="mobileSidebarOpen = false; shortcutsOpen = true"
+        />
       </div>
-    </div>
+    </Transition>
 
     <TaskListPane
       ref="listPaneRef"
+      :keyboard-task-id="keyboardTaskId"
       @open-sidebar="mobileSidebarOpen = true"
     />
 
     <MobileTabBar @open-lists="mobileSidebarOpen = true" />
 
-    <div
-      v-if="store.selectedTask"
-      class="bg-surface inset-0 fixed z-ylf-modal lg:h-full lg:static lg:z-auto"
-    >
-      <TaskDetailDrawer />
-    </div>
+    <Transition name="drawer-slide">
+      <div
+        v-if="store.selectedTask"
+        class="bg-surface inset-0 fixed z-ylf-modal lg:h-full lg:static lg:z-auto"
+      >
+        <TaskDetailDrawer />
+      </div>
+    </Transition>
+
+    <TodoToast />
+
+    <ShortcutsDialog
+      v-if="shortcutsOpen"
+      v-model:open="shortcutsOpen"
+      v-model:shortcuts-enabled="shortcutsEnabled"
+    />
   </div>
 </template>

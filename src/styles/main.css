@@ -19,13 +19,66 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-.todo-canvas-bg {
-  background-color: var(--ylf-c-bg);
-  background-image: radial-gradient(720px 380px at 82% -10%, color-mix(in srgb, var(--ylf-c-sky) 55%, transparent), transparent 72%);
+:where(button, a, [role='button'], [tabindex], select):focus-visible,
+:where(input, textarea):not(.outline-none):focus-visible {
+  outline: 2px solid var(--ylf-ring-color);
+  outline-offset: 2px;
 }
 
-html.dark .todo-canvas-bg {
-  background-image: radial-gradient(720px 380px at 82% -10%, rgba(96, 165, 250, 0.08), transparent 72%);
+/* Per-view atmospheric canvas tints */
+.todo-canvas-bg {
+  --canvas-glow: color-mix(in srgb, var(--ylf-c-sky) 55%, transparent);
+  background-color: var(--ylf-c-bg);
+  background-image: radial-gradient(760px 400px at 84% -8%, var(--canvas-glow), transparent 72%);
+  transition: background-color 220ms var(--ylf-ease-standard);
+}
+
+.canvas-tone-blue {
+  --canvas-glow: color-mix(in srgb, var(--ylf-c-sky) 58%, transparent);
+}
+
+.canvas-tone-sun {
+  --canvas-glow: color-mix(in srgb, var(--ylf-palette-sun) 16%, transparent);
+}
+
+.canvas-tone-cyan {
+  --canvas-glow: color-mix(in srgb, var(--ylf-palette-cyan) 14%, transparent);
+}
+
+.canvas-tone-green {
+  --canvas-glow: color-mix(in srgb, var(--ylf-palette-green) 14%, transparent);
+}
+
+.canvas-tone-coral {
+  --canvas-glow: color-mix(in srgb, var(--ylf-palette-coral) 13%, transparent);
+}
+
+.canvas-tone-pink {
+  --canvas-glow: color-mix(in srgb, var(--ylf-palette-pink) 13%, transparent);
+}
+
+html.dark .canvas-tone-blue {
+  --canvas-glow: rgba(96, 165, 250, 0.09);
+}
+
+html.dark .canvas-tone-sun {
+  --canvas-glow: rgba(250, 204, 21, 0.07);
+}
+
+html.dark .canvas-tone-cyan {
+  --canvas-glow: rgba(6, 182, 212, 0.08);
+}
+
+html.dark .canvas-tone-green {
+  --canvas-glow: rgba(34, 197, 94, 0.08);
+}
+
+html.dark .canvas-tone-coral {
+  --canvas-glow: rgba(255, 107, 74, 0.08);
+}
+
+html.dark .canvas-tone-pink {
+  --canvas-glow: rgba(236, 72, 153, 0.08);
 }
 
 .todo-row-virtual {
@@ -46,4 +99,142 @@ html.dark .todo-canvas-bg {
 * {
   scrollbar-width: thin;
   scrollbar-color: var(--ylf-c-border-strong) transparent;
+}
+
+/* Tactile completion & star feedback */
+@keyframes todoCheckPop {
+  0% {
+    transform: scale(0.84);
+  }
+  55% {
+    transform: scale(1.12);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes todoCheckDraw {
+  from {
+    stroke-dashoffset: 18;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes todoStarPop {
+  0% {
+    transform: scale(0.75) rotate(-10deg);
+  }
+  55% {
+    transform: scale(1.22) rotate(6deg);
+  }
+  100% {
+    transform: scale(1) rotate(0deg);
+  }
+}
+
+.todo-check-pop {
+  animation: todoCheckPop 260ms var(--ylf-ease-bounce);
+}
+
+.todo-check-stroke {
+  stroke-dasharray: 18;
+  animation: todoCheckDraw 200ms var(--ylf-ease-standard) forwards;
+}
+
+.todo-star-pop {
+  animation: todoStarPop 280ms var(--ylf-ease-bounce);
+}
+
+/* Vue transitions for drawers, sidebars, backdrops, menus, and toasts */
+.fade-backdrop-enter-active,
+.fade-backdrop-leave-active {
+  transition: opacity 200ms var(--ylf-ease-standard);
+}
+
+.fade-backdrop-enter-from,
+.fade-backdrop-leave-to {
+  opacity: 0;
+}
+
+.sidebar-slide-enter-active,
+.sidebar-slide-leave-active {
+  transition: transform 240ms var(--ylf-ease-standard), opacity 200ms var(--ylf-ease-standard);
+}
+
+.sidebar-slide-enter-from,
+.sidebar-slide-leave-to {
+  transform: translateX(-100%);
+  opacity: 0.8;
+}
+
+.drawer-slide-enter-active,
+.drawer-slide-leave-active {
+  transition: transform 240ms var(--ylf-ease-standard), opacity 200ms var(--ylf-ease-standard);
+}
+
+.drawer-slide-enter-from,
+.drawer-slide-leave-to {
+  transform: translateX(18px);
+  opacity: 0;
+}
+
+.popover-pop-enter-active,
+.popover-pop-leave-active {
+  transition: transform 150ms var(--ylf-ease-standard), opacity 150ms var(--ylf-ease-standard);
+  transform-origin: bottom left;
+}
+
+.popover-pop-enter-from,
+.popover-pop-leave-to {
+  transform: translateY(4px) scale(0.97);
+  opacity: 0;
+}
+
+.toast-rise-enter-active,
+.toast-rise-leave-active {
+  transition: transform 220ms var(--ylf-ease-bounce), opacity 180ms var(--ylf-ease-standard);
+}
+
+.toast-rise-enter-from,
+.toast-rise-leave-to {
+  transform: translate(-50%, 14px) scale(0.96);
+  opacity: 0;
+}
+
+.task-list-move {
+  transition: transform 220ms var(--ylf-ease-standard);
+}
+
+.task-list-enter-active {
+  transition: opacity 180ms var(--ylf-ease-standard), transform 180ms var(--ylf-ease-standard);
+}
+
+.task-list-enter-from {
+  opacity: 0;
+  transform: translateY(-4px);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .todo-canvas-bg,
+  .todo-check-pop,
+  .todo-check-stroke,
+  .todo-star-pop,
+  .fade-backdrop-enter-active,
+  .fade-backdrop-leave-active,
+  .sidebar-slide-enter-active,
+  .sidebar-slide-leave-active,
+  .drawer-slide-enter-active,
+  .drawer-slide-leave-active,
+  .popover-pop-enter-active,
+  .popover-pop-leave-active,
+  .toast-rise-enter-active,
+  .toast-rise-leave-active,
+  .task-list-move,
+  .task-list-enter-active {
+    animation: none !important;
+    transition: none !important;
+  }
 }

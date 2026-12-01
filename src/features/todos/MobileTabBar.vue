@@ -35,6 +35,11 @@ function selectTab(key: SmartViewKey) {
         : 'text-fg-muted hover:text-fg'"
       @click="selectTab(tab.key)"
     >
+      <span
+        v-if="store.activeNav.type === 'smart' && store.activeNav.key === tab.key"
+        aria-hidden="true"
+        class="rounded-ylf-pill bg-brand h-0.5 w-5 left-1/2 top-0 absolute -translate-x-1/2"
+      />
       <span class="relative">
         <span class="text-lg" :class="tab.icon" />
         <span
@@ -49,12 +54,17 @@ function selectTab(key: SmartViewKey) {
 
     <button
       type="button"
-      class="rounded-ylf-sm text-[11px] px-2.5 py-1 flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center"
+      class="rounded-ylf-sm text-[11px] px-2.5 py-1 flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center relative"
       :class="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'all' || store.activeNav.key === 'completed'))
         ? 'text-brand font-semibold'
         : 'text-fg-muted hover:text-fg'"
       @click="emit('openLists')"
     >
+      <span
+        v-if="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'all' || store.activeNav.key === 'completed'))"
+        aria-hidden="true"
+        class="rounded-ylf-pill bg-brand h-0.5 w-5 left-1/2 top-0 absolute -translate-x-1/2"
+      />
       <span class="i-lucide-layout-list text-lg" />
       <span>清单</span>
     </button>

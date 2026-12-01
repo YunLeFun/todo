@@ -1,3 +1,4 @@
+import type { PlannedHorizonBucket } from './date-utils'
 import type { AuthStatus } from '@/features/auth'
 import type {
   SyncEngine,
@@ -21,11 +22,16 @@ import {
   createSyncEngine,
   createTodoApiClient,
   extractDueDateInput,
+  extractPlainTextNote,
   TodoApiError,
 } from '@/features/sync'
+import { formatDueDateMeta } from './date-utils'
+import { useToast } from './use-toast'
 
 export type SmartViewKey = 'inbox' | 'important' | 'planned' | 'all' | 'completed'
 export type TodoSortMode = 'updated' | 'dueDate' | 'importance'
+export type SyncOutcome = 'synced' | 'pending' | 'offline' | 'unauthenticated' | 'reauth_required' | 'conflict' | 'error' | 'aborted'
+export type ChecklistItemSelector = number | { id?: string, displayName: string, occurrence?: number }
 
 export interface TodoFilterTarget {
   type: 'smart'
@@ -53,6 +59,19 @@ export interface TodoTaskItem {
   updatedAt: string
 }
 
+export interface PlannedTaskGroup {
+  key: PlannedHorizonBucket
+  label: string
+  tone: 'coral' | 'blue' | 'cyan' | 'neutral'
+  tasks: TodoTaskItem[]
+}
+
+export interface ViewProgress {
+  completed: number
+  total: number
+  percent: number
+}
+
 export const GUEST_PARTITION = 'guest'
 
 export const STATUS_LABELS: Record<TodoStatus, string> = {
@@ -71,6 +90,22 @@ export interface CreateTodoStoreDeps {
   isOnline?: () => boolean
 }
 
+function compareAsc(a: string, b: string): number {
+  return a < b
+    ? -1
+    : a > b
+      ? 1
+      : 0
+}
+
+function compareDesc(a: string, b: string): number {
+  return a > b
+    ? -1
+    : a < b
+      ? 1
+      : 0
+}
+
 function formatLocalDateKey(date: Date = new Date()): string {
   const year = date.getFullYear()
   const month = String(date.getMonth() + 1).padStart(2, '0')
@@ -87,22 +122,40 @@ function createDefaultSyncEngine(storage: TodoStorage): SyncEngine {
   return createSyncEngine({ storage, apiClient })
 }
 
+const plainNoteSearchCache = new WeakMap<TodoTaskValue, string>()
+
+function getSearchableNoteText(taskValue: TodoTaskValue): string {
+  if (!taskValue.body)
+    return ''
+  const cached = plainNoteSearchCache.get(taskValue)
+  if (cached !== undefined)
+    return cached
+  const extracted = extractPlainTextNote(taskValue.body).toLowerCase()
+  plainNoteSearchCache.set(taskValue, extracted)
+  return extracted
+}
+
 export const useTodoStore = defineStore('todo', () => {
   let deps: CreateTodoStoreDeps = {}
   let storage = createDefaultStorage()
   let engine = createDefaultSyncEngine(storage)
-  let inFlightSync: Promise<void> | null = null
+  let inFlightSync: Promise<SyncOutcome> | null = null
   let partitionEpoch = 0
+  const recordOpQueue = new Map<string, Promise<unknown>>()
+  const taskMutationSeq = new Map<string, number>()
 
   const activeUid = ref<string>(GUEST_PARTITION)
   const recordsMap = shallowRef<Map<string, TodoRecord>>(new Map())
   const pendingCount = ref(0)
   const lastSyncedAt = ref<number | null>(null)
   const syncing = ref(false)
+  const loading = ref(false)
+  const loadError = ref<string | null>(null)
   const initialized = ref(false)
   const activeNav = ref<ActiveNavTarget>({ type: 'smart', key: 'inbox' })
   const sortMode = ref<TodoSortMode>('updated')
   const todayKey = ref(formatLocalDateKey())
+  const nowMs = ref(Date.now())
   const selectedTaskId = ref<string | null>(null)
   const searchQuery = ref('')
   const notices = ref<SyncNotice[]>([])
@@ -127,6 +180,31 @@ export const useTodoStore = defineStore('todo', () => {
     if (custom.storage)
       storage = custom.storage
     engine = custom.syncEngine ?? createDefaultSyncEngine(storage)
+  }
+
+  function getTaskById(taskId: string): TodoTaskItem | null {
+    const record = recordsMap.value.get(taskId)
+    if (!record || record.kind !== 'task' || record.deletedAt !== null || !record.value)
+      return null
+    return {
+      id: record.id,
+      version: record.version,
+      value: record.value as TodoTaskValue,
+      updatedAt: record.updatedAt,
+    }
+  }
+
+  function getListById(listId: string): TodoListItem | null {
+    const record = recordsMap.value.get(listId)
+    if (!record || record.kind !== 'list' || record.deletedAt !== null || !record.value)
+      return null
+    const value = record.value as TodoListValue
+    return {
+      id: record.id,
+      version: record.version,
+      title: value.title,
+      updatedAt: record.updatedAt,
+    }
   }
 
   const lists = computed<TodoListItem[]>(() => {
@@ -157,7 +235,7 @@ export const useTodoStore = defineStore('todo', () => {
         })
       }
     }
-    return items.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    return items.sort((a, b) => compareDesc(a.updatedAt, b.updatedAt))
   })
 
   const listTitleMap = computed(() => new Map(lists.value.map(item => [item.id, item.title])))
@@ -213,7 +291,8 @@ export const useTodoStore = defineStore('todo', () => {
         const listName = task.value.listId
           ? (listTitleMap.value.get(task.value.listId) ?? '').toLowerCase()
           : ''
-        if (!titleMatch && !listName.includes(query))
+        const bodyMatch = getSearchableNoteText(task.value).includes(query)
+        if (!titleMatch && !listName.includes(query) && !bodyMatch)
           return false
       }
 
@@ -246,12 +325,12 @@ export const useTodoStore = defineStore('todo', () => {
         const da = extractDueDateInput(a.value)
         const db = extractDueDateInput(b.value)
         if (da && db)
-          return da.localeCompare(db) || b.updatedAt.localeCompare(a.updatedAt)
+          return compareAsc(da, db) || compareDesc(a.updatedAt, b.updatedAt)
         if (da)
           return -1
         if (db)
           return 1
-        return b.updatedAt.localeCompare(a.updatedAt)
+        return compareDesc(a.updatedAt, b.updatedAt)
       })
     }
     if (sortMode.value === 'importance') {
@@ -262,7 +341,7 @@ export const useTodoStore = defineStore('todo', () => {
         const ib = b.value.importance === 'high'
           ? 1
           : 0
-        return ib - ia || b.updatedAt.localeCompare(a.updatedAt)
+        return ib - ia || compareDesc(a.updatedAt, b.updatedAt)
       })
     }
     return active
@@ -272,10 +351,67 @@ export const useTodoStore = defineStore('todo', () => {
     return filteredTasks.value.filter(task => task.value.status === 'completed')
   })
 
+  const plannedGroups = computed<PlannedTaskGroup[]>(() => {
+    if (activeNav.value.type !== 'smart' || activeNav.value.key !== 'planned' || sortMode.value === 'importance')
+      return []
+
+    const buckets: Record<PlannedHorizonBucket, TodoTaskItem[]> = {
+      overdue: [],
+      today: [],
+      tomorrow: [],
+      later: [],
+    }
+
+    for (const task of activeTasks.value) {
+      const dueDateKey = extractDueDateInput(task.value)
+      if (!dueDateKey) {
+        buckets.later.push(task)
+        continue
+      }
+      const { bucket } = formatDueDateMeta(dueDateKey, todayKey.value)
+      buckets[bucket].push(task)
+    }
+
+    const specs: Array<{ key: PlannedHorizonBucket, label: string, tone: PlannedTaskGroup['tone'] }> = [
+      { key: 'overdue', label: '已逾期', tone: 'coral' },
+      { key: 'today', label: '今天', tone: 'blue' },
+      { key: 'tomorrow', label: '明天', tone: 'cyan' },
+      { key: 'later', label: '更晚', tone: 'neutral' },
+    ]
+
+    return specs
+      .filter(spec => buckets[spec.key].length > 0)
+      .map(spec => ({
+        ...spec,
+        tasks: buckets[spec.key],
+      }))
+  })
+
+  const viewProgress = computed<ViewProgress>(() => {
+    const completed = completedTasks.value.length
+    if (activeNav.value.type === 'smart' && activeNav.value.key === 'completed') {
+      return {
+        completed,
+        total: completed,
+        percent: completed > 0
+          ? 100
+          : 0,
+      }
+    }
+    const total = activeTasks.value.length + completed
+    return {
+      completed,
+      total,
+      percent: total > 0
+        ? Math.round((completed / total) * 100)
+        : 0,
+    }
+  })
+
   const selectedTask = computed<TodoTaskItem | null>(() => {
     if (!selectedTaskId.value)
       return null
-    return tasks.value.find(t => t.id === selectedTaskId.value) ?? null
+    return getTaskById(selectedTaskId.value)
   })
 
   const currentHeading = computed(() => {
@@ -308,6 +444,7 @@ export const useTodoStore = defineStore('todo', () => {
 
   function refreshTodayKey() {
     todayKey.value = formatLocalDateKey()
+    nowMs.value = Date.now()
   }
 
   function dismissNotice(id: string) {
@@ -326,8 +463,12 @@ export const useTodoStore = defineStore('todo', () => {
   async function switchPartition(uid: string | null) {
     const nextUid = uid || GUEST_PARTITION
     const currentEpoch = ++partitionEpoch
+    useToast().dismissToast()
     inFlightSync = null
     syncing.value = false
+    loading.value = true
+    loadError.value = null
+    initialized.value = false
     activeUid.value = nextUid
     recordsMap.value = new Map()
     pendingCount.value = 0
@@ -335,43 +476,110 @@ export const useTodoStore = defineStore('todo', () => {
     selectedTaskId.value = null
     notices.value = []
     activeNav.value = { type: 'smart', key: 'inbox' }
-    await refreshFromStorage(currentEpoch, nextUid)
-    if (partitionEpoch !== currentEpoch || activeUid.value !== nextUid)
-      return
-    initialized.value = true
-    if (canSyncRemotely())
-      void syncNow()
+
+    try {
+      await refreshFromStorage(currentEpoch, nextUid)
+      if (partitionEpoch !== currentEpoch || activeUid.value !== nextUid)
+        return
+      initialized.value = true
+      if (canSyncRemotely())
+        void syncNow()
+    }
+    catch (error) {
+      if (partitionEpoch !== currentEpoch || activeUid.value !== nextUid)
+        return
+      loadError.value = error instanceof Error
+        ? error.message
+        : '读取本地待办存储失败，请稍后重试。'
+    }
+    finally {
+      if (partitionEpoch === currentEpoch && activeUid.value === nextUid)
+        loading.value = false
+    }
   }
 
-  async function syncNow() {
-    if (!canSyncRemotely())
-      return
-    const online = deps.isOnline
+  async function retryLoadPartition() {
+    const target = activeUid.value === GUEST_PARTITION
+      ? null
+      : activeUid.value
+    await switchPartition(target)
+  }
+
+  function isOnlineNow(): boolean {
+    return deps.isOnline
       ? deps.isOnline()
       : (typeof navigator === 'undefined'
           ? true
           : navigator.onLine)
-    if (!online)
-      return
+  }
+
+  async function syncNow(): Promise<SyncOutcome> {
+    const auth = getAuth()
+    if (auth.status === 'reauth_required')
+      return 'reauth_required'
+    if (!canSyncRemotely())
+      return 'unauthenticated'
+    if (!isOnlineNow())
+      return 'offline'
 
     if (inFlightSync)
       return inFlightSync
 
     const targetUid = activeUid.value
     const targetEpoch = partitionEpoch
-    const authSnapshot = getAuth()
-    const targetSessionId = authSnapshot.sessionId ?? undefined
+    const targetSessionId = auth.sessionId ?? undefined
 
-    let run: Promise<void> | null = null
-    run = (async () => {
+    function isSameSession(): boolean {
+      const currentAuth = getAuth()
+      return (
+        partitionEpoch === targetEpoch
+        && activeUid.value === targetUid
+        && currentAuth.status === 'authenticated'
+        && currentAuth.uid === targetUid
+        && (currentAuth.sessionId ?? undefined) === targetSessionId
+      )
+    }
+
+    let needsFollowUpSync = false
+    let run: Promise<SyncOutcome> | null = null
+    run = (async (): Promise<SyncOutcome> => {
       syncing.value = true
       try {
-        const result = await engine.syncPartition(targetUid, targetSessionId)
-        if (partitionEpoch === targetEpoch && activeUid.value === targetUid) {
+        let hasErrorNotice = false
+        let hasConflictNotice = false
+
+        for (let pass = 0; pass < 2; pass++) {
+          const result = await engine.syncPartition(targetUid, targetSessionId)
+          if (!isSameSession())
+            return 'aborted'
+
           await refreshFromStorage(targetEpoch, targetUid)
-          for (const notice of result.notices)
+          if (!isSameSession())
+            return 'aborted'
+
+          for (const notice of result.notices) {
             pushNotice(notice)
+            if (notice.kind === 'error')
+              hasErrorNotice = true
+            else if (notice.kind === 'conflict')
+              hasConflictNotice = true
+          }
+
+          if (pendingCount.value === 0 || hasErrorNotice || hasConflictNotice || !isOnlineNow())
+            break
         }
+
+        if (!isSameSession())
+          return 'aborted'
+        if (hasErrorNotice)
+          return 'error'
+        if (hasConflictNotice)
+          return 'conflict'
+        if (pendingCount.value > 0) {
+          needsFollowUpSync = true
+          return 'pending'
+        }
+        return 'synced'
       }
       catch (error) {
         if (error instanceof ReauthRequiredError) {
@@ -379,13 +587,13 @@ export const useTodoStore = defineStore('todo', () => {
             deps.markReauthRequired(targetUid, targetSessionId)
           else
             sharedTokenManager.markReauthRequired(targetUid, targetSessionId)
-          return
+          return 'reauth_required'
         }
-        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
-          return
+        if (!isSameSession())
+          return 'aborted'
         if (error instanceof TodoApiError && error.status === 403) {
           pushNotice({ kind: 'error', message: '账号权限受限或尚未加入允许名单，本地待发更改已保留。' })
-          return
+          return 'error'
         }
         pushNotice({
           kind: 'error',
@@ -393,16 +601,44 @@ export const useTodoStore = defineStore('todo', () => {
             ? error.message
             : '同步失败，本地更改将在恢复连接后自动重试。',
         })
+        return 'error'
       }
       finally {
         if (inFlightSync === run) {
           syncing.value = false
           inFlightSync = null
         }
+        if (needsFollowUpSync && isSameSession() && isOnlineNow())
+          void syncNow()
       }
     })()
 
     inFlightSync = run
+    return run
+  }
+
+  function serializeRecordOp<T>(
+    recordId: string,
+    fn: (targetUid: string, targetEpoch: number) => Promise<T>,
+  ): Promise<T | undefined> {
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const key = `${targetUid}:${recordId}`
+    const prev = recordOpQueue.get(key) ?? Promise.resolve()
+    const run = prev
+      .catch(() => {})
+      .then(async () => {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          return undefined
+        return await fn(targetUid, targetEpoch)
+      })
+    const tail = run
+      .catch(() => {})
+      .finally(() => {
+        if (recordOpQueue.get(key) === tail)
+          recordOpQueue.delete(key)
+      })
+    recordOpQueue.set(key, tail)
     return run
   }
 
@@ -411,9 +647,9 @@ export const useTodoStore = defineStore('todo', () => {
     kind: 'list' | 'task',
     expectedVersion: number,
     value: TodoListValue | TodoTaskValue | null,
-  ) {
-    const targetUid = activeUid.value
-    const targetEpoch = partitionEpoch
+    targetUid = activeUid.value,
+    targetEpoch = partitionEpoch,
+  ): Promise<boolean> {
     const localOnly = targetUid === GUEST_PARTITION
     const { record } = await engine.enqueueMutation(
       targetUid,
@@ -421,7 +657,11 @@ export const useTodoStore = defineStore('todo', () => {
       { localOnly },
     )
     if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
-      return
+      return false
+    if (kind === 'task') {
+      const seqKey = `${targetUid}:${record.id}`
+      taskMutationSeq.set(seqKey, (taskMutationSeq.get(seqKey) ?? 0) + 1)
+    }
     const next = new Map(recordsMap.value)
     next.set(record.id, record)
     recordsMap.value = next
@@ -429,6 +669,7 @@ export const useTodoStore = defineStore('todo', () => {
       pendingCount.value += 1
     if (canSyncRemotely())
       void syncNow()
+    return true
   }
 
   async function createTask(input: {
@@ -436,10 +677,10 @@ export const useTodoStore = defineStore('todo', () => {
     important?: boolean
     dueDate?: string
     listId?: string
-  }) {
+  }): Promise<boolean> {
     const title = input.title.trim()
     if (!title)
-      return
+      return false
 
     const listId = input.listId !== undefined
       ? input.listId
@@ -467,84 +708,178 @@ export const useTodoStore = defineStore('todo', () => {
         : {}),
     }
 
-    await commitMutation(crypto.randomUUID(), 'task', 0, value)
+    try {
+      return await commitMutation(crypto.randomUUID(), 'task', 0, value)
+    }
+    catch {
+      return false
+    }
   }
 
-  async function updateTask(taskId: string, patch: TaskUpdatePatch) {
-    const current = tasks.value.find(item => item.id === taskId)
-    if (!current)
-      return
-    if (patch.title !== undefined && !patch.title.trim())
-      return
+  async function updateTask(taskId: string, patch: TaskUpdatePatch): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      if (!current)
+        return false
+      if (patch.title !== undefined && !patch.title.trim())
+        return false
 
-    const nextValue = buildUpdatedTaskValue(current.value, patch)
-    await commitMutation(current.id, 'task', current.version, nextValue)
-  }
-
-  async function toggleTaskComplete(taskId: string) {
-    const current = tasks.value.find(item => item.id === taskId)
-    if (!current)
-      return
-    const nextStatus: TodoStatus = current.value.status === 'completed'
-      ? 'notStarted'
-      : 'completed'
-    await updateTask(taskId, { status: nextStatus })
-  }
-
-  async function toggleTaskImportant(taskId: string) {
-    const current = tasks.value.find(item => item.id === taskId)
-    if (!current)
-      return
-    await updateTask(taskId, {
-      importance: current.value.importance === 'high'
-        ? 'normal'
-        : 'high',
+      const nextValue = buildUpdatedTaskValue(current.value, patch)
+      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
     })
+    return Boolean(committed)
   }
 
-  async function addChecklistItem(taskId: string, displayName: string) {
-    const current = tasks.value.find(item => item.id === taskId)
+  async function completeTask(taskId: string): Promise<{ previousStatus: TodoStatus, seq: number } | null> {
+    const result = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      if (!current || current.value.status === 'completed')
+        return null
+      const previousStatus = current.value.status
+      const nextValue = buildUpdatedTaskValue(current.value, { status: 'completed' })
+      const committed = await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+      if (!committed)
+        return null
+      return {
+        previousStatus,
+        seq: taskMutationSeq.get(`${targetUid}:${current.id}`) ?? 0,
+      }
+    })
+    return result ?? null
+  }
+
+  async function undoCompleteTask(taskId: string, expectedSeq: number, previousStatus: TodoStatus): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      if (taskMutationSeq.get(`${targetUid}:${taskId}`) !== expectedSeq)
+        return false
+      const current = getTaskById(taskId)
+      if (!current || current.value.status !== 'completed')
+        return false
+      const nextValue = buildUpdatedTaskValue(current.value, { status: previousStatus })
+      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+    })
+    return Boolean(committed)
+  }
+
+  async function toggleTaskComplete(taskId: string): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      if (!current)
+        return false
+      const nextStatus: TodoStatus = current.value.status === 'completed'
+        ? 'notStarted'
+        : 'completed'
+      const nextValue = buildUpdatedTaskValue(current.value, { status: nextStatus })
+      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+    })
+    return Boolean(committed)
+  }
+
+  async function toggleTaskImportant(taskId: string): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      if (!current)
+        return false
+      const nextValue = buildUpdatedTaskValue(current.value, {
+        importance: current.value.importance === 'high'
+          ? 'normal'
+          : 'high',
+      })
+      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+    })
+    return Boolean(committed)
+  }
+
+  async function addChecklistItem(taskId: string, displayName: string): Promise<boolean> {
     const trimmed = displayName.trim()
-    if (!current || !trimmed)
-      return
-    const items: TodoChecklistItem[] = [
-      ...(current.value.checklistItems ?? []),
-      {
-        id: crypto.randomUUID(),
-        displayName: trimmed,
-        isChecked: false,
-      },
-    ]
-    await updateTask(taskId, { checklistItems: items })
+    if (!trimmed)
+      return false
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      if (!current)
+        return false
+      const items: TodoChecklistItem[] = [
+        ...(current.value.checklistItems ?? []),
+        {
+          id: crypto.randomUUID(),
+          displayName: trimmed,
+          isChecked: false,
+        },
+      ]
+      const nextValue = buildUpdatedTaskValue(current.value, { checklistItems: items })
+      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+    })
+    return Boolean(committed)
   }
 
-  async function toggleChecklistItem(taskId: string, index: number) {
-    const current = tasks.value.find(item => item.id === taskId)
-    if (!current || !current.value.checklistItems?.[index])
-      return
-    const items = current.value.checklistItems.map((item, idx) =>
-      idx === index
-        ? { ...item, isChecked: !item.isChecked }
-        : item,
-    )
-    await updateTask(taskId, { checklistItems: items })
+  function resolveChecklistIndex(items: TodoChecklistItem[], selector: ChecklistItemSelector): number {
+    if (typeof selector === 'number') {
+      return selector >= 0 && selector < items.length
+        ? selector
+        : -1
+    }
+    if (selector.id)
+      return items.findIndex(item => item.id === selector.id)
+
+    const targetOccurrence = selector.occurrence ?? 0
+    let seen = 0
+    for (let idx = 0; idx < items.length; idx++) {
+      const item = items[idx]
+      if (!item.id && item.displayName === selector.displayName) {
+        if (seen === targetOccurrence)
+          return idx
+        seen++
+      }
+    }
+    return -1
   }
 
-  async function removeChecklistItem(taskId: string, index: number) {
-    const current = tasks.value.find(item => item.id === taskId)
-    if (!current || !current.value.checklistItems)
-      return
-    const items = current.value.checklistItems.filter((_, idx) => idx !== index)
-    await updateTask(taskId, { checklistItems: items })
+  async function toggleChecklistItem(taskId: string, selector: ChecklistItemSelector): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      const list = current?.value.checklistItems
+      if (!current || !list)
+        return false
+      const index = resolveChecklistIndex(list, selector)
+      if (index === -1)
+        return false
+      const items = list.map((item, idx) =>
+        idx === index
+          ? { ...item, isChecked: !item.isChecked }
+          : item,
+      )
+      const nextValue = buildUpdatedTaskValue(current.value, { checklistItems: items })
+      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+    })
+    return Boolean(committed)
   }
 
-  async function deleteTask(taskId: string) {
-    const current = tasks.value.find(item => item.id === taskId)
-    if (!current)
-      return
-    if (selectedTaskId.value === taskId)
-      selectedTaskId.value = null
-    await commitMutation(current.id, 'task', current.version, null)
+  async function removeChecklistItem(taskId: string, selector: ChecklistItemSelector): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      const list = current?.value.checklistItems
+      if (!current || !list)
+        return false
+      const index = resolveChecklistIndex(list, selector)
+      if (index === -1)
+        return false
+      const items = list.filter((_, idx) => idx !== index)
+      const nextValue = buildUpdatedTaskValue(current.value, { checklistItems: items })
+      return await commitMutation(current.id, 'task', current.version, nextValue, targetUid, targetEpoch)
+    })
+    return Boolean(committed)
+  }
+
+  async function deleteTask(taskId: string): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      if (!current)
+        return false
+      if (selectedTaskId.value === taskId)
+        selectedTaskId.value = null
+      return await commitMutation(current.id, 'task', current.version, null, targetUid, targetEpoch)
+    })
+    return Boolean(committed)
   }
 
   async function createList(title: string) {
@@ -558,24 +893,30 @@ export const useTodoStore = defineStore('todo', () => {
 
   async function renameList(listId: string, title: string) {
     const trimmed = title.trim()
-    const current = lists.value.find(item => item.id === listId)
-    if (!current || !trimmed)
+    if (!trimmed)
       return
-    await commitMutation(current.id, 'list', current.version, { title: trimmed })
+    await serializeRecordOp(listId, async (targetUid, targetEpoch) => {
+      const current = getListById(listId)
+      if (!current)
+        return
+      await commitMutation(current.id, 'list', current.version, { title: trimmed }, targetUid, targetEpoch)
+    })
   }
 
   async function deleteList(listId: string) {
-    const current = lists.value.find(item => item.id === listId)
-    if (!current)
-      return
-    const hasTasks = tasks.value.some(t => t.value.listId === listId)
-    if (hasTasks) {
-      pushNotice({ kind: 'conflict', message: '请先移动或删除该清单下的待办，再删除清单。' })
-      return
-    }
-    if (activeNav.value.type === 'list' && activeNav.value.listId === listId)
-      activeNav.value = { type: 'smart', key: 'inbox' }
-    await commitMutation(current.id, 'list', current.version, null)
+    await serializeRecordOp(listId, async (targetUid, targetEpoch) => {
+      const current = getListById(listId)
+      if (!current)
+        return
+      const hasTasks = tasks.value.some(t => t.value.listId === listId)
+      if (hasTasks) {
+        pushNotice({ kind: 'conflict', message: '请先移动或删除该清单下的待办，再删除清单。' })
+        return
+      }
+      if (activeNav.value.type === 'list' && activeNav.value.listId === listId)
+        activeNav.value = { type: 'smart', key: 'inbox' }
+      await commitMutation(current.id, 'list', current.version, null, targetUid, targetEpoch)
+    })
   }
 
   async function exportJson(): Promise<TodoExportSnapshot> {
@@ -585,6 +926,8 @@ export const useTodoStore = defineStore('todo', () => {
 
   return {
     activeUid,
+    loading,
+    loadError,
     initialized,
     syncing,
     pendingCount,
@@ -592,6 +935,7 @@ export const useTodoStore = defineStore('todo', () => {
     activeNav,
     sortMode,
     todayKey,
+    nowMs,
     selectedTaskId,
     searchQuery,
     notices,
@@ -602,14 +946,19 @@ export const useTodoStore = defineStore('todo', () => {
     listTaskCounts,
     activeTasks,
     completedTasks,
+    plannedGroups,
+    viewProgress,
     selectedTask,
     currentHeading,
     configureDeps,
     refreshFromStorage,
     switchPartition,
+    retryLoadPartition,
     syncNow,
     createTask,
     updateTask,
+    completeTask,
+    undoCompleteTask,
     toggleTaskComplete,
     toggleTaskImportant,
     addChecklistItem,

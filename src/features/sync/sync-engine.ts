@@ -79,12 +79,16 @@ export function createSyncEngine(deps: {
     const now = Date.now()
     const nowIso = new Date(now).toISOString()
     const recordId = input.id.toLowerCase()
+    const persisted = await storage.getRecord?.(uid, recordId)
+    const effectiveVersion = persisted && persisted.version > input.expectedVersion
+      ? persisted.version
+      : input.expectedVersion
     const mutation: QueuedMutation = {
       uid,
       mutationId: crypto.randomUUID(),
       id: recordId,
       kind: input.kind,
-      version: input.expectedVersion,
+      version: effectiveVersion,
       value: input.value
         ? cloneJson(input.value)
         : null,
@@ -101,8 +105,8 @@ export function createSyncEngine(deps: {
       id: recordId,
       kind: mutation.kind,
       version: options?.localOnly
-        ? input.expectedVersion + 1
-        : input.expectedVersion,
+        ? effectiveVersion + 1
+        : effectiveVersion,
       value: mutation.value,
       updatedAt: nowIso,
       deletedAt: mutation.value === null
