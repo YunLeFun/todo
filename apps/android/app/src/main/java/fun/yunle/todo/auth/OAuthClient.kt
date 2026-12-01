@@ -12,7 +12,11 @@ import java.net.URLEncoder
 
 sealed interface CallbackParseResult {
     data class Success(val code: String, val state: String) : CallbackParseResult
-    data class Failure(val message: String) : CallbackParseResult
+    data class Failure(
+        val message: String,
+        val state: String? = null,
+        val isProviderError: Boolean = false,
+    ) : CallbackParseResult
 }
 
 class OAuthClient(
@@ -66,21 +70,21 @@ class OAuthClient(
         val params = parseQueryParamsSafely(uri)
             ?: return CallbackParseResult.Failure("回调参数格式无效")
 
+        val state = params["state"]?.takeIf { it.isNotBlank() }
         val oauthError = params["error"]
         if (!oauthError.isNullOrBlank()) {
             val desc = params["error_description"]?.takeIf { it.isNotBlank() } ?: oauthError
-            return CallbackParseResult.Failure("授权未完成：$desc")
+            return CallbackParseResult.Failure("授权未完成：$desc", state = state, isProviderError = true)
         }
 
         val iss = params["iss"]
         if (!iss.isNullOrBlank() && iss != expectedIssuer) {
-            return CallbackParseResult.Failure("授权签发方不匹配")
+            return CallbackParseResult.Failure("授权签发方不匹配", state = state)
         }
 
         val code = params["code"].orEmpty()
-        val state = params["state"].orEmpty()
-        if (code.isBlank() || state.isBlank()) {
-            return CallbackParseResult.Failure("回调参数缺少授权码或状态校验")
+        if (code.isBlank() || state.isNullOrBlank()) {
+            return CallbackParseResult.Failure("回调参数缺少授权码或状态校验", state = state)
         }
         return CallbackParseResult.Success(code = code, state = state)
     }

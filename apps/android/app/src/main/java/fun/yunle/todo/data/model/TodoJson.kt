@@ -1,5 +1,6 @@
 package `fun`.yunle.todo.data.model
 
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
 
@@ -8,18 +9,83 @@ import java.time.Instant
  * Preserves unknown fields (e.g. `checklistItems`, `linkedResources`, `recurrence`, `group`) across round-trips.
  */
 object TodoJson {
+    const val MAX_MUTATION_JSONB_BYTES = 65_536
+    const val MAX_TASK_PAYLOAD_BYTES = MAX_MUTATION_JSONB_BYTES
+
     private val HTML_BR_REGEX = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
     private val HTML_BLOCK_BREAK_REGEX = Regex("</(?:p|div|li|h[1-6]|tr|blockquote)>", RegexOption.IGNORE_CASE)
     private val HTML_TAG_REGEX = Regex("<[^>]+>")
     private val MULTI_NEWLINE_REGEX = Regex("\\n{3,}")
+
+    /**
+     * Exact byte length of PostgreSQL `record_value::text` (`jsonb::text` with `": "` and `", "`,
+     * without escaping `/`). Used by all `/v1/todos/mutations` size guards.
+     */
+    fun estimatePgJsonbTextBytes(json: String): Int =
+        estimateValueBytes(JSONObject(json))
+
+    fun fitsMutationPayloadLimit(json: String): Boolean =
+        runCatching { estimatePgJsonbTextBytes(json) <= MAX_MUTATION_JSONB_BYTES }.getOrDefault(false)
+
+    fun fitsTaskPayloadLimit(json: String): Boolean = fitsMutationPayloadLimit(json)
+
+    private fun estimateValueBytes(value: Any?): Int = when (value) {
+        null, JSONObject.NULL -> 4
+        is JSONObject -> {
+            var total = 2
+            var first = true
+            val keys = value.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (!first) total += 2
+                first = false
+                total += pgJsonStringBytes(key) + 2 + estimateValueBytes(value.opt(key))
+            }
+            total
+        }
+        is JSONArray -> {
+            var total = 2
+            val len = value.length()
+            for (i in 0 until len) {
+                if (i > 0) total += 2
+                total += estimateValueBytes(value.opt(i))
+            }
+            total
+        }
+        is String -> pgJsonStringBytes(value)
+        is Boolean -> if (value) 4 else 5
+        is Number -> JSONObject.numberToString(value).toByteArray(Charsets.UTF_8).size
+        else -> pgJsonStringBytes(value.toString())
+    }
+
+    private fun pgJsonStringBytes(s: String): Int {
+        var bytes = 2
+        var i = 0
+        while (i < s.length) {
+            val cp = s.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            bytes += when {
+                cp == '"'.code || cp == '\\'.code ||
+                    cp == '\b'.code || cp == '\u000C'.code ||
+                    cp == '\n'.code || cp == '\r'.code || cp == '\t'.code -> 2
+                cp < 0x20 -> 6
+                cp < 0x80 -> 1
+                cp < 0x800 -> 2
+                cp < 0x10000 -> 3
+                else -> 4
+            }
+            i += charCount
+        }
+        return bytes
+    }
 
     fun parseListValue(rawJson: String): TodoListValue {
         val obj = JSONObject(rawJson)
         val groupObj = obj.optJSONObject("group")
         return TodoListValue(
             title = obj.optString("title", ""),
-            groupId = groupObj?.optString("id")?.takeIf { it.isNotBlank() },
-            groupName = groupObj?.optString("name")?.takeIf { it.isNotBlank() },
+            groupId = groupObj?.optString("id")?.takeIf { it.trim().isNotEmpty() },
+            groupName = groupObj?.optString("name")?.takeIf { it.trim().isNotEmpty() },
             rawJson = rawJson,
         )
     }
@@ -35,14 +101,42 @@ object TodoJson {
             body = body,
             dueDateTime = parseDateTime(obj.optJSONObject("dueDateTime")),
             completedDateTime = parseDateTime(obj.optJSONObject("completedDateTime")),
+            checklistItems = parseChecklistItems(obj.optJSONArray("checklistItems")),
+            linkedResources = parseLinkedResources(obj.optJSONArray("linkedResources")),
             rawJson = rawJson,
         )
     }
 
-    fun buildListJson(title: String, existingRawJson: String? = null): String {
-        val obj = existingRawJson?.let { JSONObject(it) } ?: JSONObject()
-        obj.put("title", title.trim())
-        return obj.toString()
+    fun buildListJson(
+        title: String,
+        existingRawJson: String? = null,
+        group: OptionalPatch<TodoListGroupRef?> = OptionalPatch.Unchanged,
+    ): String {
+        val out = JSONObject()
+        out.put("title", title.trim())
+        val resolvedGroup = when (group) {
+            is OptionalPatch.Set -> group.value?.let { ref ->
+                val name = ref.name.trim()
+                if (ref.id.trim().isNotEmpty() && name.isNotEmpty()) TodoListGroupRef(id = ref.id, name = name) else null
+            }
+            OptionalPatch.Unchanged -> existingRawJson?.let { raw ->
+                runCatching { JSONObject(raw).optJSONObject("group") }.getOrNull()?.let { g ->
+                    val id = g.optString("id", "")
+                    val name = g.optString("name", "")
+                    if (id.trim().isNotEmpty() && name.trim().isNotEmpty()) TodoListGroupRef(id = id, name = name) else null
+                }
+            }
+        }
+        if (resolvedGroup != null) {
+            out.put(
+                "group",
+                JSONObject().apply {
+                    put("id", resolvedGroup.id)
+                    put("name", resolvedGroup.name)
+                },
+            )
+        }
+        return out.toString()
     }
 
     fun buildNewTaskJson(
@@ -82,6 +176,7 @@ object TodoJson {
         importance: TodoImportance? = null,
         dueDateKey: OptionalPatch<String?> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
         nowIso: String = Instant.now().toString(),
     ): String {
         val obj = JSONObject(existingRawJson)
@@ -140,6 +235,60 @@ object TodoJson {
                     obj.remove("body")
                 } else {
                     obj.put("body", encodeTextBody(noteText.value ?: trimmed))
+                }
+            }
+            OptionalPatch.Unchanged -> Unit
+        }
+
+        when (checklistItems) {
+            is OptionalPatch.Set -> {
+                val existingArr = obj.optJSONArray("checklistItems")
+                val existingById = linkedMapOf<String, JSONObject>()
+                val preservedHidden = mutableListOf<Any>()
+                if (existingArr != null) {
+                    for (i in 0 until existingArr.length()) {
+                        val el = existingArr.opt(i)
+                        if (el !is JSONObject) {
+                            if (el != null && el != JSONObject.NULL) {
+                                preservedHidden.add(el)
+                            }
+                            continue
+                        }
+                        val existingDisplayName = el.optString("displayName", "").trim()
+                        if (existingDisplayName.isEmpty()) {
+                            preservedHidden.add(el)
+                            continue
+                        }
+                        val existingId = el.optString("id", "").takeIf { it.trim().isNotEmpty() }
+                        if (existingId != null && !existingById.containsKey(existingId)) {
+                            existingById[existingId] = el
+                        }
+                    }
+                }
+
+                val arr = JSONArray()
+                for (item in checklistItems.value) {
+                    val name = item.displayName.trim()
+                    if (name.isEmpty()) continue
+                    val exactId = item.id?.takeIf { it.trim().isNotEmpty() }
+                    val itemObj = item.rawJson?.let { raw -> runCatching { JSONObject(raw) }.getOrNull() }
+                        ?: exactId?.let { id -> existingById[id]?.let { existing -> JSONObject(existing.toString()) } }
+                        ?: JSONObject()
+                    if (exactId != null) {
+                        itemObj.put("id", exactId)
+                    }
+                    itemObj.put("displayName", name)
+                    itemObj.put("isChecked", item.isChecked)
+                    arr.put(itemObj)
+                }
+                for (hidden in preservedHidden) {
+                    arr.put(hidden)
+                }
+
+                if (arr.length() == 0) {
+                    obj.remove("checklistItems")
+                } else {
+                    obj.put("checklistItems", arr)
                 }
             }
             OptionalPatch.Unchanged -> Unit
@@ -209,6 +358,43 @@ object TodoJson {
                 TodoBody(content = raw, contentType = type)
             }
             else -> null
+        }
+    }
+
+    private fun parseChecklistItems(arr: JSONArray?): List<TodoChecklistItem> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val displayName = obj.optString("displayName", "").trim()
+                if (displayName.isEmpty()) continue
+                add(
+                    TodoChecklistItem(
+                        id = obj.optString("id", "").takeIf { it.trim().isNotEmpty() },
+                        displayName = displayName,
+                        isChecked = obj.optBoolean("isChecked", false),
+                        rawJson = obj.toString(),
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun parseLinkedResources(arr: JSONArray?): List<TodoLinkedResource> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                add(
+                    TodoLinkedResource(
+                        id = obj.optString("id", "").takeIf { it.isNotBlank() },
+                        webUrl = obj.optString("webUrl", "").takeIf { it.isNotBlank() },
+                        applicationName = obj.optString("applicationName", "").takeIf { it.isNotBlank() },
+                        displayName = obj.optString("displayName", "").takeIf { it.isNotBlank() },
+                        externalId = obj.optString("externalId", "").takeIf { it.isNotBlank() },
+                    ),
+                )
+            }
         }
     }
 

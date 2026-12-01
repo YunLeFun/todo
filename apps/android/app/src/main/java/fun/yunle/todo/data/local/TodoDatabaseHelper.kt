@@ -45,7 +45,8 @@ class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 created_at INTEGER NOT NULL,
                 seq INTEGER NOT NULL DEFAULT 0,
                 attempts INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT
+                last_error TEXT,
+                remove_group INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent(),
         )
@@ -67,13 +68,49 @@ class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             db.execSQL("ALTER TABLE queued_mutations ADD COLUMN seq INTEGER NOT NULL DEFAULT 0")
+            val orderedIds = mutableListOf<String>()
+            db.rawQuery(
+                """
+                SELECT mutation_id FROM queued_mutations
+                WHERE seq = 0
+                ORDER BY
+                  CASE
+                    WHEN kind = 'list' AND value_json IS NOT NULL THEN 0
+                    WHEN kind = 'task' THEN 1
+                    ELSE 2
+                  END ASC,
+                  version ASC,
+                  rowid ASC
+                """.trimIndent(),
+                null,
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    orderedIds.add(cursor.getString(0))
+                }
+            }
+            var nextSeq = 1L
+            val updateStmt = db.compileStatement("UPDATE queued_mutations SET seq = ? WHERE mutation_id = ?")
+            try {
+                for (mutationId in orderedIds) {
+                    updateStmt.clearBindings()
+                    updateStmt.bindLong(1, nextSeq)
+                    updateStmt.bindString(2, mutationId)
+                    updateStmt.executeUpdateDelete()
+                    nextSeq += 1L
+                }
+            } finally {
+                updateStmt.close()
+            }
             db.execSQL("DROP INDEX IF EXISTS idx_mutations_uid_created")
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_mutations_uid_seq ON queued_mutations(uid, seq, created_at)")
+        }
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE queued_mutations ADD COLUMN remove_group INTEGER NOT NULL DEFAULT 0")
         }
     }
 
     companion object {
         private const val DB_NAME = "yunle_todo.db"
-        private const val DB_VERSION = 2
+        private const val DB_VERSION = 3
     }
 }

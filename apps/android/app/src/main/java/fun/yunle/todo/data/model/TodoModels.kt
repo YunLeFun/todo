@@ -1,5 +1,7 @@
 package `fun`.yunle.todo.data.model
 
+import java.net.URI
+
 enum class TodoStatus(val wireValue: String) {
     NOT_STARTED("notStarted"),
     IN_PROGRESS("inProgress"),
@@ -45,6 +47,35 @@ data class TodoBody(
     val contentType: String = "text",
 )
 
+data class TodoChecklistItem(
+    val id: String? = null,
+    val displayName: String,
+    val isChecked: Boolean = false,
+    val rawJson: String? = null,
+)
+
+data class TodoLinkedResource(
+    val id: String? = null,
+    val webUrl: String? = null,
+    val applicationName: String? = null,
+    val displayName: String? = null,
+    val externalId: String? = null,
+) {
+    val safeHttpsUrl: String?
+        get() {
+            val raw = webUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+            if (!uri.scheme.equals("https", ignoreCase = true)) return null
+            if (uri.host.isNullOrBlank()) return null
+            return uri.toString()
+        }
+}
+
+data class TodoListGroupRef(
+    val id: String,
+    val name: String,
+)
+
 data class TodoListValue(
     val title: String,
     val groupId: String? = null,
@@ -60,10 +91,16 @@ data class TodoTaskValue(
     val body: TodoBody? = null,
     val dueDateTime: TodoDateTime? = null,
     val completedDateTime: TodoDateTime? = null,
+    val checklistItems: List<TodoChecklistItem> = emptyList(),
+    val linkedResources: List<TodoLinkedResource> = emptyList(),
     val rawJson: String,
 ) {
     val isCompleted: Boolean get() = status == TodoStatus.COMPLETED
     val isImportant: Boolean get() = importance == TodoImportance.HIGH
+    val checklistTotal: Int get() = checklistItems.size
+    val checklistDone: Int get() = checklistItems.count { it.isChecked }
+    val safeLinkedResources: List<TodoLinkedResource>
+        get() = linkedResources.filter { it.safeHttpsUrl != null }
 
     /**
      * Extract YYYY-MM-DD local date key from dueDateTime if present.
@@ -91,6 +128,7 @@ data class QueuedMutation(
     val createdAt: Long,
     val attempts: Int = 0,
     val lastError: String? = null,
+    val removeGroup: Boolean = false,
 )
 
 data class PartitionMeta(

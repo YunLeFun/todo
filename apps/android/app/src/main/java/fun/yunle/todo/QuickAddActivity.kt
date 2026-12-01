@@ -37,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,7 +61,13 @@ class QuickAddActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val repository = (application as TodoApplication).repository
-        applyIncomingIntent(intent)
+        if (savedInstanceState == null) {
+            applyIncomingIntent(intent)
+        } else {
+            val (title, note) = extractSharedText(intent)
+            incomingTitle = title
+            incomingNote = note
+        }
 
         setContent {
             TodoTheme {
@@ -90,8 +97,8 @@ class QuickAddActivity : ComponentActivity() {
 
     private fun extractSharedText(intent: Intent?): Pair<String, String> {
         if (intent?.action != Intent.ACTION_SEND) return "" to ""
-        val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
-        val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim().orEmpty()
+        val sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim().orEmpty()
+        val subject = intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim().orEmpty()
         if (sharedText.isEmpty()) {
             return clampTitleWithOverflowNote(subject, "")
         }
@@ -116,6 +123,28 @@ class QuickAddActivity : ComponentActivity() {
     }
 }
 
+internal object QuickAddDraftStore {
+    private const val MAX_ENTRIES = 8
+    private val drafts = object : LinkedHashMap<String, Pair<String, String>>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, String>>?): Boolean =
+            size > MAX_ENTRIES
+    }
+
+    @Synchronized
+    fun getOrInit(key: String, initialTitle: String, initialNote: String): Pair<String, String> =
+        drafts[key] ?: (initialTitle to initialNote).also { drafts[key] = it }
+
+    @Synchronized
+    fun put(key: String, title: String, note: String) {
+        drafts[key] = title to note
+    }
+
+    @Synchronized
+    fun remove(key: String) {
+        drafts.remove(key)
+    }
+}
+
 @Composable
 private fun QuickAddOverlay(
     repository: TodoRepository,
@@ -125,11 +154,15 @@ private fun QuickAddOverlay(
     onDismiss: () -> Unit,
 ) {
     val snapshot by repository.snapshot.collectAsState()
-    var title by remember(incomingRevision) { mutableStateOf(initialTitle) }
-    var note by remember(incomingRevision) { mutableStateOf(initialNote) }
-    var dueToday by remember { mutableStateOf(true) }
-    var important by remember { mutableStateOf(false) }
-    var selectedListId by remember { mutableStateOf<String?>(null) }
+    val draftKey = rememberSaveable(incomingRevision) { java.util.UUID.randomUUID().toString() }
+    val restored = remember(draftKey) {
+        QuickAddDraftStore.getOrInit(draftKey, initialTitle, initialNote)
+    }
+    var title by remember(draftKey) { mutableStateOf(restored.first) }
+    var note by remember(draftKey) { mutableStateOf(restored.second) }
+    var dueToday by rememberSaveable(incomingRevision) { mutableStateOf(true) }
+    var important by rememberSaveable(incomingRevision) { mutableStateOf(false) }
+    var selectedListId by rememberSaveable(incomingRevision) { mutableStateOf<String?>(null) }
     var saveError by remember(incomingRevision) { mutableStateOf<String?>(null) }
     val focusRequester = remember { FocusRequester() }
 
@@ -140,6 +173,21 @@ private fun QuickAddOverlay(
     val trimmedTitle = title.trim()
     val titleLength = trimmedTitle.codePointCount(0, trimmedTitle.length)
     val titleTooLong = titleLength > TodoRepository.MAX_TITLE_LENGTH
+    val dueDateKey = if (dueToday) TodoDateUtils.todayKey() else null
+    val recordTooLarge = remember(trimmedTitle, note, selectedListId, important, dueDateKey) {
+        TodoRepository.exceedsRecordSizeLimit(
+            title = trimmedTitle,
+            noteText = note.takeIf { it.isNotBlank() },
+            listId = selectedListId,
+            important = important,
+            dueDateKey = dueDateKey,
+        )
+    }
+
+    fun dismissAndClear() {
+        QuickAddDraftStore.remove(draftKey)
+        onDismiss()
+    }
 
     fun saveAndClose() {
         if (trimmedTitle.isEmpty()) return
@@ -147,18 +195,22 @@ private fun QuickAddOverlay(
             saveError = "标题最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $titleLength）"
             return
         }
+        if (recordTooLarge) {
+            saveError = "待办与备注合计超过 64 KB 上限，请精简后再保存"
+            return
+        }
         val created = repository.createTask(
             title = trimmedTitle,
             listId = selectedListId,
             important = important,
-            dueDateKey = if (dueToday) TodoDateUtils.todayKey() else null,
+            dueDateKey = dueDateKey,
             noteText = note.takeIf { it.isNotBlank() },
         )
         if (created == null) {
-            saveError = "保存待办失败，请检查标题长度或内容"
+            saveError = "保存待办失败，请检查标题与备注大小"
             return
         }
-        onDismiss()
+        dismissAndClear()
     }
 
     Box(
@@ -167,7 +219,7 @@ private fun QuickAddOverlay(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onDismiss,
+                onClick = ::dismissAndClear,
             )
             .imePadding()
             .navigationBarsPadding(),
@@ -201,7 +253,7 @@ private fun QuickAddOverlay(
                         text = "快速添加",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                     )
-                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                    IconButton(onClick = ::dismissAndClear, modifier = Modifier.size(32.dp)) {
                         Icon(
                             painter = painterResource(R.drawable.ic_close),
                             contentDescription = "关闭",
@@ -213,8 +265,9 @@ private fun QuickAddOverlay(
 
                 OutlinedTextField(
                     value = title,
-                    onValueChange = {
-                        title = it
+                    onValueChange = { nextTitle ->
+                        title = nextTitle
+                        QuickAddDraftStore.put(draftKey, nextTitle, note)
                         saveError = null
                     },
                     placeholder = { Text("准备做什么？") },
@@ -236,12 +289,22 @@ private fun QuickAddOverlay(
                         .focusRequester(focusRequester),
                 )
 
-                if (note.isNotEmpty()) {
+                if (note.isNotEmpty() || recordTooLarge) {
                     OutlinedTextField(
                         value = note,
-                        onValueChange = { note = it },
+                        onValueChange = { nextNote ->
+                            note = nextNote
+                            QuickAddDraftStore.put(draftKey, title, nextNote)
+                            saveError = null
+                        },
                         label = { Text("备注") },
-                        maxLines = 3,
+                        isError = recordTooLarge,
+                        supportingText = if (recordTooLarge) {
+                            { Text("待办与备注超过 64 KB，请精简后再保存") }
+                        } else {
+                            null
+                        },
+                        maxLines = 4,
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
@@ -262,7 +325,7 @@ private fun QuickAddOverlay(
                 ) {
                     Button(
                         onClick = { saveAndClose() },
-                        enabled = trimmedTitle.isNotEmpty() && !titleTooLong,
+                        enabled = trimmedTitle.isNotEmpty() && !titleTooLong && !recordTooLarge,
                     ) {
                         Text("保存待办")
                     }

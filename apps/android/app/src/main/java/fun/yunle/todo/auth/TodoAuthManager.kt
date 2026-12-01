@@ -17,7 +17,10 @@ class TodoAuthManager(
     private val oauthClient: OAuthClient = OAuthClient(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) {
+    private val authLock = Any()
     private val refreshMutex = Mutex()
+    private var callbackGeneration: Long = 0L
+    private var sessionGeneration: Long = 0L
     private var memoryAccessToken: MemoryAccessToken? = null
 
     private val _snapshot = MutableStateFlow(readInitialSnapshot())
@@ -30,22 +33,27 @@ class TodoAuthManager(
         val codeChallenge = PkceUtils.computeCodeChallenge(codeVerifier)
         val redirectUri = TodoConfig.REDIRECT_URI
 
-        storage.writePendingFlow(
-            PendingAuthFlow(
-                state = state,
-                nonce = nonce,
-                codeVerifier = codeVerifier,
-                redirectUri = redirectUri,
-                createdAt = nowMs(),
-            ),
-        )
+        synchronized(authLock) {
+            callbackGeneration += 1L
+            storage.writePendingFlow(
+                PendingAuthFlow(
+                    state = state,
+                    nonce = nonce,
+                    codeVerifier = codeVerifier,
+                    redirectUri = redirectUri,
+                    createdAt = nowMs(),
+                ),
+            )
+        }
 
+        // Unverified custom scheme requires explicit fresh consent on every authorization.
+        val prompt = if (switchAccount) "login consent select_account" else "login consent select_account"
         return oauthClient.buildAuthorizeUrl(
             redirectUri = redirectUri,
             state = state,
             nonce = nonce,
             codeChallenge = codeChallenge,
-            prompt = if (switchAccount) "login select_account" else null,
+            prompt = prompt,
         )
     }
 
@@ -64,23 +72,46 @@ class TodoAuthManager(
     }
 
     suspend fun completeCallback(uri: Uri): Result<AuthSnapshot> {
-        return try {
+        val startGeneration: Long
+        val flow: PendingAuthFlow
+        try {
             val parsed = when (val res = oauthClient.parseCallbackUri(uri)) {
                 is CallbackParseResult.Failure -> {
-                    _snapshot.value = _snapshot.value.copy(busy = false, errorMessage = res.message)
+                    synchronized(authLock) {
+                        val failureState = res.state
+                        if (failureState != null) {
+                            // Only surface & clear busy if this error matches the active pending flow.
+                            if (storage.consumePendingFlow(failureState) != null) {
+                                _snapshot.value = _snapshot.value.copy(busy = false, errorMessage = res.message)
+                            }
+                        } else if (!_snapshot.value.busy) {
+                            val diagnostic = if (res.isProviderError) {
+                                "授权回调缺少状态校验，请重新发起登录"
+                            } else {
+                                res.message
+                            }
+                            _snapshot.value = _snapshot.value.copy(errorMessage = diagnostic)
+                        }
+                    }
                     return Result.failure(IllegalArgumentException(res.message))
                 }
                 is CallbackParseResult.Success -> res
             }
 
-            val flow = storage.consumePendingFlow(parsed.state)
-            if (flow == null) {
-                val msg = "授权会话已过期或状态不匹配，请重新发起登录"
-                _snapshot.value = _snapshot.value.copy(busy = false, errorMessage = msg)
-                return Result.failure(IllegalStateException(msg))
+            synchronized(authLock) {
+                val consumed = storage.consumePendingFlow(parsed.state)
+                if (consumed == null) {
+                    val msg = "授权会话已过期或状态不匹配，请重新发起登录"
+                    if (!_snapshot.value.busy) {
+                        _snapshot.value = _snapshot.value.copy(errorMessage = msg)
+                    }
+                    return Result.failure(IllegalStateException(msg))
+                }
+                flow = consumed
+                startGeneration = callbackGeneration
+                _snapshot.value = _snapshot.value.copy(busy = true, errorMessage = null)
             }
 
-            _snapshot.value = _snapshot.value.copy(busy = true, errorMessage = null)
             val tokens = oauthClient.exchangeAuthorizationCode(
                 code = parsed.code,
                 redirectUri = flow.redirectUri,
@@ -91,34 +122,45 @@ class TodoAuthManager(
                 ?: throw OAuthTokenException(502, "missing_refresh_token", "认证服务未返回离线刷新令牌")
 
             val sessionId = UUID.randomUUID().toString()
-            storage.writeSession(
-                PersistedAuthSession(
+            synchronized(authLock) {
+                if (callbackGeneration != startGeneration) {
+                    return Result.failure(SessionSwitchedException())
+                }
+                callbackGeneration += 1L
+                sessionGeneration += 1L
+                storage.writeSession(
+                    PersistedAuthSession(
+                        uid = uid,
+                        sessionId = sessionId,
+                        refreshToken = refreshToken,
+                        reauthRequired = false,
+                        updatedAt = nowMs(),
+                    ),
+                )
+                memoryAccessToken = MemoryAccessToken(
                     uid = uid,
                     sessionId = sessionId,
-                    refreshToken = refreshToken,
-                    reauthRequired = false,
-                    updatedAt = nowMs(),
-                ),
-            )
-            memoryAccessToken = MemoryAccessToken(
-                uid = uid,
-                sessionId = sessionId,
-                token = tokens.accessToken,
-                expiresAtMs = nowMs() + tokens.expiresIn * 1000L,
-            )
-            val authenticated = AuthSnapshot(
-                status = AuthStatus.AUTHENTICATED,
-                uid = uid,
-                sessionId = sessionId,
-            )
-            _snapshot.value = authenticated
-            Result.success(authenticated)
+                    token = tokens.accessToken,
+                    expiresAtMs = nowMs() + tokens.expiresIn * 1000L,
+                )
+                val authenticated = AuthSnapshot(
+                    status = AuthStatus.AUTHENTICATED,
+                    uid = uid,
+                    sessionId = sessionId,
+                )
+                _snapshot.value = authenticated
+                return Result.success(authenticated)
+            }
         } catch (e: Exception) {
-            _snapshot.value = readInitialSnapshot().copy(
-                busy = false,
-                errorMessage = e.message ?: "登录失败，请稍后重试",
-            )
-            Result.failure(e)
+            synchronized(authLock) {
+                if (_snapshot.value.busy) {
+                    _snapshot.value = readInitialSnapshot().copy(
+                        busy = false,
+                        errorMessage = e.message ?: "登录失败，请稍后重试",
+                    )
+                }
+            }
+            return Result.failure(e)
         }
     }
 
@@ -127,88 +169,104 @@ class TodoAuthManager(
         expectedUid: String? = null,
         expectedSessionId: String? = null,
     ): String {
-        val session = storage.readSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
-        assertSessionMatches(session, expectedUid, expectedSessionId)
-        if (session.reauthRequired || session.refreshToken.isBlank()) {
-            throw ReauthRequiredException()
-        }
-
-        val current = memoryAccessToken
-        if (
-            !forceRefresh &&
-            current != null &&
-            current.uid == session.uid &&
-            current.sessionId == session.sessionId &&
-            current.expiresAtMs - TOKEN_SKEW_MS > nowMs()
-        ) {
-            return current.token
+        synchronized(authLock) {
+            val session = storage.readSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
+            assertSessionMatches(session, expectedUid, expectedSessionId)
+            if (session.reauthRequired || session.refreshToken.isBlank()) {
+                throw ReauthRequiredException()
+            }
+            val current = memoryAccessToken
+            if (
+                !forceRefresh &&
+                current != null &&
+                current.uid == session.uid &&
+                current.sessionId == session.sessionId &&
+                current.expiresAtMs - TOKEN_SKEW_MS > nowMs()
+            ) {
+                return current.token
+            }
         }
 
         return refreshMutex.withLock {
-            val latestSession = storage.readSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
-            assertSessionMatches(latestSession, expectedUid, expectedSessionId)
-            if (latestSession.reauthRequired || latestSession.refreshToken.isBlank()) {
-                throw ReauthRequiredException()
-            }
-            val latestMemory = memoryAccessToken
-            if (
-                !forceRefresh &&
-                latestMemory != null &&
-                latestMemory.uid == latestSession.uid &&
-                latestMemory.sessionId == latestSession.sessionId &&
-                latestMemory.expiresAtMs - TOKEN_SKEW_MS > nowMs()
-            ) {
-                return@withLock latestMemory.token
+            val capturedUid: String
+            val capturedSessionId: String
+            val capturedRefreshToken: String
+            val capturedGeneration: Long
+
+            synchronized(authLock) {
+                val latestSession = storage.readSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
+                assertSessionMatches(latestSession, expectedUid, expectedSessionId)
+                if (latestSession.reauthRequired || latestSession.refreshToken.isBlank()) {
+                    throw ReauthRequiredException()
+                }
+                val latestMemory = memoryAccessToken
+                if (
+                    !forceRefresh &&
+                    latestMemory != null &&
+                    latestMemory.uid == latestSession.uid &&
+                    latestMemory.sessionId == latestSession.sessionId &&
+                    latestMemory.expiresAtMs - TOKEN_SKEW_MS > nowMs()
+                ) {
+                    return@withLock latestMemory.token
+                }
+                capturedUid = latestSession.uid
+                capturedSessionId = latestSession.sessionId
+                capturedRefreshToken = latestSession.refreshToken
+                capturedGeneration = sessionGeneration
             }
 
-            val capturedUid = latestSession.uid
-            val capturedSessionId = latestSession.sessionId
             try {
-                val refreshed = oauthClient.refreshAccessToken(latestSession.refreshToken)
-                val currentAfterNetwork = storage.readSession()
-                if (
-                    currentAfterNetwork == null ||
-                    currentAfterNetwork.uid != capturedUid ||
-                    currentAfterNetwork.sessionId != capturedSessionId
-                ) {
-                    throw SessionSwitchedException()
-                }
-                val nextRefresh = refreshed.refreshToken ?: currentAfterNetwork.refreshToken
-                storage.writeSession(
-                    currentAfterNetwork.copy(
-                        refreshToken = nextRefresh,
-                        reauthRequired = false,
-                        updatedAt = nowMs(),
-                    ),
-                )
-                memoryAccessToken = MemoryAccessToken(
-                    uid = capturedUid,
-                    sessionId = capturedSessionId,
-                    token = refreshed.accessToken,
-                    expiresAtMs = nowMs() + refreshed.expiresIn * 1000L,
-                )
-                _snapshot.value = AuthSnapshot(
-                    status = AuthStatus.AUTHENTICATED,
-                    uid = capturedUid,
-                    sessionId = capturedSessionId,
-                )
-                refreshed.accessToken
-            } catch (e: OAuthTokenException) {
-                val currentAfterNetwork = storage.readSession()
-                if (
-                    currentAfterNetwork == null ||
-                    currentAfterNetwork.uid != capturedUid ||
-                    currentAfterNetwork.sessionId != capturedSessionId
-                ) {
-                    throw SessionSwitchedException()
-                }
-                if (e.status == 400 || e.status == 401 || e.code == "invalid_grant" || e.code == "unauthorized_client") {
-                    markReauthRequired(
-                        errorMessage = e.message,
-                        expectedUid = capturedUid,
-                        expectedSessionId = capturedSessionId,
+                val refreshed = oauthClient.refreshAccessToken(capturedRefreshToken)
+                synchronized(authLock) {
+                    val currentAfterNetwork = storage.readSession()
+                    if (
+                        sessionGeneration != capturedGeneration ||
+                        currentAfterNetwork == null ||
+                        currentAfterNetwork.uid != capturedUid ||
+                        currentAfterNetwork.sessionId != capturedSessionId
+                    ) {
+                        throw SessionSwitchedException()
+                    }
+                    val nextRefresh = refreshed.refreshToken ?: currentAfterNetwork.refreshToken
+                    storage.writeSession(
+                        currentAfterNetwork.copy(
+                            refreshToken = nextRefresh,
+                            reauthRequired = false,
+                            updatedAt = nowMs(),
+                        ),
                     )
-                    throw ReauthRequiredException()
+                    memoryAccessToken = MemoryAccessToken(
+                        uid = capturedUid,
+                        sessionId = capturedSessionId,
+                        token = refreshed.accessToken,
+                        expiresAtMs = nowMs() + refreshed.expiresIn * 1000L,
+                    )
+                    _snapshot.value = AuthSnapshot(
+                        status = AuthStatus.AUTHENTICATED,
+                        uid = capturedUid,
+                        sessionId = capturedSessionId,
+                    )
+                    return@withLock refreshed.accessToken
+                }
+            } catch (e: OAuthTokenException) {
+                synchronized(authLock) {
+                    val currentAfterNetwork = storage.readSession()
+                    if (
+                        sessionGeneration != capturedGeneration ||
+                        currentAfterNetwork == null ||
+                        currentAfterNetwork.uid != capturedUid ||
+                        currentAfterNetwork.sessionId != capturedSessionId
+                    ) {
+                        throw SessionSwitchedException()
+                    }
+                    if (e.status == 400 || e.status == 401 || e.code == "invalid_grant" || e.code == "unauthorized_client") {
+                        markReauthRequiredLocked(
+                            errorMessage = e.message,
+                            expectedUid = capturedUid,
+                            expectedSessionId = capturedSessionId,
+                        )
+                        throw ReauthRequiredException()
+                    }
                 }
                 throw e
             }
@@ -219,6 +277,16 @@ class TodoAuthManager(
         errorMessage: String? = null,
         expectedUid: String? = null,
         expectedSessionId: String? = null,
+    ) {
+        synchronized(authLock) {
+            markReauthRequiredLocked(errorMessage, expectedUid, expectedSessionId)
+        }
+    }
+
+    private fun markReauthRequiredLocked(
+        errorMessage: String?,
+        expectedUid: String?,
+        expectedSessionId: String?,
     ) {
         val existing = storage.readSession() ?: return
         if (expectedUid != null && existing.uid != expectedUid) return
@@ -235,14 +303,20 @@ class TodoAuthManager(
     }
 
     fun clearError() {
-        _snapshot.value = _snapshot.value.copy(errorMessage = null)
+        synchronized(authLock) {
+            _snapshot.value = _snapshot.value.copy(errorMessage = null)
+        }
     }
 
     fun signOut() {
-        memoryAccessToken = null
-        storage.clearPendingFlow()
-        storage.writeSession(null)
-        _snapshot.value = AuthSnapshot(status = AuthStatus.GUEST, uid = null, sessionId = null)
+        synchronized(authLock) {
+            callbackGeneration += 1L
+            sessionGeneration += 1L
+            memoryAccessToken = null
+            storage.clearPendingFlow()
+            storage.writeSession(null)
+            _snapshot.value = AuthSnapshot(status = AuthStatus.GUEST, uid = null, sessionId = null)
+        }
     }
 
     private fun assertSessionMatches(

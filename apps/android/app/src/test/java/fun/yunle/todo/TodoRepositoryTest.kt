@@ -7,6 +7,8 @@ import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.QueuedMutation
 import `fun`.yunle.todo.data.model.SyncPageResponse
+import `fun`.yunle.todo.data.model.TodoListGroupRef
+import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import org.junit.Assert.assertEquals
@@ -122,5 +124,146 @@ class TodoRepositoryTest {
         assertNull(repo.createTask(tooLong))
         assertNull(repo.createList(tooLong))
         assertTrue(repo.snapshot.value.tasks.isEmpty())
+    }
+
+    @Test
+    fun rejectsTasksExceedingMaxRecordBytes() {
+        val repo = createRepository()
+        val hugeNote = "x".repeat(TodoRepository.MAX_RECORD_BYTES + 100)
+        assertTrue(TodoRepository.exceedsRecordSizeLimit("正常标题", hugeNote))
+        assertNull(repo.createTask(title = "正常标题", noteText = hugeNote))
+        assertTrue(repo.snapshot.value.tasks.isEmpty())
+    }
+
+    @Test
+    fun checklistCrudAndSetTaskStatusRestorePreviousStatusForUndo() {
+        val repo = createRepository()
+        val task = repo.createTask(title = "准备发布")!!
+
+        val added1 = repo.addChecklistItem(task.id, "跑单元测试")!!
+        assertEquals(1, added1.value.checklistTotal)
+        val added2 = repo.addChecklistItem(task.id, "真机冒烟测试")!!
+        assertEquals(2, added2.value.checklistTotal)
+        assertEquals(0, added2.value.checklistDone)
+        assertEquals(listOf("跑单元测试", "真机冒烟测试"), added2.value.checklistItems.map { it.displayName })
+
+        val toggled = repo.toggleChecklistItem(task.id, 0)!!
+        assertEquals(1, toggled.value.checklistDone)
+        assertTrue(toggled.value.checklistItems[0].isChecked)
+
+        val removed = repo.removeChecklistItem(task.id, 0)!!
+        assertEquals(1, removed.value.checklistTotal)
+        assertEquals(listOf("真机冒烟测试"), removed.value.checklistItems.map { it.displayName })
+
+        repo.setTaskStatus(task.id, TodoStatus.IN_PROGRESS)
+        assertEquals(TodoStatus.IN_PROGRESS, repo.getTask(task.id)?.value?.status)
+
+        repo.toggleTaskCompleted(task.id)
+        assertTrue(repo.getTask(task.id)!!.value.isCompleted)
+
+        repo.setTaskStatus(task.id, TodoStatus.IN_PROGRESS)
+        assertEquals(TodoStatus.IN_PROGRESS, repo.getTask(task.id)?.value?.status)
+    }
+
+    @Test
+    fun listGroupsTrackRemoveGroupFlagsOnQueuedMutations() {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val noopApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
+                SyncPageResponse(emptyList(), cursor, false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
+                error("not flushed in this test")
+        }
+        val repo = TodoRepository(localStore = store, syncEngine = TodoSyncEngine(store, noopApi))
+        repo.setActiveUid("user-sync")
+
+        val listA = repo.createList("研发")!!
+        val listB = repo.createList("设计")!!
+        val group = TodoListGroupRef(id = "grp-work", name = "工作")
+
+        repo.setListGroup(listA.id, group)
+        repo.setListGroup(listB.id, group)
+        assertEquals("grp-work", repo.snapshot.value.lists.first { it.id == listA.id }.value.groupId)
+
+        val renamedCount = repo.renameListGroup("grp-work", "事业部")
+        assertEquals(2, renamedCount)
+        assertTrue(repo.snapshot.value.lists.all { it.value.groupName == "事业部" })
+
+        val afterRenameMutations = store.listMutations("user-sync")
+        assertFalse(afterRenameMutations.any { it.removeGroup })
+
+        repo.setListGroup(listA.id, null)
+        assertNull(repo.snapshot.value.lists.first { it.id == listA.id }.value.groupId)
+        val afterUnassign = store.listMutations("user-sync")
+        assertEquals(1, afterUnassign.count { it.id == listA.id && it.removeGroup })
+
+        val ungroupedCount = repo.ungroupLists("grp-work")
+        assertEquals(1, ungroupedCount)
+        assertTrue(repo.snapshot.value.lists.all { it.value.groupId == null })
+        val allMutations = store.listMutations("user-sync")
+        assertEquals(1, allMutations.count { it.id == listB.id && it.removeGroup })
+    }
+
+    @Test
+    fun updateListAppliesGroupOnlyPatchWithoutOverwritingConcurrentRename() {
+        val repo = createRepository()
+        val list = repo.createList("初始清单")!!
+
+        // Simulate another device renaming the list while ManageListDialog is open.
+        repo.renameList(list.id, "远程改名")
+
+        // User only changed group in ManageListDialog -> title=null preserves "远程改名".
+        val updated = repo.updateList(
+            listId = list.id,
+            title = null,
+            group = OptionalPatch.Set(TodoListGroupRef(id = "g1", name = "研发")),
+        )!!
+        assertEquals("远程改名", updated.value.title)
+        assertEquals("g1", updated.value.groupId)
+        assertEquals("研发", updated.value.groupName)
+
+        // Exact group ID with whitespace and 128 Unicode code points work consistently.
+        val spacedId = " grp-exact "
+        val emojiId = "\uD83D\uDE80".repeat(128)
+        val list2 = repo.createList("清单二", TodoListGroupRef(id = spacedId, name = "旧组"))!!
+        assertEquals(1, repo.renameListGroup(spacedId, "新组"))
+        assertEquals(spacedId, repo.snapshot.value.lists.first { it.id == list2.id }.value.groupId)
+        assertEquals("新组", repo.snapshot.value.lists.first { it.id == list2.id }.value.groupName)
+        assertEquals(1, repo.ungroupLists(spacedId))
+
+        val list3 = repo.createList("清单三", TodoListGroupRef(id = emojiId, name = "表情组"))!!
+        assertEquals(1, repo.renameListGroup(emojiId, "表情组2"))
+        assertEquals(emojiId, repo.snapshot.value.lists.first { it.id == list3.id }.value.groupId)
+    }
+
+    @Test
+    fun toggleAndNoteUpdatesHonorPgJsonbMutationLimitAndTaskDetailDraftReconcilePreservesDirtyFields() {
+        val repo = createRepository()
+        val note61k = "n".repeat(61_000)
+        val validLargeTask = repo.createTask(title = "大备注任务", noteText = note61k)!!
+        assertNotNull(repo.toggleTaskCompleted(validLargeTask.id))
+        assertNotNull(repo.toggleTaskImportant(validLargeTask.id))
+
+        val borderNote = "b".repeat(65_420)
+        val borderTask = repo.createTask(title = "极限任务", noteText = borderNote)!!
+        // Toggling completed/important would add completedDateTime/importance pushing pg jsonb::text > 65,536 -> rejected.
+        assertNull(repo.toggleTaskCompleted(borderTask.id))
+
+        val draft = `fun`.yunle.todo.ui.TaskDetailDraft.fromTask(validLargeTask).copy(
+            noteText = "未保存的备注草稿",
+            noteDirty = true,
+            newStepText = "未提交的步骤输入",
+        )
+        val ackedTask = validLargeTask.copy(
+            version = validLargeTask.version + 1,
+            value = validLargeTask.value.copy(
+                importance = `fun`.yunle.todo.data.model.TodoImportance.HIGH,
+            ),
+        )
+        val reconciled = draft.reconcile(ackedTask)
+        assertEquals("未保存的备注草稿", reconciled.noteText)
+        assertEquals("未提交的步骤输入", reconciled.newStepText)
+        assertTrue(reconciled.important)
     }
 }

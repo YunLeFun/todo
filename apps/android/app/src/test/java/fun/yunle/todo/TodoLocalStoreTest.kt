@@ -180,4 +180,103 @@ class TodoLocalStoreTest {
         val ordered = store.listMutations(uid)
         assertEquals(listOf("m-first", "m-second"), ordered.map { it.mutationId })
     }
+
+    @Test
+    fun upgradeFromV1BackfillsSeqToPreserveInsertionOrderAfterClockRollback() {
+        val context = RuntimeEnvironment.getApplication()
+        val dbFile = context.getDatabasePath("yunle_todo.db")
+        dbFile.parentFile?.mkdirs()
+
+        // Pre-seed a v1 schema database before TodoDatabaseHelper opens at v2.
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { v1 ->
+            v1.execSQL(
+                """
+                CREATE TABLE todo_records (
+                    uid TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL,
+                    value_json TEXT, updated_at TEXT NOT NULL, deleted_at TEXT, PRIMARY KEY (uid, id)
+                )
+                """.trimIndent(),
+            )
+            v1.execSQL(
+                """
+                CREATE TABLE queued_mutations (
+                    uid TEXT NOT NULL, mutation_id TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL,
+                    version INTEGER NOT NULL, value_json TEXT, created_at INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT
+                )
+                """.trimIndent(),
+            )
+            v1.execSQL("CREATE INDEX idx_mutations_uid_created ON queued_mutations(uid, created_at)")
+            v1.execSQL("CREATE TABLE partition_meta (uid TEXT PRIMARY KEY, cursor TEXT NOT NULL DEFAULT '0', last_synced_at INTEGER)")
+
+            // Insert list create first with a high clock, then dependent task create after clock rollback.
+            v1.execSQL("INSERT INTO queued_mutations VALUES ('u1', 'm1-list', 'l1', 'list', 0, '{\"title\":\"L\"}', 9000000, 0, NULL)")
+            v1.execSQL("INSERT INTO queued_mutations VALUES ('u1', 'm2-task', 't1', 'task', 0, '{\"title\":\"T\",\"status\":\"notStarted\",\"listId\":\"l1\"}', 1000, 0, NULL)")
+            v1.version = 1
+        }
+
+        val store = SqliteTodoLocalStore(context)
+        val ordered = store.listMutations("u1")
+        assertEquals(listOf("m1-list", "m2-task"), ordered.map { it.mutationId })
+        assertTrue(ordered.none { it.removeGroup })
+    }
+
+    @Test
+    fun persistsRemoveGroupFlagAcrossReopen() {
+        val context = RuntimeEnvironment.getApplication()
+        val store = SqliteTodoLocalStore(context)
+        val mutation = QueuedMutation(
+            uid = "u-grp",
+            mutationId = "m-ungroup",
+            id = "list-1",
+            kind = TodoRecordKind.LIST,
+            version = 2,
+            valueJson = TodoJson.buildListJson("工作"),
+            createdAt = 500L,
+            removeGroup = true,
+        )
+        store.putMutation(mutation)
+
+        val reopened = SqliteTodoLocalStore(context)
+        val loaded = reopened.listMutations("u-grp").single()
+        assertTrue(loaded.removeGroup)
+    }
+
+    @Test
+    fun upgradeFromV1PlacesRetriedListCreationBeforeDependentTask() {
+        val context = RuntimeEnvironment.getApplication()
+        val dbFile = context.getDatabasePath("yunle_todo.db")
+        dbFile.parentFile?.mkdirs()
+
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { v1 ->
+            v1.execSQL(
+                """
+                CREATE TABLE todo_records (
+                    uid TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL,
+                    value_json TEXT, updated_at TEXT NOT NULL, deleted_at TEXT, PRIMARY KEY (uid, id)
+                )
+                """.trimIndent(),
+            )
+            v1.execSQL(
+                """
+                CREATE TABLE queued_mutations (
+                    uid TEXT NOT NULL, mutation_id TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL,
+                    version INTEGER NOT NULL, value_json TEXT, created_at INTEGER NOT NULL,
+                    attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT
+                )
+                """.trimIndent(),
+            )
+            v1.execSQL("CREATE INDEX idx_mutations_uid_created ON queued_mutations(uid, created_at)")
+            v1.execSQL("CREATE TABLE partition_meta (uid TEXT PRIMARY KEY, cursor TEXT NOT NULL DEFAULT '0', last_synced_at INTEGER)")
+
+            // Dependent task has lower rowid because INSERT OR REPLACE bumped the retried list mutation rowid.
+            v1.execSQL("INSERT INTO queued_mutations VALUES ('u-retry', 'm-task', 't-dep', 'task', 0, '{\"title\":\"子任务\",\"status\":\"notStarted\",\"listId\":\"l-retried\"}', 1000, 0, NULL)")
+            v1.execSQL("INSERT INTO queued_mutations VALUES ('u-retry', 'm-list', 'l-retried', 'list', 0, '{\"title\":\"重试清单\"}', 2000, 1, 'timeout')")
+            v1.version = 1
+        }
+
+        val store = SqliteTodoLocalStore(context)
+        val ordered = store.listMutations("u-retry")
+        assertEquals(listOf("m-list", "m-task"), ordered.map { it.mutationId })
+    }
 }

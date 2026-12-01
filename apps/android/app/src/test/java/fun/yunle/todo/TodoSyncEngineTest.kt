@@ -13,9 +13,11 @@ import `fun`.yunle.todo.data.sync.SubjectMismatchException
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoApiException
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -223,6 +225,171 @@ class TodoSyncEngineTest {
     }
 
     @Test
+    fun inflightPullDoesNotOverwriteMutationQueuedDuringHttpSync() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val pullGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val pullStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val postGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val postStarted = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse {
+                if (cursor == "0") {
+                    pullStarted.complete(Unit)
+                    pullGate.await()
+                    return SyncPageResponse(
+                        records = listOf(
+                            TodoRecord(
+                                id = "task-race",
+                                kind = TodoRecordKind.TASK,
+                                version = 1,
+                                valueJson = TodoJson.buildNewTaskJson("云端旧标题"),
+                                updatedAt = "2026-12-01T08:00:00Z",
+                            ),
+                        ),
+                        cursor = "1",
+                        hasMore = false,
+                    )
+                }
+                return SyncPageResponse(emptyList(), cursor, false)
+            }
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
+                postStarted.complete(Unit)
+                postGate.await()
+                return MutationSuccessResponse(
+                    TodoRecord(
+                        id = mutation.id,
+                        kind = mutation.kind,
+                        version = mutation.version + 1,
+                        valueJson = mutation.valueJson,
+                        updatedAt = "2026-12-01T09:00:00Z",
+                    ),
+                )
+            }
+        }
+
+        store.putRecords(
+            "uid-race",
+            listOf(
+                TodoRecord(
+                    id = "task-race",
+                    kind = TodoRecordKind.TASK,
+                    version = 1,
+                    valueJson = TodoJson.buildNewTaskJson("初始标题"),
+                    updatedAt = "2026-12-01T07:00:00Z",
+                ),
+            ),
+        )
+        val engine = TodoSyncEngine(store, fakeApi)
+
+        var syncRes: `fun`.yunle.todo.data.model.SyncRunResult? = null
+        val syncJob = launch {
+            syncRes = engine.syncPartition("uid-race")
+        }
+
+        pullStarted.await()
+        // Enqueue a local edit WHILE the sync() HTTP pull is already in flight!
+        engine.enqueueMutation(
+            uid = "uid-race",
+            id = "task-race",
+            kind = TodoRecordKind.TASK,
+            expectedVersion = 1,
+            valueJson = TodoJson.buildNewTaskJson("本地并发新标题"),
+            localOnly = false,
+        )
+        pullGate.complete(Unit)
+        postStarted.await()
+
+        // Verify pullAll did NOT temporarily overwrite the optimistic local row BEFORE applyMutation completes.
+        val beforeAck = store.getRecord("uid-race", "task-race")!!
+        assertEquals("本地并发新标题", TodoJson.parseTaskValue(beforeAck.valueJson!!).title)
+
+        postGate.complete(Unit)
+        syncJob.join()
+
+        assertEquals(1, syncRes!!.flushedCount)
+        val finalRec = store.getRecord("uid-race", "task-race")!!
+        assertEquals("本地并发新标题", TodoJson.parseTaskValue(finalRec.valueJson!!).title)
+        assertEquals(2, finalRec.version)
+    }
+
+    @Test
+    fun lostReceiptFollowedByRemoteTombstoneAppliesDeletionDuringReconciliation() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val uid = "uid-tombstone"
+        val taskId = "task-gone"
+
+        store.putRecords(
+            uid,
+            listOf(
+                TodoRecord(
+                    id = taskId,
+                    kind = TodoRecordKind.TASK,
+                    version = 1,
+                    valueJson = TodoJson.buildNewTaskJson("原始任务"),
+                    updatedAt = "2026-12-01T08:00:00Z",
+                ),
+            ),
+        )
+        val engine = TodoSyncEngine(
+            store,
+            object : TodoApiClient {
+                override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse {
+                    return if (cursor == "0") {
+                        SyncPageResponse(
+                            records = listOf(
+                                TodoRecord(
+                                    id = taskId,
+                                    kind = TodoRecordKind.TASK,
+                                    version = 3,
+                                    valueJson = null,
+                                    updatedAt = "2026-12-01T09:30:00Z",
+                                    deletedAt = "2026-12-01T09:30:00Z",
+                                ),
+                            ),
+                            cursor = "5",
+                            hasMore = false,
+                        )
+                    } else {
+                        SyncPageResponse(emptyList(), cursor, false)
+                    }
+                }
+
+                override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
+                    // Server replays the already-committed v2 receipt for the retried mutation.
+                    return MutationSuccessResponse(
+                        TodoRecord(
+                            id = taskId,
+                            kind = TodoRecordKind.TASK,
+                            version = 2,
+                            valueJson = TodoJson.buildNewTaskJson("本地已提交但丢失回执的标题"),
+                            updatedAt = "2026-12-01T09:00:00Z",
+                        ),
+                    )
+                }
+            },
+        )
+
+        engine.enqueueMutation(
+            uid = uid,
+            id = taskId,
+            kind = TodoRecordKind.TASK,
+            expectedVersion = 1,
+            valueJson = TodoJson.buildNewTaskJson("本地已提交但丢失回执的标题"),
+            localOnly = false,
+        )
+
+        engine.syncPartition(uid)
+
+        val finalRecord = store.getRecord(uid, taskId)!!
+        assertEquals(3, finalRecord.version)
+        assertNotNull(finalRecord.deletedAt)
+        assertNull(finalRecord.valueJson)
+        assertEquals("5", store.getMeta(uid).cursor)
+    }
+
+    @Test
     fun httpClientRejectsMismatchedYunleTodoSubjectHeader() = runTest {
         val mockClient = HttpTodoApiClient(
             apiOrigin = "https://todo-api.yunle.fun",
@@ -250,5 +417,64 @@ class TodoSyncEngineTest {
         assertNotNull(mismatch)
         assertEquals("expected-uid", mismatch!!.expectedUid)
         assertEquals("other-uid", mismatch.actualUid)
+    }
+
+    @Test
+    fun httpClientSendsRemoveGroupOnlyWhenFlagIsSet() = runTest {
+        val sentBodies = mutableListOf<String>()
+        val mockClient = HttpTodoApiClient(
+            apiOrigin = "https://todo-api.yunle.fun",
+            tokenProvider = { _, _, _ -> "test-token" },
+            connectionFactory = { url ->
+                val out = java.io.ByteArrayOutputStream()
+                object : HttpURLConnection(url) {
+                    override fun connect() = Unit
+                    override fun disconnect() = Unit
+                    override fun usingProxy(): Boolean = false
+                    override fun getOutputStream(): java.io.OutputStream = out
+                    override fun getResponseCode(): Int {
+                        sentBodies.add(out.toString(Charsets.UTF_8.name()))
+                        return 200
+                    }
+
+                    override fun getInputStream(): InputStream =
+                        ByteArrayInputStream(
+                            """{"record":{"id":"list-1","kind":"list","version":2,"value":{"title":"清单"},"updatedAt":"2026-12-01T10:00:00Z","deletedAt":null}}""".toByteArray(),
+                        )
+                }
+            },
+        )
+
+        mockClient.applyMutation(
+            QueuedMutation(
+                uid = "u1",
+                mutationId = "m1",
+                id = "list-1",
+                kind = TodoRecordKind.LIST,
+                version = 1,
+                valueJson = TodoJson.buildListJson("清单"),
+                createdAt = 1L,
+                removeGroup = false,
+            ),
+            expectedUid = "u1",
+        )
+        mockClient.applyMutation(
+            QueuedMutation(
+                uid = "u1",
+                mutationId = "m2",
+                id = "list-1",
+                kind = TodoRecordKind.LIST,
+                version = 2,
+                valueJson = TodoJson.buildListJson("清单"),
+                createdAt = 2L,
+                removeGroup = true,
+            ),
+            expectedUid = "u1",
+        )
+
+        val firstJson = org.json.JSONObject(sentBodies[0])
+        val secondJson = org.json.JSONObject(sentBodies[1])
+        assertTrue(!firstJson.has("removeGroup"))
+        assertTrue(secondJson.getBoolean("removeGroup"))
     }
 }

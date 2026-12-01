@@ -34,6 +34,11 @@ class KeystoreAuthSessionStorage(
     @Synchronized
     override fun readSession(): PersistedAuthSession? {
         val raw = sessionPrefs.getString(KEY_SESSION_BLOB, null) ?: return null
+        if (raw.startsWith("plain:v1:")) {
+            // Remove recoverable plaintext credentials written by pre-hardening builds.
+            sessionPrefs.edit().remove(KEY_SESSION_BLOB).apply()
+            return null
+        }
         val json = decryptString(raw) ?: return null
         return runCatching {
             val obj = JSONObject(json)

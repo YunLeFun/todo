@@ -353,6 +353,214 @@ class TodoAuthManagerTest {
         )
     }
 
+    @Test
+    fun legacyPlaintextBlobIsDeletedOnReadSession() {
+        val context = RuntimeEnvironment.getApplication()
+        val prefs = context.getSharedPreferences("yunle_todo_auth_secure", android.content.Context.MODE_PRIVATE)
+        prefs.edit().putString("session_v1", "plain:v1:eyJ1aWQiOiJ1MSIsInJlZnJlc2hUb2tlbiI6InIxIn0=").commit()
+
+        val storage = KeystoreAuthSessionStorage(context)
+        assertNull(storage.readSession())
+        assertNull(prefs.getString("session_v1", null))
+    }
+
+    @Test
+    fun lateCallbackAfterSignOutIsDiscardedAndStaleErrorPreservesActiveFlow() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        val exchangeGate = CompletableDeferred<Unit>()
+        val exchangeStarted = CompletableDeferred<Unit>()
+
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeHttpConnection(url) {
+                        exchangeStarted.complete(Unit)
+                        kotlinx.coroutines.runBlocking { exchangeGate.await() }
+                        FakeResponse(200, """{"access_token":"acc-late","refresh_token":"ref-late","token_type":"Bearer","expires_in":300}""")
+                    }
+                    url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-late"))
+                    }
+                    else -> error("Unexpected URL: $url")
+                }
+            },
+        )
+
+        val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+        val authUrl = manager.beginAuthUrl(switchAccount = false)
+        assertTrue(Uri.parse(authUrl).getQueryParameter("prompt") == "login consent select_account")
+        val state = Uri.parse(authUrl).getQueryParameter("state")!!
+
+        // Stale denial with mismatched state must NOT wipe active flow or inject error into newer attempt.
+        val staleErr = manager.completeCallback(Uri.parse("fun.yunle.todo:/oauth/callback?error=access_denied&state=other-state"))
+        assertTrue(staleErr.isFailure)
+        assertNull(manager.snapshot.value.errorMessage)
+
+        var callbackResult: Result<`fun`.yunle.todo.auth.AuthSnapshot>? = null
+        val job = launch {
+            callbackResult = manager.completeCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c1&state=$state"))
+        }
+        exchangeStarted.await()
+        assertTrue(manager.snapshot.value.busy)
+
+        // User cancels/signs out while token exchange is in flight.
+        manager.signOut()
+        exchangeGate.complete(Unit)
+        job.join()
+
+        assertTrue(callbackResult!!.isFailure)
+        assertTrue(callbackResult!!.exceptionOrNull() is SessionSwitchedException)
+        assertEquals(AuthStatus.GUEST, manager.snapshot.value.status)
+        assertNull(storage.readSession())
+    }
+
+    @Test
+    fun deletedCloudListCausesLaterGuestTasksToMigrateToInbox() = runTest {
+        val context = RuntimeEnvironment.getApplication()
+        val store = SqliteTodoLocalStore(context)
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse =
+                SyncPageResponse(emptyList(), "1", false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse =
+                MutationSuccessResponse(
+                    TodoRecord(
+                        id = mutation.id,
+                        kind = mutation.kind,
+                        version = mutation.version + 1,
+                        valueJson = mutation.valueJson,
+                        updatedAt = "2026-12-01T12:00:00Z",
+                    ),
+                )
+        }
+
+        val repo = TodoRepository(store, TodoSyncEngine(store, fakeApi))
+        val guestList = repo.createList("旅行")!!
+        repo.createTask(title = "订机票", listId = guestList.id)!!
+
+        repo.setActiveSession("uid-del-list", "sess-1")
+        assertEquals(1, repo.migrateLocalTasksToActiveAccount())
+        assertTrue(repo.syncNow().isSuccess)
+
+        // Delete the cloud copy of the migrated list.
+        val cloudListId = repo.snapshot.value.lists.single().id
+        repo.deleteList(cloudListId)
+        assertTrue(repo.syncNow().isSuccess)
+
+        // Add another task to the preserved guest list in LOCAL_UID, then migrate again.
+        repo.setActiveSession(TodoConfig.LOCAL_UID, null)
+        repo.createTask(title = "带充电宝", listId = guestList.id)!!
+
+        repo.setActiveSession("uid-del-list", "sess-2")
+        assertEquals(1, repo.migrateLocalTasksToActiveAccount())
+        val migratedSecond = repo.snapshot.value.tasks.first { it.value.title == "带充电宝" }
+        assertNull(migratedSecond.value.listId)
+        assertTrue(repo.syncNow().isSuccess)
+    }
+
+    @Test
+    fun accountPickerDoesNotDiscardInflightRotatedRefreshToken() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        val refreshGate = CompletableDeferred<Unit>()
+        val refreshStarted = CompletableDeferred<Unit>()
+
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                FakeHttpConnection(url) {
+                    refreshStarted.complete(Unit)
+                    kotlinx.coroutines.runBlocking { refreshGate.await() }
+                    FakeResponse(
+                        200,
+                        """{"access_token":"acc-rotated","refresh_token":"ref-a2","token_type":"Bearer","expires_in":300}""",
+                    )
+                }
+            },
+        )
+        storage.writeSession(PersistedAuthSession(uid = "uid-a", sessionId = "sess-a", refreshToken = "ref-a1", updatedAt = now))
+        val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+
+        var refreshedToken: String? = null
+        val job = launch {
+            refreshedToken = manager.getAccessToken(forceRefresh = true, expectedUid = "uid-a", expectedSessionId = "sess-a")
+        }
+        refreshStarted.await()
+
+        // User opens account switcher (increments callbackGeneration), then cancels without completing login.
+        manager.beginAuthUrl(switchAccount = true)
+        storage.clearPendingFlow()
+
+        refreshGate.complete(Unit)
+        job.join()
+
+        assertEquals("acc-rotated", refreshedToken)
+        assertEquals("ref-a2", storage.readSession()?.refreshToken)
+        assertEquals(AuthStatus.AUTHENTICATED, manager.snapshot.value.status)
+    }
+
+    @Test
+    fun statelesOAuthErrorNeverSurfacesProviderSuppliedDescription() = runTest {
+        val storage = InMemoryAuthSessionStorage { 1_000_000L }
+        val manager = TodoAuthManager(storage = storage, oauthClient = OAuthClient(), nowMs = { 1_000_000L })
+
+        val res = manager.completeCallback(
+            Uri.parse("fun.yunle.todo:/oauth/callback?error=access_denied&error_description=FakePhishingPrompt"),
+        )
+        assertTrue(res.isFailure)
+        val shown = manager.snapshot.value.errorMessage.orEmpty()
+        assertTrue(shown.isNotEmpty())
+        assertTrue(!shown.contains("FakePhishingPrompt"))
+    }
+
+    @Test
+    fun signOutDuringAuthCallbackNeverReactivatesSignedOutAccount() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        val exchangeGate = CompletableDeferred<Unit>()
+        val exchangeStarted = CompletableDeferred<Unit>()
+
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeHttpConnection(url) {
+                        exchangeStarted.complete(Unit)
+                        kotlinx.coroutines.runBlocking { exchangeGate.await() }
+                        FakeResponse(200, """{"access_token":"acc-1","refresh_token":"ref-1","token_type":"Bearer","expires_in":300}""")
+                    }
+                    url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-cloud"))
+                    }
+                    else -> error("Unexpected URL: $url")
+                }
+            },
+        )
+        val authManager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val noopApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
+                SyncPageResponse(emptyList(), cursor, false)
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
+                error("unused")
+        }
+        val repo = TodoRepository(store, TodoSyncEngine(store, noopApi))
+        val coordinator = `fun`.yunle.todo.TodoSessionCoordinator(authManager, repo)
+
+        val state = Uri.parse(authManager.beginAuthUrl()).getQueryParameter("state")!!
+        var activated = false
+        val job = launch {
+            activated = coordinator.handleAuthCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c1&state=$state"))
+        }
+        exchangeStarted.await()
+        coordinator.signOut()
+        exchangeGate.complete(Unit)
+        job.join()
+
+        assertTrue(!activated)
+        assertEquals(TodoConfig.LOCAL_UID, repo.snapshot.value.activeUid)
+        assertEquals(AuthStatus.GUEST, authManager.snapshot.value.status)
+    }
+
     private class InMemoryAuthSessionStorage(
         private val nowMs: () -> Long,
     ) : AuthSessionStorage {

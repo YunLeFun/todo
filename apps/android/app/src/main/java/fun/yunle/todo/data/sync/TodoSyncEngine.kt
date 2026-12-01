@@ -2,9 +2,9 @@ package `fun`.yunle.todo.data.sync
 
 import `fun`.yunle.todo.auth.ReauthRequiredException
 import `fun`.yunle.todo.auth.SessionSwitchedException
+import `fun`.yunle.todo.data.local.MutationDraft
 import `fun`.yunle.todo.data.local.TodoLocalStore
 import `fun`.yunle.todo.data.model.PartitionMeta
-import `fun`.yunle.todo.data.model.QueuedMutation
 import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
 import `fun`.yunle.todo.data.model.TodoRecord
@@ -27,70 +27,61 @@ class TodoSyncEngine(
     private val partitionMutexes = ConcurrentHashMap<String, Mutex>()
     private val lastCreatedAt = AtomicLong(0L)
 
+    fun enqueuePatch(
+        uid: String,
+        id: String,
+        kind: TodoRecordKind,
+        localOnly: Boolean = false,
+        mutationIdOverride: String? = null,
+        transform: (persisted: TodoRecord?) -> MutationDraft,
+    ): TodoRecord? {
+        val nowMs = System.currentTimeMillis()
+        val createdAt = lastCreatedAt.updateAndGet { prev -> maxOf(nowMs, prev + 1L) }
+        val nowIso = Instant.ofEpochMilli(nowMs).toString()
+
+        return localStore.mutateRecordAndEnqueue(
+            uid = uid,
+            id = id,
+            kind = kind,
+            localOnly = localOnly,
+            createdAt = createdAt,
+            nowIso = nowIso,
+            mutationIdOverride = mutationIdOverride,
+            transform = transform,
+        )
+    }
+
     fun enqueueMutation(
         uid: String,
         id: String,
         kind: TodoRecordKind,
-        expectedVersion: Int,
+        @Suppress("UNUSED_PARAMETER") expectedVersion: Int,
         valueJson: String?,
         localOnly: Boolean = false,
         mutationIdOverride: String? = null,
+        removeGroup: Boolean = false,
     ): TodoRecord {
-        val nowMs = System.currentTimeMillis()
-        val createdAt = lastCreatedAt.updateAndGet { prev -> maxOf(nowMs, prev + 1L) }
-        val nowIso = Instant.ofEpochMilli(nowMs).toString()
-        val normalizedId = id.lowercase()
-
-        val persisted = localStore.getRecord(uid, normalizedId)
-        val effectiveVersion = if (persisted != null && persisted.version > expectedVersion) {
-            persisted.version
-        } else {
-            expectedVersion
-        }
-
-        val mutation = if (localOnly) {
-            null
-        } else {
-            QueuedMutation(
-                uid = uid,
-                mutationId = mutationIdOverride ?: UUID.randomUUID().toString(),
-                id = normalizedId,
-                kind = kind,
-                version = effectiveVersion,
-                valueJson = valueJson,
-                createdAt = createdAt,
-                attempts = 0,
-            )
-        }
-
-        val optimisticRecord = TodoRecord(
-            id = normalizedId,
+        return enqueuePatch(
+            uid = uid,
+            id = id,
             kind = kind,
-            version = if (localOnly) effectiveVersion + 1 else effectiveVersion,
-            valueJson = valueJson,
-            updatedAt = nowIso,
-            deletedAt = if (valueJson == null) nowIso else null,
-        )
-
-        // Commit both the queued mutation and optimistic record inside one SQLite transaction.
-        localStore.enqueueMutationAndRecord(uid, mutation, optimisticRecord)
-        return optimisticRecord
+            localOnly = localOnly,
+            mutationIdOverride = mutationIdOverride,
+        ) {
+            MutationDraft.Apply(valueJson = valueJson, removeGroup = removeGroup)
+        }!!
     }
 
     suspend fun syncPartition(uid: String, expectedSessionId: String? = null): SyncRunResult {
         val mutex = partitionMutexes.getOrPut(uid) { Mutex() }
         return mutex.withLock {
-            val pendingBefore = localStore.listMutations(uid)
-            val pendingIds = pendingBefore.mapTo(mutableSetOf()) { it.id }
-
-            val initialPull = pullAll(uid, expectedSessionId, pendingIds)
+            val initialPull = pullAll(uid, expectedSessionId)
             val flushed = flushQueue(uid, expectedSessionId)
 
             var afterPull = initialPull
             var totalPulled = initialPull.pulledCount
             if (flushed.flushedCount > 0 || flushed.notices.isNotEmpty() || flushed.needsReconcile) {
-                val remainingIds = localStore.listMutations(uid).mapTo(mutableSetOf()) { it.id }
-                afterPull = pullAll(uid, expectedSessionId, remainingIds)
+                afterPull = pullAll(uid, expectedSessionId)
                 totalPulled += afterPull.pulledCount
             }
 
@@ -106,33 +97,39 @@ class TodoSyncEngine(
     private suspend fun pullAll(
         uid: String,
         expectedSessionId: String?,
-        skipPendingIds: Set<String>,
     ): PullResult {
         var meta = localStore.getMeta(uid)
+        var requestCursor = meta.cursor
+        var persistedCursor = meta.cursor
+        var encounteredSkipped = false
         var pulledCount = 0
 
         while (true) {
             val page = apiClient.sync(
-                cursor = meta.cursor,
+                cursor = requestCursor,
                 limit = 100,
                 expectedUid = uid,
                 expectedSessionId = expectedSessionId,
             )
-            val filtered = if (skipPendingIds.isEmpty()) {
-                page.records
-            } else {
-                page.records.filter { it.id !in skipPendingIds }
+            // Filter against live queued_mutations inside one SQLite transaction so edits queued
+            // while the network request was in flight are never overwritten by stale pulled rows.
+            // Keep persisted cursor pinned before any skipped record until the pending mutation
+            // completes and a subsequent pull reconciles the skipped server state (including tombstones).
+            val applyResult = localStore.putPulledRecordsSkippingPending(uid, page.records)
+            pulledCount += applyResult.appliedCount
+            if (applyResult.skippedCount > 0) {
+                encounteredSkipped = true
             }
-            if (filtered.isNotEmpty()) {
-                localStore.putRecords(uid, filtered)
-                pulledCount += filtered.size
+            if (!encounteredSkipped) {
+                persistedCursor = page.cursor
             }
             meta = PartitionMeta(
                 uid = uid,
-                cursor = page.cursor,
+                cursor = persistedCursor,
                 lastSyncedAt = System.currentTimeMillis(),
             )
             localStore.putMeta(meta)
+            requestCursor = page.cursor
             if (!page.hasMore) break
         }
 

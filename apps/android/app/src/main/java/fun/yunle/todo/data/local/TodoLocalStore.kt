@@ -12,15 +12,40 @@ import `fun`.yunle.todo.data.model.TodoRecordKind
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
+import java.util.UUID
+
+sealed interface MutationDraft {
+    data object Abort : MutationDraft
+    data class Apply(
+        val valueJson: String?,
+        val removeGroup: Boolean = false,
+    ) : MutationDraft
+}
+
+data class PulledApplyResult(
+    val appliedCount: Int,
+    val skippedCount: Int,
+)
 
 interface TodoLocalStore {
     fun listRecords(uid: String): List<TodoRecord>
     fun getRecord(uid: String, id: String): TodoRecord?
     fun putRecords(uid: String, records: List<TodoRecord>)
+    fun putPulledRecordsSkippingPending(uid: String, records: List<TodoRecord>): PulledApplyResult
 
     fun listMutations(uid: String): List<QueuedMutation>
     fun putMutation(mutation: QueuedMutation)
     fun enqueueMutationAndRecord(uid: String, mutation: QueuedMutation?, record: TodoRecord)
+    fun mutateRecordAndEnqueue(
+        uid: String,
+        id: String,
+        kind: TodoRecordKind,
+        localOnly: Boolean,
+        createdAt: Long,
+        nowIso: String,
+        mutationIdOverride: String? = null,
+        transform: (persisted: TodoRecord?) -> MutationDraft,
+    ): TodoRecord?
 
     fun confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord)
     fun resolveDroppedMutation(
@@ -58,21 +83,8 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         return records
     }
 
-    override fun getRecord(uid: String, id: String): TodoRecord? {
-        val normalizedId = id.lowercase()
-        val db = dbHelper.readableDatabase
-        db.query(
-            TABLE_RECORDS,
-            RECORD_COLUMNS,
-            "uid = ? AND id = ?",
-            arrayOf(uid, normalizedId),
-            null,
-            null,
-            null,
-        ).use { cursor ->
-            return if (cursor.moveToFirst()) cursor.toTodoRecord() else null
-        }
-    }
+    override fun getRecord(uid: String, id: String): TodoRecord? =
+        readRecord(dbHelper.readableDatabase, uid, id)
 
     override fun putRecords(uid: String, records: List<TodoRecord>) {
         if (records.isEmpty()) return
@@ -86,6 +98,42 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         } finally {
             db.endTransaction()
         }
+    }
+
+    override fun putPulledRecordsSkippingPending(uid: String, records: List<TodoRecord>): PulledApplyResult {
+        if (records.isEmpty()) return PulledApplyResult(appliedCount = 0, skippedCount = 0)
+        val db = dbHelper.writableDatabase
+        var applied = 0
+        var skipped = 0
+        db.beginTransaction()
+        try {
+            val pendingIds = HashSet<String>()
+            db.rawQuery(
+                "SELECT DISTINCT id FROM $TABLE_MUTATIONS WHERE uid = ?",
+                arrayOf(uid),
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    pendingIds.add(cursor.getString(0).lowercase())
+                }
+            }
+            for (record in records) {
+                val normalizedId = record.id.lowercase()
+                if (normalizedId in pendingIds) {
+                    skipped += 1
+                    continue
+                }
+                val existing = readRecord(db, uid, normalizedId)
+                if (existing != null && record.version < existing.version) {
+                    continue
+                }
+                upsertRecord(db, uid, record)
+                applied += 1
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        return PulledApplyResult(appliedCount = applied, skippedCount = skipped)
     }
 
     override fun listMutations(uid: String): List<QueuedMutation> {
@@ -129,6 +177,66 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             }
             upsertRecord(db, uid, record)
             db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun mutateRecordAndEnqueue(
+        uid: String,
+        id: String,
+        kind: TodoRecordKind,
+        localOnly: Boolean,
+        createdAt: Long,
+        nowIso: String,
+        mutationIdOverride: String?,
+        transform: (persisted: TodoRecord?) -> MutationDraft,
+    ): TodoRecord? {
+        val normalizedId = id.lowercase()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            val persisted = readRecord(db, uid, normalizedId)
+            val draft = transform(persisted)
+            if (draft !is MutationDraft.Apply) {
+                return null
+            }
+
+            val maxQueuedVersion = db.rawQuery(
+                "SELECT COALESCE(MAX(version), 0) FROM $TABLE_MUTATIONS WHERE uid = ? AND id = ?",
+                arrayOf(uid, normalizedId),
+            ).use { cursor ->
+                if (cursor.moveToFirst()) cursor.getInt(0) else 0
+            }
+            val effectiveVersion = maxOf(persisted?.version ?: 0, maxQueuedVersion)
+
+            if (!localOnly) {
+                val mutation = QueuedMutation(
+                    uid = uid,
+                    mutationId = mutationIdOverride ?: UUID.randomUUID().toString(),
+                    id = normalizedId,
+                    kind = kind,
+                    version = effectiveVersion,
+                    valueJson = draft.valueJson,
+                    createdAt = createdAt,
+                    attempts = 0,
+                    removeGroup = draft.removeGroup,
+                )
+                val nextSeq = allocateNextSequence(db, uid)
+                insertOrReplaceMutation(db, mutation, nextSeq)
+            }
+
+            val optimisticRecord = TodoRecord(
+                id = normalizedId,
+                kind = kind,
+                version = if (localOnly) effectiveVersion + 1 else effectiveVersion,
+                valueJson = draft.valueJson,
+                updatedAt = nowIso,
+                deletedAt = if (draft.valueJson == null) nowIso else null,
+            )
+            upsertRecord(db, uid, optimisticRecord)
+            db.setTransactionSuccessful()
+            return optimisticRecord
         } finally {
             db.endTransaction()
         }
@@ -237,6 +345,21 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         }.toString(2)
     }
 
+    private fun readRecord(db: SQLiteDatabase, uid: String, id: String): TodoRecord? {
+        val normalizedId = id.lowercase()
+        db.query(
+            TABLE_RECORDS,
+            RECORD_COLUMNS,
+            "uid = ? AND id = ?",
+            arrayOf(uid, normalizedId),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.toTodoRecord() else null
+        }
+    }
+
     private fun resolveSequenceForMutation(db: SQLiteDatabase, mutation: QueuedMutation): Long {
         db.rawQuery(
             "SELECT seq FROM $TABLE_MUTATIONS WHERE mutation_id = ?",
@@ -268,6 +391,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             put("seq", seq)
             put("attempts", mutation.attempts)
             if (mutation.lastError != null) put("last_error", mutation.lastError) else putNull("last_error")
+            put("remove_group", if (mutation.removeGroup) 1 else 0)
         }
         db.insertWithOnConflict(TABLE_MUTATIONS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
     }
@@ -334,6 +458,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         createdAt = getLong(6),
         attempts = getInt(7),
         lastError = if (isNull(8)) null else getString(8),
+        removeGroup = getInt(9) != 0,
     )
 
     companion object {
@@ -352,6 +477,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             "created_at",
             "attempts",
             "last_error",
+            "remove_group",
         )
         private val META_COLUMNS = arrayOf("uid", "cursor", "last_synced_at")
     }

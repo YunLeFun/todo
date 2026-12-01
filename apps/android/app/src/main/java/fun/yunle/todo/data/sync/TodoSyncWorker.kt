@@ -74,4 +74,10 @@ object TodoSyncScheduler {
             )
         }
     }
+
+    fun cancel(context: Context) {
+        runCatching {
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(UNIQUE_WORK_NAME)
+        }
+    }
 }

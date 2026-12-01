@@ -5,6 +5,8 @@ import android.net.Uri
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.auth.KeystoreAuthSessionStorage
 import `fun`.yunle.todo.auth.OAuthClient
+import `fun`.yunle.todo.auth.ReauthRequiredException
+import `fun`.yunle.todo.auth.SessionSwitchedException
 import `fun`.yunle.todo.auth.TodoAuthManager
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.TodoRepository
@@ -52,7 +54,7 @@ class TodoApplication : Application() {
                 }
             },
             onSyncRequested = {
-                TodoSyncScheduler.enqueue(this@TodoApplication, replaceExisting = true)
+                TodoSyncScheduler.enqueue(this@TodoApplication, replaceExisting = false)
                 triggerBackgroundSync(debounceMs = 400L)
             },
             onReauthRequired = { msg, uid, sessionId ->
@@ -71,35 +73,88 @@ class TodoApplication : Application() {
         repo
     }
 
+    private val sessionCoordinator: TodoSessionCoordinator by lazy {
+        TodoSessionCoordinator(
+            authManager = authManager,
+            repository = repository,
+            onCancelPendingSync = {
+                debouncedSyncJob?.cancel()
+                TodoSyncScheduler.cancel(this)
+            },
+        )
+    }
+
     fun triggerBackgroundSync(debounceMs: Long = 0L) {
         if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
-        TodoSyncScheduler.enqueue(this, replaceExisting = false)
         debouncedSyncJob?.cancel()
         debouncedSyncJob = appScope.launch {
             if (debounceMs > 0L) {
                 delay(debounceMs)
             }
-            val result = repository.syncNow()
-            if (result.isFailure && repository.snapshot.value.pendingMutationCount > 0) {
-                TodoSyncScheduler.enqueue(this@TodoApplication, replaceExisting = false)
-            }
+            syncOrSchedule()
+        }
+    }
+
+    suspend fun syncOrSchedule() {
+        if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
+        val result = repository.syncNow()
+        val error = result.exceptionOrNull()
+        if (
+            result.isFailure &&
+            error !is ReauthRequiredException &&
+            error !is SessionSwitchedException &&
+            repository.snapshot.value.pendingMutationCount > 0
+        ) {
+            TodoSyncScheduler.enqueue(this, replaceExisting = true)
+        } else if (result.isSuccess && repository.snapshot.value.pendingMutationCount == 0) {
+            TodoSyncScheduler.cancel(this)
         }
     }
 
     fun handleAuthCallback(uri: Uri) {
         appScope.launch {
-            val result = authManager.completeCallback(uri)
-            result.onSuccess { snapshot ->
-                val uid = snapshot.uid ?: return@onSuccess
-                repository.setActiveSession(uid, snapshot.sessionId)
-                repository.syncNow()
+            if (sessionCoordinator.handleAuthCallback(uri)) {
+                syncOrSchedule()
             }
         }
     }
 
     fun signOut() {
-        debouncedSyncJob?.cancel()
-        authManager.signOut()
-        repository.setActiveSession(TodoConfig.LOCAL_UID, null)
+        sessionCoordinator.signOut()
+    }
+}
+
+internal class TodoSessionCoordinator(
+    private val authManager: TodoAuthManager,
+    private val repository: TodoRepository,
+    private val onCancelPendingSync: () -> Unit = {},
+) {
+    private val sessionLock = Any()
+
+    suspend fun handleAuthCallback(uri: Uri): Boolean {
+        val result = authManager.completeCallback(uri)
+        val snapshot = result.getOrNull() ?: return false
+        val uid = snapshot.uid ?: return false
+        return synchronized(sessionLock) {
+            val activeSnapshot = authManager.snapshot.value
+            if (
+                activeSnapshot.status == AuthStatus.AUTHENTICATED &&
+                activeSnapshot.uid == uid &&
+                activeSnapshot.sessionId == snapshot.sessionId
+            ) {
+                repository.setActiveSession(uid, snapshot.sessionId)
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    fun signOut() {
+        synchronized(sessionLock) {
+            onCancelPendingSync()
+            authManager.signOut()
+            repository.setActiveSession(TodoConfig.LOCAL_UID, null)
+        }
     }
 }

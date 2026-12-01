@@ -51,6 +51,7 @@ import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.TodoDateUtils
+import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import java.time.LocalDate
 
@@ -85,19 +86,14 @@ class TodoListWidget : GlanceAppWidget() {
         provideContent {
             val snapshot by repository.snapshot.collectAsState()
             val today = LocalDate.now()
-            val incomplete = snapshot.tasks.filter { !it.value.isCompleted }
-            val tasks = incomplete.sortedWith(
-                compareByDescending<TodoTaskItem> { TodoDateUtils.isDueTodayOrOverdue(it.value.dueDateKey, today) }
-                    .thenBy { it.value.dueDateKey ?: "9999-99-99" }
-                    .thenByDescending { it.value.isImportant }
-                    .thenByDescending { it.updatedAt },
-            ).take(15)
+            val totalRemaining = snapshot.tasks.count { !it.value.isCompleted }
+            val tasks = TodoRepository.sortTasksForWidget(snapshot.tasks, today, limit = 15)
 
             GlanceTheme(colors = TodoGlanceColorProviders) {
                 TodoListWidgetContent(
                     context = context,
                     tasks = tasks,
-                    totalRemaining = incomplete.size,
+                    totalRemaining = totalRemaining,
                     today = today,
                 )
             }
@@ -284,7 +280,6 @@ class ToggleTaskAction : ActionCallback {
         val app = context.applicationContext as TodoApplication
         app.repository.toggleTaskCompleted(taskId)
         TodoWidgetUpdater.updateAll(context)
-        app.triggerBackgroundSync(debounceMs = 0L)
     }
 }
 

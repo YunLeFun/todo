@@ -90,6 +90,9 @@ class HttpTodoApiClient(
             put("kind", mutation.kind.wireValue)
             put("version", mutation.version)
             put("value", mutation.valueJson?.let { JSONObject(it) } ?: JSONObject.NULL)
+            if (mutation.removeGroup) {
+                put("removeGroup", true)
+            }
         }.toString()
 
         val response = requestWithAuth("/v1/todos/mutations", "POST", payload, expectedUid, expectedSessionId)
