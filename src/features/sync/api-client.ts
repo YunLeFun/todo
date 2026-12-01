@@ -127,6 +127,7 @@ export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClien
           kind: mutation.kind,
           version: mutation.version,
           value: mutation.value,
+          ...(mutation.removeGroup && { removeGroup: true }),
         }),
       }, expectedUid, expectedSessionId)
 

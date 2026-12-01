@@ -11,11 +11,14 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
   SelectContent,
+  SelectGroup,
   SelectItem,
   SelectItemIndicator,
   SelectItemText,
+  SelectLabel,
   SelectPortal,
   SelectRoot,
+  SelectSeparator,
   SelectTrigger,
   SelectValue,
   SelectViewport,
@@ -33,6 +36,7 @@ const store = useTodoStore()
 const { sessionId } = useAuth()
 const { showToast } = useToast()
 const task = computed(() => store.selectedTask)
+const nonEmptyListGroups = computed(() => store.listGroups.filter(group => group.lists.length > 0))
 
 const titleTextareaRef = ref<HTMLTextAreaElement | null>(null)
 const titleDraft = ref('')
@@ -370,8 +374,28 @@ async function handleDeleteTask() {
                       <span class="i-lucide-check text-xs" />
                     </SelectItemIndicator>
                   </SelectItem>
+                  <SelectGroup v-for="group in nonEmptyListGroups" :key="group.id">
+                    <SelectLabel class="text-[11px] text-fg-subtle font-medium px-2.5 py-1">
+                      {{ group.name }}
+                    </SelectLabel>
+                    <SelectItem
+                      v-for="list in group.lists"
+                      :key="list.id"
+                      :value="list.id"
+                      class="rounded-ylf-xs text-sm text-fg px-2.5 py-1.5 pl-4 outline-none flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                    >
+                      <SelectItemText>{{ list.title }}</SelectItemText>
+                      <SelectItemIndicator>
+                        <span class="i-lucide-check text-xs" />
+                      </SelectItemIndicator>
+                    </SelectItem>
+                  </SelectGroup>
+                  <SelectSeparator
+                    v-if="nonEmptyListGroups.length && store.ungroupedLists.length"
+                    class="my-1 bg-border h-px"
+                  />
                   <SelectItem
-                    v-for="list in store.lists"
+                    v-for="list in store.ungroupedLists"
                     :key="list.id"
                     :value="list.id"
                     class="rounded-ylf-xs text-sm text-fg px-2.5 py-1.5 outline-none flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"

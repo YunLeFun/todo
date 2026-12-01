@@ -14,11 +14,34 @@ import type {
 import { OAuthTokenError, ReauthRequiredError } from '@/features/auth'
 import { TodoApiError } from './api-client'
 
-export interface EnqueueMutationInput {
+export interface EnqueueMutationBaseInput {
   id: string
   kind: TodoRecordKind
   expectedVersion: number
+}
+
+export interface EnqueueMutationValueInput extends EnqueueMutationBaseInput {
   value: TodoListValue | TodoTaskValue | null
+  buildValue?: undefined
+}
+
+export interface EnqueueMutationBuilderInput extends EnqueueMutationBaseInput {
+  value?: undefined
+  buildValue: (persisted: TodoRecord | null) => TodoListValue | TodoTaskValue | null | undefined
+}
+
+export type EnqueueMutationInput = EnqueueMutationValueInput | EnqueueMutationBuilderInput
+
+export interface EnqueueMutationResult {
+  record: TodoRecord
+  mutation: QueuedMutation
+  skipped?: false
+}
+
+export interface SkippedMutationResult {
+  record: null
+  mutation: null
+  skipped: true
 }
 
 export interface SyncRunResult {
@@ -34,10 +57,11 @@ export interface SyncEngine {
     mutations: QueuedMutation[]
     meta: PartitionMeta
   }>
-  enqueueMutation: (uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }) => Promise<{
-    record: TodoRecord
-    mutation: QueuedMutation
-  }>
+  enqueueMutation: {
+    (uid: string, input: EnqueueMutationValueInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult>
+    (uid: string, input: EnqueueMutationBuilderInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
+    (uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
+  }
   syncPartition: (uid: string, expectedSessionId?: string) => Promise<SyncRunResult>
   exportSnapshot: (uid: string, remote: boolean, expectedSessionId?: string) => Promise<TodoExportSnapshot>
 }
@@ -65,6 +89,7 @@ export function createSyncEngine(deps: {
 }): SyncEngine {
   const { storage, apiClient } = deps
   const activeSyncs = new Map<string, Promise<SyncRunResult>>()
+  let lastCreatedAt = 0
 
   async function loadPartition(uid: string) {
     const [records, mutations, meta] = await Promise.all([
@@ -75,24 +100,40 @@ export function createSyncEngine(deps: {
     return { records, mutations, meta }
   }
 
-  async function enqueueMutation(uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }) {
+  function enqueueMutation(uid: string, input: EnqueueMutationValueInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult>
+  function enqueueMutation(uid: string, input: EnqueueMutationBuilderInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
+  function enqueueMutation(uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
+  async function enqueueMutation(uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult> {
     const now = Date.now()
+    const createdAt = Math.max(now, lastCreatedAt + 1)
+    lastCreatedAt = createdAt
     const nowIso = new Date(now).toISOString()
     const recordId = input.id.toLowerCase()
-    const persisted = await storage.getRecord?.(uid, recordId)
+    const persisted = (await storage.getRecord?.(uid, recordId)) ?? null
     const effectiveVersion = persisted && persisted.version > input.expectedVersion
       ? persisted.version
       : input.expectedVersion
+    const resolvedValue = input.buildValue
+      ? input.buildValue(persisted
+          ? cloneJson(persisted)
+          : null)
+      : (input.value ?? null)
+    if (resolvedValue === undefined)
+      return { record: null, mutation: null, skipped: true }
+
     const mutation: QueuedMutation = {
       uid,
       mutationId: crypto.randomUUID(),
       id: recordId,
       kind: input.kind,
       version: effectiveVersion,
-      value: input.value
-        ? cloneJson(input.value)
+      ...(input.kind === 'list' && persisted?.value?.group && resolvedValue && !('group' in resolvedValue)
+        ? { removeGroup: true as const }
+        : {}),
+      value: resolvedValue
+        ? cloneJson(resolvedValue)
         : null,
-      createdAt: now,
+      createdAt,
       attempts: 0,
     }
 

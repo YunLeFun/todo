@@ -1,5 +1,5 @@
 import type { TodoRecord } from '../types'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { OAuthTokenError } from '@/features/auth'
 import { createTodoApiClient, SubjectMismatchError } from '../api-client'
 import { buildUpdatedTaskValue, extractPlainTextNote } from '../notes'
@@ -291,5 +291,103 @@ describe('notes & syncEngine', () => {
     expect(seenSessions).toContain('sess-1')
     expect(seenSessions).toContain('sess-2')
     expect(await storage.listMutations('uid-x')).toEqual([])
+  })
+
+  it('flushes grouped list mutations, enforces monotonic createdAt, and skips aborted buildValue edits', async () => {
+    const storage = createMemoryStorage()
+    const remote = new Map<string, TodoRecord>()
+    const flushedTitles: string[] = []
+    const removeFlags: unknown[] = []
+
+    const engine = createSyncEngine({
+      storage,
+      apiClient: createTodoApiClient({
+        apiOrigin: 'https://todo-api.yunle.fun',
+        tokenManager: {
+          getAccessToken: async () => 'token-g',
+        },
+        fetchImpl: async (input, init) => {
+          if (String(input).includes('/v1/todos/sync')) {
+            return Response.json(
+              {
+                records: [
+                  ...remote.values(),
+                ],
+                cursor: '2',
+                hasMore: false,
+              },
+              {
+                headers: { 'Yunle-Todo-Subject': 'uid-g' },
+              },
+            )
+          }
+          const payload = JSON.parse(String(init?.body))
+          flushedTitles.push(payload.value.title)
+          removeFlags.push(payload.removeGroup)
+          const saved: TodoRecord = {
+            id: payload.id,
+            kind: payload.kind,
+            version: payload.version + 1,
+            value: payload.value,
+            updatedAt: '2026-12-01T15:00:00Z',
+            deletedAt: null,
+          }
+          remote.set(saved.id, saved)
+          return Response.json({ record: saved })
+        },
+      }),
+    })
+
+    const dateSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000)
+    try {
+      const listId = '55555555-5555-4555-8555-555555555555'
+      const group = { id: '66666666-6666-4666-8666-666666666666', name: '开源社区' }
+      const first = await engine.enqueueMutation('uid-g', {
+        id: listId,
+        kind: 'list',
+        expectedVersion: 0,
+        value: { title: 'element-plus', group },
+      })
+      const second = await engine.enqueueMutation('uid-g', {
+        id: listId,
+        kind: 'list',
+        expectedVersion: 0,
+        buildValue: persisted => ({
+          ...(persisted!.value as { title: string }),
+          title: 'element-plus-v2',
+        }),
+      })
+      expect(second.skipped).toBeUndefined()
+      expect(second.mutation!.createdAt).toBeGreaterThan(first.mutation.createdAt)
+      expect(second.mutation!.value).toEqual({ title: 'element-plus-v2', group })
+
+      const aborted = await engine.enqueueMutation('uid-g', {
+        id: listId,
+        kind: 'list',
+        expectedVersion: 0,
+        buildValue: () => undefined,
+      })
+      expect(aborted.skipped).toBe(true)
+      expect(await storage.listMutations('uid-g')).toHaveLength(2)
+
+      const run = await engine.syncPartition('uid-g')
+      expect(run.flushedCount).toBe(2)
+      expect(flushedTitles).toEqual(['element-plus', 'element-plus-v2'])
+      const pulled = (await storage.listRecords('uid-g')).find(r => r.id === listId)
+      expect(pulled?.value).toEqual({ title: 'element-plus-v2', group })
+      const removed = await engine.enqueueMutation('uid-g', {
+        id: listId,
+        kind: 'list',
+        expectedVersion: pulled!.version,
+        buildValue: () => ({ title: 'element-plus-v2' }),
+      })
+      expect(removed.mutation?.removeGroup).toBe(true)
+      expect((await storage.listMutations('uid-g'))[0].removeGroup).toBe(true)
+      await engine.syncPartition('uid-g')
+      expect(removeFlags).toEqual([undefined, undefined, true])
+    }
+    finally {
+      dateSpy.mockRestore()
+    }
   })
 })

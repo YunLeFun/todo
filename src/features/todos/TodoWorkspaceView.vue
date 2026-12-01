@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { SmartViewKey } from './store'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
-import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
@@ -33,6 +33,15 @@ const listPaneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
 
 // Start loading the local IndexedDB partition immediately instead of waiting for mount.
 void store.switchPartition(uid.value)
+
+let stopExternalGroupSync: (() => void) | null = null
+onMounted(() => {
+  stopExternalGroupSync = store.subscribeExternalGroupChanges()
+})
+onBeforeUnmount(() => {
+  stopExternalGroupSync?.()
+  stopExternalGroupSync = null
+})
 
 watch(uid, async (nextUid, prevUid) => {
   if (nextUid !== prevUid) {

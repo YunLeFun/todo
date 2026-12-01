@@ -1,8 +1,9 @@
-import type { TodoRecord } from '@/features/sync'
+import type { TodoListValue, TodoRecord } from '@/features/sync'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import { addDaysToKey } from '../date-utils'
+import { createLocalGroupStorage, createMemoryGroupStorage } from '../group-storage'
 import { useTodoStore } from '../store'
 
 describe('useTodoStore', () => {
@@ -367,5 +368,381 @@ describe('useTodoStore', () => {
       value: { title: 'Updated with stale UI cache', status: 'notStarted' },
     })
     expect(mutation.version).toBe(2)
+  })
+
+  it('supports list grouping CRUD, preserves group and unknown fields on rename, and prevents stale-version lost updates', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+
+    await store.switchPartition(null)
+
+    const groupA = store.createGroup('开源社区')!
+    const groupB = store.createGroup('工作项目')!
+    expect(store.listGroups).toHaveLength(2)
+
+    await store.createList('element-plus', groupA.id)
+    const epId = store.lists[0].id
+    await store.createTask({ title: '发布新版', listId: epId })
+    await store.createTask({ title: '修 Bug', listId: epId })
+    const bugTaskId = store.tasks.find(t => t.value.title === '修 Bug')!.id
+    await store.toggleTaskComplete(bugTaskId)
+
+    store.toggleGroupExpanded(groupA.id)
+    expect(store.listGroups[0].isExpanded).toBe(false)
+    expect(store.listGroups[0].openTaskCount).toBe(1)
+
+    // Creating a list inside a collapsed group automatically expands it.
+    await store.createList('advjs', groupA.id)
+    expect(store.listGroups[0].isExpanded).toBe(true)
+
+    // Moving list between groups and out of last group works cleanly.
+    await store.assignListToGroup(epId, groupB.id)
+    expect(store.listGroups.find(g => g.id === groupB.id)?.lists.map(l => l.title)).toEqual(['element-plus'])
+    await store.assignListToGroup(epId, null)
+    expect(store.ungroupedLists.map(l => l.title)).toEqual(['element-plus'])
+
+    // Rename list preserves group and unknown fields even when storage holds newer v2 snapshot.
+    const advId = store.lists.find(l => l.title === 'advjs')!.id
+    const persistedAdv = (await storage.getRecord!('guest', advId))!
+    await storage.putRecords('guest', [
+      {
+        ...persistedAdv,
+        version: persistedAdv.version + 1,
+        value: {
+          ...(persistedAdv.value as TodoListValue),
+          group: { id: groupB.id, name: groupB.name },
+          customMeta: { color: 'blue' },
+        },
+      },
+    ])
+    // Do NOT refresh store yet: store still holds stale v1/groupA cache.
+    await store.renameList(advId, 'advjs-next')
+    const updatedAdv = (await storage.getRecord!('guest', advId))!
+    expect(updatedAdv.version).toBe(persistedAdv.version + 2)
+    expect((updatedAdv.value as TodoListValue).title).toBe('advjs-next')
+    expect((updatedAdv.value as TodoListValue).group).toEqual({ id: groupB.id, name: groupB.name })
+    expect((updatedAdv.value as TodoListValue).customMeta).toEqual({ color: 'blue' })
+
+    // Stale task cache also builds from newer persisted storage snapshot without dropping dueDateTime.
+    const pubTask = store.tasks.find(t => t.value.title === '发布新版')!
+    const persistedPub = (await storage.getRecord!('guest', pubTask.id))!
+    await storage.putRecords('guest', [
+      {
+        ...persistedPub,
+        version: persistedPub.version + 1,
+        value: {
+          ...pubTask.value,
+          dueDateTime: { dateTime: '2026-12-24T00:00:00.0000000', timeZone: 'UTC' },
+        },
+      },
+    ])
+    await store.updateTask(pubTask.id, { title: '发布新版 v2' })
+    const updatedPub = (await storage.getRecord!('guest', pubTask.id))!
+    expect(updatedPub.version).toBe(persistedPub.version + 2)
+    expect((updatedPub.value as { title: string, dueDateTime?: { dateTime: string } }).title).toBe('发布新版 v2')
+    expect((updatedPub.value as { title: string, dueDateTime?: { dateTime: string } }).dueDateTime?.dateTime).toContain('2026-12-24')
+
+    // Rename group updates member lists; ungroup dissolves group while preserving lists & tasks.
+    await store.renameGroup(groupB.id, '核心项目')
+    expect(store.lists.find(l => l.id === advId)?.group).toEqual({ id: groupB.id, name: '核心项目' })
+    await store.ungroupLists(groupB.id)
+    expect(store.listGroups.some(g => g.id === groupB.id)).toBe(false)
+    expect(store.ungroupedLists.some(l => l.id === advId)).toBe(true)
+
+    // Guest empty group survives reload and is never pruned.
+    await store.switchPartition(null)
+    expect(store.listGroups.some(g => g.id === groupA.id)).toBe(true)
+  })
+
+  it('guards group rename/ungroup against concurrent moves and partition switches, and reconciles remote groups safely', async () => {
+    const baseStorage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const remoteRecordsByUid = new Map<string, Map<string, TodoRecord>>()
+    function getRemoteRecords(uid: string) {
+      let map = remoteRecordsByUid.get(uid)
+      if (!map) {
+        map = new Map()
+        remoteRecordsByUid.set(uid, map)
+      }
+      return map
+    }
+    const remoteRecords = getRemoteRecords('uid-1')
+    let authUid = 'uid-1'
+    let failNextMutationWith400 = false
+    let pauseListWrite: (() => void) | null = null
+
+    const storage = {
+      ...baseStorage,
+      async putRecords(uid: string, records: TodoRecord[]) {
+        if (pauseListWrite && records.some(r => r.kind === 'list')) {
+          const release = pauseListWrite
+          pauseListWrite = null
+          await new Promise<void>(resolve => setTimeout(() => {
+            release()
+            resolve()
+          }, 25))
+        }
+        return baseStorage.putRecords(uid, records)
+      },
+    }
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'tok',
+      },
+      fetchImpl: async (input, init) => {
+        const uidMap = getRemoteRecords(authUid)
+        if (String(input).includes('/v1/todos/sync')) {
+          return Response.json(
+            {
+              records: [
+                ...uidMap.values(),
+              ],
+              cursor: '1',
+              hasMore: false,
+            },
+            {
+              headers: { 'Yunle-Todo-Subject': authUid },
+            },
+          )
+        }
+        if (failNextMutationWith400) {
+          failNextMutationWith400 = false
+          return Response.json({ error: 'invalid_record', message: 'bad' }, { status: 400 })
+        }
+        const payload = JSON.parse(String(init?.body))
+        const saved: TodoRecord = {
+          id: payload.id,
+          kind: payload.kind,
+          version: payload.version + 1,
+          value: payload.value,
+          updatedAt: '2026-12-01T16:00:00Z',
+          deletedAt: payload.value === null
+            ? '2026-12-01T16:00:00Z'
+            : null,
+        }
+        uidMap.set(saved.id, saved)
+        return Response.json({ record: saved })
+      },
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'authenticated', uid: authUid, sessionId: 's1' }),
+      isOnline: () => true,
+    })
+
+    // Seed remote records with conflicting group names on the same group id (latest updatedAt wins, tie-broken by id asc).
+    const gId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const l1 = '11111111-1111-4111-8111-111111111111'
+    const l2 = '22222222-2222-4222-8222-222222222222'
+    const l3 = '33333333-3333-4333-8333-333333333333'
+    remoteRecords.set(l1, {
+      id: l1,
+      kind: 'list',
+      version: 1,
+      value: {
+        title: 'L1',
+        group: { id: gId, name: 'Older' },
+      },
+      updatedAt: '2026-12-01T10:00:00Z',
+      deletedAt: null,
+    })
+    remoteRecords.set(l2, {
+      id: l2,
+      kind: 'list',
+      version: 1,
+      value: {
+        title: 'L2',
+        group: { id: gId, name: 'Winner-A' },
+      },
+      updatedAt: '2026-12-01T12:00:00Z',
+      deletedAt: null,
+    })
+    remoteRecords.set(l3, {
+      id: l3,
+      kind: 'list',
+      version: 1,
+      value: {
+        title: 'L3',
+        group: { id: gId, name: 'Tie-Z' },
+      },
+      updatedAt: '2026-12-01T12:00:00Z',
+      deletedAt: null,
+    })
+
+    await store.switchPartition('uid-1')
+    await store.syncNow()
+    expect(store.listGroups.find(g => g.id === gId)?.name).toBe('Winner-A')
+
+    // Local empty group is retained across syncs until synced, while synced group emptied remotely IS pruned.
+    const localEmpty = store.createGroup('本地新建空分组')!
+    expect(store.listGroups.some(g => g.id === localEmpty.id)).toBe(true)
+
+    // Simulate remote ungrouping of gId on another device.
+    for (const id of [l1, l2, l3]) {
+      const rec = remoteRecords.get(id)!
+      remoteRecords.set(id, {
+        ...rec,
+        version: rec.version + 1,
+        value: { title: (rec.value as TodoListValue).title },
+        updatedAt: '2026-12-01T13:00:00Z',
+      })
+    }
+    await store.syncNow()
+    expect(store.listGroups.some(g => g.id === gId)).toBe(false)
+    expect(store.listGroups.some(g => g.id === localEmpty.id)).toBe(true)
+
+    // Rejected first assignment (400) after reload does not leave stale synced group; pending mutation defers pruning.
+    const g2 = store.createGroup('待验证分组')!
+    await store.createList('Rejected List', g2.id)
+    failNextMutationWith400 = true
+    await store.syncNow()
+    expect(store.listGroups.some(g => g.id === g2.id)).toBe(true)
+
+    // Concurrent move beats renameGroup on same list.
+    const gOther = store.createGroup('另一分组')!
+    await store.createList('Race List', g2.id)
+    const raceListId = store.lists.find(l => l.title === 'Race List')!.id
+    // Put Race List into gOther before renameGroup reaches its serialized op.
+    await Promise.all([
+      store.assignListToGroup(raceListId, gOther.id),
+      store.renameGroup(g2.id, '不应覆盖的名字'),
+    ])
+    expect(store.lists.find(l => l.id === raceListId)?.group).toEqual({ id: gOther.id, name: '另一分组' })
+
+    // Partition switch mid-ungroup aborts cleanly without mutating uid-2's groups.
+    // Wait for createList and its background syncNow() to settle before arming pauseListWrite.
+    await store.createList('Switch List', gOther.id)
+    await store.syncNow()
+    const switchTargetId = store.lists.find(l => l.title === 'Switch List')!.id
+    expect(store.lists.find(l => l.id === switchTargetId)?.group?.id).toBe(gOther.id)
+    pauseListWrite = () => {
+      authUid = 'uid-2'
+      void store.switchPartition('uid-2')
+    }
+    const ungroupResult = await store.ungroupLists(gOther.id)
+    expect(ungroupResult).toBe(false)
+    await new Promise(resolve => setTimeout(resolve, 40))
+    expect(store.activeUid).toBe('uid-2')
+    expect(store.listGroups).toEqual([])
+  })
+
+  it('preserves externally added empty groups across tabs via localStorage updateGroups and storage subscription', async () => {
+    const mockMap = new Map<string, string>()
+    const mockLocalStorage = {
+      getItem: (key: string) => mockMap.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        mockMap.set(key, value)
+      },
+      removeItem: (key: string) => {
+        mockMap.delete(key)
+      },
+      clear: () => {
+        mockMap.clear()
+      },
+      key: (index: number) => [
+        ...mockMap.keys(),
+      ][index] ?? null,
+      get length() {
+        return mockMap.size
+      },
+    } as Storage
+    vi.stubGlobal('localStorage', mockLocalStorage)
+    Object.defineProperty(window, 'localStorage', {
+      value: mockLocalStorage,
+      configurable: true,
+    })
+
+    const storage = createMemoryStorage()
+    const groupStorage = createLocalGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+
+    const unsubscribe = store.subscribeExternalGroupChanges()
+    try {
+      const g1 = store.createGroup('标签页 A 分组')!
+      // Simulate Tab B writing another empty group directly to localStorage without Tab A seeing it yet.
+      const tabBGroup = {
+        id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+        name: '标签页 B 空分组',
+        order: 1,
+        isExpanded: true,
+      }
+      mockLocalStorage.setItem(
+        'yunlefun-todo:groups:guest',
+        JSON.stringify([
+          {
+            id: g1.id,
+            name: g1.name,
+            order: 0,
+            isExpanded: true,
+          },
+          tabBGroup,
+        ]),
+      )
+      // Tab A creates another group via updateGroups; Tab B's empty group must NOT be overwritten.
+      const g3 = store.createGroup('标签页 A 新分组')!
+      expect(store.listGroups.map(g => g.id)).toEqual([g1.id, tabBGroup.id, g3.id])
+
+      // Simulate storage event from another tab updating groups.
+      mockLocalStorage.setItem(
+        'yunlefun-todo:groups:guest',
+        JSON.stringify([
+          {
+            id: tabBGroup.id,
+            name: '跨标签同步名称',
+            order: 0,
+            isExpanded: false,
+          },
+        ]),
+      )
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: 'yunlefun-todo:groups:guest',
+        storageArea: mockLocalStorage,
+      }))
+      expect(store.listGroups).toHaveLength(1)
+      expect(store.listGroups[0].name).toBe('跨标签同步名称')
+      expect(store.listGroups[0].isExpanded).toBe(false)
+    }
+    finally {
+      unsubscribe()
+      vi.unstubAllGlobals()
+    }
   })
 })

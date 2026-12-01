@@ -34,8 +34,23 @@ export interface TodoLinkedResource {
   externalId?: string
 }
 
+export interface TodoListGroupRef {
+  id: string
+  name: string
+}
+
+export interface LocalListGroup {
+  id: string
+  name: string
+  order: number
+  isExpanded: boolean
+  synced?: boolean
+}
+
 export interface TodoListValue {
   title: string
+  group?: TodoListGroupRef
+  [key: string]: unknown
 }
 
 export interface TodoTaskValue {
@@ -73,6 +88,7 @@ export interface QueuedMutation {
   version: number
   value: TodoListValue | TodoTaskValue | null
   createdAt: number
+  removeGroup?: true
   attempts: number
   lastError?: string
 }
