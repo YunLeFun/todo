@@ -37,7 +37,7 @@ export function buildAuthorizeUrl(config: AuthConfig, params: AuthorizeUrlParams
     scope: config.scopes,
     state: params.state,
     nonce: params.nonce,
-    prompt: 'login consent select_account',
+    prompt: 'login select_account',
     code_challenge_method: 'S256',
     code_challenge: params.codeChallenge,
   })
