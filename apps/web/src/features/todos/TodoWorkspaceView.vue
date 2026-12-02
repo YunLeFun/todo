@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { SmartViewKey } from './store'
+import type { SmartViewKey, TodoTaskItem } from './store'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
@@ -27,6 +27,22 @@ const store = useTodoStore()
 const { uid } = useAuth()
 const { dismissToast } = useToast()
 
+const lastSelectedTask = ref<TodoTaskItem | null>(store.selectedTask)
+watch(
+  () => store.selectedTask,
+  (next) => {
+    if (next)
+      lastSelectedTask.value = next
+  },
+  { immediate: true },
+)
+const drawerTask = computed(() => store.selectedTask ?? lastSelectedTask.value)
+
+function onDrawerAfterLeave() {
+  if (!store.selectedTask)
+    lastSelectedTask.value = null
+}
+
 const mobileSidebarOpen = ref(false)
 const shortcutsOpen = ref(false)
 const microsoftImportOpen = ref(false)
@@ -48,6 +64,7 @@ onBeforeUnmount(() => {
 
 watch(uid, async (nextUid, prevUid) => {
   if (nextUid !== prevUid) {
+    lastSelectedTask.value = null
     dismissToast()
     await store.switchPartition(nextUid)
   }
@@ -267,12 +284,12 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 
     <MobileTabBar @open-lists="mobileSidebarOpen = true" />
 
-    <Transition name="drawer-slide">
+    <Transition name="drawer-slide" @after-leave="onDrawerAfterLeave">
       <div
         v-if="store.selectedTask"
-        class="bg-surface inset-0 fixed z-ylf-modal lg:h-full lg:static lg:z-auto"
+        class="bg-surface inset-0 fixed overflow-hidden z-ylf-modal lg:shrink-0 lg:h-full lg:w-372px lg:static lg:z-auto"
       >
-        <TaskDetailDrawer />
+        <TaskDetailDrawer :task="drawerTask" />
       </div>
     </Transition>
 

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { TodoTaskItem } from './store'
 import type { TodoChecklistItem, TodoRecurrencePreset, TodoStatus } from '@/features/sync'
 import {
   AlertDialogAction,
@@ -42,12 +43,18 @@ import { parseListTitle } from './list-title'
 import { isTaskInMyDay, STATUS_LABELS, useTodoStore } from './store'
 import { useToast } from './use-toast'
 
+const props = defineProps<{
+  task?: TodoTaskItem | null
+}>()
+
 const INBOX_SENTINEL = '__inbox__'
 
 const store = useTodoStore()
 const { sessionId } = useAuth()
 const { showToast } = useToast()
-const task = computed(() => store.selectedTask)
+const task = computed(() => (props.task !== undefined
+  ? props.task
+  : store.selectedTask))
 const nonEmptyListGroups = computed(() => store.listGroups.filter(group => group.lists.length > 0))
 
 const titleTextareaRef = ref<HTMLTextAreaElement | null>(null)
@@ -419,7 +426,7 @@ async function handleDeleteTask() {
   <aside
     v-if="task"
     aria-label="待办详情"
-    class="border-border bg-surface flex flex-col h-full w-full lg:border-l lg:w-372px"
+    class="border-border bg-surface flex flex-col h-full w-full lg:border-l lg:shrink-0 lg:w-372px"
   >
     <div class="px-4 py-3 border-b border-border/60 flex items-center justify-between">
       <div class="flex gap-2 items-center">

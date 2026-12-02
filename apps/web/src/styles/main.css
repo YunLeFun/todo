@@ -210,10 +210,29 @@ html.dark .canvas-tone-pink {
   transition: transform 240ms var(--ylf-ease-standard), opacity 200ms var(--ylf-ease-standard);
 }
 
+.drawer-slide-leave-active {
+  pointer-events: none;
+}
+
 .drawer-slide-enter-from,
 .drawer-slide-leave-to {
-  transform: translateX(18px);
-  opacity: 0;
+  transform: translateX(100%);
+  opacity: 0.85;
+}
+
+@media (min-width: 64rem) {
+  .drawer-slide-enter-active,
+  .drawer-slide-leave-active {
+    transition: width 220ms var(--ylf-ease-standard);
+    will-change: width;
+  }
+
+  .drawer-slide-enter-from,
+  .drawer-slide-leave-to {
+    width: 0;
+    transform: none;
+    opacity: 1;
+  }
 }
 
 .popover-pop-enter-active,

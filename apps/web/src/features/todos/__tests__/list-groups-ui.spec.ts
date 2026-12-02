@@ -1,6 +1,7 @@
+import type { TodoTaskItem } from '../store'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick } from 'vue'
+import { createApp, defineComponent, nextTick, ref } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import { createMemoryGroupStorage } from '../group-storage'
 import ListDialog from '../ListDialog.vue'
@@ -242,6 +243,71 @@ describe('list group UI components', () => {
     finally {
       paneApp.unmount()
       paneContainer.remove()
+    }
+  })
+
+  it('keeps TaskDetailDrawer rendered via task prop snapshot while selectedTaskId is cleared during leave transition', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    await store.createTask({ title: '保留关闭过渡快照' })
+
+    const createdTask = store.tasks[0]
+    store.selectedTaskId = createdTask.id
+    const snapshotTask = ref<TodoTaskItem | null>(createdTask)
+
+    const Host = defineComponent({
+      components: { TaskDetailDrawer },
+      setup() {
+        return { snapshotTask }
+      },
+      template: '<TaskDetailDrawer :task="snapshotTask" />',
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(Host)
+    app.use(pinia)
+    app.mount(container)
+    await nextTick()
+
+    try {
+      const titleInput = () => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="待办标题"]')
+      expect(container.querySelector('aside[aria-label="待办详情"]')).not.toBeNull()
+      expect(titleInput()?.value).toBe('保留关闭过渡快照')
+
+      // Simulate store clearing selectedTaskId before leave animation finishes.
+      store.selectedTaskId = null
+      await nextTick()
+      expect(container.querySelector('aside[aria-label="待办详情"]')).not.toBeNull()
+      expect(titleInput()?.value).toBe('保留关闭过渡快照')
+
+      // Once transition finishes and snapshot is cleared, aside unmounts.
+      snapshotTask.value = null
+      await nextTick()
+      expect(container.querySelector('aside[aria-label="待办详情"]')).toBeNull()
+    }
+    finally {
+      app.unmount()
+      container.remove()
     }
   })
 })
