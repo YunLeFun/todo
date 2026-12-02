@@ -74,6 +74,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let authURL = try XCTUnwrap(manager.beginAuthUrl(switchAccount: false))
         let components = try XCTUnwrap(URLComponents(url: authURL, resolvingAgainstBaseURL: false))
         let state = try XCTUnwrap(components.queryItems?.first(where: { $0.name == "state" })?.value)
+        XCTAssertEqual(components.queryItems?.first(where: { $0.name == "prompt" })?.value, "consent")
         XCTAssertTrue(authURL.absoluteString.contains("client_id=todo-ios"))
         XCTAssertTrue(authURL.absoluteString.contains("code_challenge_method=S256"))
 
@@ -151,6 +152,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
 
         await refreshStarted.wait()
         let urlB = try XCTUnwrap(manager.beginAuthUrl(switchAccount: true))
+        XCTAssertEqual(URLComponents(url: urlB, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "prompt" })?.value, "login consent select_account")
         let stateB = try XCTUnwrap(URLComponents(url: urlB, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
         let resB = try await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=code-b&state=\(stateB)")!).get()
         await refreshGate.signal()
