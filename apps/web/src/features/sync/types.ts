@@ -34,6 +34,33 @@ export interface TodoLinkedResource {
   externalId?: string
 }
 
+export type TodoRecurrencePreset = 'none' | 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'yearly'
+
+export interface TodoRecurrencePattern {
+  type: string
+  interval?: number
+  daysOfWeek?: string[]
+  dayOfMonth?: number
+  month?: number
+  index?: string
+  firstDayOfWeek?: string
+  [key: string]: unknown
+}
+
+export interface TodoRecurrenceRange {
+  type: string
+  startDate?: string
+  endDate?: string
+  numberOfOccurrences?: number
+  [key: string]: unknown
+}
+
+export interface TodoRecurrence {
+  pattern: TodoRecurrencePattern
+  range?: TodoRecurrenceRange
+  [key: string]: unknown
+}
+
 export interface TodoListGroupRef {
   id: string
   name: string
@@ -64,8 +91,9 @@ export interface TodoTaskValue {
   startDateTime?: TodoDateTime
   reminderDateTime?: TodoDateTime
   isReminderOn?: boolean
+  myDayDate?: string
   categories?: string[]
-  recurrence?: unknown
+  recurrence?: TodoRecurrence | Record<string, unknown>
   checklistItems?: TodoChecklistItem[]
   linkedResources?: TodoLinkedResource[]
   [key: string]: unknown
@@ -88,6 +116,7 @@ export interface QueuedMutation {
   version: number
   value: TodoListValue | TodoTaskValue | null
   removeGroup?: boolean
+  dependsOnMutationId?: string
   createdAt: number
   attempts: number
   lastError?: string

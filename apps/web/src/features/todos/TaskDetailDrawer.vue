@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { TodoChecklistItem, TodoStatus } from '@/features/sync'
+import type { TodoChecklistItem, TodoRecurrencePreset, TodoStatus } from '@/features/sync'
 import {
   AlertDialogAction,
   AlertDialogCancel,
@@ -25,10 +25,21 @@ import {
 } from 'reka-ui'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
-import { extractDueDateInput, extractPlainTextNote, TODO_STATUSES } from '@/features/sync'
+import {
+  buildRecurrence,
+  encodeLocalReminderDateTime,
+  extractDueDateInput,
+  extractPlainTextNote,
+  formatReminderDisplay,
+  formatReminderInputValue,
+  getRecurrenceLabel,
+  getRecurrencePreset,
+  isReminderActive,
+  TODO_STATUSES,
+} from '@/features/sync'
 import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
 import { parseListTitle } from './list-title'
-import { STATUS_LABELS, useTodoStore } from './store'
+import { isTaskInMyDay, STATUS_LABELS, useTodoStore } from './store'
 import { useToast } from './use-toast'
 
 const INBOX_SENTINEL = '__inbox__'
@@ -41,12 +52,14 @@ const nonEmptyListGroups = computed(() => store.listGroups.filter(group => group
 
 const titleTextareaRef = ref<HTMLTextAreaElement | null>(null)
 const dateInputRef = ref<HTMLInputElement | null>(null)
+const reminderInputRef = ref<HTMLInputElement | null>(null)
 const titleDraft = ref('')
 const noteDraft = ref('')
 const titleDirty = ref(false)
 const noteDirty = ref(false)
 const newStepTitle = ref('')
 const dueDateDraft = ref('')
+const reminderDraft = ref('')
 const savedIndicator = ref(false)
 let savedTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -88,6 +101,9 @@ watch(
     if (!noteDirty.value)
       noteDraft.value = extractPlainTextNote(current.value.body)
     dueDateDraft.value = extractDueDateInput(current.value)
+    reminderDraft.value = isReminderActive(current.value)
+      ? formatReminderInputValue(current.value.reminderDateTime)
+      : ''
     await nextTick()
     resizeTitleTextarea()
   },
@@ -98,13 +114,45 @@ const selectedListValue = computed(() => task.value?.value.listId || INBOX_SENTI
 const selectedListDisplay = computed(() => {
   const listId = task.value?.value.listId
   if (!listId)
-    return { isInbox: true, emoji: null as string | null, label: '收件箱' }
+    return { isInbox: true, emoji: null as string | null, label: '收集箱' }
   const rawTitle = store.listTitleMap.get(listId) ?? ''
   const parsed = parseListTitle(rawTitle)
   return { isInbox: false, emoji: parsed.emoji, label: parsed.label }
 })
 const isCompleted = computed(() => task.value?.value.status === 'completed')
 const isImportant = computed(() => task.value?.value.importance === 'high')
+const isInMyDay = computed(() => task.value
+  ? isTaskInMyDay(task.value.value, store.todayKey)
+  : false)
+const reminderEnabled = computed(() => task.value
+  ? isReminderActive(task.value.value)
+  : false)
+const reminderDisplayMeta = computed(() => {
+  if (!task.value || !isReminderActive(task.value.value))
+    return null
+  return formatReminderDisplay(task.value.value.reminderDateTime, store.todayKey, store.nowMs)
+})
+const recurrencePreset = computed(() => getRecurrencePreset(task.value?.value.recurrence))
+const customRecurrenceLabel = computed(() => getRecurrenceLabel(task.value?.value.recurrence) ?? '自定义重复')
+const selectedRecurrenceValue = computed(() => {
+  return recurrencePreset.value === 'custom'
+    ? '__custom__'
+    : recurrencePreset.value
+})
+const recurrenceOptions = computed(() => {
+  const base = [
+    { value: 'none', label: '不重复' },
+    { value: 'daily', label: '每天' },
+    { value: 'weekdays', label: '工作日' },
+    { value: 'weekly', label: '每周' },
+    { value: 'monthly', label: '每月' },
+    { value: 'yearly', label: '每年' },
+  ]
+  if (recurrencePreset.value === 'custom') {
+    base.push({ value: '__custom__', label: `${customRecurrenceLabel.value}（保留规则）` })
+  }
+  return base
+})
 
 const todayStr = computed(() => store.todayKey)
 const tomorrowStr = computed(() => addDaysToKey(store.todayKey, 1))
@@ -232,6 +280,94 @@ async function commitStatus(next: string) {
     markSaved()
 }
 
+async function toggleMyDay() {
+  if (!task.value)
+    return
+  if (await store.toggleTaskMyDay(task.value.id))
+    markSaved()
+}
+
+function openReminderPicker(event?: MouseEvent) {
+  const el = reminderInputRef.value
+  if (!el)
+    return
+  if (typeof el.showPicker === 'function') {
+    event?.preventDefault()
+    try {
+      el.showPicker()
+      return
+    }
+    catch {
+      // Fall through to focus if browser rejects showPicker()
+    }
+  }
+  el.focus()
+}
+
+async function commitReminderValue(inputValue: string) {
+  if (!task.value)
+    return
+  if (!inputValue) {
+    reminderDraft.value = ''
+    if (await store.updateTask(task.value.id, { isReminderOn: false }))
+      markSaved()
+    return
+  }
+  const encoded = encodeLocalReminderDateTime(inputValue)
+  if (!encoded)
+    return
+  reminderDraft.value = inputValue
+  if (await store.updateTask(task.value.id, { isReminderOn: true, reminderDateTime: encoded }))
+    markSaved()
+}
+
+async function applyReminderPreset(preset: '1h' | 'tonight' | 'tomorrowMorning') {
+  if (!task.value)
+    return
+  let target: Date
+  const now = new Date()
+  if (preset === '1h') {
+    target = new Date(now.getTime() + 3_600_000)
+  }
+  else if (preset === 'tonight') {
+    target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 20, 0, 0)
+  }
+  else {
+    target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0)
+  }
+  const encoded = encodeLocalReminderDateTime(target)
+  if (!encoded)
+    return
+  reminderDraft.value = formatReminderInputValue(encoded)
+  if (await store.updateTask(task.value.id, { isReminderOn: true, reminderDateTime: encoded }))
+    markSaved()
+}
+
+async function commitRecurrence(next: string) {
+  if (!task.value || next === '__custom__')
+    return
+  if (next === 'none') {
+    if (await store.updateTask(task.value.id, { recurrence: null }))
+      markSaved()
+    return
+  }
+  const effectiveDueDate = dueDateDraft.value || store.todayKey
+  const built = buildRecurrence(next as TodoRecurrencePreset, effectiveDueDate, store.todayKey)
+  if (!built)
+    return
+  const needsDueDate = !dueDateDraft.value
+  if (needsDueDate)
+    dueDateDraft.value = effectiveDueDate
+  if (await store.updateTask(task.value.id, {
+    recurrence: built,
+    ...(needsDueDate
+      ? { dueDate: effectiveDueDate }
+      : {}),
+  })) {
+    markSaved()
+  }
+}
+
 async function commitList(next: string) {
   if (!task.value)
     return
@@ -356,6 +492,19 @@ async function handleDeleteTask() {
             <span class="i-lucide-star size-4" />
             {{ isImportant ? '已标为重要' : '标为重要' }}
           </button>
+
+          <button
+            type="button"
+            :aria-pressed="isInMyDay"
+            class="text-xs font-medium px-2.5 py-1.5 border rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center"
+            :class="isInMyDay
+              ? 'border-brand/25 bg-accent-blue-soft text-accent-blue-text'
+              : 'border-transparent bg-bg-soft/80 text-fg-muted hover:bg-fg/6 hover:text-fg'"
+            @click="toggleMyDay"
+          >
+            <span class="i-lucide-sun size-4" />
+            {{ isInMyDay ? '已加入我的一天' : '添加到我的一天' }}
+          </button>
         </div>
       </div>
 
@@ -419,7 +568,7 @@ async function handleDeleteTask() {
                       <span class="shrink-0 grid size-4.5 place-items-center">
                         <span class="i-lucide-inbox text-fg-muted size-3.5" />
                       </span>
-                      <SelectItemText class="truncate">收件箱</SelectItemText>
+                      <SelectItemText class="truncate">收集箱</SelectItemText>
                     </span>
                     <SelectItemIndicator>
                       <span class="i-lucide-check size-3.5" />
@@ -557,6 +706,112 @@ async function handleDeleteTask() {
             </button>
           </div>
         </div>
+
+        <div class="gap-1.5 grid">
+          <span class="text-[11px] text-fg-muted font-medium">提醒我</span>
+          <div class="flex flex-wrap gap-1.5 items-center">
+            <button
+              type="button"
+              class="text-xs text-fg-muted px-2.5 rounded-ylf-xs bg-bg-soft/80 h-7 cursor-pointer transition hover:text-fg hover:bg-fg/6"
+              @click="applyReminderPreset('1h')"
+            >
+              1 小时后
+            </button>
+            <button
+              type="button"
+              class="text-xs text-fg-muted px-2.5 rounded-ylf-xs bg-bg-soft/80 h-7 cursor-pointer transition hover:text-fg hover:bg-fg/6"
+              @click="applyReminderPreset('tonight')"
+            >
+              今晚 20:00
+            </button>
+            <button
+              type="button"
+              class="text-xs text-fg-muted px-2.5 rounded-ylf-xs bg-bg-soft/80 h-7 cursor-pointer transition hover:text-fg hover:bg-fg/6"
+              @click="applyReminderPreset('tomorrowMorning')"
+            >
+              明早 09:00
+            </button>
+          </div>
+          <div
+            class="border border-transparent rounded-ylf-sm bg-bg-soft/75 flex h-9 transition items-center focus-within:border-brand focus-within:bg-surface hover:bg-bg-soft"
+          >
+            <div class="flex-1 h-full min-w-0 relative">
+              <button
+                type="button"
+                title="设置提醒时间"
+                class="text-sm px-3 text-left rounded-ylf-sm flex gap-2 h-full w-full cursor-pointer items-center"
+                @click="openReminderPicker()"
+              >
+                <span
+                  class="i-lucide-bell shrink-0 size-4"
+                  :class="reminderEnabled ? 'text-brand' : 'text-fg-subtle'"
+                />
+                <span
+                  class="truncate"
+                  :class="reminderEnabled ? 'text-fg font-medium tabular-nums' : 'text-fg-muted'"
+                >
+                  {{ reminderDisplayMeta?.label ?? '设置提醒时间' }}
+                </span>
+              </button>
+              <input
+                ref="reminderInputRef"
+                :value="reminderDraft"
+                type="datetime-local"
+                tabindex="-1"
+                aria-label="选择提醒时间"
+                class="opacity-0 cursor-pointer inset-0 absolute"
+                @click="openReminderPicker($event)"
+                @input="commitReminderValue(($event.target as HTMLInputElement).value)"
+              >
+            </div>
+            <button
+              v-if="reminderEnabled"
+              type="button"
+              aria-label="清除提醒"
+              title="清除提醒"
+              class="text-fg-muted mr-1 rounded-ylf-xs shrink-0 grid h-7 w-7 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft"
+              @click="commitReminderValue('')"
+            >
+              <span class="i-lucide-x size-3.5" />
+            </button>
+          </div>
+        </div>
+
+        <label class="gap-1.5 grid">
+          <span class="text-[11px] text-fg-muted font-medium">重复</span>
+          <SelectRoot :model-value="selectedRecurrenceValue" @update:model-value="commitRecurrence">
+            <SelectTrigger
+              aria-label="重复规则"
+              class="text-sm text-fg px-3 py-2 outline-none border border-transparent rounded-ylf-sm bg-bg-soft/75 flex gap-2 w-full cursor-pointer transition items-center justify-between data-[state=open]:border-brand focus:border-brand data-[state=open]:bg-surface focus:bg-surface hover:bg-bg-soft"
+            >
+              <span class="flex flex-1 gap-2 min-w-0 items-center">
+                <span
+                  class="i-lucide-repeat shrink-0 size-4"
+                  :class="selectedRecurrenceValue !== 'none' ? 'text-brand' : 'text-fg-subtle'"
+                />
+                <SelectValue class="truncate" />
+              </span>
+              <span class="i-lucide-chevron-down text-fg-subtle shrink-0 size-4" />
+            </SelectTrigger>
+            <SelectPortal>
+              <SelectContent class="p-1 border border-border rounded-ylf bg-surface shadow-panel z-ylf-popover">
+                <SelectViewport>
+                  <SelectItem
+                    v-for="option in recurrenceOptions"
+                    :key="option.value"
+                    :value="option.value"
+                    class="text-sm text-fg px-2.5 py-1.5 outline-none rounded-ylf-xs flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                  >
+                    <SelectItemText>{{ option.label }}</SelectItemText>
+                    <SelectItemIndicator>
+                      <span class="i-lucide-check size-3.5" />
+                    </SelectItemIndicator>
+                  </SelectItem>
+                </SelectViewport>
+              </SelectContent>
+            </SelectPortal>
+          </SelectRoot>
+        </label>
       </div>
 
       <div class="pt-4 border-t border-border/60">

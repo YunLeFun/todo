@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import type { TodoSortMode } from './store'
+import type { TodoSortMode, TodoTaskItem } from './store'
 import { refDebounced, useOnline, useScroll } from '@vueuse/core'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
+import { isReminderActive, parseReminderDate } from '@/features/sync'
 import { formatHeaderDate } from './date-utils'
 import { parseListTitle } from './list-title'
 import QuickAddBar from './QuickAddBar.vue'
@@ -11,10 +12,6 @@ import TaskItem from './TaskItem.vue'
 import { useToast } from './use-toast'
 import { ACCENT_STYLES, SMART_VIEW_META } from './view-theme'
 
-interface Props {
-  keyboardTaskId?: string | null
-}
-
 withDefaults(defineProps<Props>(), {
   keyboardTaskId: null,
 })
@@ -22,6 +19,12 @@ withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   openSidebar: []
 }>()
+
+const MyDaySuggestionsDialog = defineAsyncComponent(() => import('./MyDaySuggestionsDialog.vue'))
+
+interface Props {
+  keyboardTaskId?: string | null
+}
 
 const RING_RADIUS = 9
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
@@ -40,6 +43,7 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 const mobileSearchInputRef = ref<HTMLInputElement | null>(null)
 const showCompleted = ref(false)
 const mobileSearchOpen = ref(false)
+const suggestionsOpen = ref(false)
 const rawSearch = ref(store.searchQuery)
 const debouncedSearch = refDebounced(rawSearch, 120)
 
@@ -59,8 +63,19 @@ function cycleSortMode() {
   store.sortMode = next
 }
 
+const isTodayView = computed(() => store.activeNav.type === 'smart' && store.activeNav.key === 'today')
 const isCompletedView = computed(() => store.activeNav.type === 'smart' && store.activeNav.key === 'completed')
 const showListBadges = computed(() => store.activeNav.type === 'smart')
+const showMyDayBadges = computed(() => !isTodayView.value)
+
+function isTaskReminderOverdue(task: TodoTaskItem): boolean {
+  if (!isReminderActive(task.value))
+    return false
+  const parsed = parseReminderDate(task.value.reminderDateTime)
+  return parsed
+    ? parsed.getTime() < store.nowMs
+    : false
+}
 
 const parsedCurrentListTitle = computed(() => {
   if (store.activeNav.type !== 'list')
@@ -134,15 +149,18 @@ async function toggleCompleteWithUndo(taskId: string) {
   if (store.activeUid !== originUid || sessionId.value !== originSessionId)
     return
 
+  const extra = completion.spawnedChildId
+    ? '，已生成下一次重复任务'
+    : ''
   showToast({
-    message: `已完成「${title}」`,
+    message: `已完成「${title}」${extra}`,
     tone: 'success',
     scopeKey: `${originUid}:${originSessionId ?? ''}`,
     actionLabel: '撤销',
     onAction: async () => {
       if (store.activeUid !== originUid || sessionId.value !== originSessionId)
         return
-      await store.undoCompleteTask(taskId, completion.seq, completion.previousStatus)
+      await store.undoCompleteTask(taskId, completion.seq, completion.previousStatus, completion.spawnedChildId)
     },
   })
 }
@@ -280,6 +298,18 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
               <span class="i-lucide-x size-3.5" />
             </button>
           </label>
+
+          <button
+            v-if="isTodayView"
+            type="button"
+            title="今日建议"
+            aria-label="打开今日建议"
+            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center hover:text-brand sm:px-2.5 hover:bg-brand-soft/60 sm:w-auto"
+            @click="suggestionsOpen = true"
+          >
+            <span class="i-lucide-sparkles size-3.5" />
+            <span class="hidden sm:inline">今日建议</span>
+          </button>
 
           <button
             v-if="!isCompletedView"
@@ -446,14 +476,18 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
               keyboardTaskId === task.id,
               showListBadges ? (task.value.listId ?? '') : '',
               showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
+              showMyDayBadges,
               store.todayKey,
+              isTaskReminderOverdue(task),
             ]"
             :task="task"
             :selected="store.selectedTaskId === task.id"
             :keyboard-focused="keyboardTaskId === task.id"
             :today-key="store.todayKey"
+            :now-ms="store.nowMs"
             :list-name="getTaskListName(task.value.listId)"
             :show-list-badge="showListBadges"
+            :show-my-day-badge="showMyDayBadges"
             @select="id => store.selectedTaskId = id"
             @toggle-complete="toggleCompleteWithUndo"
             @toggle-important="store.toggleTaskImportant"
@@ -480,8 +514,10 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                   :selected="store.selectedTaskId === task.id"
                   :keyboard-focused="keyboardTaskId === task.id"
                   :today-key="store.todayKey"
+                  :now-ms="store.nowMs"
                   :list-name="getTaskListName(task.value.listId)"
                   :show-list-badge="true"
+                  :show-my-day-badge="showMyDayBadges"
                   @select="id => store.selectedTaskId = id"
                   @toggle-complete="toggleCompleteWithUndo"
                   @toggle-important="store.toggleTaskImportant"
@@ -505,14 +541,18 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                 keyboardTaskId === task.id,
                 showListBadges ? (task.value.listId ?? '') : '',
                 showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
+                showMyDayBadges,
                 store.todayKey,
+                isTaskReminderOverdue(task),
               ]"
               :task="task"
               :selected="store.selectedTaskId === task.id"
               :keyboard-focused="keyboardTaskId === task.id"
               :today-key="store.todayKey"
+              :now-ms="store.nowMs"
               :list-name="getTaskListName(task.value.listId)"
               :show-list-badge="showListBadges"
+              :show-my-day-badge="showMyDayBadges"
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
@@ -583,14 +623,18 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                   keyboardTaskId === task.id,
                   showListBadges ? (task.value.listId ?? '') : '',
                   showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
+                  showMyDayBadges,
                   store.todayKey,
+                  isTaskReminderOverdue(task),
                 ]"
                 :task="task"
                 :selected="store.selectedTaskId === task.id"
                 :keyboard-focused="keyboardTaskId === task.id"
                 :today-key="store.todayKey"
+                :now-ms="store.nowMs"
                 :list-name="getTaskListName(task.value.listId)"
                 :show-list-badge="showListBadges"
+                :show-my-day-badge="showMyDayBadges"
                 @select="id => store.selectedTaskId = id"
                 @toggle-complete="toggleCompleteWithUndo"
                 @toggle-important="store.toggleTaskImportant"
@@ -600,5 +644,10 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
         </template>
       </div>
     </div>
+
+    <MyDaySuggestionsDialog
+      v-if="suggestionsOpen"
+      v-model:open="suggestionsOpen"
+    />
   </section>
 </template>

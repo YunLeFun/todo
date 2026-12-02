@@ -102,7 +102,7 @@ async function copyCallbackUrl() {
             </div>
             <div class="text-xs text-fg flex gap-2 items-start">
               <span class="i-lucide-layers text-brand mt-0.5 shrink-0 size-4" />
-              <span>自动迁移自定义清单、默认「任务」并入收件箱、重要标记、截止日期、子步骤、备注和关联链接，并按记录 ID 自动跳过已导入的未移动待办。</span>
+              <span>自动迁移自定义清单、默认「任务」并入收集箱、重要标记、截止日期、子步骤、备注和关联链接，并按记录 ID 自动跳过已导入的未移动待办。</span>
             </div>
           </div>
 

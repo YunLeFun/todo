@@ -9,8 +9,8 @@ const emit = defineEmits<{
 const store = useTodoStore()
 
 const tabs: Array<{ key: SmartViewKey, label: string, icon: string }> = [
-  { key: 'inbox', label: '收件箱', icon: 'i-lucide-inbox' },
-  { key: 'important', label: '重要', icon: 'i-lucide-star' },
+  { key: 'today', label: '我的一天', icon: 'i-lucide-sun' },
+  { key: 'inbox', label: '收集箱', icon: 'i-lucide-inbox' },
   { key: 'planned', label: '计划中', icon: 'i-lucide-calendar-days' },
 ]
 
@@ -55,13 +55,13 @@ function selectTab(key: SmartViewKey) {
     <button
       type="button"
       class="text-[11px] px-2.5 py-1 rounded-ylf-sm flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center relative"
-      :class="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'all' || store.activeNav.key === 'completed'))
+      :class="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'important' || store.activeNav.key === 'all' || store.activeNav.key === 'completed'))
         ? 'text-brand font-semibold'
         : 'text-fg-muted hover:text-fg'"
       @click="emit('openLists')"
     >
       <span
-        v-if="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'all' || store.activeNav.key === 'completed'))"
+        v-if="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'important' || store.activeNav.key === 'all' || store.activeNav.key === 'completed'))"
         aria-hidden="true"
         class="rounded-ylf-pill bg-brand h-0.5 w-5 left-1/2 top-0 absolute -translate-x-1/2"
       />

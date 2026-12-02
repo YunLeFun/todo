@@ -1,5 +1,5 @@
 import type { TodoApiClient } from './api-client'
-import type { TodoStorage } from './storage'
+import type { StorageBatchItem, TodoStorage } from './storage'
 import type {
   MutationSuccessResponse,
   PartitionMeta,
@@ -18,6 +18,8 @@ export interface EnqueueMutationBaseInput {
   id: string
   kind: TodoRecordKind
   expectedVersion: number
+  mutationId?: string
+  dependsOnMutationId?: string
   removeGroup?: boolean
   createOnly?: boolean
 }
@@ -83,6 +85,11 @@ export interface SyncEngine {
     (uid: string, input: EnqueueMutationBuilderInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
     (uid: string, input: EnqueueMutationInput, options?: { localOnly?: boolean }): Promise<EnqueueMutationResult | SkippedMutationResult>
   }
+  enqueueMutationBatch: (
+    uid: string,
+    inputs: EnqueueMutationInput[],
+    options?: { localOnly?: boolean },
+  ) => Promise<Array<EnqueueMutationResult | SkippedMutationResult>>
   syncPartition: (uid: string, expectedSessionId?: string, hooks?: SyncPartitionHooks) => Promise<SyncRunResult>
   exportSnapshot: (uid: string, remote: boolean, expectedSessionId?: string) => Promise<TodoExportSnapshot>
 }
@@ -139,7 +146,7 @@ export function createSyncEngine(deps: {
     if (input.createOnly) {
       const mutation: QueuedMutation = {
         uid,
-        mutationId: crypto.randomUUID(),
+        mutationId: input.mutationId ?? crypto.randomUUID(),
         id: recordId,
         kind: input.kind,
         version: 0,
@@ -148,6 +155,9 @@ export function createSyncEngine(deps: {
           : null,
         ...(input.removeGroup === true
           ? { removeGroup: true }
+          : {}),
+        ...(input.dependsOnMutationId
+          ? { dependsOnMutationId: input.dependsOnMutationId }
           : {}),
         createdAt,
         attempts: 0,
@@ -187,7 +197,7 @@ export function createSyncEngine(deps: {
 
     const mutation: QueuedMutation = {
       uid,
-      mutationId: crypto.randomUUID(),
+      mutationId: input.mutationId ?? crypto.randomUUID(),
       id: recordId,
       kind: input.kind,
       version: effectiveVersion,
@@ -196,6 +206,9 @@ export function createSyncEngine(deps: {
         : null,
       ...(input.removeGroup === true
         ? { removeGroup: true }
+        : {}),
+      ...(input.dependsOnMutationId
+        ? { dependsOnMutationId: input.dependsOnMutationId }
         : {}),
       createdAt,
       attempts: 0,
@@ -220,6 +233,96 @@ export function createSyncEngine(deps: {
     }
     await storage.putRecords(uid, [optimisticRecord])
     return { record: optimisticRecord, mutation }
+  }
+
+  async function enqueueMutationBatch(
+    uid: string,
+    inputs: EnqueueMutationInput[],
+    options?: { localOnly?: boolean },
+  ): Promise<Array<EnqueueMutationResult | SkippedMutationResult>> {
+    if (!inputs.length)
+      return []
+
+    const now = Date.now()
+    const nowIso = new Date(now).toISOString()
+
+    if (storage.enqueueMutationBatch) {
+      const batchItems: StorageBatchItem[] = inputs.map((input) => {
+        const createdAt = Math.max(now, lastCreatedAt + 1)
+        lastCreatedAt = createdAt
+        const recordId = input.id.toLowerCase()
+        const mutationId = input.mutationId ?? crypto.randomUUID()
+        const initialValue = input.buildValue
+          ? null
+          : (input.value
+              ? cloneJson(input.value)
+              : null)
+
+        const mutation: QueuedMutation = {
+          uid,
+          mutationId,
+          id: recordId,
+          kind: input.kind,
+          version: input.createOnly ? 0 : input.expectedVersion,
+          value: initialValue,
+          ...(input.removeGroup === true
+            ? { removeGroup: true }
+            : {}),
+          ...(input.dependsOnMutationId
+            ? { dependsOnMutationId: input.dependsOnMutationId }
+            : {}),
+          createdAt,
+          attempts: 0,
+        }
+        const optimisticRecord: TodoRecord = {
+          id: recordId,
+          kind: mutation.kind,
+          version: options?.localOnly
+            ? (input.createOnly
+                ? 1
+                : input.expectedVersion + 1)
+            : (input.createOnly ? 0 : input.expectedVersion),
+          value: initialValue,
+          updatedAt: nowIso,
+          deletedAt: initialValue === null
+            ? nowIso
+            : null,
+        }
+        return {
+          mutation,
+          optimisticRecord,
+          createOnly: input.createOnly,
+          ...(input.buildValue
+            ? { buildValue: input.buildValue }
+            : {}),
+        }
+      })
+
+      const rawResults = await storage.enqueueMutationBatch(uid, batchItems, options)
+      return rawResults.map((res) => {
+        if (!res.created || !res.mutation || !res.record)
+          return { record: null, mutation: null, skipped: true }
+        if (res.mutation.createdAt > lastCreatedAt)
+          lastCreatedAt = res.mutation.createdAt
+        return { record: res.record, mutation: res.mutation }
+      })
+    }
+
+    const skippedMutationIds = new Set<string>()
+    const results: Array<EnqueueMutationResult | SkippedMutationResult> = []
+    for (const input of inputs) {
+      if (input.dependsOnMutationId && skippedMutationIds.has(input.dependsOnMutationId)) {
+        if (input.mutationId)
+          skippedMutationIds.add(input.mutationId)
+        results.push({ record: null, mutation: null, skipped: true })
+        continue
+      }
+      const res = await enqueueMutation(uid, input, options)
+      if (res.skipped && input.mutationId)
+        skippedMutationIds.add(input.mutationId)
+      results.push(res)
+    }
+    return results
   }
 
   async function pullAll(
@@ -289,13 +392,55 @@ export function createSyncEngine(deps: {
 
         if (error instanceof TodoApiError && error.status === 409) {
           if (error.code === 'version_conflict') {
-            await storage.resolveDroppedMutation(uid, mutation.mutationId, error.record
-              ? { upsertRecord: error.record }
-              : { deleteRecordId: mutation.id })
+            const mutationCompleted = Boolean(
+              mutation.kind === 'task'
+              && mutation.value
+              && (mutation.value as TodoTaskValue).status === 'completed',
+            )
+            const serverCompleted = Boolean(
+              error.record?.kind === 'task'
+              && error.record.deletedAt === null
+              && error.record.value
+              && (error.record.value as TodoTaskValue).status === 'completed',
+            )
+            const keepCompletionDependents = mutationCompleted && serverCompleted
+            await storage.resolveDroppedMutation(uid, mutation.mutationId, {
+              ...(error.record
+                ? { upsertRecord: error.record }
+                : { deleteRecordId: mutation.id }),
+              cancelDependents: !keepCompletionDependents,
+            })
+            needsReconcile = true
             const notice: SyncNotice = {
               id: crypto.randomUUID(),
               kind: 'conflict',
               message: '检测到多端并发修改冲突，已按云端最新版本合并。',
+            }
+            notices.push(notice)
+            hooks?.onNotice?.(notice)
+            hooks?.onMutationOutcome?.({ id: mutation.id, status: 'conflict' })
+          }
+          else if (error.code === 'mutation_reused') {
+            await storage.resolveDroppedMutation(uid, mutation.mutationId, {
+              ...(error.record
+                ? {
+                    upsertRecord: error.record,
+                    cancelDependents: true,
+                    cancelTargetRecordEdits: true,
+                  }
+                : {
+                    deleteRecordId: mutation.version === 0
+                      ? mutation.id
+                      : undefined,
+                    resetCursor: true,
+                    cancelDependents: true,
+                  }),
+            })
+            needsReconcile = true
+            const notice: SyncNotice = {
+              id: crypto.randomUUID(),
+              kind: 'conflict',
+              message: '检测到多端同时生成或修改了重复任务，已按云端最新版本保留。',
             }
             notices.push(notice)
             hooks?.onNotice?.(notice)
@@ -307,6 +452,7 @@ export function createSyncEngine(deps: {
                 ? mutation.id
                 : undefined,
               resetCursor: mutation.version > 0 || error.code === 'list_not_empty' || error.code === 'list_not_found',
+              cancelDependents: true,
             })
             needsReconcile = true
             const notice: SyncNotice = {
@@ -331,6 +477,7 @@ export function createSyncEngine(deps: {
               ? mutation.id
               : undefined,
             resetCursor: mutation.version > 0,
+            cancelDependents: true,
           })
           if (mutation.version > 0)
             needsReconcile = true
@@ -419,6 +566,7 @@ export function createSyncEngine(deps: {
   return {
     loadPartition,
     enqueueMutation,
+    enqueueMutationBatch,
     syncPartition,
     exportSnapshot,
   }

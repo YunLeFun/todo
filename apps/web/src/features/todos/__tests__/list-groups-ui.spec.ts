@@ -4,8 +4,10 @@ import { createApp, nextTick } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import { createMemoryGroupStorage } from '../group-storage'
 import ListDialog from '../ListDialog.vue'
+import QuickAddBar from '../QuickAddBar.vue'
 import { useTodoStore } from '../store'
 import TaskDetailDrawer from '../TaskDetailDrawer.vue'
+import TaskListPane from '../TaskListPane.vue'
 
 function openRekaSelect(trigger: HTMLElement) {
   trigger.focus()
@@ -121,15 +123,125 @@ describe('list group UI components', () => {
       await nextTick()
 
       const listbox = document.body.querySelector('[role="listbox"]')
-      expect(listbox?.textContent).toContain('收件箱')
+      expect(listbox?.textContent).toContain('收集箱')
       expect(listbox?.textContent).toContain('开源社区')
       expect(listbox?.textContent).toContain('element-plus')
       expect(listbox?.textContent).toContain('杂项')
+      expect(container.textContent).toContain('添加到我的一天')
+      expect(container.textContent).toContain('提醒我')
+      expect(container.textContent).toContain('重复')
+      const recurrenceTrigger = container.querySelector<HTMLButtonElement>('[aria-label="重复规则"]')
+      expect(recurrenceTrigger?.textContent).toContain('不重复')
       vi.restoreAllMocks()
     }
     finally {
       app.unmount()
       container.remove()
+    }
+  })
+
+  it('aligns QuickAddBar Today defaults/hint with iOS and updates reminder overdue styling across same-minute seconds', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    store.activeNav = { type: 'smart', key: 'today' }
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(QuickAddBar)
+    app.use(pinia)
+    app.mount(container)
+    await nextTick()
+
+    try {
+      const input = container.querySelector<HTMLInputElement>('input[type="text"]')!
+      input.focus()
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+      input.value = '今天创建的任务'
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      await nextTick()
+
+      expect(container.textContent).toContain('存入 我的一天 · 收集箱')
+      const myDayBtn = [
+        ...container.querySelectorAll('button'),
+      ].find(el => el.textContent?.includes('我的一天'))!
+      expect(myDayBtn.getAttribute('aria-pressed')).toBe('true')
+
+      // Turning My Day off updates the destination hint immediately.
+      myDayBtn.click()
+      await nextTick()
+      expect(container.textContent).toContain('存入 收集箱')
+
+      // Turn My Day back on and submit -> sets both myDayDate and dueDateTime to today.
+      myDayBtn.click()
+      await nextTick()
+      container.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 20))
+
+      const created = store.tasks.find(t => t.value.title === '今天创建的任务')!
+      expect(created.value.myDayDate).toBe(store.todayKey)
+      expect(created.value.dueDateTime?.dateTime).toContain(store.todayKey)
+    }
+    finally {
+      app.unmount()
+      container.remove()
+    }
+
+    // Same-minute reminder overdue transition (nonzero seconds :15) updates TaskItem warning styling in TaskListPane.
+    const today = store.todayKey
+    const [y, m, d] = today.split('-').map(Number)
+    const reminderDate = new Date(y, m - 1, d, 12, 0, 15)
+    await store.createTask({
+      title: '精确到秒的提醒',
+      myDayDate: today,
+      isReminderOn: true,
+      reminderDateTime: {
+        dateTime: `${today}T12:00:15`,
+        timeZone: new Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      },
+    })
+    store.nowMs = new Date(y, m - 1, d, 12, 0, 10).getTime()
+
+    const paneContainer = document.createElement('div')
+    document.body.appendChild(paneContainer)
+    const paneApp = createApp(TaskListPane)
+    paneApp.use(pinia)
+    paneApp.mount(paneContainer)
+    await nextTick()
+
+    try {
+      const findReminderBadge = () => [
+        ...paneContainer.querySelectorAll('span'),
+      ].find(el => el.textContent?.includes('12:00'))
+      expect(findReminderBadge()?.className).toContain('bg-bg-soft')
+
+      // Advance clock 10 seconds inside the exact same minute (12:00:10 -> 12:00:20 > 12:00:15).
+      store.nowMs = reminderDate.getTime() + 5000
+      await nextTick()
+      expect(findReminderBadge()?.className).toContain('bg-warning-soft')
+    }
+    finally {
+      paneApp.unmount()
+      paneContainer.remove()
     }
   })
 })

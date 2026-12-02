@@ -226,16 +226,11 @@ async function onUngroupedDrop(event: DragEvent) {
               : 'text-fg hover:bg-fg/5'"
             @click="selectSmart(view.key)"
           >
-            <span class="shrink-0 grid h-5 w-5 place-items-center">
-              <span
-                class="size-4 transition-colors"
-                :class="[
-                  view.icon,
-                  store.activeNav.type === 'smart' && store.activeNav.key === view.key
-                    ? view.iconTextClass
-                    : 'text-fg-muted group-hover:text-fg',
-                ]"
-              />
+            <span
+              class="rounded-ylf-xs shrink-0 grid h-6 w-6 transition-colors place-items-center"
+              :class="[view.iconBgClass, view.iconTextClass]"
+            >
+              <span class="size-3.5" :class="view.icon" />
             </span>
             <span class="text-left flex-1 truncate">{{ view.label }}</span>
             <span

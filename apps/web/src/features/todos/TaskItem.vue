@@ -1,23 +1,27 @@
 <script setup lang="ts">
 import type { TodoTaskItem } from './store'
 import { computed } from 'vue'
-import { extractDueDateInput } from '@/features/sync'
+import { extractDueDateInput, formatReminderDisplay, getRecurrenceLabel, isReminderActive } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
 import { parseListTitle } from './list-title'
-import { STATUS_LABELS } from './store'
+import { isTaskInMyDay, STATUS_LABELS } from './store'
 
 interface Props {
   task: TodoTaskItem
   selected: boolean
   todayKey: string
+  nowMs?: number
   listName?: string
   showListBadge?: boolean
+  showMyDayBadge?: boolean
   keyboardFocused?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
+  nowMs: undefined,
   listName: undefined,
   showListBadge: false,
+  showMyDayBadge: true,
   keyboardFocused: false,
 })
 
@@ -29,6 +33,15 @@ const emit = defineEmits<{
 
 const isCompleted = computed(() => props.task.value.status === 'completed')
 const isImportant = computed(() => props.task.value.importance === 'high')
+const inMyDay = computed(() => props.showMyDayBadge && isTaskInMyDay(props.task.value, props.todayKey))
+
+const reminderDisplay = computed(() => {
+  if (!isReminderActive(props.task.value))
+    return null
+  return formatReminderDisplay(props.task.value.reminderDateTime, props.todayKey, props.nowMs)
+})
+
+const recurrenceLabel = computed(() => getRecurrenceLabel(props.task.value.recurrence))
 
 const dueDate = computed(() => extractDueDateInput(props.task.value))
 const dueMeta = computed(() => {
@@ -63,13 +76,16 @@ const secondaryStatusLabel = computed(() => {
 
 const checklistProgress = computed(() => {
   const items = props.task.value.checklistItems
-  if (!items?.length)
+  if (!Array.isArray(items) || !items.length)
     return null
-  const done = items.filter(item => item.isChecked).length
+  const validItems = items.filter(item => typeof item?.displayName === 'string' && item.displayName.trim().length > 0)
+  if (!validItems.length)
+    return null
+  const done = validItems.filter(item => Boolean(item.isChecked)).length
   return {
     done,
-    total: items.length,
-    percent: Math.round((done / items.length) * 100),
+    total: validItems.length,
+    percent: Math.round((done / validItems.length) * 100),
   }
 })
 
@@ -168,9 +184,17 @@ const parsedListBadge = computed(() => {
       </p>
 
       <div
-        v-if="dueMeta || secondaryStatusLabel || checklistProgress || hasNote || parsedListBadge"
+        v-if="inMyDay || dueMeta || reminderDisplay || recurrenceLabel || secondaryStatusLabel || checklistProgress || hasNote || parsedListBadge"
         class="text-xs text-fg-muted mt-1.5 flex flex-wrap gap-1.5 items-center"
       >
+        <span
+          v-if="inMyDay"
+          class="text-accent-blue-text px-1.5 py-0.5 rounded-ylf-2xs bg-accent-blue-soft inline-flex gap-1 items-center"
+        >
+          <span class="i-lucide-sun size-3" />
+          我的一天
+        </span>
+
         <span
           v-if="dueMeta"
           :title="dueDate"
@@ -179,6 +203,25 @@ const parsedListBadge = computed(() => {
         >
           <span class="i-lucide-calendar size-3" />
           {{ dueMeta.label }}
+        </span>
+
+        <span
+          v-if="reminderDisplay"
+          class="px-1.5 py-0.5 rounded-ylf-2xs inline-flex gap-1 items-center tabular-nums"
+          :class="reminderDisplay.isPast && !isCompleted
+            ? 'bg-warning-soft text-warning-text font-medium'
+            : 'bg-bg-soft text-fg-muted'"
+        >
+          <span class="i-lucide-bell size-3" />
+          {{ reminderDisplay.label }}
+        </span>
+
+        <span
+          v-if="recurrenceLabel"
+          class="text-fg-muted px-1.5 py-0.5 rounded-ylf-2xs bg-bg-soft inline-flex gap-1 items-center"
+        >
+          <span class="i-lucide-repeat size-3" />
+          {{ recurrenceLabel }}
         </span>
 
         <span

@@ -258,7 +258,7 @@ fun TodoHomeScreen(
         activeFilter is TodoFilter.Today -> "今天"
         activeFilter is TodoFilter.Important -> "重要"
         activeFilter is TodoFilter.Planned -> "计划中"
-        activeFilter is TodoFilter.Inbox -> "收件箱"
+        activeFilter is TodoFilter.Inbox -> "收集箱"
         activeFilter is TodoFilter.All -> "全部待办"
         activeFilter is TodoFilter.CustomList -> activeCustomList?.value?.title ?: "清单"
         else -> "待办"
@@ -866,7 +866,7 @@ private fun TaskListPane(
                                 activeFilter is TodoFilter.Today -> "今天还没有安排"
                                 activeFilter is TodoFilter.Important -> "暂无标星的重要待办"
                                 activeFilter is TodoFilter.Planned -> "暂无设置了截止日期的待办"
-                                activeFilter is TodoFilter.Inbox -> "收件箱是空的"
+                                activeFilter is TodoFilter.Inbox -> "收集箱是空的"
                                 else -> "清单是空的"
                             },
                             style = MaterialTheme.typography.titleMedium,

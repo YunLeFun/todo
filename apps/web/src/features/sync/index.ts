@@ -1,5 +1,7 @@
 export * from './api-client'
 export * from './notes'
+export * from './recurrence'
+export * from './reminder'
 export * from './storage'
 export * from './sync-engine'
 export * from './types'

@@ -545,7 +545,7 @@ fun TaskDetailSheet(
                         FilterChip(
                             selected = selectedListId == null,
                             onClick = { updateDraft { it.copy(selectedListId = null, listDirty = true) } },
-                            label = { Text("收件箱") },
+                            label = { Text("收集箱") },
                         )
                         lists.forEach { list ->
                             FilterChip(

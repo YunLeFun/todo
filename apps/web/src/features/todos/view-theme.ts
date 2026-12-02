@@ -56,19 +56,19 @@ export const ACCENT_STYLES: Record<AccentTone, AccentStyleSpec> = {
   },
   neutral: {
     canvasClass: 'canvas-tone-blue',
-    iconBgClass: 'bg-bg-soft',
-    iconTextClass: 'text-fg',
+    iconBgClass: 'bg-bg-mute/75',
+    iconTextClass: 'text-fg-muted',
     ringStrokeVar: 'var(--ylf-c-text-2)',
   },
 }
 
 export const SMART_VIEW_LIST: SmartViewMeta[] = [
   {
-    key: 'inbox',
-    label: '收件箱',
-    icon: 'i-lucide-inbox',
-    emptyTitle: '收件箱已经清空',
-    emptyDescription: '在上方写下接下来的想法或待办，支持断网编辑与多端同步',
+    key: 'today',
+    label: '我的一天',
+    icon: 'i-lucide-sun',
+    emptyTitle: '今天还没有安排任务',
+    emptyDescription: '在上方快速添加今日目标，或点击右上角「今日建议」挑选待办',
     ...ACCENT_STYLES.blue,
   },
   {
@@ -85,6 +85,14 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
     icon: 'i-lucide-calendar-days',
     emptyTitle: '还没有安排截止日期的任务',
     emptyDescription: '为任务设置今天、明天或具体日期，日程会按时间线自动归类',
+    ...ACCENT_STYLES.pink,
+  },
+  {
+    key: 'inbox',
+    label: '收集箱',
+    icon: 'i-lucide-inbox',
+    emptyTitle: '收集箱已经清空',
+    emptyDescription: '在上方写下接下来的想法或待办，支持断网编辑与多端同步',
     ...ACCENT_STYLES.cyan,
   },
   {
@@ -106,9 +114,10 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
 ]
 
 export const SMART_VIEW_META: Record<SmartViewKey, SmartViewMeta> = {
-  inbox: SMART_VIEW_LIST[0],
+  today: SMART_VIEW_LIST[0],
   important: SMART_VIEW_LIST[1],
   planned: SMART_VIEW_LIST[2],
-  all: SMART_VIEW_LIST[3],
-  completed: SMART_VIEW_LIST[4],
+  inbox: SMART_VIEW_LIST[3],
+  all: SMART_VIEW_LIST[4],
+  completed: SMART_VIEW_LIST[5],
 }

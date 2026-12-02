@@ -15,9 +15,10 @@ const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue
 const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
 
 const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
-  'inbox',
+  'today',
   'important',
   'planned',
+  'inbox',
   'all',
   'completed',
 ]
@@ -166,7 +167,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     return
   }
 
-  if (event.key >= '1' && event.key <= '5') {
+  if (event.key >= '1' && event.key <= '6') {
     event.preventDefault()
     const viewKey = SMART_VIEW_SHORTCUTS[Number(event.key) - 1]
     store.activeNav = { type: 'smart', key: viewKey }
@@ -213,6 +214,16 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     if (activeId) {
       event.preventDefault()
       void store.toggleTaskImportant(activeId)
+    }
+    return
+  }
+
+  if (lower === 't') {
+    const focusedRowId = target?.closest<HTMLElement>('[data-task-id]')?.dataset.taskId
+    const activeId = focusedRowId ?? keyboardTaskId.value ?? store.selectedTaskId
+    if (activeId) {
+      event.preventDefault()
+      void store.toggleTaskMyDay(activeId)
     }
   }
 })

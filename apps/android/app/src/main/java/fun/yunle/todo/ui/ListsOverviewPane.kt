@@ -176,7 +176,7 @@ internal fun ListsOverviewPane(
 
     val inboxSmartView = SmartViewItem(
         key = "inbox",
-        label = "收件箱",
+        label = "收集箱",
         iconRes = R.drawable.ic_inbox,
         count = inboxCount,
         accentColor = MaterialTheme.colorScheme.primary,

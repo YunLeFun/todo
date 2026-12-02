@@ -466,7 +466,7 @@ onMounted(async () => {
                     v-if="item.isDefaultInbox"
                     class="text-[10px] text-brand px-1.5 py-0.5 rounded-ylf-pill bg-brand-soft shrink-0"
                   >
-                    并入收件箱
+                    并入收集箱
                   </span>
                   <span
                     v-else-if="item.reusedExistingList"

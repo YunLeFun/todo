@@ -224,8 +224,8 @@ export async function mapMicrosoftTaskToValue(
       value.categories = categories
   }
 
-  if (msTask.recurrence !== undefined && msTask.recurrence !== null)
-    value.recurrence = msTask.recurrence
+  if (msTask.recurrence !== undefined && msTask.recurrence !== null && typeof msTask.recurrence === 'object' && !Array.isArray(msTask.recurrence))
+    value.recurrence = msTask.recurrence as Record<string, unknown>
 
   let plainNote = ''
   if (msTask.body) {
@@ -395,7 +395,7 @@ export async function buildMicrosoftImportPlan(
   for (const bundle of workspace.lists) {
     const msList = bundle.list
     const isDefaultInbox = msList.wellknownListName === 'defaultList'
-    const listTitle = clampTitle(msList.displayName, isDefaultInbox ? '收件箱' : '未命名清单')
+    const listTitle = clampTitle(msList.displayName, isDefaultInbox ? '收集箱' : '未命名清单')
     const isSelected = options.selectedListIds.has(msList.id)
 
     let targetListId: string | undefined

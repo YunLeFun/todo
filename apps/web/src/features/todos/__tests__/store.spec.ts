@@ -804,4 +804,242 @@ describe('useTodoStore', () => {
       vi.unstubAllGlobals()
     }
   })
+
+  it('supports My Day view filtering, auto-defaults, suggestions, and recurring task completion with undo', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+
+    await store.switchPartition(null)
+    expect(store.activeNav).toEqual({ type: 'smart', key: 'today' })
+
+    const today = store.todayKey
+    const yesterday = addDaysToKey(today, -1)
+    const tomorrow = addDaysToKey(today, 1)
+
+    // In Today view, createTask auto-populates myDayDate unless overridden.
+    await store.createTask({ title: '今日默认任务' })
+    expect(store.tasks[0].value.myDayDate).toBe(today)
+
+    // Switch to Inbox so subsequent creations don't auto-join My Day.
+    store.activeNav = { type: 'smart', key: 'inbox' }
+    await store.createTask({ title: '逾期任务', dueDate: yesterday })
+    await store.createTask({ title: '明日重要任务', dueDate: tomorrow, important: true })
+    await store.createTask({ title: '普通无日期任务' })
+
+    store.activeNav = { type: 'smart', key: 'today' }
+    expect(store.activeTasks.map(t => t.value.title).sort()).toEqual(['今日默认任务', '逾期任务'].sort())
+    expect(store.smartCounts.today).toBe(2)
+
+    // Suggestions exclude tasks already in Today view.
+    expect(store.myDaySuggestions.important.map(t => t.value.title)).toEqual(['明日重要任务'])
+    expect(store.myDaySuggestions.recent.map(t => t.value.title)).toEqual(['普通无日期任务'])
+
+    // Toggle My Day adds/removes task from Today view.
+    const normalTask = store.tasks.find(t => t.value.title === '普通无日期任务')!
+    await store.toggleTaskMyDay(normalTask.id)
+    expect(store.tasks.find(t => t.id === normalTask.id)?.value.myDayDate).toBe(today)
+    expect(store.smartCounts.today).toBe(3)
+    await store.toggleTaskMyDay(normalTask.id)
+    expect(store.tasks.find(t => t.id === normalTask.id)?.value.myDayDate).toBeUndefined()
+
+    // Recurring task completion spawns deterministic next occurrence, shifts reminder, resets checklist, and supports Undo.
+    await store.createTask({
+      title: '每日站会',
+      dueDate: today,
+      myDayDate: today,
+      isReminderOn: true,
+      reminderDateTime: { dateTime: `${today}T09:30:00`, timeZone: 'Asia/Shanghai' },
+      recurrence: {
+        pattern: { type: 'daily', interval: 1 },
+        range: { type: 'noEnd', startDate: today },
+      },
+    })
+    const recurringParent = store.tasks.find(t => t.value.title === '每日站会')!
+    await store.addChecklistItem(recurringParent.id, '同步昨日进度')
+    await store.toggleChecklistItem(recurringParent.id, 0)
+
+    const completion = await store.completeTask(recurringParent.id)
+    expect(completion?.spawnedChildId).toBeTruthy()
+    const firstChild = store.tasks.find(t => t.id === completion!.spawnedChildId)!
+    expect(firstChild.value.status).toBe('notStarted')
+    expect(firstChild.value.myDayDate).toBeUndefined()
+    expect(firstChild.value.dueDateTime?.dateTime).toContain(tomorrow)
+    expect(firstChild.value.reminderDateTime?.dateTime).toBe(`${tomorrow}T09:30:00`)
+    expect(firstChild.value.isReminderOn).toBe(true)
+    expect(firstChild.value.checklistItems?.[0].displayName).toBe('同步昨日进度')
+    expect(firstChild.value.checklistItems?.[0].isChecked).toBe(false)
+
+    // Undo restores parent and deletes uncompleted spawned child.
+    const undone = await store.undoCompleteTask(
+      recurringParent.id,
+      completion!.seq,
+      completion!.previousStatus,
+      completion!.spawnedChildId,
+    )
+    expect(undone).toBe(true)
+    expect(store.tasks.find(t => t.id === recurringParent.id)?.value.status).toBe('notStarted')
+    expect(store.tasks.find(t => t.id === firstChild.id)).toBeUndefined()
+
+    // Re-completing skips tombstoned attempt 0 and spawns attempt 1.
+    const secondCompletion = await store.completeTask(recurringParent.id)
+    expect(secondCompletion?.spawnedChildId).toBeTruthy()
+    expect(secondCompletion?.spawnedChildId).not.toBe(firstChild.id)
+
+    // Idempotent addTaskToMyDay never toggles the task back out of My Day on double-click.
+    await store.addTaskToMyDay(normalTask.id)
+    await store.addTaskToMyDay(normalTask.id)
+    expect(store.tasks.find(t => t.id === normalTask.id)?.value.myDayDate).toBe(today)
+
+    // Undo does NOT delete a spawned successor that was already completed in storage (e.g. by another tab).
+    const secondChildId = secondCompletion!.spawnedChildId!
+    const persistedChild = (await storage.getRecord!('guest', secondChildId))!
+    await storage.putRecords('guest', [
+      {
+        ...persistedChild,
+        version: persistedChild.version + 1,
+        value: {
+          ...(persistedChild.value as { title: string, status: 'notStarted' | 'completed' }),
+          status: 'completed',
+        },
+      },
+    ])
+    const undoneWithCompletedChild = await store.undoCompleteTask(
+      recurringParent.id,
+      secondCompletion!.seq,
+      secondCompletion!.previousStatus,
+      secondChildId,
+    )
+    expect(undoneWithCompletedChild).toBe(true)
+    const childAfterUndo = await storage.getRecord!('guest', secondChildId)
+    expect(childAfterUndo?.deletedAt).toBeNull()
+
+    // Malformed synced JSON fields (numeric myDayDate, missing checklist displayName) do not crash store selectors.
+    await storage.putRecords('guest', [
+      {
+        id: crypto.randomUUID(),
+        kind: 'task',
+        version: 1,
+        value: {
+          title: 'Malformed Synced Task',
+          status: 'notStarted',
+          myDayDate: 20261202 as unknown as string,
+          checklistItems: [
+            {} as unknown as { displayName: string, isChecked: boolean },
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await store.refreshFromStorage()
+    store.activeNav = { type: 'smart', key: 'all' }
+    store.searchQuery = 'malformed'
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['Malformed Synced Task'])
+    store.searchQuery = ''
+    store.activeNav = { type: 'smart', key: 'today' }
+
+    // Oversized (> 64 KiB) recurring successor is skipped and completeTask omits spawnedChildId.
+    const hugeParentId = crypto.randomUUID()
+    await storage.putRecords('guest', [
+      {
+        id: hugeParentId,
+        kind: 'task',
+        version: 1,
+        value: {
+          title: 'Huge Parent',
+          status: 'notStarted',
+          dueDateTime: { dateTime: `${today}T00:00:00.0000000`, timeZone: 'UTC' },
+          body: {
+            content: 'a'.repeat(65_400),
+            contentType: 'text',
+          },
+          checklistItems: [
+            { displayName: 'Legacy step without id', isChecked: false },
+          ],
+          recurrence: {
+            pattern: { type: 'daily', interval: 1 },
+            range: { type: 'noEnd', startDate: today },
+          },
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await store.refreshFromStorage()
+    const hugeCompletion = await store.completeTask(hugeParentId)
+    expect(hugeCompletion?.spawnedChildId).toBeUndefined()
+
+    // Cross-tab race: if another tab removes recurrence before batch commit, completion does not create a stale child.
+    await store.createTask({
+      title: '跨标签竞争任务',
+      dueDate: today,
+      recurrence: {
+        pattern: { type: 'daily', interval: 1 },
+        range: { type: 'noEnd', startDate: today },
+      },
+    })
+    const raceParentId = store.tasks.find(t => t.value.title === '跨标签竞争任务')!.id
+    const realBatch = syncEngine.enqueueMutationBatch
+    let injectedRace = false
+    syncEngine.enqueueMutationBatch = async (uid, inputs, opts) => {
+      if (!injectedRace && inputs[0]?.id === raceParentId) {
+        injectedRace = true
+        const currentRec = (await storage.getRecord!(uid, raceParentId))!
+        await storage.putRecords(uid, [
+          {
+            ...currentRec,
+            version: currentRec.version + 1,
+            value: { title: '跨标签竞争任务', status: 'notStarted' },
+            updatedAt: '2026-12-02T23:59:59Z',
+          },
+        ])
+      }
+      return realBatch(uid, inputs, opts)
+    }
+    const raceCountBefore = store.tasks.length
+    const raceCompletion = await store.completeTask(raceParentId)
+    syncEngine.enqueueMutationBatch = realBatch
+    expect(raceCompletion?.spawnedChildId).toBeUndefined()
+    expect(store.tasks).toHaveLength(raceCountBefore)
+
+    // Guest mode race: if parent is deleted before batch commit, neither parent nor orphan child is persisted.
+    await store.createTask({
+      title: '访客模式删除竞争',
+      dueDate: today,
+      recurrence: {
+        pattern: { type: 'daily', interval: 1 },
+        range: { type: 'noEnd', startDate: today },
+      },
+    })
+    const guestRaceId = store.tasks.find(t => t.value.title === '访客模式删除竞争')!.id
+    let deletedBeforeBatch = false
+    syncEngine.enqueueMutationBatch = async (uid, inputs, opts) => {
+      if (!deletedBeforeBatch && inputs[0]?.id === guestRaceId) {
+        deletedBeforeBatch = true
+        await storage.deleteRecord(uid, guestRaceId)
+      }
+      return realBatch(uid, inputs, opts)
+    }
+    const guestRaceCountBefore = store.tasks.length
+    const guestRecordsBefore = await storage.listRecords('guest')
+    const guestRaceCompletion = await store.completeTask(guestRaceId)
+    syncEngine.enqueueMutationBatch = realBatch
+    expect(guestRaceCompletion).toBeNull()
+    expect(await storage.listRecords('guest')).toHaveLength(guestRecordsBefore.length - 1)
+    expect((await storage.listRecords('guest')).filter(r => r.kind === 'task' && !r.deletedAt)).toHaveLength(guestRaceCountBefore - 1)
+  })
 })

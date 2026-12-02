@@ -57,6 +57,10 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
         keys: ['S'],
         label: '标记重要 / 取消重要',
       },
+      {
+        keys: ['T'],
+        label: '加入 / 移出我的一天',
+      },
     ],
   },
   {
@@ -64,7 +68,7 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
     items: [
       {
         keys: ['1'],
-        label: '收件箱',
+        label: '我的一天',
       },
       {
         keys: ['2'],
@@ -76,10 +80,14 @@ const shortcutGroups: Array<{ title: string, items: Array<{ keys: string[], labe
       },
       {
         keys: ['4'],
-        label: '全部待办',
+        label: '收集箱',
       },
       {
         keys: ['5'],
+        label: '全部待办',
+      },
+      {
+        keys: ['6'],
         label: '已完成',
       },
     ],

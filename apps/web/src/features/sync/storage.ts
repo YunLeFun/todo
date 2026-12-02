@@ -7,12 +7,21 @@ export interface DroppedMutationReconciliation {
   deleteRecordId?: string
   upsertRecord?: TodoRecord
   resetCursor?: boolean
+  cancelDependents?: boolean
+  cancelTargetRecordEdits?: boolean
 }
 
 export interface EnqueueCreateOnlyResult {
   created: boolean
   mutation: QueuedMutation | null
   record: TodoRecord | null
+}
+
+export interface StorageBatchItem {
+  mutation: QueuedMutation
+  optimisticRecord: TodoRecord
+  createOnly?: boolean
+  buildValue?: (persisted: TodoRecord | null) => TodoRecord['value'] | undefined
 }
 
 export interface TodoStorage {
@@ -27,6 +36,11 @@ export interface TodoStorage {
     optimisticRecord: TodoRecord,
     options?: { localOnly?: boolean },
   ) => Promise<EnqueueCreateOnlyResult>
+  enqueueMutationBatch?: (
+    uid: string,
+    items: StorageBatchItem[],
+    options?: { localOnly?: boolean },
+  ) => Promise<EnqueueCreateOnlyResult[]>
   deleteMutation: (uid: string, mutationId: string) => Promise<void>
   confirmMutation: (
     uid: string,
@@ -222,6 +236,130 @@ export function createIndexedDbStorage(): TodoStorage {
       }
     },
 
+    async enqueueMutationBatch(uid, items, options) {
+      if (!items.length)
+        return []
+      const db = await openDb()
+      const tx = db.transaction(['records', 'mutations'], 'readwrite')
+      const recordsStore = tx.objectStore('records')
+      const mutationsStore = tx.objectStore('mutations')
+
+      try {
+        const maxCursor = await requestPromise(
+          mutationsStore
+            .index('by_uid_createdAt')
+            .openKeyCursor(IDBKeyRange.bound([uid, -Infinity], [uid, Infinity]), 'prev'),
+        )
+        let nextCreatedAt = maxCursor && Array.isArray(maxCursor.key) && typeof maxCursor.key[1] === 'number'
+          ? maxCursor.key[1]
+          : 0
+
+        const skippedMutationIds = new Set<string>()
+        const batchWrittenIds = new Set<string>()
+        const results: EnqueueCreateOnlyResult[] = []
+
+        for (const item of items) {
+          if (item.mutation.dependsOnMutationId && skippedMutationIds.has(item.mutation.dependsOnMutationId)) {
+            skippedMutationIds.add(item.mutation.mutationId)
+            results.push({ created: false, mutation: null, record: null })
+            continue
+          }
+
+          if (item.createOnly) {
+            const existingRecord = batchWrittenIds.has(item.optimisticRecord.id)
+              || Boolean(await requestPromise(recordsStore.get([uid, item.optimisticRecord.id])))
+            if (existingRecord) {
+              skippedMutationIds.add(item.mutation.mutationId)
+              results.push({ created: false, mutation: null, record: null })
+              continue
+            }
+            const existingMutationKey = await requestPromise(
+              mutationsStore.index('by_uid_id').getKey([uid, item.optimisticRecord.id]),
+            )
+            if (existingMutationKey !== undefined) {
+              skippedMutationIds.add(item.mutation.mutationId)
+              results.push({ created: false, mutation: null, record: null })
+              continue
+            }
+
+            nextCreatedAt = Math.max(item.mutation.createdAt, nextCreatedAt + 1)
+            const nextMutation: QueuedMutation = {
+              ...cloneJson(item.mutation),
+              createdAt: nextCreatedAt,
+            }
+            const nextRecord = cloneJson(item.optimisticRecord)
+            if (!options?.localOnly)
+              mutationsStore.put(nextMutation)
+            recordsStore.put({
+              ...nextRecord,
+              uid,
+            })
+            batchWrittenIds.add(nextRecord.id)
+            results.push({ created: true, mutation: nextMutation, record: nextRecord })
+            continue
+          }
+
+          const persistedRow = (await requestPromise(recordsStore.get([uid, item.optimisticRecord.id]))) as StoredRecordRow | undefined
+          const persisted = persistedRow
+            ? stripUidShallow(persistedRow)
+            : null
+          const effectiveVersion = persisted && persisted.version > item.mutation.version
+            ? persisted.version
+            : item.mutation.version
+          const resolvedValue = item.buildValue
+            ? item.buildValue(persisted
+                ? cloneJson(persisted)
+                : null)
+            : item.mutation.value
+          if (resolvedValue === undefined) {
+            skippedMutationIds.add(item.mutation.mutationId)
+            results.push({ created: false, mutation: null, record: null })
+            continue
+          }
+
+          nextCreatedAt = Math.max(item.mutation.createdAt, nextCreatedAt + 1)
+          const nextMutation: QueuedMutation = {
+            ...cloneJson(item.mutation),
+            version: effectiveVersion,
+            value: resolvedValue
+              ? cloneJson(resolvedValue)
+              : null,
+            createdAt: nextCreatedAt,
+          }
+          const nextRecord: TodoRecord = {
+            ...cloneJson(item.optimisticRecord),
+            version: options?.localOnly
+              ? effectiveVersion + 1
+              : effectiveVersion,
+            value: nextMutation.value,
+            deletedAt: nextMutation.value === null
+              ? item.optimisticRecord.updatedAt
+              : null,
+          }
+          if (!options?.localOnly)
+            mutationsStore.put(nextMutation)
+          recordsStore.put({
+            ...nextRecord,
+            uid,
+          })
+          batchWrittenIds.add(nextRecord.id)
+          results.push({ created: true, mutation: nextMutation, record: nextRecord })
+        }
+
+        await transactionPromise(tx)
+        return results
+      }
+      catch (error) {
+        try {
+          tx.abort()
+        }
+        catch {
+          // Ignore if transaction already aborted/finished
+        }
+        throw error
+      }
+    },
+
     async deleteMutation(uid, mutationId) {
       const db = await openDb()
       const tx = db.transaction('mutations', 'readwrite')
@@ -256,16 +394,68 @@ export function createIndexedDbStorage(): TodoStorage {
     async resolveDroppedMutation(uid, mutationId, reconciliation) {
       const db = await openDb()
       const tx = db.transaction(['mutations', 'records', 'meta'], 'readwrite')
-      tx.objectStore('mutations').delete([uid, mutationId])
+      const mutationsStore = tx.objectStore('mutations')
+      const recordsStore = tx.objectStore('records')
+      mutationsStore.delete([uid, mutationId])
       if (reconciliation.deleteRecordId)
-        tx.objectStore('records').delete([uid, reconciliation.deleteRecordId])
+        recordsStore.delete([uid, reconciliation.deleteRecordId])
       if (reconciliation.upsertRecord) {
-        tx.objectStore('records').put({
+        recordsStore.put({
           ...cloneJson(reconciliation.upsertRecord),
           uid,
         })
       }
-      if (reconciliation.resetCursor)
+      let needsCursorReset = Boolean(reconciliation.resetCursor)
+      const protectedUpsertId = reconciliation.upsertRecord?.id
+      if (reconciliation.cancelDependents) {
+        const allMutations = (await requestPromise(mutationsStore.index('by_uid').getAll(uid))) as QueuedMutation[]
+        const droppedMutationIds = new Set<string>([mutationId])
+        const cancelledRecordIds = new Set<string>(
+          reconciliation.deleteRecordId
+            ? [reconciliation.deleteRecordId]
+            : [],
+        )
+        const cancelEditsForIds = new Set<string>(
+          reconciliation.cancelTargetRecordEdits && protectedUpsertId
+            ? [protectedUpsertId]
+            : [],
+        )
+        let changed = true
+        while (changed) {
+          changed = false
+          for (const candidate of allMutations) {
+            if (droppedMutationIds.has(candidate.mutationId))
+              continue
+            const dependsOnDropped = Boolean(
+              candidate.dependsOnMutationId && droppedMutationIds.has(candidate.dependsOnMutationId),
+            )
+            const targetsCancelledRecord = cancelledRecordIds.has(candidate.id)
+              || cancelEditsForIds.has(candidate.id)
+            if (dependsOnDropped || targetsCancelledRecord) {
+              droppedMutationIds.add(candidate.mutationId)
+              if (candidate.version === 0 && !cancelEditsForIds.has(candidate.id))
+                cancelledRecordIds.add(candidate.id)
+              else
+                needsCursorReset = true
+              changed = true
+            }
+          }
+        }
+        for (const droppedId of droppedMutationIds) {
+          if (droppedId !== mutationId)
+            mutationsStore.delete([uid, droppedId])
+        }
+        for (const recId of cancelledRecordIds) {
+          if (recId === reconciliation.deleteRecordId || recId === protectedUpsertId)
+            continue
+          const depRecord = (await requestPromise(recordsStore.get([uid, recId]))) as StoredRecordRow | undefined
+          if (depRecord && depRecord.version === 0)
+            recordsStore.delete([uid, recId])
+        }
+        if (cancelledRecordIds.size > 0)
+          needsCursorReset = true
+      }
+      if (needsCursorReset)
         tx.objectStore('meta').put({ uid, cursor: '0', lastSyncedAt: null })
       await transactionPromise(tx)
     },
@@ -379,6 +569,112 @@ export function createMemoryStorage(): TodoStorage {
       }
     },
 
+    async enqueueMutationBatch(uid, items, options) {
+      if (!items.length)
+        return []
+      const recordMap = getRecordMap(uid)
+      const mutationMap = getMutationMap(uid)
+      const stagedRecords = new Map(recordMap)
+      const stagedMutations = new Map(mutationMap)
+      let nextCreatedAt = 0
+      for (const existing of stagedMutations.values()) {
+        if (existing.createdAt > nextCreatedAt)
+          nextCreatedAt = existing.createdAt
+      }
+
+      const skippedMutationIds = new Set<string>()
+      const results: EnqueueCreateOnlyResult[] = []
+
+      for (const item of items) {
+        if (item.mutation.dependsOnMutationId && skippedMutationIds.has(item.mutation.dependsOnMutationId)) {
+          skippedMutationIds.add(item.mutation.mutationId)
+          results.push({ created: false, mutation: null, record: null })
+          continue
+        }
+
+        if (item.createOnly) {
+          if (stagedRecords.has(item.optimisticRecord.id)) {
+            skippedMutationIds.add(item.mutation.mutationId)
+            results.push({ created: false, mutation: null, record: null })
+            continue
+          }
+          let pendingSameId = false
+          for (const existing of stagedMutations.values()) {
+            if (existing.id === item.optimisticRecord.id) {
+              pendingSameId = true
+              break
+            }
+          }
+          if (pendingSameId) {
+            skippedMutationIds.add(item.mutation.mutationId)
+            results.push({ created: false, mutation: null, record: null })
+            continue
+          }
+
+          nextCreatedAt = Math.max(item.mutation.createdAt, nextCreatedAt + 1)
+          const nextMutation: QueuedMutation = {
+            ...cloneJson(item.mutation),
+            createdAt: nextCreatedAt,
+          }
+          const nextRecord = cloneJson(item.optimisticRecord)
+          if (!options?.localOnly)
+            stagedMutations.set(nextMutation.mutationId, nextMutation)
+          stagedRecords.set(nextRecord.id, stripUid(nextRecord))
+          results.push({ created: true, mutation: nextMutation, record: nextRecord })
+          continue
+        }
+
+        const persisted = stagedRecords.get(item.optimisticRecord.id) ?? null
+        const effectiveVersion = persisted && persisted.version > item.mutation.version
+          ? persisted.version
+          : item.mutation.version
+        const resolvedValue = item.buildValue
+          ? item.buildValue(persisted
+              ? stripUid(persisted)
+              : null)
+          : item.mutation.value
+        if (resolvedValue === undefined) {
+          skippedMutationIds.add(item.mutation.mutationId)
+          results.push({ created: false, mutation: null, record: null })
+          continue
+        }
+
+        nextCreatedAt = Math.max(item.mutation.createdAt, nextCreatedAt + 1)
+        const nextMutation: QueuedMutation = {
+          ...cloneJson(item.mutation),
+          version: effectiveVersion,
+          value: resolvedValue
+            ? cloneJson(resolvedValue)
+            : null,
+          createdAt: nextCreatedAt,
+        }
+        const nextRecord: TodoRecord = {
+          ...cloneJson(item.optimisticRecord),
+          version: options?.localOnly
+            ? effectiveVersion + 1
+            : effectiveVersion,
+          value: nextMutation.value,
+          deletedAt: nextMutation.value === null
+            ? item.optimisticRecord.updatedAt
+            : null,
+        }
+        if (!options?.localOnly)
+          stagedMutations.set(nextMutation.mutationId, nextMutation)
+        stagedRecords.set(nextRecord.id, stripUid(nextRecord))
+        results.push({ created: true, mutation: nextMutation, record: nextRecord })
+      }
+
+      // Commit staged entries only after all builders succeed without throwing.
+      recordMap.clear()
+      for (const [k, v] of stagedRecords.entries())
+        recordMap.set(k, v)
+      mutationMap.clear()
+      for (const [k, v] of stagedMutations.entries())
+        mutationMap.set(k, v)
+
+      return results
+    },
+
     async deleteMutation(uid, mutationId) {
       mutationsByUid.get(uid)?.delete(mutationId)
     },
@@ -401,12 +697,63 @@ export function createMemoryStorage(): TodoStorage {
     },
 
     async resolveDroppedMutation(uid, mutationId, reconciliation) {
-      mutationsByUid.get(uid)?.delete(mutationId)
+      const mutations = mutationsByUid.get(uid)
+      const records = recordsByUid.get(uid)
+      mutations?.delete(mutationId)
       if (reconciliation.deleteRecordId)
-        recordsByUid.get(uid)?.delete(reconciliation.deleteRecordId)
+        records?.delete(reconciliation.deleteRecordId)
       if (reconciliation.upsertRecord)
         getRecordMap(uid).set(reconciliation.upsertRecord.id, stripUid(reconciliation.upsertRecord))
-      if (reconciliation.resetCursor)
+      let needsCursorReset = Boolean(reconciliation.resetCursor)
+      const protectedUpsertId = reconciliation.upsertRecord?.id
+      if (reconciliation.cancelDependents && mutations) {
+        const droppedMutationIds = new Set<string>([mutationId])
+        const cancelledRecordIds = new Set<string>(
+          reconciliation.deleteRecordId
+            ? [reconciliation.deleteRecordId]
+            : [],
+        )
+        const cancelEditsForIds = new Set<string>(
+          reconciliation.cancelTargetRecordEdits && protectedUpsertId
+            ? [protectedUpsertId]
+            : [],
+        )
+        let changed = true
+        while (changed) {
+          changed = false
+          for (const candidate of mutations.values()) {
+            if (droppedMutationIds.has(candidate.mutationId))
+              continue
+            const dependsOnDropped = Boolean(
+              candidate.dependsOnMutationId && droppedMutationIds.has(candidate.dependsOnMutationId),
+            )
+            const targetsCancelledRecord = cancelledRecordIds.has(candidate.id)
+              || cancelEditsForIds.has(candidate.id)
+            if (dependsOnDropped || targetsCancelledRecord) {
+              droppedMutationIds.add(candidate.mutationId)
+              if (candidate.version === 0 && !cancelEditsForIds.has(candidate.id))
+                cancelledRecordIds.add(candidate.id)
+              else
+                needsCursorReset = true
+              changed = true
+            }
+          }
+        }
+        for (const droppedId of droppedMutationIds) {
+          if (droppedId !== mutationId)
+            mutations.delete(droppedId)
+        }
+        for (const recId of cancelledRecordIds) {
+          if (recId === reconciliation.deleteRecordId || recId === protectedUpsertId)
+            continue
+          const depRecord = records?.get(recId)
+          if (depRecord && depRecord.version === 0)
+            records?.delete(recId)
+        }
+        if (cancelledRecordIds.size > 0)
+          needsCursorReset = true
+      }
+      if (needsCursorReset)
         metaByUid.set(uid, { uid, cursor: '0', lastSyncedAt: null })
     },
 

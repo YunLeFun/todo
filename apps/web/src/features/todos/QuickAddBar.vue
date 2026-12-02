@@ -15,6 +15,7 @@ const props = withDefaults(defineProps<Props>(), {
 const store = useTodoStore()
 const { showToast } = useToast()
 const title = ref('')
+const myDay = ref(false)
 const important = ref(false)
 const dueDate = ref('')
 const isAutoDueDate = ref(false)
@@ -46,8 +47,9 @@ const customDateLabel = computed(() => {
 
 function applyViewDefaults() {
   const nav = store.activeNav
+  myDay.value = nav.type === 'smart' && nav.key === 'today'
   important.value = nav.type === 'smart' && nav.key === 'important'
-  if (nav.type === 'smart' && nav.key === 'planned') {
+  if (nav.type === 'smart' && (nav.key === 'today' || nav.key === 'planned')) {
     dueDate.value = store.todayKey
     isAutoDueDate.value = true
   }
@@ -68,24 +70,35 @@ watch(
 watch(
   () => store.todayKey,
   (nextToday) => {
-    if (isAutoDueDate.value && store.activeNav.type === 'smart' && store.activeNav.key === 'planned')
+    if (
+      isAutoDueDate.value
+      && store.activeNav.type === 'smart'
+      && (store.activeNav.key === 'today' || store.activeNav.key === 'planned')
+    ) {
       dueDate.value = nextToday
+    }
   },
 )
 
 const destinationLabel = computed(() => {
   const nav = store.activeNav
-  if (nav.type === 'list')
-    return store.listTitleMap.get(nav.listId) ?? '当前清单'
-  if (nav.key === 'important')
-    return '重要 · 收件箱'
-  if (nav.key === 'planned')
-    return '计划中 · 收件箱'
-  return '收件箱'
+  const parts: string[] = []
+  if (myDay.value)
+    parts.push('我的一天')
+  if (important.value)
+    parts.push('重要')
+  if (nav.type === 'list') {
+    parts.push(store.listTitleMap.get(nav.listId) ?? '当前清单')
+    return parts.join(' · ')
+  }
+  if (parts.length === 0 && nav.type === 'smart' && nav.key === 'planned' && dueDate.value)
+    parts.push('计划中')
+  parts.push('收集箱')
+  return parts.join(' · ')
 })
 
 const showOptions = computed(() => {
-  return isFocused.value || Boolean(title.value.trim()) || important.value || Boolean(dueDate.value)
+  return isFocused.value || Boolean(title.value.trim()) || myDay.value || important.value || Boolean(dueDate.value)
 })
 
 function focus() {
@@ -141,10 +154,17 @@ async function submit() {
     return
   submitting.value = true
   try {
+    store.refreshTodayKey()
+    const resolvedDue = isAutoDueDate.value
+      ? store.todayKey
+      : (dueDate.value || undefined)
     const created = await store.createTask({
       title: trimmed,
       important: important.value,
-      dueDate: dueDate.value || undefined,
+      dueDate: resolvedDue,
+      myDayDate: myDay.value
+        ? store.todayKey
+        : null,
     })
     if (!created) {
       showToast({ message: '保存待办失败，已为你保留输入内容', tone: 'warning' })
@@ -200,6 +220,17 @@ defineExpose({ focus })
       class="mt-2.5 pt-2 border-t border-border/60 flex flex-wrap gap-1.5 items-center justify-between"
     >
       <div class="flex flex-wrap gap-1.5 items-center">
+        <button
+          type="button"
+          :aria-pressed="myDay"
+          class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
+          :class="myDay ? 'bg-accent-blue-soft text-accent-blue-text font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
+          @click="myDay = !myDay"
+        >
+          <span class="i-lucide-sun size-3.5" />
+          <span>我的一天</span>
+        </button>
+
         <button
           type="button"
           :aria-pressed="important"

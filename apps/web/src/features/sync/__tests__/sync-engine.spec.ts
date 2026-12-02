@@ -391,4 +391,380 @@ describe('notes & syncEngine', () => {
       dateSpy.mockRestore()
     }
   })
+
+  it('handles version_conflict (cursor reset, Undo guard, transitive cancel), mutation_reused (with/without record + notice), reload wire strip, and atomic batch rollback', async () => {
+    const storage = createMemoryStorage()
+    const sentPayloads: Array<Record<string, unknown>> = []
+    const requestedCursors: string[] = []
+    let mode:
+      | 'conflict_incomplete'
+      | 'conflict_completed'
+      | 'conflict_undo_completed'
+      | 'mutation_reused_no_record'
+      | 'mutation_reused_with_record'
+      | 'flush_success' = 'conflict_incomplete'
+    let remoteCursor = '2'
+    const remoteRecords = new Map<string, { cursor: number, record: TodoRecord }>()
+
+    const parentId = '77777777-7777-4777-8777-777777777777'
+    const childId = '88888888-8888-4888-8888-888888888888'
+    const spawnedChildId = 'abababab-abab-4bab-8bab-abababababab'
+    const grandchildId = '99999999-9999-4999-8999-999999999999'
+    const reusedNewChildId = 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd'
+    const reusedWithRecordId = 'efefefef-efef-4fef-8fef-efefefefefef'
+
+    // Seed canonical child on server behind cursor '2' (at cursor 1)
+    const seededChild: TodoRecord = {
+      id: childId,
+      kind: 'task',
+      version: 1,
+      value: { title: 'Seeded canonical child', status: 'notStarted' },
+      updatedAt: '2026-12-02T07:00:00Z',
+      deletedAt: null,
+    }
+    remoteRecords.set(childId, { cursor: 1, record: seededChild })
+    await storage.putRecords('uid-dep', [seededChild])
+    await storage.putMeta({
+      uid: 'uid-dep',
+      cursor: '2',
+      lastSyncedAt: Date.now(),
+    })
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'token-dep',
+      },
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input))
+        if (url.pathname.endsWith('/v1/todos/sync')) {
+          const requestedCursor = Number(url.searchParams.get('cursor') ?? '0')
+          requestedCursors.push(String(requestedCursor))
+          const records = Array.from(remoteRecords.values())
+            .filter(entry => entry.cursor > requestedCursor)
+            .map(entry => entry.record)
+          return Response.json(
+            {
+              records,
+              cursor: remoteCursor,
+              hasMore: false,
+            },
+            {
+              headers: { 'Yunle-Todo-Subject': 'uid-dep' },
+            },
+          )
+        }
+        const payload = JSON.parse(String(init?.body)) as Record<string, unknown>
+        sentPayloads.push(payload)
+        if (mode === 'conflict_incomplete' && payload.id === parentId) {
+          return Response.json({
+            error: 'version_conflict',
+            record: {
+              id: parentId,
+              kind: 'task',
+              version: 5,
+              value: { title: 'Edited elsewhere, still open', status: 'notStarted' },
+              updatedAt: '2026-12-02T08:00:00Z',
+              deletedAt: null,
+            },
+          }, { status: 409 })
+        }
+        if ((mode === 'conflict_completed' || mode === 'conflict_undo_completed') && payload.id === parentId) {
+          return Response.json({
+            error: 'version_conflict',
+            record: {
+              id: parentId,
+              kind: 'task',
+              version: 6,
+              value: { title: 'Completed elsewhere', status: 'completed' },
+              updatedAt: '2026-12-02T08:30:00Z',
+              deletedAt: null,
+            },
+          }, { status: 409 })
+        }
+        if (mode === 'mutation_reused_no_record' && payload.id === reusedNewChildId) {
+          // Place canonical record at cursor 1 (behind client's cursor '2+') so recovery requires cursor reset to '0'
+          remoteRecords.set(reusedNewChildId, {
+            cursor: 1,
+            record: {
+              id: reusedNewChildId,
+              kind: 'task',
+              version: 2,
+              value: { title: 'Canonical server child', status: 'notStarted' },
+              updatedAt: '2026-12-02T08:45:00Z',
+              deletedAt: null,
+            },
+          })
+          return Response.json({ error: 'mutation_reused' }, { status: 409 })
+        }
+        if (mode === 'mutation_reused_with_record' && payload.id === reusedWithRecordId) {
+          const canonical: TodoRecord = {
+            id: reusedWithRecordId,
+            kind: 'task',
+            version: 3,
+            value: { title: 'Canonical child from error.record', status: 'notStarted' },
+            updatedAt: '2026-12-02T08:50:00Z',
+            deletedAt: null,
+          }
+          remoteCursor = String(Number(remoteCursor) + 1)
+          remoteRecords.set(reusedWithRecordId, {
+            cursor: Number(remoteCursor),
+            record: canonical,
+          })
+          return Response.json({
+            error: 'mutation_reused',
+            record: canonical,
+          }, { status: 409 })
+        }
+        const saved: TodoRecord = {
+          id: String(payload.id),
+          kind: payload.kind as 'task' | 'list',
+          version: Number(payload.version) + 1,
+          value: payload.value as TodoRecord['value'],
+          updatedAt: '2026-12-02T09:00:00Z',
+          deletedAt: payload.value === null
+            ? '2026-12-02T09:00:00Z'
+            : null,
+        }
+        remoteCursor = String(Number(remoteCursor) + 1)
+        remoteRecords.set(saved.id, {
+          cursor: Number(remoteCursor),
+          record: saved,
+        })
+        return Response.json({ record: saved })
+      },
+    })
+
+    const engine = createSyncEngine({
+      storage,
+      apiClient,
+    })
+
+    // 1. serverCompleted === false: cancels spawned child, follow-up rename, grandchild, AND dependent edit on existing childId,
+    //    AND resets cursor so incremental server pull restores seeded canonical childId behind cursor '2'
+    const batch1 = await engine.enqueueMutationBatch('uid-dep', [
+      {
+        id: parentId,
+        kind: 'task',
+        expectedVersion: 1,
+        mutationId: 'm-parent-1',
+        value: { title: 'Parent', status: 'completed' },
+      },
+      {
+        id: spawnedChildId,
+        kind: 'task',
+        expectedVersion: 0,
+        mutationId: 'm-child-1',
+        value: { title: 'Child next occurrence', status: 'notStarted' },
+        createOnly: true,
+        dependsOnMutationId: 'm-parent-1',
+      },
+      {
+        id: childId,
+        kind: 'task',
+        expectedVersion: 1,
+        mutationId: 'm-edit-seeded',
+        value: { title: 'Edited seeded child', status: 'notStarted' },
+        dependsOnMutationId: 'm-parent-1',
+      },
+    ])
+    const renameChild = await engine.enqueueMutation('uid-dep', {
+      id: spawnedChildId,
+      kind: 'task',
+      expectedVersion: 0,
+      value: { title: 'Child renamed offline', status: 'notStarted' },
+    })
+    await engine.enqueueMutation('uid-dep', {
+      id: grandchildId,
+      kind: 'task',
+      expectedVersion: 0,
+      value: { title: 'Grandchild', status: 'notStarted' },
+      createOnly: true,
+      dependsOnMutationId: renameChild.mutation.mutationId,
+    })
+    expect(batch1.every(r => !r.skipped)).toBe(true)
+
+    const run1 = await engine.syncPartition('uid-dep')
+    expect(run1.notices).toHaveLength(1)
+    expect(sentPayloads).toHaveLength(1)
+    expect(requestedCursors).toEqual(['2', '0'])
+    expect(await storage.listMutations('uid-dep')).toEqual([])
+    expect((await storage.getRecord?.('uid-dep', childId))?.value).toEqual({
+      title: 'Seeded canonical child',
+      status: 'notStarted',
+    })
+    expect(await storage.getRecord?.('uid-dep', spawnedChildId)).toBeNull()
+    expect(await storage.getRecord?.('uid-dep', grandchildId)).toBeNull()
+    expect((await storage.getRecord?.('uid-dep', parentId))?.version).toBe(5)
+
+    // 2. mutationCompleted === true && serverCompleted === true: preserves and flushes dependent child
+    sentPayloads.length = 0
+    requestedCursors.length = 0
+    const childNewId = '89898989-8989-4898-8898-898989898989'
+    mode = 'conflict_completed'
+    await engine.enqueueMutationBatch('uid-dep', [
+      {
+        id: parentId,
+        kind: 'task',
+        expectedVersion: 5,
+        mutationId: 'm-parent-2',
+        value: { title: 'Parent', status: 'completed' },
+      },
+      {
+        id: childNewId,
+        kind: 'task',
+        expectedVersion: 0,
+        mutationId: 'm-child-2',
+        value: { title: 'Preserved child', status: 'notStarted' },
+        createOnly: true,
+        dependsOnMutationId: 'm-parent-2',
+      },
+    ])
+    const run2 = await engine.syncPartition('uid-dep')
+    expect(run2.flushedCount).toBe(1)
+    expect(sentPayloads).toHaveLength(2)
+    expect(sentPayloads[1].id).toBe(childNewId)
+    expect('dependsOnMutationId' in sentPayloads[1]).toBe(false)
+    expect((await storage.getRecord?.('uid-dep', childNewId))?.version).toBe(1)
+
+    // 3. Undo conflict (mutationCompleted === false && serverCompleted === true): cancels dependent child deletion
+    sentPayloads.length = 0
+    mode = 'conflict_undo_completed'
+    await engine.enqueueMutationBatch('uid-dep', [
+      {
+        id: parentId,
+        kind: 'task',
+        expectedVersion: 5,
+        mutationId: 'm-undo-parent',
+        value: { title: 'Parent', status: 'notStarted' },
+      },
+      {
+        id: childNewId,
+        kind: 'task',
+        expectedVersion: 1,
+        mutationId: 'm-undo-delete-child',
+        value: null,
+        dependsOnMutationId: 'm-undo-parent',
+      },
+    ])
+    const run3 = await engine.syncPartition('uid-dep')
+    expect(run3.notices.some(n => n.kind === 'conflict')).toBe(true)
+    expect(sentPayloads).toHaveLength(1)
+    expect(await storage.listMutations('uid-dep')).toEqual([])
+    expect((await storage.getRecord?.('uid-dep', childNewId))?.deletedAt).toBeNull()
+
+    // 4a. mutation_reused without record drops stale follow-up edits, resets cursor, restores canonical child, and emits conflict notice
+    sentPayloads.length = 0
+    requestedCursors.length = 0
+    mode = 'mutation_reused_no_record'
+    await engine.enqueueMutation('uid-dep', {
+      id: reusedNewChildId,
+      kind: 'task',
+      expectedVersion: 0,
+      mutationId: 'm-reused-child-no-record',
+      value: { title: 'Local child with mismatched step ID', status: 'notStarted' },
+      createOnly: true,
+    })
+    await engine.enqueueMutation('uid-dep', {
+      id: reusedNewChildId,
+      kind: 'task',
+      expectedVersion: 0,
+      value: { title: 'Stale offline edit on child', status: 'notStarted' },
+    })
+    const run4a = await engine.syncPartition('uid-dep')
+    expect(run4a.notices.some(n => n.kind === 'conflict')).toBe(true)
+    expect(requestedCursors.at(-1)).toBe('0')
+    expect(await storage.listMutations('uid-dep')).toEqual([])
+    expect((await storage.getRecord?.('uid-dep', reusedNewChildId))?.value).toEqual({
+      title: 'Canonical server child',
+      status: 'notStarted',
+    })
+
+    // 4b. mutation_reused with error.record drops stale follow-up edits, adopts error.record, and emits conflict notice
+    sentPayloads.length = 0
+    mode = 'mutation_reused_with_record'
+    await engine.enqueueMutation('uid-dep', {
+      id: reusedWithRecordId,
+      kind: 'task',
+      expectedVersion: 0,
+      mutationId: 'm-reused-child-with-record',
+      value: { title: 'Local duplicate reuse', status: 'notStarted' },
+      createOnly: true,
+    })
+    await engine.enqueueMutation('uid-dep', {
+      id: reusedWithRecordId,
+      kind: 'task',
+      expectedVersion: 0,
+      value: { title: 'Follow-up stale edit', status: 'notStarted' },
+    })
+    const run4b = await engine.syncPartition('uid-dep')
+    expect(run4b.notices.some(n => n.kind === 'conflict')).toBe(true)
+    expect(await storage.listMutations('uid-dep')).toEqual([])
+    expect((await storage.getRecord?.('uid-dep', reusedWithRecordId))?.version).toBe(3)
+    expect((await storage.getRecord?.('uid-dep', reusedWithRecordId))?.value).toEqual({
+      title: 'Canonical child from error.record',
+      status: 'notStarted',
+    })
+
+    // 5. Fresh createSyncEngine reload flush strips dependsOnMutationId from both parent and child payloads
+    sentPayloads.length = 0
+    mode = 'flush_success'
+    const parent2 = '12121212-1212-4121-8121-121212121212'
+    const child2 = '34343434-3434-4343-8343-343434343434'
+    await engine.enqueueMutationBatch('uid-dep', [
+      {
+        id: parent2,
+        kind: 'task',
+        expectedVersion: 0,
+        mutationId: 'm-p-ok',
+        value: { title: 'Parent ok', status: 'completed' },
+      },
+      {
+        id: child2,
+        kind: 'task',
+        expectedVersion: 0,
+        mutationId: 'm-c-ok',
+        value: { title: 'Child ok', status: 'notStarted' },
+        createOnly: true,
+        dependsOnMutationId: 'm-p-ok',
+      },
+    ])
+    const reloadedEngine = createSyncEngine({
+      storage,
+      apiClient,
+    })
+    const reloaded = await reloadedEngine.loadPartition('uid-dep')
+    expect(reloaded.mutations).toHaveLength(2)
+    const run5 = await reloadedEngine.syncPartition('uid-dep')
+    expect(run5.flushedCount).toBe(2)
+    expect(sentPayloads).toHaveLength(2)
+    expect('dependsOnMutationId' in sentPayloads[0]).toBe(false)
+    expect('dependsOnMutationId' in sentPayloads[1]).toBe(false)
+    expect(sentPayloads[1].id).toBe(child2)
+
+    // 6. Atomic batch rollback: error in second builder leaves records and mutations untouched
+    const recordsBeforeRollback = (await storage.listRecords('uid-dep')).length
+    const mutationsBeforeRollback = (await storage.listMutations('uid-dep')).length
+    await expect(engine.enqueueMutationBatch('uid-dep', [
+      {
+        id: '56565656-5656-4565-8565-565656565656',
+        kind: 'task',
+        expectedVersion: 0,
+        mutationId: 'm-rollback-1',
+        value: { title: 'Should roll back', status: 'notStarted' },
+      },
+      {
+        id: '67676767-6767-4676-8676-676767676767',
+        kind: 'task',
+        expectedVersion: 0,
+        mutationId: 'm-rollback-2',
+        buildValue: () => {
+          throw new Error('boom in second item')
+        },
+      },
+    ])).rejects.toThrow('boom in second item')
+    expect((await storage.listRecords('uid-dep')).length).toBe(recordsBeforeRollback)
+    expect((await storage.listMutations('uid-dep')).length).toBe(mutationsBeforeRollback)
+    expect(await storage.getRecord?.('uid-dep', '56565656-5656-4565-8565-565656565656')).toBeNull()
+  })
 })
