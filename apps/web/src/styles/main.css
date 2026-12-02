@@ -2,6 +2,11 @@
 
 :root {
   color-scheme: light;
+  /* Desktop-workbench radius scale (tighter than default consumer tokens; aligns with native 8/12/16 rhythm) */
+  --ylf-radius-sm: 8px;
+  --ylf-radius: 12px;
+  --ylf-radius-lg: 16px;
+  --ylf-radius-xl: 20px;
 }
 
 html.dark {

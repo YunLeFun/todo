@@ -222,7 +222,7 @@ async function onUngroupedDrop(event: DragEvent) {
             type="button"
             class="group text-sm px-2.5 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center max-md:min-h-11"
             :class="store.activeNav.type === 'smart' && store.activeNav.key === view.key
-              ? 'bg-surface text-fg font-medium shadow-soft-sm ring-1 ring-border/60 dark:bg-surface-raised dark:ring-border'
+              ? 'bg-surface text-fg font-medium ring-1 ring-border/70 dark:bg-surface-raised dark:ring-border'
               : 'text-fg hover:bg-fg/5'"
             @click="selectSmart(view.key)"
           >

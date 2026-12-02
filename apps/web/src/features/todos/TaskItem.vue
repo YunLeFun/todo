@@ -105,6 +105,12 @@ const parsedListBadge = computed(() => {
     @click="emit('select', task.id)"
     @keydown.enter.self="emit('select', task.id)"
   >
+    <span
+      v-if="selected"
+      aria-hidden="true"
+      class="bg-brand w-2px inset-y-0 left-0 absolute"
+    />
+
     <button
       type="button"
       role="checkbox"

@@ -395,7 +395,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
         <div
           v-else-if="store.loadError"
-          class="px-6 py-12 text-center border border-danger/30 rounded-ylf bg-surface shadow-soft-sm"
+          class="px-6 py-12 text-center border border-danger/30 rounded-ylf bg-surface"
         >
           <span class="i-lucide-alert-triangle text-danger-text mx-auto mb-2 size-6 block" />
           <p class="text-sm text-fg font-medium">
@@ -415,7 +415,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
         <div
           v-else-if="isCompletedView"
-          class="border border-border rounded-ylf bg-surface shadow-soft-sm overflow-hidden divide-border divide-y"
+          class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y"
         >
           <div v-if="!store.completedTasks.length" class="px-6 py-12 text-center">
             <span class="i-lucide-check-circle-2 text-accent-green-text/75 mx-auto mb-2 size-6 block" />
@@ -472,7 +472,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                 <span class="text-[11px] text-fg-subtle tabular-nums">{{ group.tasks.length }}</span>
               </div>
 
-              <div class="border border-border rounded-ylf bg-surface shadow-soft-sm overflow-hidden divide-border divide-y">
+              <div class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y">
                 <TaskItem
                   v-for="task in group.tasks"
                   :key="task.id"
@@ -492,7 +492,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
           <div
             v-else-if="store.activeTasks.length"
-            class="border border-border rounded-ylf bg-surface shadow-soft-sm overflow-hidden divide-border divide-y"
+            class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y"
           >
             <TaskItem
               v-for="task in store.activeTasks"

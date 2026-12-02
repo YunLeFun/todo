@@ -33,7 +33,7 @@ const parsedTitle = computed(() => parseListTitle(props.list.title))
       type="button"
       class="text-sm px-2.5 pr-16 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center max-md:min-h-11"
       :class="active
-        ? 'bg-surface text-fg font-medium shadow-soft-sm ring-1 ring-border/60 dark:bg-surface-raised dark:ring-border'
+        ? 'bg-surface text-fg font-medium ring-1 ring-border/70 dark:bg-surface-raised dark:ring-border'
         : 'text-fg hover:bg-fg/5'"
       @click="emit('select', list.id)"
     >

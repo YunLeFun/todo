@@ -165,7 +165,7 @@ defineExpose({ focus })
 <template>
   <form
     ref="formRef"
-    class="px-3.5 py-2.5 border border-border rounded-ylf bg-surface shadow-control transition-all focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15"
+    class="px-3.5 py-2.5 border border-border rounded-ylf bg-surface transition-all focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15 focus-within:shadow-control"
     @focusin="isFocused = true"
     @focusout="handleFocusOut"
     @submit.prevent="submit"
