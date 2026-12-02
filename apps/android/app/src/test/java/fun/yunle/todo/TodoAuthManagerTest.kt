@@ -252,6 +252,7 @@ class TodoAuthManagerTest {
         refreshStarted.await()
         // Switch directly to account B while A's refresh network request is in flight.
         val urlB = manager.beginAuthUrl(switchAccount = true)
+        assertEquals("login consent select_account", Uri.parse(urlB).getQueryParameter("prompt"))
         val stateB = Uri.parse(urlB).getQueryParameter("state")!!
         val resB = manager.completeCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=code-b&state=$stateB"))
         assertTrue(resB.isSuccess)
@@ -389,7 +390,7 @@ class TodoAuthManagerTest {
 
         val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
         val authUrl = manager.beginAuthUrl(switchAccount = false)
-        assertTrue(Uri.parse(authUrl).getQueryParameter("prompt") == "login consent select_account")
+        assertEquals("consent", Uri.parse(authUrl).getQueryParameter("prompt"))
         val state = Uri.parse(authUrl).getQueryParameter("state")!!
 
         // Stale denial with mismatched state must NOT wipe active flow or inject error into newer attempt.

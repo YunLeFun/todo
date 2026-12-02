@@ -89,7 +89,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         }
 
         // Custom-scheme native client requires explicit consent per `YunLeFun/api` policy.
-        let prompt = "login consent select_account"
+        let prompt = switchAccount ? "login consent select_account" : "consent"
         return oauthClient.buildAuthorizeUrl(
             redirectUri: redirectUri,
             state: state,

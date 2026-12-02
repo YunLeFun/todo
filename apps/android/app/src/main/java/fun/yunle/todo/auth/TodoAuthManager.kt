@@ -47,7 +47,7 @@ class TodoAuthManager(
         }
 
         // Unverified custom scheme requires explicit fresh consent on every authorization.
-        val prompt = if (switchAccount) "login consent select_account" else "login consent select_account"
+        val prompt = if (switchAccount) "login consent select_account" else "consent"
         return oauthClient.buildAuthorizeUrl(
             redirectUri = redirectUri,
             state = state,
