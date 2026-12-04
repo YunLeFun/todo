@@ -24,7 +24,7 @@ type WizardPhase = 'loading' | 'preview' | 'importing' | 'done' | 'error'
 
 const router = useRouter()
 const store = useTodoStore()
-const { uid, isAuthenticated, needsReauth } = useAuth()
+const { uid, displayName, isAuthenticated, needsReauth } = useAuth()
 const config = getMicrosoftImportConfig()
 
 const phase = ref<WizardPhase>('loading')
@@ -104,9 +104,12 @@ const destinationSummary = computed(() => {
   const target = expectedTargetUid.value
   if (!target || target === GUEST_PARTITION)
     return '本地离线模式（本机浏览器）'
+  const label = (uid.value === target && displayName.value)
+    ? displayName.value
+    : target
   if (needsReauth.value)
-    return `云乐坊账号 ${target}（授权已过期，将先入本地队列）`
-  return `云乐坊账号 ${target}`
+    return `云乐坊账号 ${label}（授权已过期，将先入本地队列）`
+  return `云乐坊账号 ${label}`
 })
 
 async function recomputePlan() {

@@ -1,6 +1,10 @@
 -keep class fun.yunle.todo.TodoApplication { *; }
 -keep class fun.yunle.todo.widget.TodoListWidgetReceiver { *; }
+-keep class fun.yunle.todo.widget.MyDayWidgetReceiver { *; }
 -keep class fun.yunle.todo.widget.QuickAddWidgetReceiver { *; }
+-keep class fun.yunle.todo.widget.WidgetDateChangeReceiver { *; }
+-keep class fun.yunle.todo.notifications.TodoReminderReceiver { *; }
+-keep class fun.yunle.todo.notifications.TodoReminderBootReceiver { *; }
 -keep class fun.yunle.todo.widget.ToggleTaskAction {
     public <init>();
 }

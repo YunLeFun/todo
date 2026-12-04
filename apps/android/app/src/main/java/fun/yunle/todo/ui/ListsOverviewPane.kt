@@ -123,7 +123,7 @@ internal fun ListsOverviewPane(
     }
 
     val todayCount = remember(activeTasks, today) {
-        activeTasks.count { TodoDateUtils.isDueTodayOrOverdue(it.value.dueDateKey, today) }
+        activeTasks.count { it.value.isTodayOrMyDay(today) }
     }
     val plannedCount = remember(activeTasks) {
         activeTasks.count { !it.value.dueDateKey.isNullOrBlank() }
@@ -142,7 +142,7 @@ internal fun ListsOverviewPane(
     val gridSmartViews = listOf(
         SmartViewItem(
             key = "today",
-            label = "今天",
+            label = "我的一天",
             iconRes = R.drawable.ic_today,
             count = todayCount,
             accentColor = MaterialTheme.colorScheme.primary,

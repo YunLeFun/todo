@@ -24,6 +24,7 @@ import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -628,6 +629,101 @@ class TodoAuthManagerTest {
         now += 16 * 60 * 1000L
         manager.refreshProfileIfNeeded()
         assertEquals("https://api.yunle.fun/v1/avatars/safe.webp", manager.snapshot.value.avatarUrl)
+    }
+
+    @Test
+    fun refreshProfileHandlesClockRollbackRetry401ServerClearAndCancellation() = runTest {
+        var now = 10_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        storage.writeSession(
+            PersistedAuthSession(
+                uid = "uid-p",
+                sessionId = "sess-p",
+                refreshToken = "ref-p",
+                updatedAt = 500L,
+                displayName = "原昵称",
+                avatarUrl = "https://api.yunle.fun/v1/avatars/orig.webp",
+                profileUpdatedAt = 20_000_000L, // Future timestamp simulates clock rollback
+            ),
+        )
+
+        var scenario = "retry-401"
+        var userInfoCalls = 0
+        var tokenCalls = 0
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeHttpConnection(url) {
+                        tokenCalls += 1
+                        if (scenario == "token-401") {
+                            FakeResponse(401, """{"error":"invalid_grant","error_description":"revoked"}""")
+                        } else {
+                            FakeResponse(200, """{"access_token":"acc-$tokenCalls","refresh_token":"ref-next","token_type":"Bearer","expires_in":300}""")
+                        }
+                    }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        userInfoCalls += 1
+                        when (scenario) {
+                            "retry-401" -> if (userInfoCalls == 1) {
+                                FakeResponse(401, """{"error":"expired_token"}""")
+                            } else {
+                                FakeResponse(200, """{"sub":"uid-p","name":"重试后昵称","picture":"https://api.yunle.fun/v1/avatars/retry.webp"}""")
+                            }
+                            "malformed-pic" -> FakeResponse(200, """{"sub":"uid-p","name":"新昵称","picture":"javascript:alert(1)"}""")
+                            "null-clear" -> FakeResponse(200, """{"sub":"uid-p","name":"原昵称","picture":null}""")
+                            "cancel" -> throw CancellationException("cancelled")
+                            else -> FakeResponse(200, """{"sub":"uid-p","name":"默认"}""")
+                        }
+                    }
+                    else -> error("Unexpected URL: $url")
+                }
+            },
+        )
+
+        val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+
+        // Clock rollback (profileUpdatedAt > now) + 401 on /userinfo -> retries once with forceRefresh token
+        manager.refreshProfileIfNeeded()
+        assertEquals(2, userInfoCalls)
+        assertEquals(2, tokenCalls)
+        assertEquals("重试后昵称", manager.snapshot.value.displayName)
+        assertEquals("https://api.yunle.fun/v1/avatars/retry.webp", manager.snapshot.value.avatarUrl)
+
+        // Malformed picture keeps previously valid cached avatarUrl
+        scenario = "malformed-pic"
+        manager.refreshProfileIfNeeded(force = true)
+        assertEquals("新昵称", manager.snapshot.value.displayName)
+        assertEquals("https://api.yunle.fun/v1/avatars/retry.webp", manager.snapshot.value.avatarUrl)
+
+        // Explicit server picture: null clears cached avatarUrl
+        scenario = "null-clear"
+        manager.refreshProfileIfNeeded(force = true)
+        assertNull(manager.snapshot.value.avatarUrl)
+
+        // CancellationException must propagate instead of being swallowed
+        scenario = "cancel"
+        var caughtCancel = false
+        try {
+            manager.refreshProfileIfNeeded(force = true)
+        } catch (_: CancellationException) {
+            caughtCancel = true
+        }
+        assertTrue(caughtCancel)
+
+        // Opportunistic token refresh failure must not mark REAUTH_REQUIRED
+        val storage2 = InMemoryAuthSessionStorage { now }
+        storage2.writeSession(
+            PersistedAuthSession(
+                uid = "uid-p",
+                sessionId = "sess-2",
+                refreshToken = "ref-bad",
+                updatedAt = 500L,
+            ),
+        )
+        scenario = "token-401"
+        val manager2 = TodoAuthManager(storage = storage2, oauthClient = oauthClient, nowMs = { now })
+        manager2.refreshProfileIfNeeded(force = true)
+        assertEquals(AuthStatus.AUTHENTICATED, manager2.snapshot.value.status)
     }
 
     private class InMemoryAuthSessionStorage(

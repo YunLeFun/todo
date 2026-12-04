@@ -14,6 +14,7 @@ import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import `fun`.yunle.todo.data.sync.TodoSyncScheduler
+import `fun`.yunle.todo.notifications.TodoReminderScheduler
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,6 +34,10 @@ class TodoApplication : Application() {
         )
     }
 
+    val reminderScheduler: TodoReminderScheduler by lazy {
+        TodoReminderScheduler(this)
+    }
+
     val repository: TodoRepository by lazy {
         val localStore = SqliteTodoLocalStore(this)
         val apiClient = HttpTodoApiClient(
@@ -45,12 +50,14 @@ class TodoApplication : Application() {
             },
         )
         val syncEngine = TodoSyncEngine(localStore = localStore, apiClient = apiClient)
+        lateinit var repoRef: TodoRepository
         val repo = TodoRepository(
             localStore = localStore,
             syncEngine = syncEngine,
             onDataChanged = {
                 appScope.launch {
                     TodoWidgetUpdater.updateAll(this@TodoApplication)
+                    reminderScheduler.reconcile(repoRef.snapshot.value)
                 }
             },
             onSyncRequested = {
@@ -65,11 +72,13 @@ class TodoApplication : Application() {
                 )
             },
         )
+        repoRef = repo
         val initialAuth = authManager.snapshot.value
         val savedUid = initialAuth.uid
         if (!savedUid.isNullOrBlank()) {
             repo.setActiveSession(savedUid, initialAuth.sessionId)
         }
+        reminderScheduler.reconcile(repo.snapshot.value)
         repo
     }
 
@@ -97,7 +106,9 @@ class TodoApplication : Application() {
 
     suspend fun syncOrSchedule() {
         if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
-        runCatching { authManager.refreshProfileIfNeeded() }
+        appScope.launch {
+            authManager.refreshProfileIfNeeded()
+        }
         val result = repository.syncNow()
         val error = result.exceptionOrNull()
         if (
@@ -121,6 +132,7 @@ class TodoApplication : Application() {
     }
 
     fun signOut() {
+        reminderScheduler.cancelAll()
         sessionCoordinator.signOut()
     }
 }

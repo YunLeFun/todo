@@ -81,6 +81,7 @@ struct ToggleTaskWidgetIntent: AppIntent {
             await SharedReminderHelper.applyCompletionTransition(
                 result,
                 parentId: normalizedId,
+                uid: targetUid,
                 now: now
             )
         }

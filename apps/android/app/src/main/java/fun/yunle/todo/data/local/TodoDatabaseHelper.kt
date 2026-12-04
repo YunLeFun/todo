@@ -46,7 +46,8 @@ class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
                 seq INTEGER NOT NULL DEFAULT 0,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
-                remove_group INTEGER NOT NULL DEFAULT 0
+                remove_group INTEGER NOT NULL DEFAULT 0,
+                depends_on_mutation_id TEXT
             )
             """.trimIndent(),
         )
@@ -107,10 +108,13 @@ class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
         if (oldVersion < 3) {
             db.execSQL("ALTER TABLE queued_mutations ADD COLUMN remove_group INTEGER NOT NULL DEFAULT 0")
         }
+        if (oldVersion < 4) {
+            db.execSQL("ALTER TABLE queued_mutations ADD COLUMN depends_on_mutation_id TEXT")
+        }
     }
 
     companion object {
         private const val DB_NAME = "yunle_todo.db"
-        private const val DB_VERSION = 3
+        private const val DB_VERSION = 4
     }
 }

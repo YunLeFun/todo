@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import androidx.browser.customtabs.CustomTabsIntent
 import `fun`.yunle.todo.config.TodoConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -121,17 +122,16 @@ class TodoAuthManager(
             val uid = oauthClient.probeSubject(tokens.accessToken)
             val refreshToken = tokens.refreshToken
                 ?: throw OAuthTokenException(502, "missing_refresh_token", "认证服务未返回离线刷新令牌")
-            val userInfo = runCatching { oauthClient.fetchUserInfo(tokens.accessToken) }.getOrNull()
-            val matchedInfo = userInfo?.takeIf { it.sub == uid }
 
             val sessionId = UUID.randomUUID().toString()
+            val capturedGeneration: Long
             synchronized(authLock) {
                 if (callbackGeneration != startGeneration) {
                     return Result.failure(SessionSwitchedException())
                 }
                 callbackGeneration += 1L
                 sessionGeneration += 1L
-                val profileUpdatedAt = if (matchedInfo != null) nowMs() else null
+                capturedGeneration = sessionGeneration
                 storage.writeSession(
                     PersistedAuthSession(
                         uid = uid,
@@ -139,9 +139,6 @@ class TodoAuthManager(
                         refreshToken = refreshToken,
                         reauthRequired = false,
                         updatedAt = nowMs(),
-                        displayName = matchedInfo?.displayName,
-                        avatarUrl = matchedInfo?.avatarUrl,
-                        profileUpdatedAt = profileUpdatedAt,
                     ),
                 )
                 memoryAccessToken = MemoryAccessToken(
@@ -150,17 +147,58 @@ class TodoAuthManager(
                     token = tokens.accessToken,
                     expiresAtMs = nowMs() + tokens.expiresIn * 1000L,
                 )
-                val authenticated = AuthSnapshot(
-                    status = AuthStatus.AUTHENTICATED,
+            }
+
+            val matchedInfo = try {
+                oauthClient.fetchUserInfo(tokens.accessToken).takeIf { it.sub == uid }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+
+            synchronized(authLock) {
+                val current = storage.readSession()
+                if (
+                    sessionGeneration != capturedGeneration ||
+                    current == null ||
+                    current.uid != uid ||
+                    current.sessionId != sessionId
+                ) {
+                    return Result.failure(SessionSwitchedException())
+                }
+                val profileUpdatedAt = if (matchedInfo != null) nowMs() else current.profileUpdatedAt
+                val nextDisplayName = matchedInfo?.displayName ?: current.displayName
+                val nextAvatarUrl = matchedInfo?.avatarUrl ?: current.avatarUrl
+                if (matchedInfo != null) {
+                    runCatching {
+                        storage.writeSession(
+                            current.copy(
+                                displayName = nextDisplayName,
+                                avatarUrl = nextAvatarUrl,
+                                profileUpdatedAt = profileUpdatedAt,
+                            ),
+                        )
+                    }
+                }
+                val publishedSnapshot = AuthSnapshot(
+                    status = if (current.reauthRequired) AuthStatus.REAUTH_REQUIRED else AuthStatus.AUTHENTICATED,
                     uid = uid,
                     sessionId = sessionId,
-                    displayName = matchedInfo?.displayName,
-                    avatarUrl = matchedInfo?.avatarUrl,
+                    displayName = nextDisplayName,
+                    avatarUrl = nextAvatarUrl,
                     profileUpdatedAt = profileUpdatedAt,
                 )
-                _snapshot.value = authenticated
-                return Result.success(authenticated)
+                _snapshot.value = publishedSnapshot
+                return Result.success(publishedSnapshot)
             }
+        } catch (e: CancellationException) {
+            synchronized(authLock) {
+                if (_snapshot.value.busy) {
+                    _snapshot.value = readInitialSnapshot().copy(busy = false)
+                }
+            }
+            throw e
         } catch (e: Exception) {
             synchronized(authLock) {
                 if (_snapshot.value.busy) {
@@ -178,6 +216,7 @@ class TodoAuthManager(
         forceRefresh: Boolean = false,
         expectedUid: String? = null,
         expectedSessionId: String? = null,
+        allowReauthOnFailure: Boolean = true,
     ): String {
         synchronized(authLock) {
             val session = storage.readSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
@@ -272,7 +311,10 @@ class TodoAuthManager(
                     ) {
                         throw SessionSwitchedException()
                     }
-                    if (e.status == 400 || e.status == 401 || e.code == "invalid_grant" || e.code == "unauthorized_client") {
+                    if (
+                        allowReauthOnFailure &&
+                        (e.status == 400 || e.status == 401 || e.code == "invalid_grant" || e.code == "unauthorized_client")
+                    ) {
                         markReauthRequiredLocked(
                             errorMessage = e.message,
                             expectedUid = capturedUid,
@@ -296,7 +338,8 @@ class TodoAuthManager(
                 val session = storage.readSession() ?: return
                 if (session.reauthRequired || session.refreshToken.isBlank()) return
                 val updatedAt = session.profileUpdatedAt
-                if (!force && updatedAt != null && nowMs() - updatedAt < PROFILE_TTL_MS) {
+                val age = if (updatedAt != null) nowMs() - updatedAt else Long.MAX_VALUE
+                if (!force && updatedAt != null && age in 0 until PROFILE_TTL_MS) {
                     return
                 }
                 capturedUid = session.uid
@@ -304,10 +347,29 @@ class TodoAuthManager(
                 capturedGeneration = sessionGeneration
             }
 
-            val info = runCatching {
-                val token = getAccessToken(expectedUid = capturedUid, expectedSessionId = capturedSessionId)
-                oauthClient.fetchUserInfo(token)
-            }.getOrNull() ?: return
+            val info = try {
+                val initialToken = getAccessToken(
+                    expectedUid = capturedUid,
+                    expectedSessionId = capturedSessionId,
+                    allowReauthOnFailure = false,
+                )
+                try {
+                    oauthClient.fetchUserInfo(initialToken)
+                } catch (e: OAuthTokenException) {
+                    if (e.status != 401) throw e
+                    val refreshedToken = getAccessToken(
+                        forceRefresh = true,
+                        expectedUid = capturedUid,
+                        expectedSessionId = capturedSessionId,
+                        allowReauthOnFailure = false,
+                    )
+                    oauthClient.fetchUserInfo(refreshedToken)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return
+            }
 
             if (info.sub != capturedUid) return
 
@@ -316,9 +378,12 @@ class TodoAuthManager(
                 if (sessionGeneration != capturedGeneration || latest.uid != capturedUid || latest.sessionId != capturedSessionId) {
                     return
                 }
-                val hasClaims = info.displayName != null || info.avatarUrl != null
-                val nextDisplayName = if (hasClaims) info.displayName else latest.displayName
-                val nextAvatarUrl = if (hasClaims) info.avatarUrl else latest.avatarUrl
+                val nextDisplayName = if (info.hasProfileClaims) info.displayName else latest.displayName
+                val nextAvatarUrl = if (info.hasProfileClaims) {
+                    if (info.pictureRejected) latest.avatarUrl else info.avatarUrl
+                } else {
+                    latest.avatarUrl
+                }
                 val checkedAt = nowMs()
                 storage.writeSession(
                     latest.copy(

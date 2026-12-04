@@ -24,6 +24,7 @@ nonisolated enum TodoConfig {
     static let redirectUri = "fun.yunle.todo:/oauth/callback"
     static let callbackScheme = "fun.yunle.todo"
     static let privacyPolicyUrl = "https://www.yunle.fun/privacy"
+    static let accountManagementUrl = "https://auth.yunle.fun"
     static let localUid = "local"
     static let backgroundSyncTaskIdentifier = "fun.yunle.todo.sync"
     static let darwinStoreChangedNotification = "fun.yunle.todo.storeChanged"

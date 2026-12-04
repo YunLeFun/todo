@@ -6,6 +6,21 @@ struct TodoWidgetEntry: TimelineEntry {
     let uid: String
     let tasks: [TodoTaskItem]
     let totalRemaining: Int
+    let needsAppOpen: Bool
+
+    init(
+        date: Date,
+        uid: String,
+        tasks: [TodoTaskItem],
+        totalRemaining: Int,
+        needsAppOpen: Bool = false
+    ) {
+        self.date = date
+        self.uid = uid
+        self.tasks = tasks
+        self.totalRemaining = totalRemaining
+        self.needsAppOpen = needsAppOpen
+    }
 }
 
 struct TodoWidgetTimelineProvider: TimelineProvider {
@@ -55,7 +70,15 @@ struct TodoWidgetTimelineProvider: TimelineProvider {
 
     private func loadEntry() -> TodoWidgetEntry {
         let today = Date()
-        let uid = TodoConfig.readSharedActiveUid()
+        guard let uid = TodoConfig.readSharedActiveUidStrict() else {
+            return TodoWidgetEntry(
+                date: today,
+                uid: TodoConfig.localUid,
+                tasks: [],
+                totalRemaining: 0,
+                needsAppOpen: true
+            )
+        }
         guard let store = try? SqliteTodoLocalStore.openShared(),
               let records = try? store.tryListRecords(uid: uid)
         else {

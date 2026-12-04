@@ -283,4 +283,39 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
         XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: prevKey, recurrence: longNumbered), lastKey)
         XCTAssertNil(TodoRecurrenceEngine.nextDueDateKey(from: lastKey, recurrence: longNumbered))
     }
+
+    func testReminderRequestCategoryUidEveningRolloverAndCustomRecurrenceLabel() throws {
+        let task = TodoTaskItem(
+            id: "task-reminder-1",
+            version: 1,
+            value: TodoTaskValue(title: "检查发布清单", status: .notStarted, rawJson: "{}"),
+            updatedAt: "2026-12-04T10:00:00Z"
+        )
+        let cal = TodoDateUtils.gregorianCalendar()
+        let fireDate = Date(timeIntervalSince1970: 1_800_000_000)
+        let req = SharedReminderHelper.makeRequest(for: task, fireDate: fireDate, uid: "uid-notify-1")
+        XCTAssertEqual(req.content.categoryIdentifier, SharedReminderHelper.categoryIdentifier)
+        XCTAssertEqual(req.content.userInfo["uid"] as? String, "uid-notify-1")
+        XCTAssertEqual(req.content.userInfo["taskId"] as? String, "task-reminder-1")
+
+        let beforeEvening = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 19, minute: 30)))
+        let sameDayPreset = TodoDateUtils.nextEveningReminderPreset(now: beforeEvening, calendar: cal)
+        XCTAssertEqual(sameDayPreset.label, "今晚 20:00")
+        XCTAssertEqual(TodoDateUtils.dateKey(from: sameDayPreset.date, calendar: cal), "2026-12-04")
+        XCTAssertEqual(cal.component(.hour, from: sameDayPreset.date), 20)
+
+        let afterEvening = try XCTUnwrap(cal.date(from: DateComponents(year: 2026, month: 12, day: 4, hour: 20, minute: 15)))
+        let nextDayPreset = TodoDateUtils.nextEveningReminderPreset(now: afterEvening, calendar: cal)
+        XCTAssertEqual(nextDayPreset.label, "明晚 20:00")
+        XCTAssertEqual(TodoDateUtils.dateKey(from: nextDayPreset.date, calendar: cal), "2026-12-05")
+        XCTAssertEqual(cal.component(.hour, from: nextDayPreset.date), 20)
+
+        let customRecurrence = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "daily", interval: 2),
+            range: nil,
+            rawJson: #"{"pattern":{"type":"daily","interval":2}}"#
+        )
+        XCTAssertEqual(customRecurrence.preset, .none)
+        XCTAssertEqual(customRecurrence.displayLabel, "每 2 天")
+    }
 }

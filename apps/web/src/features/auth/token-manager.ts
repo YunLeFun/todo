@@ -1,5 +1,5 @@
 import type { AuthConfig, AuthProfile, AuthSnapshot, OAuthTokenResponse, PersistedAuthSession } from './types'
-import { OAuthTokenError, refreshAccessToken } from './oauth-client'
+import { OAuthTokenError, refreshAccessToken, sanitizeAvatarUrl } from './oauth-client'
 
 const SESSION_KEY = 'yunlefun.todo.session.v1'
 const CHANNEL_NAME = 'yunlefun-todo-auth'
@@ -88,9 +88,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     const preferredUsername = typeof candidate.preferredUsername === 'string' && candidate.preferredUsername.trim()
       ? candidate.preferredUsername.trim()
       : undefined
-    const avatarUrl = typeof candidate.avatarUrl === 'string' && candidate.avatarUrl.trim()
-      ? candidate.avatarUrl.trim()
-      : undefined
+    const avatarUrl = sanitizeAvatarUrl(candidate.avatarUrl, options.config.authOrigin)
     const updatedAt = typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
       ? candidate.updatedAt
       : 0

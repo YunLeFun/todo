@@ -45,7 +45,6 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 2
-        CODE_SIGN_IDENTITY[sdk=iphoneos*]: Apple Development
   YunleTodoWidgets:
     type: app-extension
     platform: iOS
@@ -68,7 +67,6 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 2
-        CODE_SIGN_IDENTITY[sdk=iphoneos*]: Apple Development
   YunleTodoShare:
     type: app-extension
     platform: iOS
@@ -91,7 +89,6 @@ targets:
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
         CURRENT_PROJECT_VERSION: 2
-        CODE_SIGN_IDENTITY[sdk=iphoneos*]: Apple Development
   YunleTodoTests:
     type: bundle.unit-test
     platform: iOS

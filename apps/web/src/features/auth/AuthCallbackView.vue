@@ -12,6 +12,7 @@ const loading = ref(true)
 onMounted(async () => {
   try {
     const params = new URLSearchParams(window.location.search)
+    window.history.replaceState({}, '', '/auth/callback')
     await completeCallback(params)
     await router.replace('/')
   }

@@ -14,7 +14,7 @@ sharedTokenManager.subscribe((next) => {
   snapshot.value = next
 })
 
-let inFlightProfileRefresh: Promise<void> | null = null
+let inFlightProfileRefresh: { key: string, promise: Promise<void> } | null = null
 
 /**
  * Reactive authentication composable for the Todo Web SPA.
@@ -128,16 +128,18 @@ export function useAuth() {
 
     const force = options?.force === true
     const lastUpdated = current.profile?.updatedAt ?? 0
-    if (!force && lastUpdated > 0 && Date.now() - lastUpdated < PROFILE_TTL_MS)
+    const age = Date.now() - lastUpdated
+    if (!force && lastUpdated > 0 && age >= 0 && age < PROFILE_TTL_MS)
       return
-
-    if (inFlightProfileRefresh)
-      return inFlightProfileRefresh
 
     const expectedUid = current.uid
     const expectedSessionId = current.sessionId
+    const refreshKey = `${expectedUid}:${expectedSessionId}`
 
-    inFlightProfileRefresh = (async () => {
+    if (inFlightProfileRefresh?.key === refreshKey)
+      return inFlightProfileRefresh.promise
+
+    const promise = (async () => {
       try {
         const accessToken = await sharedTokenManager.getAccessToken({
           expectedUid,
@@ -164,11 +166,13 @@ export function useAuth() {
         // Silently ignore transient or legacy pre-profile errors.
       }
       finally {
-        inFlightProfileRefresh = null
+        if (inFlightProfileRefresh?.key === refreshKey)
+          inFlightProfileRefresh = null
       }
     })()
 
-    return inFlightProfileRefresh
+    inFlightProfileRefresh = { key: refreshKey, promise }
+    return promise
   }
 
   function signOut(): void {

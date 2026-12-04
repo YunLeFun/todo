@@ -1,0 +1,341 @@
+package `fun`.yunle.todo.widget
+
+import android.appwidget.AppWidgetManager
+import android.content.Context
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.DpSize
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.glance.ColorFilter
+import androidx.glance.GlanceId
+import androidx.glance.GlanceModifier
+import androidx.glance.Image
+import androidx.glance.ImageProvider
+import androidx.glance.LocalSize
+import androidx.glance.action.clickable
+import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
+import androidx.glance.appwidget.GlanceAppWidgetReceiver
+import androidx.glance.appwidget.SizeMode
+import androidx.glance.appwidget.action.actionStartActivity
+import androidx.glance.appwidget.cornerRadius
+import androidx.glance.appwidget.lazy.LazyColumn
+import androidx.glance.appwidget.lazy.items
+import androidx.glance.appwidget.provideContent
+import androidx.glance.background
+import androidx.glance.layout.Alignment
+import androidx.glance.layout.Box
+import androidx.glance.layout.Column
+import androidx.glance.layout.Row
+import androidx.glance.layout.Spacer
+import androidx.glance.layout.fillMaxSize
+import androidx.glance.layout.fillMaxWidth
+import androidx.glance.layout.height
+import androidx.glance.layout.padding
+import androidx.glance.layout.size
+import androidx.glance.layout.width
+import androidx.glance.text.FontWeight
+import androidx.glance.text.Text
+import androidx.glance.text.TextStyle
+import androidx.glance.unit.ColorProvider
+import `fun`.yunle.todo.R
+import `fun`.yunle.todo.TodoApplication
+import `fun`.yunle.todo.data.TodoDateUtils
+import `fun`.yunle.todo.data.TodoUiSnapshot
+import java.time.LocalDate
+
+class MyDayWidget : GlanceAppWidget() {
+    override val sizeMode: SizeMode = SizeMode.Responsive(
+        setOf(
+            DpSize(110.dp, 80.dp),
+            DpSize(200.dp, 80.dp),
+            DpSize(110.dp, 180.dp),
+            DpSize(220.dp, 180.dp),
+            DpSize(280.dp, 180.dp),
+        ),
+    )
+
+    override suspend fun onDelete(context: Context, glanceId: GlanceId) {
+        val appWidgetId = runCatching {
+            GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
+        }.getOrDefault(AppWidgetManager.INVALID_APPWIDGET_ID)
+        if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            WidgetPrefsStore.clear(context, appWidgetId)
+        }
+        super.onDelete(context, glanceId)
+    }
+
+    override suspend fun provideGlance(context: Context, id: GlanceId) {
+        val app = context.applicationContext as TodoApplication
+        val repository = app.repository
+        val appWidgetId = runCatching {
+            GlanceAppWidgetManager(context).getAppWidgetId(id)
+        }.getOrDefault(AppWidgetManager.INVALID_APPWIDGET_ID)
+        repository.refreshSnapshot(notifyWidgets = false)
+
+        provideContent {
+            val snapshot by repository.snapshot.collectAsState()
+            val configRevision by WidgetPrefsStore.revision.collectAsState()
+            val config = configRevision.let { WidgetPrefsStore.getMyDayConfig(context, appWidgetId) }
+            val size = LocalSize.current
+            val layout = resolveListWidgetLayoutSpec(size)
+            val today = LocalDate.now()
+            val query = queryTasksForWidget(
+                snapshot = snapshot,
+                filterKey = "today",
+                showCompleted = config.showCompleted,
+                today = today,
+            )
+            val palette = resolveWidgetPalette(
+                themeMode = config.themeMode,
+                opacity = config.opacity,
+                accentPreset = config.accentPreset,
+            )
+
+            MyDayWidgetContent(
+                context = context,
+                appWidgetId = appWidgetId,
+                snapshot = snapshot,
+                query = query,
+                palette = palette,
+                layout = layout,
+                today = today,
+            )
+        }
+    }
+}
+
+@Composable
+private fun MyDayWidgetContent(
+    context: Context,
+    appWidgetId: Int,
+    snapshot: TodoUiSnapshot,
+    query: WidgetTaskQueryResult,
+    palette: WidgetPalette,
+    layout: ListWidgetLayoutSpec,
+    today: LocalDate,
+) {
+    Column(
+        modifier = GlanceModifier
+            .fillMaxSize()
+            .background(palette.surface)
+            .cornerRadius(20.dp),
+    ) {
+        Row(
+            modifier = GlanceModifier
+                .fillMaxWidth()
+                .background(palette.headerAccent)
+                .padding(
+                    horizontal = layout.paddingDp.dp,
+                    vertical = if (layout.isCompactHeight) 8.dp else 12.dp,
+                ),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(
+                modifier = GlanceModifier
+                    .defaultWeight()
+                    .clickable(
+                        actionStartActivity(
+                            WidgetIntents.openFilter(
+                                context = context,
+                                filterKey = "today",
+                                appWidgetId = appWidgetId,
+                            ),
+                        ),
+                    ),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Image(
+                        provider = ImageProvider(R.drawable.ic_today),
+                        contentDescription = "我的一天",
+                        colorFilter = ColorFilter.tint(palette.onHeaderAccent),
+                        modifier = GlanceModifier.size(18.dp),
+                    )
+                    Spacer(GlanceModifier.width(6.dp))
+                    Text(
+                        text = "我的一天",
+                        style = TextStyle(
+                            color = palette.onHeaderAccent,
+                            fontSize = if (layout.isCompactWidth) 14.sp else 16.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        maxLines = 1,
+                    )
+                    if (query.totalActiveCount > 0) {
+                        Spacer(GlanceModifier.width(6.dp))
+                        Text(
+                            text = "${query.totalActiveCount}",
+                            style = TextStyle(
+                                color = palette.headerSubtle,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (!layout.isCompactHeight) {
+                    Text(
+                        text = TodoDateUtils.formatHeaderDate(today),
+                        style = TextStyle(
+                            color = palette.headerSubtle,
+                            fontSize = 11.sp,
+                        ),
+                        maxLines = 1,
+                    )
+                }
+            }
+
+            if (layout.showSettingsButton && appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                Box(
+                    modifier = GlanceModifier
+                        .size(28.dp)
+                        .clickable(
+                            actionStartActivity(
+                                WidgetIntents.configureWidget(
+                                    context = context,
+                                    appWidgetId = appWidgetId,
+                                    kind = WidgetKind.MY_DAY,
+                                ),
+                            ),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(R.drawable.ic_tune),
+                        contentDescription = "配置我的一天小部件",
+                        colorFilter = ColorFilter.tint(palette.onHeaderAccent),
+                        modifier = GlanceModifier.size(16.dp),
+                    )
+                }
+                Spacer(GlanceModifier.width(4.dp))
+            }
+
+            val addBtnSize = if (layout.isCompactHeight) 28.dp else 30.dp
+            Box(
+                modifier = GlanceModifier
+                    .size(addBtnSize)
+                    .cornerRadius(15.dp)
+                    .background(ColorProvider(Color(0x33FFFFFF)))
+                    .clickable(
+                        actionStartActivity(
+                            WidgetIntents.quickAdd(
+                                context = context,
+                                filterKey = "today",
+                                appWidgetId = appWidgetId,
+                            ),
+                        ),
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    provider = ImageProvider(R.drawable.ic_add),
+                    contentDescription = "添加到我的一天",
+                    colorFilter = ColorFilter.tint(palette.onHeaderAccent),
+                    modifier = GlanceModifier.size(16.dp),
+                )
+            }
+        }
+
+        Column(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .padding(horizontal = layout.paddingDp.dp, vertical = 8.dp),
+        ) {
+            if (query.activeTasks.isEmpty() && query.completedTasks.isEmpty()) {
+                Column(
+                    modifier = GlanceModifier
+                        .fillMaxSize()
+                        .clickable(
+                            actionStartActivity(
+                                WidgetIntents.quickAdd(
+                                    context = context,
+                                    filterKey = "today",
+                                    appWidgetId = appWidgetId,
+                                ),
+                            ),
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = "今日待办已清空",
+                        style = TextStyle(
+                            color = palette.onSurface,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                    )
+                    if (!layout.isCompactHeight) {
+                        Spacer(GlanceModifier.height(2.dp))
+                        Text(
+                            text = "点右上角 + 规划今天",
+                            style = TextStyle(
+                                color = palette.onSurfaceVariant,
+                                fontSize = 12.sp,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
+                }
+            } else {
+                LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
+                    items(query.activeTasks, itemId = { it.id.hashCode().toLong() }) { task ->
+                        WidgetTaskRow(
+                            context = context,
+                            task = task,
+                            snapshot = snapshot,
+                            resolvedFilterKey = "today",
+                            showListBadge = true,
+                            palette = palette,
+                            layout = layout,
+                            today = today,
+                        )
+                    }
+
+                    if (query.completedTasks.isNotEmpty()) {
+                        item(itemId = -200L) {
+                            Text(
+                                text = "已完成 (${query.completedTasks.size})",
+                                style = TextStyle(
+                                    color = palette.onSurfaceVariant,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                modifier = GlanceModifier.padding(top = 6.dp, bottom = 2.dp),
+                            )
+                        }
+                        items(
+                            query.completedTasks,
+                            itemId = { it.id.hashCode().toLong() xor 0x6666L },
+                        ) { task ->
+                            WidgetTaskRow(
+                                context = context,
+                                task = task,
+                                snapshot = snapshot,
+                                resolvedFilterKey = "today",
+                                showListBadge = true,
+                                palette = palette,
+                                layout = layout,
+                                today = today,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+class MyDayWidgetReceiver : GlanceAppWidgetReceiver() {
+    override val glanceAppWidget: GlanceAppWidget = MyDayWidget()
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        appWidgetIds.forEach { WidgetPrefsStore.clear(context, it) }
+    }
+}

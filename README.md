@@ -4,9 +4,9 @@
 
 ## 仓库结构
 
-- `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），部署于 EdgeOne Pages（产物 `apps/web/dist/`）
-- `apps/android`：极简原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + Jetpack Glance 桌面小组件 + SQLite 离线存储）
-- `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 重复任务 / 我的一天 + SQLite3 离线存储）
+- `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持我的一天与智能推荐、重复任务、标签页内提醒通知、微软 To Do 一键导入、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
+- `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持我的一天与推荐、重复任务、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
+- `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 重复任务 / 我的一天 + JSON 备份导出 + SQLite3 离线存储）
 
 ## 本地开发
 
@@ -20,7 +20,7 @@ pnpm dev
 
 ### Android 客户端
 
-需配置 JDK 21 与 Android SDK（`ANDROID_HOME`），已启用 Jetpack Glance 桌面列表小组件、1×1 快速添加小组件与系统分享接收：
+需配置 JDK 21 与 Android SDK（`ANDROID_HOME`），已内置 3 个可拉伸 Jetpack Glance 桌面小组件（待办清单 / 我的一天 / 快速添加，支持应用内一键固定）、我的一天、重复任务、本地提醒通知、系统分享接收与 JSON 备份导出：
 
 ```bash
 pnpm android:build         # 构建 Debug APK (apps/android/app/build/outputs/apk/debug/app-debug.apk)
@@ -30,6 +30,12 @@ pnpm android:install       # 安装 Debug APK 到已连接的设备或模拟器
 ```
 
 > 注：Android 端已接入基于 Custom Tabs OAuth2 S256 PKCE（`todo-android` / `fun.yunle.todo:/oauth/callback`）+ Android Keystore AES-GCM 密钥存储 + `/v1/todos` 增量同步的完整云同步链路，未登录时也可纯本地离线使用。
+>
+> **Release 签名与真机内测指引**：
+> - `pnpm android:build:release` 支持通过环境变量 `YUNLE_ANDROID_KEYSTORE_PATH`、`YUNLE_ANDROID_KEYSTORE_PASSWORD`、`YUNLE_ANDROID_KEY_ALIAS`、`YUNLE_ANDROID_KEY_PASSWORD` 签出正式包；未配置环境变量时仅生成未签名的 `app-release-unsigned.apk`（面向外部内测用户请使用同一把正式 Keystore 签名，避免 Debug 包名后缀 `.dev` 与后续正式版不兼容）。
+> - 安装桌面小组件：可在应用内打开右上角「云同步与账号」面板直接一键固定「我的一天 / 待办清单 / 快速添加」；部分国产桌面（如小米澎湃 OS）若不支持系统一键固定，请在手机桌面双指捏合 → 添加小部件 → 搜索「云待办」或滑到底部「安卓小部件」手动添加。
+> - 提醒与后台建议：为避免国产系统省电策略延迟闹钟通知，建议开启应用通知权限，并在系统应用管理中将省电策略设为「无限制」与允许自启动（可在应用内同步面板直接跳转设置页）。
+> - 数据分区与导入：本机离线模式与云乐坊账号分区隔离，登录后可在同步面板一键合并本机离线待办；微软 To Do 迁移请通过网页版 `https://todo.yunle.fun` 完成后自动同步到手机。
 
 ### iOS 客户端
 
@@ -41,7 +47,7 @@ pnpm ios:build    # 构建 iOS Simulator Debug 应用及 Widget 扩展
 pnpm ios:test     # 在现有 iOS Simulator 上运行 YunleTodoTests
 ```
 
-> 注：iOS 端使用 `ASWebAuthenticationSession` OAuth2 S256 PKCE（`todo-ios` / `fun.yunle.todo:/oauth/callback`），开启线上云同步前需在 `YunLeFun/api` 的 `services/auth/registry.mjs` 与 `src/todos/todo-auth.ts` 放行 `todo-ios` 客户端；未登录时可纯本地离线使用。
+> 注：iOS 端使用 `ASWebAuthenticationSession` OAuth2 S256 PKCE（`todo-ios` / `fun.yunle.todo:/oauth/callback`），开启线上云同步前需在 `YunLeFun/api` 的 `services/auth/registry.mjs` 与 `src/todos/todo-auth.ts` 放行 `todo-ios` 客户端；未登录时可纯本地离线使用。真机签名配置位于 `apps/ios/Config/Base.xcconfig`，个人本地临时 Team / Bundle ID 覆盖可写入被 git 忽略的 `apps/ios/Config/Local.xcconfig`。
 
 ## 质量校验
 

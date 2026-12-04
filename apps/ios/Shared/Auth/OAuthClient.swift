@@ -207,12 +207,24 @@ nonisolated final class OAuthClient: Sendable {
             throw OAuthTokenError(status: 502, code: "invalid_userinfo", message: "认证服务返回了无效的用户资料")
         }
 
+        let hasProfileClaims = dict["name"] != nil
+            || dict["nickname"] != nil
+            || dict["preferred_username"] != nil
+            || dict["picture"] != nil
         let displayName = [dict["name"], dict["nickname"], dict["preferred_username"]]
             .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
             .first(where: { !$0.isEmpty })
-        let avatarUrl = sanitizeAvatarUrl(dict["picture"] as? String)
+        let rawPicture = (dict["picture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let avatarUrl = sanitizeAvatarUrl(rawPicture)
+        let pictureRejected = (rawPicture?.isEmpty == false) && avatarUrl == nil
 
-        return AuthUserInfo(sub: sub, displayName: displayName, avatarUrl: avatarUrl)
+        return AuthUserInfo(
+            sub: sub,
+            displayName: displayName,
+            avatarUrl: avatarUrl,
+            hasProfileClaims: hasProfileClaims,
+            pictureRejected: pictureRejected
+        )
     }
 
     private func sanitizeAvatarUrl(_ raw: String?) -> String? {

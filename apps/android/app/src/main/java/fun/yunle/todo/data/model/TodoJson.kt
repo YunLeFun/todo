@@ -93,6 +93,12 @@ object TodoJson {
     fun parseTaskValue(rawJson: String): TodoTaskValue {
         val obj = JSONObject(rawJson)
         val body = parseBody(obj.opt("body"))
+        val reminderDateTime = parseDateTime(obj.optJSONObject("reminderDateTime"))
+        val isReminderOn = if (obj.has("isReminderOn") && !obj.isNull("isReminderOn")) {
+            obj.optBoolean("isReminderOn", false)
+        } else {
+            reminderDateTime != null
+        }
         return TodoTaskValue(
             title = obj.optString("title", ""),
             status = TodoStatus.fromWire(obj.optString("status", "")),
@@ -101,6 +107,10 @@ object TodoJson {
             body = body,
             dueDateTime = parseDateTime(obj.optJSONObject("dueDateTime")),
             completedDateTime = parseDateTime(obj.optJSONObject("completedDateTime")),
+            reminderDateTime = reminderDateTime,
+            isReminderOn = isReminderOn,
+            recurrence = parseRecurrence(obj.optJSONObject("recurrence")),
+            myDayDate = obj.optString("myDayDate", "").trim().takeIf { it.isNotEmpty() },
             checklistItems = parseChecklistItems(obj.optJSONArray("checklistItems")),
             linkedResources = parseLinkedResources(obj.optJSONArray("linkedResources")),
             rawJson = rawJson,
@@ -144,6 +154,10 @@ object TodoJson {
         listId: String? = null,
         importance: TodoImportance = TodoImportance.NORMAL,
         dueDateKey: String? = null,
+        reminderDateTime: TodoDateTime? = null,
+        isReminderOn: Boolean = false,
+        recurrence: TodoRecurrence? = null,
+        myDayDate: String? = null,
         noteText: String? = null,
     ): String {
         val obj = JSONObject()
@@ -157,6 +171,19 @@ object TodoJson {
         }
         if (!dueDateKey.isNullOrBlank()) {
             obj.put("dueDateTime", encodeDueDate(dueDateKey))
+        }
+        if (isReminderOn && reminderDateTime != null) {
+            obj.put("isReminderOn", true)
+            obj.put("reminderDateTime", encodeDateTime(reminderDateTime))
+        }
+        if (recurrence != null) {
+            runCatching { JSONObject(recurrence.rawJson) }.getOrNull()?.let {
+                obj.put("recurrence", it)
+            }
+        }
+        val trimmedMyDay = myDayDate?.trim().orEmpty()
+        if (trimmedMyDay.isNotEmpty()) {
+            obj.put("myDayDate", trimmedMyDay)
         }
         val trimmedNote = noteText?.trim().orEmpty()
         if (trimmedNote.isNotEmpty()) {
@@ -175,6 +202,10 @@ object TodoJson {
         listId: OptionalPatch<String?> = OptionalPatch.Unchanged,
         importance: TodoImportance? = null,
         dueDateKey: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        reminderDateTime: OptionalPatch<TodoDateTime?> = OptionalPatch.Unchanged,
+        isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
+        recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
+        myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
         nowIso: String = Instant.now().toString(),
@@ -223,6 +254,58 @@ object TodoJson {
                     obj.remove("dueDateTime")
                 } else {
                     obj.put("dueDateTime", encodeDueDate(dueDateKey.value))
+                }
+            }
+            OptionalPatch.Unchanged -> Unit
+        }
+
+        when (reminderDateTime) {
+            is OptionalPatch.Set -> {
+                val dt = reminderDateTime.value
+                if (dt == null) {
+                    obj.remove("reminderDateTime")
+                } else {
+                    obj.put("reminderDateTime", encodeDateTime(dt))
+                }
+            }
+            OptionalPatch.Unchanged -> Unit
+        }
+
+        when (isReminderOn) {
+            is OptionalPatch.Set -> {
+                if (isReminderOn.value) {
+                    obj.put("isReminderOn", true)
+                } else {
+                    obj.remove("isReminderOn")
+                }
+            }
+            OptionalPatch.Unchanged -> Unit
+        }
+
+        when (recurrence) {
+            is OptionalPatch.Set -> {
+                val rec = recurrence.value
+                if (rec == null) {
+                    obj.remove("recurrence")
+                } else {
+                    val recObj = runCatching { JSONObject(rec.rawJson) }.getOrNull()
+                    if (recObj != null) {
+                        obj.put("recurrence", recObj)
+                    } else {
+                        obj.remove("recurrence")
+                    }
+                }
+            }
+            OptionalPatch.Unchanged -> Unit
+        }
+
+        when (myDayDate) {
+            is OptionalPatch.Set -> {
+                val value = myDayDate.value?.trim().orEmpty()
+                if (value.isEmpty()) {
+                    obj.remove("myDayDate")
+                } else {
+                    obj.put("myDayDate", value)
                 }
             }
             OptionalPatch.Unchanged -> Unit
@@ -396,6 +479,77 @@ object TodoJson {
                 )
             }
         }
+    }
+
+    private fun encodeDateTime(dt: TodoDateTime): JSONObject = JSONObject().apply {
+        put("dateTime", dt.dateTime)
+        put("timeZone", dt.timeZone?.takeIf { it.isNotBlank() } ?: "UTC")
+    }
+
+    private fun parseRecurrence(obj: JSONObject?): TodoRecurrence? {
+        if (obj == null) return null
+        val patternObj = obj.optJSONObject("pattern") ?: return null
+        val type = patternObj.optString("type", "").trim()
+        if (type.isEmpty()) return null
+        val interval = patternObj.optInt("interval", 1).coerceIn(1, 10_000)
+        val daysArr = patternObj.optJSONArray("daysOfWeek")
+        val daysOfWeek = if (daysArr != null) {
+            buildList(daysArr.length()) {
+                for (i in 0 until daysArr.length()) {
+                    val day = daysArr.optString(i, "").trim()
+                    if (day.isNotEmpty()) add(day)
+                }
+            }
+        } else {
+            emptyList()
+        }
+        val dayOfMonth = if (patternObj.has("dayOfMonth") && !patternObj.isNull("dayOfMonth")) {
+            patternObj.optInt("dayOfMonth")
+        } else {
+            null
+        }
+        val month = if (patternObj.has("month") && !patternObj.isNull("month")) {
+            patternObj.optInt("month")
+        } else {
+            null
+        }
+        val index = patternObj.optString("index", "").trim().takeIf { it.isNotEmpty() }
+        val firstDayOfWeek = patternObj.optString("firstDayOfWeek", "").trim().takeIf { it.isNotEmpty() }
+
+        val rangeObj = obj.optJSONObject("range")
+        val range = if (rangeObj != null) {
+            val rangeType = rangeObj.optString("type", "").trim()
+            if (rangeType.isNotEmpty()) {
+                TodoRecurrenceRange(
+                    type = rangeType,
+                    startDate = rangeObj.optString("startDate", "").trim().takeIf { it.isNotEmpty() },
+                    endDate = rangeObj.optString("endDate", "").trim().takeIf { it.isNotEmpty() },
+                    numberOfOccurrences = if (rangeObj.has("numberOfOccurrences") && !rangeObj.isNull("numberOfOccurrences")) {
+                        rangeObj.optInt("numberOfOccurrences")
+                    } else {
+                        null
+                    },
+                )
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+
+        return TodoRecurrence(
+            pattern = TodoRecurrencePattern(
+                type = type,
+                interval = interval,
+                daysOfWeek = daysOfWeek,
+                dayOfMonth = dayOfMonth,
+                month = month,
+                index = index,
+                firstDayOfWeek = firstDayOfWeek,
+            ),
+            range = range,
+            rawJson = obj.toString(),
+        )
     }
 
     private fun encodeDueDate(dateKey: String): JSONObject = JSONObject().apply {

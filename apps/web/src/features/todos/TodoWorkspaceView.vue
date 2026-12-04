@@ -3,6 +3,7 @@ import type { SmartViewKey, TodoTaskItem } from './store'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
+import { createReminderScheduler, getNotificationPermission } from '@/features/sync'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
 import { useTodoStore } from './store'
@@ -25,7 +26,44 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
 
 const store = useTodoStore()
 const { uid, isAuthenticated, refreshProfile } = useAuth()
-const { dismissToast } = useToast()
+const { showToast, dismissToast } = useToast()
+
+const reminderScheduler = createReminderScheduler({
+  onFire: (task) => {
+    showToast({
+      message: `提醒：${task.value.title}`,
+      tone: 'default',
+      actionLabel: '查看',
+      durationMs: 6000,
+      onAction: () => {
+        store.selectedTaskId = task.id
+      },
+    })
+    if (getNotificationPermission() === 'granted' && typeof Notification !== 'undefined') {
+      try {
+        const notification = new Notification(task.value.title, {
+          body: '云待办提醒',
+          tag: `yunle-todo:${task.id}`,
+        })
+        notification.onclick = () => {
+          window.focus()
+          store.selectedTaskId = task.id
+          notification.close()
+        }
+      }
+      catch {
+        if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+          void navigator.serviceWorker.ready
+            .then(reg => reg.showNotification(task.value.title, {
+              body: '云待办提醒',
+              tag: `yunle-todo:${task.id}`,
+            }))
+            .catch(() => {})
+        }
+      }
+    }
+  },
+})
 
 const lastSelectedTask = ref<TodoTaskItem | null>(store.selectedTask)
 watch(
@@ -56,12 +94,18 @@ void store.switchPartition(uid.value)
 let stopExternalGroupSync: (() => void) | null = null
 onMounted(() => {
   stopExternalGroupSync = store.subscribeExternalGroupChanges()
+  reminderScheduler.reconcile(store.tasks)
   if (isAuthenticated.value)
     void refreshProfile()
 })
 onBeforeUnmount(() => {
   stopExternalGroupSync?.()
   stopExternalGroupSync = null
+  reminderScheduler.dispose()
+})
+
+watch(() => store.tasks, (nextTasks) => {
+  reminderScheduler.reconcile(nextTasks)
 })
 
 watch(isAuthenticated, (authed) => {
@@ -96,6 +140,7 @@ watch(navigableTasks, (list) => {
 
 useEventListener(window, 'online', () => {
   void store.syncNow()
+  void refreshProfile()
 })
 
 useIntervalFn(() => {
@@ -155,6 +200,10 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     }
     if (hasPopup)
       return
+    if (isTyping && target) {
+      target.blur()
+      return
+    }
     if (mobileSidebarOpen.value) {
       mobileSidebarOpen.value = false
       return
@@ -297,7 +346,10 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         v-if="store.selectedTask"
         class="bg-surface inset-0 fixed overflow-hidden z-ylf-modal lg:shrink-0 lg:h-full lg:w-372px lg:static lg:z-auto"
       >
-        <TaskDetailDrawer :task="drawerTask" />
+        <TaskDetailDrawer
+          :task="drawerTask"
+          :on-toggle-complete="id => listPaneRef?.toggleCompleteWithUndo(id)"
+        />
       </div>
     </Transition>
 

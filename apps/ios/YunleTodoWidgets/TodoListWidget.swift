@@ -54,7 +54,17 @@ private struct TodoListWidgetView: View {
                 }
             }
 
-            if entry.tasks.isEmpty {
+            if entry.needsAppOpen {
+                Spacer()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("请打开云待办确认账号状态")
+                        .font(.subheadline.weight(.medium))
+                    Text("小组件需要与主应用同步当前登录身份")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            } else if entry.tasks.isEmpty {
                 Spacer()
                 VStack(alignment: .leading, spacing: 4) {
                     Text("暂无待办")

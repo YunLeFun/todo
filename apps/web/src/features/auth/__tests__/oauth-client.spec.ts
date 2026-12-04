@@ -1,5 +1,5 @@
 import type { AuthConfig } from '../types'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { buildAuthorizeUrl, fetchUserInfo } from '../oauth-client'
 
 const config: AuthConfig = {
@@ -61,5 +61,24 @@ describe('oauthClient', () => {
     await expect(fetchUserInfo(config, 'at-123', async () => Response.json({
       name: 'NoSub',
     }))).rejects.toThrow('Userinfo payload missing sub')
+  })
+
+  it('aborts userinfo requests on timeout with AbortController fallback', async () => {
+    vi.useFakeTimers()
+    try {
+      const pending = fetchUserInfo(config, 'at-123', async (_input, init) => {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new DOMException('Aborted', 'AbortError'))
+          }, { once: true })
+        })
+      })
+      const assertion = expect(pending).rejects.toThrow('Aborted')
+      await vi.advanceTimersByTimeAsync(5_000)
+      await assertion
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })

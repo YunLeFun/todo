@@ -75,6 +75,21 @@ struct AccountSyncSheet: View {
                         } label: {
                             Label("切换账号", systemImage: "person.2")
                         }
+                        .disabled(authSnapshot.busy)
+
+                        Button {
+                            if let url = URL(string: TodoConfig.accountManagementUrl) {
+                                openURL(url)
+                            }
+                        } label: {
+                            HStack {
+                                Label("账号管理与注销", systemImage: "person.crop.circle.badge.checkmark")
+                                Spacer()
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
 
                         Button("退出登录（保留本机离线数据）", role: .destructive) {
                             clearPreparedBackup()
@@ -87,9 +102,11 @@ struct AccountSyncSheet: View {
                         } label: {
                             Label("重新授权恢复同步", systemImage: "arrow.clockwise.icloud")
                         }
+                        .disabled(authSnapshot.busy)
                         Button("切换账号") {
                             Task { await onStartLogin(true) }
                         }
+                        .disabled(authSnapshot.busy)
                         Button("退出登录", role: .destructive) {
                             clearPreparedBackup()
                             onSignOut()
@@ -281,16 +298,36 @@ struct AccountAvatarView: View {
     let fallbackIcon: String
     var size: CGFloat = 38
 
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        let lower = host.lowercased()
+        return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" || lower.hasSuffix(".localhost")
+    }
+
     private var validAvatarURL: URL? {
         guard authSnapshot.status != .guest,
               let raw = authSnapshot.avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
               !raw.isEmpty,
-              let url = URL(string: raw),
-              url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http"
+              raw.count <= 512,
+              let components = URLComponents(string: raw),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty
         else {
             return nil
         }
-        return url
+        if scheme == "https" {
+            return components.url
+        }
+        if scheme == "http",
+           let authHost = URL(string: TodoConfig.authOrigin)?.host,
+           Self.isLoopbackHost(authHost),
+           Self.isLoopbackHost(host)
+        {
+            return components.url
+        }
+        return nil
     }
 
     private var avatarInitial: String? {

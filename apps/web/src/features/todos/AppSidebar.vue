@@ -96,10 +96,17 @@ async function handleListDialogSubmit(payload: { title: string, groupId: string 
     await store.updateList(editingList.value.id, { title: payload.title, groupId: payload.groupId })
 }
 
+const pendingDeleteTaskCount = computed(() => {
+  const listId = pendingDeleteList.value?.id
+  if (!listId)
+    return 0
+  return store.tasks.filter(t => t.value.listId === listId).length
+})
+
 async function confirmDeleteList() {
   if (!pendingDeleteList.value)
     return
-  await store.deleteList(pendingDeleteList.value.id)
+  await store.deleteList(pendingDeleteList.value.id, { moveTasksToInbox: true })
   pendingDeleteList.value = null
 }
 
@@ -409,6 +416,7 @@ async function onUngroupedDrop(event: DragEvent) {
       v-if="pendingDeleteList"
       v-model:open="deleteDialogOpen"
       :list-title="pendingDeleteList.title"
+      :task-count="pendingDeleteTaskCount"
       @confirm="confirmDeleteList"
     />
 

@@ -1,5 +1,10 @@
 import SwiftUI
 
+private struct ChecklistDraftRow: Identifiable, Equatable {
+    let id: String
+    var item: TodoChecklistItem
+}
+
 struct TaskDetailSheet: View {
     let task: TodoTaskItem
     let lists: [TodoListItem]
@@ -35,7 +40,7 @@ struct TaskDetailSheet: View {
     @State private var reminderDate: Date
     @State private var selectedRecurrencePreset: TodoRecurrencePreset
     @State private var noteText: String
-    @State private var checklistItems: [TodoChecklistItem]
+    @State private var checklistRows: [ChecklistDraftRow]
     @State private var pendingChecklistChanges: [TodoChecklistChange] = []
     @State private var checklistFullArrayDirty = false
     @State private var newStepText: String = ""
@@ -51,11 +56,17 @@ struct TaskDetailSheet: View {
     @State private var noteDirty = false
 
     @State private var showDatePicker = false
-    @State private var showReminderPicker = false
     @State private var pickerDate = Date()
     @State private var confirmDelete = false
+    @State private var confirmDiscardChanges = false
     @State private var saveErrorMessage: String?
     @State private var notificationDeniedHint: String?
+
+    private var hasUnsavedChanges: Bool {
+        titleDirty || completedDirty || importantDirty || myDayDirty || listDirty ||
+            dueDateDirty || reminderDirty || recurrenceDirty || noteDirty ||
+            checklistFullArrayDirty || !pendingChecklistChanges.isEmpty
+    }
 
     init(
         task: TodoTaskItem,
@@ -96,7 +107,7 @@ struct TaskDetailSheet: View {
         _reminderDate = State(initialValue: parsedReminder)
         _selectedRecurrencePreset = State(initialValue: task.value.recurrence?.preset ?? .none)
         _noteText = State(initialValue: TodoJson.extractPlainTextNote(task.value.body))
-        _checklistItems = State(initialValue: task.value.checklistItems)
+        _checklistRows = State(initialValue: Self.buildDraftRows(from: task.value.checklistItems, preserving: []))
     }
 
     var body: some View {
@@ -158,20 +169,22 @@ struct TaskDetailSheet: View {
                 }
 
                 Section {
-                    if !checklistItems.isEmpty {
-                        let done = checklistItems.filter(\.isChecked).count
-                        ProgressView(value: Double(done), total: Double(checklistItems.count))
+                    if !checklistRows.isEmpty {
+                        let done = checklistRows.filter(\.item.isChecked).count
+                        ProgressView(value: Double(done), total: Double(checklistRows.count))
                             .tint(TodoColors.accent(for: colorScheme))
                     }
 
-                    ForEach(Array(checklistItems.enumerated()), id: \.element.localIdentity) { index, item in
+                    ForEach(checklistRows) { row in
+                        let item = row.item
                         HStack(spacing: 10) {
                             Button {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                checklistItems[index].isChecked.toggle()
+                                guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
+                                checklistRows[index].item.isChecked.toggle()
                                 if let stepId = item.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
                                     if !checklistFullArrayDirty {
-                                        pendingChecklistChanges.append(.setChecked(id: stepId, isChecked: checklistItems[index].isChecked))
+                                        pendingChecklistChanges.append(.setChecked(id: stepId, isChecked: checklistRows[index].item.isChecked))
                                     }
                                 } else {
                                     checklistFullArrayDirty = true
@@ -191,7 +204,8 @@ struct TaskDetailSheet: View {
                             Spacer()
 
                             Button(role: .destructive) {
-                                let removed = checklistItems.remove(at: index)
+                                guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
+                                let removed = checklistRows.remove(at: index).item
                                 if let stepId = removed.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
                                     if !checklistFullArrayDirty {
                                         pendingChecklistChanges.append(.removed(id: stepId))
@@ -224,8 +238,8 @@ struct TaskDetailSheet: View {
                     HStack {
                         Text("子步骤")
                         Spacer()
-                        if !checklistItems.isEmpty {
-                            Text("\(checklistItems.filter(\.isChecked).count)/\(checklistItems.count)")
+                        if !checklistRows.isEmpty {
+                            Text("\(checklistRows.filter(\.item.isChecked).count)/\(checklistRows.count)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -239,7 +253,6 @@ struct TaskDetailSheet: View {
                             reminderEnabled = enabled
                             reminderDirty = true
                             if enabled {
-                                showReminderPicker = true
                                 Task {
                                     let granted = await onRequestNotificationPermission()
                                     if !granted {
@@ -262,13 +275,14 @@ struct TaskDetailSheet: View {
                     }
 
                     if reminderEnabled {
+                        let eveningPreset = TodoDateUtils.nextEveningReminderPreset()
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 reminderQuickChip("1小时后") {
                                     Date().addingTimeInterval(3600)
                                 }
-                                reminderQuickChip("今晚 20:00") {
-                                    presetTime(daysFromToday: 0, hour: 20, minute: 0)
+                                reminderQuickChip(eveningPreset.label) {
+                                    TodoDateUtils.nextEveningReminderPreset().date
                                 }
                                 reminderQuickChip("明早 09:00") {
                                     presetTime(daysFromToday: 1, hour: 9, minute: 0)
@@ -303,6 +317,23 @@ struct TaskDetailSheet: View {
                     )) {
                         ForEach(TodoRecurrencePreset.allCases) { preset in
                             Text(preset.label).tag(preset)
+                        }
+                    }
+
+                    if !recurrenceDirty,
+                       let existingRecurrence = task.value.recurrence,
+                       existingRecurrence.preset == .none
+                    {
+                        HStack {
+                            Text("自定义：\(existingRecurrence.displayLabel)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("清除重复", role: .destructive) {
+                                selectedRecurrencePreset = .none
+                                recurrenceDirty = true
+                            }
+                            .font(.caption)
                         }
                     }
                 }
@@ -419,7 +450,13 @@ struct TaskDetailSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        if hasUnsavedChanges {
+                            confirmDiscardChanges = true
+                        } else {
+                            dismiss()
+                        }
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
@@ -428,6 +465,7 @@ struct TaskDetailSheet: View {
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
+            .interactiveDismissDisabled(hasUnsavedChanges)
             .onChange(of: task) { _, latest in
                 if !titleDirty { title = latest.value.title }
                 if !completedDirty { completed = latest.value.isCompleted }
@@ -447,7 +485,8 @@ struct TaskDetailSheet: View {
                 if !noteDirty { noteText = TodoJson.extractPlainTextNote(latest.value.body) }
                 // Merge pending local checklist edits on top of latest server/local checklist unless full array draft is active
                 if !checklistFullArrayDirty {
-                    checklistItems = TodoRepository.applyChecklistChanges(pendingChecklistChanges, to: latest.value.checklistItems)
+                    let merged = TodoRepository.applyChecklistChanges(pendingChecklistChanges, to: latest.value.checklistItems)
+                    checklistRows = Self.buildDraftRows(from: merged, preserving: checklistRows)
                 }
             }
             .confirmationDialog("确定删除这条待办？", isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -456,6 +495,12 @@ struct TaskDetailSheet: View {
                     dismiss()
                 }
                 Button("取消", role: .cancel) {}
+            }
+            .confirmationDialog("放弃未保存的修改？", isPresented: $confirmDiscardChanges, titleVisibility: .visible) {
+                Button("放弃修改", role: .destructive) {
+                    dismiss()
+                }
+                Button("继续编辑", role: .cancel) {}
             }
         }
     }
@@ -507,21 +552,39 @@ struct TaskDetailSheet: View {
     private func addStep() {
         let trimmed = newStepText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let stepId = UUID().uuidString.lowercased()
         let step = TodoChecklistItem(
-            id: UUID().uuidString.lowercased(),
+            id: stepId,
             displayName: trimmed,
             isChecked: false
         )
-        checklistItems.append(step)
+        checklistRows.append(ChecklistDraftRow(id: stepId, item: step))
         if !checklistFullArrayDirty {
             pendingChecklistChanges.append(.added(step))
         }
         newStepText = ""
     }
 
+    private static func buildDraftRows(
+        from items: [TodoChecklistItem],
+        preserving existing: [ChecklistDraftRow]
+    ) -> [ChecklistDraftRow] {
+        items.enumerated().map { index, item in
+            let explicitId = item.id?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let explicitId, !explicitId.isEmpty {
+                return ChecklistDraftRow(id: explicitId, item: item)
+            }
+            if index < existing.count,
+               existing[index].item.id?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+            {
+                return ChecklistDraftRow(id: existing[index].id, item: item)
+            }
+            return ChecklistDraftRow(id: UUID().uuidString.lowercased(), item: item)
+        }
+    }
+
     private func commitAndDismiss() {
-        let hasAnyChange = titleDirty || completedDirty || importantDirty || myDayDirty || listDirty || dueDateDirty || reminderDirty || recurrenceDirty || noteDirty || checklistFullArrayDirty || !pendingChecklistChanges.isEmpty
-        guard hasAnyChange else {
+        guard hasUnsavedChanges else {
             dismiss()
             return
         }
@@ -543,7 +606,7 @@ struct TaskDetailSheet: View {
             .unchanged
         }
 
-        let fullChecklistPatch: OptionalPatch<[TodoChecklistItem]> = checklistFullArrayDirty ? .set(checklistItems) : .unchanged
+        let fullChecklistPatch: OptionalPatch<[TodoChecklistItem]> = checklistFullArrayDirty ? .set(checklistRows.map(\.item)) : .unchanged
         let deltaChanges: [TodoChecklistChange] = checklistFullArrayDirty ? [] : pendingChecklistChanges
 
         if let error = onSave(

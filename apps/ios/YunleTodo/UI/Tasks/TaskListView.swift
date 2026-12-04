@@ -19,9 +19,6 @@ struct TaskListView: View {
     let authSnapshot: AuthSnapshot
     @Binding var sortMode: TodoSortMode
     let showSidebarTrigger: Bool
-    let undoPayload: UndoBannerPayload?
-    let onTriggerUndo: (UndoBannerPayload) -> Void
-    let onDismissUndo: () -> Void
     let onOpenOverview: () -> Void
     let onOpenAccountSheet: () -> Void
     let onOpenSuggestions: () -> Void
@@ -165,36 +162,6 @@ struct TaskListView: View {
         .listStyle(.insetGrouped)
         .refreshable {
             await onSyncNow()
-        }
-        .overlay(alignment: .bottom) {
-            if let undoPayload {
-                HStack(spacing: 12) {
-                    Text(undoPayload.message)
-                        .font(.subheadline)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("撤销") {
-                        onTriggerUndo(undoPayload)
-                    }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TodoColors.brandBlueDark)
-                    Button {
-                        onDismissUndo()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                .padding(.horizontal, 16)
-                .padding(.bottom, 10)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             QuickAddBar(activeFilter: filter, lists: snapshot.lists, onSubmit: onQuickAdd)

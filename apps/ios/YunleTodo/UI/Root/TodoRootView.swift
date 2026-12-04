@@ -3,6 +3,7 @@ import SwiftUI
 struct TodoRootView: View {
     @Bindable var container: TodoAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var activeFilter: TodoFilter = .today
     @State private var sortMode: TodoSortMode = .default
@@ -61,14 +62,14 @@ struct TodoRootView: View {
         } message: {
             Text(repo.lastActionError ?? "")
         }
-        .onChange(of: container.pendingDeepLinkTaskId) { _, newTaskId in
+        .onChange(of: container.pendingDeepLinkTaskId, initial: true) { _, newTaskId in
             guard let newTaskId else { return }
             if let task = repo.getTask(taskId: newTaskId) {
                 selectedTaskForDetail = task
             }
             container.pendingDeepLinkTaskId = nil
         }
-        .onChange(of: container.requestedFilterKey) { _, key in
+        .onChange(of: container.requestedFilterKey, initial: true) { _, key in
             guard let key else { return }
             let validIds = Set(snapshot.lists.map(\.id))
             let target = TodoFilter.from(storageKey: key, validListIds: validIds)
@@ -233,6 +234,49 @@ struct TodoRootView: View {
             }
             Button("取消", role: .cancel) { deletingListId = nil }
         }
+        .overlay(alignment: .bottom) {
+            if let undoPayload {
+                HStack(spacing: 12) {
+                    Text(undoPayload.message)
+                        .font(.subheadline)
+                        .lineLimit(1)
+                    Spacer()
+                    Button("撤销") {
+                        undoDismissTask?.cancel()
+                        withAnimation { self.undoPayload = nil }
+                        guard undoPayload.originatingUid == repo.activeUid else { return }
+                        switch undoPayload.restoreAction {
+                        case .status(let taskId, let previousStatus, let spawnedChildId):
+                            repo.undoStatusTransition(
+                                taskId: taskId,
+                                previousStatus: previousStatus,
+                                spawnedChildId: spawnedChildId
+                            )
+                        case .deletedTask(let deleted):
+                            repo.restoreDeletedTask(deleted)
+                        }
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TodoColors.accent(for: colorScheme))
+                    Button {
+                        undoDismissTask?.cancel()
+                        withAnimation { self.undoPayload = nil }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 10)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
     }
 
     private func overviewPane(isSidebar: Bool) -> some View {
@@ -293,26 +337,6 @@ struct TodoRootView: View {
             authSnapshot: container.authSnapshot,
             sortMode: $sortMode,
             showSidebarTrigger: showSidebarTrigger,
-            undoPayload: undoPayload,
-            onTriggerUndo: { payload in
-                undoDismissTask?.cancel()
-                withAnimation { undoPayload = nil }
-                guard payload.originatingUid == repo.activeUid else { return }
-                switch payload.restoreAction {
-                case .status(let taskId, let previousStatus, let spawnedChildId):
-                    repo.undoStatusTransition(
-                        taskId: taskId,
-                        previousStatus: previousStatus,
-                        spawnedChildId: spawnedChildId
-                    )
-                case .deletedTask(let deleted):
-                    repo.restoreDeletedTask(deleted)
-                }
-            },
-            onDismissUndo: {
-                undoDismissTask?.cancel()
-                withAnimation { undoPayload = nil }
-            },
             onOpenOverview: {
                 compactPath = []
             },

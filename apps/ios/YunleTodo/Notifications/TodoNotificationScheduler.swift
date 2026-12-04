@@ -4,6 +4,8 @@ import Foundation
 @MainActor
 final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegate {
     var onOpenTask: ((String) -> Void)?
+    var onCompleteTask: (@MainActor (_ taskId: String, _ uid: String?) async -> Void)?
+    var onSnoozeTask: (@MainActor (_ taskId: String, _ uid: String?) async -> Void)?
     var activeUidProvider: (() -> String)?
 
     private struct ReconcileRequest {
@@ -19,6 +21,7 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
 
     func configure() {
         UNUserNotificationCenter.current().delegate = self
+        SharedReminderHelper.registerNotificationCategories()
     }
 
     func requestAuthorizationIfNeeded() async -> Bool {
@@ -104,14 +107,14 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
         var desiredRequests: [(id: String, request: UNNotificationRequest)] = []
         var desiredIds = Set<String>()
         for entry in upcoming.prefix(SharedReminderHelper.maxScheduledReminders) {
-            let req = SharedReminderHelper.makeRequest(for: entry.task, fireDate: entry.date)
+            let req = SharedReminderHelper.makeRequest(for: entry.task, fireDate: entry.date, uid: request.uid)
             desiredRequests.append((req.identifier, req))
             desiredIds.insert(req.identifier)
         }
 
         var idsToRemove: [String] = []
         var requestsToAdd: [UNNotificationRequest] = []
-        for (existingId, existingReq) in existingById {
+        for (existingId, _) in existingById {
             if !desiredIds.contains(existingId) {
                 idsToRemove.append(existingId)
             }
@@ -126,19 +129,36 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
             requestsToAdd.append(desiredReq)
         }
 
+        let deliveredToClear: [String] = request.tasks.compactMap { task in
+            if task.value.isCompleted || !task.value.isReminderOn {
+                return SharedReminderHelper.reminderIdentifier(forTaskId: task.id)
+            }
+            return nil
+        }
+
+        let activeDueOrOverdueCount = request.tasks.count { task in
+            !task.value.isCompleted && TodoDateUtils.isDueTodayOrOverdue(task.value.dueDateKey, today: request.now)
+        }
+
         guard isStillValid(request) else { return }
         if !idsToRemove.isEmpty {
             center.removePendingNotificationRequests(withIdentifiers: idsToRemove)
+        }
+        if !deliveredToClear.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: deliveredToClear)
         }
         for req in requestsToAdd {
             guard isStillValid(request) else { return }
             try? await center.add(req)
         }
+        try? await center.setBadgeCount(activeDueOrOverdueCount)
     }
 
     private func requestsMatch(_ existing: UNNotificationRequest, _ desired: UNNotificationRequest) -> Bool {
         guard existing.content.title == desired.content.title,
               existing.content.body == desired.content.body,
+              existing.content.categoryIdentifier == desired.content.categoryIdentifier,
+              (existing.content.userInfo["uid"] as? String) == (desired.content.userInfo["uid"] as? String),
               let existingTrigger = existing.trigger as? UNCalendarNotificationTrigger,
               let desiredTrigger = desired.trigger as? UNCalendarNotificationTrigger
         else {
@@ -158,10 +178,28 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let taskId = response.notification.request.content.userInfo["taskId"] as? String
-        guard let taskId, !taskId.isEmpty else { return }
-        await MainActor.run { [weak self] in
-            self?.onOpenTask?(taskId.lowercased())
+        let userInfo = response.notification.request.content.userInfo
+        guard let taskId = userInfo["taskId"] as? String, !taskId.isEmpty else { return }
+        let normalizedId = taskId.lowercased()
+        let uid = userInfo["uid"] as? String
+        let actionId = response.actionIdentifier
+
+        await handleNotificationAction(actionId: actionId, taskId: normalizedId, uid: uid)
+    }
+
+    private func handleNotificationAction(actionId: String, taskId: String, uid: String?) async {
+        if let uid, let activeUid = activeUidProvider?(), uid != activeUid {
+            return
+        }
+        switch actionId {
+        case SharedReminderHelper.completeActionIdentifier:
+            await onCompleteTask?(taskId, uid)
+        case SharedReminderHelper.snoozeActionIdentifier:
+            await onSnoozeTask?(taskId, uid)
+        case UNNotificationDefaultActionIdentifier:
+            onOpenTask?(taskId)
+        default:
+            break
         }
     }
 }

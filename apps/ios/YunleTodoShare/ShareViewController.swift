@@ -167,8 +167,15 @@ final class ShareViewController: UIViewController {
         }
         var foundURL: URL?
         var foundText: String?
+        var foundTitle: String?
 
         for item in items {
+            if foundTitle == nil,
+               let title = item.attributedTitle?.string.trimmingCharacters(in: .whitespacesAndNewlines),
+               !title.isEmpty
+            {
+                foundTitle = title
+            }
             if let attr = item.attributedContentText?.string.trimmingCharacters(in: .whitespacesAndNewlines), !attr.isEmpty {
                 foundText = attr
             }
@@ -189,6 +196,8 @@ final class ShareViewController: UIViewController {
         let title: String
         if let foundText, !foundText.isEmpty {
             title = foundText
+        } else if let foundTitle, !foundTitle.isEmpty {
+            title = foundTitle
         } else if let foundURL {
             title = foundURL.host ?? foundURL.absoluteString
         } else {

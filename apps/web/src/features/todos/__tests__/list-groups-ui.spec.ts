@@ -310,4 +310,77 @@ describe('list group UI components', () => {
       container.remove()
     }
   })
+
+  it('flushes dirty TaskDetailDrawer title and note drafts on unmount and task switch', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    await store.createTask({ title: '原始标题 A' })
+    await store.createTask({ title: '原始标题 B' })
+    const taskA = store.tasks.find(t => t.value.title === '原始标题 A')!
+    const taskB = store.tasks.find(t => t.value.title === '原始标题 B')!
+
+    const activeTask = ref<TodoTaskItem | null>(taskA)
+    const Host = defineComponent({
+      components: { TaskDetailDrawer },
+      setup() {
+        return { activeTask }
+      },
+      template: '<TaskDetailDrawer :task="activeTask" />',
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(Host)
+    app.use(pinia)
+    app.mount(container)
+    await nextTick()
+
+    try {
+      const titleInput = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="待办标题"]')!
+      titleInput.value = '已修改标题 A'
+      titleInput.dispatchEvent(new Event('input'))
+      await nextTick()
+
+      // Switch to task B without blurring titleInput -> flushes task A
+      activeTask.value = taskB
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 10))
+      expect(store.tasks.find(t => t.id === taskA.id)?.value.title).toBe('已修改标题 A')
+
+      // Edit task B note without blurring and unmount -> flushes task B
+      const noteInput = container.querySelector<HTMLTextAreaElement>('textarea[placeholder*="补充任务背景"]')!
+      noteInput.value = '未失焦备注 B'
+      noteInput.dispatchEvent(new Event('input'))
+      await nextTick()
+    }
+    finally {
+      app.unmount()
+      container.remove()
+    }
+
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(store.tasks.find(t => t.id === taskB.id)?.value.body).toEqual({
+      content: '未失焦备注 B',
+      contentType: 'text',
+    })
+  })
 })

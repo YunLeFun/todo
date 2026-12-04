@@ -248,4 +248,45 @@ describe('tokenManager', () => {
 
     manager.dispose()
   })
+
+  it('strips unsafe avatar URLs from persisted storage', () => {
+    const storage = createMemoryWebStorage()
+    storage.setItem('yunlefun.todo.session.v1', JSON.stringify({
+      uid: 'uid-stored',
+      sessionId: 'sess-stored',
+      refreshToken: 'rt-stored',
+      reauthRequired: false,
+      updatedAt: 1000,
+      profile: {
+        name: '已保存用户',
+        avatarUrl: 'javascript:alert(1)',
+        updatedAt: 1000,
+      },
+    }))
+
+    const manager = createTokenManager({ config, storage })
+    expect(manager.getSnapshot().profile).toEqual({
+      name: '已保存用户',
+      updatedAt: 1000,
+    })
+
+    storage.setItem('yunlefun.todo.session.v1', JSON.stringify({
+      uid: 'uid-stored',
+      sessionId: 'sess-stored',
+      refreshToken: 'rt-stored',
+      reauthRequired: false,
+      updatedAt: 1000,
+      profile: {
+        name: '已保存用户',
+        avatarUrl: 'http://127.0.0.1:8787/avatar.png',
+        updatedAt: 1000,
+      },
+    }))
+    expect(manager.getSnapshot().profile).toEqual({
+      name: '已保存用户',
+      updatedAt: 1000,
+    })
+
+    manager.dispose()
+  })
 })

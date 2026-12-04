@@ -10,6 +10,7 @@ import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.SubjectMismatchException
+import `fun`.yunle.todo.data.sync.SyncRunFailure
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoApiException
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
@@ -476,5 +477,46 @@ class TodoSyncEngineTest {
         val secondJson = org.json.JSONObject(sentBodies[1])
         assertTrue(!firstJson.has("removeGroup"))
         assertTrue(secondJson.getBoolean("removeGroup"))
+    }
+
+    @Test
+    fun syncRunFailurePreservesEarlierConflictNoticesWhenLaterMutationHitsNetworkError() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val serverWinner = TodoRecord(
+            id = "task-1",
+            kind = TodoRecordKind.TASK,
+            version = 2,
+            valueJson = TodoJson.buildNewTaskJson("云端更新"),
+            updatedAt = "2026-12-04T09:00:00Z",
+        )
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse =
+                SyncPageResponse(emptyList(), "1", false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
+                return if (mutation.id == "task-1") {
+                    throw TodoApiException(409, "version_conflict", "conflict", conflictRecord = serverWinner)
+                } else {
+                    throw java.io.IOException("network down")
+                }
+            }
+        }
+
+        val engine = TodoSyncEngine(store, fakeApi)
+        engine.enqueueMutation("uid-partial", "task-1", TodoRecordKind.TASK, 1, TodoJson.buildNewTaskJson("本地冲突"), localOnly = false)
+        engine.enqueueMutation("uid-partial", "task-2", TodoRecordKind.TASK, 0, TodoJson.buildNewTaskJson("断网任务"), localOnly = false)
+
+        var caught: SyncRunFailure? = null
+        try {
+            engine.syncPartition("uid-partial")
+        } catch (e: SyncRunFailure) {
+            caught = e
+        }
+
+        assertNotNull(caught)
+        assertTrue(caught!!.cause is java.io.IOException)
+        assertEquals(1, caught.notices.size)
+        assertEquals(SyncNotice.Kind.CONFLICT, caught.notices.single().kind)
+        assertEquals(listOf("task-2"), store.listMutations("uid-partial").map { it.id })
     }
 }

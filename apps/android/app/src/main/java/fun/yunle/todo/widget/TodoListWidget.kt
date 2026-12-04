@@ -1,28 +1,24 @@
 package `fun`.yunle.todo.widget
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
-import android.content.Intent
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.ColorFilter
 import androidx.glance.GlanceId
 import androidx.glance.GlanceModifier
-import androidx.glance.GlanceTheme
 import androidx.glance.Image
 import androidx.glance.ImageProvider
-import androidx.glance.action.ActionParameters
-import androidx.glance.action.actionParametersOf
-import androidx.glance.action.actionStartActivity
+import androidx.glance.LocalSize
 import androidx.glance.action.clickable
 import androidx.glance.appwidget.GlanceAppWidget
+import androidx.glance.appwidget.GlanceAppWidgetManager
 import androidx.glance.appwidget.GlanceAppWidgetReceiver
-import androidx.glance.appwidget.action.ActionCallback
+import androidx.glance.appwidget.SizeMode
 import androidx.glance.appwidget.action.actionRunCallback
 import androidx.glance.appwidget.action.actionStartActivity
 import androidx.glance.appwidget.cornerRadius
@@ -41,62 +37,73 @@ import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
-import androidx.glance.material3.ColorProviders
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
-import `fun`.yunle.todo.MainActivity
-import `fun`.yunle.todo.QuickAddActivity
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
-import `fun`.yunle.todo.data.DueTone
-import `fun`.yunle.todo.data.TodoDateUtils
-import `fun`.yunle.todo.data.TodoRepository
-import `fun`.yunle.todo.data.model.TodoTaskItem
+import `fun`.yunle.todo.auth.AuthStatus
+import `fun`.yunle.todo.data.TodoUiSnapshot
 import java.time.LocalDate
 
-val TodoGlanceColorProviders = ColorProviders(
-    light = lightColorScheme(
-        primary = Color(0xFF2563EB),
-        onPrimary = Color.White,
-        surface = Color(0xFFFFFFFF),
-        onSurface = Color(0xFF0F172A),
-        surfaceVariant = Color(0xFFF1F5F9),
-        onSurfaceVariant = Color(0xFF64748B),
-        error = Color(0xFFDC2626),
-    ),
-    dark = darkColorScheme(
-        primary = Color(0xFFA8C7FA),
-        onPrimary = Color(0xFF062E6F),
-        surface = Color(0xFF1D2024),
-        onSurface = Color(0xFFE2E2E9),
-        surfaceVariant = Color(0xFF282A2F),
-        onSurfaceVariant = Color(0xFFC4C6D0),
-        error = Color(0xFFF2B8B5),
-    ),
-)
-
-private val TaskIdKey = ActionParameters.Key<String>("task_id")
-
 class TodoListWidget : GlanceAppWidget() {
+    override val sizeMode: SizeMode = SizeMode.Responsive(
+        setOf(
+            DpSize(110.dp, 80.dp),
+            DpSize(200.dp, 80.dp),
+            DpSize(110.dp, 180.dp),
+            DpSize(220.dp, 180.dp),
+            DpSize(280.dp, 180.dp),
+        ),
+    )
+
+    override suspend fun onDelete(context: Context, glanceId: GlanceId) {
+        val appWidgetId = runCatching {
+            GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
+        }.getOrDefault(AppWidgetManager.INVALID_APPWIDGET_ID)
+        if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+            WidgetPrefsStore.clear(context, appWidgetId)
+        }
+        super.onDelete(context, glanceId)
+    }
+
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val repository = (context.applicationContext as TodoApplication).repository
+        val app = context.applicationContext as TodoApplication
+        val repository = app.repository
+        val appWidgetId = runCatching {
+            GlanceAppWidgetManager(context).getAppWidgetId(id)
+        }.getOrDefault(AppWidgetManager.INVALID_APPWIDGET_ID)
         repository.refreshSnapshot(notifyWidgets = false)
 
         provideContent {
             val snapshot by repository.snapshot.collectAsState()
+            val authSnapshot by app.authManager.snapshot.collectAsState()
+            val configRevision by WidgetPrefsStore.revision.collectAsState()
+            val config = configRevision.let { WidgetPrefsStore.getListConfig(context, appWidgetId) }
+            val size = LocalSize.current
+            val layout = resolveListWidgetLayoutSpec(size)
             val today = LocalDate.now()
-            val totalRemaining = snapshot.tasks.count { !it.value.isCompleted }
-            val tasks = TodoRepository.sortTasksForWidget(snapshot.tasks, today, limit = 15)
+            val query = queryTasksForWidget(
+                snapshot = snapshot,
+                filterKey = config.filterKey,
+                showCompleted = config.showCompleted,
+                today = today,
+            )
+            val palette = resolveWidgetPalette(config.themeMode, config.opacity)
+            val filterAccent = resolveFilterAccent(query.view.filterKey, config.themeMode)
+            val canSync = authSnapshot.status == AuthStatus.AUTHENTICATED
 
-            GlanceTheme(colors = TodoGlanceColorProviders) {
-                TodoListWidgetContent(
-                    context = context,
-                    tasks = tasks,
-                    totalRemaining = totalRemaining,
-                    today = today,
-                )
-            }
+            TodoListWidgetContent(
+                context = context,
+                appWidgetId = appWidgetId,
+                snapshot = snapshot,
+                query = query,
+                palette = palette,
+                filterAccent = filterAccent,
+                layout = layout,
+                canSync = canSync,
+                today = today,
+            )
         }
     }
 }
@@ -104,16 +111,21 @@ class TodoListWidget : GlanceAppWidget() {
 @Composable
 private fun TodoListWidgetContent(
     context: Context,
-    tasks: List<TodoTaskItem>,
-    totalRemaining: Int,
+    appWidgetId: Int,
+    snapshot: TodoUiSnapshot,
+    query: WidgetTaskQueryResult,
+    palette: WidgetPalette,
+    filterAccent: androidx.glance.unit.ColorProvider,
+    layout: ListWidgetLayoutSpec,
+    canSync: Boolean,
     today: LocalDate,
 ) {
     Column(
         modifier = GlanceModifier
             .fillMaxSize()
-            .background(GlanceTheme.colors.surface)
+            .background(palette.surface)
             .cornerRadius(20.dp)
-            .padding(14.dp),
+            .padding(layout.paddingDp.dp),
     ) {
         Row(
             modifier = GlanceModifier.fillMaxWidth(),
@@ -122,167 +134,211 @@ private fun TodoListWidgetContent(
             Row(
                 modifier = GlanceModifier
                     .defaultWeight()
-                    .clickable(actionStartActivity<MainActivity>()),
+                    .clickable(
+                        actionStartActivity(
+                            WidgetIntents.openFilter(
+                                context = context,
+                                filterKey = query.view.filterKey,
+                                appWidgetId = appWidgetId,
+                            ),
+                        ),
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "云待办",
-                    style = TextStyle(
-                        color = GlanceTheme.colors.onSurface,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    ),
+                Image(
+                    provider = ImageProvider(resolveFilterIconRes(query.view.filterKey)),
+                    contentDescription = query.view.title,
+                    colorFilter = ColorFilter.tint(filterAccent),
+                    modifier = GlanceModifier.size(18.dp),
                 )
-                if (totalRemaining > 0) {
-                    Spacer(GlanceModifier.width(6.dp))
-                    Text(
-                        text = "$totalRemaining",
-                        style = TextStyle(
-                            color = GlanceTheme.colors.onSurfaceVariant,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                    )
+                Spacer(GlanceModifier.width(6.dp))
+                Column(modifier = GlanceModifier.defaultWeight()) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = query.view.title,
+                            style = TextStyle(
+                                color = palette.onSurface,
+                                fontSize = if (layout.isCompactWidth) 14.sp else 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            maxLines = 1,
+                        )
+                        if (query.totalActiveCount > 0) {
+                            Spacer(GlanceModifier.width(6.dp))
+                            Text(
+                                text = "${query.totalActiveCount}",
+                                style = TextStyle(
+                                    color = palette.onSurfaceVariant,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                ),
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    val subtitle = query.view.subtitle
+                    if (subtitle != null && (layout.showSubtitle || query.view.isFallback)) {
+                        Text(
+                            text = subtitle,
+                            style = TextStyle(
+                                color = if (query.view.isFallback) palette.error else palette.onSurfaceVariant,
+                                fontSize = 11.sp,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
 
+            if (layout.showSyncButton && canSync) {
+                Box(
+                    modifier = GlanceModifier
+                        .size(28.dp)
+                        .clickable(actionRunCallback<SyncNowAction>()),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(R.drawable.ic_sync),
+                        contentDescription = "立即同步",
+                        colorFilter = ColorFilter.tint(palette.onSurfaceVariant),
+                        modifier = GlanceModifier.size(16.dp),
+                    )
+                }
+                Spacer(GlanceModifier.width(2.dp))
+            }
+
+            if ((layout.showSettingsButton || query.view.isFallback) &&
+                appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID
+            ) {
+                Box(
+                    modifier = GlanceModifier
+                        .size(28.dp)
+                        .clickable(
+                            actionStartActivity(
+                                WidgetIntents.configureWidget(
+                                    context = context,
+                                    appWidgetId = appWidgetId,
+                                    kind = WidgetKind.LIST,
+                                ),
+                            ),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        provider = ImageProvider(R.drawable.ic_tune),
+                        contentDescription = "配置小部件",
+                        colorFilter = ColorFilter.tint(palette.onSurfaceVariant),
+                        modifier = GlanceModifier.size(16.dp),
+                    )
+                }
+                Spacer(GlanceModifier.width(4.dp))
+            }
+
+            val addBtnSize = if (layout.isCompactHeight) 28.dp else 30.dp
             Box(
                 modifier = GlanceModifier
-                    .size(30.dp)
+                    .size(addBtnSize)
                     .cornerRadius(15.dp)
-                    .background(GlanceTheme.colors.primary)
-                    .clickable(actionStartActivity<QuickAddActivity>()),
+                    .background(palette.primary)
+                    .clickable(
+                        actionStartActivity(
+                            WidgetIntents.quickAdd(
+                                context = context,
+                                filterKey = query.view.filterKey,
+                                appWidgetId = appWidgetId,
+                            ),
+                        ),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
                     provider = ImageProvider(R.drawable.ic_add),
                     contentDescription = "快速添加",
-                    colorFilter = ColorFilter.tint(GlanceTheme.colors.onPrimary),
+                    colorFilter = ColorFilter.tint(palette.onPrimary),
                     modifier = GlanceModifier.size(16.dp),
                 )
             }
         }
 
-        Spacer(GlanceModifier.height(10.dp))
+        Spacer(GlanceModifier.height(if (layout.isCompactHeight) 6.dp else 10.dp))
 
-        if (tasks.isEmpty()) {
+        if (query.activeTasks.isEmpty() && query.completedTasks.isEmpty()) {
             Box(
                 modifier = GlanceModifier
                     .fillMaxSize()
-                    .clickable(actionStartActivity<QuickAddActivity>()),
+                    .clickable(
+                        actionStartActivity(
+                            WidgetIntents.quickAdd(
+                                context = context,
+                                filterKey = query.view.filterKey,
+                                appWidgetId = appWidgetId,
+                            ),
+                        ),
+                    ),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = "今天已清空 · 点 + 快速记录",
+                    text = "暂无待办 · 点 + 快速记录",
                     style = TextStyle(
-                        color = GlanceTheme.colors.onSurfaceVariant,
+                        color = palette.onSurfaceVariant,
                         fontSize = 13.sp,
                     ),
+                    maxLines = 1,
                 )
             }
         } else {
             LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-                items(tasks, itemId = { it.id.hashCode().toLong() }) { task ->
-                    WidgetTaskRow(context = context, task = task, today = today)
+                items(query.activeTasks, itemId = { it.id.hashCode().toLong() }) { task ->
+                    WidgetTaskRow(
+                        context = context,
+                        task = task,
+                        snapshot = snapshot,
+                        resolvedFilterKey = query.view.filterKey,
+                        showListBadge = query.view.showListBadge,
+                        palette = palette,
+                        layout = layout,
+                        today = today,
+                    )
+                }
+
+                if (query.completedTasks.isNotEmpty()) {
+                    item(itemId = -100L) {
+                        Text(
+                            text = "已完成 (${query.completedTasks.size})",
+                            style = TextStyle(
+                                color = palette.onSurfaceVariant,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            modifier = GlanceModifier.padding(top = 6.dp, bottom = 2.dp),
+                        )
+                    }
+                    items(
+                        query.completedTasks,
+                        itemId = { it.id.hashCode().toLong() xor 0x5555L },
+                    ) { task ->
+                        WidgetTaskRow(
+                            context = context,
+                            task = task,
+                            snapshot = snapshot,
+                            resolvedFilterKey = query.view.filterKey,
+                            showListBadge = query.view.showListBadge,
+                            palette = palette,
+                            layout = layout,
+                            today = today,
+                        )
+                    }
                 }
             }
         }
     }
 }
 
-@Composable
-private fun WidgetTaskRow(
-    context: Context,
-    task: TodoTaskItem,
-    today: LocalDate,
-) {
-    val dueDisplay = TodoDateUtils.formatDueDisplay(task.value.dueDateKey, today)
-    val openIntent = Intent(context, MainActivity::class.java).apply {
-        putExtra(MainActivity.EXTRA_TASK_ID, task.id)
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
-    }
-
-    Row(
-        modifier = GlanceModifier
-            .fillMaxWidth()
-            .padding(vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            modifier = GlanceModifier
-                .size(28.dp)
-                .clickable(
-                    actionRunCallback<ToggleTaskAction>(
-                        actionParametersOf(TaskIdKey to task.id),
-                    ),
-                ),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Image(
-                provider = ImageProvider(R.drawable.ic_checkbox_unchecked),
-                contentDescription = "完成待办",
-                modifier = GlanceModifier.size(20.dp),
-            )
-        }
-
-        Spacer(GlanceModifier.width(6.dp))
-
-        Row(
-            modifier = GlanceModifier
-                .defaultWeight()
-                .clickable(actionStartActivity(openIntent)),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = task.value.title,
-                style = TextStyle(
-                    color = GlanceTheme.colors.onSurface,
-                    fontSize = 14.sp,
-                ),
-                maxLines = 1,
-                modifier = GlanceModifier.defaultWeight(),
-            )
-
-            if (dueDisplay != null) {
-                Spacer(GlanceModifier.width(6.dp))
-                Text(
-                    text = dueDisplay.label,
-                    style = TextStyle(
-                        color = if (dueDisplay.tone == DueTone.OVERDUE) {
-                            GlanceTheme.colors.error
-                        } else {
-                            GlanceTheme.colors.primary
-                        },
-                        fontSize = 11.sp,
-                    ),
-                )
-            }
-
-            if (task.value.isImportant) {
-                Spacer(GlanceModifier.width(4.dp))
-                Image(
-                    provider = ImageProvider(R.drawable.ic_star),
-                    contentDescription = "重要",
-                    modifier = GlanceModifier.size(13.dp),
-                )
-            }
-        }
-    }
-}
-
-class ToggleTaskAction : ActionCallback {
-    override suspend fun onAction(
-        context: Context,
-        glanceId: GlanceId,
-        parameters: ActionParameters,
-    ) {
-        val taskId = parameters[TaskIdKey] ?: return
-        val app = context.applicationContext as TodoApplication
-        app.repository.toggleTaskCompleted(taskId)
-        TodoWidgetUpdater.updateAll(context)
-    }
-}
-
 class TodoListWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = TodoListWidget()
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        super.onDeleted(context, appWidgetIds)
+        appWidgetIds.forEach { WidgetPrefsStore.clear(context, it) }
+    }
 }

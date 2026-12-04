@@ -1,8 +1,19 @@
 package `fun`.yunle.todo.ui
 
+import android.Manifest
+import android.appwidget.AppWidgetManager
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import android.util.LruCache
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
@@ -37,6 +48,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -66,6 +78,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -84,6 +97,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -93,10 +107,16 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import `fun`.yunle.todo.BuildConfig
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.auth.AuthSnapshot
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.auth.TodoAuthManager
+import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.SyncUiState
@@ -107,6 +127,9 @@ import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.ui.theme.ImportantAmber
+import `fun`.yunle.todo.widget.MyDayWidgetReceiver
+import `fun`.yunle.todo.widget.QuickAddWidgetReceiver
+import `fun`.yunle.todo.widget.TodoListWidgetReceiver
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -147,6 +170,8 @@ fun TodoHomeScreen(
     authManager: TodoAuthManager,
     initialTaskId: String? = null,
     onConsumedInitialTask: () -> Unit = {},
+    initialFilterKey: String? = null,
+    onConsumedInitialFilter: () -> Unit = {},
     onStartLogin: (switchAccount: Boolean) -> Unit = {},
     onSyncNow: () -> Unit = {},
     onSignOut: () -> Unit = {},
@@ -185,17 +210,41 @@ fun TodoHomeScreen(
     var showCreateListDialog by rememberSaveable { mutableStateOf(false) }
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSyncSheet by rememberSaveable { mutableStateOf(false) }
+    var showMyDaySuggestions by rememberSaveable { mutableStateOf(false) }
 
-    LaunchedEffect(initialTaskId) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var today by remember { mutableStateOf(LocalDate.now()) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowDate = LocalDate.now()
+                if (nowDate != today) {
+                    today = nowDate
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(initialTaskId, initialFilterKey) {
+        if (!initialFilterKey.isNullOrBlank()) {
+            filterKey = initialFilterKey
+            isShowingListsOverview = false
+            isSearchOpen = false
+            searchQuery = ""
+            onConsumedInitialFilter()
+        }
         if (!initialTaskId.isNullOrBlank()) {
             editingTaskId = initialTaskId.lowercase()
-            filterKey = "all"
+            if (initialFilterKey.isNullOrBlank()) {
+                filterKey = "all"
+            }
             isShowingListsOverview = false
             onConsumedInitialTask()
         }
     }
 
-    val today = LocalDate.now()
     val todayKey = TodoDateUtils.todayKey(today)
     val todaySubtitle = remember(today) { TodoDateUtils.formatHeaderDate(today) }
     val trimmedQuery = searchQuery.trim()
@@ -215,7 +264,7 @@ fun TodoHomeScreen(
         } else {
             snapshot.tasks.filter { task ->
                 when (activeFilter) {
-                    TodoFilter.Today -> TodoDateUtils.isDueTodayOrOverdue(task.value.dueDateKey, today)
+                    TodoFilter.Today -> task.value.isTodayOrMyDay(today)
                     TodoFilter.Important -> task.value.isImportant
                     TodoFilter.Planned -> !task.value.dueDateKey.isNullOrBlank()
                     TodoFilter.Inbox -> task.value.listId.isNullOrBlank()
@@ -268,7 +317,7 @@ fun TodoHomeScreen(
 
     val headerTitle = when {
         isSearching -> "搜索待办"
-        activeFilter is TodoFilter.Today -> "今天"
+        activeFilter is TodoFilter.Today -> "我的一天"
         activeFilter is TodoFilter.Important -> "重要"
         activeFilter is TodoFilter.Planned -> "计划中"
         activeFilter is TodoFilter.Inbox -> "收集箱"
@@ -299,26 +348,36 @@ fun TodoHomeScreen(
 
     fun handleToggleComplete(task: TodoTaskItem) {
         val wasCompleted = task.value.isCompleted
-        val previousStatus = task.value.status
+        val originatingUid = repository.snapshot.value.activeUid
         haptic.performHapticFeedback(
             if (wasCompleted) HapticFeedbackType.TextHandleMove else HapticFeedbackType.LongPress,
         )
-        val updated = repository.toggleTaskCompleted(task.id)
-        if (updated != null && !wasCompleted) {
+        val completionResult = repository.toggleTaskCompletedWithResult(task.id, today = today)
+        if (completionResult != null && !wasCompleted) {
             val shortTitle = if (task.value.title.length > 18) {
                 task.value.title.take(18) + "…"
             } else {
                 task.value.title
             }
+            val message = if (completionResult.spawnedSuccessor != null) {
+                "已完成「$shortTitle」· 已生成下一期"
+            } else {
+                "已完成「$shortTitle」"
+            }
             scope.launch {
                 snackbarHostState.currentSnackbarData?.dismiss()
                 val result = snackbarHostState.showSnackbar(
-                    message = "已完成「$shortTitle」",
+                    message = message,
                     actionLabel = "撤销",
                     duration = SnackbarDuration.Short,
                 )
                 if (result == SnackbarResult.ActionPerformed) {
-                    repository.setTaskStatus(task.id, previousStatus)
+                    repository.undoTaskCompletion(
+                        taskId = task.id,
+                        previousStatus = completionResult.previousStatus,
+                        spawnedSuccessorId = completionResult.spawnedSuccessor?.id,
+                        expectedUid = originatingUid,
+                    )
                 }
             }
         }
@@ -409,17 +468,19 @@ fun TodoHomeScreen(
                         onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
                         onOpenSyncSheet = { showSyncSheet = true },
+                        onOpenMyDaySuggestions = { showMyDaySuggestions = true },
                         onToggleShowCompleted = { showCompleted = !showCompleted },
                         onToggleComplete = ::handleToggleComplete,
                         onToggleImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
-                        onCreateTask = { title, dueToday, important ->
+                        onCreateTask = { title, inMyDay, dueToday, important ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
                             repository.createTask(
                                 title = title,
                                 listId = listId,
                                 important = important,
                                 dueDateKey = if (dueToday) todayKey else null,
+                                myDayDate = if (inMyDay) todayKey else null,
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
@@ -500,17 +561,19 @@ fun TodoHomeScreen(
                         onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
                         onOpenSyncSheet = { showSyncSheet = true },
+                        onOpenMyDaySuggestions = { showMyDaySuggestions = true },
                         onToggleShowCompleted = { showCompleted = !showCompleted },
                         onToggleComplete = ::handleToggleComplete,
                         onToggleImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
-                        onCreateTask = { title, dueToday, important ->
+                        onCreateTask = { title, inMyDay, dueToday, important ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
                             repository.createTask(
                                 title = title,
                                 listId = listId,
                                 important = important,
                                 dueDateKey = if (dueToday) todayKey else null,
+                                myDayDate = if (inMyDay) todayKey else null,
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
@@ -525,7 +588,7 @@ fun TodoHomeScreen(
                 task = editingTask,
                 lists = snapshot.lists,
                 onDismiss = { editingTaskId = null },
-                onSave = { title, completed, important, listId, dueDateKey, noteText, checklistItems ->
+                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, noteText, checklistItems ->
                     val saved = repository.updateTask(
                         taskId = editingTask.id,
                         title = title,
@@ -533,6 +596,10 @@ fun TodoHomeScreen(
                         important = important,
                         listId = listId,
                         dueDateKey = dueDateKey,
+                        reminderDateTime = reminderDateTime,
+                        isReminderOn = isReminderOn,
+                        recurrence = recurrence,
+                        myDayDate = myDayDate,
                         noteText = noteText,
                         checklistItems = checklistItems,
                     )
@@ -546,6 +613,19 @@ fun TodoHomeScreen(
                 onDelete = {
                     repository.deleteTask(editingTask.id)
                     editingTaskId = null
+                },
+            )
+        }
+
+        if (showMyDaySuggestions) {
+            MyDaySuggestionsSheet(
+                tasks = snapshot.tasks,
+                lists = snapshot.lists,
+                today = today,
+                onDismiss = { showMyDaySuggestions = false },
+                onAddToMyDay = { task ->
+                    repository.addTaskToMyDay(task.id, today = today)
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 },
             )
         }
@@ -600,8 +680,8 @@ fun TodoHomeScreen(
         }
 
         if (showSyncSheet) {
-            val guestCount = remember(snapshot.activeUid, snapshot.tasks.size) {
-                repository.localGuestTaskCount()
+            val guestCount = remember(snapshot.activeUid, snapshot.tasks.size, snapshot.lists.size) {
+                repository.localGuestMigratableCount()
             }
             SyncInfoSheet(
                 authSnapshot = authSnapshot,
@@ -619,6 +699,9 @@ fun TodoHomeScreen(
                 onSyncNow = onSyncNow,
                 onMigrateLocal = {
                     repository.migrateLocalTasksToActiveAccount()
+                },
+                onExportBackupJson = { expectedUid, expectedSessionId ->
+                    repository.exportBackupJson(expectedUid, expectedSessionId)
                 },
                 onSignOut = {
                     onSignOut()
@@ -653,11 +736,12 @@ private fun TaskListPane(
     onSortModeChange: (TodoSortMode) -> Unit,
     onManageActiveList: (String) -> Unit,
     onOpenSyncSheet: () -> Unit,
+    onOpenMyDaySuggestions: () -> Unit,
     onToggleShowCompleted: () -> Unit,
     onToggleComplete: (TodoTaskItem) -> Unit,
     onToggleImportant: (TodoTaskItem) -> Unit,
     onClickTask: (String) -> Unit,
-    onCreateTask: (title: String, dueToday: Boolean, important: Boolean) -> Unit,
+    onCreateTask: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean) -> Unit,
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
 
@@ -743,6 +827,11 @@ private fun TaskListPane(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (activeFilter is TodoFilter.Today && !isSearching) {
+                        TextButton(onClick = onOpenMyDaySuggestions) {
+                            Text("建议")
+                        }
+                    }
                     if (reauthRequired) {
                         IconButton(onClick = onOpenSyncSheet) {
                             Icon(
@@ -876,7 +965,7 @@ private fun TaskListPane(
                         Text(
                             text = when {
                                 isSearching -> "没有匹配的待办"
-                                activeFilter is TodoFilter.Today -> "今天还没有安排"
+                                activeFilter is TodoFilter.Today -> "我的一天还没有安排"
                                 activeFilter is TodoFilter.Important -> "暂无标星的重要待办"
                                 activeFilter is TodoFilter.Planned -> "暂无设置了截止日期的待办"
                                 activeFilter is TodoFilter.Inbox -> "收集箱是空的"
@@ -1020,7 +1109,7 @@ private fun sortActiveTasks(
     today: LocalDate,
 ): List<TodoTaskItem> = when (sortMode) {
     TodoSortMode.DEFAULT -> tasks.sortedWith(
-        compareByDescending<TodoTaskItem> { TodoDateUtils.isDueTodayOrOverdue(it.value.dueDateKey, today) }
+        compareByDescending<TodoTaskItem> { it.value.isTodayOrMyDay(today) }
             .thenBy { it.value.dueDateKey ?: "9999-99-99" }
             .thenByDescending { it.value.isImportant }
             .thenByDescending { it.updatedAt },
@@ -1057,6 +1146,14 @@ internal fun TaskRowCard(
     val checklistTotal = task.value.checklistTotal
     val checklistDone = task.value.checklistDone
     val safeLinkCount = remember(task.id, task.version) { task.value.safeLinkedResources.size }
+    val reminderLabel = remember(task.value.isReminderOn, task.value.reminderDateTime, today) {
+        if (task.value.isReminderOn) {
+            TodoDateUtils.formatReminderDisplay(task.value.reminderDateTime)
+        } else {
+            null
+        }
+    }
+    val recurrenceLabel = task.value.recurrence?.displayLabel
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -1111,7 +1208,15 @@ internal fun TaskRowCard(
                     overflow = TextOverflow.Ellipsis,
                 )
 
-                if (dueDisplay != null || !listTitle.isNullOrBlank() || hasNote || checklistTotal > 0 || safeLinkCount > 0) {
+                if (
+                    dueDisplay != null ||
+                    reminderLabel != null ||
+                    recurrenceLabel != null ||
+                    !listTitle.isNullOrBlank() ||
+                    hasNote ||
+                    checklistTotal > 0 ||
+                    safeLinkCount > 0
+                ) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1139,6 +1244,26 @@ internal fun TaskRowCard(
                                     color = dueColor,
                                 )
                             }
+                        }
+                        if (reminderLabel != null) {
+                            Text(
+                                text = "提醒 $reminderLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (completed) {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                },
+                                maxLines = 1,
+                            )
+                        }
+                        if (recurrenceLabel != null) {
+                            Text(
+                                text = "↻ $recurrenceLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                            )
                         }
                         if (checklistTotal > 0) {
                             val stepColor = if (!completed && checklistDone == checklistTotal) {
@@ -1225,12 +1350,15 @@ internal fun TaskRowCard(
 @Composable
 private fun DockedQuickAddBar(
     activeFilter: TodoFilter,
-    onSubmit: (title: String, dueToday: Boolean, important: Boolean) -> Unit,
+    onSubmit: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean) -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     var isFocused by remember { mutableStateOf(false) }
+    var inMyDay by remember(activeFilter) {
+        mutableStateOf(activeFilter is TodoFilter.Today)
+    }
     var dueToday by remember(activeFilter) {
-        mutableStateOf(activeFilter is TodoFilter.Today || activeFilter is TodoFilter.Planned)
+        mutableStateOf(activeFilter is TodoFilter.Planned)
     }
     var important by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Important) }
 
@@ -1240,7 +1368,7 @@ private fun DockedQuickAddBar(
 
     fun submit() {
         if (trimmed.isEmpty() || titleTooLong) return
-        onSubmit(trimmed, dueToday, important)
+        onSubmit(trimmed, inMyDay, dueToday, important)
         text = ""
     }
 
@@ -1260,16 +1388,29 @@ private fun DockedQuickAddBar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     FilterChip(
-                        selected = dueToday,
-                        onClick = { dueToday = !dueToday },
-                        label = { Text("今天") },
+                        selected = inMyDay,
+                        onClick = { inMyDay = !inMyDay },
+                        label = { Text("我的一天") },
                         leadingIcon = {
                             Icon(
                                 painter = painterResource(R.drawable.ic_today),
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        },
+                    )
+                    FilterChip(
+                        selected = dueToday,
+                        onClick = { dueToday = !dueToday },
+                        label = { Text("今天截止") },
+                        leadingIcon = {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_calendar),
                                 contentDescription = null,
                                 modifier = Modifier.size(15.dp),
                             )
@@ -1680,8 +1821,50 @@ private fun SyncInfoSheet(
     onLogin: (switchAccount: Boolean) -> Unit,
     onSyncNow: () -> Unit,
     onMigrateLocal: () -> Unit,
+    onExportBackupJson: (expectedUid: String, expectedSessionId: String?) -> String,
     onSignOut: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var backupFeedback by remember { mutableStateOf<String?>(null) }
+    var pendingExportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var widgetPinFeedback by remember { mutableStateOf<String?>(null) }
+    var hasNotificationPermission by remember {
+        mutableStateOf(checkNotificationPermission(context))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = checkNotificationPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+    val exportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri ->
+        val exportTarget = pendingExportTarget
+        pendingExportTarget = null
+        if (uri == null || exportTarget == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val json = onExportBackupJson(exportTarget.first, exportTarget.second)
+                    context.contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(json.toByteArray(Charsets.UTF_8))
+                    } ?: error("无法打开写入目标文件")
+                }
+            }
+            backupFeedback = outcome.fold(
+                onSuccess = { "已导出当前分区 JSON 备份" },
+                onFailure = { err -> "导出备份失败：${err.message ?: "未知错误"}" },
+            )
+        }
+    }
     val lastSyncedLabel = remember(lastSyncedAt) {
         lastSyncedAt?.let {
             DateTimeFormatter.ofPattern("MM-dd HH:mm")
@@ -1697,6 +1880,7 @@ private fun SyncInfoSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 28.dp)
                 .navigationBarsPadding(),
@@ -1929,13 +2113,387 @@ private fun SyncInfoSheet(
                 }
             }
 
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            OutlinedButton(
+                onClick = {
+                    pendingExportTarget = activeUid to authSnapshot.sessionId
+                    val fileName = "yunle-todo-backup-${LocalDate.now()}.json"
+                    exportLauncher.launch(fileName)
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("导出当前分区 JSON 备份")
+            }
+            if (!backupFeedback.isNullOrBlank()) {
+                Text(
+                    text = backupFeedback!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (backupFeedback!!.startsWith("导出备份失败")) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "桌面小部件",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    text = "一键添加到手机桌面，随时查看与勾选待办",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            widgetPinFeedback = requestPinWidget(context, MyDayWidgetReceiver::class.java)
+                        },
+                        label = { Text("我的一天") },
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            widgetPinFeedback = requestPinWidget(context, TodoListWidgetReceiver::class.java)
+                        },
+                        label = { Text("待办清单") },
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            widgetPinFeedback = requestPinWidget(context, QuickAddWidgetReceiver::class.java)
+                        },
+                        label = { Text("快速添加") },
+                    )
+                }
+                if (!widgetPinFeedback.isNullOrBlank()) {
+                    Text(
+                        text = widgetPinFeedback!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "提醒与后台权限",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                val notifText = if (hasNotificationPermission) "通知权限：已开启" else "通知权限：未开启"
+                Text(
+                    text = notifText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (hasNotificationPermission) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                )
+                Text(
+                    text = "为保证定时提醒准时送达，建议开启通知权限，并在系统应用管理中将省电策略设为无限制 / 允许自启动。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(onClick = { openNotificationSettings(context) }) {
+                        Text("通知设置")
+                    }
+                    OutlinedButton(onClick = { openAppDetailsSettings(context) }) {
+                        Text("省电与自启动")
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://todo.yunle.fun")))
+                        }
+                    },
+                ) {
+                    Text("微软 To Do 导入（网页版）")
+                }
+                if (authSnapshot.status == AuthStatus.AUTHENTICATED) {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.AUTH_ORIGIN)))
+                            }
+                        },
+                    ) {
+                        Text("账号管理与注销")
+                    }
+                }
+                TextButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.yunle.fun/privacy")))
+                        }
+                    },
+                ) {
+                    Text("隐私政策")
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
+                Text(
+                    text = "云待办 v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
                 TextButton(onClick = onDismiss) {
                     Text("关闭")
                 }
+            }
+        }
+    }
+}
+
+private fun checkNotificationPermission(context: Context): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
+    return ContextCompat.checkSelfPermission(
+        context,
+        Manifest.permission.POST_NOTIFICATIONS,
+    ) == PackageManager.PERMISSION_GRANTED
+}
+
+private fun requestPinWidget(context: Context, providerClass: Class<*>): String {
+    val manager = AppWidgetManager.getInstance(context)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager.isRequestPinAppWidgetSupported) {
+        val launched = runCatching {
+            manager.requestPinAppWidget(ComponentName(context, providerClass), null, null)
+        }.getOrDefault(false)
+        if (launched) {
+            return "已发起添加到桌面请求，请在系统弹窗中确认"
+        }
+    }
+    return "当前桌面不支持一键固定，请在桌面双指捏合 → 添加小部件 → 搜索「云待办」（或在「安卓小部件」中查找）"
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    runCatching {
+        context.startActivity(
+            Intent(
+                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                Uri.fromParts("package", context.packageName, null),
+            ),
+        )
+    }
+}
+
+private fun openNotificationSettings(context: Context) {
+    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+            putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        }
+    } else {
+        Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", context.packageName, null),
+        )
+    }
+    runCatching {
+        context.startActivity(intent)
+    }.onFailure {
+        openAppDetailsSettings(context)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MyDaySuggestionsSheet(
+    tasks: List<TodoTaskItem>,
+    lists: List<TodoListItem>,
+    today: LocalDate,
+    onDismiss: () -> Unit,
+    onAddToMyDay: (TodoTaskItem) -> Unit,
+) {
+    val listTitles = remember(lists) { lists.associate { it.id to it.value.title } }
+    val candidates = remember(tasks, today) {
+        tasks.filter { !it.value.isCompleted && !it.value.isTodayOrMyDay(today) }
+    }
+    val importantSuggestions = remember(candidates) {
+        candidates.filter { it.value.isImportant }
+    }
+    val upcomingSuggestions = remember(candidates) {
+        candidates.filter { !it.value.isImportant && it.value.dueDateKey != null }
+            .sortedBy { it.value.dueDateKey ?: "9999-99-99" }
+    }
+    val otherSuggestions = remember(candidates) {
+        candidates.filter { !it.value.isImportant && it.value.dueDateKey == null }.take(15)
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "今日建议",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                )
+                TextButton(onClick = onDismiss) {
+                    Text("完成")
+                }
+            }
+
+            if (candidates.isEmpty()) {
+                Text(
+                    text = "其余未完成的待办都已经在你的「我的一天」或今日到期清单中。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 16.dp),
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(360.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (importantSuggestions.isNotEmpty()) {
+                        item(key = "header_important") {
+                            Text(
+                                text = "重要待办",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        items(importantSuggestions, key = { "imp_${it.id}" }) { task ->
+                            SuggestionRowCard(
+                                task = task,
+                                listTitle = task.value.listId?.let { listTitles[it] },
+                                today = today,
+                                onAdd = { onAddToMyDay(task) },
+                            )
+                        }
+                    }
+                    if (upcomingSuggestions.isNotEmpty()) {
+                        item(key = "header_upcoming") {
+                            Text(
+                                text = "即将到期",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        items(upcomingSuggestions, key = { "upc_${it.id}" }) { task ->
+                            SuggestionRowCard(
+                                task = task,
+                                listTitle = task.value.listId?.let { listTitles[it] },
+                                today = today,
+                                onAdd = { onAddToMyDay(task) },
+                            )
+                        }
+                    }
+                    if (otherSuggestions.isNotEmpty()) {
+                        item(key = "header_other") {
+                            Text(
+                                text = "最近添加",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        items(otherSuggestions, key = { "oth_${it.id}" }) { task ->
+                            SuggestionRowCard(
+                                task = task,
+                                listTitle = task.value.listId?.let { listTitles[it] },
+                                today = today,
+                                onAdd = { onAddToMyDay(task) },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SuggestionRowCard(
+    task: TodoTaskItem,
+    listTitle: String?,
+    today: LocalDate,
+    onAdd: () -> Unit,
+) {
+    val dueDisplay = remember(task.value.dueDateKey, today) {
+        TodoDateUtils.formatDueDisplay(task.value.dueDateKey, today)
+    }
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = task.value.title,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val meta = listOfNotNull(dueDisplay?.label, listTitle).joinToString(" · ")
+                if (meta.isNotEmpty()) {
+                    Text(
+                        text = meta,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            IconButton(onClick = onAdd) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_add),
+                    contentDescription = "加入我的一天",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp),
+                )
             }
         }
     }
@@ -1969,36 +2527,7 @@ internal fun AccountAvatar(
             return@LaunchedEffect
         }
         val loaded = withContext(Dispatchers.IO) {
-            runCatching {
-                val parsed = URL(avatarUrl)
-                if (!parsed.protocol.equals("https", ignoreCase = true)) return@runCatching null
-                val conn = (parsed.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    instanceFollowRedirects = false
-                    connectTimeout = 8_000
-                    readTimeout = 8_000
-                }
-                try {
-                    if (conn.responseCode !in 200..299) return@runCatching null
-                    val maxBytes = 2 * 1024 * 1024
-                    val out = ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    conn.inputStream.use { input ->
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            total += read
-                            if (total > maxBytes) return@runCatching null
-                            out.write(buf, 0, read)
-                        }
-                    }
-                    val bytes = out.toByteArray()
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                } finally {
-                    conn.disconnect()
-                }
-            }.getOrNull()
+            fetchAndDecodeAvatar(avatarUrl)
         }
         if (loaded != null) {
             AvatarBitmapCache.cache.put(avatarUrl, loaded)
@@ -2044,3 +2573,85 @@ internal fun AccountAvatar(
         }
     }
 }
+
+private fun isLoopbackHost(host: String): Boolean {
+    val lower = host.lowercase()
+    return lower == "localhost" ||
+        lower == "127.0.0.1" ||
+        lower == "::1" ||
+        lower == "[::1]" ||
+        lower.endsWith(".localhost")
+}
+
+private fun isValidAvatarUrl(url: URL): Boolean {
+    if (!url.userInfo.isNullOrEmpty()) return false
+    val scheme = url.protocol?.lowercase() ?: return false
+    val host = url.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+    if (scheme == "https") return true
+    if (scheme == "http") {
+        val authHost = runCatching { URL(TodoConfig.AUTH_ORIGIN).host }.getOrNull() ?: return false
+        return isLoopbackHost(authHost) && isLoopbackHost(host)
+    }
+    return false
+}
+
+private fun fetchAndDecodeAvatar(rawUrl: String): ImageBitmap? = runCatching {
+    var currentUrl = URL(rawUrl)
+    if (!isValidAvatarUrl(currentUrl)) return@runCatching null
+    val redirectCodes = setOf(301, 302, 303, 307, 308)
+    for (hop in 0..3) {
+        val conn = (currentUrl.openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            instanceFollowRedirects = false
+            connectTimeout = 8_000
+            readTimeout = 8_000
+        }
+        try {
+            val code = conn.responseCode
+            if (code in redirectCodes) {
+                if (hop == 3) return@runCatching null
+                val location = conn.getHeaderField("Location")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@runCatching null
+                val nextUrl = URL(currentUrl, location)
+                if (!isValidAvatarUrl(nextUrl)) return@runCatching null
+                currentUrl = nextUrl
+                continue
+            }
+            if (code !in 200..299) return@runCatching null
+            val maxBytes = 2 * 1024 * 1024
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var total = 0
+            conn.inputStream.use { input ->
+                while (true) {
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    total += read
+                    if (total > maxBytes) return@runCatching null
+                    out.write(buf, 0, read)
+                }
+            }
+            val bytes = out.toByteArray()
+            val boundsOptions = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOptions)
+            val width = boundsOptions.outWidth
+            val height = boundsOptions.outHeight
+            if (width <= 0 || height <= 0) return@runCatching null
+            var inSampleSize = 1
+            val halfHeight = height / 2
+            val halfWidth = width / 2
+            while (halfHeight / inSampleSize >= 128 && halfWidth / inSampleSize >= 128) {
+                inSampleSize *= 2
+            }
+            val decodeOptions = BitmapFactory.Options().apply {
+                this.inSampleSize = inSampleSize
+            }
+            return@runCatching BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOptions)?.asImageBitmap()
+        } finally {
+            conn.disconnect()
+        }
+    }
+    null
+}.getOrNull()

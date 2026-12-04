@@ -103,6 +103,28 @@ final class TodoAppContainer {
         notificationScheduler.onOpenTask = { [weak self] taskId in
             self?.pendingDeepLinkTaskId = taskId
         }
+        notificationScheduler.onCompleteTask = { [weak self] taskId, uid in
+            guard let self else { return }
+            if let uid, uid != self.repository.activeUid {
+                return
+            }
+            _ = self.repository.setTaskStatus(taskId: taskId, status: .completed)
+            await self.reconcileLocalRemindersAsync()
+        }
+        notificationScheduler.onSnoozeTask = { [weak self] taskId, uid in
+            guard let self else { return }
+            if let uid, uid != self.repository.activeUid {
+                return
+            }
+            let snoozeDate = Date().addingTimeInterval(15 * 60)
+            let reminder = TodoDateUtils.encodeLocalReminderDateTime(snoozeDate)
+            _ = self.repository.updateTask(
+                taskId: taskId,
+                reminderDateTime: .set(reminder),
+                isReminderOn: .set(true)
+            )
+            await self.reconcileLocalRemindersAsync()
+        }
         notificationScheduler.configure()
 
         applyAuthSnapshotToRepository(authManager.snapshot)
@@ -299,12 +321,16 @@ final class TodoAppContainer {
     func syncNow() async {
         guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
         syncTask?.cancel()
-        await authManager.refreshProfileIfNeeded()
+        Task { [authManager] in
+            await authManager.refreshProfileIfNeeded()
+        }
         _ = await repository.syncNow()
     }
 
     func startLogin(switchAccount: Bool = false) async {
         authManager.clearError()
+        authManager.setBusy(true)
+        defer { authManager.setBusy(false) }
         guard let url = authManager.beginAuthUrl(switchAccount: switchAccount) else { return }
         do {
             let callbackURL = try await webAuthPresenter.authenticate(
@@ -312,11 +338,18 @@ final class TodoAppContainer {
                 callbackScheme: TodoConfig.callbackScheme,
                 ephemeral: switchAccount
             )
-            await authManager.completeCallback(url: callbackURL)
+            let outcome = await authManager.completeCallback(url: callbackURL)
+            if case .failure(let error) = outcome,
+               !(error is SessionSwitchedError),
+               authManager.snapshot.errorMessage == nil
+            {
+                let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                authManager.setAuthError(msg)
+            }
         } catch let authError as ASWebAuthenticationSessionError where authError.code == .canceledLogin {
             // User dismissed system login sheet
         } catch {
-            // Unexpected WebAuth failure
+            authManager.setAuthError(error.localizedDescription)
         }
     }
 
@@ -324,6 +357,7 @@ final class TodoAppContainer {
         guard authManager.signOut() else { return }
         syncTask?.cancel()
         notificationScheduler.invalidatePendingPasses()
+        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: TodoConfig.backgroundSyncTaskIdentifier)
         repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
     }
 
@@ -420,6 +454,8 @@ final class TodoAppContainer {
                 refreshTask.setTaskCompleted(success: false)
                 return
             }
+            self.scheduleBackgroundSync()
+            let expirationFlag = BackgroundExpirationFlag()
             let bgWork = Task { @MainActor in
                 guard self.storageUnavailableError == nil,
                       self.authSnapshot.status == .authenticated
@@ -430,12 +466,16 @@ final class TodoAppContainer {
                 return (try? result.get()) != nil
             }
             refreshTask.expirationHandler = {
+                expirationFlag.markExpired()
                 bgWork.cancel()
             }
             Task { @MainActor in
                 let ok = await bgWork.value
+                guard !expirationFlag.isExpired else {
+                    refreshTask.setTaskCompleted(success: false)
+                    return
+                }
                 await self.reconcileLocalRemindersAsync()
-                self.scheduleBackgroundSync()
                 refreshTask.setTaskCompleted(success: ok)
             }
         }
@@ -446,6 +486,23 @@ final class TodoAppContainer {
         let request = BGAppRefreshTaskRequest(identifier: TodoConfig.backgroundSyncTaskIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
         try? BGTaskScheduler.shared.submit(request)
+    }
+}
+
+private final class BackgroundExpirationFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var expired = false
+
+    func markExpired() {
+        lock.lock()
+        expired = true
+        lock.unlock()
+    }
+
+    var isExpired: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return expired
     }
 }
 

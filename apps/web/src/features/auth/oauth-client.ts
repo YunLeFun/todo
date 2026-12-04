@@ -119,7 +119,7 @@ function isLoopbackOrigin(rawUrl: string): boolean {
   }
 }
 
-function sanitizeAvatarUrl(raw: unknown, authOrigin: string): string | undefined {
+export function sanitizeAvatarUrl(raw: unknown, authOrigin: string): string | undefined {
   if (typeof raw !== 'string')
     return undefined
   const trimmed = raw.trim()
@@ -150,22 +150,30 @@ export async function fetchUserInfo(
   fetchImpl: typeof fetch = fetch,
   now: () => number = () => Date.now(),
 ): Promise<UserInfoResult> {
-  const response = await fetchImpl(`${config.authOrigin}/api/auth/oauth2/userinfo`, {
-    method: 'GET',
-    credentials: 'omit',
-    redirect: 'error',
-    cache: 'no-store',
-    signal: AbortSignal.timeout(5_000),
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      Accept: 'application/json',
-    },
-  })
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 5_000)
+  let raw: Record<string, unknown>
+  try {
+    const response = await fetchImpl(`${config.authOrigin}/api/auth/oauth2/userinfo`, {
+      method: 'GET',
+      credentials: 'omit',
+      redirect: 'error',
+      cache: 'no-store',
+      signal: controller.signal,
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json',
+      },
+    })
 
-  if (!response.ok)
-    throw new OAuthTokenError(response.status, 'userinfo_failed', `HTTP ${response.status}`)
+    if (!response.ok)
+      throw new OAuthTokenError(response.status, 'userinfo_failed', `HTTP ${response.status}`)
 
-  const raw = (await response.json()) as Record<string, unknown>
+    raw = (await response.json()) as Record<string, unknown>
+  }
+  finally {
+    clearTimeout(timer)
+  }
   const sub = typeof raw?.sub === 'string'
     ? raw.sub.trim()
     : ''

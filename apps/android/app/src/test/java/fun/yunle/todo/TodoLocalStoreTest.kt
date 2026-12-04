@@ -279,4 +279,83 @@ class TodoLocalStoreTest {
         val ordered = store.listMutations("u-retry")
         assertEquals(listOf("m-list", "m-task"), ordered.map { it.mutationId })
     }
+
+    @Test
+    fun upgradeFromV3AddsDependsOnMutationIdAndCascadesCancellation() {
+        val context = RuntimeEnvironment.getApplication()
+        val dbFile = context.getDatabasePath("yunle_todo.db")
+        dbFile.parentFile?.mkdirs()
+
+        android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null).use { v3 ->
+            v3.execSQL(
+                """
+                CREATE TABLE todo_records (
+                    uid TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, version INTEGER NOT NULL,
+                    value_json TEXT, updated_at TEXT NOT NULL, deleted_at TEXT, PRIMARY KEY (uid, id)
+                )
+                """.trimIndent(),
+            )
+            v3.execSQL(
+                """
+                CREATE TABLE queued_mutations (
+                    uid TEXT NOT NULL, mutation_id TEXT PRIMARY KEY, id TEXT NOT NULL, kind TEXT NOT NULL,
+                    version INTEGER NOT NULL, value_json TEXT, created_at INTEGER NOT NULL,
+                    seq INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT, remove_group INTEGER NOT NULL DEFAULT 0
+                )
+                """.trimIndent(),
+            )
+            v3.execSQL("CREATE INDEX idx_mutations_uid_seq ON queued_mutations(uid, seq, created_at)")
+            v3.execSQL("CREATE TABLE partition_meta (uid TEXT PRIMARY KEY, cursor TEXT NOT NULL DEFAULT '0', last_synced_at INTEGER)")
+            v3.version = 3
+        }
+
+        val store = SqliteTodoLocalStore(context)
+        val uid = "u-dep"
+        store.putMutation(
+            QueuedMutation(
+                uid = uid,
+                mutationId = "mut-parent",
+                id = "t-parent",
+                kind = TodoRecordKind.TASK,
+                version = 1,
+                valueJson = TodoJson.buildNewTaskJson("父任务"),
+                createdAt = 100L,
+            ),
+        )
+        store.putMutation(
+            QueuedMutation(
+                uid = uid,
+                mutationId = "mut-child",
+                id = "t-child",
+                kind = TodoRecordKind.TASK,
+                version = 0,
+                valueJson = TodoJson.buildNewTaskJson("下一期"),
+                createdAt = 101L,
+                dependsOnMutationId = "mut-parent",
+            ),
+        )
+        store.putRecords(
+            uid,
+            listOf(
+                TodoRecord("t-child", TodoRecordKind.TASK, 0, TodoJson.buildNewTaskJson("下一期"), "2026-12-04T09:00:00Z"),
+            ),
+        )
+        // Follow-up offline edit to the optimistic child does not carry dependsOnMutationId itself.
+        store.putMutation(
+            QueuedMutation(
+                uid = uid,
+                mutationId = "mut-child-edit",
+                id = "t-child",
+                kind = TodoRecordKind.TASK,
+                version = 0,
+                valueJson = TodoJson.buildNewTaskJson("下一期（已修改标题）"),
+                createdAt = 102L,
+            ),
+        )
+
+        store.resolveDroppedMutation(uid = uid, mutationId = "mut-parent", cancelDependents = true)
+        assertTrue(store.listMutations(uid).isEmpty())
+        assertNull(store.getRecord(uid, "t-child"))
+    }
 }

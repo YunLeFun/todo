@@ -329,6 +329,124 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         clock.set(1_000_000 + 16 * 60 * 1000)
         await manager.refreshProfileIfNeeded()
         XCTAssertEqual(manager.snapshot.avatarUrl, "https://api.yunle.fun/v1/avatars/safe.webp")
+
+        // Clock rollback (profileUpdatedAt in the future) must still refresh profile.
+        await nextPicture.set("https://api.yunle.fun/v1/avatars/rollback.webp")
+        clock.set(500_000)
+        await manager.refreshProfileIfNeeded()
+        XCTAssertEqual(manager.snapshot.avatarUrl, "https://api.yunle.fun/v1/avatars/rollback.webp")
+    }
+
+    func testRefreshProfileHandlesClockRollbackServerClearAndNonReauthFailure() async throws {
+        let clock = ClockBox(10_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-p",
+                sessionId: "sess-p",
+                refreshToken: "ref-p",
+                updatedAt: 500,
+                displayName: "原昵称",
+                avatarUrl: "https://api.yunle.fun/v1/avatars/orig.webp",
+                profileUpdatedAt: 9_990_000
+            )
+        )
+
+        let mode = PictureBox("null-clear")
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            let currentMode = await mode.get()
+            if url.path.hasSuffix("/oauth2/token") {
+                if currentMode == "token-401" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":"invalid_grant","error_description":"revoked"}"#.utf8), resp)
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"acc-p","refresh_token":"ref-p2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                switch currentMode {
+                case "malformed-pic":
+                    return (Data(#"{"sub":"uid-p","name":"新昵称","picture":"javascript:alert(1)"}"#.utf8), resp)
+                case "null-clear":
+                    return (Data(#"{"sub":"uid-p","name":"原昵称","picture":null}"#.utf8), resp)
+                default:
+                    return (Data(#"{"sub":"uid-p","name":"恢复昵称","picture":"https://api.yunle.fun/v1/avatars/next.webp"}"#.utf8), resp)
+                }
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+
+        // First force a valid avatar, then receive malformed picture -> preserves valid avatar.
+        await mode.set("restore")
+        await manager.refreshProfileIfNeeded(force: true)
+        XCTAssertEqual(manager.snapshot.avatarUrl, "https://api.yunle.fun/v1/avatars/next.webp")
+
+        await mode.set("malformed-pic")
+        await manager.refreshProfileIfNeeded(force: true)
+        XCTAssertEqual(manager.snapshot.displayName, "新昵称")
+        XCTAssertEqual(manager.snapshot.avatarUrl, "https://api.yunle.fun/v1/avatars/next.webp")
+
+        // Server explicitly clearing picture (picture: null) clears cached avatarUrl.
+        await mode.set("null-clear")
+        await manager.refreshProfileIfNeeded(force: true)
+        XCTAssertNil(manager.snapshot.avatarUrl)
+
+        // Opportunistic refresh token failure must NOT mark session as reauthRequired.
+        let storage2 = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage2.writeSession(
+            PersistedAuthSession(uid: "uid-p", sessionId: "sess-2", refreshToken: "ref-bad", updatedAt: 100)
+        )
+        let manager2 = TodoAuthManager(storage: storage2, oauthClient: oauthClient, nowMs: { clock.get() })
+        await mode.set("token-401")
+        await manager2.refreshProfileIfNeeded(force: true)
+        XCTAssertEqual(manager2.snapshot.status, .authenticated)
+    }
+
+    func testSharedInFlightRefreshAppliesReauthPolicyPerWaiter() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(uid: "uid-shared", sessionId: "sess-1", refreshToken: "ref-bad", updatedAt: 100)
+        )
+        let tokenStarted = TestSignal()
+        let allowTokenRespond = TestSignal()
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                await tokenStarted.signal()
+                await allowTokenRespond.wait()
+                let resp = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"error":"invalid_grant","error_description":"revoked"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+
+        // First waiter is opportunistic profile refresh (allowReauthOnFailure = false).
+        let profileTask = Task {
+            try? await manager.getAccessToken(allowReauthOnFailure: false)
+        }
+        await tokenStarted.wait()
+
+        // Second waiter is foreground sync (allowReauthOnFailure = true) joining the same inFlightRefresh.
+        let syncTask = Task {
+            try await manager.getAccessToken(allowReauthOnFailure: true)
+        }
+        await allowTokenRespond.signal()
+
+        _ = await profileTask.value
+        do {
+            _ = try await syncTask.value
+            XCTFail("Expected ReauthRequiredError for foreground waiter")
+        } catch is ReauthRequiredError {
+            // Expected
+        }
+        XCTAssertEqual(manager.snapshot.status, .reauthRequired)
     }
 }
 

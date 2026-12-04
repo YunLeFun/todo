@@ -1,5 +1,6 @@
 package `fun`.yunle.todo
 
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -52,9 +53,17 @@ import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.ui.theme.TodoTheme
 
+data class QuickAddDefaults(
+    val inMyDay: Boolean = true,
+    val dueToday: Boolean = true,
+    val important: Boolean = false,
+    val listId: String? = null,
+)
+
 class QuickAddActivity : ComponentActivity() {
     private var incomingTitle by mutableStateOf("")
     private var incomingNote by mutableStateOf("")
+    private var incomingDefaults by mutableStateOf(QuickAddDefaults())
     private var incomingRevision by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -67,6 +76,7 @@ class QuickAddActivity : ComponentActivity() {
             val (title, note) = extractSharedText(intent)
             incomingTitle = title
             incomingNote = note
+            incomingDefaults = resolveDefaultsForFilterKey(intent?.getStringExtra(EXTRA_DEFAULT_FILTER_KEY))
         }
 
         setContent {
@@ -75,6 +85,7 @@ class QuickAddActivity : ComponentActivity() {
                     repository = repository,
                     initialTitle = incomingTitle,
                     initialNote = incomingNote,
+                    initialDefaults = incomingDefaults,
                     incomingRevision = incomingRevision,
                     onDismiss = { finish() },
                 )
@@ -92,6 +103,7 @@ class QuickAddActivity : ComponentActivity() {
         val (title, note) = extractSharedText(intent)
         incomingTitle = title
         incomingNote = note
+        incomingDefaults = resolveDefaultsForFilterKey(intent?.getStringExtra(EXTRA_DEFAULT_FILTER_KEY))
         incomingRevision += 1
     }
 
@@ -120,6 +132,39 @@ class QuickAddActivity : ComponentActivity() {
         val shortTitle = trimmed.substring(0, endOffset).trimEnd()
         val combinedNote = if (existingNote.isBlank()) trimmed else "$trimmed\n\n$existingNote"
         return shortTitle to combinedNote
+    }
+
+    companion object {
+        const val EXTRA_DEFAULT_FILTER_KEY = "extra_default_filter_key"
+
+        fun resolveDefaultsForFilterKey(filterKey: String?): QuickAddDefaults = when {
+            filterKey.isNullOrBlank() || filterKey == "today" ->
+                QuickAddDefaults(inMyDay = true, dueToday = true, important = false, listId = null)
+            filterKey == "planned" ->
+                QuickAddDefaults(inMyDay = false, dueToday = true, important = false, listId = null)
+            filterKey == "important" ->
+                QuickAddDefaults(inMyDay = false, dueToday = false, important = true, listId = null)
+            filterKey == "inbox" || filterKey == "all" ->
+                QuickAddDefaults(inMyDay = false, dueToday = false, important = false, listId = null)
+            filterKey.startsWith("list:") -> {
+                val id = filterKey.removePrefix("list:").trim()
+                QuickAddDefaults(inMyDay = false, dueToday = false, important = false, listId = id.ifEmpty { null })
+            }
+            else -> QuickAddDefaults()
+        }
+
+        fun createIntent(
+            context: Context,
+            filterKey: String? = null,
+            actionTag: String? = null,
+        ): Intent = Intent(context, QuickAddActivity::class.java).apply {
+            if (!actionTag.isNullOrBlank()) {
+                action = "fun.yunle.todo.action.QUICK_ADD.$actionTag"
+            }
+            if (!filterKey.isNullOrBlank()) {
+                putExtra(EXTRA_DEFAULT_FILTER_KEY, filterKey)
+            }
+        }
     }
 }
 
@@ -150,6 +195,7 @@ private fun QuickAddOverlay(
     repository: TodoRepository,
     initialTitle: String,
     initialNote: String,
+    initialDefaults: QuickAddDefaults,
     incomingRevision: Int,
     onDismiss: () -> Unit,
 ) {
@@ -160,9 +206,10 @@ private fun QuickAddOverlay(
     }
     var title by remember(draftKey) { mutableStateOf(restored.first) }
     var note by remember(draftKey) { mutableStateOf(restored.second) }
-    var dueToday by rememberSaveable(incomingRevision) { mutableStateOf(true) }
-    var important by rememberSaveable(incomingRevision) { mutableStateOf(false) }
-    var selectedListId by rememberSaveable(incomingRevision) { mutableStateOf<String?>(null) }
+    var inMyDay by rememberSaveable(incomingRevision) { mutableStateOf(initialDefaults.inMyDay) }
+    var dueToday by rememberSaveable(incomingRevision) { mutableStateOf(initialDefaults.dueToday) }
+    var important by rememberSaveable(incomingRevision) { mutableStateOf(initialDefaults.important) }
+    var selectedListId by rememberSaveable(incomingRevision) { mutableStateOf(initialDefaults.listId) }
     var saveError by remember(incomingRevision) { mutableStateOf<String?>(null) }
     val focusRequester = remember { FocusRequester() }
 
@@ -173,12 +220,15 @@ private fun QuickAddOverlay(
     val trimmedTitle = title.trim()
     val titleLength = trimmedTitle.codePointCount(0, trimmedTitle.length)
     val titleTooLong = titleLength > TodoRepository.MAX_TITLE_LENGTH
-    val dueDateKey = if (dueToday) TodoDateUtils.todayKey() else null
-    val recordTooLarge = remember(trimmedTitle, note, selectedListId, important, dueDateKey) {
+    val todayKey = TodoDateUtils.todayKey()
+    val dueDateKey = if (dueToday) todayKey else null
+    val myDayDate = if (inMyDay) todayKey else null
+    val effectiveListId = selectedListId?.takeIf { id -> snapshot.lists.any { it.id == id } }
+    val recordTooLarge = remember(trimmedTitle, note, effectiveListId, important, dueDateKey) {
         TodoRepository.exceedsRecordSizeLimit(
             title = trimmedTitle,
             noteText = note.takeIf { it.isNotBlank() },
-            listId = selectedListId,
+            listId = effectiveListId,
             important = important,
             dueDateKey = dueDateKey,
         )
@@ -201,9 +251,10 @@ private fun QuickAddOverlay(
         }
         val created = repository.createTask(
             title = trimmedTitle,
-            listId = selectedListId,
+            listId = effectiveListId,
             important = important,
             dueDateKey = dueDateKey,
+            myDayDate = myDayDate,
             noteText = note.takeIf { it.isNotBlank() },
         )
         if (created == null) {
@@ -311,12 +362,14 @@ private fun QuickAddOverlay(
 
                 QuickAddChipsRow(
                     lists = snapshot.lists,
+                    inMyDay = inMyDay,
                     dueToday = dueToday,
                     important = important,
-                    selectedListId = selectedListId,
+                    selectedListId = effectiveListId,
+                    onToggleMyDay = { inMyDay = !inMyDay },
                     onToggleToday = { dueToday = !dueToday },
                     onToggleImportant = { important = !important },
-                    onSelectList = { id -> selectedListId = if (selectedListId == id) null else id },
+                    onSelectList = { id -> selectedListId = if (effectiveListId == id) null else id },
                 )
 
                 Row(
@@ -338,9 +391,11 @@ private fun QuickAddOverlay(
 @Composable
 private fun QuickAddChipsRow(
     lists: List<TodoListItem>,
+    inMyDay: Boolean,
     dueToday: Boolean,
     important: Boolean,
     selectedListId: String?,
+    onToggleMyDay: () -> Unit,
     onToggleToday: () -> Unit,
     onToggleImportant: () -> Unit,
     onSelectList: (String) -> Unit,
@@ -352,9 +407,14 @@ private fun QuickAddChipsRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         FilterChip(
+            selected = inMyDay,
+            onClick = onToggleMyDay,
+            label = { Text("我的一天") },
+        )
+        FilterChip(
             selected = dueToday,
             onClick = onToggleToday,
-            label = { Text("今天") },
+            label = { Text("今天截止") },
         )
         FilterChip(
             selected = important,

@@ -32,6 +32,8 @@ data class AuthUserInfo(
     val sub: String,
     val displayName: String?,
     val avatarUrl: String?,
+    val hasProfileClaims: Boolean = true,
+    val pictureRejected: Boolean = false,
 )
 
 data class PendingAuthFlow(

@@ -12,6 +12,7 @@ import {
 
 interface Props {
   listTitle: string
+  taskCount?: number
 }
 
 defineProps<Props>()
@@ -34,7 +35,9 @@ const open = defineModel<boolean>('open', { required: true })
           删除清单「{{ listTitle }}」？
         </AlertDialogTitle>
         <AlertDialogDescription class="text-sm text-fg-muted mt-1.5">
-          删除操作会同步到云端（要求清单下暂无未删除的待办）。
+          {{ (taskCount ?? 0) > 0
+            ? `该清单下还有 ${taskCount} 条待办（含已完成），删除清单后这些待办将移至「收集箱」并同步到云端。`
+            : '删除操作会同步到云端，确认后无法恢复该清单。' }}
         </AlertDialogDescription>
         <div class="mt-5 flex gap-2 justify-end">
           <AlertDialogCancel as-child>

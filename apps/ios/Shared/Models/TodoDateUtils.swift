@@ -280,6 +280,22 @@ nonisolated enum TodoDateUtils {
         return "\(dayLabel) \(timeStr)"
     }
 
+    static func nextEveningReminderPreset(
+        now: Date = Date(),
+        calendar: Calendar? = nil
+    ) -> (label: String, date: Date) {
+        let cal = ensureGregorian(calendar)
+        let hour = cal.component(.hour, from: now)
+        let daysOffset = hour >= 20 ? 1 : 0
+        let label = hour >= 20 ? "明晚 20:00" : "今晚 20:00"
+        let base = cal.date(byAdding: .day, value: daysOffset, to: startOfLocalDay(for: now, calendar: cal)) ?? now
+        var comps = cal.dateComponents([.year, .month, .day], from: base)
+        comps.hour = 20
+        comps.minute = 0
+        comps.second = 0
+        return (label, cal.date(from: comps) ?? now)
+    }
+
     static func iso8601NowString(from date: Date = Date()) -> String {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]

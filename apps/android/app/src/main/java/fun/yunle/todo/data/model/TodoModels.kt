@@ -1,6 +1,8 @@
 package `fun`.yunle.todo.data.model
 
+import `fun`.yunle.todo.data.TodoDateUtils
 import java.net.URI
+import java.time.LocalDate
 
 enum class TodoStatus(val wireValue: String) {
     NOT_STARTED("notStarted"),
@@ -34,6 +36,81 @@ enum class TodoRecordKind(val wireValue: String) {
     companion object {
         fun fromWire(value: String): TodoRecordKind = entries.firstOrNull { it.wireValue == value }
             ?: error("Unknown TodoRecordKind: $value")
+    }
+}
+
+enum class TodoRecurrencePreset(val key: String, val label: String) {
+    NONE("none", "不重复"),
+    DAILY("daily", "每天"),
+    WEEKDAYS("weekdays", "工作日"),
+    WEEKLY("weekly", "每周"),
+    MONTHLY("monthly", "每月"),
+    YEARLY("yearly", "每年"),
+}
+
+data class TodoRecurrencePattern(
+    val type: String,
+    val interval: Int,
+    val daysOfWeek: List<String> = emptyList(),
+    val dayOfMonth: Int? = null,
+    val month: Int? = null,
+    val index: String? = null,
+    val firstDayOfWeek: String? = null,
+)
+
+data class TodoRecurrenceRange(
+    val type: String,
+    val startDate: String? = null,
+    val endDate: String? = null,
+    val numberOfOccurrences: Int? = null,
+)
+
+data class TodoRecurrence(
+    val pattern: TodoRecurrencePattern,
+    val range: TodoRecurrenceRange? = null,
+    val rawJson: String,
+) {
+    val displayLabel: String
+        get() {
+            val interval = maxOf(1, pattern.interval)
+            val normalizedDays = pattern.daysOfWeek.map { it.lowercase() }.toSet()
+            return when (pattern.type.lowercase()) {
+                "daily" -> if (interval == 1) "每天" else "每 $interval 天"
+                "weekly" -> {
+                    if (interval == 1 && normalizedDays == WEEKDAYS_SET) {
+                        "工作日"
+                    } else if (interval == 1) {
+                        "每周"
+                    } else {
+                        "每 $interval 周"
+                    }
+                }
+                "absolutemonthly", "relativemonthly" -> if (interval == 1) "每月" else "每 $interval 个月"
+                "absoluteyearly", "relativeyearly" -> if (interval == 1) "每年" else "每 $interval 年"
+                else -> "重复"
+            }
+        }
+
+    val preset: TodoRecurrencePreset
+        get() {
+            val interval = maxOf(1, pattern.interval)
+            if (interval != 1) return TodoRecurrencePreset.NONE
+            val normalizedDays = pattern.daysOfWeek.map { it.lowercase() }.toSet()
+            return when (pattern.type.lowercase()) {
+                "daily" -> TodoRecurrencePreset.DAILY
+                "weekly" -> if (normalizedDays == WEEKDAYS_SET) {
+                    TodoRecurrencePreset.WEEKDAYS
+                } else {
+                    TodoRecurrencePreset.WEEKLY
+                }
+                "absolutemonthly", "relativemonthly" -> TodoRecurrencePreset.MONTHLY
+                "absoluteyearly", "relativeyearly" -> TodoRecurrencePreset.YEARLY
+                else -> TodoRecurrencePreset.NONE
+            }
+        }
+
+    companion object {
+        private val WEEKDAYS_SET = setOf("monday", "tuesday", "wednesday", "thursday", "friday")
     }
 }
 
@@ -91,6 +168,10 @@ data class TodoTaskValue(
     val body: TodoBody? = null,
     val dueDateTime: TodoDateTime? = null,
     val completedDateTime: TodoDateTime? = null,
+    val reminderDateTime: TodoDateTime? = null,
+    val isReminderOn: Boolean = false,
+    val recurrence: TodoRecurrence? = null,
+    val myDayDate: String? = null,
     val checklistItems: List<TodoChecklistItem> = emptyList(),
     val linkedResources: List<TodoLinkedResource> = emptyList(),
     val rawJson: String,
@@ -107,6 +188,12 @@ data class TodoTaskValue(
      */
     val dueDateKey: String?
         get() = dueDateTime?.dateTime?.take(10)?.takeIf { it.length == 10 && it[4] == '-' && it[7] == '-' }
+
+    fun isInMyDay(today: LocalDate = LocalDate.now()): Boolean =
+        myDayDate == TodoDateUtils.todayKey(today)
+
+    fun isTodayOrMyDay(today: LocalDate = LocalDate.now()): Boolean =
+        isInMyDay(today) || TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today)
 }
 
 data class TodoRecord(
@@ -129,6 +216,7 @@ data class QueuedMutation(
     val attempts: Int = 0,
     val lastError: String? = null,
     val removeGroup: Boolean = false,
+    val dependsOnMutationId: String? = null,
 )
 
 data class PartitionMeta(

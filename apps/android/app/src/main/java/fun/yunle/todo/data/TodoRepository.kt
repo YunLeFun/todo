@@ -9,15 +9,18 @@ import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
 import `fun`.yunle.todo.data.model.TodoChecklistItem
+import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoImportance
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
+import `fun`.yunle.todo.data.model.TodoRecurrence
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.sync.SubjectMismatchException
+import `fun`.yunle.todo.data.sync.SyncRunFailure
 import `fun`.yunle.todo.data.sync.TodoApiException
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,6 +46,12 @@ data class SyncUiState(
     val isSyncing: Boolean = false,
     val lastError: String? = null,
     val notices: List<SyncNotice> = emptyList(),
+)
+
+data class TaskCompletionResult(
+    val updatedParent: TodoTaskItem,
+    val spawnedSuccessor: TodoTaskItem?,
+    val previousStatus: TodoStatus,
 )
 
 class TodoRepository(
@@ -133,6 +142,32 @@ class TodoRepository(
                 onDataChanged()
             }
             Result.success(result)
+        } catch (e: SyncRunFailure) {
+            val underlying = e.cause
+            when (underlying) {
+                is SessionSwitchedException -> Result.failure(underlying)
+                is ReauthRequiredException -> {
+                    onReauthRequired(underlying.message, uid, sessionId)
+                    updateSyncFailureIfActive(uid, sessionId, underlying.message, notices = e.notices)
+                    Result.failure(underlying)
+                }
+                is SubjectMismatchException -> {
+                    onReauthRequired(underlying.message, uid, sessionId)
+                    updateSyncFailureIfActive(uid, sessionId, underlying.message, notices = e.notices)
+                    Result.failure(underlying)
+                }
+                is TodoApiException -> {
+                    if (underlying.status == 401) {
+                        onReauthRequired(underlying.message, uid, sessionId)
+                    }
+                    updateSyncFailureIfActive(uid, sessionId, underlying.message, notices = e.notices)
+                    Result.failure(underlying)
+                }
+                else -> {
+                    updateSyncFailureIfActive(uid, sessionId, underlying.message ?: "同步失败，请稍后重试", notices = e.notices)
+                    Result.failure(underlying)
+                }
+            }
         } catch (e: SessionSwitchedException) {
             Result.failure(e)
         } catch (e: ReauthRequiredException) {
@@ -155,7 +190,12 @@ class TodoRepository(
         }
     }
 
-    private fun updateSyncFailureIfActive(uid: String, sessionId: String?, errorMessage: String?) {
+    private fun updateSyncFailureIfActive(
+        uid: String,
+        sessionId: String?,
+        errorMessage: String?,
+        notices: List<SyncNotice>? = null,
+    ) {
         val stillActive = synchronized(lock) {
             if (activeUid == uid && activeSessionId == sessionId) {
                 _snapshot.value = buildSnapshot(uid)
@@ -168,8 +208,26 @@ class TodoRepository(
             _syncState.value = _syncState.value.copy(
                 isSyncing = false,
                 lastError = errorMessage,
+                notices = if (notices != null && notices.isNotEmpty()) notices else _syncState.value.notices,
             )
+            if (notices != null && notices.isNotEmpty()) {
+                onDataChanged()
+            }
         }
+    }
+
+    fun localGuestMigratableCount(): Int = synchronized(lock) {
+        val targetUid = activeUid
+        if (targetUid == TodoConfig.LOCAL_UID) return 0
+        val listCount = loadSnapshotLists(TodoConfig.LOCAL_UID).count { list ->
+            val destId = deterministicMigrationId(targetUid, list.id)
+            localStore.getRecord(targetUid, destId) == null
+        }
+        val taskCount = loadSnapshotTasks(TodoConfig.LOCAL_UID).count { task ->
+            val destId = deterministicMigrationId(targetUid, task.id)
+            localStore.getRecord(targetUid, destId) == null
+        }
+        listCount + taskCount
     }
 
     fun localGuestTaskCount(): Int = synchronized(lock) {
@@ -182,7 +240,7 @@ class TodoRepository(
     }
 
     fun migrateLocalTasksToActiveAccount(): Int {
-        val migratedCount = synchronized(lock) {
+        val (migratedTaskCount, didMigrateAny) = synchronized(lock) {
             val targetUid = activeUid
             if (targetUid == TodoConfig.LOCAL_UID) return 0
 
@@ -191,6 +249,7 @@ class TodoRepository(
             if (localLists.isEmpty() && localTasks.isEmpty()) return 0
 
             val liveListIdMap = mutableMapOf<String, String>()
+            var migratedLists = 0
             for (list in localLists) {
                 val destListId = deterministicMigrationId(targetUid, list.id)
                 val existing = localStore.getRecord(targetUid, destListId)
@@ -206,6 +265,7 @@ class TodoRepository(
                             mutationIdOverride = deterministicMigrationId("$targetUid:mut", list.id),
                         )
                         liveListIdMap[list.id] = destListId
+                        migratedLists += 1
                     }
                     existing.deletedAt == null && existing.valueJson != null -> {
                         liveListIdMap[list.id] = destListId
@@ -242,13 +302,13 @@ class TodoRepository(
             }
 
             _snapshot.value = buildSnapshot(targetUid)
-            count
+            count to (count > 0 || migratedLists > 0)
         }
 
-        if (migratedCount > 0) {
+        if (didMigrateAny) {
             notifyMutated()
         }
-        return migratedCount
+        return migratedTaskCount
     }
 
     fun getTask(taskId: String): TodoTaskItem? = synchronized(lock) {
@@ -262,6 +322,10 @@ class TodoRepository(
         listId: String? = null,
         important: Boolean = false,
         dueDateKey: String? = null,
+        reminderDateTime: TodoDateTime? = null,
+        isReminderOn: Boolean = false,
+        recurrence: TodoRecurrence? = null,
+        myDayDate: String? = null,
         noteText: String? = null,
     ): TodoTaskItem? {
         val trimmed = title.trim()
@@ -271,6 +335,10 @@ class TodoRepository(
             listId = listId,
             importance = if (important) TodoImportance.HIGH else TodoImportance.NORMAL,
             dueDateKey = dueDateKey,
+            reminderDateTime = reminderDateTime,
+            isReminderOn = isReminderOn,
+            recurrence = recurrence,
+            myDayDate = myDayDate,
             noteText = noteText,
         )
         if (!TodoJson.fitsMutationPayloadLimit(valueJson)) return null
@@ -293,7 +361,204 @@ class TodoRepository(
         return record.toTaskItemOrNull()
     }
 
-    fun toggleTaskCompleted(taskId: String): TodoTaskItem? {
+    fun toggleTaskCompleted(taskId: String): TodoTaskItem? =
+        toggleTaskCompletedWithResult(taskId)?.updatedParent
+
+    fun toggleTaskCompletedWithResult(
+        taskId: String,
+        today: LocalDate = LocalDate.now(),
+    ): TaskCompletionResult? {
+        var previousStatus = TodoStatus.NOT_STARTED
+        val result = synchronized(lock) {
+            val uid = activeUid
+            val completed = syncEngine.completeTaskWithRecurrence(
+                uid = uid,
+                taskId = taskId,
+                localOnly = isLocalOnly,
+                today = today,
+            ) { persisted ->
+                val rawJson = persisted?.valueJson ?: return@completeTaskWithRecurrence MutationDraft.Abort
+                if (persisted.deletedAt != null) return@completeTaskWithRecurrence MutationDraft.Abort
+                val parsed = TodoJson.parseTaskValue(rawJson)
+                previousStatus = parsed.status
+                val nextStatus = if (parsed.isCompleted) TodoStatus.NOT_STARTED else TodoStatus.COMPLETED
+                val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = nextStatus)
+                if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                    return@completeTaskWithRecurrence MutationDraft.Abort
+                }
+                MutationDraft.Apply(nextJson)
+            } ?: return null
+            _snapshot.value = buildSnapshot(uid)
+            completed
+        }
+        notifyMutated()
+        val updatedParent = result.updatedParent.toTaskItemOrNull() ?: return null
+        return TaskCompletionResult(
+            updatedParent = updatedParent,
+            spawnedSuccessor = result.spawnedSuccessor?.toTaskItemOrNull(),
+            previousStatus = previousStatus,
+        )
+    }
+
+    fun setTaskStatus(taskId: String, status: TodoStatus): TodoTaskItem? =
+        setTaskStatusWithResult(taskId, status)?.updatedParent
+
+    fun setTaskStatusWithResult(
+        taskId: String,
+        status: TodoStatus,
+        today: LocalDate = LocalDate.now(),
+    ): TaskCompletionResult? {
+        var didMutate = false
+        var previousStatus = TodoStatus.NOT_STARTED
+        var completionResult: `fun`.yunle.todo.data.local.RecurringCompletionResult? = null
+        val fallbackItem: TodoTaskItem? = synchronized(lock) {
+            val uid = activeUid
+            val res = syncEngine.completeTaskWithRecurrence(
+                uid = uid,
+                taskId = taskId,
+                localOnly = isLocalOnly,
+                today = today,
+            ) { persisted ->
+                val rawJson = persisted?.valueJson ?: return@completeTaskWithRecurrence MutationDraft.Abort
+                if (persisted.deletedAt != null) return@completeTaskWithRecurrence MutationDraft.Abort
+                val parsed = TodoJson.parseTaskValue(rawJson)
+                if (parsed.status == status) return@completeTaskWithRecurrence MutationDraft.Abort
+                previousStatus = parsed.status
+                val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = status)
+                if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                    return@completeTaskWithRecurrence MutationDraft.Abort
+                }
+                MutationDraft.Apply(nextJson)
+            }
+            if (res != null) {
+                completionResult = res
+                _snapshot.value = buildSnapshot(uid)
+                didMutate = true
+                res.updatedParent.toTaskItemOrNull()
+            } else {
+                localStore.getRecord(uid, taskId.lowercase())?.toTaskItemOrNull()
+            }
+        }
+        if (didMutate) {
+            notifyMutated()
+        }
+        val activeRes = completionResult
+        if (activeRes != null) {
+            val parentItem = activeRes.updatedParent.toTaskItemOrNull() ?: return null
+            return TaskCompletionResult(
+                updatedParent = parentItem,
+                spawnedSuccessor = activeRes.spawnedSuccessor?.toTaskItemOrNull(),
+                previousStatus = previousStatus,
+            )
+        }
+        return fallbackItem?.let {
+            TaskCompletionResult(
+                updatedParent = it,
+                spawnedSuccessor = null,
+                previousStatus = it.value.status,
+            )
+        }
+    }
+
+    fun undoTaskCompletion(
+        taskId: String,
+        previousStatus: TodoStatus,
+        spawnedSuccessorId: String? = null,
+        expectedUid: String? = null,
+    ) {
+        var didMutate = false
+        synchronized(lock) {
+            val uid = activeUid
+            if (expectedUid != null && expectedUid != uid) {
+                return
+            }
+            val restoreMutationId = UUID.randomUUID().toString()
+            val restored = syncEngine.enqueuePatch(
+                uid = uid,
+                id = taskId,
+                kind = TodoRecordKind.TASK,
+                localOnly = isLocalOnly,
+                mutationIdOverride = restoreMutationId,
+            ) { persisted ->
+                val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
+                if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
+                val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = previousStatus)
+                if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                    return@enqueuePatch MutationDraft.Abort
+                }
+                MutationDraft.Apply(nextJson)
+            }
+            if (restored != null) {
+                didMutate = true
+            }
+            if (restored != null && !spawnedSuccessorId.isNullOrBlank()) {
+                val deletedChild = syncEngine.enqueuePatch(
+                    uid = uid,
+                    id = spawnedSuccessorId,
+                    kind = TodoRecordKind.TASK,
+                    localOnly = isLocalOnly,
+                    dependsOnMutationId = if (isLocalOnly) null else restoreMutationId,
+                ) { persisted ->
+                    val parsed = persisted?.valueJson?.let { raw ->
+                        runCatching { TodoJson.parseTaskValue(raw) }.getOrNull()
+                    }
+                    if (persisted == null || persisted.deletedAt != null || parsed == null || parsed.isCompleted) {
+                        MutationDraft.Abort
+                    } else {
+                        MutationDraft.Apply(null)
+                    }
+                }
+                if (deletedChild != null) {
+                    didMutate = true
+                }
+            }
+            if (didMutate) {
+                _snapshot.value = buildSnapshot(uid)
+            }
+        }
+        if (didMutate) {
+            notifyMutated()
+        }
+    }
+
+    fun completeTaskFromWidget(
+        taskId: String,
+        expectedUid: String,
+        today: LocalDate = LocalDate.now(),
+    ): Boolean {
+        var didMutate = false
+        synchronized(lock) {
+            val uid = activeUid
+            if (uid != expectedUid) return false
+            val res = syncEngine.completeTaskWithRecurrence(
+                uid = uid,
+                taskId = taskId,
+                localOnly = isLocalOnly,
+                today = today,
+            ) { persisted ->
+                val rawJson = persisted?.valueJson ?: return@completeTaskWithRecurrence MutationDraft.Abort
+                if (persisted.deletedAt != null) return@completeTaskWithRecurrence MutationDraft.Abort
+                val parsed = TodoJson.parseTaskValue(rawJson)
+                if (parsed.isCompleted) return@completeTaskWithRecurrence MutationDraft.Abort
+                val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = TodoStatus.COMPLETED)
+                if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                    return@completeTaskWithRecurrence MutationDraft.Abort
+                }
+                MutationDraft.Apply(nextJson)
+            }
+            if (res != null) {
+                _snapshot.value = buildSnapshot(uid)
+                didMutate = true
+            }
+        }
+        if (didMutate) {
+            notifyMutated()
+        }
+        return didMutate
+    }
+
+    fun toggleTaskMyDay(taskId: String, today: LocalDate = LocalDate.now()): TodoTaskItem? {
+        val todayKey = TodoDateUtils.todayKey(today)
         val record = synchronized(lock) {
             val uid = activeUid
             val updated = syncEngine.enqueuePatch(
@@ -305,8 +570,11 @@ class TodoRepository(
                 val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
                 if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
                 val parsed = TodoJson.parseTaskValue(rawJson)
-                val nextStatus = if (parsed.isCompleted) TodoStatus.NOT_STARTED else TodoStatus.COMPLETED
-                val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = nextStatus)
+                val nextMyDay = if (parsed.isInMyDay(today)) null else todayKey
+                val nextJson = TodoJson.updateTaskJson(
+                    existingRawJson = rawJson,
+                    myDayDate = OptionalPatch.Set(nextMyDay),
+                )
                 if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
                     return@enqueuePatch MutationDraft.Abort
                 }
@@ -319,7 +587,8 @@ class TodoRepository(
         return record.toTaskItemOrNull()
     }
 
-    fun setTaskStatus(taskId: String, status: TodoStatus): TodoTaskItem? {
+    fun addTaskToMyDay(taskId: String, today: LocalDate = LocalDate.now()): TodoTaskItem? {
+        val todayKey = TodoDateUtils.todayKey(today)
         var didMutate = false
         val record = synchronized(lock) {
             val uid = activeUid
@@ -332,8 +601,11 @@ class TodoRepository(
                 val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
                 if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
                 val parsed = TodoJson.parseTaskValue(rawJson)
-                if (parsed.status == status) return@enqueuePatch MutationDraft.Abort
-                val nextJson = TodoJson.updateTaskJson(existingRawJson = rawJson, status = status)
+                if (parsed.isInMyDay(today)) return@enqueuePatch MutationDraft.Abort
+                val nextJson = TodoJson.updateTaskJson(
+                    existingRawJson = rawJson,
+                    myDayDate = OptionalPatch.Set(todayKey),
+                )
                 if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
                     return@enqueuePatch MutationDraft.Abort
                 }
@@ -384,20 +656,23 @@ class TodoRepository(
         important: Boolean? = null,
         listId: OptionalPatch<String?> = OptionalPatch.Unchanged,
         dueDateKey: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        reminderDateTime: OptionalPatch<TodoDateTime?> = OptionalPatch.Unchanged,
+        isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
+        recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
+        myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
     ): TodoTaskItem? {
         if (title != null && !isValidTitle(title.trim())) return null
         val record = synchronized(lock) {
             val uid = activeUid
-            val updated = syncEngine.enqueuePatch(
+            val res = syncEngine.completeTaskWithRecurrence(
                 uid = uid,
-                id = taskId,
-                kind = TodoRecordKind.TASK,
+                taskId = taskId,
                 localOnly = isLocalOnly,
             ) { persisted ->
-                val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
-                if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
+                val rawJson = persisted?.valueJson ?: return@completeTaskWithRecurrence MutationDraft.Abort
+                if (persisted.deletedAt != null) return@completeTaskWithRecurrence MutationDraft.Abort
                 val nextJson = TodoJson.updateTaskJson(
                     existingRawJson = rawJson,
                     title = title,
@@ -405,16 +680,20 @@ class TodoRepository(
                     listId = listId,
                     importance = important?.let { if (it) TodoImportance.HIGH else TodoImportance.NORMAL },
                     dueDateKey = dueDateKey,
+                    reminderDateTime = reminderDateTime,
+                    isReminderOn = isReminderOn,
+                    recurrence = recurrence,
+                    myDayDate = myDayDate,
                     noteText = noteText,
                     checklistItems = checklistItems,
                 )
                 if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
-                    return@enqueuePatch MutationDraft.Abort
+                    return@completeTaskWithRecurrence MutationDraft.Abort
                 }
                 MutationDraft.Apply(nextJson)
             } ?: return null
             _snapshot.value = buildSnapshot(uid)
-            updated
+            res.updatedParent
         }
         notifyMutated()
         return record.toTaskItemOrNull()
@@ -700,55 +979,31 @@ class TodoRepository(
     fun deleteList(listId: String) {
         val didDelete = synchronized(lock) {
             val uid = activeUid
-            val normalizedListId = listId.lowercase()
-            val tasks = loadSnapshotTasks(uid)
-            for (task in tasks) {
-                if (task.value.listId == normalizedListId) {
-                    syncEngine.enqueuePatch(
-                        uid = uid,
-                        id = task.id,
-                        kind = TodoRecordKind.TASK,
-                        localOnly = isLocalOnly,
-                    ) { persisted ->
-                        val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
-                        if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
-                        val parsed = TodoJson.parseTaskValue(rawJson)
-                        if (parsed.listId != normalizedListId) return@enqueuePatch MutationDraft.Abort
-                        MutationDraft.Apply(
-                            TodoJson.updateTaskJson(
-                                existingRawJson = rawJson,
-                                listId = OptionalPatch.Set(null),
-                            ),
-                        )
-                    }
-                }
-            }
-
-            val deletedList = syncEngine.enqueuePatch(
+            val deleted = syncEngine.deleteListAndMoveTasksToInbox(
                 uid = uid,
-                id = normalizedListId,
-                kind = TodoRecordKind.LIST,
+                listId = listId,
                 localOnly = isLocalOnly,
-            ) { persisted ->
-                if (persisted == null || persisted.deletedAt != null) {
-                    MutationDraft.Abort
-                } else {
-                    MutationDraft.Apply(null)
-                }
-            }
-            if (deletedList != null) {
+            )
+            if (deleted) {
                 _snapshot.value = buildSnapshot(uid)
-                true
-            } else {
-                false
             }
+            deleted
         }
         if (didDelete) {
             notifyMutated()
         }
     }
 
-    fun exportBackupJson(): String = synchronized(lock) {
+    fun exportBackupJson(
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+    ): String = synchronized(lock) {
+        if (expectedUid != null && expectedUid != activeUid) {
+            throw SessionSwitchedException()
+        }
+        if (expectedSessionId != null && expectedSessionId != activeSessionId) {
+            throw SessionSwitchedException()
+        }
         localStore.exportLocalSnapshotJson(activeUid)
     }
 
@@ -871,7 +1126,7 @@ class TodoRepository(
             tasks.asSequence()
                 .filter { !it.value.isCompleted }
                 .sortedWith(
-                    compareByDescending<TodoTaskItem> { TodoDateUtils.isDueTodayOrOverdue(it.value.dueDateKey, today) }
+                    compareByDescending<TodoTaskItem> { it.value.isTodayOrMyDay(today) }
                         .thenBy { it.value.dueDateKey ?: "9999-99-99" }
                         .thenByDescending { it.value.isImportant }
                         .thenByDescending { it.updatedAt },

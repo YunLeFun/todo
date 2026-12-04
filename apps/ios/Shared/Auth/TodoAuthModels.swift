@@ -32,6 +32,22 @@ nonisolated struct AuthUserInfo: Equatable, Sendable {
     let sub: String
     let displayName: String?
     let avatarUrl: String?
+    let hasProfileClaims: Bool
+    let pictureRejected: Bool
+
+    init(
+        sub: String,
+        displayName: String?,
+        avatarUrl: String?,
+        hasProfileClaims: Bool = true,
+        pictureRejected: Bool = false
+    ) {
+        self.sub = sub
+        self.displayName = displayName
+        self.avatarUrl = avatarUrl
+        self.hasProfileClaims = hasProfileClaims
+        self.pictureRejected = pictureRejected
+    }
 }
 
 nonisolated struct PendingAuthFlow: Codable, Equatable, Sendable {

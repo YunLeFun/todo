@@ -3,6 +3,11 @@
     <string name="quick_add_label">添加待办</string>
     <string name="shortcut_quick_add_short">添加待办</string>
     <string name="shortcut_quick_add_long">快速记录一条待办</string>
-    <string name="widget_list_description">在桌面查看并勾选今日与待办任务</string>
-    <string name="widget_quick_add_description">一键打开快速添加待办浮层</string>
+    <string name="widget_list_label">待办清单</string>
+    <string name="widget_list_description">自由拉伸并选择任意清单，直接勾选完成、标星重要与快速添加</string>
+    <string name="widget_my_day_label">我的一天</string>
+    <string name="widget_my_day_description">聚焦今日与逾期待办，支持自定义主题色、透明度与自由拉伸</string>
+    <string name="widget_quick_add_label">快速添加</string>
+    <string name="widget_quick_add_description">支持绑定默认清单并自由拉伸为图标、胶囊或宽快捷栏</string>
+    <string name="widget_config_label">配置桌面小部件</string>
 </resources>

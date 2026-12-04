@@ -14,6 +14,7 @@ import `fun`.yunle.todo.ui.theme.TodoTheme
 
 class MainActivity : ComponentActivity() {
     private var requestedTaskId by mutableStateOf<String?>(null)
+    private var requestedFilterKey by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -29,6 +30,8 @@ class MainActivity : ComponentActivity() {
                     authManager = app.authManager,
                     initialTaskId = requestedTaskId,
                     onConsumedInitialTask = { requestedTaskId = null },
+                    initialFilterKey = requestedFilterKey,
+                    onConsumedInitialFilter = { requestedFilterKey = null },
                     onStartLogin = { switchAccount ->
                         app.authManager.launchCustomTab(this, switchAccount = switchAccount)
                     },
@@ -63,12 +66,16 @@ class MainActivity : ComponentActivity() {
             app.handleAuthCallback(data)
             return
         }
-        intent?.getStringExtra(EXTRA_TASK_ID)?.let { taskId ->
+        intent?.getStringExtra(EXTRA_FILTER_KEY)?.takeIf { it.isNotBlank() }?.let { filterKey ->
+            requestedFilterKey = filterKey
+        }
+        intent?.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() }?.let { taskId ->
             requestedTaskId = taskId
         }
     }
 
     companion object {
         const val EXTRA_TASK_ID = "extra_task_id"
+        const val EXTRA_FILTER_KEY = "extra_filter_key"
     }
 }

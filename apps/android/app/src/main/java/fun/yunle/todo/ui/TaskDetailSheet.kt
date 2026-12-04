@@ -1,7 +1,13 @@
 package `fun`.yunle.todo.ui
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -37,8 +43,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TimePicker
 import androidx.compose.material3.rememberDatePickerState
 import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -61,11 +69,19 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.TodoChecklistItem
+import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListItem
+import `fun`.yunle.todo.data.model.TodoRecurrence
+import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
+import `fun`.yunle.todo.data.model.TodoRecurrencePreset
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import java.net.URI
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
 import java.util.UUID
 
 internal data class TaskDetailDraft(
@@ -74,6 +90,10 @@ internal data class TaskDetailDraft(
     val important: Boolean,
     val selectedListId: String?,
     val selectedDueDate: String?,
+    val reminderDateTime: TodoDateTime?,
+    val isReminderOn: Boolean,
+    val recurrence: TodoRecurrence?,
+    val myDayDate: String?,
     val noteText: String,
     val checklistItems: List<TodoChecklistItem>,
     val newStepText: String = "",
@@ -82,6 +102,9 @@ internal data class TaskDetailDraft(
     val importantDirty: Boolean = false,
     val listDirty: Boolean = false,
     val dueDateDirty: Boolean = false,
+    val reminderDirty: Boolean = false,
+    val recurrenceDirty: Boolean = false,
+    val myDayDirty: Boolean = false,
     val noteDirty: Boolean = false,
     val checklistDirty: Boolean = false,
 ) {
@@ -92,6 +115,10 @@ internal data class TaskDetailDraft(
             important = task.value.isImportant,
             selectedListId = task.value.listId,
             selectedDueDate = task.value.dueDateKey,
+            reminderDateTime = task.value.reminderDateTime,
+            isReminderOn = task.value.isReminderOn,
+            recurrence = task.value.recurrence,
+            myDayDate = task.value.myDayDate,
             noteText = TodoJson.extractPlainTextNote(task.value.body),
             checklistItems = task.value.checklistItems,
         )
@@ -103,6 +130,10 @@ internal data class TaskDetailDraft(
         important = if (importantDirty) important else task.value.isImportant,
         selectedListId = if (listDirty) selectedListId else task.value.listId,
         selectedDueDate = if (dueDateDirty) selectedDueDate else task.value.dueDateKey,
+        reminderDateTime = if (reminderDirty) reminderDateTime else task.value.reminderDateTime,
+        isReminderOn = if (reminderDirty) isReminderOn else task.value.isReminderOn,
+        recurrence = if (recurrenceDirty) recurrence else task.value.recurrence,
+        myDayDate = if (myDayDirty) myDayDate else task.value.myDayDate,
         noteText = if (noteDirty) noteText else TodoJson.extractPlainTextNote(task.value.body),
         checklistItems = if (checklistDirty) checklistItems else task.value.checklistItems,
     )
@@ -142,6 +173,10 @@ fun TaskDetailSheet(
         important: Boolean?,
         listId: OptionalPatch<String?>,
         dueDateKey: OptionalPatch<String?>,
+        reminderDateTime: OptionalPatch<TodoDateTime?>,
+        isReminderOn: OptionalPatch<Boolean>,
+        recurrence: OptionalPatch<TodoRecurrence?>,
+        myDayDate: OptionalPatch<String?>,
         noteText: OptionalPatch<String?>,
         checklistItems: OptionalPatch<List<TodoChecklistItem>>,
     ) -> String?,
@@ -153,7 +188,26 @@ fun TaskDetailSheet(
     var draft by remember(draftKey) { mutableStateOf(TaskDetailDraftStore.getOrCreate(draftKey, task)) }
     var saveError by remember(draftKey) { mutableStateOf<String?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
+    var showReminderDatePicker by remember { mutableStateOf(false) }
+    var pendingReminderDateKey by remember { mutableStateOf<String?>(null) }
+    var showReminderTimePicker by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { }
+
+    fun ensureNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
 
     fun updateDraft(clearError: Boolean = true, transform: (TaskDetailDraft) -> TaskDetailDraft) {
         val next = transform(draft)
@@ -177,6 +231,10 @@ fun TaskDetailSheet(
     val important = draft.important
     val selectedListId = draft.selectedListId
     val selectedDueDate = draft.selectedDueDate
+    val reminderDateTime = draft.reminderDateTime
+    val isReminderOn = draft.isReminderOn
+    val recurrence = draft.recurrence
+    val myDayDate = draft.myDayDate
     val noteText = draft.noteText
     val checklistItems = draft.checklistItems
     val newStepText = draft.newStepText
@@ -184,6 +242,15 @@ fun TaskDetailSheet(
     val todayKey = remember { TodoDateUtils.todayKey() }
     val tomorrowKey = remember { TodoDateUtils.tomorrowKey() }
     val nextMondayKey = remember { TodoDateUtils.nextMondayKey() }
+    val isInMyDay = myDayDate == todayKey
+    val nowZoned = remember(draftKey) { ZonedDateTime.now() }
+    val eveningPreset = remember(draftKey) { TodoDateUtils.nextReminderEveningPreset(nowZoned) }
+    val eveningPresetLabel = remember(eveningPreset, todayKey) {
+        if (eveningPreset.toLocalDate().toString() == todayKey) "今晚 20:00" else "明晚 20:00"
+    }
+    val activeReminderLabel = remember(isReminderOn, reminderDateTime) {
+        if (isReminderOn) TodoDateUtils.formatReminderDisplay(reminderDateTime) else null
+    }
 
     val trimmedTitle = title.trim()
     val titleLength = trimmedTitle.codePointCount(0, trimmedTitle.length)
@@ -199,7 +266,7 @@ fun TaskDetailSheet(
         selectedDueDate != nextMondayKey
     val customDateLabel = remember(selectedDueDate, isCustomDate) {
         if (isCustomDate) {
-            TodoDateUtils.formatDueDisplay(selectedDueDate)?.label ?: selectedDueDate ?: "选择日期"
+            TodoDateUtils.formatDueDisplay(selectedDueDate)?.label ?: "选择日期"
         } else {
             "选择日期"
         }
@@ -531,6 +598,203 @@ fun TaskDetailSheet(
                 }
             }
 
+            // My Day toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(
+                    text = "我的一天",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FilterChip(
+                    selected = isInMyDay,
+                    onClick = {
+                        updateDraft {
+                            it.copy(
+                                myDayDate = if (it.myDayDate == todayKey) null else todayKey,
+                                myDayDirty = true,
+                            )
+                        }
+                    },
+                    label = { Text(if (isInMyDay) "已加入我的一天" else "加入我的一天") },
+                    leadingIcon = {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_today),
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    },
+                )
+            }
+
+            // Reminder section
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "提醒",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (activeReminderLabel != null) {
+                        Text(
+                            text = activeReminderLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            ensureNotificationPermissionIfNeeded()
+                            val next = TodoDateUtils.encodeLocalReminderDateTime(ZonedDateTime.now().plusHours(1))
+                            updateDraft {
+                                it.copy(
+                                    reminderDateTime = next,
+                                    isReminderOn = true,
+                                    reminderDirty = true,
+                                )
+                            }
+                        },
+                        label = { Text("1 小时后") },
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            ensureNotificationPermissionIfNeeded()
+                            val preset = TodoDateUtils.nextReminderEveningPreset(ZonedDateTime.now())
+                            val next = TodoDateUtils.encodeLocalReminderDateTime(preset)
+                            updateDraft {
+                                it.copy(
+                                    reminderDateTime = next,
+                                    isReminderOn = true,
+                                    reminderDirty = true,
+                                )
+                            }
+                        },
+                        label = { Text(eveningPresetLabel) },
+                    )
+                    FilterChip(
+                        selected = false,
+                        onClick = {
+                            ensureNotificationPermissionIfNeeded()
+                            val tomorrowMorning = LocalDate.now().plusDays(1)
+                                .atTime(LocalTime.of(9, 0))
+                                .atZone(ZoneId.systemDefault())
+                            val next = TodoDateUtils.encodeLocalReminderDateTime(tomorrowMorning)
+                            updateDraft {
+                                it.copy(
+                                    reminderDateTime = next,
+                                    isReminderOn = true,
+                                    reminderDirty = true,
+                                )
+                            }
+                        },
+                        label = { Text("明天 09:00") },
+                    )
+                    FilterChip(
+                        selected = isReminderOn && activeReminderLabel != null,
+                        onClick = {
+                            ensureNotificationPermissionIfNeeded()
+                            showReminderDatePicker = true
+                        },
+                        label = { Text("自选时间") },
+                    )
+                    if (isReminderOn || reminderDateTime != null) {
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                updateDraft {
+                                    it.copy(
+                                        reminderDateTime = null,
+                                        isReminderOn = false,
+                                        reminderDirty = true,
+                                    )
+                                }
+                            },
+                            label = { Text("清除") },
+                        )
+                    }
+                }
+            }
+
+            // Recurrence section
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                val activePreset = recurrence?.preset ?: TodoRecurrencePreset.NONE
+                val isCustomRule = recurrence != null && activePreset == TodoRecurrencePreset.NONE
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "重复",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (recurrence != null) {
+                        Text(
+                            text = recurrence.displayLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (isCustomRule) {
+                        FilterChip(
+                            selected = true,
+                            onClick = {},
+                            label = { Text("自定义：${recurrence?.displayLabel.orEmpty()}") },
+                        )
+                    }
+                    TodoRecurrencePreset.entries.forEach { preset ->
+                        val isSelected = if (isCustomRule) {
+                            false
+                        } else {
+                            (recurrence == null && preset == TodoRecurrencePreset.NONE) ||
+                                activePreset == preset
+                        }
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                val nextRecurrence = TodoRecurrenceEngine.buildRecurrence(
+                                    preset = preset,
+                                    baseDateKey = selectedDueDate,
+                                )
+                                updateDraft {
+                                    it.copy(
+                                        recurrence = nextRecurrence,
+                                        selectedDueDate = if (nextRecurrence != null && it.selectedDueDate == null) {
+                                            todayKey
+                                        } else {
+                                            it.selectedDueDate
+                                        },
+                                        dueDateDirty = it.dueDateDirty || (nextRecurrence != null && it.selectedDueDate == null),
+                                        recurrenceDirty = true,
+                                    )
+                                }
+                            },
+                            label = { Text(preset.label) },
+                        )
+                    }
+                }
+            }
+
             if (lists.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -691,6 +955,28 @@ fun TaskDetailSheet(
                         } else {
                             OptionalPatch.Unchanged
                         }
+                        val reminderTimeChanged = reminderDateTime != task.value.reminderDateTime
+                        val reminderOnChanged = isReminderOn != task.value.isReminderOn
+                        val reminderDatePatch = if (draft.reminderDirty && reminderTimeChanged) {
+                            OptionalPatch.Set(reminderDateTime)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
+                        val reminderOnPatch = if (draft.reminderDirty && reminderOnChanged) {
+                            OptionalPatch.Set(isReminderOn)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
+                        val recurrencePatch = if (draft.recurrenceDirty && recurrence != task.value.recurrence) {
+                            OptionalPatch.Set(recurrence)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
+                        val myDayPatch = if (draft.myDayDirty && myDayDate != task.value.myDayDate) {
+                            OptionalPatch.Set(myDayDate)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
                         val serverNote = TodoJson.extractPlainTextNote(task.value.body)
                         val notePatch = if (draft.noteDirty && noteText != serverNote) {
                             OptionalPatch.Set(noteText)
@@ -709,6 +995,10 @@ fun TaskDetailSheet(
                             importantPatch == null &&
                             listPatch is OptionalPatch.Unchanged &&
                             dueDatePatch is OptionalPatch.Unchanged &&
+                            reminderDatePatch is OptionalPatch.Unchanged &&
+                            reminderOnPatch is OptionalPatch.Unchanged &&
+                            recurrencePatch is OptionalPatch.Unchanged &&
+                            myDayPatch is OptionalPatch.Unchanged &&
                             notePatch is OptionalPatch.Unchanged &&
                             checklistPatch is OptionalPatch.Unchanged
                         ) {
@@ -720,6 +1010,10 @@ fun TaskDetailSheet(
                                 importantPatch,
                                 listPatch,
                                 dueDatePatch,
+                                reminderDatePatch,
+                                reminderOnPatch,
+                                recurrencePatch,
+                                myDayPatch,
                                 notePatch,
                                 checklistPatch,
                             )
@@ -776,6 +1070,86 @@ fun TaskDetailSheet(
         ) {
             DatePicker(state = datePickerState)
         }
+    }
+
+    if (showReminderDatePicker) {
+        val existingReminderLocal = remember(reminderDateTime) {
+            TodoDateUtils.parseLocalDateTime(reminderDateTime)
+                ?.withZoneSameInstant(ZoneId.systemDefault())
+                ?.toLocalDate()
+                ?.toString()
+        }
+        val datePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = TodoDateUtils.dateKeyToUtcMidnightMillis(existingReminderLocal ?: todayKey),
+        )
+        DatePickerDialog(
+            onDismissRequest = { showReminderDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val chosenKey = datePickerState.selectedDateMillis?.let(TodoDateUtils::epochMillisToDateKey)
+                            ?: todayKey
+                        pendingReminderDateKey = chosenKey
+                        showReminderDatePicker = false
+                        showReminderTimePicker = true
+                    },
+                ) {
+                    Text("下一步")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReminderDatePicker = false }) {
+                    Text("取消")
+                }
+            },
+        ) {
+            DatePicker(state = datePickerState)
+        }
+    }
+
+    if (showReminderTimePicker) {
+        val existingZoned = remember(reminderDateTime) {
+            TodoDateUtils.parseLocalDateTime(reminderDateTime)
+                ?.withZoneSameInstant(ZoneId.systemDefault())
+                ?: ZonedDateTime.now().plusHours(1)
+        }
+        val timePickerState = rememberTimePickerState(
+            initialHour = existingZoned.hour,
+            initialMinute = existingZoned.minute,
+            is24Hour = true,
+        )
+        AlertDialog(
+            onDismissRequest = { showReminderTimePicker = false },
+            title = { Text("选择提醒时间") },
+            text = { TimePicker(state = timePickerState) },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val dateKey = pendingReminderDateKey ?: todayKey
+                        val localDate = runCatching { LocalDate.parse(dateKey) }.getOrElse { LocalDate.now() }
+                        val zoned = localDate
+                            .atTime(LocalTime.of(timePickerState.hour, timePickerState.minute))
+                            .atZone(ZoneId.systemDefault())
+                        val encoded = TodoDateUtils.encodeLocalReminderDateTime(zoned)
+                        updateDraft {
+                            it.copy(
+                                reminderDateTime = encoded,
+                                isReminderOn = true,
+                                reminderDirty = true,
+                            )
+                        }
+                        showReminderTimePicker = false
+                    },
+                ) {
+                    Text("确定")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showReminderTimePicker = false }) {
+                    Text("取消")
+                }
+            },
+        )
     }
 
     if (showDeleteConfirm) {

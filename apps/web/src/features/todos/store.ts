@@ -30,6 +30,8 @@ import {
   createTodoApiClient,
   deterministicChecklistStepId,
   deterministicChildMutationId,
+  deterministicLegacyAndroidMigrationId,
+  deterministicMigrationId,
   deterministicNextTaskId,
   extractDueDateInput,
   extractPlainTextNote,
@@ -113,6 +115,7 @@ export interface ImportCommitResult {
 
 export interface ImportRecordsOptions {
   expectedUid?: string
+  expectedSessionId?: string | null
   onProgress?: (done: number, total: number) => void
 }
 
@@ -220,6 +223,7 @@ export const useTodoStore = defineStore('todo', () => {
   const recordsMap = shallowRef<Map<string, TodoRecord>>(new Map())
   const localGroups = ref<LocalListGroup[]>([])
   const pendingCount = ref(0)
+  const guestMigratableCount = ref(0)
   const lastSyncedAt = ref<number | null>(null)
   const syncing = ref(false)
   const loading = ref(false)
@@ -694,6 +698,36 @@ export const useTodoStore = defineStore('todo', () => {
     })
   }
 
+  async function refreshGuestMigratableCount(expectedUid = activeUid.value, expectedEpoch = partitionEpoch) {
+    if (expectedUid === GUEST_PARTITION) {
+      if (activeUid.value === expectedUid && partitionEpoch === expectedEpoch)
+        guestMigratableCount.value = 0
+      return
+    }
+    try {
+      const guestRecords = await storage.listRecords(GUEST_PARTITION)
+      if (activeUid.value !== expectedUid || partitionEpoch !== expectedEpoch)
+        return
+      let count = 0
+      for (const rec of guestRecords) {
+        if (rec.deletedAt !== null || !rec.value)
+          continue
+        if (rec.kind !== 'list' && rec.kind !== 'task')
+          continue
+        const destId = await deterministicMigrationId(expectedUid, rec.id)
+        const legacyAndroidId = deterministicLegacyAndroidMigrationId(expectedUid, rec.id)
+        if (activeUid.value !== expectedUid || partitionEpoch !== expectedEpoch)
+          return
+        if (!recordsMap.value.has(destId) && !recordsMap.value.has(legacyAndroidId))
+          count += 1
+      }
+      guestMigratableCount.value = count
+    }
+    catch {
+      // Ignore transient guest storage read errors when computing badge count.
+    }
+  }
+
   async function refreshFromStorage(expectedEpoch = partitionEpoch, expectedUid = activeUid.value) {
     const loaded = await engine.loadPartition(expectedUid)
     if (partitionEpoch !== expectedEpoch || activeUid.value !== expectedUid)
@@ -702,6 +736,7 @@ export const useTodoStore = defineStore('todo', () => {
     pendingCount.value = loaded.mutations.length
     lastSyncedAt.value = loaded.meta.lastSyncedAt
     reconcileGroupsFromLists({ authoritative: false, uid: expectedUid, epoch: expectedEpoch })
+    await refreshGuestMigratableCount(expectedUid, expectedEpoch)
   }
 
   async function switchPartition(uid: string | null) {
@@ -717,6 +752,7 @@ export const useTodoStore = defineStore('todo', () => {
     recordsMap.value = new Map()
     localGroups.value = groupStorage.loadGroups(nextUid)
     pendingCount.value = 0
+    guestMigratableCount.value = 0
     lastSyncedAt.value = null
     selectedTaskId.value = null
     notices.value = []
@@ -1659,6 +1695,20 @@ export const useTodoStore = defineStore('todo', () => {
     return Boolean(committed)
   }
 
+  async function restoreDeletedTask(snapshot: Pick<TodoTaskItem, 'value'>): Promise<boolean> {
+    const clonedValue = JSON.parse(JSON.stringify(snapshot.value)) as TodoTaskValue
+    if (!clonedValue.title?.trim())
+      return false
+    if (clonedValue.listId && !getListById(clonedValue.listId))
+      delete clonedValue.listId
+    try {
+      return await commitMutation(crypto.randomUUID(), 'task', 0, clonedValue)
+    }
+    catch {
+      return false
+    }
+  }
+
   function ensureGroupExpanded(uid: string, groupId: string) {
     let changed = false
     const updated = groupStorage.updateGroups(uid, current =>
@@ -1892,7 +1942,53 @@ export const useTodoStore = defineStore('todo', () => {
       ))
   }
 
-  async function deleteList(listId: string) {
+  async function deleteList(listId: string, options?: { moveTasksToInbox?: boolean }) {
+    const targetList = getListById(listId)
+    if (!targetList)
+      return
+    const memberTaskIds = tasks.value
+      .filter(t => t.value.listId === listId)
+      .map(t => t.id)
+
+    if (memberTaskIds.length > 0 && !options?.moveTasksToInbox) {
+      pushNotice({ kind: 'conflict', message: '请先移动或删除该清单下的待办，再删除清单。' })
+      return
+    }
+
+    if (memberTaskIds.length > 0 && options?.moveTasksToInbox) {
+      const targetUid = activeUid.value
+      const targetEpoch = partitionEpoch
+      for (const taskId of memberTaskIds) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          return
+        const moved = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+          const currentTask = getTaskById(taskId)
+          if (!currentTask || currentTask.value.listId !== listId)
+            return true
+          const committed = await commitMutation(
+            currentTask.id,
+            'task',
+            currentTask.version,
+            null,
+            opUid,
+            opEpoch,
+            persisted => withActiveTask(persisted, (task) => {
+              if (task.listId !== listId)
+                return undefined
+              return buildUpdatedTaskValue(task, { listId: null })
+            }),
+          )
+          if (committed)
+            return true
+          return !tasks.value.some(t => t.id === taskId && t.value.listId === listId)
+        })
+        if (!moved) {
+          pushNotice({ kind: 'error', message: '移动部分待办到收集箱失败，请重试。' })
+          return
+        }
+      }
+    }
+
     await serializeRecordOp(listId, async (targetUid, targetEpoch) => {
       const current = getListById(listId)
       if (!current)
@@ -1922,7 +2018,346 @@ export const useTodoStore = defineStore('todo', () => {
 
   async function exportJson(): Promise<TodoExportSnapshot> {
     const auth = getAuth()
-    return engine.exportSnapshot(activeUid.value, canSyncRemotely(), auth.sessionId ?? undefined)
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const sessionId = auth.sessionId ?? undefined
+    const expectedSessionId = auth.sessionId ?? null
+
+    function assertExportContext() {
+      const latestAuth = getAuth()
+      if (
+        partitionEpoch !== targetEpoch
+        || activeUid.value !== targetUid
+        || (targetUid !== GUEST_PARTITION && (latestAuth.sessionId ?? null) !== expectedSessionId)
+      ) {
+        throw new Error('当前账号已切换，已取消导出')
+      }
+    }
+
+    const shouldFetchRemote = canSyncRemotely() && isOnlineNow() && pendingCount.value === 0
+    if (shouldFetchRemote) {
+      try {
+        const remote = await engine.exportSnapshot(targetUid, true, sessionId)
+        assertExportContext()
+        return remote
+      }
+      catch (err) {
+        if (err instanceof Error && err.message.includes('当前账号已切换'))
+          throw err
+        // Fall back to local partition snapshot when remote export fails transiently.
+      }
+    }
+    assertExportContext()
+    const local = await engine.exportSnapshot(targetUid, false, sessionId)
+    assertExportContext()
+    return local
+  }
+
+  async function migrateGuestDataToActiveAccount(): Promise<{ listsMigrated: number, tasksMigrated: number }> {
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    if (targetUid === GUEST_PARTITION)
+      return { listsMigrated: 0, tasksMigrated: 0 }
+
+    const guestRecords = await storage.listRecords(GUEST_PARTITION)
+    if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+      return { listsMigrated: 0, tasksMigrated: 0 }
+
+    const guestLists = guestRecords.filter(
+      (r): r is TodoRecord & { value: TodoListValue } => r.kind === 'list' && r.deletedAt === null && r.value !== null,
+    )
+    const guestTasks = guestRecords.filter(
+      (r): r is TodoRecord & { value: TodoTaskValue } => r.kind === 'task' && r.deletedAt === null && r.value !== null,
+    )
+    if (!guestLists.length && !guestTasks.length) {
+      guestMigratableCount.value = 0
+      return { listsMigrated: 0, tasksMigrated: 0 }
+    }
+
+    const existingRecords = new Map(recordsMap.value)
+    const liveListIdMap = new Map<string, string>()
+    let listsMigrated = 0
+    let tasksMigrated = 0
+
+    try {
+      for (const list of guestLists) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          return { listsMigrated, tasksMigrated }
+        const destListId = await deterministicMigrationId(targetUid, list.id)
+        const legacyListId = deterministicLegacyAndroidMigrationId(targetUid, list.id)
+        const existing = existingRecords.get(destListId) ?? existingRecords.get(legacyListId)
+        if (!existing) {
+          const mutId = await deterministicMigrationId(`${targetUid}:mut`, list.id)
+          const res = await engine.enqueueMutation(
+            targetUid,
+            {
+              id: destListId,
+              kind: 'list',
+              expectedVersion: 0,
+              mutationId: mutId,
+              createOnly: true,
+              value: JSON.parse(JSON.stringify(list.value)) as TodoListValue,
+            },
+            { localOnly: false },
+          )
+          if (!res.skipped) {
+            existingRecords.set(res.record.id, res.record)
+            listsMigrated += 1
+          }
+          liveListIdMap.set(list.id, destListId)
+        }
+        else if (existing.deletedAt === null && existing.value !== null) {
+          liveListIdMap.set(list.id, existing.id)
+        }
+      }
+
+      for (const task of guestTasks) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          return { listsMigrated, tasksMigrated }
+        const destTaskId = await deterministicMigrationId(targetUid, task.id)
+        const legacyTaskId = deterministicLegacyAndroidMigrationId(targetUid, task.id)
+        if (existingRecords.has(destTaskId) || existingRecords.has(legacyTaskId))
+          continue
+        const cloned = JSON.parse(JSON.stringify(task.value)) as TodoTaskValue
+        if (cloned.listId) {
+          const mappedListId = liveListIdMap.get(cloned.listId)
+          if (mappedListId)
+            cloned.listId = mappedListId
+          else
+            delete cloned.listId
+        }
+        const mutId = await deterministicMigrationId(`${targetUid}:mut`, task.id)
+        const res = await engine.enqueueMutation(
+          targetUid,
+          {
+            id: destTaskId,
+            kind: 'task',
+            expectedVersion: 0,
+            mutationId: mutId,
+            createOnly: true,
+            value: cloned,
+          },
+          { localOnly: false },
+        )
+        if (!res.skipped) {
+          existingRecords.set(res.record.id, res.record)
+          tasksMigrated += 1
+        }
+      }
+    }
+    finally {
+      if (partitionEpoch === targetEpoch && activeUid.value === targetUid) {
+        if (listsMigrated + tasksMigrated > 0) {
+          await refreshFromStorage(targetEpoch, targetUid)
+          if (canSyncRemotely())
+            void syncNow()
+        }
+        else {
+          await refreshGuestMigratableCount(targetUid, targetEpoch)
+        }
+      }
+    }
+
+    return { listsMigrated, tasksMigrated }
+  }
+
+  function isPlainRecord(val: unknown): val is Record<string, unknown> {
+    return Boolean(val) && typeof val === 'object' && !Array.isArray(val)
+  }
+
+  function isValidBackupDateTime(val: unknown): boolean {
+    if (!isPlainRecord(val))
+      return false
+    if (typeof val.dateTime !== 'string' || !val.dateTime.trim())
+      return false
+    if (val.timeZone !== undefined && typeof val.timeZone !== 'string')
+      return false
+    return true
+  }
+
+  function validateBackupTaskValue(val: Record<string, unknown>): boolean {
+    if (typeof val.title !== 'string' || !val.title.trim())
+      return false
+    if (
+      val.status !== undefined
+      && val.status !== 'notStarted'
+      && val.status !== 'inProgress'
+      && val.status !== 'completed'
+      && val.status !== 'waitingOnOthers'
+      && val.status !== 'deferred'
+    ) {
+      return false
+    }
+    if (val.importance !== undefined && val.importance !== 'low' && val.importance !== 'normal' && val.importance !== 'high')
+      return false
+    if (val.listId !== undefined && typeof val.listId !== 'string')
+      return false
+    if (val.myDayDate !== undefined && typeof val.myDayDate !== 'string')
+      return false
+    if (val.isReminderOn !== undefined && typeof val.isReminderOn !== 'boolean')
+      return false
+    if (val.body !== undefined) {
+      if (typeof val.body === 'string') {
+        // Plain string body is valid in TodoTaskValue.
+      }
+      else if (isPlainRecord(val.body) && typeof val.body.content === 'string') {
+        if (val.body.contentType !== undefined && typeof val.body.contentType !== 'string')
+          return false
+      }
+      else {
+        return false
+      }
+    }
+    if (val.dueDateTime !== undefined && !isValidBackupDateTime(val.dueDateTime))
+      return false
+    if (val.completedDateTime !== undefined && !isValidBackupDateTime(val.completedDateTime))
+      return false
+    if (val.reminderDateTime !== undefined && !isValidBackupDateTime(val.reminderDateTime))
+      return false
+    if (val.checklistItems !== undefined) {
+      if (!Array.isArray(val.checklistItems))
+        return false
+      for (const step of val.checklistItems) {
+        if (!isPlainRecord(step) || typeof step.displayName !== 'string' || typeof step.isChecked !== 'boolean')
+          return false
+      }
+    }
+    if (val.linkedResources !== undefined) {
+      if (!Array.isArray(val.linkedResources))
+        return false
+      for (const link of val.linkedResources) {
+        if (!isPlainRecord(link))
+          return false
+        if (link.webUrl !== undefined && typeof link.webUrl !== 'string')
+          return false
+        if (link.displayName !== undefined && typeof link.displayName !== 'string')
+          return false
+        if (link.applicationName !== undefined && typeof link.applicationName !== 'string')
+          return false
+      }
+    }
+    return true
+  }
+
+  async function importBackupJson(
+    rawText: string,
+    options?: Pick<ImportRecordsOptions, 'expectedUid' | 'expectedSessionId'>,
+  ): Promise<ImportCommitResult> {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawText)
+    }
+    catch {
+      throw new Error('备份文件不是有效的 JSON 格式')
+    }
+
+    if (!isPlainRecord(parsed))
+      throw new Error('备份文件格式无效')
+
+    const candidate = parsed as { format?: unknown, records?: unknown }
+    if (candidate.format !== 'yunlefun/todo-backup' || !Array.isArray(candidate.records))
+      throw new Error('不支持的备份格式（需为 yunlefun/todo-backup）')
+
+    const listInputs: Array<ImportRecordInput & { kind: 'list', value: TodoListValue }> = []
+    const taskInputs: Array<ImportRecordInput & { kind: 'task', value: TodoTaskValue }> = []
+    let invalidCount = 0
+
+    for (const rawRecord of candidate.records) {
+      if (!isPlainRecord(rawRecord)) {
+        invalidCount += 1
+        continue
+      }
+      const rec = rawRecord as Partial<TodoRecord>
+      if (rec.deletedAt !== null && rec.deletedAt !== undefined)
+        continue
+      if (typeof rec.id !== 'string' || !rec.id.trim() || !isPlainRecord(rec.value)) {
+        invalidCount += 1
+        continue
+      }
+      const normalizedId = rec.id.trim().toLowerCase()
+      if (rec.kind === 'list') {
+        const listVal = rec.value as Record<string, unknown>
+        if (typeof listVal.title !== 'string' || !listVal.title.trim()) {
+          invalidCount += 1
+          continue
+        }
+        const cloned = JSON.parse(JSON.stringify(listVal)) as TodoListValue
+        if (listVal.group !== undefined) {
+          const normalizedGroup = normalizeListGroup(listVal.group)
+          if (normalizedGroup)
+            cloned.group = normalizedGroup
+          else
+            delete cloned.group
+        }
+        if (!fitsMutationPayloadLimit(cloned)) {
+          invalidCount += 1
+          continue
+        }
+        listInputs.push({
+          id: normalizedId,
+          kind: 'list',
+          value: cloned,
+        })
+      }
+      else if (rec.kind === 'task') {
+        const taskVal = rec.value as Record<string, unknown>
+        if (!validateBackupTaskValue(taskVal)) {
+          invalidCount += 1
+          continue
+        }
+        const cloned = JSON.parse(JSON.stringify(taskVal)) as TodoTaskValue
+        if (!cloned.status)
+          cloned.status = 'notStarted'
+        if (!fitsMutationPayloadLimit(cloned)) {
+          invalidCount += 1
+          continue
+        }
+        taskInputs.push({
+          id: normalizedId,
+          kind: 'task',
+          value: cloned,
+        })
+      }
+      else {
+        invalidCount += 1
+      }
+    }
+
+    if (invalidCount > 0)
+      throw new Error(`备份文件中包含 ${invalidCount} 条格式无效或超出大小限制的记录`)
+
+    if (listInputs.length === 0 && taskInputs.length === 0) {
+      return {
+        importedLists: 0,
+        importedTasks: 0,
+        skipped: 0,
+        aborted: false,
+        importedIds: [],
+      }
+    }
+
+    const validListIds = new Set<string>()
+    for (const existing of recordsMap.value.values()) {
+      if (existing.kind === 'list' && existing.deletedAt === null)
+        validListIds.add(existing.id.toLowerCase())
+    }
+    for (const list of listInputs) {
+      if (!recordsMap.value.has(list.id))
+        validListIds.add(list.id)
+    }
+
+    for (const task of taskInputs) {
+      const refListId = task.value.listId?.trim().toLowerCase()
+      if (refListId && validListIds.has(refListId))
+        task.value.listId = refListId
+      else
+        delete task.value.listId
+    }
+
+    return await importRecords([
+      ...listInputs,
+      ...taskInputs,
+    ], options)
   }
 
   function getAllRecords(): TodoRecord[] {
@@ -1943,7 +2378,14 @@ export const useTodoStore = defineStore('todo', () => {
     const targetEpoch = partitionEpoch
     const localOnly = targetUid === GUEST_PARTITION
 
-    if (resolvedOptions.expectedUid && resolvedOptions.expectedUid !== targetUid) {
+    if (
+      (resolvedOptions.expectedUid && resolvedOptions.expectedUid !== targetUid)
+      || (
+        targetUid !== GUEST_PARTITION
+        && resolvedOptions.expectedSessionId !== undefined
+        && (getAuth().sessionId ?? null) !== resolvedOptions.expectedSessionId
+      )
+    ) {
       return {
         importedLists: 0,
         importedTasks: 0,
@@ -1965,9 +2407,17 @@ export const useTodoStore = defineStore('todo', () => {
         return true
       if (resolvedOptions.expectedUid && activeUid.value !== resolvedOptions.expectedUid)
         return true
-      const authUid = getAuth().uid ?? GUEST_PARTITION
+      const auth = getAuth()
+      const authUid = auth.uid ?? GUEST_PARTITION
       if (authUid !== targetUid)
         return true
+      if (
+        targetUid !== GUEST_PARTITION
+        && resolvedOptions.expectedSessionId !== undefined
+        && (auth.sessionId ?? null) !== resolvedOptions.expectedSessionId
+      ) {
+        return true
+      }
       return false
     }
 
@@ -2085,6 +2535,7 @@ export const useTodoStore = defineStore('todo', () => {
     initialized,
     syncing,
     pendingCount,
+    guestMigratableCount,
     lastSyncedAt,
     activeNav,
     sortMode,
@@ -2127,6 +2578,7 @@ export const useTodoStore = defineStore('todo', () => {
     toggleChecklistItem,
     removeChecklistItem,
     deleteTask,
+    restoreDeletedTask,
     createList,
     updateList,
     renameList,
@@ -2137,6 +2589,8 @@ export const useTodoStore = defineStore('todo', () => {
     toggleGroupExpanded,
     deleteList,
     exportJson,
+    migrateGuestDataToActiveAccount,
+    importBackupJson,
     getAllRecords,
     importRecords,
     refreshTodayKey,

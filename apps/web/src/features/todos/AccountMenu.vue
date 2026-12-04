@@ -3,7 +3,7 @@ import { onClickOutside, useOnline } from '@vueuse/core'
 import { computed, nextTick, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import { formatRelativeTimestamp } from './date-utils'
-import { useTodoStore } from './store'
+import { GUEST_PARTITION, useTodoStore } from './store'
 import { useToast } from './use-toast'
 
 const emit = defineEmits<{
@@ -20,6 +20,8 @@ const avatarLoadFailed = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLDivElement | null>(null)
+const backupInputRef = ref<HTMLInputElement | null>(null)
+let pendingBackupImportTarget: { uid: string, sessionId: string | null } | null = null
 
 watch(avatarUrl, () => {
   avatarLoadFailed.value = false
@@ -133,17 +135,89 @@ async function handleSync() {
 
 async function handleExport() {
   closeMenu()
-  const snapshot = await store.exportJson()
-  const blob = new Blob([
-    JSON.stringify(snapshot, null, 2),
-  ], { type: 'application/json' })
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = `yunlefun-todos-${new Date().toISOString().slice(0, 10)}.json`
-  link.click()
-  URL.revokeObjectURL(url)
-  showToast({ message: '已导出 JSON 备份文件', tone: 'success' })
+  try {
+    const snapshot = await store.exportJson()
+    const blob = new Blob([
+      JSON.stringify(snapshot, null, 2),
+    ], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `yunlefun-todos-${new Date().toISOString().slice(0, 10)}.json`
+    link.click()
+    URL.revokeObjectURL(url)
+    showToast({ message: '已导出 JSON 备份文件', tone: 'success' })
+  }
+  catch (error) {
+    showToast({
+      message: error instanceof Error
+        ? error.message
+        : '导出 JSON 备份失败，请稍后重试',
+      tone: 'warning',
+    })
+  }
+}
+
+async function handleMigrateGuestData() {
+  closeMenu()
+  const outcome = await store.migrateGuestDataToActiveAccount()
+  if (outcome.listsMigrated === 0 && outcome.tasksMigrated === 0) {
+    showToast({ message: '本机离线数据已全部迁移过' })
+    return
+  }
+  showToast({
+    message: `已迁移 ${outcome.listsMigrated} 个清单与 ${outcome.tasksMigrated} 条待办至云端队列`,
+    tone: 'success',
+  })
+}
+
+function triggerImportBackup() {
+  pendingBackupImportTarget = {
+    uid: uid.value || GUEST_PARTITION,
+    sessionId: sessionId.value,
+  }
+  closeMenu()
+  backupInputRef.value?.click()
+}
+
+async function handleBackupFileChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0]
+  input.value = ''
+  const target = pendingBackupImportTarget
+  pendingBackupImportTarget = null
+  if (!file)
+    return
+  try {
+    const rawText = await file.text()
+    const res = await store.importBackupJson(rawText, target
+      ? { expectedUid: target.uid, expectedSessionId: target.sessionId }
+      : undefined)
+    if (res.error) {
+      const committed = res.importedLists + res.importedTasks
+      const msg = committed > 0
+        ? `已部分导入 ${res.importedLists} 个清单、${res.importedTasks} 条待办，随后失败：${res.error}`
+        : res.error
+      showToast({ message: msg, tone: 'warning' })
+      return
+    }
+    if (res.aborted) {
+      showToast({ message: '当前账号已切换，已取消导入备份', tone: 'warning' })
+      return
+    }
+    showToast({
+      message: `已导入 ${res.importedLists} 个清单、${res.importedTasks} 条待办（跳过 ${res.skipped} 项已存在）`,
+      tone: 'success',
+    })
+  }
+  catch (error) {
+    showToast({
+      message: error instanceof Error
+        ? error.message
+        : '导入 JSON 备份失败',
+      tone: 'warning',
+    })
+  }
 }
 
 async function handleSignOut() {
@@ -220,6 +294,17 @@ async function handleSignOut() {
         </button>
 
         <button
+          v-if="isAuthenticated && store.guestMigratableCount > 0"
+          type="button"
+          role="menuitem"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
+          @click="handleMigrateGuestData"
+        >
+          <span class="i-lucide-folder-input shrink-0 size-4.5" />
+          <span>导入本机离线数据（{{ store.guestMigratableCount }} 项）</span>
+        </button>
+
+        <button
           type="button"
           role="menuitem"
           class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
@@ -227,6 +312,16 @@ async function handleSignOut() {
         >
           <span class="i-lucide-download shrink-0 size-4.5" />
           <span>导出 JSON 备份</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+          @click="triggerImportBackup"
+        >
+          <span class="i-lucide-upload shrink-0 size-4.5" />
+          <span>导入 JSON 备份</span>
         </button>
 
         <button
@@ -254,6 +349,14 @@ async function handleSignOut() {
         </template>
       </div>
     </Transition>
+
+    <input
+      ref="backupInputRef"
+      type="file"
+      accept="application/json,.json"
+      class="hidden"
+      @change="handleBackupFileChange"
+    >
 
     <button
       ref="triggerRef"

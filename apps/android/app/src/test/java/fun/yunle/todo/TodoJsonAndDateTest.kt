@@ -172,4 +172,18 @@ class TodoJsonAndDateTest {
         val millis = TodoDateUtils.dateKeyToUtcMidnightMillis("2026-12-15")!!
         assertEquals("2026-12-15", TodoDateUtils.epochMillisToDateKey(millis))
     }
+
+    @Test
+    fun reminderParsingDefaultsIsReminderOnFromReminderPresenceUnlessExplicitlyFalse() {
+        val omittedFlag = TodoJson.parseTaskValue(
+            """{"title":"导入提醒","status":"notStarted","reminderDateTime":{"dateTime":"2026-12-05T09:00:00","timeZone":"Asia/Shanghai"}}""",
+        )
+        assertTrue(omittedFlag.isReminderOn)
+        assertEquals("2026-12-05T09:00:00", omittedFlag.reminderDateTime?.dateTime)
+
+        val explicitFalse = TodoJson.parseTaskValue(
+            """{"title":"关闭提醒","status":"notStarted","isReminderOn":false,"reminderDateTime":{"dateTime":"2026-12-05T09:00:00","timeZone":"Asia/Shanghai"}}""",
+        )
+        assertFalse(explicitFalse.isReminderOn)
+    }
 }

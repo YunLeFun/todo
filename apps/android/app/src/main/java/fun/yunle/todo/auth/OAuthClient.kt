@@ -165,15 +165,24 @@ class OAuthClient(
             if (sub.isEmpty()) {
                 throw OAuthTokenException(502, "invalid_userinfo", "认证服务返回了无效的用户资料")
             }
+            val hasProfileClaims = obj.has("name") ||
+                obj.has("nickname") ||
+                obj.has("preferred_username") ||
+                obj.has("picture")
             val displayName = listOf("name", "nickname", "preferred_username")
                 .asSequence()
+                .filter { !obj.isNull(it) }
                 .map { obj.optString(it, "").trim() }
                 .firstOrNull { it.isNotEmpty() }
-            val avatarUrl = sanitizeAvatarUrl(obj.optString("picture", ""))
+            val rawPicture = if (obj.isNull("picture")) "" else obj.optString("picture", "").trim()
+            val avatarUrl = sanitizeAvatarUrl(rawPicture)
+            val pictureRejected = rawPicture.isNotEmpty() && avatarUrl == null
             AuthUserInfo(
                 sub = sub,
                 displayName = displayName,
                 avatarUrl = avatarUrl,
+                hasProfileClaims = hasProfileClaims,
+                pictureRejected = pictureRejected,
             )
         } finally {
             conn.disconnect()

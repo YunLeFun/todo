@@ -1,7 +1,7 @@
 import type { TodoListValue, TodoRecord } from '@/features/sync'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
+import { createMemoryStorage, createSyncEngine, createTodoApiClient, deterministicLegacyAndroidMigrationId } from '@/features/sync'
 import { addDaysToKey } from '../date-utils'
 import { createLocalGroupStorage, createMemoryGroupStorage } from '../group-storage'
 import { useTodoStore } from '../store'
@@ -1041,5 +1041,291 @@ describe('useTodoStore', () => {
     expect(guestRaceCompletion).toBeNull()
     expect(await storage.listRecords('guest')).toHaveLength(guestRecordsBefore.length - 1)
     expect((await storage.listRecords('guest')).filter(r => r.kind === 'task' && !r.deletedAt)).toHaveLength(guestRaceCountBefore - 1)
+  })
+
+  it('supports offline export fallback, restoreDeletedTask, list move-to-inbox delete, guest migration, and JSON backup import', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const pushed: unknown[] = []
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'tok',
+      },
+      fetchImpl: async (input) => {
+        const url = String(input)
+        if (url.includes('/v1/todos/export'))
+          throw new Error('network error')
+        if (url.includes('/v1/todos/mutations')) {
+          pushed.push(url)
+          return Response.json({
+            record: {
+              id: crypto.randomUUID(),
+              kind: 'task',
+              version: 1,
+              value: { title: 'stub', status: 'notStarted' },
+              updatedAt: '2026-12-04T09:00:00Z',
+              deletedAt: null,
+            },
+          })
+        }
+        return Response.json({ records: [], cursor: '0', hasMore: false })
+      },
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    let authedUid: string | null = null
+    let online = false
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({
+        status: authedUid ? 'authenticated' : 'guest',
+        uid: authedUid,
+        sessionId: authedUid ? 'sess-1' : null,
+      }),
+      isOnline: () => online,
+    })
+
+    await store.switchPartition(null)
+    await store.createList('本地清单')
+    const localListId = store.lists[0].id
+    await store.createTask({ title: '本地待办', listId: localListId })
+    const createdTask = store.tasks[0]
+
+    // Delete & restoreDeletedTask
+    await store.deleteTask(createdTask.id)
+    expect(store.tasks).toHaveLength(0)
+    expect(await store.restoreDeletedTask({ value: createdTask.value })).toBe(true)
+    expect(store.tasks).toHaveLength(1)
+    expect(store.tasks[0].value.title).toBe('本地待办')
+    expect(store.tasks[0].value.listId).toBe(localListId)
+
+    // Delete non-empty list with moveTasksToInbox -> moves tasks to Inbox then deletes list
+    await store.deleteList(localListId, { moveTasksToInbox: true })
+    expect(store.lists).toHaveLength(0)
+    expect(store.tasks).toHaveLength(1)
+    expect(store.tasks[0].value.listId).toBeUndefined()
+
+    // Re-create a list & task in guest so migration has 2 items
+    await store.createList('迁移清单')
+    await store.createTask({ title: '迁移待办', listId: store.lists[0].id })
+
+    // Switch to authenticated partition (offline)
+    authedUid = 'uid-cloud'
+    await store.switchPartition('uid-cloud')
+    expect(store.guestMigratableCount).toBe(3) // 1 inbox task + 1 list + 1 list task
+
+    const migrated = await store.migrateGuestDataToActiveAccount()
+    expect(migrated).toEqual({ listsMigrated: 1, tasksMigrated: 2 })
+    expect(store.guestMigratableCount).toBe(0)
+    expect(store.lists).toHaveLength(1)
+    expect(store.tasks).toHaveLength(2)
+
+    // Idempotent second run
+    expect(await store.migrateGuestDataToActiveAccount()).toEqual({ listsMigrated: 0, tasksMigrated: 0 })
+
+    // Offline / pending exportJson falls back cleanly to local snapshot instead of throwing
+    expect(deterministicLegacyAndroidMigrationId('uid-cloud', 'src-1')).toBe('0db6b727-a3a9-36b2-8853-cd28d7a655ac')
+    online = true
+    const exported = await store.exportJson()
+    expect(exported.format).toBe('yunlefun/todo-backup')
+    expect(exported.records.length).toBe(3)
+
+    // Import JSON backup into a fresh partition
+    authedUid = 'uid-restore'
+    await store.switchPartition('uid-restore')
+    const imported = await store.importBackupJson(JSON.stringify(exported))
+    expect(imported.importedLists).toBe(1)
+    expect(imported.importedTasks).toBe(2)
+    expect(store.lists).toHaveLength(1)
+    expect(store.tasks).toHaveLength(2)
+
+    // Reject malformed backup records (e.g. numeric body.content) before writing anything
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'bad-task-1',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '坏正文',
+            status: 'notStarted',
+            body: { content: 123 },
+          },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
+
+    // List-first ordering + orphan listId stripping + session mismatch abort
+    const listBeforeCheck = await store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 't-before-list',
+          kind: 'task',
+          version: 1,
+          value: { title: '先任务后清单', status: 'notStarted', listId: 'l-after' },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+        {
+          id: 't-orphan-list',
+          kind: 'task',
+          version: 1,
+          value: { title: '孤立清单引用', status: 'notStarted', listId: 'nonexistent-list' },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+        {
+          id: 'l-after',
+          kind: 'list',
+          version: 1,
+          value: { title: '后续清单' },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }), { expectedUid: 'uid-restore', expectedSessionId: 'sess-1' })
+    expect(listBeforeCheck.importedLists).toBe(1)
+    expect(listBeforeCheck.importedTasks).toBe(2)
+    expect(store.tasks.find(t => t.id === 't-orphan-list')?.value.listId).toBeUndefined()
+    const restoreMutations = await storage.listMutations('uid-restore')
+    const idxList = restoreMutations.findIndex(m => m.id === 'l-after')
+    const idxTask = restoreMutations.findIndex(m => m.id === 't-before-list')
+    expect(idxList).toBeGreaterThanOrEqual(0)
+    expect(idxTask).toBeGreaterThan(idxList)
+
+    // Supports string body, partial linkedResources (Microsoft import shapes), and strips tombstoned listId
+    await storage.putRecords('uid-restore', [
+      {
+        id: 'tombstone-list',
+        kind: 'list',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-04T08:00:00Z',
+        deletedAt: '2026-12-04T08:05:00Z',
+      },
+    ])
+    await store.switchPartition('uid-restore')
+    const validFlexible = await store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'tombstone-list',
+          kind: 'list',
+          version: 1,
+          value: { title: '已删除的清单' },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+        {
+          id: 't-flexible-1',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '字符串正文与微软链接',
+            status: 'notStarted',
+            body: '纯文本字符串正文',
+            listId: 'tombstone-list',
+            linkedResources: [
+              { webUrl: 'https://yunle.fun/a' },
+              { applicationName: 'Microsoft Outlook' },
+            ],
+          },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }), { expectedUid: 'uid-restore', expectedSessionId: 'sess-1' })
+    expect(validFlexible.importedTasks).toBe(1)
+    const flexTask = store.tasks.find(t => t.id === 't-flexible-1')
+    expect(flexTask?.value.listId).toBeUndefined()
+    expect(flexTask?.value.body).toBe('纯文本字符串正文')
+
+    // exportJson aborts even if a remote export request itself succeeded after an account switch
+    let exportSuccessUid = 'uid-export-ok'
+    let exportSuccessSession = 'sess-ok'
+    const successSwitchPinia = createPinia()
+    setActivePinia(successSwitchPinia)
+    const store3 = useTodoStore()
+    const switchOnSuccessApi = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'tok',
+      },
+      fetchImpl: async (input) => {
+        if (String(input).includes('/v1/todos/export')) {
+          exportSuccessUid = 'uid-switched'
+          exportSuccessSession = 'sess-switched'
+          await store3.switchPartition('uid-switched')
+          return Response.json({ records: [], cursor: '1', exportedAt: '2026-12-04T09:00:00Z' })
+        }
+        return Response.json({ records: [], cursor: '0', hasMore: false })
+      },
+    })
+    store3.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine: createSyncEngine({ storage, apiClient: switchOnSuccessApi }),
+      getAuthSnapshot: () => ({ status: 'authenticated', uid: exportSuccessUid, sessionId: exportSuccessSession }),
+      isOnline: () => true,
+    })
+    await store3.switchPartition('uid-export-ok')
+    await expect(store3.exportJson()).rejects.toThrow('当前账号已切换')
+
+    // Mismatched expectedSessionId aborts import cleanly
+    const abortedImport = await store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 't-abort',
+          kind: 'task',
+          version: 1,
+          value: { title: '不应写入', status: 'notStarted' },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }), { expectedUid: 'uid-restore', expectedSessionId: 'wrong-session' })
+    expect(abortedImport.aborted).toBe(true)
+
+    // exportJson aborts cleanly if account switches while remote export is in flight
+    let exportUid = 'uid-export-a'
+    let exportSession = 'sess-a'
+    const exportStorePinia = createPinia()
+    setActivePinia(exportStorePinia)
+    const store2 = useTodoStore()
+    const switchDuringExportApi = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'tok',
+      },
+      fetchImpl: async (input) => {
+        if (String(input).includes('/v1/todos/export')) {
+          exportUid = 'uid-other'
+          exportSession = 'sess-b'
+          await store2.switchPartition('uid-other')
+          throw new Error('aborted after switch')
+        }
+        return Response.json({ records: [], cursor: '0', hasMore: false })
+      },
+    })
+    store2.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine: createSyncEngine({ storage, apiClient: switchDuringExportApi }),
+      getAuthSnapshot: () => ({ status: 'authenticated', uid: exportUid, sessionId: exportSession }),
+      isOnline: () => true,
+    })
+    await store2.switchPartition('uid-export-a')
+    await expect(store2.exportJson()).rejects.toThrow('当前账号已切换')
   })
 })

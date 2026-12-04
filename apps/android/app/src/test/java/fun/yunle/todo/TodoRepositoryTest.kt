@@ -7,7 +7,10 @@ import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.QueuedMutation
 import `fun`.yunle.todo.data.model.SyncPageResponse
+import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoListGroupRef
+import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
+import `fun`.yunle.todo.data.model.TodoRecurrencePreset
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
@@ -265,5 +268,65 @@ class TodoRepositoryTest {
         assertEquals("未保存的备注草稿", reconciled.noteText)
         assertEquals("未提交的步骤输入", reconciled.newStepText)
         assertTrue(reconciled.important)
+    }
+
+    @Test
+    fun recurringCompletionSpawnsNextOccurrenceAndUndoDeletesIt() {
+        val repo = createRepository()
+        val today = java.time.LocalDate.of(2026, 12, 4)
+        val todayKey = TodoDateUtils.todayKey(today)
+        val rec = TodoRecurrenceEngine.buildRecurrence(TodoRecurrencePreset.DAILY, todayKey, today)!!
+        val reminder = TodoDateTime(dateTime = "${todayKey}T09:00:00", timeZone = "Asia/Shanghai")
+
+        val task = repo.createTask(
+            title = "每日喝水",
+            dueDateKey = todayKey,
+            reminderDateTime = reminder,
+            isReminderOn = true,
+            recurrence = rec,
+            myDayDate = todayKey,
+        )!!
+        assertTrue(task.value.isInMyDay(today))
+        assertTrue(task.value.isTodayOrMyDay(today))
+
+        val res = repo.toggleTaskCompletedWithResult(task.id, today = today)!!
+        assertTrue(res.updatedParent.value.isCompleted)
+        val child = res.spawnedSuccessor
+        assertNotNull(child)
+        assertEquals("2026-12-05", child!!.value.dueDateKey)
+        assertTrue(child.value.isReminderOn)
+        assertEquals("2026-12-05T09:00:00", child.value.reminderDateTime?.dateTime)
+        assertNull(child.value.myDayDate)
+
+        repo.undoTaskCompletion(task.id, res.previousStatus, child.id, expectedUid = "other-uid")
+        assertTrue(repo.getTask(task.id)!!.value.isCompleted)
+        assertNotNull(repo.getTask(child.id))
+
+        repo.undoTaskCompletion(task.id, res.previousStatus, child.id, expectedUid = repo.snapshot.value.activeUid)
+        assertFalse(repo.getTask(task.id)!!.value.isCompleted)
+        assertNull(repo.getTask(child.id))
+
+        // If another device/user already completed the spawned successor, undoing parent keeps it intact.
+        val res2 = repo.toggleTaskCompletedWithResult(task.id, today = today)!!
+        val child2 = res2.spawnedSuccessor!!
+        repo.completeTaskFromWidget(child2.id, expectedUid = repo.snapshot.value.activeUid)
+        repo.undoTaskCompletion(task.id, res2.previousStatus, child2.id, expectedUid = repo.snapshot.value.activeUid)
+        assertFalse(repo.getTask(task.id)!!.value.isCompleted)
+        assertNotNull(repo.getTask(child2.id))
+        assertTrue(repo.getTask(child2.id)!!.value.isCompleted)
+    }
+
+    @Test
+    fun widgetCompletionVerifiesExpectedUidAndCompletesExplicitly() {
+        val repo = createRepository()
+        val task = repo.createTask(title = "小组件任务")!!
+        assertFalse(repo.completeTaskFromWidget(task.id, expectedUid = "other-uid"))
+        assertFalse(repo.getTask(task.id)!!.value.isCompleted)
+
+        assertTrue(repo.completeTaskFromWidget(task.id, expectedUid = repo.snapshot.value.activeUid))
+        assertTrue(repo.getTask(task.id)!!.value.isCompleted)
+        // Explicit completion is idempotent, does not toggle back to incomplete.
+        assertFalse(repo.completeTaskFromWidget(task.id, expectedUid = repo.snapshot.value.activeUid))
+        assertTrue(repo.getTask(task.id)!!.value.isCompleted)
     }
 }

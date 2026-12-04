@@ -33,9 +33,11 @@ import {
   extractPlainTextNote,
   formatReminderDisplay,
   formatReminderInputValue,
+  getNotificationPermission,
   getRecurrenceLabel,
   getRecurrencePreset,
   isReminderActive,
+  requestNotificationPermission,
   TODO_STATUSES,
 } from '@/features/sync'
 import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
@@ -45,6 +47,7 @@ import { useToast } from './use-toast'
 
 const props = defineProps<{
   task?: TodoTaskItem | null
+  onToggleComplete?: (taskId: string) => Promise<void> | void
 }>()
 
 const INBOX_SENTINEL = '__inbox__'
@@ -68,7 +71,11 @@ const newStepTitle = ref('')
 const dueDateDraft = ref('')
 const reminderDraft = ref('')
 const savedIndicator = ref(false)
+const notificationPermission = ref(getNotificationPermission())
 let savedTimer: ReturnType<typeof setTimeout> | null = null
+let activeDraftTaskId: string | null = null
+let activeOriginalTitle = ''
+let activeOriginalNote = ''
 
 function markSaved() {
   savedIndicator.value = true
@@ -79,7 +86,27 @@ function markSaved() {
   }, 1800)
 }
 
+function flushDirtyDraftsFor(taskId: string | null, originalTitle: string, originalNote: string) {
+  if (!taskId)
+    return
+  const patch: { title?: string, noteText?: string } = {}
+  if (titleDirty.value) {
+    titleDirty.value = false
+    const trimmed = titleDraft.value.trim()
+    if (trimmed && trimmed !== originalTitle)
+      patch.title = trimmed
+  }
+  if (noteDirty.value) {
+    noteDirty.value = false
+    if (noteDraft.value !== originalNote)
+      patch.noteText = noteDraft.value
+  }
+  if (patch.title !== undefined || patch.noteText !== undefined)
+    void store.updateTask(taskId, patch)
+}
+
 onBeforeUnmount(() => {
+  flushDirtyDraftsFor(activeDraftTaskId, activeOriginalTitle, activeOriginalNote)
   if (savedTimer !== null)
     clearTimeout(savedTimer)
 })
@@ -97,16 +124,22 @@ watch(
   async ([nextId], prev) => {
     const prevId = prev?.[0]
     const current = task.value
-    if (!current)
-      return
-    if (nextId !== prevId) {
+    if (prevId && nextId !== prevId) {
+      flushDirtyDraftsFor(prevId, activeOriginalTitle, activeOriginalNote)
       titleDirty.value = false
       noteDirty.value = false
     }
+    if (!current) {
+      activeDraftTaskId = null
+      return
+    }
+    activeDraftTaskId = current.id
+    activeOriginalTitle = current.value.title
+    activeOriginalNote = extractPlainTextNote(current.value.body)
     if (!titleDirty.value)
       titleDraft.value = current.value.title
     if (!noteDirty.value)
-      noteDraft.value = extractPlainTextNote(current.value.body)
+      noteDraft.value = activeOriginalNote
     dueDateDraft.value = extractDueDateInput(current.value)
     reminderDraft.value = isReminderActive(current.value)
       ? formatReminderInputValue(current.value.reminderDateTime)
@@ -164,6 +197,12 @@ const recurrenceOptions = computed(() => {
 const todayStr = computed(() => store.todayKey)
 const tomorrowStr = computed(() => addDaysToKey(store.todayKey, 1))
 const nextMondayStr = computed(() => getNextMondayKey(store.todayKey))
+const tonightPresetLabel = computed(() => {
+  const now = new Date(store.nowMs)
+  return now.getHours() >= 20
+    ? '明晚 20:00'
+    : '今晚 20:00'
+})
 const dueDateLabel = computed(() => {
   if (!dueDateDraft.value)
     return null
@@ -283,8 +322,31 @@ function openDatePicker(event?: MouseEvent) {
 async function commitStatus(next: string) {
   if (!task.value)
     return
+  if (next === 'completed' && task.value.value.status !== 'completed' && props.onToggleComplete) {
+    await props.onToggleComplete(task.value.id)
+    markSaved()
+    return
+  }
   if (await store.updateTask(task.value.id, { status: next as TodoStatus }))
     markSaved()
+}
+
+async function handleToggleCompleteClick() {
+  if (!task.value)
+    return
+  if (props.onToggleComplete) {
+    await props.onToggleComplete(task.value.id)
+    return
+  }
+  await store.toggleTaskComplete(task.value.id)
+}
+
+async function handleEnableBrowserNotifications() {
+  notificationPermission.value = await requestNotificationPermission()
+  if (notificationPermission.value === 'granted')
+    showToast({ message: '已开启浏览器提醒通知', tone: 'success' })
+  else if (notificationPermission.value === 'denied')
+    showToast({ message: '浏览器通知权限已被拒绝，可在地址栏权限设置中重新允许', tone: 'warning' })
 }
 
 async function toggleMyDay() {
@@ -337,7 +399,10 @@ async function applyReminderPreset(preset: '1h' | 'tonight' | 'tomorrowMorning')
     target = new Date(now.getTime() + 3_600_000)
   }
   else if (preset === 'tonight') {
-    target = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 20, 0, 0)
+    const dayOffset = now.getHours() >= 20
+      ? 1
+      : 0
+    target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, 20, 0, 0)
   }
   else {
     target = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0)
@@ -416,9 +481,23 @@ async function handleDeleteTask() {
   const originSessionId = sessionId.value
   const targetId = task.value.id
   const title = task.value.value.title
+  const snapshot = {
+    value: JSON.parse(JSON.stringify(task.value.value)),
+  }
   const deleted = await store.deleteTask(targetId)
-  if (deleted && store.activeUid === originUid && sessionId.value === originSessionId)
-    showToast({ message: `已删除「${title}」` })
+  if (deleted && store.activeUid === originUid && sessionId.value === originSessionId) {
+    showToast({
+      message: `已删除「${title}」`,
+      scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      durationMs: 5000,
+      actionLabel: '撤销',
+      onAction: async () => {
+        if (store.activeUid !== originUid || sessionId.value !== originSessionId)
+          return
+        await store.restoreDeletedTask(snapshot)
+      },
+    })
+  }
 }
 </script>
 
@@ -482,7 +561,7 @@ async function handleDeleteTask() {
             :class="isCompleted
               ? 'border-brand/25 bg-brand-soft text-brand'
               : 'border-transparent bg-bg-soft/80 text-fg-muted hover:bg-fg/6 hover:text-fg'"
-            @click="store.toggleTaskComplete(task.id)"
+            @click="handleToggleCompleteClick"
           >
             <span class="i-lucide-check-circle-2 size-4" />
             {{ isCompleted ? '已完成' : '标记完成' }}
@@ -729,7 +808,7 @@ async function handleDeleteTask() {
               class="text-xs text-fg-muted px-2.5 rounded-ylf-xs bg-bg-soft/80 h-7 cursor-pointer transition hover:text-fg hover:bg-fg/6"
               @click="applyReminderPreset('tonight')"
             >
-              今晚 20:00
+              {{ tonightPresetLabel }}
             </button>
             <button
               type="button"
@@ -780,6 +859,17 @@ async function handleDeleteTask() {
               @click="commitReminderValue('')"
             >
               <span class="i-lucide-x size-3.5" />
+            </button>
+          </div>
+          <div class="text-[11px] text-fg-subtle flex flex-wrap gap-2 items-center justify-between">
+            <span>网页端提醒仅在标签页开启时触发</span>
+            <button
+              v-if="notificationPermission === 'default'"
+              type="button"
+              class="text-brand font-medium cursor-pointer hover:underline"
+              @click="handleEnableBrowserNotifications"
+            >
+              开启浏览器通知
             </button>
           </div>
         </div>
