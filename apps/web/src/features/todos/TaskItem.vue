@@ -116,8 +116,8 @@ const parsedListBadge = computed(() => {
     :class="selected
       ? 'bg-brand-soft'
       : keyboardFocused
-        ? 'bg-bg-soft/90'
-        : 'hover:bg-bg-soft/65'"
+        ? 'bg-bg-soft/90 dark:bg-surface-raised/80'
+        : 'hover:bg-bg-soft/65 dark:hover:bg-surface-raised/60'"
     @click="emit('select', task.id)"
     @keydown.enter.self="emit('select', task.id)"
   >

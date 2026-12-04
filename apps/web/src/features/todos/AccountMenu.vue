@@ -165,7 +165,7 @@ async function handleSignOut() {
           type="button"
           role="menuitem"
           :disabled="store.syncing || !isOnline"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft disabled:opacity-55 disabled:cursor-not-allowed"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft disabled:opacity-55 disabled:cursor-not-allowed dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
           @click="handleSync"
         >
           <span
@@ -180,7 +180,7 @@ async function handleSignOut() {
         <button
           type="button"
           role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
           @click="closeMenu(); emit('openMicrosoftImport')"
         >
           <span class="i-lucide-cloud-download shrink-0 size-4.5" />
@@ -190,7 +190,7 @@ async function handleSignOut() {
         <button
           type="button"
           role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
           @click="handleExport"
         >
           <span class="i-lucide-download shrink-0 size-4.5" />

@@ -66,13 +66,13 @@ val TodoGlanceColorProviders = ColorProviders(
         error = Color(0xFFDC2626),
     ),
     dark = darkColorScheme(
-        primary = Color(0xFF60A5FA),
-        onPrimary = Color(0xFF0F172A),
-        surface = Color(0xFF111827),
-        onSurface = Color(0xFFF8FAFC),
-        surfaceVariant = Color(0xFF1E293B),
-        onSurfaceVariant = Color(0xFF94A3B8),
-        error = Color(0xFFF87171),
+        primary = Color(0xFFA8C7FA),
+        onPrimary = Color(0xFF062E6F),
+        surface = Color(0xFF1D2024),
+        onSurface = Color(0xFFE2E2E9),
+        surfaceVariant = Color(0xFF282A2F),
+        onSurfaceVariant = Color(0xFFC4C6D0),
+        error = Color(0xFFF2B8B5),
     ),
 )
 
