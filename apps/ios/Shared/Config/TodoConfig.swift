@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 nonisolated enum TodoSharedStorageError: Error, LocalizedError, Equatable {
@@ -14,22 +15,107 @@ nonisolated enum TodoSharedStorageError: Error, LocalizedError, Equatable {
     }
 }
 
-/// Runtime endpoint, OAuth, and shared App Group configuration aligned with `@yunlefun/todo` and `YunLeFun/api`.
+/// Runtime endpoint, OAuth, and shared App Group configuration resolved from Info.plist with official defaults.
 nonisolated enum TodoConfig {
-    static let authOrigin = "https://auth.yunle.fun"
-    static let apiOrigin = "https://todo-api.yunle.fun"
-    static let todoResource = "https://todo-api.yunle.fun"
+    private static func infoString(_ key: String, default fallback: String, trimTrailingSlash: Bool = false) -> String {
+        guard let raw = Bundle.main.object(forInfoDictionaryKey: key) as? String else {
+            return trimTrailingSlash ? fallback.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : fallback
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.contains("$(") {
+            return trimTrailingSlash ? fallback.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : fallback
+        }
+        // When the key is explicitly present in Info.plist (e.g. intentionally blank optional URL),
+        // respect empty strings for optional keys while falling back if a required endpoint is empty.
+        return trimTrailingSlash ? trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : trimmed
+    }
+
+    private static func requiredInfoString(_ key: String, default fallback: String, trimTrailingSlash: Bool = false) -> String {
+        let value = infoString(key, default: fallback, trimTrailingSlash: trimTrailingSlash)
+        return value.isEmpty ? (trimTrailingSlash ? fallback.trimmingCharacters(in: CharacterSet(charactersIn: "/")) : fallback) : value
+    }
+
+    static var authOrigin: String {
+        requiredInfoString("TodoAuthOrigin", default: "https://auth.yunle.fun", trimTrailingSlash: true)
+    }
+
+    static var apiOrigin: String {
+        requiredInfoString("TodoApiOrigin", default: "https://todo-api.yunle.fun", trimTrailingSlash: true)
+    }
+
+    static var todoResource: String {
+        requiredInfoString("TodoResource", default: apiOrigin)
+    }
+
     static let todoScopes = "openid profile offline_access todos:read todos:write"
-    static let clientId = "todo-ios"
-    static let redirectUri = "fun.yunle.todo:/oauth/callback"
-    static let callbackScheme = "fun.yunle.todo"
-    static let privacyPolicyUrl = "https://www.yunle.fun/privacy"
-    static let accountManagementUrl = "https://auth.yunle.fun"
+
+    static var clientId: String {
+        requiredInfoString("TodoClientId", default: "todo-ios")
+    }
+
+    static var callbackScheme: String {
+        requiredInfoString("TodoCallbackScheme", default: "fun.yunle.todo")
+    }
+
+    static var redirectUri: String {
+        requiredInfoString("TodoRedirectUri", default: "\(callbackScheme):/oauth/callback")
+    }
+
+    static var callbackPath: String {
+        if let path = URL(string: redirectUri)?.path, !path.isEmpty {
+            return path
+        }
+        if let colonIdx = redirectUri.firstIndex(of: ":") {
+            let afterScheme = String(redirectUri[redirectUri.index(after: colonIdx)...])
+            let pathOnly = String(afterScheme.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            if !pathOnly.isEmpty {
+                return pathOnly
+            }
+        }
+        return "/oauth/callback"
+    }
+
+    static var webOrigin: String {
+        infoString("TodoWebOrigin", default: "https://todo.yunle.fun", trimTrailingSlash: true)
+    }
+
+    static var privacyPolicyUrl: String {
+        infoString("TodoPrivacyPolicyUrl", default: "https://www.yunle.fun/privacy")
+    }
+
+    static var accountManagementUrl: String {
+        infoString("TodoAccountManagementUrl", default: authOrigin)
+    }
+
     static let localUid = "local"
     static let backgroundSyncTaskIdentifier = "fun.yunle.todo.sync"
     static let darwinStoreChangedNotification = "fun.yunle.todo.storeChanged"
 
-    private static let activeUidDefaultsKey = "yunle.todo.activeUid"
+    static let officialDeploymentId = "https://auth.yunle.fun|https://todo-api.yunle.fun|todo-ios|https://todo-api.yunle.fun"
+    static var deploymentId: String {
+        "\(authOrigin)|\(apiOrigin)|\(clientId)|\(todoResource)"
+    }
+
+    private static func deploymentShortHash(_ raw: String) -> String {
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static var defaultDatabaseFileName: String {
+        let current = deploymentId
+        if current == officialDeploymentId {
+            return "yunle_todo.sqlite"
+        }
+        return "yunle_todo_\(deploymentShortHash(current)).sqlite"
+    }
+
+    private static var activeUidDefaultsKey: String {
+        let current = deploymentId
+        if current == officialDeploymentId {
+            return "yunle.todo.activeUid"
+        }
+        return "yunle.todo.activeUid.\(deploymentShortHash(current))"
+    }
     private static let unresolvedUidSentinel = "__unresolved__"
 
     static var isRunningUnderXCTest: Bool {
@@ -91,7 +177,7 @@ nonisolated enum TodoConfig {
     }
 
     static func resolveSharedDatabaseURL(
-        fileName: String = "yunle_todo.sqlite",
+        fileName: String = defaultDatabaseFileName,
         requireAppGroup: Bool = !isRunningUnderXCTest,
         containerURLProvider: ((String) -> URL?)? = nil
     ) throws -> URL {
@@ -125,7 +211,7 @@ nonisolated enum TodoConfig {
         return dir.appendingPathComponent(fileName)
     }
 
-    static func sharedDatabaseURL(fileName: String = "yunle_todo.sqlite") -> URL {
+    static func sharedDatabaseURL(fileName: String = defaultDatabaseFileName) -> URL {
         if let url = try? resolveSharedDatabaseURL(fileName: fileName, requireAppGroup: false) {
             return url
         }

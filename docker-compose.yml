@@ -1,0 +1,51 @@
+services:
+  todo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: yunlefun-todo:latest
+    container_name: yunle-todo
+    restart: unless-stopped
+    ports:
+      - '${PORT:-8787}:8787'
+    environment:
+      AUTH_MODE: ${AUTH_MODE:-self-hosted}
+      PORT: '8787'
+      SQLITE_PATH: /data/todo.sqlite
+      STATIC_DIR: /app/public
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8787}
+      AUTH_ORIGIN: ${AUTH_ORIGIN:-}
+      TODO_RESOURCE: ${TODO_RESOURCE:-}
+      ALLOWED_WEB_ORIGINS: ${ALLOWED_WEB_ORIGINS:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      WEB_CLIENT_IDS: ${WEB_CLIENT_IDS:-todo-web}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      DEV_ALLOW_LOCALHOST: ${DEV_ALLOW_LOCALHOST:-false}
+      ALLOW_ISSUER_SWITCH: ${ALLOW_ISSUER_SWITCH:-false}
+      JWT_SECRET: ${JWT_SECRET:-}
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ADMIN_PASSWORD_HASH: ${ADMIN_PASSWORD_HASH:-}
+      ADMIN_PASSWORD_RESET_TOKEN: ${ADMIN_PASSWORD_RESET_TOKEN:-}
+      INVITE_CODE: ${INVITE_CODE:-}
+      MAX_USERS: ${MAX_USERS:-10}
+      ANDROID_REDIRECT_URI: ${ANDROID_REDIRECT_URI:-fun.yunle.todo:/oauth/callback}
+      IOS_REDIRECT_URI: ${IOS_REDIRECT_URI:-fun.yunle.todo:/oauth/callback}
+      EXTERNAL_AUTH_ISSUER: ${EXTERNAL_AUTH_ISSUER:-https://auth.yunle.fun/api/auth}
+      EXTERNAL_JWKS_URL: ${EXTERNAL_JWKS_URL:-}
+      EXTERNAL_AUTH_ALGS: ${EXTERNAL_AUTH_ALGS:-EdDSA}
+      EXTERNAL_AUTH_TYP: ${EXTERNAL_AUTH_TYP:-at+jwt}
+      EXTERNAL_MAX_TOKEN_AGE_SECONDS: ${EXTERNAL_MAX_TOKEN_AGE_SECONDS:-300}
+      EXTERNAL_ALLOWED_CLIENT_IDS: ${EXTERNAL_ALLOWED_CLIENT_IDS:-}
+      EXTERNAL_REQUIRE_AZP_MATCH: ${EXTERNAL_REQUIRE_AZP_MATCH:-true}
+      EXTERNAL_ALLOW_USERINFO_AUD: ${EXTERNAL_ALLOW_USERINFO_AUD:-true}
+      EXTERNAL_ACCOUNT_STATUS_URL: ${EXTERNAL_ACCOUNT_STATUS_URL:-}
+      EXTERNAL_ACCOUNT_STATUS_SECRET: ${EXTERNAL_ACCOUNT_STATUS_SECRET:-}
+      EXTERNAL_REQUIRE_STATUS_CHECK: ${EXTERNAL_REQUIRE_STATUS_CHECK:-}
+      ALLOWED_SUBJECTS: ${ALLOWED_SUBJECTS:-}
+      REQUIRE_SUBJECT_ALLOWLIST: ${REQUIRE_SUBJECT_ALLOWLIST:-true}
+    volumes:
+      - todo_data:/data
+
+volumes:
+  todo_data:

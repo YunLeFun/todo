@@ -66,11 +66,11 @@ function cloneGroups(groups: LocalListGroup[]): LocalListGroup[] {
 /**
  * Create a per-UID localStorage-backed GroupStorage with safe in-memory fallback.
  */
-export function createLocalGroupStorage(): GroupStorage {
+export function createLocalGroupStorage(storagePrefix: string = GROUP_STORAGE_PREFIX): GroupStorage {
   const memoryFallback = new Map<string, LocalListGroup[]>()
 
   function storageKey(uid: string): string {
-    return `${GROUP_STORAGE_PREFIX}${uid}`
+    return `${storagePrefix}${uid}`
   }
 
   function loadGroups(uid: string): LocalListGroup[] {
@@ -123,9 +123,9 @@ export function createLocalGroupStorage(): GroupStorage {
     const onStorage = (event: StorageEvent) => {
       if (event.storageArea !== window.localStorage || !event.key)
         return
-      if (!event.key.startsWith(GROUP_STORAGE_PREFIX))
+      if (!event.key.startsWith(storagePrefix))
         return
-      const uid = event.key.slice(GROUP_STORAGE_PREFIX.length)
+      const uid = event.key.slice(storagePrefix.length)
       if (uid)
         listener(uid)
     }
@@ -178,8 +178,8 @@ export function createMemoryGroupStorage(): GroupStorage {
 /**
  * Resolve localStorage-backed GroupStorage in browsers with an in-memory fallback.
  */
-export function createDefaultGroupStorage(): GroupStorage {
+export function createDefaultGroupStorage(storagePrefix: string = GROUP_STORAGE_PREFIX): GroupStorage {
   if (typeof window !== 'undefined' && typeof window.localStorage !== 'undefined')
-    return createLocalGroupStorage()
+    return createLocalGroupStorage(storagePrefix)
   return createMemoryGroupStorage()
 }

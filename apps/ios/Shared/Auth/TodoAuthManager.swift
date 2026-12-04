@@ -14,6 +14,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     private let storage: AuthSessionStorage
     private let oauthClient: OAuthClient
     private let nowMs: @Sendable () -> Int64
+    private let deploymentId: String
     private let lock = NSLock()
 
     private var callbackGeneration: Int64 = 0
@@ -32,12 +33,14 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     init(
         storage: AuthSessionStorage,
         oauthClient: OAuthClient = OAuthClient(),
-        nowMs: @escaping @Sendable () -> Int64 = { TodoDateUtils.currentEpochMillis() }
+        nowMs: @escaping @Sendable () -> Int64 = { TodoDateUtils.currentEpochMillis() },
+        deploymentId: String = TodoConfig.deploymentId
     ) {
         self.storage = storage
         self.oauthClient = oauthClient
         self.nowMs = nowMs
-        self._snapshot = Self.readInitialSnapshot(storage: storage)
+        self.deploymentId = deploymentId
+        self._snapshot = Self.readInitialSnapshot(storage: storage, deploymentId: deploymentId)
     }
 
     private func withLock<T>(_ body: () throws -> T) rethrows -> T {
@@ -79,6 +82,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         nonce: nonce,
                         codeVerifier: codeVerifier,
                         redirectUri: redirectUri,
+                        deploymentId: deploymentId,
                         createdAt: nowMs()
                     )
                 )
@@ -133,6 +137,14 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         }
                         return .success(nil)
                     }
+                    let flowDeployment = (consumed.deploymentId?.isEmpty == false) ? consumed.deploymentId! : TodoConfig.officialDeploymentId
+                    guard flowDeployment == deploymentId else {
+                        let msg = "授权会话与当前部署不匹配，请重新发起登录"
+                        if activeCallbackGeneration == nil && !_snapshot.busy {
+                            updateSnapshotLocked(_snapshot.with(errorMessage: msg))
+                        }
+                        return .success(nil)
+                    }
                     let gen = callbackGeneration
                     activeCallbackGeneration = gen
                     updateSnapshotLocked(_snapshot.with(busy: true, errorMessage: .set(nil)))
@@ -177,6 +189,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         PersistedAuthSession(
                             uid: uid,
                             sessionId: sessionId,
+                            deploymentId: deploymentId,
                             refreshToken: refreshToken,
                             reauthRequired: false,
                             updatedAt: nowMs()
@@ -216,7 +229,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 {
                     let enriched: AuthSnapshot = withLock {
                         guard sessionGeneration == initial.generation,
-                              let current = try? storage.readSession(),
+                              let current = try? readMatchingSessionLocked(),
                               current.uid == uid,
                               current.sessionId == sessionId
                         else {
@@ -227,6 +240,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                             PersistedAuthSession(
                                 uid: current.uid,
                                 sessionId: current.sessionId,
+                                deploymentId: deploymentId,
                                 refreshToken: current.refreshToken,
                                 reauthRequired: current.reauthRequired,
                                 updatedAt: current.updatedAt,
@@ -256,7 +270,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 withLock {
                     if activeCallbackGeneration == prepared.startGeneration {
                         activeCallbackGeneration = nil
-                        var fallback = Self.readInitialSnapshot(storage: storage)
+                        var fallback = Self.readInitialSnapshot(storage: storage, deploymentId: deploymentId)
                         fallback.busy = false
                         fallback.errorMessage = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                         updateSnapshotLocked(fallback)
@@ -279,7 +293,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         }
 
         let lookup: AccessLookup = try withLock {
-            guard let session = try storage.readSession() else {
+            guard let session = try readMatchingSessionLocked() else {
                 throw ReauthRequiredError(message: "尚未登录云乐坊账号")
             }
             try assertSessionMatches(session, expectedUid: expectedUid, expectedSessionId: expectedSessionId)
@@ -321,7 +335,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 return try await task.value
             } catch let tokenError as OAuthTokenError {
                 let mappedError: Error = withLock {
-                    let currentAfter = try? storage.readSession()
+                    let currentAfter = try? readMatchingSessionLocked()
                     guard sessionGeneration == generation,
                           let currentAfter,
                           currentAfter.uid == uid,
@@ -363,7 +377,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         do {
             let refreshed = try await oauthClient.refreshAccessToken(refreshToken: refreshToken)
             return try withLock {
-                let currentAfter = try storage.readSession()
+                let currentAfter = try readMatchingSessionLocked()
                 guard sessionGeneration == generation,
                       let currentAfter,
                       currentAfter.uid == uid,
@@ -377,6 +391,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     PersistedAuthSession(
                         uid: currentAfter.uid,
                         sessionId: currentAfter.sessionId,
+                        deploymentId: deploymentId,
                         refreshToken: nextRefresh,
                         reauthRequired: false,
                         updatedAt: nowMs(),
@@ -421,7 +436,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
 
     func refreshProfileIfNeeded(force: Bool = false) async {
         let task: Task<Void, Never>? = withLock {
-            guard let session = try? storage.readSession(),
+            guard let session = try? readMatchingSessionLocked(),
                   !session.reauthRequired,
                   !session.refreshToken.isEmpty
             else {
@@ -479,7 +494,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
             guard info.sub == uid else { return }
             withLock {
                 guard sessionGeneration == generation,
-                      let current = try? storage.readSession(),
+                      let current = try? readMatchingSessionLocked(),
                       current.uid == uid,
                       current.sessionId == sessionId
                 else {
@@ -495,6 +510,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 let updated = PersistedAuthSession(
                     uid: current.uid,
                     sessionId: current.sessionId,
+                    deploymentId: deploymentId,
                     refreshToken: current.refreshToken,
                     reauthRequired: current.reauthRequired,
                     updatedAt: current.updatedAt,
@@ -533,7 +549,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
 
     func reloadSessionFromStorage() {
         withLock {
-            updateSnapshotLocked(Self.readInitialSnapshot(storage: storage))
+            updateSnapshotLocked(Self.readInitialSnapshot(storage: storage, deploymentId: deploymentId))
         }
     }
 
@@ -587,11 +603,12 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         expectedUid: String?,
         expectedSessionId: String?
     ) {
-        guard let existing = try? storage.readSession() else { return }
+        guard let existing = try? readMatchingSessionLocked() else { return }
         if let expectedUid, existing.uid != expectedUid { return }
         if let expectedSessionId, existing.sessionId != expectedSessionId { return }
         memoryAccessToken = nil
         var updated = existing
+        updated.deploymentId = deploymentId
         updated.reauthRequired = true
         updated.updatedAt = nowMs()
         try? storage.writeSession(updated)
@@ -630,9 +647,20 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         }
     }
 
-    private static func readInitialSnapshot(storage: AuthSessionStorage) -> AuthSnapshot {
+    private func readMatchingSessionLocked() throws -> PersistedAuthSession? {
+        try Self.readMatchingSession(storage: storage, deploymentId: deploymentId)
+    }
+
+    private static func readMatchingSession(storage: AuthSessionStorage, deploymentId: String) throws -> PersistedAuthSession? {
+        guard let persisted = try storage.readSession() else { return nil }
+        let sessionDeployment = (persisted.deploymentId?.isEmpty == false) ? persisted.deploymentId! : TodoConfig.officialDeploymentId
+        guard sessionDeployment == deploymentId else { return nil }
+        return persisted
+    }
+
+    private static func readInitialSnapshot(storage: AuthSessionStorage, deploymentId: String = TodoConfig.deploymentId) -> AuthSnapshot {
         do {
-            guard let persisted = try storage.readSession() else {
+            guard let persisted = try readMatchingSession(storage: storage, deploymentId: deploymentId) else {
                 return AuthSnapshot(status: .guest)
             }
             if persisted.reauthRequired || persisted.refreshToken.isEmpty {

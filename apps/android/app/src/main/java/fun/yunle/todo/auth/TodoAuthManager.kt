@@ -17,6 +17,7 @@ class TodoAuthManager(
     private val storage: AuthSessionStorage,
     private val oauthClient: OAuthClient = OAuthClient(),
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val deploymentId: String = TodoConfig.DEPLOYMENT_ID,
 ) {
     private val authLock = Any()
     private val refreshMutex = Mutex()
@@ -43,6 +44,7 @@ class TodoAuthManager(
                     nonce = nonce,
                     codeVerifier = codeVerifier,
                     redirectUri = redirectUri,
+                    deploymentId = deploymentId,
                     createdAt = nowMs(),
                 ),
             )
@@ -102,7 +104,8 @@ class TodoAuthManager(
 
             synchronized(authLock) {
                 val consumed = storage.consumePendingFlow(parsed.state)
-                if (consumed == null) {
+                val flowDeployment = consumed?.deploymentId?.takeIf { it.isNotBlank() } ?: TodoConfig.OFFICIAL_DEPLOYMENT_ID
+                if (consumed == null || flowDeployment != deploymentId) {
                     val msg = "授权会话已过期或状态不匹配，请重新发起登录"
                     if (!_snapshot.value.busy) {
                         _snapshot.value = _snapshot.value.copy(errorMessage = msg)
@@ -136,6 +139,7 @@ class TodoAuthManager(
                     PersistedAuthSession(
                         uid = uid,
                         sessionId = sessionId,
+                        deploymentId = deploymentId,
                         refreshToken = refreshToken,
                         reauthRequired = false,
                         updatedAt = nowMs(),
@@ -158,7 +162,7 @@ class TodoAuthManager(
             }
 
             synchronized(authLock) {
-                val current = storage.readSession()
+                val current = readMatchingSession()
                 if (
                     sessionGeneration != capturedGeneration ||
                     current == null ||
@@ -219,7 +223,7 @@ class TodoAuthManager(
         allowReauthOnFailure: Boolean = true,
     ): String {
         synchronized(authLock) {
-            val session = storage.readSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
+            val session = readMatchingSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
             assertSessionMatches(session, expectedUid, expectedSessionId)
             if (session.reauthRequired || session.refreshToken.isBlank()) {
                 throw ReauthRequiredException()
@@ -243,7 +247,7 @@ class TodoAuthManager(
             val capturedGeneration: Long
 
             synchronized(authLock) {
-                val latestSession = storage.readSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
+                val latestSession = readMatchingSession() ?: throw ReauthRequiredException("尚未登录云乐坊账号")
                 assertSessionMatches(latestSession, expectedUid, expectedSessionId)
                 if (latestSession.reauthRequired || latestSession.refreshToken.isBlank()) {
                     throw ReauthRequiredException()
@@ -267,7 +271,7 @@ class TodoAuthManager(
             try {
                 val refreshed = oauthClient.refreshAccessToken(capturedRefreshToken)
                 synchronized(authLock) {
-                    val currentAfterNetwork = storage.readSession()
+                    val currentAfterNetwork = readMatchingSession()
                     if (
                         sessionGeneration != capturedGeneration ||
                         currentAfterNetwork == null ||
@@ -302,7 +306,7 @@ class TodoAuthManager(
                 }
             } catch (e: OAuthTokenException) {
                 synchronized(authLock) {
-                    val currentAfterNetwork = storage.readSession()
+                    val currentAfterNetwork = readMatchingSession()
                     if (
                         sessionGeneration != capturedGeneration ||
                         currentAfterNetwork == null ||
@@ -335,7 +339,7 @@ class TodoAuthManager(
             val capturedGeneration: Long
 
             synchronized(authLock) {
-                val session = storage.readSession() ?: return
+                val session = readMatchingSession() ?: return
                 if (session.reauthRequired || session.refreshToken.isBlank()) return
                 val updatedAt = session.profileUpdatedAt
                 val age = if (updatedAt != null) nowMs() - updatedAt else Long.MAX_VALUE
@@ -374,7 +378,7 @@ class TodoAuthManager(
             if (info.sub != capturedUid) return
 
             synchronized(authLock) {
-                val latest = storage.readSession() ?: return
+                val latest = readMatchingSession() ?: return
                 if (sessionGeneration != capturedGeneration || latest.uid != capturedUid || latest.sessionId != capturedSessionId) {
                     return
                 }
@@ -416,7 +420,7 @@ class TodoAuthManager(
         expectedUid: String?,
         expectedSessionId: String?,
     ) {
-        val existing = storage.readSession() ?: return
+        val existing = readMatchingSession() ?: return
         if (expectedUid != null && existing.uid != expectedUid) return
         if (expectedSessionId != null && existing.sessionId != expectedSessionId) return
 
@@ -463,8 +467,16 @@ class TodoAuthManager(
         }
     }
 
+    private fun readMatchingSession(): PersistedAuthSession? {
+        val persisted = runCatching { storage.readSession() }.getOrNull() ?: return null
+        val sessionDeployment = persisted.deploymentId?.takeIf { it.isNotBlank() }
+            ?: TodoConfig.OFFICIAL_DEPLOYMENT_ID
+        if (sessionDeployment != deploymentId) return null
+        return persisted
+    }
+
     private fun readInitialSnapshot(): AuthSnapshot {
-        val persisted = runCatching { storage.readSession() }.getOrNull()
+        val persisted = readMatchingSession()
             ?: return AuthSnapshot(status = AuthStatus.GUEST)
         return if (persisted.reauthRequired || persisted.refreshToken.isBlank()) {
             AuthSnapshot(

@@ -1,6 +1,55 @@
+import java.net.URI
+import java.util.Properties
+
 plugins {
     id("com.android.application") version "9.5.1"
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.21"
+}
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.isFile) {
+        file.inputStream().use(::load)
+    }
+}
+
+fun resolveTodoConfig(key: String, defaultValue: String): String {
+    val fromGradleProp = providers.gradleProperty(key).orNull?.trim()?.takeIf { it.isNotEmpty() }
+    if (fromGradleProp != null) return fromGradleProp
+    val fromLocalProp = localProps.getProperty(key)?.trim()?.takeIf { it.isNotEmpty() }
+    if (fromLocalProp != null) return fromLocalProp
+    val fromEnv = System.getenv(key)?.trim()?.takeIf { it.isNotEmpty() }
+    if (fromEnv != null) return fromEnv
+    return defaultValue
+}
+
+fun resolveTodoConfigAllowEmpty(key: String, defaultValue: String): String {
+    val fromGradleProp = providers.gradleProperty(key).orNull
+    if (fromGradleProp != null) return fromGradleProp.trim()
+    val fromLocalProp = localProps.getProperty(key)
+    if (fromLocalProp != null) return fromLocalProp.trim()
+    val fromEnv = System.getenv(key)
+    if (fromEnv != null) return fromEnv.trim()
+    return defaultValue
+}
+
+fun escapeJavaLiteral(value: String): String =
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r")
+
+val todoApplicationId = resolveTodoConfig("TODO_APPLICATION_ID", "fun.yunle.todo")
+val todoAuthOrigin = resolveTodoConfig("TODO_AUTH_ORIGIN", "https://auth.yunle.fun").trimEnd('/')
+val todoApiOrigin = resolveTodoConfig("TODO_API_ORIGIN", "https://todo-api.yunle.fun").trimEnd('/')
+val todoResource = resolveTodoConfig("TODO_RESOURCE", todoApiOrigin)
+val todoClientId = resolveTodoConfig("TODO_CLIENT_ID", "todo-android")
+val todoCallbackScheme = resolveTodoConfig("TODO_CALLBACK_SCHEME", "fun.yunle.todo")
+val todoRedirectUri = resolveTodoConfig("TODO_REDIRECT_URI", "$todoCallbackScheme:/oauth/callback")
+val todoWebOrigin = resolveTodoConfigAllowEmpty("TODO_WEB_ORIGIN", "https://todo.yunle.fun").trimEnd('/')
+val todoPrivacyPolicyUrl = resolveTodoConfigAllowEmpty("TODO_PRIVACY_POLICY_URL", "https://www.yunle.fun/privacy")
+val todoAccountManagementUrl = resolveTodoConfigAllowEmpty("TODO_ACCOUNT_MANAGEMENT_URL", todoAuthOrigin)
+
+val parsedRedirectScheme = runCatching { URI(todoRedirectUri).scheme }.getOrNull()
+require(!parsedRedirectScheme.isNullOrBlank() && parsedRedirectScheme.equals(todoCallbackScheme, ignoreCase = true)) {
+    "TODO_REDIRECT_URI ($todoRedirectUri) scheme must match TODO_CALLBACK_SCHEME ($todoCallbackScheme)"
 }
 
 android {
@@ -10,11 +59,22 @@ android {
     }
 
     defaultConfig {
-        applicationId = "fun.yunle.todo"
+        applicationId = todoApplicationId
         minSdk = 26
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+
+        manifestPlaceholders["todoCallbackScheme"] = todoCallbackScheme
+        buildConfigField("String", "TODO_AUTH_ORIGIN", "\"${escapeJavaLiteral(todoAuthOrigin)}\"")
+        buildConfigField("String", "TODO_API_ORIGIN", "\"${escapeJavaLiteral(todoApiOrigin)}\"")
+        buildConfigField("String", "TODO_RESOURCE", "\"${escapeJavaLiteral(todoResource)}\"")
+        buildConfigField("String", "TODO_CLIENT_ID", "\"${escapeJavaLiteral(todoClientId)}\"")
+        buildConfigField("String", "TODO_CALLBACK_SCHEME", "\"${escapeJavaLiteral(todoCallbackScheme)}\"")
+        buildConfigField("String", "TODO_REDIRECT_URI", "\"${escapeJavaLiteral(todoRedirectUri)}\"")
+        buildConfigField("String", "TODO_WEB_ORIGIN", "\"${escapeJavaLiteral(todoWebOrigin)}\"")
+        buildConfigField("String", "TODO_PRIVACY_POLICY_URL", "\"${escapeJavaLiteral(todoPrivacyPolicyUrl)}\"")
+        buildConfigField("String", "TODO_ACCOUNT_MANAGEMENT_URL", "\"${escapeJavaLiteral(todoAccountManagementUrl)}\"")
     }
 
     signingConfigs {

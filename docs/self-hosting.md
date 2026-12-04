@@ -1,0 +1,164 @@
+# 云待办自建部署指南（Self-Hosting Guide）
+
+`@yunlefun/todo` 的全部客户端（Web、Android、iOS）均支持通过构建/运行时参数指向自建后端；`apps/server` 提供了一个轻量、无外部数据库依赖的可复用 TypeScript 后端，支持两种部署形态：
+
+1. **Docker All-in-One（单容器 `Node 24 + node:sqlite` + 静态 Web）**：一条命令即可运行完整 Web + 同步 + OAuth2 PKCE 认证服务，数据持久化在单个 SQLite 文件 `/data/todo.sqlite`。
+2. **Cloudflare Workers + D1**：无服务器边缘部署（Worker + D1 SQLite），适合零运维低成本个人/家庭托管，前端可托管于 Cloudflare Pages / EdgeOne / Vercel。
+
+> 官方云服务（`todo.yunle.fun` / `auth.yunle.fun` / `todo-api.yunle.fun`）仍然作为零配置默认值保留在各客户端中；不传递任何覆盖参数即可直接构建官方版本。
+
+---
+
+## 认证模式与 `api.yunle.fun` 复用说明
+
+`apps/server` 将 `/v1/todos` 同步核心路由（`createTodoRoutes`）、存储适配器（`D1Store` / `NodeSqliteStore`）和认证校验器（`AuthVerifier`）解耦：
+
+| 模式 (`AUTH_MODE`) | 适用场景 | 工作方式 |
+|---|---|---|
+| `self-hosted` | 个人或家庭自建实例 | 内置 OAuth2 S256 PKCE 授权服务（`/api/auth/oauth2/authorize|token|userinfo`）与账号中心（`/api/auth/account`）；默认仅管理员可登录（由环境变量初始化），配置 `INVITE_CODE` 后开启家庭邀请码新用户注册（受 `MAX_USERS` 上限保护）。清空 `INVITE_CODE` 会关闭新成员注册，已注册成员仍保留登录能力（如需停用成员可设置 `users.disabled_at`）。 |
+| `external` | 接入官方云乐坊账号或第三方 OIDC Provider，以及在 `api.yunle.fun` 复用核心路由 | 通过 JWKS 验证外部 Bearer JWT（默认对齐 `https://auth.yunle.fun/api/auth` 的 `EdDSA` `at+jwt`、`azp === client_id`、5 分钟有效期、`EXTERNAL_ALLOWED_CLIENT_IDS` 白名单、账号状态校验以及 fail-closed 的 `ALLOWED_SUBJECTS` 准入控制；`AUTH_ORIGIN` 默认随 `EXTERNAL_AUTH_ISSUER` 推导）。业务方亦可直接引用 `createTodoRoutes()` 并传入自有的 `AuthVerifier` 与数据库 `TodoStore`（如 PostgreSQL）。 |
+
+---
+
+## 方式一：Docker All-in-One 部署
+
+适合拥有 VPS、NAS、家庭服务器的用户。单容器同时托管前端静态资源（通过 `/runtime-config.json` 动态注入端点，无需重编前端）与后端 API。
+
+### 1. 准备环境变量 `.env`
+
+在仓库根目录创建 `.env`（可参考 `apps/server/.env.example`）：
+
+```env
+PORT=8787
+PUBLIC_ORIGIN=https://todo.home.example
+JWT_SECRET=请替换为至少32字节的随机字符串_可用_openssl_rand_-base64_48_生成
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=请替换为强密码
+# 可选：留空表示关闭注册；填写后可通过邀请码注册家庭成员（含管理员最多 MAX_USERS 人）
+INVITE_CODE=
+MAX_USERS=10
+```
+
+> 本地局域网纯 HTTP 测试可将 `PUBLIC_ORIGIN` 设为 `http://localhost:8787`；生产环境建议配合反向代理（Caddy / Nginx / Cloudflare Tunnel）提供 HTTPS，并将 `PUBLIC_ORIGIN` 设为外部 `https://...` 地址。
+
+### 2. 启动容器
+
+```bash
+docker compose up -d --build
+```
+
+验证服务状态：
+
+```bash
+curl http://127.0.0.1:8787/healthz
+```
+
+浏览器访问 `PUBLIC_ORIGIN`，点击「登录云端」即可使用 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 登录。登录后可在 `/api/auth/account` 修改显示名称、密码或撤销所有已登录客户端令牌。
+
+### 管理员密码初始化与重置说明
+
+- `ADMIN_PASSWORD` / `ADMIN_PASSWORD_HASH` **仅在数据库中尚未创建管理员账号时生效**，因此你在 `/api/auth/account` 修改密码后不会在容器重启时被旧环境变量覆盖。
+- 若忘记管理员密码，可临时设置新密码 `ADMIN_PASSWORD=<新密码>` 与一次性令牌 `ADMIN_PASSWORD_RESET_TOKEN=<任意新字符串>`（注意：**若此前使用 `ADMIN_PASSWORD_HASH`，请清空 `ADMIN_PASSWORD_HASH` 或改用新的 `ADMIN_PASSWORD_HASH`，勿同时配置两者**），重启服务完成重置并吊销全部旧会话与令牌后，再从环境变量中移除 `ADMIN_PASSWORD_RESET_TOKEN`。
+
+---
+
+## 方式二：Cloudflare Workers + D1 部署
+
+### 1. 创建 D1 数据库并执行迁移
+
+```bash
+cd apps/server
+pnpm exec wrangler d1 create yunle-todo
+```
+
+将输出的 `database_id` 填入 `apps/server/wrangler.jsonc` 中的 `d1_databases[0].database_id`，同时按实际域名修改 `vars` 中的 `PUBLIC_ORIGIN` 与 `ALLOWED_WEB_ORIGINS`。
+
+执行 D1 表结构迁移：
+
+```bash
+pnpm exec wrangler d1 migrations apply yunle-todo --remote
+```
+
+### 2. 写入密钥并部署 Worker
+
+```bash
+# 生成并写入至少 32 字节的 JWT_SECRET
+openssl rand -base64 48 | pnpm exec wrangler secret put JWT_SECRET
+
+# 写入初始管理员密码（切勿写入 wrangler.jsonc 明文配置）
+printf '%s' '你的强密码' | pnpm exec wrangler secret put ADMIN_PASSWORD
+
+# 可选：写入家庭邀请码
+# printf '%s' '你的家庭邀请码' | pnpm exec wrangler secret put INVITE_CODE
+
+pnpm exec wrangler deploy
+```
+
+### 3. 构建并部署纯静态 Web 前端
+
+如果前后端分离部署（例如 Worker 跑在 `https://todo-api.example.com`，前端跑在 `https://todo.example.com`）：
+
+```bash
+VITE_TODO_AUTH_ORIGIN=https://todo-api.example.com \
+VITE_TODO_API_ORIGIN=https://todo-api.example.com \
+VITE_TODO_RESOURCE=https://todo-api.example.com \
+pnpm web:build
+```
+
+`apps/web/vite.config.ts` 在构建时会自动：
+- 将 `apps/web/dist/edgeone.json` 中的 CSP `connect-src` 更新为你的自建域名；
+- 更新 `index.html` 的 `dns-prefetch`；
+- 按配置的 `resource` 与 `authOrigin` 发起 OAuth2 PKCE 与同步请求。
+
+---
+
+## 移动端（Android / iOS）接入自建后端
+
+移动端支持零改动源码，通过构建参数覆盖全部后端与网页端点（未传参数时保持官方默认域名）：
+
+### Android
+
+在 `apps/android/local.properties`、环境变量，或 Gradle `-P` 参数中配置：
+
+```properties
+# apps/android/local.properties（已 gitignore，仅示例）
+TODO_AUTH_ORIGIN=https://todo.home.example
+TODO_API_ORIGIN=https://todo.home.example
+TODO_RESOURCE=https://todo.home.example
+TODO_WEB_ORIGIN=https://todo.home.example
+TODO_ACCOUNT_MANAGEMENT_URL=https://todo.home.example/api/auth/account
+# 如需与官方版并存发布 Release APK，必须同时覆盖包名（TODO_APPLICATION_ID）与 Deep Link 协议：
+# TODO_APPLICATION_ID=fun.yunle.todo.selfhosted
+# TODO_CALLBACK_SCHEME=fun.yunle.todo.selfhosted
+# TODO_REDIRECT_URI=fun.yunle.todo.selfhosted:/oauth/callback
+# TODO_PRIVACY_POLICY_URL=
+```
+
+然后执行 `pnpm android:build:release`（或 `pnpm android:build`）即可打出自建版 APK。注意确保自建服务端 `ANDROID_REDIRECT_URI` 与构建时使用的 `TODO_REDIRECT_URI` 一致。
+
+### iOS
+
+复制并在被 git 忽略的 `apps/ios/Config/Local.xcconfig` 中覆写（注意 `.xcconfig` 文件中 `//` 会被视作注释，**必须**写作 `https:/$()/`）：
+
+```xcconfig
+// apps/ios/Config/Local.xcconfig
+DEVELOPMENT_TEAM = 你的Apple开发者TeamID
+APP_BUNDLE_IDENTIFIER = com.example.todo
+
+TODO_AUTH_ORIGIN = https:/$()/todo.home.example
+TODO_API_ORIGIN = https:/$()/todo.home.example
+TODO_RESOURCE = $(TODO_API_ORIGIN)
+TODO_WEB_ORIGIN = https:/$()/todo.home.example
+TODO_ACCOUNT_MANAGEMENT_URL = $(TODO_AUTH_ORIGIN)/api/auth/account
+// TODO_PRIVACY_POLICY_URL =
+// TODO_CALLBACK_SCHEME = com.example.todo
+```
+
+然后重新生成工程并构建：
+
+```bash
+pnpm ios:generate
+pnpm ios:build
+```
+
+主应用、Widget 扩展与 Share 扩展会自动共用覆写后的 URL Scheme 与端点配置。

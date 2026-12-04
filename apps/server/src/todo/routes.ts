@@ -1,0 +1,151 @@
+import type { Context } from 'hono'
+import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
+import type { TodoStore } from './store.js'
+import { Hono } from 'hono'
+import { AuthVerificationError } from '../auth/types.js'
+import { BodyTooLargeError, readTextWithLimit } from '../http-utils.js'
+import { ExportSnapshotConflictError } from './store.js'
+import { MAX_MUTATION_BODY_BYTES, MutationValidationError, validateMutationRequest, validateSyncQuery } from './validation.js'
+
+export interface CreateTodoRoutesOptions {
+  store: TodoStore
+  authVerifier: AuthVerifier
+  webClientIds?: string[]
+}
+
+function extractBearerToken(headerValue: string | undefined): string | null {
+  if (!headerValue)
+    return null
+  const match = headerValue.match(/^Bearer\s+(\S+)$/i)
+  return match ? match[1] : null
+}
+
+function sendJsonError(c: Context, status: 400 | 401 | 403 | 409 | 413 | 503, error: string, extra?: Record<string, unknown>) {
+  c.header('Cache-Control', 'private, no-store')
+  return c.json({
+    error,
+    ...extra,
+  }, status)
+}
+
+/**
+ * Create reusable Hono routes implementing `/v1/todos/sync`, `/v1/todos/mutations`, and `/v1/todos/export`.
+ */
+export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
+  const app = new Hono()
+  const webClients = new Set(options.webClientIds?.length
+    ? options.webClientIds
+    : ['todo-web'])
+
+  async function requireAuth(c: Context, scope: string): Promise<AuthPrincipal | Response> {
+    const token = extractBearerToken(c.req.header('Authorization'))
+    if (!token)
+      return sendJsonError(c, 401, 'unauthorized', { message: '缺少 Bearer 访问令牌' })
+
+    try {
+      return await options.authVerifier.verifyAccessToken(token, scope)
+    }
+    catch (error) {
+      if (error instanceof AuthVerificationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message })
+      return sendJsonError(c, 503, 'auth_unavailable', { message: '认证服务暂不可用' })
+    }
+  }
+
+  app.get('/sync', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:read')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    let query: { cursor: number, limit: number }
+    try {
+      query = validateSyncQuery(c.req.query('cursor'), c.req.query('limit'))
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message })
+      throw error
+    }
+
+    const page = await options.store.syncPage(principalOrResp.uid, query.cursor, query.limit)
+    c.header('Yunle-Todo-Subject', principalOrResp.uid)
+    c.header('Cache-Control', 'private, no-store')
+    return c.json(page, 200)
+  })
+
+  app.post('/mutations', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    let rawText: string
+    try {
+      rawText = await readTextWithLimit(c.req.raw, MAX_MUTATION_BODY_BYTES)
+    }
+    catch (error) {
+      if (error instanceof BodyTooLargeError)
+        return sendJsonError(c, 413, error.code, { message: error.message })
+      throw error
+    }
+
+    let parsedBody: unknown
+    try {
+      parsedBody = JSON.parse(rawText)
+    }
+    catch {
+      return sendJsonError(c, 400, 'invalid_json', { message: '请求体不是有效的 JSON' })
+    }
+
+    let mutation
+    try {
+      mutation = await validateMutationRequest(parsedBody, {
+        isWebClient: webClients.has(principalOrResp.clientId),
+      })
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message })
+      throw error
+    }
+
+    const result = await options.store.applyMutation(principalOrResp.uid, mutation)
+    c.header('Yunle-Todo-Subject', principalOrResp.uid)
+    c.header('Cache-Control', 'private, no-store')
+
+    if (result.status === 'ok')
+      return c.json({ record: result.record }, 200)
+
+    if (result.error === 'version_conflict')
+      return c.json({ error: result.error, record: result.record ?? null }, 409)
+
+    return c.json({ error: result.error }, 409)
+  })
+
+  app.get('/export', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:read')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    try {
+      const records = await options.store.exportLiveRecords(principalOrResp.uid)
+      c.header('Yunle-Todo-Subject', principalOrResp.uid)
+      c.header('Cache-Control', 'private, no-store')
+      c.header('Content-Disposition', 'attachment; filename="yunle-todo-backup.json"')
+      return c.json({
+        format: 'yunlefun/todo-backup',
+        version: 1,
+        exportedAt: new Date().toISOString(),
+        records,
+      }, 200)
+    }
+    catch (error) {
+      if (error instanceof ExportSnapshotConflictError) {
+        c.header('Retry-After', '1')
+        return sendJsonError(c, 503, 'export_conflict', { message: error.message })
+      }
+      throw error
+    }
+  })
+
+  return app
+}

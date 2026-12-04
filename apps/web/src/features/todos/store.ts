@@ -20,7 +20,7 @@ import type {
 } from '@/features/sync'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
-import { getTodoConfig } from '@/config/env'
+import { getDeploymentStorageSuffix, getTodoConfig } from '@/config/env'
 import { ReauthRequiredError, sharedTokenManager } from '@/features/auth'
 import {
   buildUpdatedTaskValue,
@@ -211,8 +211,9 @@ function getSearchableNoteText(taskValue: TodoTaskValue): string {
 
 export const useTodoStore = defineStore('todo', () => {
   let deps: CreateTodoStoreDeps = {}
-  let storage = createDefaultStorage()
-  let groupStorage = createDefaultGroupStorage()
+  const storageSuffix = getDeploymentStorageSuffix(getTodoConfig())
+  let storage = createDefaultStorage(`yunlefun-todo-v1${storageSuffix}`)
+  let groupStorage = createDefaultGroupStorage(`yunlefun-todo${storageSuffix}:groups:`)
   let engine = createDefaultSyncEngine(storage)
   let inFlightSync: Promise<SyncOutcome> | null = null
   let partitionEpoch = 0
@@ -698,6 +699,27 @@ export const useTodoStore = defineStore('todo', () => {
     })
   }
 
+  const migrationIdCache = new Map<string, Promise<string>>()
+  const MAX_MIGRATION_ID_CACHE = 2000
+
+  function getCachedMigrationId(expectedUid: string, sourceId: string): Promise<string> {
+    const cacheKey = `${expectedUid}\0${sourceId}`
+    const existing = migrationIdCache.get(cacheKey)
+    if (existing)
+      return existing
+    if (migrationIdCache.size >= MAX_MIGRATION_ID_CACHE) {
+      const oldestKey = migrationIdCache.keys().next().value
+      if (oldestKey !== undefined)
+        migrationIdCache.delete(oldestKey)
+    }
+    const promise = deterministicMigrationId(expectedUid, sourceId).catch((error) => {
+      migrationIdCache.delete(cacheKey)
+      throw error
+    })
+    migrationIdCache.set(cacheKey, promise)
+    return promise
+  }
+
   async function refreshGuestMigratableCount(expectedUid = activeUid.value, expectedEpoch = partitionEpoch) {
     if (expectedUid === GUEST_PARTITION) {
       if (activeUid.value === expectedUid && partitionEpoch === expectedEpoch)
@@ -708,16 +730,23 @@ export const useTodoStore = defineStore('todo', () => {
       const guestRecords = await storage.listRecords(GUEST_PARTITION)
       if (activeUid.value !== expectedUid || partitionEpoch !== expectedEpoch)
         return
+      const eligible = guestRecords.filter(
+        rec => rec.deletedAt === null && Boolean(rec.value) && (rec.kind === 'list' || rec.kind === 'task'),
+      )
+      if (!eligible.length) {
+        guestMigratableCount.value = 0
+        return
+      }
+      const destIds = await Promise.all(
+        eligible.map(rec => getCachedMigrationId(expectedUid, rec.id)),
+      )
+      if (activeUid.value !== expectedUid || partitionEpoch !== expectedEpoch)
+        return
       let count = 0
-      for (const rec of guestRecords) {
-        if (rec.deletedAt !== null || !rec.value)
-          continue
-        if (rec.kind !== 'list' && rec.kind !== 'task')
-          continue
-        const destId = await deterministicMigrationId(expectedUid, rec.id)
+      for (let i = 0; i < eligible.length; i += 1) {
+        const rec = eligible[i]
+        const destId = destIds[i]
         const legacyAndroidId = deterministicLegacyAndroidMigrationId(expectedUid, rec.id)
-        if (activeUid.value !== expectedUid || partitionEpoch !== expectedEpoch)
-          return
         if (!recordsMap.value.has(destId) && !recordsMap.value.has(legacyAndroidId))
           count += 1
       }

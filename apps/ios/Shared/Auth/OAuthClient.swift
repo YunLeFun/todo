@@ -36,6 +36,8 @@ nonisolated final class OAuthClient: Sendable {
     let clientId: String
     let resource: String
     let scopes: String
+    let callbackScheme: String
+    let callbackPath: String
     private let transport: HttpTransport
 
     private var normalizedAuthOrigin: String {
@@ -56,6 +58,8 @@ nonisolated final class OAuthClient: Sendable {
         clientId: String = TodoConfig.clientId,
         resource: String = TodoConfig.todoResource,
         scopes: String = TodoConfig.todoScopes,
+        callbackScheme: String = TodoConfig.callbackScheme,
+        callbackPath: String = TodoConfig.callbackPath,
         transport: HttpTransport? = nil
     ) {
         self.authOrigin = authOrigin
@@ -63,6 +67,8 @@ nonisolated final class OAuthClient: Sendable {
         self.clientId = clientId
         self.resource = resource
         self.scopes = scopes
+        self.callbackScheme = callbackScheme
+        self.callbackPath = callbackPath
         self.transport = transport ?? { request in
             try await SharedHttpSession.ephemeral.data(for: request)
         }
@@ -95,13 +101,13 @@ nonisolated final class OAuthClient: Sendable {
     }
 
     func parseCallbackUrl(_ url: URL) -> CallbackParseResult {
-        guard let scheme = url.scheme, scheme.caseInsensitiveCompare(TodoConfig.callbackScheme) == .orderedSame else {
+        guard let scheme = url.scheme, scheme.caseInsensitiveCompare(callbackScheme) == .orderedSame else {
             return .failure(message: "未知的回调协议")
         }
         if let host = url.host, !host.isEmpty {
             return .failure(message: "回调地址格式无效")
         }
-        guard url.path == "/oauth/callback" else {
+        guard url.path == callbackPath else {
             return .failure(message: "回调路径不匹配")
         }
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
@@ -119,14 +125,14 @@ nonisolated final class OAuthClient: Sendable {
         let state = params["state"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedState = (state?.isEmpty == false) ? state : nil
 
+        if let iss = params["iss"]?.trimmingCharacters(in: .whitespacesAndNewlines), !iss.isEmpty, iss != expectedIssuer {
+            return .failure(message: "授权签发方不匹配", state: resolvedState)
+        }
+
         if let oauthError = params["error"]?.trimmingCharacters(in: .whitespacesAndNewlines), !oauthError.isEmpty {
             let desc = params["error_description"]?.trimmingCharacters(in: .whitespacesAndNewlines)
             let label = (desc?.isEmpty == false) ? desc! : oauthError
             return .failure(message: "授权未完成：\(label)", state: resolvedState, isProviderError: true)
-        }
-
-        if let iss = params["iss"]?.trimmingCharacters(in: .whitespacesAndNewlines), !iss.isEmpty, iss != expectedIssuer {
-            return .failure(message: "授权签发方不匹配", state: resolvedState)
         }
 
         let code = params["code"] ?? ""

@@ -49,6 +49,7 @@ class KeystoreAuthSessionStorage(
             PersistedAuthSession(
                 uid = uid,
                 sessionId = sessionId,
+                deploymentId = obj.optString("deploymentId", "").takeIf { it.isNotBlank() },
                 refreshToken = refreshToken,
                 reauthRequired = obj.optBoolean("reauthRequired", false),
                 updatedAt = obj.optLong("updatedAt", 0L),
@@ -72,6 +73,7 @@ class KeystoreAuthSessionStorage(
         val json = JSONObject().apply {
             put("uid", session.uid)
             put("sessionId", session.sessionId)
+            if (!session.deploymentId.isNullOrBlank()) put("deploymentId", session.deploymentId)
             put("refreshToken", session.refreshToken)
             put("reauthRequired", session.reauthRequired)
             put("updatedAt", session.updatedAt)
@@ -93,6 +95,7 @@ class KeystoreAuthSessionStorage(
                 nonce = obj.getString("nonce"),
                 codeVerifier = obj.getString("codeVerifier"),
                 redirectUri = obj.getString("redirectUri"),
+                deploymentId = obj.optString("deploymentId", "").takeIf { it.isNotBlank() },
                 createdAt = obj.getLong("createdAt"),
             )
         }.getOrNull()
@@ -121,6 +124,7 @@ class KeystoreAuthSessionStorage(
             put("nonce", flow.nonce)
             put("codeVerifier", flow.codeVerifier)
             put("redirectUri", flow.redirectUri)
+            if (!flow.deploymentId.isNullOrBlank()) put("deploymentId", flow.deploymentId)
             put("createdAt", flow.createdAt)
         }.toString()
         flowPrefs.edit().putString(KEY_PENDING_FLOW, json).apply()

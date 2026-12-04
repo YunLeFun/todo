@@ -1,4 +1,5 @@
 import type { AuthConfig, AuthProfile, AuthSnapshot, OAuthTokenResponse, PersistedAuthSession } from './types'
+import { getDeploymentId, getDeploymentStorageSuffix, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
 import { OAuthTokenError, refreshAccessToken, sanitizeAvatarUrl } from './oauth-client'
 
 const SESSION_KEY = 'yunlefun.todo.session.v1'
@@ -30,9 +31,9 @@ interface MemoryAccessToken {
 }
 
 type AuthBroadcastMessage
-  = | { type: 'session-updated', uid: string, sessionId: string }
-    | { type: 'reauth-required', uid: string, sessionId: string }
-    | { type: 'session-cleared' }
+  = | { type: 'session-updated', uid: string, sessionId: string, deploymentId: string }
+    | { type: 'reauth-required', uid: string, sessionId: string, deploymentId: string }
+    | { type: 'session-cleared', deploymentId: string }
 
 export interface GetAccessTokenOptions {
   forceRefresh?: boolean
@@ -65,6 +66,11 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     : options.locks
   const fetchImpl = options.fetchImpl ?? fetch
   const now = options.now ?? (() => Date.now())
+  const currentDeploymentId = getDeploymentId(options.config)
+  const deploymentSuffix = getDeploymentStorageSuffix(options.config)
+  const sessionKey = `${SESSION_KEY}${deploymentSuffix}`
+  const channelName = `${CHANNEL_NAME}${deploymentSuffix}`
+  const lockName = `${LOCK_NAME}${deploymentSuffix}`
 
   let memoryToken: MemoryAccessToken | null = null
   let inProcessMutex: Promise<void> = Promise.resolve()
@@ -72,10 +78,10 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
 
   let channel: BroadcastChannel | null = null
   if (options.createChannel) {
-    channel = options.createChannel(CHANNEL_NAME)
+    channel = options.createChannel(channelName)
   }
   else if (typeof BroadcastChannel !== 'undefined') {
-    channel = new BroadcastChannel(CHANNEL_NAME)
+    channel = new BroadcastChannel(channelName)
   }
 
   function sanitizeStoredProfile(raw: unknown): AuthProfile | null {
@@ -111,18 +117,24 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
   function readPersisted(): PersistedAuthSession | null {
     if (!storage)
       return null
-    const raw = storage.getItem(SESSION_KEY)
+    const raw = storage.getItem(sessionKey)
     if (!raw)
       return null
     try {
       const parsed = JSON.parse(raw) as Partial<PersistedAuthSession>
       if (typeof parsed.uid !== 'string' || !parsed.uid || typeof parsed.refreshToken !== 'string')
         return null
+      const storedDeploymentId = typeof parsed.deploymentId === 'string' && parsed.deploymentId.trim()
+        ? parsed.deploymentId.trim()
+        : OFFICIAL_DEPLOYMENT_ID
+      if (storedDeploymentId !== currentDeploymentId)
+        return null
       return {
         uid: parsed.uid,
         sessionId: typeof parsed.sessionId === 'string' && parsed.sessionId
           ? parsed.sessionId
           : 'legacy',
+        deploymentId: storedDeploymentId,
         refreshToken: parsed.refreshToken,
         reauthRequired: Boolean(parsed.reauthRequired),
         updatedAt: typeof parsed.updatedAt === 'number'
@@ -140,9 +152,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     if (!storage)
       return
     if (!session)
-      storage.removeItem(SESSION_KEY)
+      storage.removeItem(sessionKey)
     else
-      storage.setItem(SESSION_KEY, JSON.stringify(session))
+      storage.setItem(sessionKey, JSON.stringify(session))
   }
 
   function getSnapshot(): AuthSnapshot {
@@ -184,6 +196,8 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
 
   const onBroadcast = (event: MessageEvent<AuthBroadcastMessage>) => {
     const msg = event.data
+    if (msg?.deploymentId && msg.deploymentId !== currentDeploymentId)
+      return
     // Same-session refresh token rotation leaves existing stateless JWT access tokens valid;
     // only drop cached memoryToken when the session identity changes or expires.
     if (
@@ -203,7 +217,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     channel.addEventListener('message', onBroadcast)
 
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== SESSION_KEY)
+    if (event.key !== sessionKey)
       return
     const persisted = readPersisted()
     if (
@@ -224,7 +238,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
 
   async function runWithLock<T>(task: () => Promise<T>): Promise<T> {
     if (locks)
-      return locks.request(LOCK_NAME, task)
+      return locks.request(lockName, task)
 
     let release!: () => void
     const prev = inProcessMutex
@@ -295,6 +309,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
         writePersisted({
           uid: latest.uid,
           sessionId: latest.sessionId,
+          deploymentId: currentDeploymentId,
           refreshToken: nextRefreshToken,
           reauthRequired: false,
           updatedAt: now(),
@@ -306,7 +321,12 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
           uid: latest.uid,
           sessionId: latest.sessionId,
         }
-        broadcast({ type: 'session-updated', uid: latest.uid, sessionId: latest.sessionId })
+        broadcast({
+          type: 'session-updated',
+          uid: latest.uid,
+          sessionId: latest.sessionId,
+          deploymentId: currentDeploymentId,
+        })
         notify()
         return refreshed.access_token
       }
@@ -318,12 +338,18 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
             writePersisted({
               uid: latest.uid,
               sessionId: latest.sessionId,
+              deploymentId: currentDeploymentId,
               refreshToken: '',
               reauthRequired: true,
               updatedAt: now(),
               profile: after.profile ?? latest.profile ?? null,
             })
-            broadcast({ type: 'reauth-required', uid: latest.uid, sessionId: latest.sessionId })
+            broadcast({
+              type: 'reauth-required',
+              uid: latest.uid,
+              sessionId: latest.sessionId,
+              deploymentId: currentDeploymentId,
+            })
             notify()
           }
           throw new ReauthRequiredError(error.message)
@@ -345,12 +371,18 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     writePersisted({
       uid,
       sessionId,
+      deploymentId: currentDeploymentId,
       refreshToken,
       reauthRequired: !refreshToken,
       updatedAt: now(),
       profile: sanitizeStoredProfile(profile),
     })
-    broadcast({ type: 'session-updated', uid, sessionId })
+    broadcast({
+      type: 'session-updated',
+      uid,
+      sessionId,
+      deploymentId: currentDeploymentId,
+    })
     notify()
   }
 
@@ -360,9 +392,15 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       return false
     writePersisted({
       ...current,
+      deploymentId: currentDeploymentId,
       profile: sanitizeStoredProfile(profile),
     })
-    broadcast({ type: 'session-updated', uid, sessionId: expectedSessionId })
+    broadcast({
+      type: 'session-updated',
+      uid,
+      sessionId: expectedSessionId,
+      deploymentId: currentDeploymentId,
+    })
     notify()
     return true
   }
@@ -379,19 +417,25 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     writePersisted({
       uid: current.uid,
       sessionId: current.sessionId,
+      deploymentId: currentDeploymentId,
       refreshToken: '',
       reauthRequired: true,
       updatedAt: now(),
       profile: current.profile ?? null,
     })
-    broadcast({ type: 'reauth-required', uid: current.uid, sessionId: current.sessionId })
+    broadcast({
+      type: 'reauth-required',
+      uid: current.uid,
+      sessionId: current.sessionId,
+      deploymentId: currentDeploymentId,
+    })
     notify()
   }
 
   function clearSession(): void {
     memoryToken = null
     writePersisted(null)
-    broadcast({ type: 'session-cleared' })
+    broadcast({ type: 'session-cleared', deploymentId: currentDeploymentId })
     notify()
   }
 

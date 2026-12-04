@@ -4,9 +4,14 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
+import `fun`.yunle.todo.config.TodoConfig
+
+class TodoDatabaseHelper(
+    context: Context,
+    dbName: String = TodoConfig.DATABASE_NAME,
+) : SQLiteOpenHelper(
     context.applicationContext,
-    DB_NAME,
+    dbName,
     null,
     DB_VERSION,
 ) {
@@ -114,7 +119,6 @@ class TodoDatabaseHelper(context: Context) : SQLiteOpenHelper(
     }
 
     companion object {
-        private const val DB_NAME = "yunle_todo.db"
         private const val DB_VERSION = 4
     }
 }

@@ -35,6 +35,17 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         } else {
             XCTFail("Expected provider error")
         }
+
+        let customClient = OAuthClient(
+            authOrigin: "https://todo.home.arpa",
+            apiOrigin: "https://todo.home.arpa",
+            callbackScheme: "my.self.todo",
+            callbackPath: "/custom/cb"
+        )
+        let customOk = customClient.parseCallbackUrl(
+            URL(string: "my.self.todo:/custom/cb?code=c-ios&state=st-ios&iss=https%3A%2F%2Ftodo.home.arpa%2Fapi%2Fauth")!
+        )
+        XCTAssertEqual(customOk, .success(code: "c-ios", state: "st-ios"))
     }
 
     func testCompleteCallbackExchangesCodeProbesSubjectAndRotatesRefreshToken() async throws {
@@ -447,6 +458,38 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
             // Expected
         }
         XCTAssertEqual(manager.snapshot.status, .reauthRequired)
+    }
+
+    func testPersistedSessionFromDifferentDeploymentIsIgnored() async throws {
+        let storage = InMemoryAuthStorage(nowMs: { 1_700_000_000_000 })
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-legacy",
+                sessionId: "sess-legacy",
+                deploymentId: nil,
+                refreshToken: "ref-legacy",
+                updatedAt: 1_000
+            )
+        )
+        let oauthClient = OAuthClient(
+            authOrigin: "https://todo.home.arpa",
+            apiOrigin: "https://todo.home.arpa",
+            resource: "https://todo.home.arpa",
+            transport: { _ in
+                XCTFail("Custom deployment must not refresh legacy/official session")
+                throw URLError(.cancelled)
+            }
+        )
+        let manager = TodoAuthManager(
+            storage: storage,
+            oauthClient: oauthClient,
+            nowMs: { 1_700_000_000_000 },
+            deploymentId: "https://todo.home.arpa|https://todo.home.arpa|todo-ios|https://todo.home.arpa"
+        )
+        XCTAssertEqual(manager.snapshot.status, .guest)
+        await manager.refreshProfileIfNeeded(force: true)
+        XCTAssertEqual(manager.snapshot.status, .guest)
+        XCTAssertNotNil(try storage.readSession())
     }
 }
 

@@ -32,6 +32,28 @@ describe('pkce and OAuth authorize helpers', () => {
     savePendingAuthFlow(flow)
     expect(consumePendingAuthFlow('state-123', window.sessionStorage, 1_010_000)).toEqual(flow)
     expect(consumePendingAuthFlow('state-123', window.sessionStorage, 1_010_000)).toBeNull()
+
+    // Deployment-scoped PKCE flows reject mismatched runtime configurations.
+    const scopedFlow = {
+      ...flow,
+      deploymentId: 'https://todo.home.arpa|https://todo.home.arpa|todo-web|https://todo.home.arpa',
+    }
+    savePendingAuthFlow(scopedFlow, window.sessionStorage, '-deadbeef')
+    expect(consumePendingAuthFlow(
+      'state-123',
+      window.sessionStorage,
+      1_005_000,
+      '-deadbeef',
+      'https://other.home.arpa|https://other.home.arpa|todo-web|https://other.home.arpa',
+    )).toBeNull()
+    savePendingAuthFlow(scopedFlow, window.sessionStorage, '-deadbeef')
+    expect(consumePendingAuthFlow(
+      'state-123',
+      window.sessionStorage,
+      1_005_000,
+      '-deadbeef',
+      scopedFlow.deploymentId,
+    )).toEqual(scopedFlow)
   })
 
   it('builds authorize URLs matching todo-auth server validation', () => {

@@ -1,0 +1,211 @@
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import path from 'node:path'
+import process from 'node:process'
+import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { serve } from '@hono/node-server'
+import { createServerApp } from './app.js'
+import { resolveServerConfig } from './config.js'
+import { createNodeSqliteStore, initNodeSqliteSchema } from './storage/node-sqlite-store.js'
+
+const MIME_TYPES = new Map<string, string>([
+  ['.html', 'text/html; charset=utf-8'],
+  ['.js', 'application/javascript; charset=utf-8'],
+  ['.mjs', 'application/javascript; charset=utf-8'],
+  ['.css', 'text/css; charset=utf-8'],
+  ['.json', 'application/json; charset=utf-8'],
+  ['.webmanifest', 'application/manifest+json; charset=utf-8'],
+  ['.svg', 'image/svg+xml'],
+  ['.png', 'image/png'],
+  ['.ico', 'image/x-icon'],
+  ['.woff2', 'font/woff2'],
+  ['.txt', 'text/plain; charset=utf-8'],
+])
+
+function resolveStaticContentType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase()
+  return MIME_TYPES.get(ext) ?? 'application/octet-stream'
+}
+
+function buildSpaCsp(authOrigin: string, apiOrigin: string, publicOrigin: string): string {
+  const connectSources = [
+    ...new Set([
+      '\'self\'',
+      authOrigin,
+      apiOrigin,
+      'https://login.microsoftonline.com',
+      'https://graph.microsoft.com',
+    ]),
+  ]
+  const parts = [
+    'default-src \'self\'',
+    'base-uri \'self\'',
+    'object-src \'none\'',
+    'frame-ancestors \'none\'',
+    'form-action \'none\'',
+    'script-src \'self\'',
+    'style-src \'self\' \'unsafe-inline\'',
+    'font-src \'self\' data:',
+    'img-src \'self\' data: blob: https:',
+    `connect-src ${connectSources.join(' ')}`,
+    'worker-src \'self\'',
+    'manifest-src \'self\'',
+  ]
+  if (publicOrigin.startsWith('https://'))
+    parts.push('upgrade-insecure-requests')
+  return parts.join('; ')
+}
+
+export interface NodeServerHandle {
+  url: string
+  port: number
+  close: () => Promise<void>
+}
+
+function readDefaultMigrationSql(): string {
+  const candidates = [
+    fileURLToPath(new URL('../migrations/0001_init.sql', import.meta.url).href),
+    path.resolve(process.cwd(), 'apps/server/migrations/0001_init.sql'),
+    path.resolve(process.cwd(), 'migrations/0001_init.sql'),
+  ]
+  for (const candidate of candidates) {
+    if (existsSync(candidate))
+      return readFileSync(candidate, 'utf8')
+  }
+  throw new Error('Could not locate migrations/0001_init.sql')
+}
+
+/**
+ * Start the standalone Node HTTP + SQLite server (with optional static SPA hosting for Docker All-in-One).
+ */
+export async function startNodeServer(env: Record<string, string | undefined> = process.env): Promise<NodeServerHandle> {
+  const config = resolveServerConfig(env)
+  const port = Number.parseInt(env.PORT || '8787', 10) || 8787
+  const hostname = (env.HOST || '0.0.0.0').trim()
+  const sqlitePath = (env.SQLITE_PATH || './data/todo.sqlite').trim()
+  const staticDirRaw = (env.STATIC_DIR || '').trim()
+  const staticDir = staticDirRaw
+    ? path.resolve(staticDirRaw)
+    : null
+
+  if (sqlitePath !== ':memory:')
+    mkdirSync(path.dirname(path.resolve(sqlitePath)), { recursive: true })
+
+  const db = new DatabaseSync(sqlitePath)
+  initNodeSqliteSchema(db, readDefaultMigrationSql())
+  const store = createNodeSqliteStore(db)
+  const issuerKey = `${config.authMode}:${config.authMode === 'external'
+    ? config.externalAuthIssuer
+    : config.authOrigin}`
+  if (store.checkOrBindIssuer && !(await store.checkOrBindIssuer(issuerKey, config.allowIssuerSwitch))) {
+    db.close()
+    throw new Error(`Database is already bound to a different issuer (expected match for ${issuerKey}); set ALLOW_ISSUER_SWITCH=true only after intentional migration.`)
+  }
+
+  const app = createServerApp({
+    config,
+    store,
+    serveRuntimeConfig: Boolean(staticDir),
+  })
+
+  if (staticDir && existsSync(staticDir)) {
+    const indexPath = path.join(staticDir, 'index.html')
+    const csp = buildSpaCsp(config.authOrigin, config.publicOrigin, config.publicOrigin)
+
+    app.get('*', async (c, next) => {
+      const reqPath = c.req.path
+      if (
+        reqPath.startsWith('/api/')
+        || reqPath.startsWith('/v1/')
+        || reqPath === '/health'
+        || reqPath === '/healthz'
+        || reqPath === '/runtime-config.json'
+      ) {
+        return next()
+      }
+
+      const safeRelPath = reqPath.replace(/^\/+/, '')
+      const resolvedFile = safeRelPath
+        ? path.resolve(staticDir, safeRelPath)
+        : indexPath
+      const insideStatic = resolvedFile === staticDir || resolvedFile.startsWith(`${staticDir}${path.sep}`)
+      let targetFile: string | null = null
+      if (insideStatic && existsSync(resolvedFile) && statSync(resolvedFile).isFile())
+        targetFile = resolvedFile
+      else if (!path.extname(reqPath) && existsSync(indexPath))
+        targetFile = indexPath
+
+      if (!targetFile)
+        return c.text('Not Found', 404)
+
+      const content = readFileSync(targetFile)
+      const isHtml = targetFile.endsWith('.html')
+      const cacheControl = reqPath.startsWith('/assets/')
+        ? 'public, max-age=31536000, immutable'
+        : reqPath === '/sw.js' || reqPath === '/manifest.webmanifest'
+          ? 'public, max-age=0, must-revalidate'
+          : reqPath.startsWith('/auth/callback') || reqPath.startsWith('/import/microsoft/callback') || isHtml
+            ? 'no-store'
+            : 'public, max-age=3600'
+
+      c.header('Content-Type', resolveStaticContentType(targetFile))
+      c.header('Cache-Control', cacheControl)
+      c.header('X-Content-Type-Options', 'nosniff')
+      c.header('X-Frame-Options', 'DENY')
+      c.header('Referrer-Policy', 'no-referrer')
+      c.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+      c.header('Content-Security-Policy', csp)
+      if (config.publicOrigin.startsWith('https://'))
+        c.header('Strict-Transport-Security', 'max-age=31536000')
+      return c.body(content, 200)
+    })
+  }
+
+  return new Promise((resolve) => {
+    const server = serve(
+      {
+        fetch: app.fetch,
+        port,
+        hostname,
+      },
+      (info) => {
+        const displayHost = hostname === '0.0.0.0'
+          ? '127.0.0.1'
+          : hostname
+        resolve({
+          url: `http://${displayHost}:${info.port}`,
+          port: info.port,
+          close: () =>
+            new Promise<void>((closeResolve, closeReject) => {
+              server.close((err) => {
+                try {
+                  db.close()
+                }
+                catch {
+                  // Ignore already closed DB handle.
+                }
+                if (err)
+                  closeReject(err)
+                else
+                  closeResolve()
+              })
+            }),
+        })
+      },
+    )
+  })
+}
+
+const isDirectEntry = process.argv[1]
+  && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
+
+if (isDirectEntry) {
+  startNodeServer()
+    .then((handle) => {
+      console.warn(`[yunle-todo-server] listening on ${handle.url}`)
+    })
+    .catch((error) => {
+      console.error('[yunle-todo-server] startup failed:', error)
+      process.exitCode = 1
+    })
+}

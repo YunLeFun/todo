@@ -8,7 +8,7 @@ struct QuickAddWidget: Widget {
         StaticConfiguration(kind: kind, provider: TodoWidgetTimelineProvider()) { entry in
             QuickAddWidgetView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
-                .widgetURL(URL(string: "fun.yunle.todo://quick-add"))
+                .widgetURL(URL(string: "\(TodoConfig.callbackScheme)://quick-add"))
         }
         .configurationDisplayName("快速添加待办")
         .description("一键打开云待办快速记录。")

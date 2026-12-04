@@ -1,12 +1,13 @@
 # 云待办 · todo.yunle.fun
 
-离线优先的云待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios`），与云生 iOS、Augma macOS 共用同一套 `/v1/todos` 同步协议与 Better Auth OAuth2 PKCE 授权底座。
+离线优先的云待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios` + `apps/server`），默认接入云乐坊官方同步与 OAuth2 PKCE 授权服务，同时支持完整自建部署。
 
 ## 仓库结构
 
 - `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持我的一天与智能推荐、重复任务、标签页内提醒通知、微软 To Do 一键导入、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
 - `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持我的一天与推荐、重复任务、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
 - `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 重复任务 / 我的一天 + JSON 备份导出 + SQLite3 离线存储）
+- `apps/server`：轻量可复用 TypeScript 后端（Hono + Web Crypto + `jose`），共用同一套 SQLite Schema 支持 **Docker All-in-One（Node 24 `node:sqlite` + 静态前端）** 与 **Cloudflare Workers + D1** 两种自建部署，并支持 `AUTH_MODE=external` 接入云乐坊 / OIDC JWKS 体系
 
 ## 本地开发
 
@@ -52,12 +53,18 @@ pnpm ios:test     # 在现有 iOS Simulator 上运行 YunleTodoTests
 ## 质量校验
 
 ```bash
-pnpm check         # ESLint + vue-tsc + Vitest + Web 构建
+pnpm check         # ESLint + 全量 typecheck + Vitest（Web & Server）+ Web & Server 构建
 pnpm android:test  # Android 单元测试
 pnpm android:build # Android Debug 构建
 pnpm ios:test      # iOS 单元测试
 pnpm ios:build     # iOS Simulator 构建
 ```
+
+## 自建部署
+
+支持单容器 Docker（`docker compose up -d --build`，内置 Web + Node 24 `node:sqlite` + 单人/家庭 OAuth2 PKCE 认证 + 可选邀请码注册）与 Cloudflare Workers + D1，三端客户端均可在构建时参数化对接自建后端（官方云端点仍为零配置默认值）。
+
+完整配置说明见 [自建部署指南](docs/self-hosting.md)。
 
 ## 微软 To Do 一键授权导入配置（Web）
 

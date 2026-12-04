@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { getTodoConfig } from '@/config/env'
+import { getDeploymentId, getDeploymentStorageSuffix, getTodoConfig, isRuntimeConfigDegraded } from '@/config/env'
 import { buildAuthorizeUrl, exchangeAuthorizationCode, fetchUserInfo } from './oauth-client'
 import { computeCodeChallenge, consumePendingAuthFlow, generateRandomToken, savePendingAuthFlow } from './pkce'
 import { createTokenManager } from './token-manager'
@@ -33,6 +33,8 @@ export function useAuth() {
   const needsReauth = computed(() => snapshot.value.status === 'reauth_required')
 
   async function beginAuthFlow(prompt?: 'login select_account'): Promise<void> {
+    if (isRuntimeConfigDegraded())
+      throw new Error('未能加载服务端运行配置，请刷新页面后重试')
     const redirectUri = `${window.location.origin}/auth/callback`
     const state = generateRandomToken(24)
     const nonce = generateRandomToken(24)
@@ -44,8 +46,9 @@ export function useAuth() {
       nonce,
       codeVerifier,
       redirectUri,
+      deploymentId: getDeploymentId(config),
       createdAt: Date.now(),
-    })
+    }, window.sessionStorage, getDeploymentStorageSuffix(config))
 
     window.location.assign(buildAuthorizeUrl(config, {
       redirectUri,
@@ -65,6 +68,14 @@ export function useAuth() {
   }
 
   async function completeCallback(searchParams: URLSearchParams): Promise<string> {
+    if (isRuntimeConfigDegraded())
+      throw new Error('未能加载服务端运行配置，请刷新页面后重试')
+
+    const expectedIssuer = `${config.authOrigin}/api/auth`
+    const iss = searchParams.get('iss')?.trim()
+    if (iss && iss !== expectedIssuer)
+      throw new Error('授权签发方不匹配，请重新发起登录')
+
     const oauthError = searchParams.get('error')
     if (oauthError) {
       const description = searchParams.get('error_description') || oauthError
@@ -76,7 +87,13 @@ export function useAuth() {
     if (!code || !state)
       throw new Error('回调参数缺少授权码或状态校验')
 
-    const flow = consumePendingAuthFlow(state)
+    const flow = consumePendingAuthFlow(
+      state,
+      window.sessionStorage,
+      Date.now(),
+      getDeploymentStorageSuffix(config),
+      getDeploymentId(config),
+    )
     if (!flow)
       throw new Error('授权会话已过期或状态不匹配，请重新发起登录')
 

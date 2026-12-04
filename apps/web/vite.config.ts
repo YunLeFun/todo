@@ -1,85 +1,153 @@
 import { fileURLToPath, URL } from 'node:url'
 import vue from '@vitejs/plugin-vue'
 import UnoCSS from 'unocss/vite'
-import { defineConfig } from 'vite'
+import { defineConfig, loadEnv } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
 import edgeone from '../../edgeone.json'
 
-export default defineConfig({
-  plugins: [
-    {
-      name: 'edgeone-direct-upload',
-      generateBundle() {
-        const { rewrites, headers } = edgeone
-        this.emitFile({
-          type: 'asset',
-          fileName: 'edgeone.json',
-          source: `${JSON.stringify({ rewrites, headers }, null, 2)}\n`,
-        })
+const DEFAULT_AUTH_ORIGIN = 'https://auth.yunle.fun'
+const DEFAULT_API_ORIGIN = 'https://todo-api.yunle.fun'
+
+function parseOrigin(raw?: string): string | null {
+  const trimmed = raw?.trim()
+  if (!trimmed)
+    return null
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:')
+      return null
+    return url.origin
+  }
+  catch {
+    return null
+  }
+}
+
+function buildEdgeOneHeaders(authOrigin: string, apiOrigin: string) {
+  const headers = structuredClone(edgeone.headers)
+  if (authOrigin === DEFAULT_AUTH_ORIGIN && apiOrigin === DEFAULT_API_ORIGIN)
+    return headers
+
+  for (const rule of headers) {
+    if (rule.source !== '/*')
+      continue
+    const cspHeader = rule.headers.find(h => h.key === 'Content-Security-Policy')
+    if (!cspHeader)
+      continue
+    const directives = cspHeader.value.split(';').map(part => part.trim())
+    cspHeader.value = directives.map((directive) => {
+      if (!directive.startsWith('connect-src '))
+        return directive
+      const tokens = directive.slice('connect-src '.length).split(/\s+/).filter(Boolean)
+      const filtered = tokens.filter(token => token !== DEFAULT_AUTH_ORIGIN && token !== DEFAULT_API_ORIGIN)
+      if (!filtered.includes(authOrigin))
+        filtered.splice(1, 0, authOrigin)
+      if (!filtered.includes(apiOrigin))
+        filtered.splice(2, 0, apiOrigin)
+      return `connect-src ${filtered.join(' ')}`
+    }).join('; ')
+  }
+  return headers
+}
+
+export default defineConfig(({ mode }) => {
+  const envDir = fileURLToPath(new URL('.', import.meta.url))
+  const env = loadEnv(mode, envDir, 'VITE_')
+  const authOrigin = parseOrigin(env.VITE_TODO_AUTH_ORIGIN) ?? DEFAULT_AUTH_ORIGIN
+  const apiOrigin = parseOrigin(env.VITE_TODO_API_ORIGIN) ?? DEFAULT_API_ORIGIN
+  const hasRuntimeConfigEndpoint = Boolean(env.VITE_RUNTIME_CONFIG_ENDPOINT?.trim())
+
+  return {
+    plugins: [
+      {
+        name: 'edgeone-direct-upload',
+        generateBundle() {
+          const { rewrites } = edgeone
+          const headers = buildEdgeOneHeaders(authOrigin, apiOrigin)
+          this.emitFile({
+            type: 'asset',
+            fileName: 'edgeone.json',
+            source: `${JSON.stringify({ rewrites, headers }, null, 2)}\n`,
+          })
+        },
       },
-    },
-    vue(),
-    UnoCSS(),
-    VitePWA({
-      registerType: 'autoUpdate',
-      injectRegister: 'script-defer',
-      includeAssets: [
-        'favicon.ico',
-        'favicon.svg',
-        'apple-touch-icon.png',
-        'icon-192.png',
-        'icon-512.png',
-        'icon-maskable-512.png',
-        'todo-app-icon.svg',
-        'todo-mark.svg',
-        'theme-init.js',
-      ],
-      manifest: {
-        name: '云待办',
-        short_name: '云待办',
-        description: '简洁、离线优先的跨端待办工作台',
-        theme_color: '#2563eb',
-        background_color: '#f8fafc',
-        display: 'standalone',
-        start_url: '/',
-        lang: 'zh-CN',
-        icons: [
-          {
-            src: '/icon-192.png',
-            sizes: '192x192',
-            type: 'image/png',
-            purpose: 'any',
-          },
-          {
-            src: '/icon-512.png',
-            sizes: '512x512',
-            type: 'image/png',
-            purpose: 'any',
-          },
-          {
-            src: '/icon-maskable-512.png',
-            sizes: '512x512',
-            type: 'image/png',
-            purpose: 'maskable',
-          },
-          {
-            src: '/todo-app-icon.svg',
-            sizes: 'any',
-            type: 'image/svg+xml',
-            purpose: 'any',
-          },
+      {
+        name: 'html-runtime-dns-prefetch',
+        transformIndexHtml(html) {
+          if (hasRuntimeConfigEndpoint) {
+            return html.replace(/\s*<link rel="dns-prefetch" href="https:\/\/todo-api\.yunle\.fun" \/>\n?/, '\n')
+          }
+          if (apiOrigin === DEFAULT_API_ORIGIN)
+            return html
+          return html.replace(
+            'href="https://todo-api.yunle.fun"',
+            `href="${apiOrigin}"`,
+          )
+        },
+      },
+      vue(),
+      UnoCSS(),
+      VitePWA({
+        registerType: 'autoUpdate',
+        injectRegister: 'script-defer',
+        includeAssets: [
+          'favicon.ico',
+          'favicon.svg',
+          'apple-touch-icon.png',
+          'icon-192.png',
+          'icon-512.png',
+          'icon-maskable-512.png',
+          'todo-app-icon.svg',
+          'todo-mark.svg',
+          'theme-init.js',
         ],
+        manifest: {
+          name: '云待办',
+          short_name: '云待办',
+          description: '简洁、离线优先的跨端待办工作台',
+          theme_color: '#2563eb',
+          background_color: '#f8fafc',
+          display: 'standalone',
+          start_url: '/',
+          lang: 'zh-CN',
+          icons: [
+            {
+              src: '/icon-192.png',
+              sizes: '192x192',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/icon-512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'any',
+            },
+            {
+              src: '/icon-maskable-512.png',
+              sizes: '512x512',
+              type: 'image/png',
+              purpose: 'maskable',
+            },
+            {
+              src: '/todo-app-icon.svg',
+              sizes: 'any',
+              type: 'image/svg+xml',
+              purpose: 'any',
+            },
+          ],
+        },
+        workbox: {
+          globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
+          navigateFallback: '/index.html',
+          navigateFallbackDenylist: [/^\/api\//, /^\/v1\//, /^\/runtime-config\.json$/],
+        },
+      }),
+    ],
+    resolve: {
+      alias: {
+        '@': fileURLToPath(new URL('./src', import.meta.url)),
       },
-      workbox: {
-        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
-        navigateFallback: '/index.html',
-        navigateFallbackDenylist: [/^\/api\//],
-      },
-    }),
-  ],
-  resolve: {
-    alias: {
-      '@': fileURLToPath(new URL('./src', import.meta.url)),
     },
-  },
+  }
 })

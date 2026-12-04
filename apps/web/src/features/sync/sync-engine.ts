@@ -331,25 +331,61 @@ export function createSyncEngine(deps: {
     skipPendingIds?: Set<string>,
   ): Promise<{ pulledCount: number, meta: PartitionMeta }> {
     let meta = await storage.getMeta(uid)
+    let fetchCursor = meta.cursor
+    let safeCursor = meta.cursor
+    let hasSkippedPending = false
     let pulledCount = 0
 
     while (true) {
-      const page = await apiClient.sync(meta.cursor, 100, uid, expectedSessionId)
-      const filtered = skipPendingIds?.size
-        ? page.records.filter(record => !skipPendingIds.has(record.id))
-        : page.records
-      if (filtered.length) {
-        await storage.putRecords(uid, filtered)
-        pulledCount += filtered.length
+      const prevFetchCursor = fetchCursor
+      const page = await apiClient.sync(fetchCursor, 100, uid, expectedSessionId)
+      const nowMs = Date.now()
+
+      if (storage.applySyncPage) {
+        const applied = await storage.applySyncPage(uid, page.records, page.cursor, hasSkippedPending, nowMs)
+        pulledCount += applied.pulledCount
+        if (applied.hasSkippedPending)
+          hasSkippedPending = true
+        meta = applied.meta
+        safeCursor = applied.meta.cursor
       }
-      meta = {
-        uid,
-        cursor: page.cursor,
-        lastSyncedAt: Date.now(),
+      else {
+        const currentPending = await storage.listMutations(uid)
+        const activePendingIds = new Set<string>(skipPendingIds)
+        for (const pending of currentPending)
+          activePendingIds.add(pending.id)
+
+        const filtered: TodoRecord[] = []
+        for (const record of page.records) {
+          if (activePendingIds.has(record.id)) {
+            hasSkippedPending = true
+            continue
+          }
+          const existing = await storage.getRecord?.(uid, record.id)
+          if (existing && existing.version > record.version)
+            continue
+          filtered.push(record)
+        }
+
+        if (filtered.length) {
+          await storage.putRecords(uid, filtered)
+          pulledCount += filtered.length
+        }
+
+        if (!hasSkippedPending)
+          safeCursor = page.cursor
+
+        meta = {
+          uid,
+          cursor: safeCursor,
+          lastSyncedAt: nowMs,
+        }
+        await storage.putMeta(meta)
       }
-      await storage.putMeta(meta)
-      if (!page.hasMore)
+
+      if (!page.hasMore || page.cursor === prevFetchCursor)
         break
+      fetchCursor = page.cursor
     }
 
     return { pulledCount, meta }

@@ -1,0 +1,251 @@
+export type AuthMode = 'external' | 'self-hosted'
+
+export interface OAuthClientRegistration {
+  clientId: string
+  redirectUris: string[]
+  displayName: string
+}
+
+export interface ServerConfig {
+  authMode: AuthMode
+  publicOrigin: string
+  authOrigin: string
+  todoResource: string
+  corsOrigins: string[]
+  webClientIds: string[]
+  trustProxy: boolean
+  allowIssuerSwitch: boolean
+
+  // External OIDC / official YunLeFun mode
+  externalAuthIssuer: string
+  externalJwksUrl: string
+  externalAuthAlgs: string[]
+  externalAuthTyp: string | null
+  externalMaxTokenAgeSeconds: number
+  externalAllowedClientIds: string[]
+  externalRequireAzpMatch: boolean
+  externalAllowUserinfoAud: boolean
+  externalAccountStatusUrl: string
+  externalAccountStatusSecret: string
+  externalRequireStatusCheck: boolean
+  allowedSubjects: string[]
+  requireSubjectAllowlist: boolean
+
+  // Self-hosted single-user / family mode
+  jwtSecret: string
+  adminUsername: string
+  adminPassword: string
+  adminPasswordHash: string
+  adminPasswordResetToken: string
+  inviteCode: string
+  maxUsers: number
+  allowedWebOrigins: string[]
+  androidRedirectUri: string
+  iosRedirectUri: string
+  devAllowLocalhost: boolean
+  registeredClients: OAuthClientRegistration[]
+}
+
+const DEFAULT_PUBLIC_ORIGIN = 'http://localhost:8787'
+const OFFICIAL_EXTERNAL_ISSUER = 'https://auth.yunle.fun/api/auth'
+const OFFICIAL_TODO_RESOURCE = 'https://todo-api.yunle.fun'
+export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
+  'augma-todo-macos',
+  'life-todo-ios',
+  'todo-web',
+  'todo-android',
+  'todo-ios',
+] as const
+
+function parseCsvList(raw?: string): string[] {
+  if (!raw)
+    return []
+  return raw
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean)
+}
+
+function normalizeHttpOrigin(raw: string | undefined, fallback: string): string {
+  const candidate = raw?.trim().replace(/\/+$/, '') || fallback
+  const url = new URL(candidate)
+  if (url.protocol !== 'http:' && url.protocol !== 'https:')
+    throw new Error(`Invalid URL protocol in origin: ${candidate}`)
+  return url.origin
+}
+
+function parseBool(raw: string | undefined, fallback: boolean): boolean {
+  if (raw === undefined || raw.trim() === '')
+    return fallback
+  const lower = raw.trim().toLowerCase()
+  if (lower === 'true' || lower === '1' || lower === 'yes')
+    return true
+  if (lower === 'false' || lower === '0' || lower === 'no')
+    return false
+  return fallback
+}
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  if (!raw || !raw.trim())
+    return fallback
+  const parsed = Number.parseInt(raw.trim(), 10)
+  if (!Number.isFinite(parsed) || parsed <= 0)
+    return fallback
+  return parsed
+}
+
+/**
+ * Resolve normalized server runtime configuration from environment variables or Cloudflare Worker bindings.
+ */
+export function resolveServerConfig(env: Record<string, string | undefined>): ServerConfig {
+  const rawMode = (env.AUTH_MODE || 'external').trim().toLowerCase()
+  if (rawMode !== 'external' && rawMode !== 'self-hosted')
+    throw new Error(`Unsupported AUTH_MODE: ${rawMode}. Expected "external" or "self-hosted".`)
+  const authMode: AuthMode = rawMode
+
+  const externalAuthIssuer = (env.EXTERNAL_AUTH_ISSUER?.trim().replace(/\/+$/, '') || OFFICIAL_EXTERNAL_ISSUER)
+  const externalJwksUrl = (env.EXTERNAL_JWKS_URL?.trim() || `${externalAuthIssuer}/jwks`)
+
+  const publicOrigin = normalizeHttpOrigin(env.PUBLIC_ORIGIN, DEFAULT_PUBLIC_ORIGIN)
+  const defaultAuthOrigin = authMode === 'external'
+    ? new URL(externalAuthIssuer).origin
+    : publicOrigin
+  const authOrigin = normalizeHttpOrigin(env.AUTH_ORIGIN, defaultAuthOrigin)
+  const todoResource = (
+    env.TODO_RESOURCE?.trim().replace(/\/+$/, '')
+    || (authMode === 'external'
+      ? OFFICIAL_TODO_RESOURCE
+      : publicOrigin)
+  )
+
+  const allowedWebOrigins = [
+    ...new Set([
+      ...(authMode === 'self-hosted'
+        ? [publicOrigin]
+        : []),
+      ...parseCsvList(env.ALLOWED_WEB_ORIGINS).map(item => normalizeHttpOrigin(item, item)),
+    ]),
+  ]
+
+  const corsOrigins = [
+    ...new Set([
+      ...allowedWebOrigins,
+      ...parseCsvList(env.CORS_ORIGINS).map(item => normalizeHttpOrigin(item, item)),
+    ]),
+  ]
+
+  const webClientIds = parseCsvList(env.WEB_CLIENT_IDS)
+  const resolvedWebClientIds = webClientIds.length
+    ? webClientIds
+    : ['todo-web']
+
+  // External mode configuration
+  const parsedAlgs = parseCsvList(env.EXTERNAL_AUTH_ALGS)
+  const externalAuthAlgs = (parsedAlgs.length
+    ? parsedAlgs
+    : ['EdDSA']).filter((alg) => {
+    if (alg.toUpperCase().startsWith('HS'))
+      throw new Error('EXTERNAL_AUTH_ALGS must not permit symmetric HS* algorithms')
+    return true
+  })
+  const rawTyp = env.EXTERNAL_AUTH_TYP === undefined
+    ? 'at+jwt'
+    : env.EXTERNAL_AUTH_TYP.trim()
+  const externalAuthTyp = rawTyp === ''
+    ? null
+    : rawTyp
+
+  // Self-hosted mode configuration
+  const jwtSecret = (env.JWT_SECRET || '').trim()
+  const adminUsername = (env.ADMIN_USERNAME || 'admin').trim().toLowerCase() || 'admin'
+  const adminPassword = env.ADMIN_PASSWORD || ''
+  const adminPasswordHash = (env.ADMIN_PASSWORD_HASH || '').trim()
+  const adminPasswordResetToken = (env.ADMIN_PASSWORD_RESET_TOKEN || '').trim()
+  const inviteCode = (env.INVITE_CODE || '').trim()
+  const maxUsers = parsePositiveInt(env.MAX_USERS, 10)
+  const androidRedirectUri = (env.ANDROID_REDIRECT_URI || 'fun.yunle.todo:/oauth/callback').trim()
+  const iosRedirectUri = (env.IOS_REDIRECT_URI || 'fun.yunle.todo:/oauth/callback').trim()
+  const devAllowLocalhost = parseBool(env.DEV_ALLOW_LOCALHOST, false)
+  const trustProxy = parseBool(env.TRUST_PROXY, false)
+  const allowIssuerSwitch = parseBool(env.ALLOW_ISSUER_SWITCH, false)
+
+  if (authMode === 'self-hosted') {
+    const secretBytes = new TextEncoder().encode(jwtSecret).byteLength
+    if (secretBytes < 32)
+      throw new Error('JWT_SECRET must be set to at least 32 UTF-8 bytes in self-hosted mode')
+    if (adminPasswordResetToken && adminPassword && adminPasswordHash)
+      throw new Error('When ADMIN_PASSWORD_RESET_TOKEN is set, provide only ADMIN_PASSWORD or ADMIN_PASSWORD_HASH (not both)')
+  }
+
+  const webCallbacks = allowedWebOrigins.map(origin => `${origin}/auth/callback`)
+  if (devAllowLocalhost) {
+    for (const devOrigin of ['http://localhost:5173', 'http://127.0.0.1:5173']) {
+      if (!webCallbacks.includes(`${devOrigin}/auth/callback`))
+        webCallbacks.push(`${devOrigin}/auth/callback`)
+      if (!corsOrigins.includes(devOrigin))
+        corsOrigins.push(devOrigin)
+    }
+  }
+
+  const registeredClients: OAuthClientRegistration[] = [
+    {
+      clientId: 'todo-web',
+      redirectUris: webCallbacks,
+      displayName: '云待办 Web',
+    },
+    {
+      clientId: 'todo-android',
+      redirectUris: [androidRedirectUri].filter(Boolean),
+      displayName: '云待办 Android',
+    },
+    {
+      clientId: 'todo-ios',
+      redirectUris: [iosRedirectUri].filter(Boolean),
+      displayName: '云待办 iOS',
+    },
+  ]
+
+  return {
+    authMode,
+    publicOrigin,
+    authOrigin,
+    todoResource,
+    corsOrigins,
+    webClientIds: resolvedWebClientIds,
+    trustProxy,
+    allowIssuerSwitch,
+    externalAuthIssuer,
+    externalJwksUrl,
+    externalAuthAlgs,
+    externalAuthTyp,
+    externalMaxTokenAgeSeconds: parsePositiveInt(env.EXTERNAL_MAX_TOKEN_AGE_SECONDS, 300),
+    externalAllowedClientIds: (() => {
+      const parsed = parseCsvList(env.EXTERNAL_ALLOWED_CLIENT_IDS)
+      return parsed.length
+        ? parsed
+        : [...DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS]
+    })(),
+    externalRequireAzpMatch: parseBool(env.EXTERNAL_REQUIRE_AZP_MATCH, true),
+    externalAllowUserinfoAud: parseBool(env.EXTERNAL_ALLOW_USERINFO_AUD, true),
+    externalAccountStatusUrl: (env.EXTERNAL_ACCOUNT_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim(),
+    externalAccountStatusSecret: (env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim(),
+    externalRequireStatusCheck: parseBool(
+      env.EXTERNAL_REQUIRE_STATUS_CHECK,
+      externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER,
+    ),
+    allowedSubjects: parseCsvList(env.ALLOWED_SUBJECTS),
+    requireSubjectAllowlist: parseBool(env.REQUIRE_SUBJECT_ALLOWLIST, true),
+    jwtSecret,
+    adminUsername,
+    adminPassword,
+    adminPasswordHash,
+    adminPasswordResetToken,
+    inviteCode,
+    maxUsers,
+    allowedWebOrigins,
+    androidRedirectUri,
+    iosRedirectUri,
+    devAllowLocalhost,
+    registeredClients,
+  }
+}

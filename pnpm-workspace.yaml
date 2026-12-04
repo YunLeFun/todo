@@ -1,6 +1,12 @@
 minimumReleaseAgeExcludePrune: true
+
 trustPolicy: no-downgrade
+# 兼容 apps/web 现有 workbox-build@7.4.1 已锁定的旧版传递依赖（hash 未变）；待 workbox-build 升级其依赖后即可移除
+trustPolicyExclude:
+  - '@trickfilm400/rollup-plugin-off-main-thread@3.0.0-pre1'
+
 shellEmulator: true
 
 packages:
   - apps/web
+  - apps/server

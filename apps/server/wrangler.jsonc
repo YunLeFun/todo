@@ -1,0 +1,28 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "yunle-todo-server",
+  "main": "src/entry-worker.ts",
+  "compatibility_date": "2026-12-04",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "yunle-todo",
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "vars": {
+    "AUTH_MODE": "self-hosted",
+    "PUBLIC_ORIGIN": "https://todo-api.example.com",
+    "ADMIN_USERNAME": "admin",
+    "MAX_USERS": "10",
+    "ALLOWED_WEB_ORIGINS": "https://todo.example.com",
+    "WEB_CLIENT_IDS": "todo-web"
+  }
+}

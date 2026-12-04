@@ -2228,34 +2228,38 @@ private fun SyncInfoSheet(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                TextButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://todo.yunle.fun")))
-                        }
-                    },
-                ) {
-                    Text("微软 To Do 导入（网页版）")
-                }
-                if (authSnapshot.status == AuthStatus.AUTHENTICATED) {
+                if (TodoConfig.WEB_ORIGIN.isNotEmpty()) {
                     TextButton(
                         onClick = {
                             runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.AUTH_ORIGIN)))
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
+                            }
+                        },
+                    ) {
+                        Text("微软 To Do 导入（网页版）")
+                    }
+                }
+                if (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.ACCOUNT_MANAGEMENT_URL)))
                             }
                         },
                     ) {
                         Text("账号管理与注销")
                     }
                 }
-                TextButton(
-                    onClick = {
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://www.yunle.fun/privacy")))
-                        }
-                    },
-                ) {
-                    Text("隐私政策")
+                if (TodoConfig.PRIVACY_POLICY_URL.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.PRIVACY_POLICY_URL)))
+                            }
+                        },
+                    ) {
+                        Text("隐私政策")
+                    }
                 }
             }
 

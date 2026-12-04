@@ -20,6 +20,7 @@ nonisolated struct AuthSnapshot: Equatable, Sendable {
 nonisolated struct PersistedAuthSession: Codable, Equatable, Sendable {
     var uid: String
     var sessionId: String
+    var deploymentId: String?
     var refreshToken: String
     var reauthRequired: Bool = false
     var updatedAt: Int64
@@ -55,6 +56,7 @@ nonisolated struct PendingAuthFlow: Codable, Equatable, Sendable {
     var nonce: String
     var codeVerifier: String
     var redirectUri: String
+    var deploymentId: String?
     var createdAt: Int64
 }
 

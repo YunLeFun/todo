@@ -27,6 +27,7 @@ export interface AuthProfile {
 export interface PersistedAuthSession {
   uid: string
   sessionId: string
+  deploymentId?: string
   refreshToken: string
   reauthRequired: boolean
   updatedAt: number
@@ -38,6 +39,7 @@ export interface PendingAuthFlow {
   nonce: string
   codeVerifier: string
   redirectUri: string
+  deploymentId?: string
   createdAt: number
 }
 

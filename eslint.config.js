@@ -17,6 +17,9 @@ export default antfu({
   ignores: [
     'dist',
     'apps/web/dist',
+    'apps/server/dist',
+    'apps/server/.wrangler',
+    'apps/server/worker-configuration.d.ts',
     'apps/android/**/build',
     'apps/android/.gradle',
     'apps/android/.kotlin',

@@ -1,0 +1,701 @@
+import type { DatabaseSync } from 'node:sqlite'
+import type {
+  AuthSessionRecord,
+  AuthStore,
+  OAuthAuthorizeTransaction,
+  OAuthCodeRecord,
+  OAuthRefreshTokenRecord,
+  StoredUser,
+  TodoStore,
+} from '../todo/store.js'
+import type { MutationApplyResult, SyncPage, TodoRecord, ValidatedMutationInput } from '../todo/types.js'
+import type { RawMutationRow, RawTodoRecordRow, RawUserRow } from './sql-common.js'
+import { buildEffectiveValueJson, mapTodoRow, mapUserRow } from './sql-common.js'
+
+function runImmediate<T>(db: DatabaseSync, fn: () => T): T {
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const result = fn()
+    db.exec('COMMIT')
+    return result
+  }
+  catch (error) {
+    try {
+      db.exec('ROLLBACK')
+    }
+    catch {
+      // Ignore rollback failures if transaction was already closed.
+    }
+    throw error
+  }
+}
+
+/**
+ * Apply repository schema migrations onto a Node 24 `node:sqlite` DatabaseSync instance.
+ */
+export function initNodeSqliteSchema(db: DatabaseSync, migrationSql: string): void {
+  db.exec('PRAGMA journal_mode = WAL;')
+  db.exec('PRAGMA busy_timeout = 5000;')
+  db.exec('PRAGMA foreign_keys = ON;')
+  db.exec(migrationSql)
+}
+
+/**
+ * Create a Node 24 `node:sqlite` implementation of TodoStore & AuthStore using synchronous `BEGIN IMMEDIATE` transactions.
+ */
+export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore {
+  return {
+    async syncPage(uid: string, cursor: number, limit: number): Promise<SyncPage> {
+      const rows = db.prepare(
+        `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+         FROM todo_records
+         WHERE uid = ? AND change_seq > ?
+         ORDER BY change_seq ASC
+         LIMIT ?`,
+      ).all(uid, cursor, limit + 1) as unknown as RawTodoRecordRow[]
+
+      const hasMore = rows.length > limit
+      const pageRows = hasMore
+        ? rows.slice(0, limit)
+        : rows
+      const records = pageRows.map(mapTodoRow)
+      const nextCursor = pageRows.length > 0
+        ? String(pageRows[pageRows.length - 1].change_seq)
+        : String(cursor)
+
+      return {
+        records,
+        cursor: nextCursor,
+        hasMore,
+      }
+    },
+
+    async applyMutation(
+      uid: string,
+      mutation: ValidatedMutationInput,
+      nowIso: string = new Date().toISOString(),
+    ): Promise<MutationApplyResult> {
+      return runImmediate(db, () => {
+        const existingMut = db.prepare(
+          `SELECT uid, mutation_id, record_id, kind, request_hash, response_json, created_at
+           FROM todo_mutations WHERE uid = ? AND mutation_id = ?`,
+        ).get(uid, mutation.mutationId) as unknown as RawMutationRow | undefined
+
+        if (existingMut) {
+          if (existingMut.request_hash === mutation.requestHash) {
+            return {
+              status: 'ok',
+              record: JSON.parse(existingMut.response_json) as TodoRecord,
+            }
+          }
+          return { status: 'conflict', error: 'mutation_reused' }
+        }
+
+        const existingRow = (db.prepare(
+          `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+           FROM todo_records WHERE uid = ? AND id = ?`,
+        ).get(uid, mutation.id) as unknown as RawTodoRecordRow | undefined) ?? null
+
+        if (mutation.version === 0) {
+          if (mutation.value === null || existingRow !== null) {
+            return {
+              status: 'conflict',
+              error: 'version_conflict',
+              record: existingRow
+                ? mapTodoRow(existingRow)
+                : null,
+            }
+          }
+        }
+        else {
+          if (
+            !existingRow
+            || existingRow.kind !== mutation.kind
+            || Number(existingRow.version) !== mutation.version
+            || existingRow.deleted_at !== null
+          ) {
+            return {
+              status: 'conflict',
+              error: 'version_conflict',
+              record: existingRow
+                ? mapTodoRow(existingRow)
+                : null,
+            }
+          }
+        }
+
+        if (mutation.value !== null && mutation.listId !== null) {
+          const listExists = db.prepare(
+            `SELECT 1 AS ok FROM todo_records WHERE uid = ? AND id = ? AND kind = 'list' AND deleted_at IS NULL`,
+          ).get(uid, mutation.listId) as { ok?: number } | undefined
+          if (!listExists?.ok)
+            return { status: 'conflict', error: 'list_not_found' }
+        }
+
+        if (mutation.value === null && mutation.kind === 'list') {
+          const hasLiveTasks = db.prepare(
+            `SELECT 1 AS busy FROM todo_records WHERE uid = ? AND kind = 'task' AND list_id = ? AND deleted_at IS NULL LIMIT 1`,
+          ).get(uid, mutation.id) as { busy?: number } | undefined
+          if (hasLiveTasks?.busy)
+            return { status: 'conflict', error: 'list_not_empty' }
+        }
+
+        const seqRow = db.prepare(
+          `INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1)
+           ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1
+           RETURNING last_seq`,
+        ).get(uid) as { last_seq: number }
+        const seq = Number(seqRow.last_seq)
+
+        const effectiveValueJson = buildEffectiveValueJson(mutation, existingRow)
+        const nextVersion = mutation.version + 1
+        const deletedAt = mutation.value === null
+          ? nowIso
+          : null
+
+        if (mutation.version === 0) {
+          db.prepare(
+            `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+          ).run(uid, mutation.id, mutation.kind, nextVersion, effectiveValueJson, mutation.listId, nowIso, seq)
+        }
+        else {
+          db.prepare(
+            `UPDATE todo_records
+             SET version = ?, value_json = ?, list_id = ?, updated_at = ?, deleted_at = ?, change_seq = ?
+             WHERE uid = ? AND id = ?`,
+          ).run(nextVersion, effectiveValueJson, mutation.value === null
+            ? null
+            : mutation.listId, nowIso, deletedAt, seq, uid, mutation.id)
+        }
+
+        const finalRecord: TodoRecord = {
+          id: mutation.id,
+          kind: mutation.kind,
+          version: nextVersion,
+          value: effectiveValueJson
+            ? JSON.parse(effectiveValueJson)
+            : null,
+          updatedAt: nowIso,
+          deletedAt,
+        }
+
+        db.prepare(
+          `INSERT INTO todo_mutations (uid, mutation_id, record_id, kind, request_hash, response_json, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(uid, mutation.mutationId, mutation.id, mutation.kind, mutation.requestHash, JSON.stringify(finalRecord), nowIso)
+
+        return { status: 'ok', record: finalRecord }
+      })
+    },
+
+    async exportLiveRecords(uid: string): Promise<TodoRecord[]> {
+      const rows = db.prepare(
+        `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+         FROM todo_records
+         WHERE uid = ? AND deleted_at IS NULL
+         ORDER BY kind ASC, id ASC`,
+      ).all(uid) as unknown as RawTodoRecordRow[]
+      return rows.map(mapTodoRow)
+    },
+
+    async ensureAdminUser(input): Promise<void> {
+      const existingAdmin = db.prepare(`SELECT id FROM users WHERE bootstrap_key = 'admin'`).get() as { id?: string } | undefined
+      const existingMeta = db.prepare(`SELECT value FROM auth_meta WHERE key = 'admin_reset_token'`).get() as { value?: string } | undefined
+      const needsSeed = !existingAdmin?.id
+      const needsReset = Boolean(input.resetToken && input.resolveResetHash && existingMeta?.value !== input.resetToken)
+      if (!needsSeed && !needsReset)
+        return
+
+      const initialHash = needsSeed
+        ? await input.resolveInitialHash()
+        : ''
+      const resetHash = needsReset && input.resolveResetHash
+        ? await input.resolveResetHash()
+        : ''
+      const nowMs = input.nowMs ?? Date.now()
+      const nowIso = new Date(nowMs).toISOString()
+      const adminId = crypto.randomUUID()
+
+      runImmediate(db, () => {
+        if (needsSeed) {
+          db.prepare(
+            `INSERT OR IGNORE INTO users (
+               id, username, display_name, password_hash, role, bootstrap_key, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, 'admin', 'admin', ?, ?)`,
+          ).run(adminId, input.username, '管理员', initialHash, nowIso, nowIso)
+        }
+
+        if (needsReset && input.resetToken) {
+          const curMeta = db.prepare(`SELECT value FROM auth_meta WHERE key = 'admin_reset_token'`).get() as { value?: string } | undefined
+          if (curMeta?.value !== input.resetToken) {
+            db.prepare(`UPDATE users SET password_hash = ?, auth_version = auth_version + 1, updated_at = ? WHERE bootstrap_key = 'admin'`)
+              .run(resetHash, nowIso)
+            db.prepare(
+              `INSERT INTO auth_meta (key, value, updated_at)
+               VALUES ('admin_reset_token', ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+            ).run(input.resetToken, nowIso)
+            db.prepare(`DELETE FROM auth_sessions WHERE uid IN (SELECT id FROM users WHERE bootstrap_key = 'admin')`).run()
+            db.prepare(`UPDATE oauth_codes SET used_at = ? WHERE used_at IS NULL AND uid IN (SELECT id FROM users WHERE bootstrap_key = 'admin')`).run(nowMs)
+            db.prepare(`UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE uid IN (SELECT id FROM users WHERE bootstrap_key = 'admin')`).run(nowMs)
+          }
+        }
+      })
+    },
+
+    async findUserByUsername(username: string): Promise<StoredUser | null> {
+      const row = db.prepare(
+        `SELECT id, username, display_name, password_hash, role, auth_version, disabled_at, created_at, updated_at FROM users WHERE username = ?`,
+      ).get(username.toLowerCase()) as unknown as RawUserRow | undefined
+      return row
+        ? mapUserRow(row)
+        : null
+    },
+
+    async findUserById(id: string): Promise<StoredUser | null> {
+      const row = db.prepare(
+        `SELECT id, username, display_name, password_hash, role, auth_version, disabled_at, created_at, updated_at FROM users WHERE id = ?`,
+      ).get(id) as unknown as RawUserRow | undefined
+      return row
+        ? mapUserRow(row)
+        : null
+    },
+
+    async createUserWithLimit(input) {
+      const nowIso = new Date().toISOString()
+      const normalized = input.username.trim().toLowerCase()
+      return runImmediate(db, () => {
+        const existing = db.prepare(`SELECT 1 AS ok FROM users WHERE username = ?`).get(normalized) as { ok?: number } | undefined
+        if (existing?.ok)
+          return { status: 'username_taken' as const }
+        const countRow = db.prepare(`SELECT COUNT(*) AS cnt FROM users`).get() as { cnt: number }
+        if (Number(countRow.cnt) >= input.maxUsers)
+          return { status: 'user_limit_reached' as const }
+
+        db.prepare(
+          `INSERT INTO users (id, username, display_name, password_hash, role, created_at, updated_at)
+           VALUES (?, ?, ?, ?, 'member', ?, ?)`,
+        ).run(input.id, normalized, input.displayName, input.passwordHash, nowIso, nowIso)
+
+        const row = db.prepare(
+          `SELECT id, username, display_name, password_hash, role, auth_version, disabled_at, created_at, updated_at FROM users WHERE id = ?`,
+        ).get(input.id) as unknown as RawUserRow
+        return {
+          status: 'created' as const,
+          user: mapUserRow(row),
+        }
+      })
+    },
+
+    async updateUserProfileAndPassword(input): Promise<StoredUser | null> {
+      return runImmediate(db, () => {
+        if (input.displayName !== undefined)
+          db.prepare(`UPDATE users SET display_name = ?, updated_at = ? WHERE id = ?`).run(input.displayName, input.nowIso, input.uid)
+        if (input.passwordHash !== undefined)
+          db.prepare(`UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`).run(input.passwordHash, input.nowIso, input.uid)
+        if (input.revokeAllAuth) {
+          db.prepare(`UPDATE users SET auth_version = auth_version + 1, updated_at = ? WHERE id = ?`).run(input.nowIso, input.uid)
+          const preservedHash = input.newSession?.idHash ?? input.keepSessionHash ?? null
+          db.prepare(`DELETE FROM auth_sessions WHERE uid = ? AND (? IS NULL OR id_hash != ?)`)
+            .run(input.uid, preservedHash, preservedHash)
+          if (input.newSession) {
+            db.prepare(`INSERT INTO auth_sessions (id_hash, uid, expires_at, created_at) VALUES (?, ?, ?, ?)`)
+              .run(input.newSession.idHash, input.newSession.uid, input.newSession.expiresAt, input.newSession.createdAt)
+          }
+          db.prepare(`UPDATE oauth_codes SET used_at = ? WHERE uid = ? AND used_at IS NULL`)
+            .run(input.nowMs, input.uid)
+          db.prepare(`UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE uid = ?`)
+            .run(input.nowMs, input.uid)
+        }
+        const row = db.prepare(
+          `SELECT id, username, display_name, password_hash, role, auth_version, disabled_at, created_at, updated_at FROM users WHERE id = ?`,
+        ).get(input.uid) as unknown as RawUserRow | undefined
+        return row
+          ? mapUserRow(row)
+          : null
+      })
+    },
+
+    async checkAndConsumeRateLimit(bucket: string, limit: number, windowMs: number, nowMs: number): Promise<boolean> {
+      const cutoff = nowMs - windowMs
+      const staleRateCutoff = nowMs - 24 * 3600 * 1000
+      return runImmediate(db, () => {
+        db.prepare(`DELETE FROM auth_rate_limits WHERE bucket IN (SELECT bucket FROM auth_rate_limits WHERE window_start < ? LIMIT 50)`).run(staleRateCutoff)
+        const row = db.prepare(
+          `INSERT INTO auth_rate_limits (bucket, attempts, window_start)
+           VALUES (?, 1, ?)
+           ON CONFLICT(bucket) DO UPDATE SET
+             attempts = CASE WHEN window_start < ? THEN 1 ELSE attempts + 1 END,
+             window_start = CASE WHEN window_start < ? THEN ? ELSE window_start END
+           RETURNING attempts`,
+        ).get(bucket, nowMs, cutoff, cutoff, nowMs) as { attempts: number }
+        return Number(row.attempts) <= limit
+      })
+    },
+
+    async createAuthSession(session: AuthSessionRecord, expectedAuthVersion?: number): Promise<boolean> {
+      return runImmediate(db, () => {
+        db.prepare(`DELETE FROM auth_sessions WHERE id_hash IN (SELECT id_hash FROM auth_sessions WHERE expires_at <= ? LIMIT 50)`).run(session.createdAt)
+        if (expectedAuthVersion !== undefined) {
+          const info = db.prepare(
+            `INSERT INTO auth_sessions (id_hash, uid, expires_at, created_at)
+             SELECT ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL AND auth_version = ?)`,
+          ).run(session.idHash, session.uid, session.expiresAt, session.createdAt, session.uid, expectedAuthVersion)
+          return Number(info.changes) > 0
+        }
+        db.prepare(`INSERT INTO auth_sessions (id_hash, uid, expires_at, created_at) VALUES (?, ?, ?, ?)`)
+          .run(session.idHash, session.uid, session.expiresAt, session.createdAt)
+        return true
+      })
+    },
+
+    async getAuthSession(idHash: string, nowMs: number): Promise<AuthSessionRecord | null> {
+      const row = db.prepare(
+        `SELECT id_hash, uid, expires_at, created_at FROM auth_sessions WHERE id_hash = ? AND expires_at > ?`,
+      ).get(idHash, nowMs) as { id_hash: string, uid: string, expires_at: number, created_at: number } | undefined
+      if (!row)
+        return null
+      return {
+        idHash: row.id_hash,
+        uid: row.uid,
+        expiresAt: Number(row.expires_at),
+        createdAt: Number(row.created_at),
+      }
+    },
+
+    async deleteAuthSession(idHash: string): Promise<void> {
+      db.prepare(`DELETE FROM auth_sessions WHERE id_hash = ?`).run(idHash)
+    },
+
+    async createAuthorizeTx(tx: OAuthAuthorizeTransaction): Promise<void> {
+      runImmediate(db, () => {
+        db.prepare(`DELETE FROM oauth_authorize_tx WHERE id IN (SELECT id FROM oauth_authorize_tx WHERE expires_at <= ? LIMIT 50)`).run(tx.createdAt)
+        db.prepare(
+          `INSERT INTO oauth_authorize_tx (
+             id, session_hash, client_id, redirect_uri, resource, scope, state, nonce, code_challenge, prompt, csrf_token, expires_at, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          tx.id,
+          tx.sessionHash,
+          tx.clientId,
+          tx.redirectUri,
+          tx.resource,
+          tx.scope,
+          tx.state,
+          tx.nonce,
+          tx.codeChallenge,
+          tx.prompt,
+          tx.csrfToken,
+          tx.expiresAt,
+          tx.createdAt,
+        )
+      })
+    },
+
+    async consumeAuthorizeTx(txId: string, nowMs: number): Promise<OAuthAuthorizeTransaction | null> {
+      return runImmediate(db, () => {
+        const row = db.prepare(
+          `SELECT id, session_hash, client_id, redirect_uri, resource, scope, state, nonce, code_challenge, prompt, csrf_token, expires_at, created_at
+           FROM oauth_authorize_tx WHERE id = ? AND expires_at > ?`,
+        ).get(txId, nowMs) as {
+          id: string
+          session_hash: string
+          client_id: string
+          redirect_uri: string
+          resource: string
+          scope: string
+          state: string
+          nonce: string
+          code_challenge: string
+          prompt: string | null
+          csrf_token: string
+          expires_at: number
+          created_at: number
+        } | undefined
+        db.prepare(`DELETE FROM oauth_authorize_tx WHERE id = ?`).run(txId)
+        if (!row)
+          return null
+        return {
+          id: row.id,
+          sessionHash: row.session_hash,
+          clientId: row.client_id,
+          redirectUri: row.redirect_uri,
+          resource: row.resource,
+          scope: row.scope,
+          state: row.state,
+          nonce: row.nonce,
+          codeChallenge: row.code_challenge,
+          prompt: row.prompt ?? null,
+          csrfToken: row.csrf_token,
+          expiresAt: Number(row.expires_at),
+          createdAt: Number(row.created_at),
+        }
+      })
+    },
+
+    async saveOAuthCode(code: OAuthCodeRecord, expectedAuthVersion?: number): Promise<boolean> {
+      return runImmediate(db, () => {
+        if (expectedAuthVersion !== undefined) {
+          const info = db.prepare(
+            `INSERT INTO oauth_codes (
+               code_hash, uid, client_id, redirect_uri, resource, scope, code_challenge, nonce, expires_at, used_at, created_at
+             )
+             SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+             WHERE EXISTS (SELECT 1 FROM users WHERE id = ? AND disabled_at IS NULL AND auth_version = ?)`,
+          ).run(
+            code.codeHash,
+            code.uid,
+            code.clientId,
+            code.redirectUri,
+            code.resource,
+            code.scope,
+            code.codeChallenge,
+            code.nonce,
+            code.expiresAt,
+            code.usedAt,
+            code.createdAt,
+            code.uid,
+            expectedAuthVersion,
+          )
+          return Number(info.changes) > 0
+        }
+        db.prepare(
+          `INSERT INTO oauth_codes (
+             code_hash, uid, client_id, redirect_uri, resource, scope, code_challenge, nonce, expires_at, used_at, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ).run(
+          code.codeHash,
+          code.uid,
+          code.clientId,
+          code.redirectUri,
+          code.resource,
+          code.scope,
+          code.codeChallenge,
+          code.nonce,
+          code.expiresAt,
+          code.usedAt,
+          code.createdAt,
+        )
+        return true
+      })
+    },
+
+    async exchangeOAuthCodeForRefreshToken(input) {
+      return runImmediate(db, () => {
+        const row = db.prepare(
+          `UPDATE oauth_codes
+           SET used_at = ?, used_token_hash = ?
+           WHERE code_hash = ?
+             AND client_id = ?
+             AND redirect_uri = ?
+             AND resource = ?
+             AND code_challenge = ?
+             AND used_at IS NULL
+             AND expires_at > ?
+             AND EXISTS (SELECT 1 FROM users WHERE id = oauth_codes.uid AND disabled_at IS NULL)
+           RETURNING code_hash, uid, client_id, redirect_uri, resource, scope, code_challenge, nonce, expires_at, used_at, created_at`,
+        ).get(
+          input.nowMs,
+          input.refreshToken.tokenHash,
+          input.codeHash,
+          input.clientId,
+          input.redirectUri,
+          input.resource,
+          input.expectedChallenge,
+          input.nowMs,
+        ) as {
+          code_hash: string
+          uid: string
+          client_id: string
+          redirect_uri: string
+          resource: string
+          scope: string
+          code_challenge: string
+          nonce: string
+          expires_at: number
+          used_at: number | null
+          created_at: number
+        } | undefined
+        if (!row)
+          return null
+
+        const userRow = db.prepare(
+          `SELECT id, username, display_name, password_hash, role, auth_version, disabled_at, created_at, updated_at
+           FROM users WHERE id = ? AND disabled_at IS NULL`,
+        ).get(row.uid) as unknown as RawUserRow | undefined
+        if (!userRow)
+          throw new Error('User disappeared inside exchangeOAuthCodeForRefreshToken')
+
+        db.prepare(
+          `INSERT INTO oauth_refresh_tokens (
+             token_hash, family_id, uid, client_id, resource, scope, expires_at, revoked_at, replaced_by_hash, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+        ).run(
+          input.refreshToken.tokenHash,
+          input.refreshToken.familyId,
+          row.uid,
+          row.client_id,
+          row.resource,
+          row.scope,
+          input.refreshToken.expiresAt,
+          input.nowMs,
+        )
+
+        return {
+          code: {
+            codeHash: row.code_hash,
+            uid: row.uid,
+            clientId: row.client_id,
+            redirectUri: row.redirect_uri,
+            resource: row.resource,
+            scope: row.scope,
+            codeChallenge: row.code_challenge,
+            nonce: row.nonce,
+            expiresAt: Number(row.expires_at),
+            usedAt: row.used_at !== null
+              ? Number(row.used_at)
+              : null,
+            createdAt: Number(row.created_at),
+          },
+          user: mapUserRow(userRow),
+        }
+      })
+    },
+
+    async saveRefreshToken(record: OAuthRefreshTokenRecord): Promise<void> {
+      db.prepare(
+        `INSERT INTO oauth_refresh_tokens (
+           token_hash, family_id, uid, client_id, resource, scope, expires_at, revoked_at, replaced_by_hash, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        record.tokenHash,
+        record.familyId,
+        record.uid,
+        record.clientId,
+        record.resource,
+        record.scope,
+        record.expiresAt,
+        record.revokedAt,
+        record.replacedByHash,
+        record.createdAt,
+      )
+    },
+
+    async rotateRefreshToken(input) {
+      return runImmediate(db, () => {
+        const existing = db.prepare(
+          `SELECT token_hash, family_id, uid, client_id, resource, scope, expires_at, revoked_at, replaced_by_hash, created_at
+           FROM oauth_refresh_tokens WHERE token_hash = ?`,
+        ).get(input.tokenHash) as {
+          token_hash: string
+          family_id: string
+          uid: string
+          client_id: string
+          resource: string
+          scope: string
+          expires_at: number
+          revoked_at: number | null
+          replaced_by_hash: string | null
+          created_at: number
+        } | undefined
+
+        if (!existing)
+          return { status: 'invalid' as const }
+
+        if (existing.revoked_at !== null) {
+          db.prepare(`UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?`)
+            .run(input.nowMs, existing.family_id)
+          return { status: 'reused_revoked' as const }
+        }
+
+        if (
+          existing.client_id !== input.clientId
+          || existing.resource !== input.resource
+          || Number(existing.expires_at) <= input.nowMs
+        ) {
+          return { status: 'invalid' as const }
+        }
+
+        const userRow = db.prepare(`SELECT auth_version, disabled_at FROM users WHERE id = ?`)
+          .get(existing.uid) as { auth_version: number, disabled_at: string | null } | undefined
+        if (!userRow || userRow.disabled_at !== null)
+          return { status: 'invalid' as const }
+
+        db.prepare(`UPDATE oauth_refresh_tokens SET revoked_at = ?, replaced_by_hash = ? WHERE token_hash = ?`)
+          .run(input.nowMs, input.nextRecord.tokenHash, input.tokenHash)
+
+        const nextRow: OAuthRefreshTokenRecord = {
+          ...input.nextRecord,
+          familyId: existing.family_id,
+          uid: existing.uid,
+          clientId: existing.client_id,
+          resource: existing.resource,
+          scope: existing.scope,
+        }
+
+        db.prepare(
+          `INSERT INTO oauth_refresh_tokens (
+             token_hash, family_id, uid, client_id, resource, scope, expires_at, revoked_at, replaced_by_hash, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?)`,
+        ).run(
+          nextRow.tokenHash,
+          nextRow.familyId,
+          nextRow.uid,
+          nextRow.clientId,
+          nextRow.resource,
+          nextRow.scope,
+          nextRow.expiresAt,
+          nextRow.createdAt,
+        )
+
+        return {
+          status: 'rotated' as const,
+          authVersion: Number(userRow.auth_version),
+          previous: {
+            tokenHash: existing.token_hash,
+            familyId: existing.family_id,
+            uid: existing.uid,
+            clientId: existing.client_id,
+            resource: existing.resource,
+            scope: existing.scope,
+            expiresAt: Number(existing.expires_at),
+            revokedAt: input.nowMs,
+            replacedByHash: input.nextRecord.tokenHash,
+            createdAt: Number(existing.created_at),
+          },
+          next: nextRow,
+        }
+      })
+    },
+
+    async revokeAllUserAuth(uid: string, nowMs: number, keepSessionHash?: string): Promise<void> {
+      const nowIso = new Date(nowMs).toISOString()
+      runImmediate(db, () => {
+        db.prepare(`UPDATE users SET auth_version = auth_version + 1, updated_at = ? WHERE id = ?`)
+          .run(nowIso, uid)
+        db.prepare(`DELETE FROM auth_sessions WHERE uid = ? AND (? IS NULL OR id_hash != ?)`)
+          .run(uid, keepSessionHash ?? null, keepSessionHash ?? null)
+        db.prepare(`UPDATE oauth_codes SET used_at = ? WHERE uid = ? AND used_at IS NULL`)
+          .run(nowMs, uid)
+        db.prepare(`UPDATE oauth_refresh_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE uid = ?`)
+          .run(nowMs, uid)
+      })
+    },
+
+    async checkOrBindIssuer(issuerKey: string, allowSwitch: boolean): Promise<boolean> {
+      const nowIso = new Date().toISOString()
+      return runImmediate(db, () => {
+        db.prepare(`INSERT OR IGNORE INTO auth_meta (key, value, updated_at) VALUES ('bound_issuer', ?, ?)`).run(issuerKey, nowIso)
+        const row = db.prepare(`SELECT value FROM auth_meta WHERE key = 'bound_issuer'`).get() as { value?: string } | undefined
+        if (!row?.value || row.value === issuerKey)
+          return true
+        if (!allowSwitch)
+          return false
+        db.prepare(`UPDATE auth_meta SET value = ?, updated_at = ? WHERE key = 'bound_issuer'`).run(issuerKey, nowIso)
+        return true
+      })
+    },
+  }
+}

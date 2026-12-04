@@ -1,0 +1,143 @@
+import type { MutationApplyResult, SyncPage, TodoRecord, ValidatedMutationInput } from './types.js'
+
+export class ExportSnapshotConflictError extends Error {
+  constructor(message = '导出期间数据发生并发变更，请稍后重试') {
+    super(message)
+    this.name = 'ExportSnapshotConflictError'
+  }
+}
+
+export interface TodoStore {
+  syncPage: (uid: string, cursor: number, limit: number) => Promise<SyncPage>
+  applyMutation: (uid: string, mutation: ValidatedMutationInput, nowIso?: string) => Promise<MutationApplyResult>
+  exportLiveRecords: (uid: string) => Promise<TodoRecord[]>
+}
+
+export interface StoredUser {
+  id: string
+  username: string
+  displayName: string
+  passwordHash: string
+  role: 'admin' | 'member'
+  authVersion: number
+  disabledAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export interface OAuthAuthorizeTransaction {
+  id: string
+  sessionHash: string
+  clientId: string
+  redirectUri: string
+  resource: string
+  scope: string
+  state: string
+  nonce: string
+  codeChallenge: string
+  prompt: string | null
+  csrfToken: string
+  expiresAt: number
+  createdAt: number
+}
+
+export interface AuthSessionRecord {
+  idHash: string
+  uid: string
+  expiresAt: number
+  createdAt: number
+}
+
+export interface OAuthCodeRecord {
+  codeHash: string
+  uid: string
+  clientId: string
+  redirectUri: string
+  resource: string
+  scope: string
+  codeChallenge: string
+  nonce: string
+  expiresAt: number
+  usedAt: number | null
+  createdAt: number
+}
+
+export interface OAuthRefreshTokenRecord {
+  tokenHash: string
+  familyId: string
+  uid: string
+  clientId: string
+  resource: string
+  scope: string
+  expiresAt: number
+  revokedAt: number | null
+  replacedByHash: string | null
+  createdAt: number
+}
+
+export interface AuthStore {
+  ensureAdminUser: (input: {
+    username: string
+    resolveInitialHash: () => Promise<string>
+    resetToken?: string
+    resolveResetHash?: () => Promise<string>
+    nowMs?: number
+  }) => Promise<void>
+  findUserByUsername: (username: string) => Promise<StoredUser | null>
+  findUserById: (id: string) => Promise<StoredUser | null>
+  createUserWithLimit: (input: {
+    id: string
+    username: string
+    displayName: string
+    passwordHash: string
+    maxUsers: number
+  }) => Promise<{ status: 'created', user: StoredUser } | { status: 'username_taken' | 'user_limit_reached' }>
+  updateUserProfileAndPassword: (input: {
+    uid: string
+    displayName?: string
+    passwordHash?: string
+    revokeAllAuth?: boolean
+    keepSessionHash?: string
+    newSession?: AuthSessionRecord
+    nowIso: string
+    nowMs: number
+  }) => Promise<StoredUser | null>
+
+  checkAndConsumeRateLimit: (bucket: string, limit: number, windowMs: number, nowMs: number) => Promise<boolean>
+
+  createAuthSession: (session: AuthSessionRecord, expectedAuthVersion?: number) => Promise<boolean>
+  getAuthSession: (idHash: string, nowMs: number) => Promise<AuthSessionRecord | null>
+  deleteAuthSession: (idHash: string) => Promise<void>
+
+  createAuthorizeTx: (tx: OAuthAuthorizeTransaction) => Promise<void>
+  consumeAuthorizeTx: (txId: string, nowMs: number) => Promise<OAuthAuthorizeTransaction | null>
+
+  saveOAuthCode: (code: OAuthCodeRecord, expectedAuthVersion?: number) => Promise<boolean>
+  exchangeOAuthCodeForRefreshToken: (input: {
+    codeHash: string
+    clientId: string
+    redirectUri: string
+    resource: string
+    expectedChallenge: string
+    nowMs: number
+    refreshToken: {
+      tokenHash: string
+      familyId: string
+      expiresAt: number
+    }
+  }) => Promise<{ code: OAuthCodeRecord, user: StoredUser } | null>
+
+  saveRefreshToken: (record: OAuthRefreshTokenRecord) => Promise<void>
+  rotateRefreshToken: (input: {
+    tokenHash: string
+    clientId: string
+    resource: string
+    nextRecord: OAuthRefreshTokenRecord
+    nowMs: number
+  }) => Promise<
+    | { status: 'rotated', previous: OAuthRefreshTokenRecord, next: OAuthRefreshTokenRecord, authVersion: number }
+    | { status: 'reused_revoked' | 'invalid' }
+  >
+  revokeAllUserAuth: (uid: string, nowMs: number, keepSessionHash?: string) => Promise<void>
+  checkOrBindIssuer?: (issuerKey: string, allowSwitch: boolean) => Promise<boolean>
+}

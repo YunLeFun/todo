@@ -2,6 +2,7 @@
 import type { SmartViewKey, TodoListGroupView, TodoListItem } from './store'
 import { useDark, useToggle } from '@vueuse/core'
 import { computed, defineAsyncComponent, ref } from 'vue'
+import { getAppSubtitle } from '@/config/env'
 import AccountMenu from './AccountMenu.vue'
 import SidebarListItem from './SidebarListItem.vue'
 import { useTodoStore } from './store'
@@ -195,7 +196,7 @@ async function onUngroupedDrop(event: DragEvent) {
         </span>
         <div>
           <span class="text-sm text-fg leading-tight font-heading font-semibold block">云待办</span>
-          <span class="text-[11px] text-fg-muted block">todo.yunle.fun</span>
+          <span class="text-[11px] text-fg-muted block">{{ getAppSubtitle() }}</span>
         </div>
       </div>
 

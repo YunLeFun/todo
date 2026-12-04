@@ -20,6 +20,7 @@ data class AuthSnapshot(
 data class PersistedAuthSession(
     val uid: String,
     val sessionId: String,
+    val deploymentId: String? = null,
     val refreshToken: String,
     val reauthRequired: Boolean = false,
     val updatedAt: Long,
@@ -41,6 +42,7 @@ data class PendingAuthFlow(
     val nonce: String,
     val codeVerifier: String,
     val redirectUri: String,
+    val deploymentId: String? = null,
     val createdAt: Long,
 )
 

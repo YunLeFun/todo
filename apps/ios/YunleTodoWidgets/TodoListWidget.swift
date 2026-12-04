@@ -44,7 +44,7 @@ private struct TodoListWidgetView: View {
                     }
                 }
                 Spacer()
-                if let quickAddURL = URL(string: "fun.yunle.todo://quick-add") {
+                if let quickAddURL = URL(string: "\(TodoConfig.callbackScheme)://quick-add") {
                     Link(destination: quickAddURL) {
                         Image(systemName: "plus.circle.fill")
                             .font(.title3)
@@ -114,7 +114,7 @@ private struct WidgetTaskRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel("完成 \(task.value.title)")
 
-            if let openURL = URL(string: "fun.yunle.todo://open?taskId=\(task.id)") {
+            if let openURL = URL(string: "\(TodoConfig.callbackScheme)://open?taskId=\(task.id)") {
                 Link(destination: openURL) {
                     HStack(spacing: 4) {
                         Text(task.value.title)

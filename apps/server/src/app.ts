@@ -1,0 +1,149 @@
+import type { Context } from 'hono'
+import type { AccountStatusDecision } from './auth/external-verifier.js'
+import type { AuthVerifier } from './auth/types.js'
+import type { ServerConfig } from './config.js'
+import type { AuthStore, TodoStore } from './todo/store.js'
+import { Hono } from 'hono'
+import { cors } from 'hono/cors'
+import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './auth/external-verifier.js'
+import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
+import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
+import { createTodoRoutes } from './todo/routes.js'
+
+export interface CreateServerAppOptions {
+  config: ServerConfig
+  store: TodoStore & Partial<AuthStore>
+  authVerifier?: AuthVerifier
+  checkAccountStatus?: (uid: string, clientId: string) => Promise<AccountStatusDecision>
+  now?: () => number
+  serveRuntimeConfig?: boolean
+}
+
+function buildCorsMiddleware(allowedOrigins: string[]) {
+  const originSet = new Set(allowedOrigins)
+  return cors({
+    origin: (origin) => {
+      if (!origin)
+        return null
+      return originSet.has(origin)
+        ? origin
+        : null
+    },
+    allowMethods: ['GET', 'POST', 'OPTIONS'],
+    allowHeaders: ['Authorization', 'Content-Type'],
+    exposeHeaders: ['Yunle-Todo-Subject', 'Content-Disposition'],
+    maxAge: 86_400,
+    credentials: false,
+  })
+}
+
+function applyBaselineApiHeaders(c: Context): void {
+  c.header('X-Content-Type-Options', 'nosniff')
+  c.header('Referrer-Policy', 'no-referrer')
+}
+
+/**
+ * Assemble the Hono application with health probes, CORS, optional self-hosted auth, and `/v1/todos` sync routes.
+ */
+export function createServerApp(options: CreateServerAppOptions): Hono {
+  const { config, store } = options
+  const app = new Hono()
+
+  app.get('/health', c => c.json({ ok: true, mode: config.authMode }))
+  app.get('/healthz', c => c.json({ ok: true, mode: config.authMode }))
+
+  if (options.serveRuntimeConfig) {
+    app.get('/runtime-config.json', (c) => {
+      c.header('Cache-Control', 'no-store')
+      c.header('X-Content-Type-Options', 'nosniff')
+      return c.json({
+        authOrigin: config.authOrigin,
+        apiOrigin: config.publicOrigin,
+        resource: config.todoResource,
+        clientId: 'todo-web',
+        appSubtitle: new URL(config.publicOrigin).host,
+      })
+    })
+  }
+
+  const corsMiddleware = buildCorsMiddleware(config.corsOrigins)
+  app.use('/v1/*', corsMiddleware)
+  app.use('/v1/*', async (c, next) => {
+    await next()
+    applyBaselineApiHeaders(c)
+  })
+  app.use('/api/auth/oauth2/token', corsMiddleware)
+  app.use('/api/auth/oauth2/userinfo', corsMiddleware)
+
+  let authVerifier = options.authVerifier
+  if (!authVerifier) {
+    if (config.authMode === 'external') {
+      const checkAccountStatus = options.checkAccountStatus ?? (
+        config.externalAccountStatusUrl && config.externalAccountStatusSecret
+          ? createHttpAccountStatusChecker({
+              url: config.externalAccountStatusUrl,
+              secret: config.externalAccountStatusSecret,
+            })
+          : undefined
+      )
+      authVerifier = createExternalAuthVerifier({
+        issuer: config.externalAuthIssuer,
+        jwksUrl: config.externalJwksUrl,
+        todoResource: config.todoResource,
+        algorithms: config.externalAuthAlgs,
+        expectedTyp: config.externalAuthTyp,
+        maxTokenAgeSeconds: config.externalMaxTokenAgeSeconds,
+        allowedClientIds: config.externalAllowedClientIds,
+        requireAzpMatch: config.externalRequireAzpMatch,
+        allowUserinfoAud: config.externalAllowUserinfoAud,
+        allowedSubjects: config.allowedSubjects,
+        requireSubjectAllowlist: config.requireSubjectAllowlist,
+        requireAccountStatusCheck: config.externalRequireStatusCheck,
+        checkAccountStatus,
+      })
+    }
+    else {
+      authVerifier = createSelfHostedAuthVerifier({
+        authOrigin: config.authOrigin,
+        todoResource: config.todoResource,
+        jwtSecret: config.jwtSecret,
+        now: options.now,
+        getUserAuthState: store.findUserById
+          ? async (uid) => {
+            const user = await store.findUserById!(uid)
+            return user
+              ? { disabled: user.disabledAt !== null, authVersion: user.authVersion }
+              : null
+          }
+          : undefined,
+      })
+    }
+  }
+
+  if (config.authMode === 'self-hosted') {
+    if (!store.findUserByUsername || !store.createAuthorizeTx)
+      throw new Error('Self-hosted auth mode requires an AuthStore implementation')
+    const authRoutes = createSelfHostedAuthRoutes({
+      config,
+      store: store as AuthStore,
+      now: options.now,
+    })
+    app.route('/api/auth', authRoutes)
+  }
+
+  const todoRoutes = createTodoRoutes({
+    store,
+    authVerifier,
+    webClientIds: config.webClientIds,
+  })
+  app.route('/v1/todos', todoRoutes)
+
+  app.onError((err, c) => {
+    console.error('[todo-server] unhandled error:', err instanceof Error
+      ? err.message
+      : String(err))
+    return c.json({ error: 'internal_error', message: '服务端内部错误' }, 500)
+  })
+
+  return app
+}

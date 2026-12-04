@@ -25,6 +25,8 @@ class OAuthClient(
     private val clientId: String = TodoConfig.CLIENT_ID,
     private val resource: String = TodoConfig.TODO_RESOURCE,
     private val scopes: String = TodoConfig.TODO_SCOPES,
+    private val callbackScheme: String = TodoConfig.CALLBACK_SCHEME,
+    private val callbackPath: String = TodoConfig.CALLBACK_PATH,
     private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
 ) {
     private val normalizedAuthOrigin = authOrigin.trimEnd('/')
@@ -56,14 +58,14 @@ class OAuthClient(
     }
 
     fun parseCallbackUri(uri: Uri): CallbackParseResult {
-        if (!uri.scheme.equals("fun.yunle.todo", ignoreCase = true)) {
+        if (!uri.scheme.equals(callbackScheme, ignoreCase = true)) {
             return CallbackParseResult.Failure("未知的回调协议")
         }
         if (!uri.authority.isNullOrEmpty()) {
             return CallbackParseResult.Failure("回调地址格式无效")
         }
         val path = uri.path ?: uri.schemeSpecificPart?.substringBefore('?')
-        if (path != "/oauth/callback") {
+        if (path != callbackPath) {
             return CallbackParseResult.Failure("回调路径不匹配")
         }
 
@@ -71,15 +73,15 @@ class OAuthClient(
             ?: return CallbackParseResult.Failure("回调参数格式无效")
 
         val state = params["state"]?.takeIf { it.isNotBlank() }
+        val iss = params["iss"]
+        if (!iss.isNullOrBlank() && iss != expectedIssuer) {
+            return CallbackParseResult.Failure("授权签发方不匹配", state = state)
+        }
+
         val oauthError = params["error"]
         if (!oauthError.isNullOrBlank()) {
             val desc = params["error_description"]?.takeIf { it.isNotBlank() } ?: oauthError
             return CallbackParseResult.Failure("授权未完成：$desc", state = state, isProviderError = true)
-        }
-
-        val iss = params["iss"]
-        if (!iss.isNullOrBlank() && iss != expectedIssuer) {
-            return CallbackParseResult.Failure("授权签发方不匹配", state = state)
         }
 
         val code = params["code"].orEmpty()
@@ -265,6 +267,7 @@ class OAuthClient(
             val idx = pair.indexOf('=')
             val key = decodeQueryComponent(if (idx >= 0) pair.substring(0, idx) else pair)
             val value = if (idx >= 0) decodeQueryComponent(pair.substring(idx + 1)) else ""
+            if (result.containsKey(key)) return@runCatching null
             result[key] = value
         }
         result

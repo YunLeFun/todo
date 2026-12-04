@@ -4,6 +4,14 @@
 <dict>
   <key>TodoAppGroup</key>
   <string>$(TODO_APP_GROUP)</string>
+  <key>TodoAuthOrigin</key>
+  <string>$(TODO_AUTH_ORIGIN)</string>
+  <key>TodoApiOrigin</key>
+  <string>$(TODO_API_ORIGIN)</string>
+  <key>TodoResource</key>
+  <string>$(TODO_RESOURCE)</string>
+  <key>TodoClientId</key>
+  <string>$(TODO_CLIENT_ID)</string>
   <key>CFBundleDisplayName</key>
   <string>存为云待办</string>
   <key>NSExtension</key>

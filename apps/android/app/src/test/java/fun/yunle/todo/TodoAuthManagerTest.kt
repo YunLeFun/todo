@@ -105,6 +105,22 @@ class TodoAuthManagerTest {
             Uri.parse("fun.yunle.todo:/oauth/callback?error=access_denied&error_description=User+cancelled"),
         )
         assertTrue(denied is CallbackParseResult.Failure)
+
+        val duplicateKeys = client.parseCallbackUri(
+            Uri.parse("fun.yunle.todo:/oauth/callback?code=c1&code=c2&state=s"),
+        )
+        assertTrue(duplicateKeys is CallbackParseResult.Failure)
+
+        val customClient = OAuthClient(
+            authOrigin = "https://todo.home.arpa",
+            apiOrigin = "https://todo.home.arpa",
+            callbackScheme = "my.self.todo",
+            callbackPath = "/custom/cb",
+        )
+        val customOk = customClient.parseCallbackUri(
+            Uri.parse("my.self.todo:/custom/cb?code=c-self&state=st-self&iss=https%3A%2F%2Ftodo.home.arpa%2Fapi%2Fauth"),
+        )
+        assertTrue(customOk is CallbackParseResult.Success)
     }
 
     @Test
@@ -724,6 +740,39 @@ class TodoAuthManagerTest {
         val manager2 = TodoAuthManager(storage = storage2, oauthClient = oauthClient, nowMs = { now })
         manager2.refreshProfileIfNeeded(force = true)
         assertEquals(AuthStatus.AUTHENTICATED, manager2.snapshot.value.status)
+    }
+
+    @Test
+    fun persistedSessionFromDifferentDeploymentIsIgnoredInsteadOfRefreshingCustomServer() = runTest {
+        val now = 1_700_000_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        storage.writeSession(
+            PersistedAuthSession(
+                uid = "uid-legacy",
+                sessionId = "sess-legacy",
+                refreshToken = "ref-legacy",
+                updatedAt = 1_000L,
+                deploymentId = null,
+            ),
+        )
+        val oauthClient = OAuthClient(
+            authOrigin = "https://todo.home.arpa",
+            apiOrigin = "https://todo.home.arpa",
+            resource = "https://todo.home.arpa",
+            connectionFactory = {
+                error("custom deployment must not call network refresh with official/legacy session")
+            },
+        )
+        val manager = TodoAuthManager(
+            storage = storage,
+            oauthClient = oauthClient,
+            nowMs = { now },
+            deploymentId = "https://todo.home.arpa|https://todo.home.arpa|todo-android|https://todo.home.arpa",
+        )
+        assertEquals(AuthStatus.GUEST, manager.snapshot.value.status)
+        manager.refreshProfileIfNeeded(force = true)
+        assertEquals(AuthStatus.GUEST, manager.snapshot.value.status)
+        assertNotNull(storage.readSession())
     }
 
     private class InMemoryAuthSessionStorage(

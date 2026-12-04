@@ -96,4 +96,82 @@ describe('createReminderScheduler', () => {
 
     scheduler.dispose()
   })
+
+  it('deduplicates fired reminders across reloads and concurrent tabs via storage claim + lock', async () => {
+    vi.useFakeTimers()
+    const base = new Date(2026, 11, 4, 19, 0, 0)
+    vi.setSystemTime(base)
+
+    const backing = new Map<string, string>()
+    const sharedStorage = {
+      get length() { return backing.size },
+      clear: () => backing.clear(),
+      getItem: (key: string) => backing.get(key) ?? null,
+      key: (index: number) => [
+        ...backing.keys(),
+      ][index] ?? null,
+      removeItem: (key: string) => { backing.delete(key) },
+      setItem: (key: string, value: string) => { backing.set(key, value) },
+    } as Storage
+
+    let lockChain: Promise<unknown> = Promise.resolve()
+    const locks = {
+      request: (_name: string, callback: () => unknown) => {
+        const next = lockChain.then(() => callback())
+        lockChain = next.catch(() => {})
+        return next
+      },
+    } as Pick<LockManager, 'request'>
+
+    const tasks: ReminderTaskEntry[] = [
+      {
+        id: 't-shared',
+        value: {
+          title: '跨标签提醒',
+          status: 'notStarted',
+          isReminderOn: true,
+          reminderDateTime: { dateTime: '2026-12-04T19:01:00' },
+        },
+      },
+    ]
+
+    const firedA: string[] = []
+    const firedB: string[] = []
+    const tabA = createReminderScheduler({
+      storage: sharedStorage,
+      locks,
+      scopeKey: () => 'dep-1:u-1',
+      onFire: task => firedA.push(task.id),
+    })
+    const tabB = createReminderScheduler({
+      storage: sharedStorage,
+      locks,
+      scopeKey: () => 'dep-1:u-1',
+      onFire: task => firedB.push(task.id),
+    })
+
+    tabA.reconcile(tasks)
+    tabB.reconcile(tasks)
+    vi.advanceTimersByTime(60_000)
+    await vi.runAllTicks()
+    await lockChain
+
+    expect(firedA.length + firedB.length).toBe(1)
+
+    // Page reload (new scheduler instance) within grace window must not refire.
+    vi.advanceTimersByTime(10_000)
+    const firedReload: string[] = []
+    const reloadedTab = createReminderScheduler({
+      storage: sharedStorage,
+      locks: null,
+      scopeKey: () => 'dep-1:u-1',
+      onFire: task => firedReload.push(task.id),
+    })
+    reloadedTab.reconcile(tasks)
+    expect(firedReload).toEqual([])
+
+    tabA.dispose()
+    tabB.dispose()
+    reloadedTab.dispose()
+  })
 })

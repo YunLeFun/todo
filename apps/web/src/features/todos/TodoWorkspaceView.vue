@@ -2,6 +2,7 @@
 import type { SmartViewKey, TodoTaskItem } from './store'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { useAuth } from '@/features/auth'
 import { createReminderScheduler, getNotificationPermission } from '@/features/sync'
 import AppSidebar from './AppSidebar.vue'
@@ -28,7 +29,10 @@ const store = useTodoStore()
 const { uid, isAuthenticated, refreshProfile } = useAuth()
 const { showToast, dismissToast } = useToast()
 
+const deploymentId = getDeploymentId(getTodoConfig())
+
 const reminderScheduler = createReminderScheduler({
+  scopeKey: () => `${deploymentId}:${uid.value || 'local'}`,
   onFire: (task) => {
     showToast({
       message: `提醒：${task.value.title}`,

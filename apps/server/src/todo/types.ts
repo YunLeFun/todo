@@ -1,0 +1,64 @@
+export type TodoRecordKind = 'list' | 'task'
+
+export type TodoStatus
+  = | 'notStarted'
+    | 'inProgress'
+    | 'completed'
+    | 'waitingOnOthers'
+    | 'deferred'
+
+export interface TodoListGroupRef {
+  id: string
+  name: string
+}
+
+export interface TodoListValue {
+  title: string
+  group?: TodoListGroupRef
+  [key: string]: unknown
+}
+
+export interface TodoTaskValue {
+  title: string
+  status: TodoStatus
+  listId?: string
+  [key: string]: unknown
+}
+
+export interface TodoRecord {
+  id: string
+  kind: TodoRecordKind
+  version: number
+  value: TodoListValue | TodoTaskValue | null
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export interface SyncPage {
+  records: TodoRecord[]
+  cursor: string
+  hasMore: boolean
+}
+
+export interface ValidatedMutationInput {
+  mutationId: string
+  id: string
+  kind: TodoRecordKind
+  version: number
+  value: TodoListValue | TodoTaskValue | null
+  removeGroup: boolean
+  listId: string | null
+  requestHash: string
+  preserveGroupWhenOmitted: boolean
+}
+
+export type MutationApplyResult
+  = | { status: 'ok', record: TodoRecord }
+    | { status: 'conflict', error: 'version_conflict' | 'mutation_reused' | 'list_not_found' | 'list_not_empty', record?: TodoRecord | null }
+
+export interface TodoExportSnapshot {
+  format: 'yunlefun/todo-backup'
+  version: 1
+  exportedAt: string
+  records: TodoRecord[]
+}

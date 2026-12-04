@@ -139,18 +139,18 @@ struct AccountSyncSheet: View {
                     }
                 }
 
-                Section("微软 To Do 迁移") {
-                    Button {
-                        if let url = URL(string: "https://todo.yunle.fun") {
-                            openURL(url)
-                        }
-                    } label: {
-                        HStack {
-                            Label("从微软 To Do 一键导入（网页版）", systemImage: "arrow.down.doc")
-                            Spacer()
-                            Image(systemName: "arrow.up.right.square")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
+                    Section("微软 To Do 迁移") {
+                        Button {
+                            openURL(webUrl)
+                        } label: {
+                            HStack {
+                                Label("从微软 To Do 一键导入（网页版）", systemImage: "arrow.down.doc")
+                                Spacer()
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }

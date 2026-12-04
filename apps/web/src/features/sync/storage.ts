@@ -24,10 +24,23 @@ export interface StorageBatchItem {
   buildValue?: (persisted: TodoRecord | null) => TodoRecord['value'] | undefined
 }
 
+export interface SyncPageApplyResult {
+  pulledCount: number
+  hasSkippedPending: boolean
+  meta: PartitionMeta
+}
+
 export interface TodoStorage {
   getRecord?: (uid: string, id: string) => Promise<TodoRecord | null>
   listRecords: (uid: string) => Promise<TodoRecord[]>
   putRecords: (uid: string, records: TodoRecord[]) => Promise<void>
+  applySyncPage?: (
+    uid: string,
+    pageRecords: TodoRecord[],
+    candidateCursor: string,
+    hasSkippedPriorPages: boolean,
+    syncedAtMs: number,
+  ) => Promise<SyncPageApplyResult>
   deleteRecord: (uid: string, id: string) => Promise<void>
   listMutations: (uid: string) => Promise<QueuedMutation[]>
   putMutation: (mutation: QueuedMutation) => Promise<void>
@@ -92,13 +105,13 @@ function transactionPromise(tx: IDBTransaction): Promise<void> {
 /**
  * Create an IndexedDB-backed TodoStorage partitioned strictly by user UID.
  */
-export function createIndexedDbStorage(): TodoStorage {
+export function createIndexedDbStorage(dbName: string = DB_NAME): TodoStorage {
   let dbPromise: Promise<IDBDatabase> | null = null
 
   function openDb(): Promise<IDBDatabase> {
     if (!dbPromise) {
       dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-        const request = indexedDB.open(DB_NAME, DB_VERSION)
+        const request = indexedDB.open(dbName, DB_VERSION)
         request.onupgradeneeded = () => {
           const db = request.result
           if (!db.objectStoreNames.contains('records')) {
@@ -162,6 +175,62 @@ export function createIndexedDbStorage(): TodoStorage {
         })
       }
       await transactionPromise(tx)
+    },
+
+    async applySyncPage(uid, pageRecords, candidateCursor, hasSkippedPriorPages, syncedAtMs) {
+      const db = await openDb()
+      const tx = db.transaction(['records', 'mutations', 'meta'], 'readwrite')
+      const recordsStore = tx.objectStore('records')
+      const mutationsStore = tx.objectStore('mutations')
+      const metaStore = tx.objectStore('meta')
+
+      const currentMutations = (await requestPromise(mutationsStore.index('by_uid').getAll(uid))) as QueuedMutation[]
+      const pendingIds = new Set(currentMutations.map(m => m.id))
+
+      let pulledCount = 0
+      let hasSkippedPending = false
+      for (const record of pageRecords) {
+        if (pendingIds.has(record.id)) {
+          hasSkippedPending = true
+          continue
+        }
+        const existing = (await requestPromise(recordsStore.get([uid, record.id]))) as StoredRecordRow | undefined
+        if (existing && existing.version > record.version)
+          continue
+        recordsStore.put({
+          ...cloneJson(record),
+          uid,
+        })
+        pulledCount += 1
+      }
+
+      const existingMeta = (await requestPromise(metaStore.get(uid))) as PartitionMeta | undefined
+      const baseCursor = existingMeta?.cursor ?? '0'
+      const parseCursor = (cursor: string): bigint => {
+        try {
+          return /^\d+$/.test(cursor)
+            ? BigInt(cursor)
+            : 0n
+        }
+        catch {
+          return 0n
+        }
+      }
+      const nextCursor = (!hasSkippedPriorPages && !hasSkippedPending && parseCursor(candidateCursor) > parseCursor(baseCursor))
+        ? candidateCursor
+        : baseCursor
+      const nextMeta: PartitionMeta = {
+        uid,
+        cursor: nextCursor,
+        lastSyncedAt: syncedAtMs,
+      }
+      metaStore.put(nextMeta)
+      await transactionPromise(tx)
+      return {
+        pulledCount,
+        hasSkippedPending,
+        meta: nextMeta,
+      }
     },
 
     async deleteRecord(uid, id) {
@@ -770,8 +839,8 @@ export function createMemoryStorage(): TodoStorage {
 /**
  * Resolve IndexedDB storage in browsers with a safe in-memory fallback.
  */
-export function createDefaultStorage(): TodoStorage {
+export function createDefaultStorage(dbName: string = DB_NAME): TodoStorage {
   if (typeof indexedDB !== 'undefined')
-    return createIndexedDbStorage()
+    return createIndexedDbStorage(dbName)
   return createMemoryStorage()
 }

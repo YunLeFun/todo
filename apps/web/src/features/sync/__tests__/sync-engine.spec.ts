@@ -767,4 +767,127 @@ describe('notes & syncEngine', () => {
     expect((await storage.listMutations('uid-dep')).length).toBe(mutationsBeforeRollback)
     expect(await storage.getRecord?.('uid-dep', '56565656-5656-4565-8565-565656565656')).toBeNull()
   })
+
+  it('retains safeCursor across skipped pending records so idempotent retry followed by second sync pulls newer server version', async () => {
+    const storage = createMemoryStorage()
+    const taskId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const serverRecords: TodoRecord[] = [
+      {
+        id: taskId,
+        kind: 'task',
+        version: 2,
+        value: { title: 'Version 2 from other device', status: 'notStarted' },
+        updatedAt: '2026-12-01T10:05:00Z',
+        deletedAt: null,
+      },
+    ]
+    const receiptV1: TodoRecord = {
+      id: taskId,
+      kind: 'task',
+      version: 1,
+      value: { title: 'Version 1', status: 'notStarted' },
+      updatedAt: '2026-12-01T10:00:00Z',
+      deletedAt: null,
+    }
+
+    const engine = createSyncEngine({
+      storage,
+      apiClient: createTodoApiClient({
+        apiOrigin: 'https://todo-api.yunle.fun',
+        tokenManager: {
+          getAccessToken: async () => 'token-cursor',
+        },
+        fetchImpl: async (input) => {
+          const url = String(input)
+          if (url.includes('/v1/todos/sync')) {
+            const parsed = new URL(url)
+            const cursor = Number(parsed.searchParams.get('cursor') ?? '0')
+            const records = cursor < 2
+              ? serverRecords
+              : []
+            return Response.json(
+              {
+                records,
+                cursor: '2',
+                hasMore: false,
+              },
+              {
+                headers: { 'Yunle-Todo-Subject': 'uid-cursor' },
+              },
+            )
+          }
+          // Server already executed this mutation earlier (v2 exists on server),
+          // so retry returns the original v1 receipt.
+          return Response.json({ record: receiptV1 })
+        },
+      }),
+    })
+
+    await engine.enqueueMutation('uid-cursor', {
+      id: taskId,
+      kind: 'task',
+      expectedVersion: 0,
+      mutationId: 'm-lost-resp',
+      value: { title: 'Version 1', status: 'notStarted' },
+    })
+
+    await engine.syncPartition('uid-cursor')
+    const afterFirst = (await storage.getRecord?.('uid-cursor', taskId))!
+    expect(afterFirst.version).toBe(2)
+
+    // Verify no queued mutations remain and cursor reached "2" after second sync.
+    await engine.syncPartition('uid-cursor')
+    expect(await storage.listMutations('uid-cursor')).toEqual([])
+    expect((await storage.getMeta('uid-cursor')).cursor).toBe('2')
+    expect((await storage.getRecord?.('uid-cursor', taskId))?.version).toBe(2)
+  })
+
+  it('does not overwrite a newer local record with an older delayed sync page', async () => {
+    const storage = createMemoryStorage()
+    const taskId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    await storage.putRecords('uid-race', [
+      {
+        id: taskId,
+        kind: 'task',
+        version: 4,
+        value: { title: 'Newer Tab Version 4', status: 'completed' },
+        updatedAt: '2026-12-01T10:10:00Z',
+        deletedAt: null,
+      },
+    ])
+
+    const engine = createSyncEngine({
+      storage,
+      apiClient: createTodoApiClient({
+        apiOrigin: 'https://todo-api.yunle.fun',
+        tokenManager: {
+          getAccessToken: async () => 'token-race',
+        },
+        fetchImpl: async () => Response.json(
+          {
+            records: [
+              {
+                id: taskId,
+                kind: 'task',
+                version: 2,
+                value: { title: 'Stale Version 2', status: 'notStarted' },
+                updatedAt: '2026-12-01T10:02:00Z',
+                deletedAt: null,
+              },
+            ],
+            cursor: '2',
+            hasMore: false,
+          },
+          {
+            headers: { 'Yunle-Todo-Subject': 'uid-race' },
+          },
+        ),
+      }),
+    })
+
+    await engine.syncPartition('uid-race')
+    const current = await storage.getRecord?.('uid-race', taskId)
+    expect(current?.version).toBe(4)
+    expect((current?.value as { title: string }).title).toBe('Newer Tab Version 4')
+  })
 })

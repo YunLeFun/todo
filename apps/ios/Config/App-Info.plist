@@ -4,6 +4,24 @@
 <dict>
   <key>TodoAppGroup</key>
   <string>$(TODO_APP_GROUP)</string>
+  <key>TodoAuthOrigin</key>
+  <string>$(TODO_AUTH_ORIGIN)</string>
+  <key>TodoApiOrigin</key>
+  <string>$(TODO_API_ORIGIN)</string>
+  <key>TodoResource</key>
+  <string>$(TODO_RESOURCE)</string>
+  <key>TodoClientId</key>
+  <string>$(TODO_CLIENT_ID)</string>
+  <key>TodoCallbackScheme</key>
+  <string>$(TODO_CALLBACK_SCHEME)</string>
+  <key>TodoRedirectUri</key>
+  <string>$(TODO_REDIRECT_URI)</string>
+  <key>TodoWebOrigin</key>
+  <string>$(TODO_WEB_ORIGIN)</string>
+  <key>TodoPrivacyPolicyUrl</key>
+  <string>$(TODO_PRIVACY_POLICY_URL)</string>
+  <key>TodoAccountManagementUrl</key>
+  <string>$(TODO_ACCOUNT_MANAGEMENT_URL)</string>
   <key>ITSAppUsesNonExemptEncryption</key>
   <false/>
   <key>BGTaskSchedulerPermittedIdentifiers</key>
@@ -23,7 +41,7 @@
       <string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
       <key>CFBundleURLSchemes</key>
       <array>
-        <string>fun.yunle.todo</string>
+        <string>$(TODO_CALLBACK_SCHEME)</string>
       </array>
     </dict>
   </array>

@@ -289,4 +289,48 @@ describe('tokenManager', () => {
 
     manager.dispose()
   })
+
+  it('ignores persisted sessions bound to a different deployment while migrating legacy official sessions', () => {
+    const storage = createMemoryWebStorage()
+    storage.setItem('yunlefun.todo.session.v1', JSON.stringify({
+      uid: 'uid-legacy',
+      sessionId: 'sess-legacy',
+      refreshToken: 'rt-legacy',
+      reauthRequired: false,
+      updatedAt: 1000,
+    }))
+
+    // Official deployment seamlessly accepts legacy session lacking deploymentId.
+    const officialManager = createTokenManager({ config, storage })
+    expect(officialManager.getSnapshot().status).toBe('authenticated')
+    expect(officialManager.getSnapshot().uid).toBe('uid-legacy')
+    officialManager.dispose()
+
+    // A self-hosted deployment must NOT reuse or clobber the official refresh token.
+    const customConfig: AuthConfig = {
+      ...config,
+      authOrigin: 'https://todo.home.arpa',
+      apiOrigin: 'https://todo.home.arpa',
+      resource: 'https://todo.home.arpa',
+    }
+    const selfHostedManager = createTokenManager({
+      config: customConfig,
+      storage,
+    })
+    expect(selfHostedManager.getSnapshot()).toEqual({
+      status: 'guest',
+      uid: null,
+      sessionId: null,
+      profile: null,
+    })
+    selfHostedManager.setSession('uid-custom', {
+      access_token: 'at-custom',
+      refresh_token: 'rt-custom',
+      expires_in: 300,
+    })
+    // Official session key remains intact and distinct from the self-hosted storage key.
+    expect(storage.getItem('yunlefun.todo.session.v1')).toContain('rt-legacy')
+    expect(selfHostedManager.getSnapshot().uid).toBe('uid-custom')
+    selfHostedManager.dispose()
+  })
 })

@@ -368,7 +368,7 @@ final class TodoAppContainer {
             return
         }
 
-        if url.host == nil || url.host?.isEmpty == true, url.path == "/oauth/callback" {
+        if url.host == nil || url.host?.isEmpty == true, url.path == TodoConfig.callbackPath {
             Task {
                 await authManager.completeCallback(url: url)
             }

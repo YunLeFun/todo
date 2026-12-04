@@ -9,6 +9,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import `fun`.yunle.todo.auth.AuthStatus
+import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.ui.TodoHomeScreen
 import `fun`.yunle.todo.ui.theme.TodoTheme
 
@@ -62,7 +63,7 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(intent: Intent?, app: TodoApplication) {
         val data = intent?.data
-        if (data != null && data.scheme.equals("fun.yunle.todo", ignoreCase = true)) {
+        if (data != null && data.scheme.equals(TodoConfig.CALLBACK_SCHEME, ignoreCase = true)) {
             app.handleAuthCallback(data)
             return
         }
