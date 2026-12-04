@@ -97,6 +97,7 @@ class TodoApplication : Application() {
 
     suspend fun syncOrSchedule() {
         if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
+        runCatching { authManager.refreshProfileIfNeeded() }
         val result = repository.syncNow()
         val error = result.exceptionOrNull()
         if (

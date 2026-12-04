@@ -1,8 +1,10 @@
 import { computed, ref } from 'vue'
 import { getTodoConfig } from '@/config/env'
-import { buildAuthorizeUrl, exchangeAuthorizationCode } from './oauth-client'
+import { buildAuthorizeUrl, exchangeAuthorizationCode, fetchUserInfo } from './oauth-client'
 import { computeCodeChallenge, consumePendingAuthFlow, generateRandomToken, savePendingAuthFlow } from './pkce'
 import { createTokenManager } from './token-manager'
+
+const PROFILE_TTL_MS = 15 * 60 * 1000
 
 const config = getTodoConfig()
 export const sharedTokenManager = createTokenManager({ config })
@@ -12,6 +14,8 @@ sharedTokenManager.subscribe((next) => {
   snapshot.value = next
 })
 
+let inFlightProfileRefresh: Promise<void> | null = null
+
 /**
  * Reactive authentication composable for the Todo Web SPA.
  */
@@ -19,6 +23,12 @@ export function useAuth() {
   const status = computed(() => snapshot.value.status)
   const uid = computed(() => snapshot.value.uid)
   const sessionId = computed(() => snapshot.value.sessionId)
+  const profile = computed(() => snapshot.value.profile)
+  const displayName = computed(() => {
+    const p = snapshot.value.profile
+    return p?.name || p?.preferredUsername || snapshot.value.uid
+  })
+  const avatarUrl = computed(() => snapshot.value.profile?.avatarUrl ?? null)
   const isAuthenticated = computed(() => snapshot.value.status === 'authenticated')
   const needsReauth = computed(() => snapshot.value.status === 'reauth_required')
 
@@ -95,8 +105,70 @@ export function useAuth() {
     if (!subject)
       throw new Error('同步服务未返回 Yunle-Todo-Subject 响应头，请检查服务端 CORS exposedHeaders 配置')
 
-    sharedTokenManager.setSession(subject, tokens)
+    let resolvedProfile = null
+    try {
+      const userInfo = await fetchUserInfo(config, tokens.access_token)
+      if (userInfo.sub === subject)
+        resolvedProfile = userInfo.profile
+    }
+    catch {
+      // Best-effort profile enrichment must never block login completion.
+    }
+
+    sharedTokenManager.setSession(subject, tokens, resolvedProfile)
     return subject
+  }
+
+  async function refreshProfile(options?: { force?: boolean }): Promise<void> {
+    const current = sharedTokenManager.getSnapshot()
+    if (current.status !== 'authenticated' || !current.uid || !current.sessionId)
+      return
+    if (typeof navigator !== 'undefined' && navigator.onLine === false)
+      return
+
+    const force = options?.force === true
+    const lastUpdated = current.profile?.updatedAt ?? 0
+    if (!force && lastUpdated > 0 && Date.now() - lastUpdated < PROFILE_TTL_MS)
+      return
+
+    if (inFlightProfileRefresh)
+      return inFlightProfileRefresh
+
+    const expectedUid = current.uid
+    const expectedSessionId = current.sessionId
+
+    inFlightProfileRefresh = (async () => {
+      try {
+        const accessToken = await sharedTokenManager.getAccessToken({
+          expectedUid,
+          expectedSessionId,
+        })
+        const info = await fetchUserInfo(config, accessToken)
+        if (info.sub !== expectedUid)
+          return
+
+        const latest = sharedTokenManager.getSnapshot()
+        if (latest.uid !== expectedUid || latest.sessionId !== expectedSessionId)
+          return
+
+        const hasClaims = Boolean(info.profile.name || info.profile.preferredUsername || info.profile.avatarUrl)
+        const nextProfile = hasClaims
+          ? info.profile
+          : {
+              ...(latest.profile ?? {}),
+              updatedAt: info.profile.updatedAt,
+            }
+        sharedTokenManager.updateProfile(expectedUid, expectedSessionId, nextProfile)
+      }
+      catch {
+        // Silently ignore transient or legacy pre-profile errors.
+      }
+      finally {
+        inFlightProfileRefresh = null
+      }
+    })()
+
+    return inFlightProfileRefresh
   }
 
   function signOut(): void {
@@ -108,11 +180,15 @@ export function useAuth() {
     status,
     uid,
     sessionId,
+    profile,
+    displayName,
+    avatarUrl,
     isAuthenticated,
     needsReauth,
     startLogin,
     switchAccount,
     completeCallback,
+    refreshProfile,
     signOut,
   }
 }

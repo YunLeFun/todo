@@ -1,0 +1,65 @@
+import type { AuthConfig } from '../types'
+import { describe, expect, it } from 'vitest'
+import { buildAuthorizeUrl, fetchUserInfo } from '../oauth-client'
+
+const config: AuthConfig = {
+  authOrigin: 'https://auth.yunle.fun',
+  apiOrigin: 'https://todo-api.yunle.fun',
+  clientId: 'todo-web',
+  resource: 'https://todo-api.yunle.fun',
+  scopes: 'openid profile offline_access todos:read todos:write',
+}
+
+describe('oauthClient', () => {
+  it('includes profile scope in authorization URL', () => {
+    const url = new URL(buildAuthorizeUrl(config, {
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      state: 'state-123',
+      nonce: 'nonce-123',
+      codeChallenge: 'challenge-123',
+    }))
+    expect(url.searchParams.get('scope')?.split(' ')).toContain('profile')
+  })
+
+  it('fetches userinfo, validates sub, and sanitizes unsafe picture URLs', async () => {
+    const valid = await fetchUserInfo(config, 'at-123', async (input, init) => {
+      expect(input).toBe('https://auth.yunle.fun/api/auth/oauth2/userinfo')
+      expect(init?.credentials).toBe('omit')
+      expect(init?.redirect).toBe('error')
+      return Response.json({
+        sub: 'uid-1',
+        name: '云游君',
+        preferred_username: 'YunYouJun',
+        picture: 'https://api.yunle.fun/v1/avatars/a.webp',
+      })
+    }, () => 12345)
+
+    expect(valid).toEqual({
+      sub: 'uid-1',
+      profile: {
+        name: '云游君',
+        preferredUsername: 'YunYouJun',
+        avatarUrl: 'https://api.yunle.fun/v1/avatars/a.webp',
+        updatedAt: 12345,
+      },
+    })
+
+    const unsafePicture = await fetchUserInfo(config, 'at-123', async () => Response.json({
+      sub: 'uid-1',
+      nickname: '备用昵称',
+      picture: 'cloud://env.bucket/avatars/a.png',
+    }), () => 12345)
+
+    expect(unsafePicture).toEqual({
+      sub: 'uid-1',
+      profile: {
+        name: '备用昵称',
+        updatedAt: 12345,
+      },
+    })
+
+    await expect(fetchUserInfo(config, 'at-123', async () => Response.json({
+      name: 'NoSub',
+    }))).rejects.toThrow('Userinfo payload missing sub')
+  })
+})

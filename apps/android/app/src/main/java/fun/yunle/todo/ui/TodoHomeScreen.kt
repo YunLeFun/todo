@@ -1,5 +1,7 @@
 package `fun`.yunle.todo.ui
 
+import android.graphics.BitmapFactory
+import android.util.LruCache
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
@@ -10,6 +12,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -76,15 +79,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.auth.AuthSnapshot
 import `fun`.yunle.todo.auth.AuthStatus
@@ -99,7 +107,12 @@ import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.ui.theme.ImportantAmber
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
@@ -1735,6 +1748,7 @@ private fun SyncInfoSheet(
                 }
 
                 AuthStatus.REAUTH_REQUIRED -> {
+                    val accountDisplay = authSnapshot.displayName?.takeIf { it.isNotBlank() } ?: activeUid
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.error.copy(alpha = 0.1f),
@@ -1744,11 +1758,34 @@ private fun SyncInfoSheet(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(
-                                text = "登录状态已失效（账号：$activeUid）",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.error,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                AccountAvatar(
+                                    authSnapshot = authSnapshot,
+                                    tint = MaterialTheme.colorScheme.error,
+                                    size = 36.dp,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "登录状态已失效（$accountDisplay）",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.error,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (accountDisplay != activeUid) {
+                                        Text(
+                                            text = "UID：$activeUid",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
                             Text(
                                 text = authSnapshot.errorMessage
                                     ?: "你的离线修改与待发送队列（$pendingCount 条）已完整保留，重新授权后会自动继续同步。",
@@ -1774,6 +1811,7 @@ private fun SyncInfoSheet(
                 }
 
                 AuthStatus.AUTHENTICATED -> {
+                    val accountDisplay = authSnapshot.displayName?.takeIf { it.isNotBlank() } ?: activeUid
                     Surface(
                         shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1783,10 +1821,35 @@ private fun SyncInfoSheet(
                             modifier = Modifier.padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Text(
-                                text = "已连接云乐坊账号：$activeUid",
-                                style = MaterialTheme.typography.labelLarge,
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                AccountAvatar(
+                                    authSnapshot = authSnapshot,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    size = 38.dp,
+                                )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = accountDisplay,
+                                        style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = if (accountDisplay != activeUid) {
+                                            "UID：$activeUid"
+                                        } else {
+                                            "已连接云乐坊账号"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                             Text(
                                 text = "待办 $taskCount 条 · 待发送队列 $pendingCount 条",
                                 style = MaterialTheme.typography.bodySmall,
@@ -1874,6 +1937,110 @@ private fun SyncInfoSheet(
                     Text("关闭")
                 }
             }
+        }
+    }
+}
+
+private object AvatarBitmapCache {
+    val cache = LruCache<String, ImageBitmap>(16)
+}
+
+@Composable
+internal fun AccountAvatar(
+    authSnapshot: AuthSnapshot,
+    tint: Color,
+    size: Dp = 36.dp,
+) {
+    val avatarUrl = authSnapshot.avatarUrl?.takeIf {
+        authSnapshot.status != AuthStatus.GUEST && it.isNotBlank()
+    }
+    var bitmap by remember(avatarUrl) {
+        mutableStateOf(avatarUrl?.let { AvatarBitmapCache.cache.get(it) })
+    }
+
+    LaunchedEffect(avatarUrl) {
+        if (avatarUrl == null) {
+            bitmap = null
+            return@LaunchedEffect
+        }
+        val cached = AvatarBitmapCache.cache.get(avatarUrl)
+        if (cached != null) {
+            bitmap = cached
+            return@LaunchedEffect
+        }
+        val loaded = withContext(Dispatchers.IO) {
+            runCatching {
+                val parsed = URL(avatarUrl)
+                if (!parsed.protocol.equals("https", ignoreCase = true)) return@runCatching null
+                val conn = (parsed.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    instanceFollowRedirects = false
+                    connectTimeout = 8_000
+                    readTimeout = 8_000
+                }
+                try {
+                    if (conn.responseCode !in 200..299) return@runCatching null
+                    val maxBytes = 2 * 1024 * 1024
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    conn.inputStream.use { input ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxBytes) return@runCatching null
+                            out.write(buf, 0, read)
+                        }
+                    }
+                    val bytes = out.toByteArray()
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                } finally {
+                    conn.disconnect()
+                }
+            }.getOrNull()
+        }
+        if (loaded != null) {
+            AvatarBitmapCache.cache.put(avatarUrl, loaded)
+            bitmap = loaded
+        }
+    }
+
+    val initial = if (authSnapshot.status != AuthStatus.GUEST) {
+        authSnapshot.displayName?.trim()?.firstOrNull()?.uppercaseChar()?.toString()
+    } else {
+        null
+    }
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(tint.copy(alpha = 0.14f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        val loadedBitmap = bitmap
+        if (loadedBitmap != null) {
+            Image(
+                bitmap = loadedBitmap,
+                contentDescription = authSnapshot.displayName ?: "账号头像",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else if (!initial.isNullOrBlank()) {
+            Text(
+                text = initial,
+                color = tint,
+                fontSize = (size.value * 0.42f).sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+        } else {
+            Icon(
+                painter = painterResource(R.drawable.ic_cloud),
+                contentDescription = "同步与账号",
+                tint = tint,
+                modifier = Modifier.size(size * 0.55f),
+            )
         }
     }
 }

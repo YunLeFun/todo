@@ -17,12 +17,20 @@ export interface OAuthTokenResponse {
   id_token?: string
 }
 
+export interface AuthProfile {
+  name?: string
+  preferredUsername?: string
+  avatarUrl?: string
+  updatedAt: number
+}
+
 export interface PersistedAuthSession {
   uid: string
   sessionId: string
   refreshToken: string
   reauthRequired: boolean
   updatedAt: number
+  profile?: AuthProfile | null
 }
 
 export interface PendingAuthFlow {
@@ -37,4 +45,5 @@ export interface AuthSnapshot {
   status: AuthStatus
   uid: string | null
   sessionId: string | null
+  profile: AuthProfile | null
 }

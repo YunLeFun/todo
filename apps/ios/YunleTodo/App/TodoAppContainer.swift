@@ -209,6 +209,9 @@ final class TodoAppContainer {
                 repository.setActiveSession(uid: uid, sessionId: snapshot.sessionId)
                 scheduleSync(debounced: false)
                 scheduleBackgroundSync()
+                Task { [weak authManager] in
+                    await authManager?.refreshProfileIfNeeded()
+                }
             } else {
                 repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
             }
@@ -233,6 +236,9 @@ final class TodoAppContainer {
         reconcileLocalReminders()
         if authSnapshot.status == .authenticated {
             scheduleSync(debounced: false)
+            Task { [weak authManager] in
+                await authManager?.refreshProfileIfNeeded()
+            }
         }
     }
 
@@ -293,6 +299,7 @@ final class TodoAppContainer {
     func syncNow() async {
         guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
         syncTask?.cancel()
+        await authManager.refreshProfileIfNeeded()
         _ = await repository.syncNow()
     }
 

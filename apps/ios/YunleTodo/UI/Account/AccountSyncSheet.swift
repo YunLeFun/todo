@@ -24,9 +24,12 @@ struct AccountSyncSheet: View {
             List {
                 Section("账号状态") {
                     HStack(spacing: 12) {
-                        Image(systemName: statusIcon)
-                            .font(.title2)
-                            .foregroundStyle(statusColor)
+                        AccountAvatarView(
+                            authSnapshot: authSnapshot,
+                            tint: statusColor,
+                            fallbackIcon: statusIcon,
+                            size: 42
+                        )
                         VStack(alignment: .leading, spacing: 3) {
                             Text(statusTitle)
                                 .font(.headline)
@@ -210,9 +213,18 @@ struct AccountSyncSheet: View {
 
     private var statusTitle: String {
         switch authSnapshot.status {
-        case .authenticated: return "已连接云乐坊"
-        case .reauthRequired: return "需要重新授权"
-        case .guest: return "本地离线模式"
+        case .authenticated:
+            if let name = authSnapshot.displayName, !name.isEmpty {
+                return name
+            }
+            return "已连接云乐坊"
+        case .reauthRequired:
+            if let name = authSnapshot.displayName, !name.isEmpty {
+                return "\(name)（需重新授权）"
+            }
+            return "需要重新授权"
+        case .guest:
+            return "本地离线模式"
         }
     }
 
@@ -259,6 +271,74 @@ struct AccountSyncSheet: View {
         if let existing = exportedFileURL {
             try? FileManager.default.removeItem(at: existing)
             exportedFileURL = nil
+        }
+    }
+}
+
+struct AccountAvatarView: View {
+    let authSnapshot: AuthSnapshot
+    let tint: Color
+    let fallbackIcon: String
+    var size: CGFloat = 38
+
+    private var validAvatarURL: URL? {
+        guard authSnapshot.status != .guest,
+              let raw = authSnapshot.avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let url = URL(string: raw),
+              url.scheme?.lowercased() == "https" || url.scheme?.lowercased() == "http"
+        else {
+            return nil
+        }
+        return url
+    }
+
+    private var avatarInitial: String? {
+        guard authSnapshot.status != .guest,
+              let name = authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let first = name.first
+        else {
+            return nil
+        }
+        return String(first).uppercased()
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(tint.opacity(0.14))
+                .frame(width: size, height: size)
+
+            if let url = validAvatarURL {
+                AsyncImage(url: url) { phase in
+                    switch phase {
+                    case .success(let image):
+                        image
+                            .resizable()
+                            .scaledToFill()
+                    default:
+                        fallbackContent
+                    }
+                }
+                .frame(width: size, height: size)
+                .clipShape(Circle())
+            } else {
+                fallbackContent
+            }
+        }
+        .frame(width: size, height: size)
+    }
+
+    @ViewBuilder
+    private var fallbackContent: some View {
+        if let initial = avatarInitial {
+            Text(initial)
+                .font(.system(size: size * 0.42, weight: .semibold))
+                .foregroundStyle(tint)
+        } else {
+            Image(systemName: fallbackIcon)
+                .font(.system(size: size * 0.44, weight: .medium))
+                .foregroundStyle(tint)
         }
     }
 }

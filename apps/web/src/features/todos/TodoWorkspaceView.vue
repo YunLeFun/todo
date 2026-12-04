@@ -24,7 +24,7 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
 ]
 
 const store = useTodoStore()
-const { uid } = useAuth()
+const { uid, isAuthenticated, refreshProfile } = useAuth()
 const { dismissToast } = useToast()
 
 const lastSelectedTask = ref<TodoTaskItem | null>(store.selectedTask)
@@ -56,10 +56,17 @@ void store.switchPartition(uid.value)
 let stopExternalGroupSync: (() => void) | null = null
 onMounted(() => {
   stopExternalGroupSync = store.subscribeExternalGroupChanges()
+  if (isAuthenticated.value)
+    void refreshProfile()
 })
 onBeforeUnmount(() => {
   stopExternalGroupSync?.()
   stopExternalGroupSync = null
+})
+
+watch(isAuthenticated, (authed) => {
+  if (authed)
+    void refreshProfile()
 })
 
 watch(uid, async (nextUid, prevUid) => {
@@ -99,6 +106,7 @@ useEventListener(document, 'visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     store.refreshTodayKey()
     void store.syncNow()
+    void refreshProfile()
   }
 })
 

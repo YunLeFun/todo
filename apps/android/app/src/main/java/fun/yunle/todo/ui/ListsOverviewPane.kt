@@ -578,7 +578,7 @@ private fun OverviewTopHeader(
     val titleText = if (authSnapshot.status == AuthStatus.GUEST) {
         "云待办"
     } else {
-        activeUid
+        authSnapshot.displayName?.takeIf { it.isNotBlank() } ?: activeUid
     }
     val statusText = when {
         authSnapshot.status == AuthStatus.REAUTH_REQUIRED -> "需要重新授权"
@@ -605,33 +605,28 @@ private fun OverviewTopHeader(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(CircleShape)
-                    .background(cloudTint.copy(alpha = 0.12f)),
+                modifier = Modifier.size(38.dp),
                 contentAlignment = Alignment.Center,
             ) {
-                Box(contentAlignment = Alignment.TopEnd) {
-                    Icon(
-                        painter = painterResource(R.drawable.ic_cloud),
-                        contentDescription = "同步与账号",
-                        tint = cloudTint,
-                        modifier = Modifier.size(20.dp),
+                AccountAvatar(
+                    authSnapshot = authSnapshot,
+                    tint = cloudTint,
+                    size = 38.dp,
+                )
+                if (hasStatusDot) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (authSnapshot.status == AuthStatus.REAUTH_REQUIRED) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    ImportantAmber
+                                },
+                            ),
                     )
-                    if (hasStatusDot) {
-                        Box(
-                            modifier = Modifier
-                                .size(7.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (authSnapshot.status == AuthStatus.REAUTH_REQUIRED) {
-                                        MaterialTheme.colorScheme.error
-                                    } else {
-                                        ImportantAmber
-                                    },
-                                ),
-                        )
-                    }
                 }
             }
 

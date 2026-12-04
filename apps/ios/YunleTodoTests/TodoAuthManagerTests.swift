@@ -66,6 +66,10 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
                 )!
                 return (Data(#"{"records":[],"cursor":"0","hasMore":false}"#.utf8), resp)
             }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"uid-ios-1","name":"云游君","picture":"https://api.yunle.fun/v1/avatars/ios.webp"}"#.utf8), resp)
+            }
             XCTFail("Unexpected URL: \(url)")
             throw URLError(.badURL)
         })
@@ -77,10 +81,13 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         XCTAssertEqual(components.queryItems?.first(where: { $0.name == "prompt" })?.value, "consent")
         XCTAssertTrue(authURL.absoluteString.contains("client_id=todo-ios"))
         XCTAssertTrue(authURL.absoluteString.contains("code_challenge_method=S256"))
+        XCTAssertTrue(components.queryItems?.first(where: { $0.name == "scope" })?.value?.split(separator: " ").contains("profile") == true)
 
         let callback = URL(string: "fun.yunle.todo:/oauth/callback?code=code-123&state=\(state)")!
         let snap = try await manager.completeCallback(url: callback).get()
         XCTAssertEqual(snap.uid, "uid-ios-1")
+        XCTAssertEqual(snap.displayName, "云游君")
+        XCTAssertEqual(snap.avatarUrl, "https://api.yunle.fun/v1/avatars/ios.webp")
         XCTAssertEqual(manager.snapshot.status, .authenticated)
 
         let tok1 = try await manager.getAccessToken(forceRefresh: false, expectedUid: "uid-ios-1", expectedSessionId: snap.sessionId)
@@ -134,6 +141,10 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
             if url.path.hasSuffix("/v1/todos/sync") {
                 let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Yunle-Todo-Subject": "uid-b"])!
                 return (Data(#"{"records":[],"cursor":"0","hasMore":false}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                return (Data(), resp)
             }
             throw URLError(.badURL)
         })
@@ -272,6 +283,60 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         XCTAssertFalse(manager.snapshot.busy)
         XCTAssertNotNil(manager.snapshot.errorMessage)
     }
+
+    func testRefreshProfileIfNeededUpdatesLegacySessionAndFiltersUnsafePictures() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        let legacyJson = Data(#"{"uid":"uid-legacy","sessionId":"sess-1","refreshToken":"ref-1","reauthRequired":false,"updatedAt":500}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(PersistedAuthSession.self, from: legacyJson)
+        XCTAssertNil(decodedLegacy.displayName)
+        XCTAssertNil(decodedLegacy.avatarUrl)
+        try storage.writeSession(decodedLegacy)
+
+        let fetchCount = StatusBox(0)
+        let nextPicture = PictureBox("cloud://env.bucket/avatars/unsafe.png")
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"acc-1","refresh_token":"ref-2","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let count = await fetchCount.get()
+                await fetchCount.set(count + 1)
+                let pic = await nextPicture.get()
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"uid-legacy","nickname":"老用户","picture":"\#(pic)"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+        await manager.refreshProfileIfNeeded()
+        XCTAssertEqual(manager.snapshot.displayName, "老用户")
+        XCTAssertNil(manager.snapshot.avatarUrl)
+        let firstCount = await fetchCount.get()
+        XCTAssertEqual(firstCount, 1)
+
+        // Within 15m TTL should not hit network again.
+        clock.set(1_000_000 + 60_000)
+        await manager.refreshProfileIfNeeded()
+        let secondCount = await fetchCount.get()
+        XCTAssertEqual(secondCount, 1)
+
+        // After TTL expires, safe https picture updates snapshot.
+        await nextPicture.set("https://api.yunle.fun/v1/avatars/safe.webp")
+        clock.set(1_000_000 + 16 * 60 * 1000)
+        await manager.refreshProfileIfNeeded()
+        XCTAssertEqual(manager.snapshot.avatarUrl, "https://api.yunle.fun/v1/avatars/safe.webp")
+    }
+}
+
+private actor PictureBox {
+    private var value: String
+    init(_ value: String) { self.value = value }
+    func get() -> String { value }
+    func set(_ next: String) { value = next }
 }
 
 private actor StatusBox {

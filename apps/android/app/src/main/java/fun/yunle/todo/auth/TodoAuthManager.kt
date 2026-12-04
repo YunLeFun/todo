@@ -19,6 +19,7 @@ class TodoAuthManager(
 ) {
     private val authLock = Any()
     private val refreshMutex = Mutex()
+    private val profileRefreshMutex = Mutex()
     private var callbackGeneration: Long = 0L
     private var sessionGeneration: Long = 0L
     private var memoryAccessToken: MemoryAccessToken? = null
@@ -120,6 +121,8 @@ class TodoAuthManager(
             val uid = oauthClient.probeSubject(tokens.accessToken)
             val refreshToken = tokens.refreshToken
                 ?: throw OAuthTokenException(502, "missing_refresh_token", "认证服务未返回离线刷新令牌")
+            val userInfo = runCatching { oauthClient.fetchUserInfo(tokens.accessToken) }.getOrNull()
+            val matchedInfo = userInfo?.takeIf { it.sub == uid }
 
             val sessionId = UUID.randomUUID().toString()
             synchronized(authLock) {
@@ -128,6 +131,7 @@ class TodoAuthManager(
                 }
                 callbackGeneration += 1L
                 sessionGeneration += 1L
+                val profileUpdatedAt = if (matchedInfo != null) nowMs() else null
                 storage.writeSession(
                     PersistedAuthSession(
                         uid = uid,
@@ -135,6 +139,9 @@ class TodoAuthManager(
                         refreshToken = refreshToken,
                         reauthRequired = false,
                         updatedAt = nowMs(),
+                        displayName = matchedInfo?.displayName,
+                        avatarUrl = matchedInfo?.avatarUrl,
+                        profileUpdatedAt = profileUpdatedAt,
                     ),
                 )
                 memoryAccessToken = MemoryAccessToken(
@@ -147,6 +154,9 @@ class TodoAuthManager(
                     status = AuthStatus.AUTHENTICATED,
                     uid = uid,
                     sessionId = sessionId,
+                    displayName = matchedInfo?.displayName,
+                    avatarUrl = matchedInfo?.avatarUrl,
+                    profileUpdatedAt = profileUpdatedAt,
                 )
                 _snapshot.value = authenticated
                 return Result.success(authenticated)
@@ -245,6 +255,9 @@ class TodoAuthManager(
                         status = AuthStatus.AUTHENTICATED,
                         uid = capturedUid,
                         sessionId = capturedSessionId,
+                        displayName = currentAfterNetwork.displayName,
+                        avatarUrl = currentAfterNetwork.avatarUrl,
+                        profileUpdatedAt = currentAfterNetwork.profileUpdatedAt,
                     )
                     return@withLock refreshed.accessToken
                 }
@@ -269,6 +282,56 @@ class TodoAuthManager(
                     }
                 }
                 throw e
+            }
+        }
+    }
+
+    suspend fun refreshProfileIfNeeded(force: Boolean = false) {
+        profileRefreshMutex.withLock {
+            val capturedUid: String
+            val capturedSessionId: String
+            val capturedGeneration: Long
+
+            synchronized(authLock) {
+                val session = storage.readSession() ?: return
+                if (session.reauthRequired || session.refreshToken.isBlank()) return
+                val updatedAt = session.profileUpdatedAt
+                if (!force && updatedAt != null && nowMs() - updatedAt < PROFILE_TTL_MS) {
+                    return
+                }
+                capturedUid = session.uid
+                capturedSessionId = session.sessionId
+                capturedGeneration = sessionGeneration
+            }
+
+            val info = runCatching {
+                val token = getAccessToken(expectedUid = capturedUid, expectedSessionId = capturedSessionId)
+                oauthClient.fetchUserInfo(token)
+            }.getOrNull() ?: return
+
+            if (info.sub != capturedUid) return
+
+            synchronized(authLock) {
+                val latest = storage.readSession() ?: return
+                if (sessionGeneration != capturedGeneration || latest.uid != capturedUid || latest.sessionId != capturedSessionId) {
+                    return
+                }
+                val hasClaims = info.displayName != null || info.avatarUrl != null
+                val nextDisplayName = if (hasClaims) info.displayName else latest.displayName
+                val nextAvatarUrl = if (hasClaims) info.avatarUrl else latest.avatarUrl
+                val checkedAt = nowMs()
+                storage.writeSession(
+                    latest.copy(
+                        displayName = nextDisplayName,
+                        avatarUrl = nextAvatarUrl,
+                        profileUpdatedAt = checkedAt,
+                    ),
+                )
+                _snapshot.value = _snapshot.value.copy(
+                    displayName = nextDisplayName,
+                    avatarUrl = nextAvatarUrl,
+                    profileUpdatedAt = checkedAt,
+                )
             }
         }
     }
@@ -298,6 +361,9 @@ class TodoAuthManager(
             status = AuthStatus.REAUTH_REQUIRED,
             uid = existing.uid,
             sessionId = existing.sessionId,
+            displayName = existing.displayName,
+            avatarUrl = existing.avatarUrl,
+            profileUpdatedAt = existing.profileUpdatedAt,
             errorMessage = errorMessage,
         )
     }
@@ -340,12 +406,18 @@ class TodoAuthManager(
                 status = AuthStatus.REAUTH_REQUIRED,
                 uid = persisted.uid,
                 sessionId = persisted.sessionId,
+                displayName = persisted.displayName,
+                avatarUrl = persisted.avatarUrl,
+                profileUpdatedAt = persisted.profileUpdatedAt,
             )
         } else {
             AuthSnapshot(
                 status = AuthStatus.AUTHENTICATED,
                 uid = persisted.uid,
                 sessionId = persisted.sessionId,
+                displayName = persisted.displayName,
+                avatarUrl = persisted.avatarUrl,
+                profileUpdatedAt = persisted.profileUpdatedAt,
             )
         }
     }
@@ -359,5 +431,6 @@ class TodoAuthManager(
 
     companion object {
         private const val TOKEN_SKEW_MS = 15_000L
+        private const val PROFILE_TTL_MS = 15 * 60 * 1000L
     }
 }

@@ -7,7 +7,7 @@ const config: AuthConfig = {
   apiOrigin: 'https://todo-api.yunle.fun',
   clientId: 'todo-web',
   resource: 'https://todo-api.yunle.fun',
-  scopes: 'openid offline_access todos:read todos:write',
+  scopes: 'openid profile offline_access todos:read todos:write',
 }
 
 function createMemoryWebStorage(): Storage {
@@ -162,11 +162,90 @@ describe('tokenManager', () => {
     currentTime += 300_000
 
     await expect(manager.getAccessToken()).rejects.toThrow()
-    expect(manager.getSnapshot()).toEqual({ status: 'authenticated', uid: 'uid-1', sessionId })
+    expect(manager.getSnapshot()).toEqual({
+      status: 'authenticated',
+      uid: 'uid-1',
+      sessionId,
+      profile: null,
+    })
 
     nextStatus = 400
     await expect(manager.getAccessToken()).rejects.toBeInstanceOf(ReauthRequiredError)
-    expect(manager.getSnapshot()).toEqual({ status: 'reauth_required', uid: 'uid-1', sessionId })
+    expect(manager.getSnapshot()).toEqual({
+      status: 'reauth_required',
+      uid: 'uid-1',
+      sessionId,
+      profile: null,
+    })
+    manager.dispose()
+  })
+
+  it('persists profile across refresh/reauth and blocks stale updateProfile writes across account switches', async () => {
+    const storage = createMemoryWebStorage()
+    let currentTime = 1_000_000
+
+    const manager = createTokenManager({
+      config,
+      storage,
+      locks: null,
+      fetchImpl: async () => Response.json({
+        access_token: 'at-rotated',
+        refresh_token: 'rt-rotated',
+        expires_in: 300,
+      }),
+      now: () => currentTime,
+    })
+
+    manager.setSession('uid-1', {
+      access_token: 'at-1',
+      refresh_token: 'rt-1',
+      expires_in: 300,
+    }, {
+      name: '云游君',
+      preferredUsername: 'YunYouJun',
+      avatarUrl: 'https://api.yunle.fun/v1/avatars/a.webp',
+      updatedAt: currentTime,
+    })
+
+    const sessionId1 = manager.getSnapshot().sessionId!
+    expect(manager.getSnapshot().profile).toEqual({
+      name: '云游君',
+      preferredUsername: 'YunYouJun',
+      avatarUrl: 'https://api.yunle.fun/v1/avatars/a.webp',
+      updatedAt: currentTime,
+    })
+
+    // Refresh keeps existing profile.
+    currentTime += 300_000
+    await manager.getAccessToken()
+    expect(manager.getSnapshot().profile?.name).toBe('云游君')
+
+    // markReauthRequired keeps cached profile for UI continuity.
+    manager.markReauthRequired('uid-1', sessionId1)
+    expect(manager.getSnapshot()).toEqual({
+      status: 'reauth_required',
+      uid: 'uid-1',
+      sessionId: sessionId1,
+      profile: {
+        name: '云游君',
+        preferredUsername: 'YunYouJun',
+        avatarUrl: 'https://api.yunle.fun/v1/avatars/a.webp',
+        updatedAt: 1_000_000,
+      },
+    })
+
+    // Switching account must reject stale profile updates from the previous session.
+    manager.setSession('uid-2', {
+      access_token: 'at-2',
+      refresh_token: 'rt-2',
+      expires_in: 300,
+    })
+    const sessionId2 = manager.getSnapshot().sessionId!
+    expect(manager.updateProfile('uid-1', sessionId1, { name: 'Stale', updatedAt: currentTime })).toBe(false)
+    expect(manager.updateProfile('uid-2', sessionId1, { name: 'WrongSession', updatedAt: currentTime })).toBe(false)
+    expect(manager.updateProfile('uid-2', sessionId2, { name: '新账号', updatedAt: currentTime })).toBe(true)
+    expect(manager.getSnapshot().profile?.name).toBe('新账号')
+
     manager.dispose()
   })
 })

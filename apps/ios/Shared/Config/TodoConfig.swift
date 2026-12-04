@@ -19,7 +19,7 @@ nonisolated enum TodoConfig {
     static let authOrigin = "https://auth.yunle.fun"
     static let apiOrigin = "https://todo-api.yunle.fun"
     static let todoResource = "https://todo-api.yunle.fun"
-    static let todoScopes = "openid offline_access todos:read todos:write"
+    static let todoScopes = "openid profile offline_access todos:read todos:write"
     static let clientId = "todo-ios"
     static let redirectUri = "fun.yunle.todo:/oauth/callback"
     static let callbackScheme = "fun.yunle.todo"

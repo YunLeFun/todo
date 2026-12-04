@@ -1,4 +1,4 @@
-import type { AuthConfig, OAuthTokenResponse } from './types'
+import type { AuthConfig, AuthProfile, OAuthTokenResponse } from './types'
 
 export class OAuthTokenError extends Error {
   readonly status: number
@@ -95,6 +95,108 @@ export function exchangeAuthorizationCode(
     code: params.code,
     code_verifier: params.codeVerifier,
   }, fetchImpl)
+}
+
+export interface UserInfoResult {
+  sub: string
+  profile: AuthProfile
+}
+
+const LOOPBACK_HOSTS = new Set([
+  'localhost',
+  '127.0.0.1',
+  '[::1]',
+  '::1',
+])
+
+function isLoopbackOrigin(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase()
+    return LOOPBACK_HOSTS.has(host) || host.endsWith('.localhost')
+  }
+  catch {
+    return false
+  }
+}
+
+function sanitizeAvatarUrl(raw: unknown, authOrigin: string): string | undefined {
+  if (typeof raw !== 'string')
+    return undefined
+  const trimmed = raw.trim()
+  if (!trimmed || trimmed.length > 512)
+    return undefined
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    return undefined
+  }
+  if (parsed.username || parsed.password)
+    return undefined
+  if (parsed.protocol === 'https:')
+    return parsed.href
+  if (parsed.protocol === 'http:' && isLoopbackOrigin(authOrigin) && isLoopbackOrigin(trimmed))
+    return parsed.href
+  return undefined
+}
+
+/**
+ * Fetch and sanitize OIDC userinfo claims (display name, handle, and avatar URL).
+ */
+export async function fetchUserInfo(
+  config: AuthConfig,
+  accessToken: string,
+  fetchImpl: typeof fetch = fetch,
+  now: () => number = () => Date.now(),
+): Promise<UserInfoResult> {
+  const response = await fetchImpl(`${config.authOrigin}/api/auth/oauth2/userinfo`, {
+    method: 'GET',
+    credentials: 'omit',
+    redirect: 'error',
+    cache: 'no-store',
+    signal: AbortSignal.timeout(5_000),
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    },
+  })
+
+  if (!response.ok)
+    throw new OAuthTokenError(response.status, 'userinfo_failed', `HTTP ${response.status}`)
+
+  const raw = (await response.json()) as Record<string, unknown>
+  const sub = typeof raw?.sub === 'string'
+    ? raw.sub.trim()
+    : ''
+  if (!sub)
+    throw new OAuthTokenError(502, 'invalid_userinfo', 'Userinfo payload missing sub')
+
+  const rawName = typeof raw.name === 'string' && raw.name.trim()
+    ? raw.name.trim()
+    : typeof raw.nickname === 'string' && raw.nickname.trim()
+      ? raw.nickname.trim()
+      : ''
+  const preferredUsername = typeof raw.preferred_username === 'string' && raw.preferred_username.trim()
+    ? raw.preferred_username.trim()
+    : ''
+  const avatarUrl = sanitizeAvatarUrl(raw.picture, config.authOrigin)
+
+  return {
+    sub,
+    profile: {
+      ...(rawName
+        ? { name: rawName }
+        : {}),
+      ...(preferredUsername
+        ? { preferredUsername }
+        : {}),
+      ...(avatarUrl
+        ? { avatarUrl }
+        : {}),
+      updatedAt: now(),
+    },
+  }
 }
 
 /**

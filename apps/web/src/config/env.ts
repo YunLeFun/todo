@@ -1,7 +1,7 @@
 import type { AuthConfig } from '@/features/auth/types'
 
 export const TODO_RESOURCE = 'https://todo-api.yunle.fun'
-export const TODO_SCOPES = 'openid offline_access todos:read todos:write'
+export const TODO_SCOPES = 'openid profile offline_access todos:read todos:write'
 export const DEFAULT_AUTH_ORIGIN = 'https://auth.yunle.fun'
 export const DEFAULT_API_ORIGIN = 'https://todo-api.yunle.fun'
 export const DEFAULT_CLIENT_ID = 'todo-web'

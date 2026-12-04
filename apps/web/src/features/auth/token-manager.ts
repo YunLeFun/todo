@@ -1,4 +1,4 @@
-import type { AuthConfig, AuthSnapshot, OAuthTokenResponse, PersistedAuthSession } from './types'
+import type { AuthConfig, AuthProfile, AuthSnapshot, OAuthTokenResponse, PersistedAuthSession } from './types'
 import { OAuthTokenError, refreshAccessToken } from './oauth-client'
 
 const SESSION_KEY = 'yunlefun.todo.session.v1'
@@ -43,7 +43,8 @@ export interface GetAccessTokenOptions {
 export interface TokenManager {
   getSnapshot: () => AuthSnapshot
   getAccessToken: (options?: GetAccessTokenOptions) => Promise<string>
-  setSession: (uid: string, tokenResponse: OAuthTokenResponse) => void
+  setSession: (uid: string, tokenResponse: OAuthTokenResponse, profile?: AuthProfile | null) => void
+  updateProfile: (uid: string, expectedSessionId: string, profile: AuthProfile | null) => boolean
   markReauthRequired: (uid?: string, expectedSessionId?: string) => void
   clearSession: () => void
   subscribe: (listener: (snapshot: AuthSnapshot) => void) => () => void
@@ -77,6 +78,38 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     channel = new BroadcastChannel(CHANNEL_NAME)
   }
 
+  function sanitizeStoredProfile(raw: unknown): AuthProfile | null {
+    if (!raw || typeof raw !== 'object')
+      return null
+    const candidate = raw as Partial<AuthProfile>
+    const name = typeof candidate.name === 'string' && candidate.name.trim()
+      ? candidate.name.trim()
+      : undefined
+    const preferredUsername = typeof candidate.preferredUsername === 'string' && candidate.preferredUsername.trim()
+      ? candidate.preferredUsername.trim()
+      : undefined
+    const avatarUrl = typeof candidate.avatarUrl === 'string' && candidate.avatarUrl.trim()
+      ? candidate.avatarUrl.trim()
+      : undefined
+    const updatedAt = typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
+      ? candidate.updatedAt
+      : 0
+    if (!name && !preferredUsername && !avatarUrl && updatedAt <= 0)
+      return null
+    return {
+      ...(name
+        ? { name }
+        : {}),
+      ...(preferredUsername
+        ? { preferredUsername }
+        : {}),
+      ...(avatarUrl
+        ? { avatarUrl }
+        : {}),
+      updatedAt,
+    }
+  }
+
   function readPersisted(): PersistedAuthSession | null {
     if (!storage)
       return null
@@ -97,6 +130,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
         updatedAt: typeof parsed.updatedAt === 'number'
           ? parsed.updatedAt
           : 0,
+        profile: sanitizeStoredProfile(parsed.profile),
       }
     }
     catch {
@@ -115,11 +149,29 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
 
   function getSnapshot(): AuthSnapshot {
     const persisted = readPersisted()
-    if (!persisted)
-      return { status: 'guest', uid: null, sessionId: null }
-    if (persisted.reauthRequired || !persisted.refreshToken)
-      return { status: 'reauth_required', uid: persisted.uid, sessionId: persisted.sessionId }
-    return { status: 'authenticated', uid: persisted.uid, sessionId: persisted.sessionId }
+    if (!persisted) {
+      return {
+        status: 'guest',
+        uid: null,
+        sessionId: null,
+        profile: null,
+      }
+    }
+    const profile = persisted.profile ?? null
+    if (persisted.reauthRequired || !persisted.refreshToken) {
+      return {
+        status: 'reauth_required',
+        uid: persisted.uid,
+        sessionId: persisted.sessionId,
+        profile,
+      }
+    }
+    return {
+      status: 'authenticated',
+      uid: persisted.uid,
+      sessionId: persisted.sessionId,
+      profile,
+    }
   }
 
   function notify(): void {
@@ -248,6 +300,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
           refreshToken: nextRefreshToken,
           reauthRequired: false,
           updatedAt: now(),
+          profile: after.profile ?? latest.profile ?? null,
         })
         memoryToken = {
           token: refreshed.access_token,
@@ -270,6 +323,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
               refreshToken: '',
               reauthRequired: true,
               updatedAt: now(),
+              profile: after.profile ?? latest.profile ?? null,
             })
             broadcast({ type: 'reauth-required', uid: latest.uid, sessionId: latest.sessionId })
             notify()
@@ -281,7 +335,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     })
   }
 
-  function setSession(uid: string, tokenResponse: OAuthTokenResponse): void {
+  function setSession(uid: string, tokenResponse: OAuthTokenResponse, profile?: AuthProfile | null): void {
     const sessionId = crypto.randomUUID()
     const refreshToken = tokenResponse.refresh_token ?? ''
     memoryToken = {
@@ -296,9 +350,23 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       refreshToken,
       reauthRequired: !refreshToken,
       updatedAt: now(),
+      profile: sanitizeStoredProfile(profile),
     })
     broadcast({ type: 'session-updated', uid, sessionId })
     notify()
+  }
+
+  function updateProfile(uid: string, expectedSessionId: string, profile: AuthProfile | null): boolean {
+    const current = readPersisted()
+    if (!current || current.uid !== uid || current.sessionId !== expectedSessionId)
+      return false
+    writePersisted({
+      ...current,
+      profile: sanitizeStoredProfile(profile),
+    })
+    broadcast({ type: 'session-updated', uid, sessionId: expectedSessionId })
+    notify()
+    return true
   }
 
   function markReauthRequired(uid?: string, expectedSessionId?: string): void {
@@ -316,6 +384,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       refreshToken: '',
       reauthRequired: true,
       updatedAt: now(),
+      profile: current.profile ?? null,
     })
     broadcast({ type: 'reauth-required', uid: current.uid, sessionId: current.sessionId })
     notify()
@@ -347,6 +416,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     getSnapshot,
     getAccessToken,
     setSession,
+    updateProfile,
     markReauthRequired,
     clearSession,
     subscribe,

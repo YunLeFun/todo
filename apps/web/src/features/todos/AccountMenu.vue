@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onClickOutside, useOnline } from '@vueuse/core'
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import { formatRelativeTimestamp } from './date-utils'
 import { useTodoStore } from './store'
@@ -11,22 +11,38 @@ const emit = defineEmits<{
 }>()
 
 const store = useTodoStore()
-const { status, uid, sessionId, isAuthenticated, needsReauth, startLogin, switchAccount, signOut } = useAuth()
+const { status, uid, sessionId, profile, displayName, avatarUrl, isAuthenticated, needsReauth, startLogin, switchAccount, signOut } = useAuth()
 const { showToast } = useToast()
 const isOnline = useOnline()
 
 const menuOpen = ref(false)
+const avatarLoadFailed = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLDivElement | null>(null)
+
+watch(avatarUrl, () => {
+  avatarLoadFailed.value = false
+})
 
 onClickOutside(rootRef, () => {
   menuOpen.value = false
 })
 
+const hasFriendlyName = computed(() => Boolean(profile.value?.name || profile.value?.preferredUsername))
+const avatarInitial = computed(() => {
+  const name = (displayName.value || '').trim()
+  const first = name
+    ? Array.from(name)[0]
+    : ''
+  return first
+    ? first.toUpperCase()
+    : ''
+})
+
 const accountTitle = computed(() => {
-  if (isAuthenticated.value && uid.value)
-    return uid.value
+  if (isAuthenticated.value)
+    return displayName.value || uid.value || '云乐坊账号'
   if (needsReauth.value)
     return '授权已过期'
   return '本地离线模式'
@@ -149,6 +165,22 @@ async function handleSignOut() {
         class="text-sm text-fg mb-2 p-1.5 border border-border rounded-ylf bg-surface min-w-232px w-full shadow-panel bottom-full left-0 absolute z-ylf-popover"
         @keydown="handleMenuKeydown"
       >
+        <div
+          v-if="(isAuthenticated || needsReauth) && hasFriendlyName && uid"
+          class="px-2.5 py-1.5"
+        >
+          <p class="text-xs text-fg font-semibold truncate">
+            {{ displayName }}
+          </p>
+          <p class="text-[11px] text-fg-muted font-mono truncate">
+            UID: {{ uid }}
+          </p>
+        </div>
+        <div
+          v-if="(isAuthenticated || needsReauth) && hasFriendlyName && uid"
+          class="my-1 bg-border h-px"
+          role="separator"
+        />
         <button
           v-if="!isAuthenticated"
           type="button"
@@ -228,14 +260,25 @@ async function handleSignOut() {
       type="button"
       aria-haspopup="menu"
       :aria-expanded="menuOpen"
+      :title="isAuthenticated && uid ? `${accountTitle} (UID: ${uid})` : undefined"
       class="px-2.5 py-2 text-left rounded-ylf flex gap-2.5 w-full cursor-pointer transition items-center hover:bg-fg/5"
       @click="toggleMenu"
     >
       <span
-        class="text-sm font-semibold rounded-ylf-pill shrink-0 grid h-8 w-8 place-items-center"
+        class="text-sm font-semibold rounded-ylf-pill shrink-0 grid h-8 w-8 place-items-center overflow-hidden"
         :class="isAuthenticated ? 'bg-brand-soft text-brand' : needsReauth ? 'bg-warning-soft text-warning-text' : 'bg-fg/8 text-fg-muted'"
       >
-        <span v-if="isAuthenticated" class="i-lucide-cloud size-4.5" />
+        <img
+          v-if="isAuthenticated && avatarUrl && !avatarLoadFailed"
+          :src="avatarUrl"
+          :alt="accountTitle"
+          referrerpolicy="no-referrer"
+          loading="lazy"
+          class="h-full w-full object-cover"
+          @error="avatarLoadFailed = true"
+        >
+        <span v-else-if="isAuthenticated && hasFriendlyName && avatarInitial">{{ avatarInitial }}</span>
+        <span v-else-if="isAuthenticated" class="i-lucide-cloud size-4.5" />
         <span v-else-if="needsReauth" class="i-lucide-key-round size-4.5" />
         <span v-else class="i-lucide-hard-drive size-4.5" />
       </span>

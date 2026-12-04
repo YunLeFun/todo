@@ -185,6 +185,70 @@ nonisolated final class OAuthClient: Sendable {
         return subject
     }
 
+    func fetchUserInfo(accessToken: String) async throws -> AuthUserInfo {
+        let url = URL(string: "\(normalizedAuthOrigin)/api/auth/oauth2/userinfo")!
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+
+        let (data, response) = try await transport(request)
+        guard let http = response as? HTTPURLResponse else {
+            throw OAuthTokenError(status: 502, code: "invalid_response", message: "认证服务响应格式无效")
+        }
+        guard (200 ..< 300).contains(http.statusCode) else {
+            throw OAuthTokenError(status: http.statusCode, code: "userinfo_failed", message: "获取账号资料失败（HTTP \(http.statusCode)）")
+        }
+        guard let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let sub = (dict["sub"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sub.isEmpty
+        else {
+            throw OAuthTokenError(status: 502, code: "invalid_userinfo", message: "认证服务返回了无效的用户资料")
+        }
+
+        let displayName = [dict["name"], dict["nickname"], dict["preferred_username"]]
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty })
+        let avatarUrl = sanitizeAvatarUrl(dict["picture"] as? String)
+
+        return AuthUserInfo(sub: sub, displayName: displayName, avatarUrl: avatarUrl)
+    }
+
+    private func sanitizeAvatarUrl(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              trimmed.count <= 512,
+              let components = URLComponents(string: trimmed),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return nil
+        }
+        if scheme == "https" {
+            return components.url?.absoluteString
+        }
+        if scheme == "http",
+           Self.isLoopbackOrigin(normalizedAuthOrigin),
+           Self.isLoopbackHost(host)
+        {
+            return components.url?.absoluteString
+        }
+        return nil
+    }
+
+    private static func isLoopbackOrigin(_ rawUrl: String) -> Bool {
+        guard let host = URL(string: rawUrl)?.host?.lowercased() else { return false }
+        return isLoopbackHost(host)
+    }
+
+    private static func isLoopbackHost(_ host: String) -> Bool {
+        host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.hasSuffix(".localhost")
+    }
+
     private func postTokenForm(_ params: [(String, String)]) async throws -> OAuthTokenResponse {
         let url = URL(string: "\(normalizedAuthOrigin)/api/auth/oauth2/token")!
         var request = URLRequest(url: url)

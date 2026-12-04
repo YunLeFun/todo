@@ -119,6 +119,9 @@ class TodoAuthManagerTest {
                     url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
                         FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-new"))
                     }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"sub":"uid-new","name":"新用户"}""")
+                    }
                     else -> error("Unexpected URL: $url")
                 }
             },
@@ -176,6 +179,12 @@ class TodoAuthManagerTest {
                             headers = mapOf("Yunle-Todo-Subject" to "uid-android-1"),
                         )
                     }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        FakeResponse(
+                            200,
+                            """{"sub":"uid-android-1","name":"云游君","picture":"https://api.yunle.fun/v1/avatars/android.webp"}""",
+                        )
+                    }
                     else -> error("Unexpected URL: $url")
                 }
             },
@@ -186,6 +195,7 @@ class TodoAuthManagerTest {
         val authorizeUrl = authManager.beginAuthUrl(switchAccount = false)
         assertTrue(authorizeUrl.contains("client_id=todo-android"))
         assertTrue(authorizeUrl.contains("code_challenge_method=S256"))
+        assertTrue(Uri.parse(authorizeUrl).getQueryParameter("scope")?.split(" ")?.contains("profile") == true)
 
         val state = Uri.parse(authorizeUrl).getQueryParameter("state")!!
         val callbackUri = Uri.parse("fun.yunle.todo:/oauth/callback?code=code-123&state=$state")
@@ -193,6 +203,8 @@ class TodoAuthManagerTest {
         assertTrue(result.isSuccess)
         val snap = result.getOrThrow()
         assertEquals("uid-android-1", snap.uid)
+        assertEquals("云游君", snap.displayName)
+        assertEquals("https://api.yunle.fun/v1/avatars/android.webp", snap.avatarUrl)
         assertNotNull(snap.sessionId)
         assertEquals(AuthStatus.AUTHENTICATED, authManager.snapshot.value.status)
 
@@ -231,6 +243,9 @@ class TodoAuthManagerTest {
                     }
                     url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
                         FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-b"))
+                    }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        FakeResponse(404, "")
                     }
                     else -> error("Unexpected URL: $url")
                 }
@@ -383,6 +398,9 @@ class TodoAuthManagerTest {
                     url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
                         FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-late"))
                     }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        FakeResponse(404, "")
+                    }
                     else -> error("Unexpected URL: $url")
                 }
             },
@@ -532,6 +550,9 @@ class TodoAuthManagerTest {
                     url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
                         FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to "uid-cloud"))
                     }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        FakeResponse(404, "")
+                    }
                     else -> error("Unexpected URL: $url")
                 }
             },
@@ -560,6 +581,53 @@ class TodoAuthManagerTest {
         assertTrue(!activated)
         assertEquals(TodoConfig.LOCAL_UID, repo.snapshot.value.activeUid)
         assertEquals(AuthStatus.GUEST, authManager.snapshot.value.status)
+    }
+
+    @Test
+    fun refreshProfileIfNeededRespectsTtlAndFiltersUnsafePictures() = runTest {
+        var now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        storage.writeSession(
+            PersistedAuthSession(
+                uid = "uid-legacy",
+                sessionId = "sess-1",
+                refreshToken = "ref-1",
+                updatedAt = 500L,
+            ),
+        )
+        var userInfoCalls = 0
+        var nextPicture = "cloud://env.bucket/avatars/unsafe.png"
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"access_token":"acc-1","refresh_token":"ref-2","token_type":"Bearer","expires_in":300}""")
+                    }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        userInfoCalls += 1
+                        FakeResponse(200, """{"sub":"uid-legacy","nickname":"老用户","picture":"$nextPicture"}""")
+                    }
+                    else -> error("Unexpected URL: $url")
+                }
+            },
+        )
+
+        val manager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+        manager.refreshProfileIfNeeded()
+        assertEquals("老用户", manager.snapshot.value.displayName)
+        assertNull(manager.snapshot.value.avatarUrl)
+        assertEquals(1, userInfoCalls)
+
+        // Within 15m TTL should not hit userinfo again.
+        now += 60_000L
+        manager.refreshProfileIfNeeded()
+        assertEquals(1, userInfoCalls)
+
+        // After TTL expires, safe https picture updates snapshot.
+        nextPicture = "https://api.yunle.fun/v1/avatars/safe.webp"
+        now += 16 * 60 * 1000L
+        manager.refreshProfileIfNeeded()
+        assertEquals("https://api.yunle.fun/v1/avatars/safe.webp", manager.snapshot.value.avatarUrl)
     }
 
     private class InMemoryAuthSessionStorage(

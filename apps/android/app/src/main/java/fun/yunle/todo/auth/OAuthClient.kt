@@ -144,6 +144,64 @@ class OAuthClient(
         }
     }
 
+    suspend fun fetchUserInfo(accessToken: String): AuthUserInfo = withContext(Dispatchers.IO) {
+        val url = URL("$normalizedAuthOrigin/api/auth/oauth2/userinfo")
+        val conn = connectionFactory(url).apply {
+            requestMethod = "GET"
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            setRequestProperty("Authorization", "Bearer $accessToken")
+            setRequestProperty("Accept", "application/json")
+        }
+        try {
+            val status = conn.responseCode
+            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+            if (status !in 200..299) {
+                throw OAuthTokenException(status, "userinfo_failed", "获取账号资料失败（HTTP $status）")
+            }
+            val obj = JSONObject(body)
+            val sub = obj.optString("sub", "").trim()
+            if (sub.isEmpty()) {
+                throw OAuthTokenException(502, "invalid_userinfo", "认证服务返回了无效的用户资料")
+            }
+            val displayName = listOf("name", "nickname", "preferred_username")
+                .asSequence()
+                .map { obj.optString(it, "").trim() }
+                .firstOrNull { it.isNotEmpty() }
+            val avatarUrl = sanitizeAvatarUrl(obj.optString("picture", ""))
+            AuthUserInfo(
+                sub = sub,
+                displayName = displayName,
+                avatarUrl = avatarUrl,
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun sanitizeAvatarUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.length > 512) return null
+        val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return null
+        if (!parsed.userInfo.isNullOrEmpty()) return null
+        val scheme = parsed.protocol?.lowercase() ?: return null
+        val host = parsed.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+        if (scheme == "https") return parsed.toExternalForm()
+        if (scheme == "http" && isLoopbackOrigin(normalizedAuthOrigin) && isLoopbackHost(host)) {
+            return parsed.toExternalForm()
+        }
+        return null
+    }
+
+    private fun isLoopbackOrigin(rawUrl: String): Boolean {
+        val host = runCatching { URL(rawUrl).host?.lowercase() }.getOrNull() ?: return false
+        return isLoopbackHost(host)
+    }
+
+    private fun isLoopbackHost(host: String): Boolean =
+        host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.endsWith(".localhost")
+
     private fun postTokenForm(params: List<Pair<String, String>>): OAuthTokenResponse {
         val url = URL("$normalizedAuthOrigin/api/auth/oauth2/token")
         val encodedBody = encodeForm(params)

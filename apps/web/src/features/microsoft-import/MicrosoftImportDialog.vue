@@ -19,7 +19,12 @@ import { MS_IMPORT_CALLBACK_PATH, startMicrosoftImportAuth } from './oauth'
 const open = defineModel<boolean>('open', { required: true })
 
 const store = useTodoStore()
-const { isAuthenticated, needsReauth, uid } = useAuth()
+const { isAuthenticated, needsReauth, uid, displayName } = useAuth()
+const accountLabel = computed(() => {
+  if (displayName.value && uid.value && displayName.value !== uid.value)
+    return `${displayName.value}（${uid.value}）`
+  return displayName.value || uid.value || ''
+})
 const { showToast } = useToast()
 const isOnline = useOnline()
 
@@ -123,10 +128,10 @@ async function copyCallbackUrl() {
                   : 'i-lucide-hard-drive text-fg-muted'"
             />
             <span v-if="isAuthenticated && uid">
-              将导入到当前云乐坊账号（<strong class="text-fg font-medium">{{ uid }}</strong>）并自动同步到各端。
+              将导入到当前云乐坊账号（<strong class="text-fg font-medium">{{ accountLabel }}</strong>）并自动同步到各端。
             </span>
             <span v-else-if="needsReauth && uid">
-              当前云乐坊账号（<strong class="text-fg font-medium">{{ uid }}</strong>）授权已过期：数据将先导入到该账号的本地待同步队列，重新授权登录后自动上传。
+              当前云乐坊账号（<strong class="text-fg font-medium">{{ accountLabel }}</strong>）授权已过期：数据将先导入到该账号的本地待同步队列，重新授权登录后自动上传。
             </span>
             <span v-else>
               当前处于本地离线模式，数据将保存在本机浏览器，后续登录云乐坊账号时可继续保留或单独迁移。

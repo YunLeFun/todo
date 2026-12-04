@@ -10,6 +10,9 @@ data class AuthSnapshot(
     val status: AuthStatus = AuthStatus.GUEST,
     val uid: String? = null,
     val sessionId: String? = null,
+    val displayName: String? = null,
+    val avatarUrl: String? = null,
+    val profileUpdatedAt: Long? = null,
     val busy: Boolean = false,
     val errorMessage: String? = null,
 )
@@ -20,6 +23,15 @@ data class PersistedAuthSession(
     val refreshToken: String,
     val reauthRequired: Boolean = false,
     val updatedAt: Long,
+    val displayName: String? = null,
+    val avatarUrl: String? = null,
+    val profileUpdatedAt: Long? = null,
+)
+
+data class AuthUserInfo(
+    val sub: String,
+    val displayName: String?,
+    val avatarUrl: String?,
 )
 
 data class PendingAuthFlow(

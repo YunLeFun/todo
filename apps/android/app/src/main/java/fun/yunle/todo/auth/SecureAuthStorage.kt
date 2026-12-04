@@ -52,6 +52,13 @@ class KeystoreAuthSessionStorage(
                 refreshToken = refreshToken,
                 reauthRequired = obj.optBoolean("reauthRequired", false),
                 updatedAt = obj.optLong("updatedAt", 0L),
+                displayName = obj.optString("displayName", "").takeIf { it.isNotBlank() },
+                avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
+                profileUpdatedAt = if (obj.has("profileUpdatedAt") && !obj.isNull("profileUpdatedAt")) {
+                    obj.optLong("profileUpdatedAt")
+                } else {
+                    null
+                },
             )
         }.getOrNull()
     }
@@ -68,6 +75,9 @@ class KeystoreAuthSessionStorage(
             put("refreshToken", session.refreshToken)
             put("reauthRequired", session.reauthRequired)
             put("updatedAt", session.updatedAt)
+            if (!session.displayName.isNullOrBlank()) put("displayName", session.displayName)
+            if (!session.avatarUrl.isNullOrBlank()) put("avatarUrl", session.avatarUrl)
+            if (session.profileUpdatedAt != null) put("profileUpdatedAt", session.profileUpdatedAt)
         }.toString()
         val encrypted = encryptString(json)
         sessionPrefs.edit().putString(KEY_SESSION_BLOB, encrypted).apply()

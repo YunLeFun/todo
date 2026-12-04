@@ -10,6 +10,9 @@ nonisolated struct AuthSnapshot: Equatable, Sendable {
     var status: AuthStatus = .guest
     var uid: String?
     var sessionId: String?
+    var displayName: String?
+    var avatarUrl: String?
+    var profileUpdatedAt: Int64?
     var busy: Bool = false
     var errorMessage: String?
 }
@@ -20,6 +23,15 @@ nonisolated struct PersistedAuthSession: Codable, Equatable, Sendable {
     var refreshToken: String
     var reauthRequired: Bool = false
     var updatedAt: Int64
+    var displayName: String?
+    var avatarUrl: String?
+    var profileUpdatedAt: Int64?
+}
+
+nonisolated struct AuthUserInfo: Equatable, Sendable {
+    let sub: String
+    let displayName: String?
+    let avatarUrl: String?
 }
 
 nonisolated struct PendingAuthFlow: Codable, Equatable, Sendable {

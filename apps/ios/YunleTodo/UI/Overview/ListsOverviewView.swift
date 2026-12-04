@@ -351,17 +351,17 @@ struct ListsOverviewView: View {
     private var accountSummaryRow: some View {
         Button(action: onOpenAccountSheet) {
             HStack(spacing: 12) {
-                ZStack {
-                    Circle()
-                        .fill(TodoColors.accent(for: colorScheme).opacity(0.14))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: accountIconName)
-                        .foregroundStyle(accountIconColor)
-                }
+                AccountAvatarView(
+                    authSnapshot: authSnapshot,
+                    tint: accountIconColor,
+                    fallbackIcon: accountIconName,
+                    size: 38
+                )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(accountTitle)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(.primary)
+                        .lineLimit(1)
                     Text(accountSubtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -400,19 +400,31 @@ struct ListsOverviewView: View {
 
     private var accountTitle: String {
         switch authSnapshot.status {
-        case .authenticated: return "云乐坊账号已连接"
-        case .reauthRequired: return "需要重新授权"
-        case .guest: return "本地离线模式"
+        case .authenticated:
+            if let name = authSnapshot.displayName, !name.isEmpty {
+                return name
+            }
+            return "云乐坊账号已连接"
+        case .reauthRequired:
+            if let name = authSnapshot.displayName, !name.isEmpty {
+                return "\(name)（需重新授权）"
+            }
+            return "需要重新授权"
+        case .guest:
+            return "本地离线模式"
         }
     }
 
     private var accountSubtitle: String {
         switch authSnapshot.status {
         case .authenticated:
+            let identityLabel = (authSnapshot.displayName?.isEmpty == false)
+                ? "已启用多端增量同步"
+                : "已启用多端增量同步 · \(authSnapshot.uid ?? "")"
             if snapshot.pendingMutationCount > 0 {
-                return "待同步变更 \(snapshot.pendingMutationCount) 项 · \(authSnapshot.uid ?? "")"
+                return "待同步变更 \(snapshot.pendingMutationCount) 项"
             }
-            return "已启用多端增量同步 · \(authSnapshot.uid ?? "")"
+            return identityLabel
         case .reauthRequired:
             return authSnapshot.errorMessage ?? "点击重新登录恢复同步"
         case .guest:
