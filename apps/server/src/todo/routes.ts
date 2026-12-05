@@ -4,8 +4,15 @@ import type { TodoStore } from './store.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
 import { BodyTooLargeError, readTextWithLimit } from '../http-utils.js'
-import { ExportSnapshotConflictError } from './store.js'
-import { MAX_MUTATION_BODY_BYTES, MutationValidationError, validateMutationRequest, validateSyncQuery } from './validation.js'
+import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from './store.js'
+import {
+  MAX_IMPORT_BODY_BYTES,
+  MAX_MUTATION_BODY_BYTES,
+  MutationValidationError,
+  validateImportRequest,
+  validateMutationRequest,
+  validateSyncQuery,
+} from './validation.js'
 
 export interface CreateTodoRoutesOptions {
   store: TodoStore
@@ -52,12 +59,24 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     }
   }
 
+  function handleStoreError(c: Context, error: unknown): Response | null {
+    if (error instanceof ExportSnapshotConflictError) {
+      c.header('Retry-After', '1')
+      return sendJsonError(c, 503, 'export_conflict', { message: error.message })
+    }
+    if (error instanceof StoreBadRequestError)
+      return sendJsonError(c, 400, 'invalid_request', { message: error.message })
+    if (error instanceof StoreUnavailableError)
+      return sendJsonError(c, 503, 'service_unavailable', { message: error.message })
+    return null
+  }
+
   app.get('/sync', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:read')
     if (principalOrResp instanceof Response)
       return principalOrResp
 
-    let query: { cursor: number, limit: number }
+    let query: { cursor: string, limit: number }
     try {
       query = validateSyncQuery(c.req.query('cursor'), c.req.query('limit'))
     }
@@ -67,10 +86,18 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
       throw error
     }
 
-    const page = await options.store.syncPage(principalOrResp.uid, query.cursor, query.limit)
-    c.header('Yunle-Todo-Subject', principalOrResp.uid)
-    c.header('Cache-Control', 'private, no-store')
-    return c.json(page, 200)
+    try {
+      const page = await options.store.syncPage(principalOrResp.uid, query.cursor, query.limit)
+      c.header('Yunle-Todo-Subject', principalOrResp.uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json(page, 200)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error)
+      if (handled)
+        return handled
+      throw error
+    }
   })
 
   app.post('/mutations', async (c) => {
@@ -108,18 +135,78 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
       throw error
     }
 
-    const result = await options.store.applyMutation(principalOrResp.uid, mutation)
-    c.header('Yunle-Todo-Subject', principalOrResp.uid)
-    c.header('Cache-Control', 'private, no-store')
+    try {
+      const result = await options.store.applyMutation(principalOrResp.uid, mutation)
+      c.header('Yunle-Todo-Subject', principalOrResp.uid)
+      c.header('Cache-Control', 'private, no-store')
 
-    if (result.status === 'ok')
-      return c.json({ record: result.record }, 200)
+      if (result.status === 'ok')
+        return c.json({ record: result.record }, 200)
 
-    if (result.error === 'version_conflict')
-      return c.json({ error: result.error, record: result.record ?? null }, 409)
+      if (result.error === 'version_conflict')
+        return c.json({ error: result.error, record: result.record ?? null }, 409)
 
-    return c.json({ error: result.error }, 409)
+      return c.json({ error: result.error }, 409)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error)
+      if (handled)
+        return handled
+      throw error
+    }
   })
+
+  async function handleImport(c: Context, applyChanges: boolean) {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    let rawText: string
+    try {
+      rawText = await readTextWithLimit(c.req.raw, MAX_IMPORT_BODY_BYTES)
+    }
+    catch (error) {
+      if (error instanceof BodyTooLargeError)
+        return sendJsonError(c, 413, error.code, { message: error.message })
+      throw error
+    }
+
+    let parsedBody: unknown
+    try {
+      parsedBody = JSON.parse(rawText)
+    }
+    catch {
+      return sendJsonError(c, 400, 'invalid_json', { message: '请求体不是有效的 JSON' })
+    }
+
+    let items
+    try {
+      items = await validateImportRequest(parsedBody, {
+        isWebClient: webClients.has(principalOrResp.clientId),
+      })
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message })
+      throw error
+    }
+
+    try {
+      const result = await options.store.importBatch(principalOrResp.uid, items, applyChanges)
+      c.header('Yunle-Todo-Subject', principalOrResp.uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json(result, 200)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error)
+      if (handled)
+        return handled
+      throw error
+    }
+  }
+
+  app.post('/import/preview', c => handleImport(c, false))
+  app.post('/import/apply', c => handleImport(c, true))
 
   app.get('/export', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:read')
@@ -139,10 +226,9 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
       }, 200)
     }
     catch (error) {
-      if (error instanceof ExportSnapshotConflictError) {
-        c.header('Retry-After', '1')
-        return sendJsonError(c, 503, 'export_conflict', { message: error.message })
-      }
+      const handled = handleStoreError(c, error)
+      if (handled)
+        return handled
       throw error
     }
   })

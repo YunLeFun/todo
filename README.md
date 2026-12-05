@@ -7,7 +7,7 @@
 - `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持我的一天与智能推荐、重复任务、标签页内提醒通知、微软 To Do 一键导入、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
 - `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持我的一天与推荐、重复任务、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
 - `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 重复任务 / 我的一天 + JSON 备份导出 + SQLite3 离线存储）
-- `apps/server`：轻量可复用 TypeScript 后端（Hono + Web Crypto + `jose`），共用同一套 SQLite Schema 支持 **Docker All-in-One（Node 24 `node:sqlite` + 静态前端）** 与 **Cloudflare Workers + D1** 两种自建部署，并支持 `AUTH_MODE=external` 接入云乐坊 / OIDC JWKS 体系
+- `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**
 
 ## 本地开发
 

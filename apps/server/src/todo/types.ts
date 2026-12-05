@@ -47,9 +47,30 @@ export interface ValidatedMutationInput {
   version: number
   value: TodoListValue | TodoTaskValue | null
   removeGroup: boolean
+  webListGroupMode?: 'preserve' | 'remove'
   listId: string | null
   requestHash: string
   preserveGroupWhenOmitted: boolean
+}
+
+export type TodoImportStatus = 'ready' | 'created' | 'existing' | 'conflict' | 'deleted' | 'missing_list'
+
+export interface TodoImportItemResult {
+  id: string
+  status: TodoImportStatus
+}
+
+export interface TodoImportResult {
+  items: TodoImportItemResult[]
+}
+
+export interface ValidatedImportRecord {
+  id: string
+  mutationId: string
+  kind: TodoRecordKind
+  value: TodoListValue | TodoTaskValue
+  listId: string | null
+  requestHash: string
 }
 
 export type MutationApplyResult

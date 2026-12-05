@@ -15,6 +15,9 @@ export interface ServerConfig {
   webClientIds: string[]
   trustProxy: boolean
   allowIssuerSwitch: boolean
+  databaseUrl: string
+  databaseCa: string
+  requireDatabaseUrl: boolean
 
   // External OIDC / official YunLeFun mode
   externalAuthIssuer: string
@@ -74,6 +77,23 @@ function normalizeHttpOrigin(raw: string | undefined, fallback: string): string 
   return url.origin
 }
 
+function isLoopbackHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname.endsWith('.localhost')
+}
+
+function normalizeStrictCorsOrigin(entry: string): string {
+  let url: URL
+  try {
+    url = new URL(entry)
+  }
+  catch {
+    throw new Error(`Invalid CORS origin entry: ${entry}`)
+  }
+  if (url.origin !== entry || (url.protocol !== 'https:' && !(url.protocol === 'http:' && isLoopbackHost(url.hostname))))
+    throw new Error(`Invalid CORS origin entry: ${entry}`)
+  return entry
+}
+
 function parseBool(raw: string | undefined, fallback: boolean): boolean {
   if (raw === undefined || raw.trim() === '')
     return fallback
@@ -103,7 +123,8 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     throw new Error(`Unsupported AUTH_MODE: ${rawMode}. Expected "external" or "self-hosted".`)
   const authMode: AuthMode = rawMode
 
-  const externalAuthIssuer = (env.EXTERNAL_AUTH_ISSUER?.trim().replace(/\/+$/, '') || OFFICIAL_EXTERNAL_ISSUER)
+  const rawExternalIssuer = env.EXTERNAL_AUTH_ISSUER || env.AUTH_ISSUER || env.TODO_AUTH_ISSUER
+  const externalAuthIssuer = (rawExternalIssuer?.trim().replace(/\/+$/, '') || OFFICIAL_EXTERNAL_ISSUER)
   const externalJwksUrl = (env.EXTERNAL_JWKS_URL?.trim() || `${externalAuthIssuer}/jwks`)
 
   const publicOrigin = normalizeHttpOrigin(env.PUBLIC_ORIGIN, DEFAULT_PUBLIC_ORIGIN)
@@ -127,12 +148,28 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     ]),
   ]
 
-  const corsOrigins = [
+  const corsOriginParser = authMode === 'external'
+    ? normalizeStrictCorsOrigin
+    : (item: string) => normalizeHttpOrigin(item, item)
+
+  const configuredCorsOrigins = [
     ...new Set([
       ...allowedWebOrigins,
-      ...parseCsvList(env.CORS_ORIGINS).map(item => normalizeHttpOrigin(item, item)),
+      ...parseCsvList(env.CORS_ORIGINS).map(corsOriginParser),
+      ...parseCsvList(env.TODO_SYNC_CORS_ORIGINS).map(normalizeStrictCorsOrigin),
     ]),
   ]
+  const corsOrigins = configuredCorsOrigins.length
+    ? configuredCorsOrigins
+    : (authMode === 'external' && externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
+        ? ['https://todo.yunle.fun']
+        : [])
+
+  const databaseUrl = (env.DATABASE_URL || env.TODO_SYNC_DATABASE_URL || '').trim()
+  const databaseCa = (env.DATABASE_CA || env.TODO_SYNC_DATABASE_CA || '').trim()
+  const requireDatabaseUrl = parseBool(env.REQUIRE_DATABASE_URL, false)
+  if (requireDatabaseUrl && !databaseUrl)
+    throw new Error('REQUIRE_DATABASE_URL is enabled: set DATABASE_URL or TODO_SYNC_DATABASE_URL')
 
   const webClientIds = parseCsvList(env.WEB_CLIENT_IDS)
   const resolvedWebClientIds = webClientIds.length
@@ -170,6 +207,8 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   const allowIssuerSwitch = parseBool(env.ALLOW_ISSUER_SWITCH, false)
 
   if (authMode === 'self-hosted') {
+    if (databaseUrl)
+      throw new Error('DATABASE_URL / TODO_SYNC_DATABASE_URL (PostgreSQL) currently requires AUTH_MODE=external; use SQLite or D1 for self-hosted auth mode')
     const secretBytes = new TextEncoder().encode(jwtSecret).byteLength
     if (secretBytes < 32)
       throw new Error('JWT_SECRET must be set to at least 32 UTF-8 bytes in self-hosted mode')
@@ -214,6 +253,9 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     webClientIds: resolvedWebClientIds,
     trustProxy,
     allowIssuerSwitch,
+    databaseUrl,
+    databaseCa,
+    requireDatabaseUrl,
     externalAuthIssuer,
     externalJwksUrl,
     externalAuthAlgs,
@@ -227,13 +269,15 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     })(),
     externalRequireAzpMatch: parseBool(env.EXTERNAL_REQUIRE_AZP_MATCH, true),
     externalAllowUserinfoAud: parseBool(env.EXTERNAL_ALLOW_USERINFO_AUD, true),
-    externalAccountStatusUrl: (env.EXTERNAL_ACCOUNT_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim(),
-    externalAccountStatusSecret: (env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim(),
+    externalAccountStatusUrl: (env.EXTERNAL_ACCOUNT_STATUS_URL || env.AUTH_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim(),
+    externalAccountStatusSecret: (env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.AUTH_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim(),
     externalRequireStatusCheck: parseBool(
       env.EXTERNAL_REQUIRE_STATUS_CHECK,
-      externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER,
+      externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
+      || Boolean((env.EXTERNAL_ACCOUNT_STATUS_URL || env.AUTH_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim())
+      || Boolean((env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.AUTH_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim()),
     ),
-    allowedSubjects: parseCsvList(env.ALLOWED_SUBJECTS),
+    allowedSubjects: parseCsvList(env.ALLOWED_SUBJECTS || env.TODO_SYNC_ALLOWED_UIDS),
     requireSubjectAllowlist: parseBool(env.REQUIRE_SUBJECT_ALLOWLIST, true),
     jwtSecret,
     adminUsername,

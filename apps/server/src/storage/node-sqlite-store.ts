@@ -8,26 +8,63 @@ import type {
   StoredUser,
   TodoStore,
 } from '../todo/store.js'
-import type { MutationApplyResult, SyncPage, TodoRecord, ValidatedMutationInput } from '../todo/types.js'
+import type {
+  MutationApplyResult,
+  SyncPage,
+  TodoImportItemResult,
+  TodoImportResult,
+  TodoRecord,
+  ValidatedImportRecord,
+  ValidatedMutationInput,
+} from '../todo/types.js'
 import type { RawMutationRow, RawTodoRecordRow, RawUserRow } from './sql-common.js'
+import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import { canonicalJsonStringify } from '../todo/validation.js'
 import { buildEffectiveValueJson, mapTodoRow, mapUserRow } from './sql-common.js'
 
-function runImmediate<T>(db: DatabaseSync, fn: () => T): T {
-  db.exec('BEGIN IMMEDIATE')
+function isSqliteAvailabilityError(error: unknown): boolean {
+  const err = error as { errcode?: number, code?: string, message?: string } | null
+  const msg = String(err?.message ?? '')
+  return (
+    err?.code === 'ERR_SQLITE_ERROR'
+    || err?.errcode === 5
+    || err?.errcode === 6
+    || err?.errcode === 10
+    || /SQLITE_(?:BUSY|LOCKED|IOERR|READONLY)/i.test(msg)
+  )
+}
+
+function withSqliteGuard<T>(fn: () => T): T {
   try {
-    const result = fn()
-    db.exec('COMMIT')
-    return result
+    return fn()
   }
   catch (error) {
-    try {
-      db.exec('ROLLBACK')
-    }
-    catch {
-      // Ignore rollback failures if transaction was already closed.
-    }
+    if (error instanceof StoreUnavailableError || error instanceof StoreBadRequestError)
+      throw error
+    if (isSqliteAvailabilityError(error))
+      throw new StoreUnavailableError('SQLite 数据库暂不可用')
     throw error
   }
+}
+
+function runImmediate<T>(db: DatabaseSync, fn: () => T): T {
+  return withSqliteGuard(() => {
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = fn()
+      db.exec('COMMIT')
+      return result
+    }
+    catch (error) {
+      try {
+        db.exec('ROLLBACK')
+      }
+      catch {
+        // Ignore rollback failures if transaction was already closed.
+      }
+      throw error
+    }
+  })
 }
 
 /**
@@ -45,29 +82,35 @@ export function initNodeSqliteSchema(db: DatabaseSync, migrationSql: string): vo
  */
 export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore {
   return {
-    async syncPage(uid: string, cursor: number, limit: number): Promise<SyncPage> {
-      const rows = db.prepare(
-        `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
-         FROM todo_records
-         WHERE uid = ? AND change_seq > ?
-         ORDER BY change_seq ASC
-         LIMIT ?`,
-      ).all(uid, cursor, limit + 1) as unknown as RawTodoRecordRow[]
+    async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
+      return withSqliteGuard(() => {
+        const cursorBigInt = BigInt(cursor)
+        const cursorParam = cursorBigInt <= BigInt(Number.MAX_SAFE_INTEGER)
+          ? Number(cursorBigInt)
+          : cursorBigInt
+        const rows = db.prepare(
+          `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+           FROM todo_records
+           WHERE uid = ? AND change_seq > ?
+           ORDER BY change_seq ASC
+           LIMIT ?`,
+        ).all(uid, cursorParam, limit + 1) as unknown as RawTodoRecordRow[]
 
-      const hasMore = rows.length > limit
-      const pageRows = hasMore
-        ? rows.slice(0, limit)
-        : rows
-      const records = pageRows.map(mapTodoRow)
-      const nextCursor = pageRows.length > 0
-        ? String(pageRows[pageRows.length - 1].change_seq)
-        : String(cursor)
+        const hasMore = rows.length > limit
+        const pageRows = hasMore
+          ? rows.slice(0, limit)
+          : rows
+        const records = pageRows.map(mapTodoRow)
+        const nextCursor = pageRows.length > 0
+          ? String(pageRows[pageRows.length - 1].change_seq)
+          : cursorBigInt.toString()
 
-      return {
-        records,
-        cursor: nextCursor,
-        hasMore,
-      }
+        return {
+          records,
+          cursor: nextCursor,
+          hasMore,
+        }
+      })
     },
 
     async applyMutation(
@@ -190,13 +233,119 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore {
     },
 
     async exportLiveRecords(uid: string): Promise<TodoRecord[]> {
-      const rows = db.prepare(
-        `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
-         FROM todo_records
-         WHERE uid = ? AND deleted_at IS NULL
-         ORDER BY kind ASC, id ASC`,
-      ).all(uid) as unknown as RawTodoRecordRow[]
-      return rows.map(mapTodoRow)
+      return withSqliteGuard(() => {
+        const rows = db.prepare(
+          `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+           FROM todo_records
+           WHERE uid = ? AND deleted_at IS NULL
+           ORDER BY kind ASC, id ASC`,
+        ).all(uid) as unknown as RawTodoRecordRow[]
+        return rows.map(mapTodoRow)
+      })
+    },
+
+    async importBatch(
+      uid: string,
+      items: ValidatedImportRecord[],
+      applyChanges: boolean,
+      nowIso: string = new Date().toISOString(),
+    ): Promise<TodoImportResult> {
+      const ordered = [...items].sort((a, b) => {
+        if (a.kind === b.kind)
+          return 0
+        return a.kind === 'list'
+          ? -1
+          : 1
+      })
+
+      const execute = (): TodoImportResult => {
+        if (applyChanges) {
+          db.prepare(`INSERT OR IGNORE INTO todo_user_seq (uid, last_seq) VALUES (?, 0)`).run(uid)
+        }
+
+        const results: TodoImportItemResult[] = []
+        const readyBatchListIds = new Set<string>()
+
+        for (const item of ordered) {
+          const existing = db.prepare(
+            `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+             FROM todo_records WHERE uid = ? AND id = ?`,
+          ).get(uid, item.id) as unknown as RawTodoRecordRow | undefined
+
+          let status: TodoImportItemResult['status']
+
+          if (existing) {
+            if (existing.kind !== item.kind) {
+              status = 'conflict'
+            }
+            else if (existing.deleted_at !== null) {
+              status = 'deleted'
+            }
+            else {
+              const existingCanonical = existing.value_json
+                ? canonicalJsonStringify(JSON.parse(existing.value_json))
+                : ''
+              status = existingCanonical === canonicalJsonStringify(item.value)
+                ? 'existing'
+                : 'conflict'
+            }
+          }
+          else if (
+            db.prepare(`SELECT 1 AS ok FROM todo_mutations WHERE uid = ? AND mutation_id = ?`).get(uid, item.mutationId)
+          ) {
+            status = 'conflict'
+          }
+          else if (
+            item.listId
+            && !db.prepare(
+              `SELECT 1 AS ok FROM todo_records WHERE uid = ? AND id = ? AND kind = 'list' AND deleted_at IS NULL`,
+            ).get(uid, item.listId)
+            && (applyChanges || !readyBatchListIds.has(item.listId))
+          ) {
+            status = 'missing_list'
+          }
+          else if (applyChanges) {
+            const seqRow = db.prepare(
+              `UPDATE todo_user_seq SET last_seq = last_seq + 1 WHERE uid = ? RETURNING last_seq`,
+            ).get(uid) as { last_seq: number }
+            const nextSeq = Number(seqRow.last_seq)
+            const valueJson = JSON.stringify(item.value)
+
+            db.prepare(
+              `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id)
+               VALUES (?, ?, ?, 1, ?, ?, ?, NULL, ?, NULL)`,
+            ).run(uid, item.id, item.kind, valueJson, item.listId, nowIso, nextSeq)
+
+            const finalRecord: TodoRecord = {
+              id: item.id,
+              kind: item.kind,
+              version: 1,
+              value: item.value,
+              updatedAt: nowIso,
+              deletedAt: null,
+            }
+            db.prepare(
+              `INSERT INTO todo_mutations (uid, mutation_id, record_id, kind, request_hash, response_json, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            ).run(uid, item.mutationId, item.id, item.kind, item.requestHash, JSON.stringify(finalRecord), nowIso)
+
+            status = 'created'
+          }
+          else {
+            if (item.kind === 'list')
+              readyBatchListIds.add(item.id)
+            status = 'ready'
+          }
+
+          results.push({ id: item.id, status })
+        }
+
+        return { items: results }
+      }
+
+      return applyChanges
+        ? runImmediate(db, execute)
+        : withSqliteGuard(execute)
     },
 
     async ensureAdminUser(input): Promise<void> {

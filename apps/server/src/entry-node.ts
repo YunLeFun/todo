@@ -1,3 +1,4 @@
+import type { AuthStore, TodoStore } from './todo/store.js'
 import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
@@ -7,6 +8,7 @@ import { serve } from '@hono/node-server'
 import { createServerApp } from './app.js'
 import { resolveServerConfig } from './config.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from './storage/node-sqlite-store.js'
+import { createPostgresTodoStore } from './storage/postgres-store.js'
 
 const MIME_TYPES = new Map<string, string>([
   ['.html', 'text/html; charset=utf-8'],
@@ -81,25 +83,52 @@ function readDefaultMigrationSql(): string {
 export async function startNodeServer(env: Record<string, string | undefined> = process.env): Promise<NodeServerHandle> {
   const config = resolveServerConfig(env)
   const port = Number.parseInt(env.PORT || '8787', 10) || 8787
-  const hostname = (env.HOST || '0.0.0.0').trim()
+  const hostname = (env.TODO_SYNC_BIND || env.HOST || '0.0.0.0').trim()
   const sqlitePath = (env.SQLITE_PATH || './data/todo.sqlite').trim()
   const staticDirRaw = (env.STATIC_DIR || '').trim()
   const staticDir = staticDirRaw
     ? path.resolve(staticDirRaw)
     : null
 
-  if (sqlitePath !== ':memory:')
-    mkdirSync(path.dirname(path.resolve(sqlitePath)), { recursive: true })
+  let store: TodoStore & Partial<AuthStore>
+  let closeStore: () => Promise<void>
 
-  const db = new DatabaseSync(sqlitePath)
-  initNodeSqliteSchema(db, readDefaultMigrationSql())
-  const store = createNodeSqliteStore(db)
+  if (config.databaseUrl) {
+    const pgStore = createPostgresTodoStore({
+      connectionString: config.databaseUrl,
+      sslCa: config.databaseCa || undefined,
+    })
+    store = pgStore
+    closeStore = () => pgStore.close()
+  }
+  else {
+    if (sqlitePath !== ':memory:')
+      mkdirSync(path.dirname(path.resolve(sqlitePath)), { recursive: true })
+
+    const db = new DatabaseSync(sqlitePath)
+    initNodeSqliteSchema(db, readDefaultMigrationSql())
+    store = createNodeSqliteStore(db)
+    closeStore = async () => {
+      db.close()
+    }
+  }
+
   const issuerKey = `${config.authMode}:${config.authMode === 'external'
     ? config.externalAuthIssuer
     : config.authOrigin}`
-  if (store.checkOrBindIssuer && !(await store.checkOrBindIssuer(issuerKey, config.allowIssuerSwitch))) {
-    db.close()
-    throw new Error(`Database is already bound to a different issuer (expected match for ${issuerKey}); set ALLOW_ISSUER_SWITCH=true only after intentional migration.`)
+  if (store.checkOrBindIssuer) {
+    let issuerBound = false
+    try {
+      issuerBound = await store.checkOrBindIssuer(issuerKey, config.allowIssuerSwitch)
+    }
+    catch (error) {
+      await closeStore().catch(() => undefined)
+      throw error
+    }
+    if (!issuerBound) {
+      await closeStore().catch(() => undefined)
+      throw new Error(`Database is already bound to a different issuer (expected match for ${issuerKey}); set ALLOW_ISSUER_SWITCH=true only after intentional migration.`)
+    }
   }
 
   const app = createServerApp({
@@ -177,12 +206,13 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
           port: info.port,
           close: () =>
             new Promise<void>((closeResolve, closeReject) => {
-              server.close((err) => {
+              server.close(async (err) => {
                 try {
-                  db.close()
+                  await closeStore()
                 }
-                catch {
-                  // Ignore already closed DB handle.
+                catch (closeError) {
+                  closeReject(closeError)
+                  return
                 }
                 if (err)
                   closeReject(err)

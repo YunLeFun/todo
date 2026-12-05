@@ -1,4 +1,11 @@
-import type { MutationApplyResult, SyncPage, TodoRecord, ValidatedMutationInput } from './types.js'
+import type {
+  MutationApplyResult,
+  SyncPage,
+  TodoImportResult,
+  TodoRecord,
+  ValidatedImportRecord,
+  ValidatedMutationInput,
+} from './types.js'
 
 export class ExportSnapshotConflictError extends Error {
   constructor(message = '导出期间数据发生并发变更，请稍后重试') {
@@ -7,10 +14,31 @@ export class ExportSnapshotConflictError extends Error {
   }
 }
 
+export class StoreBadRequestError extends Error {
+  constructor(message = '请求参数无效') {
+    super(message)
+    this.name = 'StoreBadRequestError'
+  }
+}
+
+export class StoreUnavailableError extends Error {
+  constructor(message = '待办存储服务暂不可用') {
+    super(message)
+    this.name = 'StoreUnavailableError'
+  }
+}
+
 export interface TodoStore {
-  syncPage: (uid: string, cursor: number, limit: number) => Promise<SyncPage>
+  syncPage: (uid: string, cursor: string, limit: number) => Promise<SyncPage>
   applyMutation: (uid: string, mutation: ValidatedMutationInput, nowIso?: string) => Promise<MutationApplyResult>
   exportLiveRecords: (uid: string) => Promise<TodoRecord[]>
+  importBatch: (
+    uid: string,
+    items: ValidatedImportRecord[],
+    applyChanges: boolean,
+    nowIso?: string,
+  ) => Promise<TodoImportResult>
+  checkOrBindIssuer?: (issuerKey: string, allowSwitch: boolean) => Promise<boolean>
 }
 
 export interface StoredUser {

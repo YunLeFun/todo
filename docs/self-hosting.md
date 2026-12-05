@@ -15,8 +15,8 @@
 
 | 模式 (`AUTH_MODE`) | 适用场景 | 工作方式 |
 |---|---|---|
-| `self-hosted` | 个人或家庭自建实例 | 内置 OAuth2 S256 PKCE 授权服务（`/api/auth/oauth2/authorize|token|userinfo`）与账号中心（`/api/auth/account`）；默认仅管理员可登录（由环境变量初始化），配置 `INVITE_CODE` 后开启家庭邀请码新用户注册（受 `MAX_USERS` 上限保护）。清空 `INVITE_CODE` 会关闭新成员注册，已注册成员仍保留登录能力（如需停用成员可设置 `users.disabled_at`）。 |
-| `external` | 接入官方云乐坊账号或第三方 OIDC Provider，以及在 `api.yunle.fun` 复用核心路由 | 通过 JWKS 验证外部 Bearer JWT（默认对齐 `https://auth.yunle.fun/api/auth` 的 `EdDSA` `at+jwt`、`azp === client_id`、5 分钟有效期、`EXTERNAL_ALLOWED_CLIENT_IDS` 白名单、账号状态校验以及 fail-closed 的 `ALLOWED_SUBJECTS` 准入控制；`AUTH_ORIGIN` 默认随 `EXTERNAL_AUTH_ISSUER` 推导）。业务方亦可直接引用 `createTodoRoutes()` 并传入自有的 `AuthVerifier` 与数据库 `TodoStore`（如 PostgreSQL）。 |
+| `self-hosted` | 个人或家庭自建实例 | 内置 OAuth2 S256 PKCE 授权服务（`/api/auth/oauth2/authorize|token|userinfo`）与账号中心（`/api/auth/account`）；默认仅管理员可登录（由环境变量初始化），配置 `INVITE_CODE` 后开启家庭邀请码新用户注册（受 `MAX_USERS` 上限保护）。清空 `INVITE_CODE` 会关闭新成员注册，已注册成员仍保留登录能力（如需停用成员可设置 `users.disabled_at`）。使用内置 SQLite / D1 存储。 |
+| `external` | 官方 `todo-api.yunle.fun` 或第三方 OIDC Provider 独立部署 | 通过 JWKS 验证外部 Bearer JWT（默认对齐 `https://auth.yunle.fun/api/auth` 的 `EdDSA` `at+jwt`、`azp === client_id`、5 分钟有效期、`EXTERNAL_ALLOWED_CLIENT_IDS` 白名单、账号状态校验以及 fail-closed 的 `ALLOWED_SUBJECTS` 准入控制；`AUTH_ORIGIN` 默认随 `EXTERNAL_AUTH_ISSUER` 推导）。支持配置 `DATABASE_URL` / `TODO_SYNC_DATABASE_URL` 直连现网 PostgreSQL（调用 `todo_sync.*` 存储过程与 RLS，包含 `/v1/todos/import/preview` 与 `/v1/todos/import/apply`），亦可注入自定义 `TodoStore`。 |
 
 ---
 
@@ -162,3 +162,16 @@ pnpm ios:build
 ```
 
 主应用、Widget 扩展与 Share 扩展会自动共用覆写后的 URL Scheme 与端点配置。
+
+---
+
+## 官方生产部署（`todo-api.yunle.fun` / Hono + PostgreSQL）
+
+官方线上仍保持分离域名架构（EdgeOne 静态前端 `todo.yunle.fun` + CloudBase 容器后端 `todo-api.yunle.fun`），并由 `apps/server` 构建轻量独立容器直接对接现有 PostgreSQL `todo_sync.*`：
+
+```bash
+pnpm server:artifact:cloudbase
+# 产物输出到 apps/server/.cloudbase-artifact/（含 dist/、精简 package.json、package-lock.json 与 Node 24 Dockerfile）
+```
+
+环境变量兼容现有官方变量名（`TODO_SYNC_DATABASE_URL`、`TODO_SYNC_DATABASE_CA`、`TODO_SYNC_BIND`、`TODO_SYNC_CORS_ORIGINS`、`TODO_SYNC_ALLOWED_UIDS`、`TODO_AUTH_ISSUER`、`TODO_AUTH_STATUS_URL`、`TODO_AUTH_STATUS_SECRET`）与统一别名（`DATABASE_URL`、`EXTERNAL_AUTH_ISSUER`、`ALLOWED_SUBJECTS` 等），无需迁移数据库表结构与历史数据。

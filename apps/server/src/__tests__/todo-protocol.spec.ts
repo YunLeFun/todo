@@ -477,7 +477,23 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       expect(renamedJson.record.value.title).toBe('工作列表 (新名字)')
       expect(renamedJson.record.value.group).toEqual({ id: maxGroupId, name: maxGroupName })
 
-      // 3. Reusing the same mutationId with explicit `group: null` (`clear` vs `preserve`) must trigger 409 mutation_reused
+      // 3. Explicit `group: null` is rejected with 400 (matching PG), and reusing the same mutationId with `removeGroup: true` triggers 409 mutation_reused.
+      const nullGroupRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer u-grp:todo-web',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mutationId: '44444444-4444-4444-8444-444444444499',
+          id: listId,
+          kind: 'list',
+          version: 1,
+          value: { title: '工作列表 (新名字)', group: null },
+        }),
+      })
+      expect(nullGroupRes.status).toBe(400)
+
       const reusedClearRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
@@ -489,7 +505,8 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
           id: listId,
           kind: 'list',
           version: 1,
-          value: { title: '工作列表 (新名字)', group: null },
+          removeGroup: true,
+          value: { title: '工作列表 (新名字)' },
         }),
       })
       expect(reusedClearRes.status).toBe(409)
@@ -559,6 +576,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
         exportLiveRecords: async () => {
           throw new ExportSnapshotConflictError()
         },
+        importBatch: async () => ({ items: [] }),
       },
       authVerifier: {
         async verifyAccessToken() {
@@ -576,5 +594,283 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
     expect(res.status).toBe(503)
     expect(res.headers.get('Retry-After')).toBe('1')
     expect(await res.json()).toMatchObject({ error: 'export_conflict' })
+  })
+
+  it('supports /v1/todos/import/preview and /v1/todos/import/apply with ready, created, existing, conflict, deleted, and missing_list parity', async () => {
+    const { app, cleanup } = makeTestApp(driver)
+    try {
+      const listId = '55555555-5555-4555-8555-555555555501'
+      const taskId = '55555555-5555-4555-8555-555555555502'
+      const orphanedTaskId = '55555555-5555-4555-8555-555555555503'
+      const deletedTaskId = '55555555-5555-4555-8555-555555555504'
+      const missingListId = '55555555-5555-4555-8555-555555555599'
+
+      const mList = '66666666-6666-4666-8666-666666666601'
+      const mTask = '66666666-6666-4666-8666-666666666602'
+      const mOrphan = '66666666-6666-4666-8666-666666666603'
+      const mDelCreate = '66666666-6666-4666-8666-666666666604'
+      const mDelTomb = '66666666-6666-4666-8666-666666666605'
+      const mDelImport = '66666666-6666-4666-8666-666666666606'
+
+      // Seed and tombstone one task beforehand.
+      expect((await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: mDelCreate,
+          id: deletedTaskId,
+          kind: 'task',
+          version: 0,
+          value: { title: 'Will delete', status: 'notStarted' },
+        }),
+      })).status).toBe(200)
+      expect((await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: mDelTomb,
+          id: deletedTaskId,
+          kind: 'task',
+          version: 1,
+          value: null,
+        }),
+      })).status).toBe(200)
+
+      const listMutation = {
+        mutationId: mList,
+        id: listId,
+        kind: 'list',
+        version: 0,
+        value: {
+          title: 'Imported Work',
+          group: { id: 'grp-work', name: 'Work Group' },
+        },
+      }
+      const taskMutation = {
+        mutationId: mTask,
+        id: taskId,
+        kind: 'task',
+        version: 0,
+        value: {
+          title: 'Imported Task',
+          status: 'notStarted',
+          listId: listId.toUpperCase(),
+        },
+      }
+      const orphanMutation = {
+        mutationId: mOrphan,
+        id: orphanedTaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: 'Orphan Task', status: 'notStarted', listId: missingListId },
+      }
+      const deletedRetryMutation = {
+        mutationId: mDelImport,
+        id: deletedTaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: 'Will delete', status: 'notStarted' },
+      }
+
+      // 1. Preview returns lists-first status (ready for list + child task in same batch, missing_list for orphan, deleted for tombstoned).
+      const previewRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            taskMutation,
+            listMutation,
+            orphanMutation,
+            deletedRetryMutation,
+          ],
+        }),
+      })
+      expect(previewRes.status).toBe(200)
+      expect(previewRes.headers.get('Yunle-Todo-Subject')).toBe('u-imp')
+      expect(await previewRes.json()).toEqual({
+        items: [
+          { id: listId, status: 'ready' },
+          { id: taskId, status: 'ready' },
+          { id: orphanedTaskId, status: 'missing_list' },
+          { id: deletedTaskId, status: 'deleted' },
+        ],
+      })
+
+      // Preview must not write records.
+      const exportBeforeApply = await (await app.request('/v1/todos/export', {
+        headers: { Authorization: 'Bearer u-imp:todo-web' },
+      })).json() as { records: unknown[] }
+      expect(exportBeforeApply.records).toEqual([])
+
+      // 2. Apply inserts ready items and returns 'created', leaving orphan & deleted untouched.
+      const applyRes = await app.request('/v1/todos/import/apply', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            taskMutation,
+            listMutation,
+            orphanMutation,
+            deletedRetryMutation,
+          ],
+        }),
+      })
+      expect(applyRes.status).toBe(200)
+      expect(await applyRes.json()).toEqual({
+        items: [
+          { id: listId, status: 'created' },
+          { id: taskId, status: 'created' },
+          { id: orphanedTaskId, status: 'missing_list' },
+          { id: deletedTaskId, status: 'deleted' },
+        ],
+      })
+
+      // 3. Re-running import recognizes identical values as 'existing' and changed values as 'conflict'.
+      const rerunRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            listMutation,
+            {
+              ...taskMutation,
+              value: { title: 'Changed Title', status: 'completed', listId },
+            },
+          ],
+        }),
+      })
+      expect(rerunRes.status).toBe(200)
+      expect(await rerunRes.json()).toEqual({
+        items: [
+          { id: listId, status: 'existing' },
+          { id: taskId, status: 'conflict' },
+        ],
+      })
+
+      // 4. Rejects duplicate record IDs (400), extra list keys (400), invalid list group (400), and >60kB record (413).
+      const dupRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            listMutation,
+            { ...listMutation, mutationId: '66666666-6666-4666-8666-666666666699' },
+          ],
+        }),
+      })
+      expect(dupRes.status).toBe(400)
+
+      const extraListKeyRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            {
+              ...listMutation,
+              value: { title: 'x', extraKey: 'forbidden' },
+            },
+          ],
+        }),
+      })
+      expect(extraListKeyRes.status).toBe(400)
+
+      const oversizeRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            {
+              mutationId: '66666666-6666-4666-8666-666666666688',
+              id: '55555555-5555-4555-8555-555555555588',
+              kind: 'task',
+              version: 0,
+              value: {
+                title: 'Big',
+                status: 'notStarted',
+                body: {
+                  content: 'a'.repeat(61_000),
+                  contentType: 'text',
+                },
+              },
+            },
+          ],
+        }),
+      })
+      expect(oversizeRes.status).toBe(413)
+
+      // 5. Importing an ungrouped list as todo-web produces the same idempotency receipt as normal /mutations create replay.
+      const replayListId = '55555555-5555-4555-8555-555555555577'
+      const replayMutId = '66666666-6666-4666-8666-666666666677'
+      const webListMut = {
+        mutationId: replayMutId,
+        id: replayListId,
+        kind: 'list',
+        version: 0,
+        value: { title: 'Web Imported' },
+      }
+      expect((await app.request('/v1/todos/import/apply', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [webListMut],
+        }),
+      })).status).toBe(200)
+
+      const replayMutRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify(webListMut),
+      })
+      expect(replayMutRes.status).toBe(200)
+
+      // 6. Enforces int32 version bound (400) while supporting full signed int64 sync cursors (200),
+      //    and rejects tasks whose compact JSON <=60kB expands past PG 65536-byte jsonb::text limit (413).
+      const overInt32Ver = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: '66666666-6666-4666-8666-666666666678',
+          id: '55555555-5555-4555-8555-555555555578',
+          kind: 'list',
+          version: 2_147_483_648,
+          value: { title: 'x' },
+        }),
+      })
+      expect(overInt32Ver.status).toBe(400)
+
+      const bigCursorRes = await app.request('/v1/todos/sync?cursor=9223372036854775807&limit=1', {
+        headers: { Authorization: 'Bearer u-imp:todo-web' },
+      })
+      expect(bigCursorRes.status).toBe(200)
+
+      const largeChecklist = Array.from({ length: 1205 }, (_, i) => ({
+        id: `c-${i}`,
+        displayName: `Item ${i}`,
+        isChecked: false,
+      }))
+      const pgSpacedOverflowRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            {
+              mutationId: '66666666-6666-4666-8666-666666666679',
+              id: '55555555-5555-4555-8555-555555555579',
+              kind: 'task',
+              version: 0,
+              value: {
+                title: '1205 checklist items',
+                status: 'notStarted',
+                checklistItems: largeChecklist,
+              },
+            },
+          ],
+        }),
+      })
+      expect(pgSpacedOverflowRes.status).toBe(413)
+    }
+    finally {
+      cleanup()
+    }
   })
 })

@@ -1,8 +1,21 @@
-import type { TodoListGroupRef, TodoListValue, TodoRecordKind, TodoTaskValue, ValidatedMutationInput } from './types.js'
+import type {
+  TodoListGroupRef,
+  TodoListValue,
+  TodoRecordKind,
+  TodoTaskValue,
+  ValidatedImportRecord,
+  ValidatedMutationInput,
+} from './types.js'
 import { sha256Hex } from '../crypto.js'
 
 export const MAX_VALUE_JSON_BYTES = 65_536
 export const MAX_MUTATION_BODY_BYTES = 128 * 1024
+export const MAX_IMPORT_RECORDS = 50
+export const MAX_IMPORT_RECORD_BYTES = 60_000
+export const MAX_IMPORT_BATCH_BYTES = 90_000
+export const MAX_IMPORT_BODY_BYTES = 128 * 1024
+export const MAX_INT32_VERSION = 2_147_483_647
+export const MAX_INT64_CURSOR = 9_223_372_036_854_775_807n
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const VALID_STATUSES = new Set([
@@ -52,20 +65,99 @@ export function canonicalJsonStringify(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalJsonStringify(v)}`).join(',')}}`
 }
 
-function validateGroupRef(raw: unknown): TodoListGroupRef {
+function comparePgJsonbKey(a: string, b: string): number {
+  const lenA = textEncoder.encode(a).byteLength
+  const lenB = textEncoder.encode(b).byteLength
+  if (lenA !== lenB)
+    return lenA - lenB
+  return a < b
+    ? -1
+    : a > b
+      ? 1
+      : 0
+}
+
+/**
+ * Estimate PostgreSQL `jsonb::text` UTF-8 byte length (spaced colons/commas and PG key ordering).
+ */
+export function measurePgJsonbTextBytes(value: unknown): number {
+  if (value === undefined || value === null || typeof value === 'boolean' || typeof value === 'number' || typeof value === 'string')
+    return textEncoder.encode(JSON.stringify(value ?? null)).byteLength
+  if (Array.isArray(value)) {
+    if (!value.length)
+      return 2
+    let total = 2 + (value.length - 1) * 2
+    for (const item of value)
+      total += measurePgJsonbTextBytes(item)
+    return total
+  }
+  const entries = Object.entries(value as Record<string, unknown>)
+    .filter(([, v]) => v !== undefined)
+    .sort(([a], [b]) => comparePgJsonbKey(a, b))
+  if (!entries.length)
+    return 2
+  let total = 2 + (entries.length - 1) * 2
+  for (const [k, v] of entries) {
+    total += textEncoder.encode(JSON.stringify(k)).byteLength + 2 + measurePgJsonbTextBytes(v)
+  }
+  return total
+}
+
+function validateListGroup(raw: unknown): TodoListGroupRef {
   if (!isPlainObject(raw))
     throw new MutationValidationError(400, 'invalid_group', '清单分组字段必须是对象')
-  const rawId = typeof raw.id === 'string'
-    ? raw.id.trim()
-    : ''
-  const rawName = typeof raw.name === 'string'
-    ? raw.name.trim()
-    : ''
-  if (!rawId || codePointLength(rawId) > 128)
+  const keys = Object.keys(raw)
+  if (keys.length !== 2 || !keys.includes('id') || !keys.includes('name'))
+    throw new MutationValidationError(400, 'invalid_group', '清单分组仅允许包含 id 与 name 字段')
+  if (typeof raw.id !== 'string' || typeof raw.name !== 'string')
+    throw new MutationValidationError(400, 'invalid_group', '清单分组 id 与 name 必须是字符串')
+  if (!raw.id.trim() || codePointLength(raw.id) > 128)
     throw new MutationValidationError(400, 'invalid_group', '清单分组 ID 长度必须在 1-128 个字符之间')
-  if (!rawName || codePointLength(rawName) > 512)
+  if (!raw.name.trim() || codePointLength(raw.name) > 512)
     throw new MutationValidationError(400, 'invalid_group', '清单分组名称长度必须在 1-512 个字符之间')
-  return { id: rawId, name: rawName }
+  return { id: raw.id, name: raw.name }
+}
+
+function validateListKeysAndGroup(rawValue: Record<string, unknown>): TodoListValue {
+  for (const key of Object.keys(rawValue)) {
+    if (key !== 'title' && key !== 'group')
+      throw new MutationValidationError(400, 'invalid_list', '清单记录仅允许包含 title 与 group 字段')
+  }
+  const normalized: TodoListValue = {
+    title: rawValue.title as string,
+  }
+  if ('group' in rawValue)
+    normalized.group = validateListGroup(rawValue.group)
+  return normalized
+}
+
+async function computeMutationRequestHash(input: {
+  id: string
+  kind: TodoRecordKind
+  version: number
+  value: TodoListValue | TodoTaskValue | null
+  isWebClient: boolean
+  removeGroup: boolean
+  hasExplicitGroup: boolean
+}): Promise<string> {
+  const effectiveRemoveGroupMarker = input.kind === 'list' && input.removeGroup
+  const groupIntent = input.kind !== 'list' || input.value === null
+    ? 'none'
+    : !input.isWebClient
+        ? 'native'
+        : input.removeGroup
+          ? 'remove'
+          : !input.hasExplicitGroup
+              ? 'preserve'
+              : 'set'
+  return sha256Hex(canonicalJsonStringify({
+    id: input.id,
+    kind: input.kind,
+    version: input.version,
+    value: input.value,
+    removeGroup: effectiveRemoveGroupMarker,
+    groupIntent,
+  }))
 }
 
 function normalizeAndValidateValue(
@@ -75,8 +167,8 @@ function normalizeAndValidateValue(
   if (!isPlainObject(rawValue))
     throw new MutationValidationError(400, 'invalid_value', '待办内容必须是 JSON 对象或 null')
 
-  const byteLen = textEncoder.encode(JSON.stringify(rawValue)).byteLength
-  if (byteLen > MAX_VALUE_JSON_BYTES)
+  const compactBytes = textEncoder.encode(JSON.stringify(rawValue)).byteLength
+  if (compactBytes > MAX_VALUE_JSON_BYTES || measurePgJsonbTextBytes(rawValue) > MAX_VALUE_JSON_BYTES)
     throw new MutationValidationError(413, 'payload_too_large', '待办 JSON 负载超出 64 KiB 上限')
 
   const rawTitle = rawValue.title
@@ -84,21 +176,10 @@ function normalizeAndValidateValue(
     throw new MutationValidationError(400, 'invalid_title', '标题不能为空且不超过 512 个字符')
 
   if (kind === 'list') {
-    if ('listId' in rawValue && rawValue.listId !== undefined)
-      throw new MutationValidationError(400, 'invalid_list', '清单记录不允许包含 listId')
-    const normalized: TodoListValue = {
-      ...rawValue,
-      title: rawTitle.trim(),
+    return {
+      value: validateListKeysAndGroup(rawValue),
+      listId: null,
     }
-    if ('group' in rawValue) {
-      if (rawValue.group === undefined || rawValue.group === null) {
-        delete normalized.group
-      }
-      else {
-        normalized.group = validateGroupRef(rawValue.group)
-      }
-    }
-    return { value: normalized, listId: null }
   }
 
   // Task validation
@@ -107,8 +188,8 @@ function normalizeAndValidateValue(
     throw new MutationValidationError(400, 'invalid_status', '任务状态值无效')
 
   const normalized: TodoTaskValue = {
-    ...rawValue,
-    title: rawTitle.trim(),
+    ...(rawValue as TodoTaskValue),
+    title: rawTitle,
     status: status as TodoTaskValue['status'],
   }
 
@@ -150,8 +231,8 @@ export async function validateMutationRequest(
     throw new MutationValidationError(400, 'invalid_kind', 'kind 必须是 list 或 task')
 
   const version = rawBody.version
-  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0)
-    throw new MutationValidationError(400, 'invalid_version', 'version 必须是非负整数')
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 0 || version > MAX_INT32_VERSION)
+    throw new MutationValidationError(400, 'invalid_version', 'version 必须是 32 位非负整数')
 
   const removeGroup = rawBody.removeGroup === true
   const rawValue = rawBody.value
@@ -175,55 +256,181 @@ export async function validateMutationRequest(
     && !hasExplicitGroup,
   )
 
-  // Compute canonical request hash from the incoming semantic intent BEFORE merging any stored group.
-  const effectiveRemoveGroupMarker = kind === 'list' && removeGroup
-  const groupIntent = kind !== 'list' || value === null
-    ? 'none'
-    : !options.isWebClient
-        ? 'native'
-        : removeGroup
-          ? 'remove'
-          : !hasExplicitGroup
-              ? 'preserve'
-              : (rawValue as Record<string, unknown>).group === null
-                  ? 'clear_null'
-                  : 'set'
-  const requestHash = await sha256Hex(canonicalJsonStringify({
-    id: rawId.toLowerCase(),
+  const normalizedId = rawId.toLowerCase()
+  const requestHash = await computeMutationRequestHash({
+    id: normalizedId,
     kind,
     version,
     value,
-    removeGroup: effectiveRemoveGroupMarker,
-    groupIntent,
-  }))
+    isWebClient: options.isWebClient,
+    removeGroup,
+    hasExplicitGroup,
+  })
+
+  const webListGroupMode: 'preserve' | 'remove' | undefined = (
+    options.isWebClient
+    && kind === 'list'
+    && version > 0
+    && rawValue !== null
+    && isPlainObject(rawValue)
+    && !('group' in rawValue)
+  )
+    ? (removeGroup
+        ? 'remove'
+        : 'preserve')
+    : undefined
 
   return {
     mutationId: rawMutationId.toLowerCase(),
-    id: rawId.toLowerCase(),
+    id: normalizedId,
     kind,
     version,
     value,
     removeGroup,
+    ...(webListGroupMode
+      ? { webListGroupMode }
+      : {}),
     listId,
     requestHash,
     preserveGroupWhenOmitted,
   }
 }
 
-export function validateSyncQuery(cursorParam?: string, limitParam?: string): { cursor: number, limit: number } {
+/**
+ * Parse and validate a `/v1/todos/import/preview` or `/v1/todos/import/apply` payload.
+ */
+export async function validateImportRequest(
+  rawBody: unknown,
+  options: { isWebClient?: boolean } = {},
+): Promise<ValidatedImportRecord[]> {
+  if (!isPlainObject(rawBody))
+    throw new MutationValidationError(400, 'invalid_import', '请求体必须是 JSON 对象')
+
+  const mutations = rawBody.mutations
+  if (!Array.isArray(mutations) || !mutations.length || mutations.length > MAX_IMPORT_RECORDS)
+    throw new MutationValidationError(400, 'invalid_import', `导入批次数必须在 1 到 ${MAX_IMPORT_RECORDS} 之间`)
+
+  const recordIds = new Set<string>()
+  const mutationIds = new Set<string>()
+  const wireRecords: Array<{ id: string, mutationId: string, kind: TodoRecordKind, value: TodoListValue | TodoTaskValue }> = []
+  const validated: ValidatedImportRecord[] = []
+  const isWebClient = options.isWebClient === true
+
+  for (const item of mutations) {
+    if (!isPlainObject(item))
+      throw new MutationValidationError(400, 'invalid_import', '导入项必须是 JSON 对象')
+
+    const rawMutationId = typeof item.mutationId === 'string'
+      ? item.mutationId.trim()
+      : ''
+    const rawId = typeof item.id === 'string'
+      ? item.id.trim()
+      : ''
+    const kind = item.kind
+    const version = item.version
+    const rawValue = item.value
+
+    if (
+      !UUID_RE.test(rawMutationId)
+      || !UUID_RE.test(rawId)
+      || (kind !== 'list' && kind !== 'task')
+      || version !== 0
+      || !isPlainObject(rawValue)
+    ) {
+      throw new MutationValidationError(400, 'invalid_import', '导入记录仅支持 version=0 的有效新增记录')
+    }
+
+    const rawTitle = rawValue.title
+    if (typeof rawTitle !== 'string' || !rawTitle.trim() || codePointLength(rawTitle.trim()) > 512)
+      throw new MutationValidationError(400, 'invalid_import', '导入标题不能为空且不超过 512 个字符')
+
+    let normalizedValue: TodoListValue | TodoTaskValue
+    let listId: string | null = null
+    if (kind === 'list') {
+      normalizedValue = validateListKeysAndGroup(rawValue)
+    }
+    else {
+      if (typeof rawValue.status !== 'string' || !VALID_STATUSES.has(rawValue.status))
+        throw new MutationValidationError(400, 'invalid_import', '导入任务状态值无效')
+      if (rawValue.listId != null && (typeof rawValue.listId !== 'string' || !UUID_RE.test(rawValue.listId)))
+        throw new MutationValidationError(400, 'invalid_import', '导入任务的 listId 必须是有效 UUID')
+      listId = typeof rawValue.listId === 'string'
+        ? rawValue.listId.toLowerCase()
+        : null
+      normalizedValue = (
+        listId !== null
+          ? { ...rawValue, listId }
+          : { ...rawValue }
+      ) as TodoTaskValue
+    }
+
+    const recordId = rawId.toLowerCase()
+    const requestId = rawMutationId.toLowerCase()
+    if (recordIds.has(recordId) || mutationIds.has(requestId))
+      throw new MutationValidationError(400, 'duplicate_import_id', '导入批次包含重复的 id 或 mutationId')
+    recordIds.add(recordId)
+    mutationIds.add(requestId)
+
+    if (
+      textEncoder.encode(JSON.stringify(normalizedValue)).byteLength > MAX_IMPORT_RECORD_BYTES
+      || measurePgJsonbTextBytes(normalizedValue) > MAX_VALUE_JSON_BYTES
+    ) {
+      throw new MutationValidationError(413, 'payload_too_large', '单条导入记录超出字节上限')
+    }
+
+    const requestHash = await computeMutationRequestHash({
+      id: recordId,
+      kind,
+      version: 0,
+      value: normalizedValue,
+      isWebClient,
+      removeGroup: false,
+      hasExplicitGroup: kind === 'list' && 'group' in rawValue,
+    })
+
+    wireRecords.push({
+      id: recordId,
+      mutationId: requestId,
+      kind,
+      value: normalizedValue,
+    })
+    validated.push({
+      id: recordId,
+      mutationId: requestId,
+      kind,
+      value: normalizedValue,
+      listId,
+      requestHash,
+    })
+  }
+
+  if (textEncoder.encode(JSON.stringify(wireRecords)).byteLength > MAX_IMPORT_BATCH_BYTES)
+    throw new MutationValidationError(413, 'payload_too_large', '导入批次总大小超出 90,000 字节上限')
+
+  return validated
+}
+
+export function validateSyncQuery(cursorParam?: string, limitParam?: string): { cursor: string, limit: number } {
   const rawCursor = (cursorParam ?? '0').trim()
   if (!/^\d{1,19}$/.test(rawCursor))
     throw new MutationValidationError(400, 'invalid_cursor', 'cursor 必须是非负整数字符串')
-  const cursor = Number(rawCursor)
-  if (!Number.isSafeInteger(cursor) || cursor < 0)
-    throw new MutationValidationError(400, 'invalid_cursor', 'cursor 超出安全整数范围')
+  const cursorBigInt = BigInt(rawCursor)
+  if (cursorBigInt < 0n || cursorBigInt > MAX_INT64_CURSOR)
+    throw new MutationValidationError(400, 'invalid_cursor', 'cursor 超出 64 位有符号整数范围')
 
-  if (limitParam === undefined || limitParam.trim() === '')
-    return { cursor, limit: 50 }
+  if (limitParam === undefined || limitParam.trim() === '') {
+    return {
+      cursor: cursorBigInt.toString(),
+      limit: 50,
+    }
+  }
   if (!/^\d{1,4}$/.test(limitParam.trim()))
     throw new MutationValidationError(400, 'invalid_limit', 'limit 必须是 1 到 100 之间的整数')
   const limit = Number.parseInt(limitParam.trim(), 10)
   if (limit < 1 || limit > 100)
     throw new MutationValidationError(400, 'invalid_limit', 'limit 必须在 1 到 100 之间')
-  return { cursor, limit }
+  return {
+    cursor: cursorBigInt.toString(),
+    limit,
+  }
 }

@@ -3,6 +3,7 @@ dist
 apps/web/dist
 apps/server/dist
 apps/server/.wrangler
+apps/server/.cloudbase-artifact
 .DS_Store
 *.local
 .env
