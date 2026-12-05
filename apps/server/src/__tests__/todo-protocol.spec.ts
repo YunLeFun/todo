@@ -1013,6 +1013,17 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       ) as { openapi: string, paths: Record<string, unknown> }
       expect(staticSpec.openapi).toBe('3.1.0')
       expect(Object.keys(liveSpec.paths).sort()).toEqual(Object.keys(staticSpec.paths).sort())
+
+      const docsRes = await app.request('/docs')
+      expect(docsRes.status).toBe(200)
+      expect(docsRes.headers.get('Content-Type')).toContain('text/html')
+      const docsHtml = await docsRes.text()
+      expect(docsHtml).toContain('data-url="/openapi.json"')
+      expect(docsHtml).toContain('@scalar/api-reference')
+
+      const docsSlashRes = await app.request('/docs/')
+      expect(docsSlashRes.status).toBe(301)
+      expect(docsSlashRes.headers.get('Location')).toBe('/docs')
     }
     finally {
       cleanup()

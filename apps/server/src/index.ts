@@ -10,7 +10,7 @@ export { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 export { createSelfHostedAuthVerifier, type SelfHostedAuthVerifierOptions } from './auth/self-hosted-verifier.js'
 export { type AuthPrincipal, AuthVerificationError, type AuthVerifier } from './auth/types.js'
 export { type AuthMode, DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS, type OAuthClientRegistration, resolveServerConfig, type ServerConfig } from './config.js'
-export { buildOpenApiSpec, type BuildOpenApiSpecOptions } from './openapi.js'
+export { buildOpenApiSpec, type BuildOpenApiSpecOptions, renderScalarDocsHtml, type RenderScalarDocsHtmlOptions } from './openapi.js'
 export { createD1Store, type D1DatabaseLike, type D1PreparedStatementLike } from './storage/d1-store.js'
 export { createTodoRoutes, type CreateTodoRoutesOptions } from './todo/routes.js'
 export {

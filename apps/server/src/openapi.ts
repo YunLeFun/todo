@@ -122,6 +122,23 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/docs': {
+        get: {
+          tags: ['System'],
+          summary: '交互式 API 文档（Scalar API Reference）',
+          operationId: 'getInteractiveDocs',
+          responses: {
+            200: {
+              description: '基于 /openapi.json 渲染的交互式 HTML 文档页',
+              content: {
+                'text/html': {
+                  schema: { type: 'string' },
+                },
+              },
+            },
+          },
+        },
+      },
       '/v1/todos/sync': {
         get: {
           tags: ['Sync'],
@@ -638,4 +655,38 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       },
     },
   }
+}
+
+export interface RenderScalarDocsHtmlOptions {
+  specPath?: string
+  title?: string
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll('&', '&amp;')
+    .replaceAll('"', '&quot;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+}
+
+/**
+ * Render a standalone interactive Scalar API Reference page backed by `/openapi.json`.
+ */
+export function renderScalarDocsHtml(options: RenderScalarDocsHtmlOptions = {}): string {
+  const specPath = escapeHtmlAttr(options.specPath?.trim() || '/openapi.json')
+  const title = escapeHtmlAttr(options.title?.trim() || '云乐坊待办同步 API 文档')
+  return `<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>${title}</title>
+  </head>
+  <body>
+    <script id="api-reference" data-url="${specPath}"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  </body>
+</html>
+`
 }

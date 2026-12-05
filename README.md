@@ -63,7 +63,7 @@ pnpm ios:build              # iOS Simulator 构建
 
 ## 文档索引
 
-- [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 规范 (openapi.json)](docs/openapi.json)
+- [API 协议与 OpenAPI 接入指南](docs/api.md) · [在线交互文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs) · [OpenAPI 3.1 规范 (openapi.json)](docs/openapi.json)
 - [自建部署指南（Docker / Cloudflare Workers + D1 / 三端覆写 / 官方生产配置）](docs/self-hosting.md)
 
 ## 微软 To Do 一键授权导入配置（Web）

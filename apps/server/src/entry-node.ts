@@ -148,6 +148,9 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
         || reqPath.startsWith('/v1/')
         || reqPath === '/health'
         || reqPath === '/healthz'
+        || reqPath === '/openapi.json'
+        || reqPath === '/docs'
+        || reqPath === '/docs/'
         || reqPath === '/runtime-config.json'
       ) {
         return next()

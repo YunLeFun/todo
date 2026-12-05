@@ -182,7 +182,7 @@ pnpm server:artifact:cloudbase
 
 该产物默认设置 `PORT=9000`、`AUTH_MODE=external`、`REQUIRE_DATABASE_URL=true`、`EXPECTED_AUTH_ISSUER=https://auth.yunle.fun/api/auth`，兼容现有官方变量名（`TODO_SYNC_DATABASE_URL`、`TODO_SYNC_DATABASE_CA`、`TODO_SYNC_BIND`、`TODO_SYNC_CORS_ORIGINS`、`TODO_SYNC_ALLOWED_UIDS`、`AUTH_ISSUER` / `TODO_AUTH_ISSUER`、`AUTH_STATUS_URL` / `TODO_AUTH_STATUS_URL`、`AUTH_STATUS_SECRET` / `TODO_AUTH_STATUS_SECRET`）与统一别名（`DATABASE_URL`、`EXTERNAL_AUTH_ISSUER`、`ALLOWED_SUBJECTS` 等）。
 
-若部署全新的 PostgreSQL 数据库实例，请先按顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/openapi.json`）。
+若部署全新的 PostgreSQL 数据库实例，请先按顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/docs` 交互文档与 `/openapi.json`）。
 
 切换验收清单：
 1. 首次启动前核对目标 `yunlefun_todos` 库的 `todo_sync_api` 权限及预绑定的 `!issuer-binding!` 标记为 `external:https://auth.yunle.fun/api/auth`（镜像内置 `EXPECTED_AUTH_ISSUER` 会在首启时强制校验）。

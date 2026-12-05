@@ -1,8 +1,12 @@
 # 云待办同步 API 协议与接入指南
 
+> 在线交互文档：**`https://todo-api.yunle.fun/docs`**（自建实例：`<PUBLIC_ORIGIN>/docs`）
+>
 > 机器可读规范：**OpenAPI 3.1.0**（仓库静态文件：[openapi.json](./openapi.json) · 线上实时地址：`https://todo-api.yunle.fun/openapi.json` · 自建实例：`<PUBLIC_ORIGIN>/openapi.json`）
 
-## 1. 使用开源工具自动生成文档与 SDK
+## 1. 交互式文档与开源工具生态
+
+服务端在 `GET /docs` 内置了基于 Scalar 的交互式 API 参考页（读取同源 `/openapi.json`），可直接在线浏览、查看 Schema 或调试。
 
 `apps/server` 内置 OpenAPI 3.1 规范生成器（[openapi.ts](../apps/server/src/openapi.ts)），运行时暴露 `/openapi.json`，也可在本地通过以下命令重新生成仓库静态规范：
 

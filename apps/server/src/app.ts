@@ -9,7 +9,7 @@ import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './au
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
-import { buildOpenApiSpec } from './openapi.js'
+import { buildOpenApiSpec, renderScalarDocsHtml } from './openapi.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
@@ -62,6 +62,34 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       authOrigin: config.authOrigin,
     }))
   })
+
+  const uniqueDocsOrigins = [
+    ...new Set([
+      config.todoResource,
+      config.publicOrigin,
+      config.authOrigin,
+    ].filter(Boolean)),
+  ].join(' ')
+  const docsCsp = [
+    'default-src \'self\'',
+    'script-src \'self\' https://cdn.jsdelivr.net \'unsafe-inline\'',
+    'style-src \'self\' https://cdn.jsdelivr.net \'unsafe-inline\'',
+    'font-src \'self\' https://cdn.jsdelivr.net https://fonts.scalar.com data:',
+    'img-src \'self\' https: data:',
+    `connect-src 'self' ${uniqueDocsOrigins}`.trim(),
+    'frame-ancestors \'none\'',
+    'base-uri \'self\'',
+  ].join('; ')
+
+  app.get('/docs', (c) => {
+    c.header('Cache-Control', 'public, max-age=300')
+    c.header('X-Content-Type-Options', 'nosniff')
+    c.header('X-Frame-Options', 'DENY')
+    c.header('Referrer-Policy', 'no-referrer')
+    c.header('Content-Security-Policy', docsCsp)
+    return c.html(renderScalarDocsHtml())
+  })
+  app.get('/docs/', c => c.redirect('/docs', 301))
 
   if (options.serveRuntimeConfig) {
     app.get('/runtime-config.json', (c) => {
