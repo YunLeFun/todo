@@ -29,6 +29,7 @@ export class StoreUnavailableError extends Error {
 }
 
 export interface TodoStore {
+  readonly dialect?: 'postgres' | 'sqlite' | 'd1'
   syncPage: (uid: string, cursor: string, limit: number) => Promise<SyncPage>
   applyMutation: (uid: string, mutation: ValidatedMutationInput, nowIso?: string) => Promise<MutationApplyResult>
   exportLiveRecords: (uid: string) => Promise<TodoRecord[]>

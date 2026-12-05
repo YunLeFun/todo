@@ -1,6 +1,6 @@
 import type { JWTVerifyGetKey } from 'jose'
 import type { AuthPrincipal, AuthVerifier } from './types.js'
-import { createRemoteJWKSet, decodeProtectedHeader, errors, jwtVerify } from 'jose'
+import { createRemoteJWKSet, errors, jwtVerify } from 'jose'
 import { AuthVerificationError } from './types.js'
 
 export type AccountStatusDecision = 'allow' | 'deny' | 'unavailable'
@@ -62,13 +62,14 @@ export function createHttpAccountStatusChecker(
         body: JSON.stringify({ uid, clientId }),
       })
       if (!response.ok)
-        return 'unavailable'
+        throw new Error('Status service unavailable')
       const result = await response.json() as { uid?: unknown, clientId?: unknown, active?: unknown } | null
-      const statusClient = typeof result?.clientId === 'string'
-        ? result.clientId
-        : 'augma-todo-macos'
-      if (statusClient !== clientId || result?.uid !== uid || typeof result?.active !== 'boolean')
+      // Status services predating the iOS client only handled Augma.
+      const statusClient = result?.clientId ?? 'augma-todo-macos'
+      if (statusClient !== clientId)
         return 'unavailable'
+      if (result?.uid !== uid || typeof result.active !== 'boolean')
+        throw new Error('Invalid status response')
       return result.active
         ? 'allow'
         : 'deny'
@@ -83,29 +84,35 @@ export function createHttpAccountStatusChecker(
   }
 }
 
-const RESERVED_SUBJECTS = new Set(['local', 'guest', '__unresolved__'])
 const OFFICIAL_UID_RE = /^[\w#@~=*(){}[\]:.,<>+-]{4,64}$/
 
 function validateAudienceClaim(
-  aud: string | string[] | undefined,
+  aud: unknown,
   todoResource: string,
   allowedExtraAud: string | null,
 ): boolean {
-  const values = typeof aud === 'string'
-    ? [aud]
-    : Array.isArray(aud)
-      ? aud.filter((item): item is string => typeof item === 'string')
-      : []
-  if (!values.length || !values.includes(todoResource))
+  if (!todoResource)
     return false
+  let values: unknown[]
+  if (typeof aud === 'string') {
+    values = [aud]
+  }
+  else if (Array.isArray(aud) && aud.length > 0) {
+    values = aud
+  }
+  else {
+    return false
+  }
   for (const entry of values) {
+    if (typeof entry !== 'string')
+      return false
     if (entry === todoResource)
       continue
     if (allowedExtraAud && entry === allowedExtraAud)
       continue
     return false
   }
-  return true
+  return values.includes(todoResource)
 }
 
 /**
@@ -144,7 +151,7 @@ export function createExternalAuthVerifier(options: ExternalAuthVerifierOptions)
     : null
 
   const jwks = options.jwks ?? createRemoteJWKSet(new URL(options.jwksUrl), {
-    timeoutDuration: 5_000,
+    timeoutDuration: 2_000,
   })
 
   return {
@@ -154,25 +161,14 @@ export function createExternalAuthVerifier(options: ExternalAuthVerifierOptions)
       if (requireAccountStatusCheck && !options.checkAccountStatus)
         throw new AuthVerificationError(503, 'status_unavailable', '账号状态服务尚未配置')
 
-      let protectedTyp: string | undefined
-      try {
-        const header = decodeProtectedHeader(token)
-        protectedTyp = typeof header.typ === 'string'
-          ? header.typ
-          : undefined
-      }
-      catch {
-        throw new AuthVerificationError(401, 'invalid_token', '访问令牌格式无效')
-      }
-
-      if (expectedTyp && protectedTyp?.toLowerCase() !== expectedTyp.toLowerCase())
-        throw new AuthVerificationError(401, 'invalid_token', '访问令牌类型不受支持')
-
       let payload: Record<string, unknown>
       try {
         const verified = await jwtVerify(token, jwks, {
           issuer,
           algorithms: algs,
+          ...(expectedTyp
+            ? { typ: expectedTyp }
+            : {}),
           ...(maxTokenAgeSeconds > 0
             ? { maxTokenAge: `${maxTokenAgeSeconds}s` }
             : {}),
@@ -190,32 +186,30 @@ export function createExternalAuthVerifier(options: ExternalAuthVerifierOptions)
       }
       catch (error) {
         if (
-          error instanceof errors.JWKSNoMatchingKey
-          || error instanceof errors.JWKSInvalid
+          error instanceof errors.JWKSInvalid
           || error instanceof errors.JWKSTimeout
           || error instanceof TypeError
+          || (error instanceof errors.JOSEError && error.code === 'ERR_JOSE_GENERIC')
         ) {
           throw new AuthVerificationError(503, 'auth_unavailable', '无法验证外部认证密钥，请稍后重试')
         }
-        if (error instanceof errors.JOSEError)
-          throw new AuthVerificationError(401, 'invalid_token', '访问令牌已过期或签名无效')
-        throw new AuthVerificationError(503, 'auth_unavailable', '外部认证服务暂不可用')
+        throw new AuthVerificationError(401, 'invalid_token', '访问令牌已过期或签名无效')
       }
 
-      if (!validateAudienceClaim(payload.aud as string | string[] | undefined, options.todoResource, allowedExtraAud))
+      if (!validateAudienceClaim(payload.aud, options.todoResource, allowedExtraAud))
         throw new AuthVerificationError(401, 'invalid_token', '访问令牌受众与当前服务不匹配')
 
       const uid = typeof payload.sub === 'string'
         ? payload.sub
         : ''
-      if (!uid || RESERVED_SUBJECTS.has(uid.toLowerCase()) || !OFFICIAL_UID_RE.test(uid))
+      if (!uid || !OFFICIAL_UID_RE.test(uid))
         throw new AuthVerificationError(401, 'invalid_token', '访问令牌主体标识无效')
 
       const clientId = typeof payload.client_id === 'string'
-        ? payload.client_id.trim()
+        ? payload.client_id
         : ''
       const azp = typeof payload.azp === 'string'
-        ? payload.azp.trim()
+        ? payload.azp
         : ''
       if (requireAzpMatch) {
         if (!clientId || !azp || azp !== clientId)
@@ -224,10 +218,10 @@ export function createExternalAuthVerifier(options: ExternalAuthVerifierOptions)
       const effectiveClientId = clientId || azp || 'unknown'
 
       if (allowedClients && !allowedClients.has(effectiveClientId))
-        throw new AuthVerificationError(403, 'forbidden_client', '当前客户端未授权访问待办服务')
+        throw new AuthVerificationError(401, 'invalid_token', '当前客户端未授权访问待办服务')
 
       const scopes = typeof payload.scope === 'string'
-        ? payload.scope.split(/\s+/).filter(Boolean)
+        ? payload.scope.split(' ')
         : []
       if (!scopes.includes(requiredScope))
         throw new AuthVerificationError(403, 'insufficient_scope', `缺少所需权限范围: ${requiredScope}`)

@@ -8,6 +8,7 @@ import { cors } from 'hono/cors'
 import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './auth/external-verifier.js'
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
+import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
@@ -139,6 +140,10 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   app.route('/v1/todos', todoRoutes)
 
   app.onError((err, c) => {
+    if (err instanceof InvalidBodyEncodingError)
+      return c.json({ statusCode: 400, error: err.code, message: err.message }, 400)
+    if (err instanceof BodyTooLargeError)
+      return c.json({ statusCode: 413, error: err.code, message: err.message }, 413)
     console.error('[todo-server] unhandled error:', err instanceof Error
       ? err.message
       : String(err))

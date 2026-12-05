@@ -46,6 +46,7 @@ export interface ValidatedMutationInput {
   kind: TodoRecordKind
   version: number
   value: TodoListValue | TodoTaskValue | null
+  rawValue?: TodoListValue | TodoTaskValue | null
   removeGroup: boolean
   webListGroupMode?: 'preserve' | 'remove'
   listId: string | null
@@ -69,6 +70,7 @@ export interface ValidatedImportRecord {
   mutationId: string
   kind: TodoRecordKind
   value: TodoListValue | TodoTaskValue
+  rawValue?: TodoListValue | TodoTaskValue
   listId: string | null
   requestHash: string
 }

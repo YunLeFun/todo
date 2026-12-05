@@ -10,23 +10,53 @@ export class BodyTooLargeError extends Error {
   }
 }
 
+export class InvalidBodyEncodingError extends Error {
+  readonly status = 400 as const
+  readonly code = 'invalid_encoding'
+
+  constructor(message = '请求体压缩编码无效或不受支持') {
+    super(message)
+    this.name = 'InvalidBodyEncodingError'
+  }
+}
+
 /**
- * Read a Request body incrementally up to `maxBytes` without buffering unbounded payloads.
+ * Read a Request body incrementally up to `maxBytes` (with gzip/deflate decoding) without buffering unbounded payloads.
  */
 export async function readTextWithLimit(request: Request, maxBytes: number): Promise<string> {
-  const contentLength = request.headers.get('content-length')
-  if (contentLength) {
-    const declared = Number.parseInt(contentLength, 10)
-    if (Number.isFinite(declared) && declared > maxBytes) {
-      await request.body?.cancel()
-      throw new BodyTooLargeError()
+  const encoding = (request.headers.get('content-encoding') || '').trim().toLowerCase()
+  if (encoding && encoding !== 'identity' && encoding !== 'gzip' && encoding !== 'deflate')
+    throw new InvalidBodyEncodingError(`不支持的 Content-Encoding: ${encoding}`)
+
+  if (!encoding || encoding === 'identity') {
+    const contentLength = request.headers.get('content-length')
+    if (contentLength) {
+      const declared = Number.parseInt(contentLength, 10)
+      if (Number.isFinite(declared) && declared > maxBytes) {
+        await request.body?.cancel()
+        throw new BodyTooLargeError()
+      }
     }
   }
 
   if (!request.body)
     return ''
 
-  const reader = request.body.getReader()
+  let stream: ReadableStream<Uint8Array> = request.body
+  const compressed = encoding === 'gzip' || encoding === 'deflate'
+  if (compressed) {
+    try {
+      stream = request.body.pipeThrough(
+        new DecompressionStream(encoding) as unknown as ReadableWritablePair<Uint8Array, Uint8Array>,
+      )
+    }
+    catch {
+      await request.body.cancel().catch(() => undefined)
+      throw new InvalidBodyEncodingError()
+    }
+  }
+
+  const reader = stream.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
 
@@ -44,6 +74,13 @@ export async function readTextWithLimit(request: Request, maxBytes: number): Pro
       }
       chunks.push(value)
     }
+  }
+  catch (error) {
+    if (error instanceof BodyTooLargeError)
+      throw error
+    if (compressed)
+      throw new InvalidBodyEncodingError()
+    throw error
   }
   finally {
     reader.releaseLock()

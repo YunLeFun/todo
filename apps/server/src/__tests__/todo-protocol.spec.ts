@@ -40,7 +40,7 @@ function makeTestApp(driver: 'node-sqlite' | 'd1') {
     store,
     authVerifier: {
       async verifyAccessToken(token) {
-        const [uid, clientId = 'todo-web'] = token.split(':')
+        const [uid, clientId = 'todo-web'] = token.split('.')
         return {
           uid,
           clientId,
@@ -77,7 +77,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const okSync = await app.request('/v1/todos/sync?cursor=0&limit=1', {
         headers: {
           Origin: 'https://todo.example.com',
-          Authorization: 'Bearer user-1:todo-web',
+          Authorization: 'Bearer user-1.todo-web.token1234',
         },
       })
       expect(okSync.status).toBe(200)
@@ -115,7 +115,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const createListRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -138,7 +138,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const webPreserveRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -158,7 +158,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const retryM1 = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -179,7 +179,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const reusedM1 = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -198,7 +198,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const webRemoveGroupRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -220,7 +220,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-ios',
+          'Authorization': 'Bearer u1.todo-ios.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -238,7 +238,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const nativeClearRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-ios',
+          'Authorization': 'Bearer u1.todo-ios.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -257,7 +257,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const badListRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -276,7 +276,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const createTaskRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -298,7 +298,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const delListRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -317,7 +317,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const conflictRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -338,7 +338,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const delTaskRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u1:todo-web',
+          'Authorization': 'Bearer u1.todo-web.token123456',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -352,7 +352,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       expect(delTaskRes.status).toBe(200)
 
       const exportRes = await app.request('/v1/todos/export', {
-        headers: { Authorization: 'Bearer u1:todo-web' },
+        headers: { Authorization: 'Bearer u1.todo-web.token123456' },
       })
       expect(exportRes.status).toBe(200)
       expect(exportRes.headers.get('Content-Disposition')).toContain('yunle-todo-backup.json')
@@ -374,7 +374,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const overRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u-big:todo-web',
+          'Authorization': 'Bearer u-big.todo-web.token123',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -397,7 +397,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
         const res = await app.request('/v1/todos/mutations', {
           method: 'POST',
           headers: {
-            'Authorization': 'Bearer u-bulk:todo-web',
+            'Authorization': 'Bearer u-bulk.todo-web.token12',
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({
@@ -412,14 +412,14 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       }
 
       const page1 = await (await app.request('/v1/todos/sync?cursor=0&limit=100', {
-        headers: { Authorization: 'Bearer u-bulk:todo-web' },
+        headers: { Authorization: 'Bearer u-bulk.todo-web.token12' },
       })).json() as { records: unknown[], cursor: string, hasMore: boolean }
       expect(page1.records).toHaveLength(100)
       expect(page1.hasMore).toBe(true)
       expect(page1.cursor).toBe('100')
 
       const exportBulk = await (await app.request('/v1/todos/export', {
-        headers: { Authorization: 'Bearer u-bulk:todo-web' },
+        headers: { Authorization: 'Bearer u-bulk.todo-web.token12' },
       })).json() as { records: unknown[] }
       expect(exportBulk.records).toHaveLength(205)
     }
@@ -439,7 +439,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const createRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u-grp:todo-web',
+          'Authorization': 'Bearer u-grp.todo-web.token123',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -460,7 +460,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const renameRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u-grp:todo-web',
+          'Authorization': 'Bearer u-grp.todo-web.token123',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -481,7 +481,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const nullGroupRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u-grp:todo-web',
+          'Authorization': 'Bearer u-grp.todo-web.token123',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -497,7 +497,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const reusedClearRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u-grp:todo-web',
+          'Authorization': 'Bearer u-grp.todo-web.token123',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -516,7 +516,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const overIdRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u-grp:todo-web',
+          'Authorization': 'Bearer u-grp.todo-web.token123',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -538,7 +538,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const overNameRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
         headers: {
-          'Authorization': 'Bearer u-grp:todo-web',
+          'Authorization': 'Bearer u-grp.todo-web.token123',
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
@@ -589,7 +589,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       },
     })
     const res = await app.request('/v1/todos/export', {
-      headers: { Authorization: 'Bearer ok' },
+      headers: { Authorization: 'Bearer ok-export-token-123456' },
     })
     expect(res.status).toBe(503)
     expect(res.headers.get('Retry-After')).toBe('1')
@@ -615,7 +615,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       // Seed and tombstone one task beforehand.
       expect((await app.request('/v1/todos/mutations', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutationId: mDelCreate,
           id: deletedTaskId,
@@ -626,7 +626,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       })).status).toBe(200)
       expect((await app.request('/v1/todos/mutations', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutationId: mDelTomb,
           id: deletedTaskId,
@@ -675,7 +675,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       // 1. Preview returns lists-first status (ready for list + child task in same batch, missing_list for orphan, deleted for tombstoned).
       const previewRes = await app.request('/v1/todos/import/preview', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [
             taskMutation,
@@ -698,14 +698,14 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
 
       // Preview must not write records.
       const exportBeforeApply = await (await app.request('/v1/todos/export', {
-        headers: { Authorization: 'Bearer u-imp:todo-web' },
+        headers: { Authorization: 'Bearer u-imp.todo-web.token123' },
       })).json() as { records: unknown[] }
       expect(exportBeforeApply.records).toEqual([])
 
       // 2. Apply inserts ready items and returns 'created', leaving orphan & deleted untouched.
       const applyRes = await app.request('/v1/todos/import/apply', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [
             taskMutation,
@@ -728,7 +728,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       // 3. Re-running import recognizes identical values as 'existing' and changed values as 'conflict'.
       const rerunRes = await app.request('/v1/todos/import/preview', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [
             listMutation,
@@ -750,7 +750,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       // 4. Rejects duplicate record IDs (400), extra list keys (400), invalid list group (400), and >60kB record (413).
       const dupRes = await app.request('/v1/todos/import/preview', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [
             listMutation,
@@ -762,7 +762,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
 
       const extraListKeyRes = await app.request('/v1/todos/import/preview', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [
             {
@@ -776,7 +776,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
 
       const oversizeRes = await app.request('/v1/todos/import/preview', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [
             {
@@ -810,7 +810,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       }
       expect((await app.request('/v1/todos/import/apply', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [webListMut],
         }),
@@ -818,7 +818,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
 
       const replayMutRes = await app.request('/v1/todos/mutations', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify(webListMut),
       })
       expect(replayMutRes.status).toBe(200)
@@ -827,7 +827,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       //    and rejects tasks whose compact JSON <=60kB expands past PG 65536-byte jsonb::text limit (413).
       const overInt32Ver = await app.request('/v1/todos/mutations', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutationId: '66666666-6666-4666-8666-666666666678',
           id: '55555555-5555-4555-8555-555555555578',
@@ -839,7 +839,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       expect(overInt32Ver.status).toBe(400)
 
       const bigCursorRes = await app.request('/v1/todos/sync?cursor=9223372036854775807&limit=1', {
-        headers: { Authorization: 'Bearer u-imp:todo-web' },
+        headers: { Authorization: 'Bearer u-imp.todo-web.token123' },
       })
       expect(bigCursorRes.status).toBe(200)
 
@@ -850,7 +850,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       }))
       const pgSpacedOverflowRes = await app.request('/v1/todos/import/preview', {
         method: 'POST',
-        headers: { 'Authorization': 'Bearer u-imp:todo-web', 'Content-Type': 'application/json' },
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mutations: [
             {
@@ -868,6 +868,131 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
         }),
       })
       expect(pgSpacedOverflowRes.status).toBe(413)
+
+      // 7. Rejects empty/padded/duplicate sync query params and invalid listId, includes statusCode in HTTP errors,
+      //    supports gzipped import payloads, and preserves SQLite/D1 replay compatibility (listId: '', padded IDs).
+      for (const badQuery of [
+        '/v1/todos/sync?cursor=',
+        '/v1/todos/sync?cursor=%200',
+        '/v1/todos/sync?cursor=0&limit=',
+        '/v1/todos/sync?cursor=0&limit=05',
+        '/v1/todos/sync?cursor=0&limit=%201',
+        '/v1/todos/sync?cursor=0&limit=1&limit=2',
+      ]) {
+        const badQueryRes = await app.request(badQuery, {
+          headers: { Authorization: 'Bearer u-imp.todo-web.token123' },
+        })
+        expect(badQueryRes.status).toBe(400)
+        expect(await badQueryRes.json()).toMatchObject({ statusCode: 400 })
+      }
+
+      const badListIdRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: '66666666-6666-4666-8666-666666666680',
+          id: '55555555-5555-4555-8555-555555555580',
+          kind: 'task',
+          version: 0,
+          value: {
+            title: 'Bad listId',
+            status: 'notStarted',
+            listId: 'not-a-uuid',
+          },
+        }),
+      })
+      expect(badListIdRes.status).toBe(400)
+      expect(await badListIdRes.json()).toMatchObject({ statusCode: 400, error: 'invalid_list_id' })
+
+      const sqliteCompatRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: ' 66666666-6666-4666-8666-666666666681 ',
+          id: ' 55555555-5555-4555-8555-555555555581 ',
+          kind: 'task',
+          version: 0,
+          value: {
+            title: 'SQLite/D1 Inbox compat',
+            status: 'notStarted',
+            listId: '',
+          },
+        }),
+      })
+      expect(sqliteCompatRes.status).toBe(200)
+
+      const gzipPayload = new Response(
+        JSON.stringify({
+          mutations: [listMutation],
+        }),
+      ).body!.pipeThrough(new CompressionStream('gzip') as unknown as ReadableWritablePair<Uint8Array, Uint8Array>)
+      const gzipBytes = await new Response(gzipPayload).arrayBuffer()
+      const gzipPreviewRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer u-imp.todo-web.token123',
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'gzip',
+        },
+        body: gzipBytes,
+      })
+      expect(gzipPreviewRes.status).toBe(200)
+      expect(await gzipPreviewRes.json()).toEqual({
+        items: [
+          { id: listId, status: 'existing' },
+        ],
+      })
+
+      const bigGzipStream = new Response('x'.repeat(130 * 1024))
+        .body!
+        .pipeThrough(new CompressionStream('gzip') as unknown as ReadableWritablePair<Uint8Array, Uint8Array>)
+      const bigGzipBytes = await new Response(bigGzipStream).arrayBuffer()
+      const bigGzipRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer u-imp.todo-web.token123',
+          'Content-Type': 'application/json',
+          'Content-Encoding': 'gzip',
+        },
+        body: bigGzipBytes,
+      })
+      expect(bigGzipRes.status).toBe(413)
+
+      // Padded top-level IDs on import/preview and import/apply stay replayable on SQLite & D1.
+      const paddedImportPayload = JSON.stringify({
+        mutations: [
+          {
+            mutationId: ` ${mList} `,
+            id: ` ${listId} `,
+            kind: 'list',
+            version: 0,
+            value: listMutation.value,
+          },
+        ],
+      })
+      const paddedPreviewRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
+        body: paddedImportPayload,
+      })
+      expect(paddedPreviewRes.status).toBe(200)
+      expect(await paddedPreviewRes.json()).toEqual({
+        items: [
+          { id: listId, status: 'existing' },
+        ],
+      })
+
+      const paddedApplyRes = await app.request('/v1/todos/import/apply', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer u-imp.todo-web.token123', 'Content-Type': 'application/json' },
+        body: paddedImportPayload,
+      })
+      expect(paddedApplyRes.status).toBe(200)
+      expect(await paddedApplyRes.json()).toEqual({
+        items: [
+          { id: listId, status: 'existing' },
+        ],
+      })
     }
     finally {
       cleanup()

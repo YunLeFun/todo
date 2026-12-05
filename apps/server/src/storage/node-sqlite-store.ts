@@ -82,6 +82,7 @@ export function initNodeSqliteSchema(db: DatabaseSync, migrationSql: string): vo
  */
 export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore {
   return {
+    dialect: 'sqlite',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       return withSqliteGuard(() => {
         const cursorBigInt = BigInt(cursor)

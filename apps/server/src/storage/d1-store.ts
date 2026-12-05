@@ -57,6 +57,7 @@ const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000
  */
 export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore {
   return {
+    dialect: 'd1',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       return withD1Guard(async () => {
         const cursorBigInt = BigInt(cursor)

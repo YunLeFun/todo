@@ -167,11 +167,24 @@ pnpm ios:build
 
 ## 官方生产部署（`todo-api.yunle.fun` / Hono + PostgreSQL）
 
-官方线上仍保持分离域名架构（EdgeOne 静态前端 `todo.yunle.fun` + CloudBase 容器后端 `todo-api.yunle.fun`），并由 `apps/server` 构建轻量独立容器直接对接现有 PostgreSQL `todo_sync.*`：
+官方线上仍保持分离架构：前端 SPA（`todo.yunle.fun`）部署在 EdgeOne Pages，后端（`todo-api.yunle.fun`）作为广州主机上的独立 Hono 容器对接现有 PostgreSQL `yunlefun_todos`（`todo_sync.*`）。
+
+线上生产拓扑位于广州主机的 `/etc/yunlefun/auth/compose.yaml`：
+- `issuer` 与 `resource`（即待办 API 容器）通过 `network_mode: service:issuer` 共享网络命名空间，使待办服务可通过本机回环调用内部账号状态接口 `AUTH_STATUS_URL=http://127.0.0.1:3001/internal/account-status`（配置来自 `sync.env`）。
+- Traefik 在优先路由将 `Host(\`todo-api.yunle.fun\`) && PathPrefix(\`/v1/todos/\`)` 的 `OPTIONS` 预检与 `at+jwt` Bearer 请求转发至 `resource` 容器的 `9000` 端口。
+
+构建独立部署产物：
 
 ```bash
 pnpm server:artifact:cloudbase
-# 产物输出到 apps/server/.cloudbase-artifact/（含 dist/、精简 package.json、package-lock.json 与 Node 24 Dockerfile）
+# 产物输出到 apps/server/.cloudbase-artifact/（含 dist/、精简 package.json、package-lock.json 与锁定仓库 .node-version 的 Alpine Dockerfile）
 ```
 
-环境变量兼容现有官方变量名（`TODO_SYNC_DATABASE_URL`、`TODO_SYNC_DATABASE_CA`、`TODO_SYNC_BIND`、`TODO_SYNC_CORS_ORIGINS`、`TODO_SYNC_ALLOWED_UIDS`、`TODO_AUTH_ISSUER`、`TODO_AUTH_STATUS_URL`、`TODO_AUTH_STATUS_SECRET`）与统一别名（`DATABASE_URL`、`EXTERNAL_AUTH_ISSUER`、`ALLOWED_SUBJECTS` 等），无需迁移数据库表结构与历史数据。
+该产物默认设置 `PORT=9000`、`AUTH_MODE=external`、`REQUIRE_DATABASE_URL=true`、`EXPECTED_AUTH_ISSUER=https://auth.yunle.fun/api/auth`，兼容现有官方变量名（`TODO_SYNC_DATABASE_URL`、`TODO_SYNC_DATABASE_CA`、`TODO_SYNC_BIND`、`TODO_SYNC_CORS_ORIGINS`、`TODO_SYNC_ALLOWED_UIDS`、`AUTH_ISSUER` / `TODO_AUTH_ISSUER`、`AUTH_STATUS_URL` / `TODO_AUTH_STATUS_URL`、`AUTH_STATUS_SECRET` / `TODO_AUTH_STATUS_SECRET`）与统一别名（`DATABASE_URL`、`EXTERNAL_AUTH_ISSUER`、`ALLOWED_SUBJECTS` 等），无需迁移数据库表结构与历史数据。
+
+切换验收清单：
+1. 首次启动前核对目标 `yunlefun_todos` 库的 `todo_sync_api` 权限及预绑定的 `!issuer-binding!` 标记为 `external:https://auth.yunle.fun/api/auth`（镜像内置 `EXPECTED_AUTH_ISSUER` 会在首启时强制校验）。
+2. 核对容器本地 `GET /health` 返回 `200` 且日志确认加载的 `sync.env` 生效。
+3. 通过公网入口验证**无 `Authorization` 且携带 `Origin: https://todo.yunle.fun` 的 `OPTIONS /v1/todos/sync` 预检**（`204`，且响应头必须包含 `Access-Control-Allow-Origin: https://todo.yunle.fun`、`Access-Control-Allow-Headers` 含 `Authorization` / `Content-Type`、`Access-Control-Expose-Headers` 含 `Yunle-Todo-Subject`）。
+4. 验证匿名 `GET /v1/todos/sync` 返回 `401`，携带真实 `todo-web` 访问令牌的 `/sync`、`/mutations`、`/import/preview`、`/export` 全链路正常，记录实际承接流量的容器镜像摘要（`docker inspect --format '{{.Image}}' <container>`）、关联的已签名请求响应，并脱敏核对生效的 `sync.env` 键名（严禁打印密钥）及 `SIGTERM` 滚动停机排空退出的结果。
+5. 保留旧镜像引用与环境变量快照，异常时通过 Compose 原样回退。

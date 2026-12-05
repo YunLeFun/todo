@@ -21,6 +21,7 @@ export interface ServerConfig {
 
   // External OIDC / official YunLeFun mode
   externalAuthIssuer: string
+  expectedAuthIssuer: string
   externalJwksUrl: string
   externalAuthAlgs: string[]
   externalAuthTyp: string | null
@@ -125,6 +126,9 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
 
   const rawExternalIssuer = env.EXTERNAL_AUTH_ISSUER || env.AUTH_ISSUER || env.TODO_AUTH_ISSUER
   const externalAuthIssuer = (rawExternalIssuer?.trim().replace(/\/+$/, '') || OFFICIAL_EXTERNAL_ISSUER)
+  const expectedAuthIssuer = (env.EXPECTED_AUTH_ISSUER || '').trim().replace(/\/+$/, '')
+  if (authMode === 'external' && expectedAuthIssuer && externalAuthIssuer !== expectedAuthIssuer)
+    throw new Error(`External auth issuer mismatch: got ${externalAuthIssuer}, expected ${expectedAuthIssuer}`)
   const externalJwksUrl = (env.EXTERNAL_JWKS_URL?.trim() || `${externalAuthIssuer}/jwks`)
 
   const publicOrigin = normalizeHttpOrigin(env.PUBLIC_ORIGIN, DEFAULT_PUBLIC_ORIGIN)
@@ -139,18 +143,18 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
       : publicOrigin)
   )
 
+  const corsOriginParser = authMode === 'external'
+    ? normalizeStrictCorsOrigin
+    : (item: string) => normalizeHttpOrigin(item, item)
+
   const allowedWebOrigins = [
     ...new Set([
       ...(authMode === 'self-hosted'
         ? [publicOrigin]
         : []),
-      ...parseCsvList(env.ALLOWED_WEB_ORIGINS).map(item => normalizeHttpOrigin(item, item)),
+      ...parseCsvList(env.ALLOWED_WEB_ORIGINS).map(corsOriginParser),
     ]),
   ]
-
-  const corsOriginParser = authMode === 'external'
-    ? normalizeStrictCorsOrigin
-    : (item: string) => normalizeHttpOrigin(item, item)
 
   const configuredCorsOrigins = [
     ...new Set([
@@ -257,6 +261,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     databaseCa,
     requireDatabaseUrl,
     externalAuthIssuer,
+    expectedAuthIssuer,
     externalJwksUrl,
     externalAuthAlgs,
     externalAuthTyp,

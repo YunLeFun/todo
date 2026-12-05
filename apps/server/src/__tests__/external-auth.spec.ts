@@ -1,4 +1,4 @@
-import { createLocalJWKSet, exportJWK, generateKeyPair, SignJWT } from 'jose'
+import { createLocalJWKSet, errors, exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { describe, expect, it } from 'vitest'
 import { createExternalAuthVerifier, createHttpAccountStatusChecker } from '../auth/external-verifier.js'
 import { AuthVerificationError } from '../auth/types.js'
@@ -57,11 +57,14 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
       checkAccountStatus: async () => accountStatus,
     })
 
-    // 1. Valid official EdDSA token with [resource, userinfo] aud passes.
+    // 1. Valid official EdDSA token with [resource, userinfo] aud (or application/at+jwt typ and valid UID like 'local') passes.
     const goodToken = await signOfficialToken({})
     const principal = await verifier.verifyAccessToken(goodToken, 'todos:write')
     expect(principal.uid).toBe('uid-yunle-1')
     expect(principal.clientId).toBe('todo-web')
+
+    const appTypToken = await signOfficialToken({ typ: 'application/at+jwt' })
+    expect((await verifier.verifyAccessToken(appTypToken, 'todos:read')).uid).toBe('uid-yunle-1')
 
     // 2. Wrong typ rejected with 401.
     const wrongTyp = await signOfficialToken({ typ: 'JWT' })
@@ -112,11 +115,46 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     })
     expect((await wildcardVerifier.verifyAccessToken(hashUidToken, 'todos:read')).uid).toBe('uid#member-1')
 
+    const localUidToken = await signOfficialToken({ sub: 'local' })
+    expect((await wildcardVerifier.verifyAccessToken(localUidToken, 'todos:read')).uid).toBe('local')
+
     const paddedSubToken = await signOfficialToken({ sub: ' uid-yunle-1 ' })
     await expect(wildcardVerifier.verifyAccessToken(paddedSubToken, 'todos:read')).rejects.toMatchObject({ status: 401 })
 
     const rogueClientToken = await signOfficialToken({ clientId: 'rogue-client', azp: 'rogue-client' })
-    await expect(wildcardVerifier.verifyAccessToken(rogueClientToken, 'todos:read')).rejects.toMatchObject({ status: 403 })
+    await expect(wildcardVerifier.verifyAccessToken(rogueClientToken, 'todos:read')).rejects.toMatchObject({ status: 401 })
+
+    // 8b. Exact claim parity: untrimmed client_id/azp -> 401, non-space scope separator -> 403,
+    // JWKSNoMatchingKey -> 401, ERR_JOSE_GENERIC -> 503.
+    const paddedClientToken = await signOfficialToken({ clientId: ' todo-web ', azp: ' todo-web ' })
+    await expect(wildcardVerifier.verifyAccessToken(paddedClientToken, 'todos:read')).rejects.toMatchObject({ status: 401 })
+
+    const tabScopeToken = await signOfficialToken({ scope: 'openid\ttodos:read' })
+    await expect(wildcardVerifier.verifyAccessToken(tabScopeToken, 'todos:read')).rejects.toMatchObject({ status: 403 })
+
+    const noMatchVerifier = createExternalAuthVerifier({
+      issuer,
+      jwksUrl: `${issuer}/jwks`,
+      todoResource: resource,
+      allowedSubjects: ['*'],
+      jwks: async () => {
+        throw new errors.JWKSNoMatchingKey()
+      },
+    })
+    await expect(noMatchVerifier.verifyAccessToken(goodToken, 'todos:read')).rejects.toMatchObject({ status: 401 })
+
+    const genericJwksErrorVerifier = createExternalAuthVerifier({
+      issuer,
+      jwksUrl: `${issuer}/jwks`,
+      todoResource: resource,
+      allowedSubjects: ['*'],
+      jwks: async () => {
+        throw Object.assign(new errors.JOSEError('Upstream JWKS returned 502'), {
+          code: 'ERR_JOSE_GENERIC' as const,
+        })
+      },
+    })
+    await expect(genericJwksErrorVerifier.verifyAccessToken(goodToken, 'todos:read')).rejects.toMatchObject({ status: 503 })
 
     // 9. requireAccountStatusCheck without checker fails closed (503); createHttpAccountStatusChecker validates uid/clientId.
     const missingStatusVerifier = createExternalAuthVerifier({
@@ -134,6 +172,35 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
       fetchImpl: async () => Response.json({ uid: 'uid-yunle-1', clientId: 'todo-web', active: true }),
     })
     expect(await httpChecker('uid-yunle-1', 'todo-web')).toBe('allow')
+
+    // Malformed non-string clientId must fail closed (never fall back to augma-todo-macos), while omitted clientId keeps legacy Augma fallback.
+    const malformedClientChecker = createHttpAccountStatusChecker({
+      url: 'https://status.example/check',
+      secret: 's3cret',
+      fetchImpl: async () => Response.json({ uid: 'uid-yunle-1', clientId: 123, active: true }),
+    })
+    expect(await malformedClientChecker('uid-yunle-1', 'augma-todo-macos')).toBe('unavailable')
+
+    const legacyAugmaChecker = createHttpAccountStatusChecker({
+      url: 'https://status.example/check',
+      secret: 's3cret',
+      fetchImpl: async () => Response.json({ uid: 'uid-yunle-1', active: true }),
+    })
+    expect(await legacyAugmaChecker('uid-yunle-1', 'augma-todo-macos')).toBe('allow')
+
+    // Non-2xx status response activates 1-second cooldown and stops hammering the dependency immediately.
+    let statusCalls = 0
+    const cooldownChecker = createHttpAccountStatusChecker({
+      url: 'https://status.example/check',
+      secret: 's3cret',
+      fetchImpl: async () => {
+        statusCalls += 1
+        return new Response('bad gateway', { status: 502 })
+      },
+    })
+    expect(await cooldownChecker('uid-yunle-1', 'todo-web')).toBe('unavailable')
+    expect(await cooldownChecker('uid-yunle-1', 'todo-web')).toBe('unavailable')
+    expect(statusCalls).toBe(1)
 
     // 10. Server config defaults external authOrigin from issuer, fail-closed allowlist, and guards ambiguous reset flags.
     const extCfg = resolveServerConfig({

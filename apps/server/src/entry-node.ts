@@ -233,6 +233,30 @@ if (isDirectEntry) {
   startNodeServer()
     .then((handle) => {
       console.warn(`[yunle-todo-server] listening on ${handle.url}`)
+      let shuttingDown = false
+      const shutdown = (signal: NodeJS.Signals) => {
+        if (shuttingDown)
+          return
+        shuttingDown = true
+        console.warn(`[yunle-todo-server] received ${signal}, shutting down`)
+        const forceTimer = setTimeout(() => {
+          console.error('[yunle-todo-server] forced shutdown after timeout')
+          process.exit(1)
+        }, 25_000)
+        forceTimer.unref()
+        handle.close()
+          .then(() => {
+            clearTimeout(forceTimer)
+            process.exit(0)
+          })
+          .catch((error) => {
+            clearTimeout(forceTimer)
+            console.error('[yunle-todo-server] shutdown failed:', error)
+            process.exit(1)
+          })
+      }
+      process.once('SIGTERM', () => shutdown('SIGTERM'))
+      process.once('SIGINT', () => shutdown('SIGINT'))
     })
     .catch((error) => {
       console.error('[yunle-todo-server] startup failed:', error)

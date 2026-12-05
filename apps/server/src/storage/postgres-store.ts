@@ -53,11 +53,50 @@ const CONFLICT_ERRORS = new Set([
   'list_not_empty',
 ])
 
+const VALID_IMPORT_STATUSES = new Set([
+  'ready',
+  'created',
+  'existing',
+  'conflict',
+  'deleted',
+  'missing_list',
+])
+
+const MAX_INT64_CURSOR = 9_223_372_036_854_775_807n
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
 }
 
-function buildPoolConfig(connectionString: string, sslCa?: string): PoolConfig {
+function isValidTodoRecord(value: unknown): value is TodoRecord {
+  if (!isPlainRecord(value))
+    return false
+  if (typeof value.id !== 'string' || !UUID_RE.test(value.id))
+    return false
+  if (value.kind !== 'list' && value.kind !== 'task')
+    return false
+  if (typeof value.version !== 'number' || !Number.isInteger(value.version) || value.version <= 0)
+    return false
+  if (typeof value.updatedAt !== 'string' || Number.isNaN(Date.parse(value.updatedAt)))
+    return false
+
+  if (value.value === null)
+    return typeof value.deletedAt === 'string' && !Number.isNaN(Date.parse(value.deletedAt))
+
+  if (value.deletedAt !== null || !isPlainRecord(value.value))
+    return false
+  if (typeof value.value.title !== 'string' || !value.value.title.trim())
+    return false
+  if (value.kind === 'task' && typeof value.value.status !== 'string')
+    return false
+  return true
+}
+
+/**
+ * Build node-postgres pool configuration with strict TLS CA enforcement when a CA certificate is supplied.
+ */
+export function buildPgPoolConfig(connectionString: string, sslCa?: string): PoolConfig {
   const baseConfig: PoolConfig = {
     connectionString,
     max: 5,
@@ -79,14 +118,26 @@ function buildPoolConfig(connectionString: string, sslCa?: string): PoolConfig {
   }
 
   const sslMode = parsed.searchParams.get('sslmode')?.trim().toLowerCase()
-  if (sslMode === 'disable' || sslMode === 'allow' || sslMode === 'prefer')
+  if (sslMode === 'disable' || sslMode === 'allow' || sslMode === 'prefer' || sslMode === 'no-verify')
     throw new Error(`DATABASE_CA cannot be combined with sslmode=${sslMode}`)
 
+  const sslParam = parsed.searchParams.get('ssl')?.trim().toLowerCase()
+  if (sslParam === '0' || sslParam === 'false' || sslParam === 'no-verify')
+    throw new Error(`DATABASE_CA cannot be combined with ssl=${sslParam}`)
+
+  if (parsed.searchParams.has('sslnegotiation')) {
+    const sslNegotiation = parsed.searchParams.get('sslnegotiation')?.trim().toLowerCase()
+    if (sslNegotiation !== 'postgres')
+      throw new Error(`DATABASE_CA cannot be combined with sslnegotiation=${parsed.searchParams.get('sslnegotiation')}`)
+  }
+
   for (const key of [
+    'ssl',
     'sslmode',
     'sslrootcert',
     'sslcert',
     'sslkey',
+    'uselibpqcompat',
   ])
     parsed.searchParams.delete(key)
 
@@ -95,7 +146,7 @@ function buildPoolConfig(connectionString: string, sslCa?: string): PoolConfig {
     connectionString: parsed.toString(),
     ssl: {
       ca: sslCa.replaceAll('\\n', '\n'),
-      rejectUnauthorized: sslMode !== 'no-verify',
+      rejectUnauthorized: true,
     },
   }
 }
@@ -111,7 +162,7 @@ export function createPostgresTodoStore(
 ): TodoStore & { close: () => Promise<void> } {
   const pool: PgPoolLike | undefined = options.pool ?? (
     options.connectionString
-      ? new Pool(buildPoolConfig(options.connectionString, options.sslCa))
+      ? new Pool(buildPgPoolConfig(options.connectionString, options.sslCa))
       : undefined
   )
 
@@ -160,17 +211,26 @@ export function createPostgresTodoStore(
   }
 
   return {
+    dialect: 'postgres',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       const result = await runForUser(uid, 'todo_sync_pull', [
         cursor,
         limit,
       ])
+      if (
+        !Array.isArray(result.records)
+        || !result.records.every(isValidTodoRecord)
+        || typeof result.cursor !== 'string'
+        || !/^\d{1,19}$/.test(result.cursor)
+        || BigInt(result.cursor) > MAX_INT64_CURSOR
+        || typeof result.hasMore !== 'boolean'
+      ) {
+        throw new StoreUnavailableError('PostgreSQL 待办同步返回了异常结构')
+      }
       return {
-        records: Array.isArray(result.records)
-          ? (result.records as TodoRecord[])
-          : [],
-        cursor: String(result.cursor ?? cursor),
-        hasMore: Boolean(result.hasMore),
+        records: result.records,
+        cursor: result.cursor,
+        hasMore: result.hasMore,
       }
     },
 
@@ -183,7 +243,9 @@ export function createPostgresTodoStore(
           mutation.id,
           mutation.kind,
           mutation.version,
-          mutation.value,
+          mutation.rawValue !== undefined
+            ? mutation.rawValue
+            : mutation.value,
         ],
         mutation.webListGroupMode,
       )
@@ -209,25 +271,48 @@ export function createPostgresTodoStore(
 
     async exportLiveRecords(uid: string): Promise<TodoRecord[]> {
       const result = await runForUser(uid, 'todo_sync_export', [])
-      return Array.isArray(result.records)
-        ? (result.records as TodoRecord[])
-        : []
+      if (
+        !Array.isArray(result.records)
+        || !result.records.every(record => isValidTodoRecord(record) && record.deletedAt === null && record.value !== null)
+      ) {
+        throw new StoreUnavailableError('PostgreSQL 待办导出返回了异常结构')
+      }
+      return result.records
     },
 
     async importBatch(uid: string, items: ValidatedImportRecord[], applyChanges: boolean): Promise<TodoImportResult> {
       const batchJson = JSON.stringify(
-        items.map(({ id, mutationId, kind, value }) => ({
+        items.map(({ id, mutationId, kind, value, rawValue }) => ({
           id,
           mutationId,
           kind,
-          value,
+          value: rawValue ?? value,
         })),
       )
       const result = await runForUser(uid, 'todo_sync_import', [batchJson, applyChanges])
+      if (!Array.isArray(result.items) || result.items.length !== items.length)
+        throw new StoreUnavailableError('PostgreSQL 待办导入返回了异常结构')
+
+      const expectedIds = new Set(items.map(item => item.id))
+      const seenIds = new Set<string>()
+      for (const entry of result.items) {
+        if (
+          !isPlainRecord(entry)
+          || typeof entry.id !== 'string'
+          || !expectedIds.has(entry.id)
+          || seenIds.has(entry.id)
+          || typeof entry.status !== 'string'
+          || !VALID_IMPORT_STATUSES.has(entry.status)
+        ) {
+          throw new StoreUnavailableError('PostgreSQL 待办导入返回了异常条目')
+        }
+        seenIds.add(entry.id)
+      }
+      if (seenIds.size !== expectedIds.size)
+        throw new StoreUnavailableError('PostgreSQL 待办导入返回条目不完整')
+
       return {
-        items: Array.isArray(result.items)
-          ? (result.items as TodoImportResult['items'])
-          : [],
+        items: result.items as TodoImportResult['items'],
       }
     },
 
@@ -256,7 +341,9 @@ export function createPostgresTodoStore(
           [ISSUER_BINDING_OWNER, ISSUER_BINDING_RECORD_ID],
         )
         const stored = row.rows[0]?.issuer
-        if (!stored || stored === issuerKey) {
+        if (!stored)
+          throw new StoreUnavailableError('PostgreSQL issuer binding marker readback was empty')
+        if (stored === issuerKey) {
           await client.query('commit')
           client.release()
           return true

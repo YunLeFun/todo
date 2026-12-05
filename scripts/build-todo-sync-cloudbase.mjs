@@ -5,6 +5,7 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 
 const rootDir = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
+const nodeVersion = readFileSync(path.join(rootDir, '.node-version'), 'utf8').trim() || '24'
 const serverDir = path.join(rootDir, 'apps', 'server')
 const targetDir = path.join(serverDir, '.cloudbase-artifact')
 
@@ -44,12 +45,13 @@ writeFileSync(
 
 writeFileSync(
   path.join(targetDir, 'Dockerfile'),
-  `FROM node:24-alpine
+  `FROM node:${nodeVersion}-alpine
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=9000
 ENV AUTH_MODE=external
 ENV REQUIRE_DATABASE_URL=true
+ENV EXPECTED_AUTH_ISSUER=https://auth.yunle.fun/api/auth
 COPY package*.json ./
 RUN npm ci --omit=dev --ignore-scripts
 COPY dist ./dist

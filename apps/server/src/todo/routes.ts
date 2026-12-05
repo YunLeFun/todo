@@ -3,7 +3,7 @@ import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
 import type { TodoStore } from './store.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
-import { BodyTooLargeError, readTextWithLimit } from '../http-utils.js'
+import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from './store.js'
 import {
   MAX_IMPORT_BODY_BYTES,
@@ -23,13 +23,14 @@ export interface CreateTodoRoutesOptions {
 function extractBearerToken(headerValue: string | undefined): string | null {
   if (!headerValue)
     return null
-  const match = headerValue.match(/^Bearer\s+(\S+)$/i)
+  const match = headerValue.match(/^Bearer ([\w.-]{16,8192})$/i)
   return match ? match[1] : null
 }
 
 function sendJsonError(c: Context, status: 400 | 401 | 403 | 409 | 413 | 503, error: string, extra?: Record<string, unknown>) {
   c.header('Cache-Control', 'private, no-store')
   return c.json({
+    statusCode: status,
     error,
     ...extra,
   }, status)
@@ -76,6 +77,11 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     if (principalOrResp instanceof Response)
       return principalOrResp
 
+    const cursorValues = c.req.queries('cursor')
+    const limitValues = c.req.queries('limit')
+    if ((cursorValues?.length ?? 0) > 1 || (limitValues?.length ?? 0) > 1)
+      return sendJsonError(c, 400, 'invalid_query', { message: 'cursor 与 limit 参数不能重复传递' })
+
     let query: { cursor: string, limit: number }
     try {
       query = validateSyncQuery(c.req.query('cursor'), c.req.query('limit'))
@@ -112,6 +118,8 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     catch (error) {
       if (error instanceof BodyTooLargeError)
         return sendJsonError(c, 413, error.code, { message: error.message })
+      if (error instanceof InvalidBodyEncodingError)
+        return sendJsonError(c, 400, error.code, { message: error.message })
       throw error
     }
 
@@ -127,6 +135,7 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     try {
       mutation = await validateMutationRequest(parsedBody, {
         isWebClient: webClients.has(principalOrResp.clientId),
+        dialect: options.store.dialect,
       })
     }
     catch (error) {
@@ -168,6 +177,8 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     catch (error) {
       if (error instanceof BodyTooLargeError)
         return sendJsonError(c, 413, error.code, { message: error.message })
+      if (error instanceof InvalidBodyEncodingError)
+        return sendJsonError(c, 400, error.code, { message: error.message })
       throw error
     }
 
@@ -183,6 +194,7 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     try {
       items = await validateImportRequest(parsedBody, {
         isWebClient: webClients.has(principalOrResp.clientId),
+        dialect: options.store.dialect,
       })
     }
     catch (error) {

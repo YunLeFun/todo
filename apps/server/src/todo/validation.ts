@@ -18,6 +18,7 @@ export const MAX_INT32_VERSION = 2_147_483_647
 export const MAX_INT64_CURSOR = 9_223_372_036_854_775_807n
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const COMPACT_UUID_RE = /^[0-9a-f]{32}$/i
 const VALID_STATUSES = new Set([
   'notStarted',
   'inProgress',
@@ -45,6 +46,16 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 
 function codePointLength(str: string): number {
   return [...str].length
+}
+
+function parseUuidToCanonical(raw: string): string | null {
+  if (UUID_RE.test(raw))
+    return raw.toLowerCase()
+  if (COMPACT_UUID_RE.test(raw)) {
+    const lower = raw.toLowerCase()
+    return `${lower.slice(0, 8)}-${lower.slice(8, 12)}-${lower.slice(12, 16)}-${lower.slice(16, 20)}-${lower.slice(20)}`
+  }
+  return null
 }
 
 /**
@@ -163,7 +174,8 @@ async function computeMutationRequestHash(input: {
 function normalizeAndValidateValue(
   kind: TodoRecordKind,
   rawValue: unknown,
-): { value: TodoListValue | TodoTaskValue, listId: string | null } {
+  dialect?: 'postgres' | 'sqlite' | 'd1',
+): { value: TodoListValue | TodoTaskValue, rawValue: TodoListValue | TodoTaskValue, listId: string | null } {
   if (!isPlainObject(rawValue))
     throw new MutationValidationError(400, 'invalid_value', '待办内容必须是 JSON 对象或 null')
 
@@ -176,8 +188,10 @@ function normalizeAndValidateValue(
     throw new MutationValidationError(400, 'invalid_title', '标题不能为空且不超过 512 个字符')
 
   if (kind === 'list') {
+    const validatedList = validateListKeysAndGroup(rawValue)
     return {
-      value: validateListKeysAndGroup(rawValue),
+      value: validatedList,
+      rawValue: rawValue as TodoListValue,
       listId: null,
     }
   }
@@ -194,17 +208,38 @@ function normalizeAndValidateValue(
   }
 
   let listId: string | null = null
-  if (rawValue.listId !== undefined && rawValue.listId !== null && rawValue.listId !== '') {
-    if (typeof rawValue.listId !== 'string' || !UUID_RE.test(rawValue.listId.trim()))
+  if (dialect === 'postgres') {
+    if (rawValue.listId !== undefined && rawValue.listId !== null) {
+      if (typeof rawValue.listId === 'string') {
+        const canonical = parseUuidToCanonical(rawValue.listId.trim())
+        if (canonical) {
+          listId = canonical
+          normalized.listId = canonical
+        }
+      }
+    }
+    else {
+      delete normalized.listId
+    }
+  }
+  else if (rawValue.listId !== undefined && rawValue.listId !== null && rawValue.listId !== '') {
+    const canonical = typeof rawValue.listId === 'string'
+      ? parseUuidToCanonical(rawValue.listId.trim())
+      : null
+    if (!canonical)
       throw new MutationValidationError(400, 'invalid_list_id', 'listId 必须是有效的 UUID')
-    listId = rawValue.listId.trim().toLowerCase()
-    normalized.listId = listId
+    listId = canonical
+    normalized.listId = canonical
   }
   else {
     delete normalized.listId
   }
 
-  return { value: normalized, listId }
+  return {
+    value: normalized,
+    rawValue: rawValue as TodoTaskValue,
+    listId,
+  }
 }
 
 /**
@@ -212,16 +247,21 @@ function normalizeAndValidateValue(
  */
 export async function validateMutationRequest(
   rawBody: unknown,
-  options: { isWebClient: boolean },
+  options: { isWebClient: boolean, dialect?: 'postgres' | 'sqlite' | 'd1' },
 ): Promise<ValidatedMutationInput> {
   if (!isPlainObject(rawBody))
     throw new MutationValidationError(400, 'invalid_request', '请求体必须是 JSON 对象')
 
+  const trimTopIds = options.dialect !== 'postgres'
   const rawMutationId = typeof rawBody.mutationId === 'string'
-    ? rawBody.mutationId.trim()
+    ? (trimTopIds
+        ? rawBody.mutationId.trim()
+        : rawBody.mutationId)
     : ''
   const rawId = typeof rawBody.id === 'string'
-    ? rawBody.id.trim()
+    ? (trimTopIds
+        ? rawBody.id.trim()
+        : rawBody.id)
     : ''
   if (!UUID_RE.test(rawMutationId) || !UUID_RE.test(rawId))
     throw new MutationValidationError(400, 'invalid_id', 'mutationId 和 id 必须是合法的 UUID')
@@ -240,10 +280,12 @@ export async function validateMutationRequest(
     throw new MutationValidationError(400, 'invalid_value', '缺少 value 字段（删除操作请显式传入 null）')
 
   let value: TodoListValue | TodoTaskValue | null = null
+  let originalValue: TodoListValue | TodoTaskValue | null = null
   let listId: string | null = null
   if (rawValue !== null) {
-    const parsed = normalizeAndValidateValue(kind, rawValue)
+    const parsed = normalizeAndValidateValue(kind, rawValue, options.dialect)
     value = parsed.value
+    originalValue = parsed.rawValue
     listId = parsed.listId
   }
 
@@ -286,6 +328,7 @@ export async function validateMutationRequest(
     kind,
     version,
     value,
+    rawValue: originalValue,
     removeGroup,
     ...(webListGroupMode
       ? { webListGroupMode }
@@ -301,7 +344,7 @@ export async function validateMutationRequest(
  */
 export async function validateImportRequest(
   rawBody: unknown,
-  options: { isWebClient?: boolean } = {},
+  options: { isWebClient?: boolean, dialect?: 'postgres' | 'sqlite' | 'd1' } = {},
 ): Promise<ValidatedImportRecord[]> {
   if (!isPlainObject(rawBody))
     throw new MutationValidationError(400, 'invalid_import', '请求体必须是 JSON 对象')
@@ -313,18 +356,24 @@ export async function validateImportRequest(
   const recordIds = new Set<string>()
   const mutationIds = new Set<string>()
   const wireRecords: Array<{ id: string, mutationId: string, kind: TodoRecordKind, value: TodoListValue | TodoTaskValue }> = []
+  const pgWireRecords: Array<{ id: string, mutationId: string, kind: TodoRecordKind, value: TodoListValue | TodoTaskValue }> = []
   const validated: ValidatedImportRecord[] = []
   const isWebClient = options.isWebClient === true
+  const trimTopIds = options.dialect !== 'postgres'
 
   for (const item of mutations) {
     if (!isPlainObject(item))
       throw new MutationValidationError(400, 'invalid_import', '导入项必须是 JSON 对象')
 
     const rawMutationId = typeof item.mutationId === 'string'
-      ? item.mutationId.trim()
+      ? (trimTopIds
+          ? item.mutationId.trim()
+          : item.mutationId)
       : ''
     const rawId = typeof item.id === 'string'
-      ? item.id.trim()
+      ? (trimTopIds
+          ? item.id.trim()
+          : item.id)
       : ''
     const kind = item.kind
     const version = item.version
@@ -345,9 +394,11 @@ export async function validateImportRequest(
       throw new MutationValidationError(400, 'invalid_import', '导入标题不能为空且不超过 512 个字符')
 
     let normalizedValue: TodoListValue | TodoTaskValue
+    let pgValue: TodoListValue | TodoTaskValue
     let listId: string | null = null
     if (kind === 'list') {
       normalizedValue = validateListKeysAndGroup(rawValue)
+      pgValue = rawValue as TodoListValue
     }
     else {
       if (typeof rawValue.status !== 'string' || !VALID_STATUSES.has(rawValue.status))
@@ -362,6 +413,14 @@ export async function validateImportRequest(
           ? { ...rawValue, listId }
           : { ...rawValue }
       ) as TodoTaskValue
+      pgValue = (
+        typeof rawValue.listId === 'string'
+          ? {
+              ...rawValue,
+              listId: rawValue.listId.toLowerCase(),
+            }
+          : rawValue
+      ) as TodoTaskValue
     }
 
     const recordId = rawId.toLowerCase()
@@ -373,7 +432,9 @@ export async function validateImportRequest(
 
     if (
       textEncoder.encode(JSON.stringify(normalizedValue)).byteLength > MAX_IMPORT_RECORD_BYTES
+      || textEncoder.encode(JSON.stringify(pgValue)).byteLength > MAX_IMPORT_RECORD_BYTES
       || measurePgJsonbTextBytes(normalizedValue) > MAX_VALUE_JSON_BYTES
+      || measurePgJsonbTextBytes(pgValue) > MAX_VALUE_JSON_BYTES
     ) {
       throw new MutationValidationError(413, 'payload_too_large', '单条导入记录超出字节上限')
     }
@@ -394,43 +455,48 @@ export async function validateImportRequest(
       kind,
       value: normalizedValue,
     })
+    pgWireRecords.push({
+      id: recordId,
+      mutationId: requestId,
+      kind,
+      value: pgValue,
+    })
     validated.push({
       id: recordId,
       mutationId: requestId,
       kind,
       value: normalizedValue,
+      rawValue: pgValue,
       listId,
       requestHash,
     })
   }
 
-  if (textEncoder.encode(JSON.stringify(wireRecords)).byteLength > MAX_IMPORT_BATCH_BYTES)
+  if (
+    textEncoder.encode(JSON.stringify(wireRecords)).byteLength > MAX_IMPORT_BATCH_BYTES
+    || textEncoder.encode(JSON.stringify(pgWireRecords)).byteLength > MAX_IMPORT_BATCH_BYTES
+  ) {
     throw new MutationValidationError(413, 'payload_too_large', '导入批次总大小超出 90,000 字节上限')
+  }
 
   return validated
 }
 
 export function validateSyncQuery(cursorParam?: string, limitParam?: string): { cursor: string, limit: number } {
-  const rawCursor = (cursorParam ?? '0').trim()
-  if (!/^\d{1,19}$/.test(rawCursor))
-    throw new MutationValidationError(400, 'invalid_cursor', 'cursor 必须是非负整数字符串')
-  const cursorBigInt = BigInt(rawCursor)
-  if (cursorBigInt < 0n || cursorBigInt > MAX_INT64_CURSOR)
-    throw new MutationValidationError(400, 'invalid_cursor', 'cursor 超出 64 位有符号整数范围')
+  const rawCursor = cursorParam === undefined
+    ? '0'
+    : cursorParam
+  if (!/^\d{1,19}$/.test(rawCursor) || BigInt(rawCursor) > MAX_INT64_CURSOR)
+    throw new MutationValidationError(400, 'invalid_cursor', 'cursor 必须是合法的非负 64 位整数字符串')
 
-  if (limitParam === undefined || limitParam.trim() === '') {
-    return {
-      cursor: cursorBigInt.toString(),
-      limit: 50,
-    }
-  }
-  if (!/^\d{1,4}$/.test(limitParam.trim()))
+  const limitRaw = limitParam === undefined
+    ? '50'
+    : limitParam
+  if (!/^(?:[1-9]\d?|100)$/.test(limitRaw))
     throw new MutationValidationError(400, 'invalid_limit', 'limit 必须是 1 到 100 之间的整数')
-  const limit = Number.parseInt(limitParam.trim(), 10)
-  if (limit < 1 || limit > 100)
-    throw new MutationValidationError(400, 'invalid_limit', 'limit 必须在 1 到 100 之间')
+
   return {
-    cursor: cursorBigInt.toString(),
-    limit,
+    cursor: BigInt(rawCursor).toString(),
+    limit: Number(limitRaw),
   }
 }

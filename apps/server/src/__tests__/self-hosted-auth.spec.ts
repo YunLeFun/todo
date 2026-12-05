@@ -471,6 +471,17 @@ describe.each(['node-sqlite', 'd1'] as const)('self-hosted OAuth2 PKCE & family 
       })
       expect(afterRevokeSync.status).toBe(401)
 
+      // Unsupported Content-Encoding returns 400 (not 500) on self-hosted OAuth token endpoint.
+      const brTokenRes = await app.request('/api/auth/oauth2/token', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Content-Encoding': 'br',
+        },
+        body: 'grant_type=authorization_code',
+      })
+      expect(brTokenRes.status).toBe(400)
+
       // checkOrBindIssuer binds first issuer, blocks mismatches unless allowSwitch=true.
       expect(await store.checkOrBindIssuer?.('self-hosted:https://todo.home.arpa/api/auth', false)).toBe(true)
       expect(await store.checkOrBindIssuer?.('self-hosted:https://other.home.arpa/api/auth', false)).toBe(false)
