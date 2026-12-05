@@ -32,6 +32,7 @@ export interface PersistedAuthSession {
   reauthRequired: boolean
   updatedAt: number
   profile?: AuthProfile | null
+  profileScopeGranted?: boolean
 }
 
 export interface PendingAuthFlow {
@@ -40,6 +41,8 @@ export interface PendingAuthFlow {
   codeVerifier: string
   redirectUri: string
   deploymentId?: string
+  expectedUpgradeUid?: string
+  expectedUpgradeSessionId?: string
   createdAt: number
 }
 
@@ -48,4 +51,5 @@ export interface AuthSnapshot {
   uid: string | null
   sessionId: string | null
   profile: AuthProfile | null
+  profileScopeGranted: boolean | null
 }

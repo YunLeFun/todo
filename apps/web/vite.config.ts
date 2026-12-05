@@ -140,7 +140,14 @@ export default defineConfig(({ mode }) => {
         workbox: {
           globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/v1\//, /^\/runtime-config\.json$/],
+          navigateFallbackDenylist: [
+            /^\/api\//,
+            /^\/v1\//,
+            /^\/runtime-config\.json(?:\/|\?|$)/,
+            /^\/docs(?:\/|\?|$)/,
+            /^\/openapi\.json(?:\/|\?|$)/,
+            /^\/healthz?(?:\/|\?|$)/,
+          ],
         },
       }),
     ],

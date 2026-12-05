@@ -243,12 +243,17 @@ export function createSelfHostedAuthRoutes(options: {
     nonce: string
     name: string
     username: string
+    includeProfile: boolean
   }): Promise<string> {
     const nowSec = Math.floor(now() / 1000)
     return new SignJWT({
       nonce: input.nonce,
-      name: input.name,
-      preferred_username: input.username,
+      ...(input.includeProfile
+        ? {
+            name: input.name,
+            preferred_username: input.username,
+          }
+        : {}),
     })
       .setProtectedHeader({ alg: 'HS256', typ: 'JWT' })
       .setIssuer(issuer)
@@ -759,6 +764,7 @@ export function createSelfHostedAuthRoutes(options: {
             nonce: consumed.nonce,
             name: user.displayName,
             username: user.username,
+            includeProfile: grantedScopes.includes('profile'),
           })
         : undefined
 
@@ -841,10 +847,15 @@ export function createSelfHostedAuthRoutes(options: {
       const user = await store.findUserById(principal.uid)
       if (!user || user.disabledAt)
         return c.json({ error: 'unauthorized' }, 401)
+      const includeProfile = principal.scopes.includes('profile')
       return c.json({
         sub: user.id,
-        name: user.displayName,
-        preferred_username: user.username,
+        ...(includeProfile
+          ? {
+              name: user.displayName,
+              preferred_username: user.username,
+            }
+          : {}),
       }, 200)
     }
     catch (error) {

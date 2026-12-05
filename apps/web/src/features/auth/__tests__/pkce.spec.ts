@@ -36,6 +36,8 @@ describe('pkce and OAuth authorize helpers', () => {
     // Deployment-scoped PKCE flows reject mismatched runtime configurations.
     const scopedFlow = {
       ...flow,
+      expectedUpgradeUid: 'uid-upgrade-1',
+      expectedUpgradeSessionId: 'sess-upgrade-1',
       deploymentId: 'https://todo.home.arpa|https://todo.home.arpa|todo-web|https://todo.home.arpa',
     }
     savePendingAuthFlow(scopedFlow, window.sessionStorage, '-deadbeef')

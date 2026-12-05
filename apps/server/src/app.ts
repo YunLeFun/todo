@@ -9,7 +9,7 @@ import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './au
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
-import { buildOpenApiSpec, renderScalarDocsHtml } from './openapi.js'
+import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
@@ -33,7 +33,7 @@ function buildCorsMiddleware(allowedOrigins: string[]) {
     },
     allowMethods: ['GET', 'POST', 'OPTIONS'],
     allowHeaders: ['Authorization', 'Content-Type'],
-    exposeHeaders: ['Yunle-Todo-Subject', 'Content-Disposition'],
+    exposeHeaders: ['Yunle-Todo-Subject', 'Content-Disposition', 'Retry-After'],
     maxAge: 86_400,
     credentials: false,
   })
@@ -42,6 +42,20 @@ function buildCorsMiddleware(allowedOrigins: string[]) {
 function applyBaselineApiHeaders(c: Context): void {
   c.header('X-Content-Type-Options', 'nosniff')
   c.header('Referrer-Policy', 'no-referrer')
+}
+
+function toValidHttpOrigin(raw: string | undefined): string | null {
+  if (!raw?.trim())
+    return null
+  try {
+    const parsed = new URL(raw)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+      return parsed.origin
+    return null
+  }
+  catch {
+    return null
+  }
 }
 
 /**
@@ -58,25 +72,31 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     c.header('Cache-Control', 'public, max-age=300')
     c.header('X-Content-Type-Options', 'nosniff')
     return c.json(buildOpenApiSpec({
-      serverUrl: config.todoResource || config.publicOrigin,
+      serverUrl: config.publicOriginExplicit
+        ? config.publicOrigin
+        : '/',
       authOrigin: config.authOrigin,
     }))
   })
 
-  const uniqueDocsOrigins = [
-    ...new Set([
-      config.todoResource,
-      config.publicOrigin,
-      config.authOrigin,
-    ].filter(Boolean)),
-  ].join(' ')
+  const normalizedAuthOrigin = toValidHttpOrigin(config.authOrigin)
+  const docsConnectOrigins = [
+    ...new Set(
+      (normalizedAuthOrigin && (config.authMode === 'external' || normalizedAuthOrigin !== config.publicOrigin))
+        ? [normalizedAuthOrigin]
+        : [],
+    ),
+  ]
   const docsCsp = [
     'default-src \'self\'',
-    'script-src \'self\' https://cdn.jsdelivr.net \'unsafe-inline\'',
+    `script-src 'self' ${SCALAR_SCRIPT_URL}`,
     'style-src \'self\' https://cdn.jsdelivr.net \'unsafe-inline\'',
     'font-src \'self\' https://cdn.jsdelivr.net https://fonts.scalar.com data:',
     'img-src \'self\' https: data:',
-    `connect-src 'self' ${uniqueDocsOrigins}`.trim(),
+    `connect-src 'self'${docsConnectOrigins.length
+      ? ` ${docsConnectOrigins.join(' ')}`
+      : ''}`,
+    'object-src \'none\'',
     'frame-ancestors \'none\'',
     'base-uri \'self\'',
   ].join('; ')

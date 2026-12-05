@@ -1,5 +1,7 @@
 # 云待办自建部署指南（Self-Hosting Guide）
 
+> 相关入口：[在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 (`docs.yunle.fun/app/todo`)](https://docs.yunle.fun/app/todo) · [API 协议与 OpenAPI 接入指南](./api.md) · [在线交互文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs)
+
 `@yunlefun/todo` 的全部客户端（Web、Android、iOS）均支持通过构建/运行时参数指向自建后端；`apps/server` 提供了一个轻量、无外部数据库依赖的可复用 TypeScript 后端，支持两种部署形态：
 
 1. **Docker All-in-One（单容器 `Node 24 + node:sqlite` + 静态 Web）**：一条命令即可运行完整 Web + 同步 + OAuth2 PKCE 认证服务，数据持久化在单个 SQLite 文件 `/data/todo.sqlite`。
@@ -171,7 +173,7 @@ pnpm ios:build
 
 线上生产拓扑位于广州主机的 `/etc/yunlefun/auth/compose.yaml`：
 - `issuer` 与 `resource`（即待办 API 容器）通过 `network_mode: service:issuer` 共享网络命名空间，使待办服务可通过本机回环调用内部账号状态接口 `AUTH_STATUS_URL=http://127.0.0.1:3001/internal/account-status`（配置来自 `sync.env`）。
-- Traefik 在优先路由将 `Host(\`todo-api.yunle.fun\`) && PathPrefix(\`/v1/todos/\`)` 的 `OPTIONS` 预检与 `at+jwt` Bearer 请求转发至 `resource` 容器的 `9000` 端口。
+- Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 中的统一 `Host(\`todo-api.yunle.fun\`)` 路由（`priority: 130`，TLS `letsencrypt`）将所有请求（含 `/v1/todos/*` 的 `OPTIONS` 预检与 `at+jwt` Bearer 请求，以及 `/docs`、`/docs/`、`/openapi.json`、`/health`、`/healthz` 的匿名 `GET`）转发至 `http://yunlefun-auth-issuer-1:9000`（同一网络命名空间下的 `resource` 容器）；若使用旧版仅匹配 `PathPrefix(\`/v1/todos/\`)` 的 Compose Label 规则，需补充上述发现/文档路径规则或改用统一 Host 路由。
 
 构建独立部署产物：
 
@@ -182,7 +184,7 @@ pnpm server:artifact:cloudbase
 
 该产物默认设置 `PORT=9000`、`AUTH_MODE=external`、`REQUIRE_DATABASE_URL=true`、`EXPECTED_AUTH_ISSUER=https://auth.yunle.fun/api/auth`，兼容现有官方变量名（`TODO_SYNC_DATABASE_URL`、`TODO_SYNC_DATABASE_CA`、`TODO_SYNC_BIND`、`TODO_SYNC_CORS_ORIGINS`、`TODO_SYNC_ALLOWED_UIDS`、`AUTH_ISSUER` / `TODO_AUTH_ISSUER`、`AUTH_STATUS_URL` / `TODO_AUTH_STATUS_URL`、`AUTH_STATUS_SECRET` / `TODO_AUTH_STATUS_SECRET`）与统一别名（`DATABASE_URL`、`EXTERNAL_AUTH_ISSUER`、`ALLOWED_SUBJECTS` 等）。
 
-若部署全新的 PostgreSQL 数据库实例，请先按顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/docs` 交互文档与 `/openapi.json`）。
+若部署全新的 PostgreSQL 数据库实例，请先预先创建应用角色 `todo_sync_api`（例如 `CREATE ROLE todo_sync_api LOGIN PASSWORD '...';`，因为首条迁移文件会向 `todo_sync_api` 授予 Schema 与函数执行权限），再按文件名顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/docs` 交互文档与 `/openapi.json`）。
 
 切换验收清单：
 1. 首次启动前核对目标 `yunlefun_todos` 库的 `todo_sync_api` 权限及预绑定的 `!issuer-binding!` 标记为 `external:https://auth.yunle.fun/api/auth`（镜像内置 `EXPECTED_AUTH_ISSUER` 会在首启时强制校验）。

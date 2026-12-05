@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
+import { buildOpenApiSpec, SCALAR_SCRIPT_URL } from '../openapi.js'
 import { createD1Store } from '../storage/d1-store.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 import { ExportSnapshotConflictError } from '../todo/store.js'
@@ -55,7 +56,7 @@ function makeTestApp(driver: 'node-sqlite' | 'd1') {
     },
   })
 
-  return { app, cleanup }
+  return { app, store, cleanup }
 }
 
 describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', (driver) => {
@@ -597,7 +598,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
   })
 
   it('supports /v1/todos/import/preview and /v1/todos/import/apply with ready, created, existing, conflict, deleted, and missing_list parity', async () => {
-    const { app, cleanup } = makeTestApp(driver)
+    const { app, store, cleanup } = makeTestApp(driver)
     try {
       const listId = '55555555-5555-4555-8555-555555555501'
       const taskId = '55555555-5555-4555-8555-555555555502'
@@ -994,11 +995,32 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
         ],
       })
 
+      const exportPreflight = await app.request('/v1/todos/export', {
+        method: 'OPTIONS',
+        headers: {
+          'Origin': 'https://todo.example.com',
+          'Access-Control-Request-Method': 'GET',
+          'Access-Control-Request-Headers': 'Authorization, Content-Type',
+        },
+      })
+      expect(exportPreflight.status).toBe(204)
+      const exposedHeaders = exportPreflight.headers.get('Access-Control-Expose-Headers') || ''
+      expect(exposedHeaders).toContain('Yunle-Todo-Subject')
+      expect(exposedHeaders).toContain('Content-Disposition')
+      expect(exposedHeaders).toContain('Retry-After')
+
       const openApiRes = await app.request('/openapi.json')
       expect(openApiRes.status).toBe(200)
       expect(openApiRes.headers.get('Access-Control-Allow-Origin')).toBe('*')
-      const liveSpec = await openApiRes.json() as { openapi: string, paths: Record<string, unknown> }
+      const liveSpec = await openApiRes.json() as {
+        openapi: string
+        servers: Array<{ url: string }>
+        externalDocs?: { url: string }
+        paths: Record<string, unknown>
+      }
       expect(liveSpec.openapi).toBe('3.1.0')
+      expect(liveSpec.servers[0]?.url).toBe('https://todo-api.example.com')
+      expect(liveSpec.externalDocs?.url).toBe('https://docs.yunle.fun/app/todo')
       for (const p of [
         '/v1/todos/sync',
         '/v1/todos/mutations',
@@ -1010,16 +1032,40 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       }
       const staticSpec = JSON.parse(
         readFileSync(fileURLToPath(new URL('../../../../docs/openapi.json', import.meta.url).href), 'utf8'),
-      ) as { openapi: string, paths: Record<string, unknown> }
-      expect(staticSpec.openapi).toBe('3.1.0')
-      expect(Object.keys(liveSpec.paths).sort()).toEqual(Object.keys(staticSpec.paths).sort())
+      ) as Record<string, unknown>
+      expect(buildOpenApiSpec({
+        serverUrl: 'https://todo-api.yunle.fun',
+        authOrigin: 'https://auth.yunle.fun',
+      })).toEqual(staticSpec)
 
       const docsRes = await app.request('/docs')
       expect(docsRes.status).toBe(200)
       expect(docsRes.headers.get('Content-Type')).toContain('text/html')
+      const docsCsp = docsRes.headers.get('Content-Security-Policy') || ''
+      expect(docsCsp).not.toContain('http://localhost:8787')
+      expect(docsCsp).toContain(`script-src 'self' ${SCALAR_SCRIPT_URL}`)
+      expect(docsCsp).not.toMatch(/script-src[^;]*'unsafe-inline'/)
+      expect(docsCsp).toContain('object-src \'none\'')
       const docsHtml = await docsRes.text()
-      expect(docsHtml).toContain('data-url="/openapi.json"')
-      expect(docsHtml).toContain('@scalar/api-reference')
+      expect(docsHtml).toContain('type="application/json" data-url="/openapi.json"')
+      expect(docsHtml).toContain(`src="${SCALAR_SCRIPT_URL}"`)
+      expect(docsHtml).toContain('integrity="sha384-')
+      expect(docsHtml).toContain('crossorigin="anonymous"')
+
+      // External deployment without explicit PUBLIC_ORIGIN uses same-origin "/" and omits dev localhost CSP.
+      const defaultOriginApp = createServerApp({
+        config: resolveServerConfig({ AUTH_MODE: 'external' }),
+        store,
+      })
+      const defaultSpecRes = await defaultOriginApp.request('/openapi.json')
+      expect(defaultSpecRes.status).toBe(200)
+      const defaultSpec = await defaultSpecRes.json() as { servers: Array<{ url: string }> }
+      expect(defaultSpec.servers[0]?.url).toBe('/')
+      const defaultDocsRes = await defaultOriginApp.request('/docs')
+      expect(defaultDocsRes.status).toBe(200)
+      const defaultDocsCsp = defaultDocsRes.headers.get('Content-Security-Policy') || ''
+      expect(defaultDocsCsp).not.toContain('http://localhost:8787')
+      expect(defaultDocsCsp).toContain('connect-src \'self\' https://auth.yunle.fun')
 
       const docsSlashRes = await app.request('/docs/')
       expect(docsSlashRes.status).toBe(301)

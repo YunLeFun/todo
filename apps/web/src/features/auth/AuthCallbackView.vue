@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { useAuth } from './use-auth'
+import { UpgradeAuthAbortedError, useAuth } from './use-auth'
 
 const router = useRouter()
 const { completeCallback, startLogin } = useAuth()
 
 const errorMessage = ref<string | null>(null)
+const isUpgradeAborted = ref(false)
 const loading = ref(true)
 
 onMounted(async () => {
@@ -17,6 +18,7 @@ onMounted(async () => {
     await router.replace('/')
   }
   catch (error) {
+    isUpgradeAborted.value = error instanceof UpgradeAuthAbortedError
     errorMessage.value = error instanceof Error
       ? error.message
       : '登录回调处理失败'
@@ -52,6 +54,7 @@ onMounted(async () => {
 
       <div v-if="!loading" class="flex gap-2.5 items-center">
         <button
+          v-if="!isUpgradeAborted"
           type="button"
           class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
           @click="startLogin"
@@ -61,10 +64,13 @@ onMounted(async () => {
         </button>
         <button
           type="button"
-          class="text-sm text-fg font-medium px-4 py-2.5 border border-border rounded-ylf-sm bg-surface inline-flex cursor-pointer transition items-center justify-center hover:bg-bg-soft"
+          class="text-sm font-medium px-4 py-2.5 rounded-ylf-sm inline-flex cursor-pointer transition items-center justify-center"
+          :class="isUpgradeAborted
+            ? 'bg-brand text-fg-onAccent flex-1 hover:bg-brand-hover'
+            : 'border border-border bg-surface text-fg hover:bg-bg-soft'"
           @click="router.replace('/')"
         >
-          返回本地模式
+          {{ isUpgradeAborted ? '返回待办' : '返回本地模式' }}
         </button>
       </div>
     </section>

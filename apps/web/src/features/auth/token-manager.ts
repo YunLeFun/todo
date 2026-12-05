@@ -1,6 +1,6 @@
 import type { AuthConfig, AuthProfile, AuthSnapshot, OAuthTokenResponse, PersistedAuthSession } from './types'
 import { getDeploymentId, getDeploymentStorageSuffix, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
-import { OAuthTokenError, refreshAccessToken, sanitizeAvatarUrl } from './oauth-client'
+import { extractJwtScopes, OAuthTokenError, refreshAccessToken, sanitizeAvatarUrl } from './oauth-client'
 
 const SESSION_KEY = 'yunlefun.todo.session.v1'
 const CHANNEL_NAME = 'yunlefun-todo-auth'
@@ -46,10 +46,31 @@ export interface TokenManager {
   getAccessToken: (options?: GetAccessTokenOptions) => Promise<string>
   setSession: (uid: string, tokenResponse: OAuthTokenResponse, profile?: AuthProfile | null) => void
   updateProfile: (uid: string, expectedSessionId: string, profile: AuthProfile | null) => boolean
+  updateProfileScopeGranted: (
+    uid: string,
+    expectedSessionId: string,
+    granted: boolean,
+    options?: { onlyIfUnknown?: boolean },
+  ) => boolean
   markReauthRequired: (uid?: string, expectedSessionId?: string) => void
   clearSession: () => void
   subscribe: (listener: (snapshot: AuthSnapshot) => void) => () => void
   dispose: () => void
+}
+
+function resolveProfileScopeGranted(
+  tokenResponse: Pick<OAuthTokenResponse, 'access_token' | 'scope'>,
+  configuredScopes: string,
+): boolean | undefined {
+  if (!configuredScopes.split(/\s+/).includes('profile'))
+    return true
+  const jwtScopes = extractJwtScopes(tokenResponse.access_token)
+  if (jwtScopes !== null)
+    return jwtScopes.includes('profile')
+  const responseScopes = tokenResponse.scope?.trim().split(/\s+/).filter(Boolean)
+  if (responseScopes && responseScopes.length > 0)
+    return responseScopes.includes('profile')
+  return undefined
 }
 
 /**
@@ -141,6 +162,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
           ? parsed.updatedAt
           : 0,
         profile: sanitizeStoredProfile(parsed.profile),
+        ...(typeof parsed.profileScopeGranted === 'boolean'
+          ? { profileScopeGranted: parsed.profileScopeGranted }
+          : {}),
       }
     }
     catch {
@@ -165,15 +189,18 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
         uid: null,
         sessionId: null,
         profile: null,
+        profileScopeGranted: null,
       }
     }
     const profile = persisted.profile ?? null
+    const profileScopeGranted = persisted.profileScopeGranted ?? null
     if (persisted.reauthRequired || !persisted.refreshToken) {
       return {
         status: 'reauth_required',
         uid: persisted.uid,
         sessionId: persisted.sessionId,
         profile,
+        profileScopeGranted,
       }
     }
     return {
@@ -181,6 +208,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       uid: persisted.uid,
       sessionId: persisted.sessionId,
       profile,
+      profileScopeGranted,
     }
   }
 
@@ -306,6 +334,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
           throw new ReauthRequiredError('账号状态已变更，请重新登录')
         }
         const nextRefreshToken = refreshed.refresh_token || latest.refreshToken
+        const profileScopeGranted = resolveProfileScopeGranted(refreshed, options.config.scopes)
+          ?? after.profileScopeGranted
+          ?? latest.profileScopeGranted
         writePersisted({
           uid: latest.uid,
           sessionId: latest.sessionId,
@@ -314,6 +345,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
           reauthRequired: false,
           updatedAt: now(),
           profile: after.profile ?? latest.profile ?? null,
+          ...(typeof profileScopeGranted === 'boolean'
+            ? { profileScopeGranted }
+            : {}),
         })
         memoryToken = {
           token: refreshed.access_token,
@@ -343,6 +377,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
               reauthRequired: true,
               updatedAt: now(),
               profile: after.profile ?? latest.profile ?? null,
+              ...(typeof (after.profileScopeGranted ?? latest.profileScopeGranted) === 'boolean'
+                ? { profileScopeGranted: after.profileScopeGranted ?? latest.profileScopeGranted }
+                : {}),
             })
             broadcast({
               type: 'reauth-required',
@@ -362,6 +399,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
   function setSession(uid: string, tokenResponse: OAuthTokenResponse, profile?: AuthProfile | null): void {
     const sessionId = crypto.randomUUID()
     const refreshToken = tokenResponse.refresh_token ?? ''
+    const profileScopeGranted = resolveProfileScopeGranted(tokenResponse, options.config.scopes)
     memoryToken = {
       token: tokenResponse.access_token,
       expiresAt: now() + (tokenResponse.expires_in ?? 300) * 1000,
@@ -376,6 +414,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       reauthRequired: !refreshToken,
       updatedAt: now(),
       profile: sanitizeStoredProfile(profile),
+      ...(typeof profileScopeGranted === 'boolean'
+        ? { profileScopeGranted }
+        : {}),
     })
     broadcast({
       type: 'session-updated',
@@ -405,6 +446,34 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     return true
   }
 
+  function updateProfileScopeGranted(
+    uid: string,
+    expectedSessionId: string,
+    granted: boolean,
+    updateOptions?: { onlyIfUnknown?: boolean },
+  ): boolean {
+    const current = readPersisted()
+    if (!current || current.uid !== uid || current.sessionId !== expectedSessionId)
+      return false
+    if (updateOptions?.onlyIfUnknown && typeof current.profileScopeGranted === 'boolean')
+      return false
+    if (current.profileScopeGranted === granted)
+      return true
+    writePersisted({
+      ...current,
+      deploymentId: currentDeploymentId,
+      profileScopeGranted: granted,
+    })
+    broadcast({
+      type: 'session-updated',
+      uid,
+      sessionId: expectedSessionId,
+      deploymentId: currentDeploymentId,
+    })
+    notify()
+    return true
+  }
+
   function markReauthRequired(uid?: string, expectedSessionId?: string): void {
     const current = readPersisted()
     if (!current)
@@ -422,6 +491,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       reauthRequired: true,
       updatedAt: now(),
       profile: current.profile ?? null,
+      ...(typeof current.profileScopeGranted === 'boolean'
+        ? { profileScopeGranted: current.profileScopeGranted }
+        : {}),
     })
     broadcast({
       type: 'reauth-required',
@@ -459,6 +531,7 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
     getAccessToken,
     setSession,
     updateProfile,
+    updateProfileScopeGranted,
     markReauthRequired,
     clearSession,
     subscribe,

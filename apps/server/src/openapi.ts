@@ -5,10 +5,15 @@ export interface BuildOpenApiSpecOptions {
 
 const DEFAULT_SERVER_URL = 'https://todo-api.yunle.fun'
 const DEFAULT_AUTH_ORIGIN = 'https://auth.yunle.fun'
+export const SCALAR_SCRIPT_URL = 'https://cdn.jsdelivr.net/npm/@scalar/api-reference@1.87.0/dist/browser/standalone.js'
+export const SCALAR_SCRIPT_INTEGRITY = 'sha384-+sgZYb2eSTs2GLw3iFI0qYbCoogQntMNTpDj7r+JdL53zyrzVGjlh2zhF9SPmc7M'
 
 function normalizeOrigin(raw: string | undefined, fallback: string): string {
-  const trimmed = raw?.trim().replace(/\/+$/, '')
-  return trimmed || fallback
+  const trimmed = raw?.trim()
+  if (trimmed === '/')
+    return '/'
+  const normalized = trimmed?.replace(/\/+$/, '')
+  return normalized || fallback
 }
 
 /**
@@ -56,12 +61,24 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
     info: {
       title: '云乐坊待办同步 API（YunLeFun Todo Sync）',
       version: '1.0.0',
-      description: '离线优先跨端待办增量同步、幂等变更、批量迁移导入与全量备份导出协议。所有客户端通过 OAuth2 S256 PKCE 换取短效 `at+jwt` 资源令牌并按 `Yunle-Todo-Subject` 隔离本地数据分区。',
+      description: [
+        '离线优先跨端待办增量同步、幂等变更、批量迁移导入与全量备份导出协议。所有客户端通过 OAuth2 S256 PKCE 换取短效 `at+jwt` 资源令牌（官方生产 300 秒、自建模式 900 秒，以响应 `expires_in` 为准）并按 `Yunle-Todo-Subject` 隔离本地数据分区。',
+        '',
+        '相关入口：[Web 客户端 (todo.yunle.fun)](https://todo.yunle.fun) · [云乐坊开发者文档](https://docs.yunle.fun/app/todo) · [GitHub 仓库 (YunLeFun/todo)](https://github.com/YunLeFun/todo) · [自建部署指南](https://github.com/YunLeFun/todo/blob/main/docs/self-hosting.md)',
+        '',
+        '交互调试提示：在 Scalar 页面调试受保护接口时，请直接粘贴已签发的 `at+jwt` Bearer 访问令牌（`bearerAuth`）；OAuth2 授权码流程须使用已登记的回调地址、S256 PKCE 与对应 `resource` 参数。',
+      ].join('\n'),
+    },
+    externalDocs: {
+      description: '云乐坊开发者文档 · 云待办同步 API 接入指南',
+      url: 'https://docs.yunle.fun/app/todo',
     },
     servers: [
       {
         url: serverUrl,
-        description: 'Todo Sync API Origin',
+        description: serverUrl === '/'
+          ? 'Current Todo Sync API Origin (same-origin)'
+          : 'Todo Sync API Origin',
       },
     ],
     tags: [
@@ -145,24 +162,24 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: '按游标增量拉取清单、待办与墓碑删除记录',
           operationId: 'syncTodos',
           security: [
+            { bearerAuth: [] },
             {
               oauth2: ['todos:read'],
             },
-            { bearerAuth: [] },
           ],
           parameters: [
             {
               name: 'cursor',
               in: 'query',
               required: false,
-              description: '64 位非负整数游标字符串，首次拉取传 `"0"`',
+              description: '64 位有符号非负整数游标字符串（`0`–`9223372036854775807`，首次拉取传 `"0"`；纯数字串的前导零会被规范化，不得含空白或重复传参）',
               schema: { type: 'string', pattern: '^\\d{1,19}$', default: '0' },
             },
             {
               name: 'limit',
               in: 'query',
               required: false,
-              description: '单页返回条数（1–100，默认 50）',
+              description: '单页返回条数（`1`–`100`，默认 `50`；禁止前导零、空白或重复传参）',
               schema: {
                 type: 'integer',
                 minimum: 1,
@@ -199,10 +216,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: '幂等写入单条清单或待办变更（新建 / 更新 / 墓碑删除）',
           operationId: 'applyTodoMutation',
           security: [
+            { bearerAuth: [] },
             {
               oauth2: ['todos:write'],
             },
-            { bearerAuth: [] },
           ],
           requestBody: {
             required: true,
@@ -257,10 +274,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: '预检批量迁移记录（只读，不写入数据库）',
           operationId: 'previewTodoImport',
           security: [
+            { bearerAuth: [] },
             {
               oauth2: ['todos:write'],
             },
-            { bearerAuth: [] },
           ],
           requestBody: {
             required: true,
@@ -306,10 +323,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: '事务化写入批量迁移记录（lists-first，最多 50 条）',
           operationId: 'applyTodoImport',
           security: [
+            { bearerAuth: [] },
             {
               oauth2: ['todos:write'],
             },
-            { bearerAuth: [] },
           ],
           requestBody: {
             required: true,
@@ -355,15 +372,20 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           summary: '导出当前账号全部存活清单与待办的 JSON 快照',
           operationId: 'exportTodos',
           security: [
+            { bearerAuth: [] },
             {
               oauth2: ['todos:read'],
             },
-            { bearerAuth: [] },
           ],
           responses: {
             200: {
               description: '全量 JSON 备份快照',
-              headers: subjectHeaderRef,
+              headers: {
+                ...subjectHeaderRef,
+                'Content-Disposition': {
+                  $ref: '#/components/headers/ContentDisposition',
+                },
+              },
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/ExportSnapshot' },
@@ -371,22 +393,41 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               },
             },
             ...standardAuthErrors,
+            503: {
+              description: '快照并发冲突（`export_conflict`，附带 `Retry-After`）或上游 JWKS / 账号状态 / 数据库暂不可用',
+              headers: {
+                'Retry-After': {
+                  $ref: '#/components/headers/RetryAfter',
+                },
+              },
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
           },
         },
       },
     },
     components: {
       securitySchemes: {
+        bearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          bearerFormat: 'at+jwt',
+          description: '在 Scalar 交互文档调试时可直接粘贴由认证服务签发的 `at+jwt` 访问令牌（官方 300 秒、自建 900 秒，以 `expires_in` 为准）',
+        },
         oauth2: {
           type: 'oauth2',
-          description: 'OAuth 2.0 授权码 + S256 PKCE（`resource` 须指定为本 API 域名）',
+          description: 'OAuth 2.0 授权码 + S256 PKCE（授权与换票均须携带已登记 `redirect_uri` 与 `resource` 参数）',
           flows: {
             authorizationCode: {
               authorizationUrl: `${authOrigin}/api/auth/oauth2/authorize`,
               tokenUrl: `${authOrigin}/api/auth/oauth2/token`,
               scopes: {
                 'openid': 'OpenID Connect 主体标识',
-                'profile': '读取显示昵称与头像（/oauth2/userinfo）',
+                'profile': '读取显示昵称与头像（/oauth2/userinfo；自建模式返回昵称与用户名，不含头像）',
                 'offline_access': '签发轮换 Refresh Token',
                 'todos:read': '读取增量同步与导出全量快照',
                 'todos:write': '提交变更与执行批量导入',
@@ -394,17 +435,19 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             },
           },
         },
-        bearerAuth: {
-          type: 'http',
-          scheme: 'bearer',
-          bearerFormat: 'at+jwt',
-          description: '由认证服务签发的短效 `at+jwt` 访问令牌',
-        },
       },
       headers: {
         YunleTodoSubject: {
           description: '经服务端验签确认的权威账号主体 UID，客户端用于隔离本地存储分区与校验账号一致',
           schema: { type: 'string' },
+        },
+        ContentDisposition: {
+          description: '导出 JSON 备份时的附件下载头（例如 `attachment; filename="yunle-todo-backup.json"`）',
+          schema: { type: 'string' },
+        },
+        RetryAfter: {
+          description: '触发 `export_conflict` 等瞬态限流/冲突响应时建议退避重试的秒数',
+          schema: { type: 'string', example: '1' },
         },
       },
       schemas: {
@@ -454,12 +497,40 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               ],
             },
             listId: {
-              type: ['string', 'null'],
+              oneOf: [
+                { type: 'string' },
+                { type: 'null' },
+              ],
               description: '所属清单 UUID；省略或为 null 表示放在默认收件箱',
             },
           },
         },
-        TodoRecord: {
+        TodoImportTaskValue: {
+          type: 'object',
+          additionalProperties: true,
+          required: ['title', 'status'],
+          properties: {
+            title: { type: 'string', minLength: 1, maxLength: 512 },
+            status: {
+              type: 'string',
+              enum: [
+                'notStarted',
+                'inProgress',
+                'completed',
+                'waitingOnOthers',
+                'deferred',
+              ],
+            },
+            listId: {
+              oneOf: [
+                { type: 'string', format: 'uuid' },
+                { type: 'null' },
+              ],
+              description: '批量导入时所属清单必须为有效 UUID 或 null（省略表示默认收件箱）',
+            },
+          },
+        },
+        TodoListRecord: {
           type: 'object',
           required: [
             'id',
@@ -471,24 +542,57 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           ],
           properties: {
             id: { type: 'string', format: 'uuid' },
-            kind: {
-              type: 'string',
-              enum: ['list', 'task'],
-            },
+            kind: { type: 'string', const: 'list' },
             version: { type: 'integer', minimum: 1 },
             value: {
               oneOf: [
                 { $ref: '#/components/schemas/TodoListValue' },
+                { type: 'null' },
+              ],
+            },
+            updatedAt: { type: 'string', format: 'date-time' },
+            deletedAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+            },
+          },
+        },
+        TodoTaskRecord: {
+          type: 'object',
+          required: [
+            'id',
+            'kind',
+            'version',
+            'value',
+            'updatedAt',
+            'deletedAt',
+          ],
+          properties: {
+            id: { type: 'string', format: 'uuid' },
+            kind: { type: 'string', const: 'task' },
+            version: { type: 'integer', minimum: 1 },
+            value: {
+              oneOf: [
                 { $ref: '#/components/schemas/TodoTaskValue' },
                 { type: 'null' },
               ],
             },
             updatedAt: { type: 'string', format: 'date-time' },
             deletedAt: {
-              type: ['string', 'null'],
-              format: 'date-time',
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
             },
           },
+        },
+        TodoRecord: {
+          oneOf: [
+            { $ref: '#/components/schemas/TodoListRecord' },
+            { $ref: '#/components/schemas/TodoTaskRecord' },
+          ],
         },
         SyncPage: {
           type: 'object',
@@ -502,7 +606,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             hasMore: { type: 'boolean' },
           },
         },
-        MutationRequest: {
+        ListMutationRequest: {
           type: 'object',
           required: [
             'mutationId',
@@ -514,10 +618,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           properties: {
             mutationId: { type: 'string', format: 'uuid' },
             id: { type: 'string', format: 'uuid' },
-            kind: {
-              type: 'string',
-              enum: ['list', 'task'],
-            },
+            kind: { type: 'string', const: 'list' },
             version: { type: 'integer', minimum: 0, maximum: 2147483647 },
             removeGroup: {
               type: 'boolean',
@@ -526,11 +627,38 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             value: {
               oneOf: [
                 { $ref: '#/components/schemas/TodoListValue' },
+                { type: 'null' },
+              ],
+            },
+          },
+        },
+        TaskMutationRequest: {
+          type: 'object',
+          required: [
+            'mutationId',
+            'id',
+            'kind',
+            'version',
+            'value',
+          ],
+          properties: {
+            mutationId: { type: 'string', format: 'uuid' },
+            id: { type: 'string', format: 'uuid' },
+            kind: { type: 'string', const: 'task' },
+            version: { type: 'integer', minimum: 0, maximum: 2147483647 },
+            value: {
+              oneOf: [
                 { $ref: '#/components/schemas/TodoTaskValue' },
                 { type: 'null' },
               ],
             },
           },
+        },
+        MutationRequest: {
+          oneOf: [
+            { $ref: '#/components/schemas/ListMutationRequest' },
+            { $ref: '#/components/schemas/TaskMutationRequest' },
+          ],
         },
         MutationSuccessResponse: {
           type: 'object',
@@ -560,7 +688,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             },
           },
         },
-        ImportMutationItem: {
+        ImportListMutationItem: {
           type: 'object',
           required: [
             'mutationId',
@@ -572,18 +700,33 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           properties: {
             mutationId: { type: 'string', format: 'uuid' },
             id: { type: 'string', format: 'uuid' },
-            kind: {
-              type: 'string',
-              enum: ['list', 'task'],
-            },
+            kind: { type: 'string', const: 'list' },
             version: { type: 'integer', const: 0 },
-            value: {
-              oneOf: [
-                { $ref: '#/components/schemas/TodoListValue' },
-                { $ref: '#/components/schemas/TodoTaskValue' },
-              ],
-            },
+            value: { $ref: '#/components/schemas/TodoListValue' },
           },
+        },
+        ImportTaskMutationItem: {
+          type: 'object',
+          required: [
+            'mutationId',
+            'id',
+            'kind',
+            'version',
+            'value',
+          ],
+          properties: {
+            mutationId: { type: 'string', format: 'uuid' },
+            id: { type: 'string', format: 'uuid' },
+            kind: { type: 'string', const: 'task' },
+            version: { type: 'integer', const: 0 },
+            value: { $ref: '#/components/schemas/TodoImportTaskValue' },
+          },
+        },
+        ImportMutationItem: {
+          oneOf: [
+            { $ref: '#/components/schemas/ImportListMutationItem' },
+            { $ref: '#/components/schemas/ImportTaskMutationItem' },
+          ],
         },
         ImportRequest: {
           type: 'object',
@@ -684,8 +827,8 @@ export function renderScalarDocsHtml(options: RenderScalarDocsHtmlOptions = {}):
     <title>${title}</title>
   </head>
   <body>
-    <script id="api-reference" data-url="${specPath}"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+    <script id="api-reference" type="application/json" data-url="${specPath}"></script>
+    <script src="${SCALAR_SCRIPT_URL}" integrity="${SCALAR_SCRIPT_INTEGRITY}" crossorigin="anonymous"></script>
   </body>
 </html>
 `

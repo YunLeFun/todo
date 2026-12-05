@@ -12,6 +12,7 @@ const emit = defineEmits<{
 
 const store = useTodoStore()
 const {
+  config,
   status,
   uid,
   sessionId,
@@ -22,6 +23,7 @@ const {
   needsReauth,
   needsProfileScopeUpgrade,
   startLogin,
+  upgradeProfileScope,
   switchAccount,
   refreshProfile,
   signOut,
@@ -79,19 +81,19 @@ const accountSubtitle = computed(() => {
   return '数据仅保存在本机浏览器'
 })
 
-function getMenuItems(): HTMLButtonElement[] {
+function getMenuItems(): HTMLElement[] {
   if (!menuRef.value)
     return []
   return [
-    ...menuRef.value.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+    ...menuRef.value.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'),
   ]
 }
 
 async function toggleMenu() {
   menuOpen.value = !menuOpen.value
   if (menuOpen.value) {
-    if (isAuthenticated.value && !hasFriendlyName.value)
-      void refreshProfile({ force: true })
+    if (isAuthenticated.value && (!hasFriendlyName.value || needsProfileScopeUpgrade.value === false))
+      void refreshProfile({ force: !hasFriendlyName.value })
     await nextTick()
     getMenuItems()[0]?.focus()
   }
@@ -107,7 +109,7 @@ function handleMenuKeydown(event: KeyboardEvent) {
   const items = getMenuItems()
   if (!items.length)
     return
-  const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement)
+  const currentIndex = items.indexOf(document.activeElement as HTMLElement)
 
   if (event.key === 'Escape') {
     event.preventDefault()
@@ -242,6 +244,21 @@ async function handleSignOut() {
   await store.switchPartition(null)
   showToast({ message: '已退出账号并切换为本地模式' })
 }
+
+async function handleUpgradeProfileScope() {
+  closeMenu()
+  try {
+    await upgradeProfileScope()
+  }
+  catch (error) {
+    showToast({
+      message: error instanceof Error
+        ? error.message
+        : '发起授权升级失败，请稍后重试',
+      tone: 'warning',
+    })
+  }
+}
 </script>
 
 <template>
@@ -272,11 +289,11 @@ async function handleSignOut() {
           role="separator"
         />
         <button
-          v-if="isAuthenticated && needsProfileScopeUpgrade && !hasFriendlyName"
+          v-if="isAuthenticated && needsProfileScopeUpgrade"
           type="button"
           role="menuitem"
           class="text-brand font-medium px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-brand-soft hover:bg-brand-soft"
-          @click="closeMenu(); startLogin()"
+          @click="handleUpgradeProfileScope"
         >
           <span class="i-lucide-user-round-check shrink-0 size-4.5" />
           <span>同步昵称与头像（升级授权）</span>
@@ -361,6 +378,32 @@ async function handleSignOut() {
           <span class="i-lucide-arrow-left-right shrink-0 size-4.5" />
           <span>切换云乐坊账号</span>
         </button>
+
+        <div class="my-1 bg-border h-px" role="separator" />
+
+        <a
+          role="menuitem"
+          href="https://docs.yunle.fun/app/todo"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+          @click="closeMenu()"
+        >
+          <span class="i-lucide-book-open shrink-0 size-4.5" />
+          <span>开发者与接入文档</span>
+        </a>
+
+        <a
+          role="menuitem"
+          :href="`${config.apiOrigin}/docs`"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+          @click="closeMenu()"
+        >
+          <span class="i-lucide-file-code-2 shrink-0 size-4.5" />
+          <span>API 交互文档</span>
+        </a>
 
         <template v-if="isAuthenticated || needsReauth">
           <div class="my-1 bg-border h-px" role="separator" />

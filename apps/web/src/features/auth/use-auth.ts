@@ -15,7 +15,13 @@ sharedTokenManager.subscribe((next) => {
 })
 
 let inFlightProfileRefresh: { key: string, promise: Promise<void> } | null = null
-const needsProfileScopeUpgrade = ref(false)
+
+export class UpgradeAuthAbortedError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'UpgradeAuthAbortedError'
+  }
+}
 
 /**
  * Reactive authentication composable for the Todo Web SPA.
@@ -32,8 +38,14 @@ export function useAuth() {
   const avatarUrl = computed(() => snapshot.value.profile?.avatarUrl ?? null)
   const isAuthenticated = computed(() => snapshot.value.status === 'authenticated')
   const needsReauth = computed(() => snapshot.value.status === 'reauth_required')
+  const needsProfileScopeUpgrade = computed(
+    () => snapshot.value.status === 'authenticated' && snapshot.value.profileScopeGranted === false,
+  )
 
-  async function beginAuthFlow(prompt?: 'login select_account'): Promise<void> {
+  async function beginAuthFlow(
+    prompt?: 'login select_account',
+    extra?: { expectedUpgradeUid?: string, expectedUpgradeSessionId?: string },
+  ): Promise<void> {
     if (isRuntimeConfigDegraded())
       throw new Error('未能加载服务端运行配置，请刷新页面后重试')
     const redirectUri = `${window.location.origin}/auth/callback`
@@ -48,6 +60,12 @@ export function useAuth() {
       codeVerifier,
       redirectUri,
       deploymentId: getDeploymentId(config),
+      ...(extra?.expectedUpgradeUid
+        ? { expectedUpgradeUid: extra.expectedUpgradeUid }
+        : {}),
+      ...(extra?.expectedUpgradeSessionId
+        ? { expectedUpgradeSessionId: extra.expectedUpgradeSessionId }
+        : {}),
       createdAt: Date.now(),
     }, window.sessionStorage, getDeploymentStorageSuffix(config))
 
@@ -62,6 +80,13 @@ export function useAuth() {
 
   async function startLogin(): Promise<void> {
     return beginAuthFlow()
+  }
+
+  async function upgradeProfileScope(): Promise<void> {
+    return beginAuthFlow(undefined, {
+      expectedUpgradeUid: snapshot.value.uid ?? undefined,
+      expectedUpgradeSessionId: snapshot.value.sessionId ?? undefined,
+    })
   }
 
   async function switchAccount(): Promise<void> {
@@ -123,14 +148,20 @@ export function useAuth() {
     if (!subject)
       throw new Error('同步服务未返回 Yunle-Todo-Subject 响应头，请检查服务端 CORS exposedHeaders 配置')
 
+    if (flow.expectedUpgradeUid && flow.expectedUpgradeUid !== subject)
+      throw new UpgradeAuthAbortedError(`当前云乐坊登录账号（${subject}）与待升级账号（${flow.expectedUpgradeUid}）不一致，已取消切换；请返回菜单并使用「切换云乐坊账号」`)
+
     let resolvedProfile = null
-    const grantedScopes = extractJwtScopes(tokens.access_token)
+    const jwtScopes = extractJwtScopes(tokens.access_token)
+    const grantedScopes = jwtScopes
+      ?? (tokens.scope?.trim()
+        ? tokens.scope.trim().split(/\s+/).filter(Boolean)
+        : null)
     const missingProfileScope = Boolean(
       grantedScopes
       && config.scopes.split(/\s+/).includes('profile')
       && !grantedScopes.includes('profile'),
     )
-    needsProfileScopeUpgrade.value = missingProfileScope
     if (!missingProfileScope) {
       try {
         const userInfo = await fetchUserInfo(config, tokens.access_token)
@@ -139,6 +170,17 @@ export function useAuth() {
       }
       catch {
         // Best-effort profile enrichment must never block login completion.
+      }
+    }
+
+    if (flow.expectedUpgradeUid) {
+      const active = sharedTokenManager.getSnapshot()
+      if (
+        active.status !== 'authenticated'
+        || active.uid !== flow.expectedUpgradeUid
+        || (flow.expectedUpgradeSessionId && active.sessionId !== flow.expectedUpgradeSessionId)
+      ) {
+        throw new UpgradeAuthAbortedError('授权期间当前账号已退出或已在其他标签页切换，已取消本次授权升级')
       }
     }
 
@@ -154,9 +196,14 @@ export function useAuth() {
       return
 
     const force = options?.force === true
+    if (!force && current.profileScopeGranted === false)
+      return
+
     const lastUpdated = current.profile?.updatedAt ?? 0
     const age = Date.now() - lastUpdated
-    if (!force && lastUpdated > 0 && age >= 0 && age < PROFILE_TTL_MS)
+    const profileFresh = lastUpdated > 0 && age >= 0 && age < PROFILE_TTL_MS
+    const grantUnknown = current.profileScopeGranted === null
+    if (!force && !grantUnknown && profileFresh)
       return
 
     const expectedUid = current.uid
@@ -172,14 +219,21 @@ export function useAuth() {
           expectedUid,
           expectedSessionId,
         })
+        const latestBeforeFetch = sharedTokenManager.getSnapshot()
+        if (latestBeforeFetch.uid !== expectedUid || latestBeforeFetch.sessionId !== expectedSessionId)
+          return
+
+        const requiresProfileScope = config.scopes.split(/\s+/).includes('profile')
         const grantedScopes = extractJwtScopes(accessToken)
-        const missingProfileScope = Boolean(
-          grantedScopes
-          && config.scopes.split(/\s+/).includes('profile')
-          && !grantedScopes.includes('profile'),
-        )
-        needsProfileScopeUpgrade.value = missingProfileScope
-        if (missingProfileScope)
+        if (requiresProfileScope && grantedScopes !== null) {
+          const hasProfileScope = grantedScopes.includes('profile')
+          if (latestBeforeFetch.profileScopeGranted === null)
+            sharedTokenManager.updateProfileScopeGranted(expectedUid, expectedSessionId, hasProfileScope, { onlyIfUnknown: true })
+          if (!hasProfileScope)
+            return
+        }
+
+        if (!force && profileFresh)
           return
 
         const info = await fetchUserInfo(config, accessToken)
@@ -213,7 +267,6 @@ export function useAuth() {
   }
 
   function signOut(): void {
-    needsProfileScopeUpgrade.value = false
     sharedTokenManager.clearSession()
   }
 
@@ -229,6 +282,7 @@ export function useAuth() {
     needsReauth,
     needsProfileScopeUpgrade,
     startLogin,
+    upgradeProfileScope,
     switchAccount,
     completeCallback,
     refreshProfile,

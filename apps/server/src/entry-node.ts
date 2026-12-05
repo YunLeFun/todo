@@ -143,15 +143,17 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
 
     app.get('*', async (c, next) => {
       const reqPath = c.req.path
+      const normalizedReqPath = reqPath.length > 1
+        ? reqPath.replace(/\/+$/, '')
+        : reqPath
       if (
-        reqPath.startsWith('/api/')
-        || reqPath.startsWith('/v1/')
-        || reqPath === '/health'
-        || reqPath === '/healthz'
-        || reqPath === '/openapi.json'
-        || reqPath === '/docs'
-        || reqPath === '/docs/'
-        || reqPath === '/runtime-config.json'
+        normalizedReqPath.startsWith('/api/')
+        || normalizedReqPath.startsWith('/v1/')
+        || normalizedReqPath === '/health'
+        || normalizedReqPath === '/healthz'
+        || normalizedReqPath === '/openapi.json'
+        || normalizedReqPath === '/docs'
+        || normalizedReqPath === '/runtime-config.json'
       ) {
         return next()
       }

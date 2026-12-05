@@ -26,6 +26,20 @@ function createMemoryWebStorage(): Storage {
   }
 }
 
+function toBase64Url(value: string): string {
+  const bytes = new TextEncoder().encode(value)
+  let binary = ''
+  for (const byte of bytes)
+    binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
+}
+
+function makeFakeJwt(scope: string): string {
+  const header = toBase64Url(JSON.stringify({ alg: 'EdDSA', typ: 'at+jwt' }))
+  const payload = toBase64Url(JSON.stringify({ sub: 'uid-1', scope }))
+  return `${header}.${payload}.sig`
+}
+
 describe('tokenManager', () => {
   it('stores only refresh metadata in storage and serializes concurrent refresh calls', async () => {
     const storage = createMemoryWebStorage()
@@ -167,6 +181,7 @@ describe('tokenManager', () => {
       uid: 'uid-1',
       sessionId,
       profile: null,
+      profileScopeGranted: null,
     })
 
     nextStatus = 400
@@ -176,6 +191,7 @@ describe('tokenManager', () => {
       uid: 'uid-1',
       sessionId,
       profile: null,
+      profileScopeGranted: null,
     })
     manager.dispose()
   })
@@ -232,6 +248,7 @@ describe('tokenManager', () => {
         avatarUrl: 'https://api.yunle.fun/v1/avatars/a.webp',
         updatedAt: 1_000_000,
       },
+      profileScopeGranted: null,
     })
 
     // Switching account must reject stale profile updates from the previous session.
@@ -322,6 +339,7 @@ describe('tokenManager', () => {
       uid: null,
       sessionId: null,
       profile: null,
+      profileScopeGranted: null,
     })
     selfHostedManager.setSession('uid-custom', {
       access_token: 'at-custom',
@@ -332,5 +350,55 @@ describe('tokenManager', () => {
     expect(storage.getItem('yunlefun.todo.session.v1')).toContain('rt-legacy')
     expect(selfHostedManager.getSnapshot().uid).toBe('uid-custom')
     selfHostedManager.dispose()
+  })
+
+  it('tracks profileScopeGranted per session, on rotation, and blocks stale updates across sessions', async () => {
+    const storage = createMemoryWebStorage()
+    let currentTime = 1_000_000
+    let rotatedScope = 'openid profile todos:read todos:write'
+
+    const manager = createTokenManager({
+      config,
+      storage,
+      locks: null,
+      fetchImpl: async () => Response.json({
+        access_token: makeFakeJwt(rotatedScope),
+        refresh_token: 'rt-rotated',
+        expires_in: 300,
+      }),
+      now: () => currentTime,
+    })
+
+    // Legacy token missing `profile` persists profileScopeGranted=false.
+    manager.setSession('uid-1', {
+      access_token: makeFakeJwt('openid offline_access todos:read todos:write'),
+      refresh_token: 'rt-1',
+      expires_in: 300,
+    })
+    const sess1 = manager.getSnapshot().sessionId!
+    expect(manager.getSnapshot().profileScopeGranted).toBe(false)
+
+    // Token rotation recomputes profileScopeGranted from the new JWT.
+    currentTime += 300_000
+    await manager.getAccessToken()
+    expect(manager.getSnapshot().profileScopeGranted).toBe(true)
+
+    // New session with missing profile stops trusting old session grant; stale writes fail.
+    rotatedScope = 'openid todos:read todos:write'
+    manager.setSession('uid-2', {
+      access_token: makeFakeJwt('openid todos:read todos:write'),
+      refresh_token: 'rt-2',
+      expires_in: 300,
+    })
+    const sess2 = manager.getSnapshot().sessionId!
+    expect(manager.getSnapshot().profileScopeGranted).toBe(false)
+    expect(manager.updateProfileScopeGranted('uid-1', sess1, true)).toBe(false)
+    expect(manager.updateProfileScopeGranted('uid-2', sess2, true)).toBe(true)
+    expect(manager.getSnapshot().profileScopeGranted).toBe(true)
+    // Legacy-only backfill (onlyIfUnknown) must NOT overwrite an already-known grant.
+    expect(manager.updateProfileScopeGranted('uid-2', sess2, false, { onlyIfUnknown: true })).toBe(false)
+    expect(manager.getSnapshot().profileScopeGranted).toBe(true)
+
+    manager.dispose()
   })
 })

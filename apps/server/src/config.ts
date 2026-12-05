@@ -9,6 +9,7 @@ export interface OAuthClientRegistration {
 export interface ServerConfig {
   authMode: AuthMode
   publicOrigin: string
+  publicOriginExplicit: boolean
   authOrigin: string
   todoResource: string
   corsOrigins: string[]
@@ -131,6 +132,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     throw new Error(`External auth issuer mismatch: got ${externalAuthIssuer}, expected ${expectedAuthIssuer}`)
   const externalJwksUrl = (env.EXTERNAL_JWKS_URL?.trim() || `${externalAuthIssuer}/jwks`)
 
+  const publicOriginExplicit = Boolean(env.PUBLIC_ORIGIN?.trim())
   const publicOrigin = normalizeHttpOrigin(env.PUBLIC_ORIGIN, DEFAULT_PUBLIC_ORIGIN)
   const defaultAuthOrigin = authMode === 'external'
     ? new URL(externalAuthIssuer).origin
@@ -251,6 +253,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   return {
     authMode,
     publicOrigin,
+    publicOriginExplicit,
     authOrigin,
     todoResource,
     corsOrigins,

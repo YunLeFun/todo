@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
+import { decodeJwt } from 'jose'
 import { describe, expect, it } from 'vitest'
 import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
@@ -269,7 +270,34 @@ describe.each(['node-sqlite', 'd1'] as const)('self-hosted OAuth2 PKCE & family 
         }).toString(),
       })
       expect(okReg.status).toBe(302)
+      const okLocation = new URL(okReg.headers.get('Location')!)
       expect(okReg.headers.get('Location')).toMatch(/^fun\.yunle\.todo:\/oauth\/callback\?/)
+
+      // Without `profile` scope, /oauth2/userinfo only returns `sub` (no name or preferred_username).
+      const aliceCode = okLocation.searchParams.get('code')!
+      const aliceTokenRes = await app.request('/api/auth/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: 'todo-ios',
+          resource: 'https://todo.home.arpa',
+          redirect_uri: 'fun.yunle.todo:/oauth/callback',
+          code: aliceCode,
+          code_verifier: verifier,
+        }).toString(),
+      })
+      expect(aliceTokenRes.status).toBe(200)
+      const aliceTokens = await aliceTokenRes.json() as { access_token: string, id_token: string }
+      const aliceIdPayload = decodeJwt(aliceTokens.id_token) as Record<string, unknown>
+      expect(aliceIdPayload.name).toBeUndefined()
+      expect(aliceIdPayload.preferred_username).toBeUndefined()
+      const aliceUserinfoRes = await app.request('/api/auth/oauth2/userinfo', {
+        headers: { Authorization: `Bearer ${aliceTokens.access_token}` },
+      })
+      expect(aliceUserinfoRes.status).toBe(200)
+      const aliceUserinfo = await aliceUserinfoRes.json() as Record<string, unknown>
+      expect(Object.keys(aliceUserinfo)).toEqual(['sub'])
 
       // Attempting a 3rd user must hit MAX_USERS=2 (409)
       const thirdAuth = await app.request(

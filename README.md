@@ -1,6 +1,6 @@
-# 云待办 · todo.yunle.fun
+# 云待办 · [todo.yunle.fun](https://todo.yunle.fun)
 
-离线优先的云待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios` + `apps/server`），默认接入云乐坊官方同步与 OAuth2 PKCE 授权服务，同时支持完整自建部署。
+离线优先的云待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios` + `apps/server`），默认接入[云乐坊官方同步与开发者文档（docs.yunle.fun/app/todo）](https://docs.yunle.fun/app/todo)描述的 OAuth2 PKCE 授权与增量同步服务，同时支持完整自建部署。
 
 ## 仓库结构
 
@@ -48,7 +48,7 @@ pnpm ios:build    # 构建 iOS Simulator Debug 应用及 Widget 扩展
 pnpm ios:test     # 在现有 iOS Simulator 上运行 YunleTodoTests
 ```
 
-> 注：iOS 端使用 `ASWebAuthenticationSession` OAuth2 S256 PKCE（`todo-ios` / `fun.yunle.todo:/oauth/callback`），开启线上云同步前需在 `YunLeFun/api` 的 `services/auth/registry.mjs` 与 `src/todos/todo-auth.ts` 放行 `todo-ios` 客户端；未登录时可纯本地离线使用。真机签名配置位于 `apps/ios/Config/Base.xcconfig`，个人本地临时 Team / Bundle ID 覆盖可写入被 git 忽略的 `apps/ios/Config/Local.xcconfig`。
+> 注：iOS 端使用 `ASWebAuthenticationSession` OAuth2 S256 PKCE（`todo-ios` / `fun.yunle.todo:/oauth/callback`），`apps/server` 的 `EXTERNAL_ALLOWED_CLIENT_IDS` 与官方认证库 `YunLeFun/api/services/auth/registry.mjs` 均已预先登记并放行 `todo-ios`；未登录时可纯本地离线使用。真机签名配置位于 `apps/ios/Config/Base.xcconfig`，个人本地临时 Team / Bundle ID 覆盖可写入被 git 忽略的 `apps/ios/Config/Local.xcconfig`。
 
 ## 质量校验与文档生成
 
@@ -63,7 +63,9 @@ pnpm ios:build              # iOS Simulator 构建
 
 ## 文档索引
 
-- [API 协议与 OpenAPI 接入指南](docs/api.md) · [在线交互文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs) · [OpenAPI 3.1 规范 (openapi.json)](docs/openapi.json)
+- [在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 · 云待办接入指南 (`docs.yunle.fun/app/todo`)](https://docs.yunle.fun/app/todo)
+- [在线交互式 API 文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs) · [线上实时 OpenAPI 3.1 规范 (`todo-api.yunle.fun/openapi.json`)](https://todo-api.yunle.fun/openapi.json)
+- [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 静态规范 (openapi.json)](docs/openapi.json)
 - [自建部署指南（Docker / Cloudflare Workers + D1 / 三端覆写 / 官方生产配置）](docs/self-hosting.md)
 
 ## 微软 To Do 一键授权导入配置（Web）

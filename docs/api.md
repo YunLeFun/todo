@@ -1,12 +1,14 @@
 # 云待办同步 API 协议与接入指南
 
-> 在线交互文档：**`https://todo-api.yunle.fun/docs`**（自建实例：`<PUBLIC_ORIGIN>/docs`）
+> 在线 Web 应用：**[todo.yunle.fun](https://todo.yunle.fun)** · 云乐坊开发者文档：**[docs.yunle.fun/app/todo](https://docs.yunle.fun/app/todo)** · 自建指南：**[self-hosting.md](./self-hosting.md)**
 >
-> 机器可读规范：**OpenAPI 3.1.0**（仓库静态文件：[openapi.json](./openapi.json) · 线上实时地址：`https://todo-api.yunle.fun/openapi.json` · 自建实例：`<PUBLIC_ORIGIN>/openapi.json`）
+> 在线交互文档：**[https://todo-api.yunle.fun/docs](https://todo-api.yunle.fun/docs)**（自建实例：`<PUBLIC_ORIGIN>/docs`）
+>
+> 机器可读规范：**OpenAPI 3.1.0**（仓库静态文件：[openapi.json](./openapi.json) · 线上实时地址：[https://todo-api.yunle.fun/openapi.json](https://todo-api.yunle.fun/openapi.json) · 自建实例：`<PUBLIC_ORIGIN>/openapi.json`）
 
 ## 1. 交互式文档与开源工具生态
 
-服务端在 `GET /docs` 内置了基于 Scalar 的交互式 API 参考页（读取同源 `/openapi.json`），可直接在线浏览、查看 Schema 或调试。
+服务端在 `GET /docs` 内置了基于 Scalar 的交互式 API 参考页（读取同源 `/openapi.json`），可直接在线浏览与查看 Schema；如需在 Scalar 页面内发起试调请求，请直接粘贴已签发的 `at+jwt` Bearer 访问令牌（`bearerAuth`）。
 
 `apps/server` 内置 OpenAPI 3.1 规范生成器（[openapi.ts](../apps/server/src/openapi.ts)），运行时暴露 `/openapi.json`，也可在本地通过以下命令重新生成仓库静态规范：
 
@@ -42,13 +44,13 @@ pnpm docs:openapi
 1. **发起授权**：使用标准 OAuth2 授权码 + S256 PKCE 跳转到 `${authOrigin}/api/auth/oauth2/authorize`，必须传入：
    - `resource`：固定填写目标同步服务域名（官方生产为 `https://todo-api.yunle.fun`）。
    - `scope`：`openid profile offline_access todos:read todos:write`（只读客户端可省略 `todos:write`，不展示头像/昵称可省略 `profile`）。
-2. **令牌结构与校验**：访问令牌为短效 `at+jwt`（5 分钟有效期），服务端校验 `iss`、`aud`（含 `resource`）、`azp === client_id` 与所需 Scope：
+2. **令牌结构与校验**：访问令牌为短效 JWT（官方生产 `at+jwt` 为 `300` 秒有效期，自建模式默认 `900` 秒，客户端统一以响应 `expires_in` 为准），服务端校验 `iss`、`aud`（含 `resource`）、`azp === client_id` 与所需 Scope：
    - `todos:read`：`GET /v1/todos/sync`、`GET /v1/todos/export`
    - `todos:write`：`POST /v1/todos/mutations`、`POST /v1/todos/import/preview`、`POST /v1/todos/import/apply`
 3. **权威主体确认与多端数据隔离**：
    - 登录后先调用一次 `GET /v1/todos/sync?cursor=0&limit=1`，读取响应头 **`Yunle-Todo-Subject`**，以服务端验签确认后的 UID 作为本地存储分区键与离线队列归属键。
 4. **用户信息（昵称 / 头像）**：
-   - 当令牌包含 `profile` Scope 时，请求 `GET ${authOrigin}/api/auth/oauth2/userinfo` 可读取 `sub`、`name` / `nickname`、`preferred_username` 与 `picture`。
+   - 当令牌包含 `profile` Scope 时，请求 `GET ${authOrigin}/api/auth/oauth2/userinfo` 可读取主体信息：官方 `auth.yunle.fun` 返回 `sub`、`name` / `nickname`、`preferred_username` 与 `picture`；自建模式仅在包含 `profile` Scope 时返回 `name` 与 `preferred_username`（不含 `picture`）。
 
 ---
 
@@ -58,7 +60,7 @@ pnpm docs:openapi
 
 - **官方环境（`https://auth.yunle.fun` + `https://todo-api.yunle.fun`）**：
   - 官方待办服务严格遵循**单一入口域名 `https://todo-api.yunle.fun`**（不使用 `api.yunle.fun` 转发或双域名调用），对应 JWT 的单一受众 `resource`。
-  - 当前内置放行的第一方客户端 ID 为：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`（服务端由 `EXTERNAL_ALLOWED_CLIENT_IDS` 控制，同时上游认证中心 `auth.yunle.fun` 未开放动态客户端注册与授权同意页）。
+  - 当前内置放行的第一方客户端 ID 为：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`（服务端由 `EXTERNAL_ALLOWED_CLIENT_IDS` 控制；上游认证中心 `auth.yunle.fun` 已为预登记的第一方客户端提供授权同意流程，但尚未开放第三方动态客户端注册与自主上架）。
 - **自建实例（`AUTH_MODE=self-hosted`）**：
   - 默认内置客户端为 `todo-web`、`todo-android`、`todo-ios`。
 - **后续开放第三方接入的可选扩展方式**：
@@ -71,7 +73,7 @@ pnpm docs:openapi
 
 ### 4.1 增量同步：`GET /v1/todos/sync`
 
-- 查询参数：`cursor`（64 位非负整数字符串，首次传 `"0"`）、`limit`（`1`–`100`，默认 `50`；不得重复传参或带空白/前导零）。
+- 查询参数：`cursor`（64 位有符号非负整数字符串，`0`–`9223372036854775807`，首次传 `"0"`；纯数字前导零如 `"001"` 会被服务端规范化为 `"1"`，但不得带空白或重复传参）、`limit`（`1`–`100`，默认 `50`；禁止前导零、空白或重复传参）。
 - 返回：`{ records, cursor, hasMore }`，每条记录包含 `id`、`kind`（`list` | `task`）、`version`、`value`、`updatedAt`、`deletedAt`。
 - 客户端应在**同一次本地事务**中按 `id` 合并 `records` 并持久化新 `cursor`；`deletedAt` 非空且 `value` 为 `null` 表示墓碑删除。
 
@@ -88,7 +90,7 @@ pnpm docs:openapi
 - **`POST /v1/todos/import/preview` & `POST /v1/todos/import/apply`**：
   - 接收 `{ mutations: [...] }`，每批 `1`–`50` 条 `version: 0` 活跃记录，单条不超过 `60,000` 字节（PG `jsonb::text` 不超 `65,536` 字节），整批不超过 `90,000` 字节；清单可与依赖它的待办放在同批提交（lists-first 顺序执行）。
   - 按条返回 `{ items: [{ id, status }] }`，状态为 `ready`、`created`、`existing`、`conflict`、`deleted` 或 `missing_list`。
-- **`GET /v1/todos/export`**：导出 `{ format: "yunlefun/todo-backup", version: 1, exportedAt, records }` 全量存活快照。
+- **`GET /v1/todos/export`**：导出 `{ format: "yunlefun/todo-backup", version: 1, exportedAt, records }` 全量存活快照；`200` 响应附带 `Content-Disposition` 附件头，遭遇并发读写快照冲突时返回 `503 export_conflict` 与 `Retry-After: 1`（上述响应头均已加入 CORS `Access-Control-Expose-Headers`）。
 
 ### 4.4 错误码约定
 
