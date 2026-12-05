@@ -50,21 +50,21 @@ pnpm ios:test     # 在现有 iOS Simulator 上运行 YunleTodoTests
 
 > 注：iOS 端使用 `ASWebAuthenticationSession` OAuth2 S256 PKCE（`todo-ios` / `fun.yunle.todo:/oauth/callback`），开启线上云同步前需在 `YunLeFun/api` 的 `services/auth/registry.mjs` 与 `src/todos/todo-auth.ts` 放行 `todo-ios` 客户端；未登录时可纯本地离线使用。真机签名配置位于 `apps/ios/Config/Base.xcconfig`，个人本地临时 Team / Bundle ID 覆盖可写入被 git 忽略的 `apps/ios/Config/Local.xcconfig`。
 
-## 质量校验
+## 质量校验与文档生成
 
 ```bash
-pnpm check         # ESLint + 全量 typecheck + Vitest（Web & Server）+ Web & Server 构建
-pnpm android:test  # Android 单元测试
-pnpm android:build # Android Debug 构建
-pnpm ios:test      # iOS 单元测试
-pnpm ios:build     # iOS Simulator 构建
+pnpm check                  # ESLint + 全量 typecheck + Vitest（Web & Server）+ Web & Server 构建
+pnpm docs:openapi           # 根据 apps/server 生成 docs/openapi.json（OpenAPI 3.1.0）
+pnpm android:test           # Android 单元测试
+pnpm android:build          # Android Debug 构建
+pnpm ios:test               # iOS 单元测试
+pnpm ios:build              # iOS Simulator 构建
 ```
 
-## 自建部署
+## 文档索引
 
-支持单容器 Docker（`docker compose up -d --build`，内置 Web + Node 24 `node:sqlite` + 单人/家庭 OAuth2 PKCE 认证 + 可选邀请码注册）与 Cloudflare Workers + D1，三端客户端均可在构建时参数化对接自建后端（官方云端点仍为零配置默认值）。
-
-完整配置说明见 [自建部署指南](docs/self-hosting.md)。
+- [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 规范 (openapi.json)](docs/openapi.json)
+- [自建部署指南（Docker / Cloudflare Workers + D1 / 三端覆写 / 官方生产配置）](docs/self-hosting.md)
 
 ## 微软 To Do 一键授权导入配置（Web）
 

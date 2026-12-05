@@ -11,7 +11,21 @@ const emit = defineEmits<{
 }>()
 
 const store = useTodoStore()
-const { status, uid, sessionId, profile, displayName, avatarUrl, isAuthenticated, needsReauth, startLogin, switchAccount, signOut } = useAuth()
+const {
+  status,
+  uid,
+  sessionId,
+  profile,
+  displayName,
+  avatarUrl,
+  isAuthenticated,
+  needsReauth,
+  needsProfileScopeUpgrade,
+  startLogin,
+  switchAccount,
+  refreshProfile,
+  signOut,
+} = useAuth()
 const { showToast } = useToast()
 const isOnline = useOnline()
 
@@ -76,6 +90,8 @@ function getMenuItems(): HTMLButtonElement[] {
 async function toggleMenu() {
   menuOpen.value = !menuOpen.value
   if (menuOpen.value) {
+    if (isAuthenticated.value && !hasFriendlyName.value)
+      void refreshProfile({ force: true })
     await nextTick()
     getMenuItems()[0]?.focus()
   }
@@ -255,6 +271,17 @@ async function handleSignOut() {
           class="my-1 bg-border h-px"
           role="separator"
         />
+        <button
+          v-if="isAuthenticated && needsProfileScopeUpgrade && !hasFriendlyName"
+          type="button"
+          role="menuitem"
+          class="text-brand font-medium px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-brand-soft hover:bg-brand-soft"
+          @click="closeMenu(); startLogin()"
+        >
+          <span class="i-lucide-user-round-check shrink-0 size-4.5" />
+          <span>同步昵称与头像（升级授权）</span>
+        </button>
+
         <button
           v-if="!isAuthenticated"
           type="button"

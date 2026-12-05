@@ -993,6 +993,26 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
           { id: listId, status: 'existing' },
         ],
       })
+
+      const openApiRes = await app.request('/openapi.json')
+      expect(openApiRes.status).toBe(200)
+      expect(openApiRes.headers.get('Access-Control-Allow-Origin')).toBe('*')
+      const liveSpec = await openApiRes.json() as { openapi: string, paths: Record<string, unknown> }
+      expect(liveSpec.openapi).toBe('3.1.0')
+      for (const p of [
+        '/v1/todos/sync',
+        '/v1/todos/mutations',
+        '/v1/todos/import/preview',
+        '/v1/todos/import/apply',
+        '/v1/todos/export',
+      ]) {
+        expect(liveSpec.paths).toHaveProperty(p)
+      }
+      const staticSpec = JSON.parse(
+        readFileSync(fileURLToPath(new URL('../../../../docs/openapi.json', import.meta.url).href), 'utf8'),
+      ) as { openapi: string, paths: Record<string, unknown> }
+      expect(staticSpec.openapi).toBe('3.1.0')
+      expect(Object.keys(liveSpec.paths).sort()).toEqual(Object.keys(staticSpec.paths).sort())
     }
     finally {
       cleanup()

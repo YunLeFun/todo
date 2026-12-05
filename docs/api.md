@@ -1,0 +1,105 @@
+# 云待办同步 API 协议与接入指南
+
+> 机器可读规范：**OpenAPI 3.1.0**（仓库静态文件：[openapi.json](./openapi.json) · 线上实时地址：`https://todo-api.yunle.fun/openapi.json` · 自建实例：`<PUBLIC_ORIGIN>/openapi.json`）
+
+## 1. 使用开源工具自动生成文档与 SDK
+
+`apps/server` 内置 OpenAPI 3.1 规范生成器（[openapi.ts](../apps/server/src/openapi.ts)），运行时暴露 `/openapi.json`，也可在本地通过以下命令重新生成仓库静态规范：
+
+```bash
+pnpm docs:openapi
+```
+
+支持直接对接主流开源 API 工具生态：
+
+- **交互式文档预览（Scalar / Redocly / Swagger UI）**：
+  ```bash
+  # 使用 Redocly CLI 构建零依赖静态 HTML API 文档
+  npx @redocly/cli build-docs docs/openapi.json -o /tmp/todo-api-docs.html
+
+  # 或使用 Scalar / Swagger UI 直接加载在线 URL
+  # https://todo-api.yunle.fun/openapi.json
+  ```
+- **自动生成 TypeScript 请求类型（`openapi-typescript`）**：
+  ```bash
+  npx openapi-typescript docs/openapi.json -o ./todo-api.d.ts
+  ```
+- **API 调试工具直接导入**：在 **Scalar**、**Bruno**、**Hoppscotch** 或 **Apifox** 中直接粘贴 `https://todo-api.yunle.fun/openapi.json` 或导入 `docs/openapi.json`。
+
+---
+
+## 2. 认证与授权（OAuth 2.0 + S256 PKCE）
+
+| 环境 | 授权端点 (`authOrigin`) | 同步 API (`apiOrigin` / `resource`) |
+|---|---|---|
+| 官方生产 | `https://auth.yunle.fun` | `https://todo-api.yunle.fun` |
+| 自建单源 | `<PUBLIC_ORIGIN>` | `<PUBLIC_ORIGIN>` |
+
+1. **发起授权**：使用标准 OAuth2 授权码 + S256 PKCE 跳转到 `${authOrigin}/api/auth/oauth2/authorize`，必须传入：
+   - `resource`：固定填写目标同步服务域名（官方生产为 `https://todo-api.yunle.fun`）。
+   - `scope`：`openid profile offline_access todos:read todos:write`（只读客户端可省略 `todos:write`，不展示头像/昵称可省略 `profile`）。
+2. **令牌结构与校验**：访问令牌为短效 `at+jwt`（5 分钟有效期），服务端校验 `iss`、`aud`（含 `resource`）、`azp === client_id` 与所需 Scope：
+   - `todos:read`：`GET /v1/todos/sync`、`GET /v1/todos/export`
+   - `todos:write`：`POST /v1/todos/mutations`、`POST /v1/todos/import/preview`、`POST /v1/todos/import/apply`
+3. **权威主体确认与多端数据隔离**：
+   - 登录后先调用一次 `GET /v1/todos/sync?cursor=0&limit=1`，读取响应头 **`Yunle-Todo-Subject`**，以服务端验签确认后的 UID 作为本地存储分区键与离线队列归属键。
+4. **用户信息（昵称 / 头像）**：
+   - 当令牌包含 `profile` Scope 时，请求 `GET ${authOrigin}/api/auth/oauth2/userinfo` 可读取 `sub`、`name` / `nickname`、`preferred_username` 与 `picture`。
+
+---
+
+## 3. 第三方应用接入说明
+
+**当前仅支持预注册白名单客户端，暂不开放任意第三方应用自助注册接入**：
+
+- **官方环境（`https://auth.yunle.fun` + `https://todo-api.yunle.fun`）**：
+  - 官方待办服务严格遵循**单一入口域名 `https://todo-api.yunle.fun`**（不使用 `api.yunle.fun` 转发或双域名调用），对应 JWT 的单一受众 `resource`。
+  - 当前内置放行的第一方客户端 ID 为：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`（服务端由 `EXTERNAL_ALLOWED_CLIENT_IDS` 控制，同时上游认证中心 `auth.yunle.fun` 未开放动态客户端注册与授权同意页）。
+- **自建实例（`AUTH_MODE=self-hosted`）**：
+  - 默认内置客户端为 `todo-web`、`todo-android`、`todo-ios`。
+- **后续开放第三方接入的可选扩展方式**：
+  - 若面向个人自动化脚本 / CLI / MCP 工具，建议后续为已登录用户增加可撤销、分 Scope（`todos:read` / `todos:write`）的 **Personal Access Token（PAT）**；
+  - 若面向多用户第三方 App，需在认证侧增加第三方 OAuth2 客户端登记、Consent 授权确认页及授权撤销界面。
+
+---
+
+## 4. 增量同步、变更幂等与迁移协议
+
+### 4.1 增量同步：`GET /v1/todos/sync`
+
+- 查询参数：`cursor`（64 位非负整数字符串，首次传 `"0"`）、`limit`（`1`–`100`，默认 `50`；不得重复传参或带空白/前导零）。
+- 返回：`{ records, cursor, hasMore }`，每条记录包含 `id`、`kind`（`list` | `task`）、`version`、`value`、`updatedAt`、`deletedAt`。
+- 客户端应在**同一次本地事务**中按 `id` 合并 `records` 并持久化新 `cursor`；`deletedAt` 非空且 `value` 为 `null` 表示墓碑删除。
+
+### 4.2 幂等写入：`POST /v1/todos/mutations`
+
+- 请求体：`{ mutationId, id, kind, version, value, removeGroup? }`
+  - `mutationId`、`id` 为 UUID；新建时 `version: 0`，更新或删除（`value: null`）传当前已知 `version`。
+  - **清单记录（`kind: "list"`）**：仅允许 `title` 与可选 `group: { id, name }`；传统 Web 端重命名未传 `group` 时服务端保留原分组，显式移出分组须传顶层 `removeGroup: true`（原生端直接提交省略 `group` 的完整对象）。
+  - **任务记录（`kind: "task"`）**：必填 `title` 与 `status`（`notStarted` | `inProgress` | `completed` | `waitingOnOthers` | `deferred`），可选 `listId`（省略或 `null` 表示收件箱）。
+- 断网重放规则：客户端须持久化待发送队列并**原样重发同一个 `mutationId` 和请求载荷**。同一 `mutationId` + 相同请求返回原始回执（`200`）；复用同一 `mutationId` 提交不同内容返回 `409 mutation_reused`。
+
+### 4.3 批量迁移与全量备份
+
+- **`POST /v1/todos/import/preview` & `POST /v1/todos/import/apply`**：
+  - 接收 `{ mutations: [...] }`，每批 `1`–`50` 条 `version: 0` 活跃记录，单条不超过 `60,000` 字节（PG `jsonb::text` 不超 `65,536` 字节），整批不超过 `90,000` 字节；清单可与依赖它的待办放在同批提交（lists-first 顺序执行）。
+  - 按条返回 `{ items: [{ id, status }] }`，状态为 `ready`、`created`、`existing`、`conflict`、`deleted` 或 `missing_list`。
+- **`GET /v1/todos/export`**：导出 `{ format: "yunlefun/todo-backup", version: 1, exportedAt, records }` 全量存活快照。
+
+### 4.4 错误码约定
+
+| HTTP 状态 | `error` 常见取值 | 客户端处理建议 |
+|---|---|---|
+| `401` | `unauthorized`、`invalid_token` | 刷新访问令牌后重试一次；若仍失败则重新登录 |
+| `403` | `forbidden`、`insufficient_scope`、`account_disabled` | 检查权限范围、准入白名单或账号状态；停止自动重发 |
+| `409` | `version_conflict`、`mutation_reused`、`list_not_found`、`list_not_empty` | `version_conflict` 附带服务端当前 `record`；合并后用新 `mutationId` 与最新版本提交 |
+| `400` / `413` | `invalid_*`、`payload_too_large` | 修正客户端载荷格式或拆分导入批次 |
+| 网络中断 / `503` | `auth_unavailable`、`status_unavailable`、`service_unavailable`、`export_conflict` | 保留本地离线队列与原 `mutationId`，退避后原样重放（若带 `Retry-After` 优先遵守） |
+
+---
+
+## 5. 数据库迁移与微软待办导入工具
+
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序在业务库执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`）。
+- **SQLite / D1 Schema**：[apps/server/migrations/0001_init.sql](../apps/server/migrations/0001_init.sql)。
+- **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。

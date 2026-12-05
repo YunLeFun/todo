@@ -1,6 +1,6 @@
 import { computed, ref } from 'vue'
 import { getDeploymentId, getDeploymentStorageSuffix, getTodoConfig, isRuntimeConfigDegraded } from '@/config/env'
-import { buildAuthorizeUrl, exchangeAuthorizationCode, fetchUserInfo } from './oauth-client'
+import { buildAuthorizeUrl, exchangeAuthorizationCode, extractJwtScopes, fetchUserInfo } from './oauth-client'
 import { computeCodeChallenge, consumePendingAuthFlow, generateRandomToken, savePendingAuthFlow } from './pkce'
 import { createTokenManager } from './token-manager'
 
@@ -15,6 +15,7 @@ sharedTokenManager.subscribe((next) => {
 })
 
 let inFlightProfileRefresh: { key: string, promise: Promise<void> } | null = null
+const needsProfileScopeUpgrade = ref(false)
 
 /**
  * Reactive authentication composable for the Todo Web SPA.
@@ -123,13 +124,22 @@ export function useAuth() {
       throw new Error('同步服务未返回 Yunle-Todo-Subject 响应头，请检查服务端 CORS exposedHeaders 配置')
 
     let resolvedProfile = null
-    try {
-      const userInfo = await fetchUserInfo(config, tokens.access_token)
-      if (userInfo.sub === subject)
-        resolvedProfile = userInfo.profile
-    }
-    catch {
-      // Best-effort profile enrichment must never block login completion.
+    const grantedScopes = extractJwtScopes(tokens.access_token)
+    const missingProfileScope = Boolean(
+      grantedScopes
+      && config.scopes.split(/\s+/).includes('profile')
+      && !grantedScopes.includes('profile'),
+    )
+    needsProfileScopeUpgrade.value = missingProfileScope
+    if (!missingProfileScope) {
+      try {
+        const userInfo = await fetchUserInfo(config, tokens.access_token)
+        if (userInfo.sub === subject)
+          resolvedProfile = userInfo.profile
+      }
+      catch {
+        // Best-effort profile enrichment must never block login completion.
+      }
     }
 
     sharedTokenManager.setSession(subject, tokens, resolvedProfile)
@@ -162,6 +172,16 @@ export function useAuth() {
           expectedUid,
           expectedSessionId,
         })
+        const grantedScopes = extractJwtScopes(accessToken)
+        const missingProfileScope = Boolean(
+          grantedScopes
+          && config.scopes.split(/\s+/).includes('profile')
+          && !grantedScopes.includes('profile'),
+        )
+        needsProfileScopeUpgrade.value = missingProfileScope
+        if (missingProfileScope)
+          return
+
         const info = await fetchUserInfo(config, accessToken)
         if (info.sub !== expectedUid)
           return
@@ -193,6 +213,7 @@ export function useAuth() {
   }
 
   function signOut(): void {
+    needsProfileScopeUpgrade.value = false
     sharedTokenManager.clearSession()
   }
 
@@ -206,6 +227,7 @@ export function useAuth() {
     avatarUrl,
     isAuthenticated,
     needsReauth,
+    needsProfileScopeUpgrade,
     startLogin,
     switchAccount,
     completeCallback,

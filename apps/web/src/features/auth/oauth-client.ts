@@ -208,6 +208,30 @@ export async function fetchUserInfo(
 }
 
 /**
+ * Extract space-separated OAuth scopes from a JWT payload without throwing on opaque or malformed tokens.
+ */
+export function extractJwtScopes(accessToken: string): string[] | null {
+  const parts = accessToken.split('.')
+  if (parts.length !== 3 || !parts[1])
+    return null
+  try {
+    const base64 = parts[1].replaceAll('-', '+').replaceAll('_', '/')
+    const padded = base64.padEnd(base64.length + ((4 - (base64.length % 4)) % 4), '=')
+    const binary = atob(padded)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++)
+      bytes[i] = binary.charCodeAt(i)
+    const payload = JSON.parse(new TextDecoder().decode(bytes)) as { scope?: unknown } | null
+    if (typeof payload?.scope !== 'string')
+      return null
+    return payload.scope.split(/\s+/).filter(Boolean)
+  }
+  catch {
+    return null
+  }
+}
+
+/**
  * Rotate a refresh token to obtain a fresh short-lived access token.
  */
 export function refreshAccessToken(

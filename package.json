@@ -17,6 +17,7 @@
     "web:preview": "pnpm -C apps/web preview",
     "server:dev": "pnpm -C apps/server dev",
     "server:build": "pnpm -C apps/server build",
+    "docs:openapi": "pnpm server:build && node scripts/generate-openapi.mjs",
     "server:artifact:cloudbase": "node scripts/build-todo-sync-cloudbase.mjs",
     "server:test": "pnpm -C apps/server test",
     "server:typecheck": "pnpm -C apps/server typecheck",

@@ -1,6 +1,6 @@
 import type { AuthConfig } from '../types'
 import { describe, expect, it, vi } from 'vitest'
-import { buildAuthorizeUrl, fetchUserInfo } from '../oauth-client'
+import { buildAuthorizeUrl, extractJwtScopes, fetchUserInfo } from '../oauth-client'
 
 const config: AuthConfig = {
   authOrigin: 'https://auth.yunle.fun',
@@ -80,5 +80,22 @@ describe('oauthClient', () => {
     finally {
       vi.useRealTimers()
     }
+  })
+
+  it('extracts JWT scopes cleanly and returns null on malformed or opaque tokens', () => {
+    const encodePart = (obj: unknown) => {
+      const json = JSON.stringify(obj)
+      return btoa(String.fromCharCode(...new TextEncoder().encode(json)))
+        .replaceAll('+', '-')
+        .replaceAll('/', '_')
+        .replaceAll('=', '')
+    }
+    const withProfile = `${encodePart({ alg: 'EdDSA' })}.${encodePart({ sub: 'u1', scope: 'openid profile todos:read' })}.sig`
+    const legacy = `${encodePart({ alg: 'EdDSA' })}.${encodePart({ sub: 'u1', scope: 'openid offline_access todos:read' })}.sig`
+
+    expect(extractJwtScopes(withProfile)).toEqual(['openid', 'profile', 'todos:read'])
+    expect(extractJwtScopes(legacy)).toEqual(['openid', 'offline_access', 'todos:read'])
+    expect(extractJwtScopes('opaque-token')).toBeNull()
+    expect(extractJwtScopes('a.not-valid-base64!.c')).toBeNull()
   })
 })

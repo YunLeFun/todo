@@ -9,6 +9,7 @@ import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './au
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
+import { buildOpenApiSpec } from './openapi.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
@@ -52,6 +53,15 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
 
   app.get('/health', c => c.json({ ok: true, mode: config.authMode }))
   app.get('/healthz', c => c.json({ ok: true, mode: config.authMode }))
+  app.get('/openapi.json', (c) => {
+    c.header('Access-Control-Allow-Origin', '*')
+    c.header('Cache-Control', 'public, max-age=300')
+    c.header('X-Content-Type-Options', 'nosniff')
+    return c.json(buildOpenApiSpec({
+      serverUrl: config.todoResource || config.publicOrigin,
+      authOrigin: config.authOrigin,
+    }))
+  })
 
   if (options.serveRuntimeConfig) {
     app.get('/runtime-config.json', (c) => {
