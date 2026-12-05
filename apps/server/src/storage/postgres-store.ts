@@ -103,7 +103,7 @@ export function buildPgPoolConfig(connectionString: string, sslCa?: string): Poo
     connectionTimeoutMillis: 5_000,
     statement_timeout: 10_000,
     idle_in_transaction_session_timeout: 15_000,
-    application_name: 'yunlefun-todo-sync',
+    application_name: 'yunlefun-todo',
   }
 
   if (!sslCa)
