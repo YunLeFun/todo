@@ -1,6 +1,6 @@
 import type { SmartViewKey } from './store'
 
-export type AccentTone = 'blue' | 'sun' | 'cyan' | 'green' | 'coral' | 'pink' | 'neutral'
+export type AccentTone = 'neutral' | 'blue'
 
 export interface AccentStyleSpec {
   canvasClass: string
@@ -18,47 +18,17 @@ export interface SmartViewMeta extends AccentStyleSpec {
 }
 
 export const ACCENT_STYLES: Record<AccentTone, AccentStyleSpec> = {
-  blue: {
-    canvasClass: 'canvas-tone-blue',
-    iconBgClass: 'bg-accent-blue-soft',
-    iconTextClass: 'text-accent-blue-text',
+  neutral: {
+    canvasClass: 'canvas-tone-neutral',
+    iconBgClass: 'bg-[var(--todo-well-bg)]',
+    iconTextClass: 'text-fg-muted',
     ringStrokeVar: 'var(--ylf-c-brand)',
   },
-  sun: {
-    canvasClass: 'canvas-tone-sun',
-    iconBgClass: 'bg-accent-sun-soft',
-    iconTextClass: 'text-accent-sun-text',
-    ringStrokeVar: 'var(--ylf-palette-sun)',
-  },
-  cyan: {
-    canvasClass: 'canvas-tone-cyan',
-    iconBgClass: 'bg-accent-cyan-soft',
-    iconTextClass: 'text-accent-cyan-text',
-    ringStrokeVar: 'var(--ylf-palette-cyan)',
-  },
-  green: {
-    canvasClass: 'canvas-tone-green',
-    iconBgClass: 'bg-accent-green-soft',
-    iconTextClass: 'text-accent-green-text',
-    ringStrokeVar: 'var(--ylf-palette-green)',
-  },
-  coral: {
-    canvasClass: 'canvas-tone-coral',
-    iconBgClass: 'bg-accent-coral-soft',
-    iconTextClass: 'text-accent-coral-text',
-    ringStrokeVar: 'var(--ylf-palette-coral)',
-  },
-  pink: {
-    canvasClass: 'canvas-tone-pink',
-    iconBgClass: 'bg-accent-pink-soft',
-    iconTextClass: 'text-accent-pink-text',
-    ringStrokeVar: 'var(--ylf-palette-pink)',
-  },
-  neutral: {
+  blue: {
     canvasClass: 'canvas-tone-blue',
-    iconBgClass: 'bg-bg-mute/75',
-    iconTextClass: 'text-fg-muted',
-    ringStrokeVar: 'var(--ylf-c-text-2)',
+    iconBgClass: 'bg-brand-soft',
+    iconTextClass: 'text-brand',
+    ringStrokeVar: 'var(--ylf-c-brand)',
   },
 }
 
@@ -69,7 +39,7 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
     icon: 'i-lucide-sun',
     emptyTitle: '今天还没有安排任务',
     emptyDescription: '在上方快速添加今日目标，或点击右上角「今日建议」挑选待办',
-    ...ACCENT_STYLES.blue,
+    ...ACCENT_STYLES.neutral,
   },
   {
     key: 'important',
@@ -77,7 +47,7 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
     icon: 'i-lucide-star',
     emptyTitle: '暂无星标重要待办',
     emptyDescription: '点击任意任务右侧星标，或在此直接添加高优先级事项',
-    ...ACCENT_STYLES.sun,
+    ...ACCENT_STYLES.neutral,
   },
   {
     key: 'planned',
@@ -85,7 +55,7 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
     icon: 'i-lucide-calendar-days',
     emptyTitle: '还没有安排截止日期的任务',
     emptyDescription: '为任务设置今天、明天或具体日期，日程会按时间线自动归类',
-    ...ACCENT_STYLES.pink,
+    ...ACCENT_STYLES.neutral,
   },
   {
     key: 'inbox',
@@ -93,7 +63,7 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
     icon: 'i-lucide-inbox',
     emptyTitle: '收集箱已经清空',
     emptyDescription: '在上方写下接下来的想法或待办，支持断网编辑与多端同步',
-    ...ACCENT_STYLES.cyan,
+    ...ACCENT_STYLES.neutral,
   },
   {
     key: 'all',
@@ -109,7 +79,7 @@ export const SMART_VIEW_LIST: SmartViewMeta[] = [
     icon: 'i-lucide-check-circle-2',
     emptyTitle: '还没有已完成的待办记录',
     emptyDescription: '勾选完成的任务会安静地归档在这里，方便随时回顾',
-    ...ACCENT_STYLES.green,
+    ...ACCENT_STYLES.neutral,
   },
 ]
 

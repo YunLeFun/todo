@@ -50,7 +50,7 @@ async function addToMyDay(taskId: string) {
       >
         <div class="flex shrink-0 gap-3 items-start justify-between">
           <div class="flex gap-2.5 items-center">
-            <span class="text-accent-blue-text rounded-ylf-sm bg-accent-blue-soft shrink-0 grid h-8 w-8 place-items-center">
+            <span class="text-brand rounded-ylf-sm bg-brand-soft shrink-0 grid h-8 w-8 place-items-center">
               <span class="i-lucide-sparkles size-4" />
             </span>
             <div>
@@ -78,7 +78,7 @@ async function addToMyDay(taskId: string) {
             v-if="store.myDaySuggestions.total === 0"
             class="px-4 py-10 text-center border border-border rounded-ylf border-dashed bg-bg/60"
           >
-            <span class="i-lucide-sun text-accent-blue-text/75 mx-auto mb-2 size-6 block" />
+            <span class="i-lucide-sun text-fg-subtle mx-auto mb-2 size-6 block" />
             <p class="text-sm text-fg font-medium">
               暂时没有更多建议
             </p>

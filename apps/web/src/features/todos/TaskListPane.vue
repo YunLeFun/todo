@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import type { TodoSortMode, TodoTaskItem } from './store'
+import type { PlannedHorizonBucket } from './date-utils'
+import type { PlannedTaskGroup, TodoSortMode, TodoTaskItem } from './store'
+import type { TodoStatus } from '@/features/sync'
 import { refDebounced, useOnline, useScroll } from '@vueuse/core'
-import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import { isReminderActive, parseReminderDate } from '@/features/sync'
 import { formatHeaderDate } from './date-utils'
@@ -26,12 +28,11 @@ interface Props {
   keyboardTaskId?: string | null
 }
 
-const RING_RADIUS = 9
-const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+const COMPLETE_LINGER_MS = 650
 
 const store = useTodoStore()
 const { sessionId, needsReauth, startLogin } = useAuth()
-const { showToast } = useToast()
+const { showToast, dismissToast } = useToast()
 const isOnline = useOnline()
 
 const scrollContainerRef = ref<HTMLElement | null>(null)
@@ -43,6 +44,7 @@ const searchInputRef = ref<HTMLInputElement | null>(null)
 const mobileSearchInputRef = ref<HTMLInputElement | null>(null)
 const showCompleted = ref(false)
 const mobileSearchOpen = ref(false)
+const mobileQuickAddOpen = ref(false)
 const suggestionsOpen = ref(false)
 const rawSearch = ref(store.searchQuery)
 const debouncedSearch = refDebounced(rawSearch, 120)
@@ -105,18 +107,163 @@ const activeTheme = computed(() => {
   }
 })
 
-const ringDashoffset = computed(() => {
-  const pct = store.viewProgress.percent
-  return RING_CIRCUMFERENCE * (1 - pct / 100)
-})
-
 const todaySummary = computed(() => formatHeaderDate(store.todayKey))
 
-const groupToneClasses: Record<'coral' | 'blue' | 'cyan' | 'neutral', { badge: string, dot: string }> = {
-  coral: { badge: 'text-danger-text', dot: 'bg-palette-coral' },
-  blue: { badge: 'text-brand', dot: 'bg-palette-blue' },
-  cyan: { badge: 'text-accent-cyan-text', dot: 'bg-palette-cyan' },
-  neutral: { badge: 'text-fg-muted', dot: 'bg-fg-subtle' },
+const groupTitleClasses: Record<'coral' | 'blue' | 'cyan' | 'neutral', string> = {
+  coral: 'text-danger-text',
+  blue: 'text-fg-muted',
+  cyan: 'text-fg-muted',
+  neutral: 'text-fg-muted',
+}
+
+interface LingeringCompletionEntry {
+  task: TodoTaskItem
+  insertAfterId: string | null
+  groupKey: PlannedHorizonBucket | null
+  seq: number
+  previousStatus: TodoStatus
+  spawnedChildId?: string
+  toastId: string
+}
+
+const lingeringEntries = ref<Map<string, LingeringCompletionEntry>>(new Map())
+const lingerTimers = new Map<string, ReturnType<typeof setTimeout>>()
+
+function clearAllLingerTimers() {
+  for (const timer of lingerTimers.values())
+    clearTimeout(timer)
+  lingerTimers.clear()
+  if (lingeringEntries.value.size > 0)
+    lingeringEntries.value = new Map()
+}
+
+onBeforeUnmount(() => {
+  clearAllLingerTimers()
+})
+
+watch(() => store.activeUid, () => {
+  clearAllLingerTimers()
+})
+
+watch(() => store.activeNav, () => {
+  clearAllLingerTimers()
+}, { deep: true })
+
+const isPlannedGrouped = computed(() => {
+  return store.activeNav.type === 'smart' && store.activeNav.key === 'planned' && store.sortMode !== 'importance'
+})
+
+const lingeringSpawnedChildIds = computed(() => {
+  const ids = new Set<string>()
+  for (const entry of lingeringEntries.value.values()) {
+    if (entry.spawnedChildId)
+      ids.add(entry.spawnedChildId)
+  }
+  return ids
+})
+
+function insertLingeringTasks(
+  baseTasks: TodoTaskItem[],
+  groupKey: PlannedHorizonBucket | null,
+  includeAnyGroup = false,
+): TodoTaskItem[] {
+  const next = baseTasks.filter(t => !lingeringSpawnedChildIds.value.has(t.id) && !lingeringEntries.value.has(t.id))
+  for (const entry of lingeringEntries.value.values()) {
+    if (!includeAnyGroup && entry.groupKey !== groupKey)
+      continue
+    const latest = store.tasks.find(t => t.id === entry.task.id) ?? entry.task
+    if (entry.insertAfterId === null) {
+      next.unshift(latest)
+      continue
+    }
+    const afterIndex = next.findIndex(t => t.id === entry.insertAfterId)
+    if (afterIndex === -1)
+      next.unshift(latest)
+    else
+      next.splice(afterIndex + 1, 0, latest)
+  }
+  return next
+}
+
+const displayedActiveTasks = computed(() => {
+  if (lingeringEntries.value.size === 0)
+    return store.activeTasks
+  if (isPlannedGrouped.value)
+    return []
+  return insertLingeringTasks(store.activeTasks, null, true)
+})
+
+const displayedCompletedTasks = computed(() => {
+  if (lingeringEntries.value.size === 0)
+    return store.completedTasks
+  return store.completedTasks.filter(t => !lingeringEntries.value.has(t.id))
+})
+
+const displayedPlannedGroups = computed<PlannedTaskGroup[]>(() => {
+  if (!isPlannedGrouped.value)
+    return []
+  if (lingeringEntries.value.size === 0)
+    return store.plannedGroups
+
+  const groupMeta: Record<PlannedHorizonBucket, { label: string, tone: PlannedTaskGroup['tone'] }> = {
+    overdue: { label: '已逾期', tone: 'coral' },
+    today: { label: '今天', tone: 'blue' },
+    tomorrow: { label: '明天', tone: 'cyan' },
+    later: { label: '更晚', tone: 'neutral' },
+  }
+  const order: PlannedHorizonBucket[] = [
+    'overdue',
+    'today',
+    'tomorrow',
+    'later',
+  ]
+  const byKey = new Map(store.plannedGroups.map(g => [g.key, g]))
+  const result: PlannedTaskGroup[] = []
+
+  for (const key of order) {
+    const existing = byKey.get(key)
+    const tasks = insertLingeringTasks(existing?.tasks ?? [], key)
+    if (tasks.length > 0) {
+      result.push({
+        key,
+        label: existing?.label ?? groupMeta[key].label,
+        tone: existing?.tone ?? groupMeta[key].tone,
+        tasks,
+      })
+    }
+  }
+  return result
+})
+
+const displayedNavigableTasks = computed(() => {
+  if (isCompletedView.value)
+    return displayedCompletedTasks.value
+  if (displayedPlannedGroups.value.length > 0)
+    return displayedPlannedGroups.value.flatMap(group => group.tasks)
+  return displayedActiveTasks.value
+})
+
+function findTaskLingerPlacement(taskId: string): { insertAfterId: string | null, groupKey: PlannedHorizonBucket | null } {
+  if (displayedPlannedGroups.value.length > 0) {
+    for (const group of displayedPlannedGroups.value) {
+      const idx = group.tasks.findIndex(t => t.id === taskId)
+      if (idx !== -1) {
+        return {
+          insertAfterId: idx > 0
+            ? group.tasks[idx - 1].id
+            : null,
+          groupKey: group.key,
+        }
+      }
+    }
+  }
+  const idx = displayedActiveTasks.value.findIndex(t => t.id === taskId)
+  return {
+    insertAfterId: idx > 0
+      ? displayedActiveTasks.value[idx - 1].id
+      : null,
+    groupKey: null,
+  }
 }
 
 function getTaskListName(listId?: string): string | undefined {
@@ -130,9 +277,32 @@ function clearSearch() {
   store.searchQuery = ''
 }
 
-async function toggleCompleteWithUndo(taskId: string) {
+async function toggleCompleteWithUndo(taskId: string, options?: { immediate?: boolean }) {
   const originUid = store.activeUid
   const originSessionId = sessionId.value
+
+  const existingLinger = lingeringEntries.value.get(taskId)
+  if (existingLinger) {
+    const existingTimer = lingerTimers.get(taskId)
+    if (existingTimer !== undefined) {
+      clearTimeout(existingTimer)
+      lingerTimers.delete(taskId)
+    }
+    const next = new Map(lingeringEntries.value)
+    next.delete(taskId)
+    lingeringEntries.value = next
+    dismissToast(existingLinger.toastId)
+    const undone = await store.undoCompleteTask(
+      taskId,
+      existingLinger.seq,
+      existingLinger.previousStatus,
+      existingLinger.spawnedChildId,
+    )
+    if (!undone)
+      await store.toggleTaskComplete(taskId)
+    return
+  }
+
   const target = store.tasks.find(t => t.id === taskId)
   if (!target)
     return
@@ -142,7 +312,11 @@ async function toggleCompleteWithUndo(taskId: string) {
     return
   }
 
+  const originNavKey = JSON.stringify(store.activeNav)
+  const placement = findTaskLingerPlacement(taskId)
   const title = target.value.title
+
+  // Persist completion immediately so reload/navigation/account switch never loses it.
   const completion = await store.completeTask(taskId)
   if (!completion)
     return
@@ -152,7 +326,7 @@ async function toggleCompleteWithUndo(taskId: string) {
   const extra = completion.spawnedChildId
     ? '，已生成下一次重复任务'
     : ''
-  showToast({
+  const toastId = showToast({
     message: `已完成「${title}」${extra}`,
     tone: 'success',
     scopeKey: `${originUid}:${originSessionId ?? ''}`,
@@ -160,12 +334,67 @@ async function toggleCompleteWithUndo(taskId: string) {
     onAction: async () => {
       if (store.activeUid !== originUid || sessionId.value !== originSessionId)
         return
+      const activeTimer = lingerTimers.get(taskId)
+      if (activeTimer !== undefined) {
+        clearTimeout(activeTimer)
+        lingerTimers.delete(taskId)
+      }
+      if (lingeringEntries.value.has(taskId)) {
+        const next = new Map(lingeringEntries.value)
+        next.delete(taskId)
+        lingeringEntries.value = next
+      }
       await store.undoCompleteTask(taskId, completion.seq, completion.previousStatus, completion.spawnedChildId)
     },
   })
+
+  if (JSON.stringify(store.activeNav) !== originNavKey)
+    return
+
+  const prefersReduced = typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+  if (!options?.immediate && !prefersReduced) {
+    const completedSnapshot = store.tasks.find(t => t.id === taskId) ?? target
+    const next = new Map(lingeringEntries.value)
+    next.set(taskId, {
+      task: completedSnapshot,
+      insertAfterId: placement.insertAfterId,
+      groupKey: placement.groupKey,
+      seq: completion.seq,
+      previousStatus: completion.previousStatus,
+      spawnedChildId: completion.spawnedChildId,
+      toastId,
+    })
+    lingeringEntries.value = next
+
+    const timer = setTimeout(() => {
+      lingerTimers.delete(taskId)
+      const updated = new Map(lingeringEntries.value)
+      updated.delete(taskId)
+      lingeringEntries.value = updated
+    }, COMPLETE_LINGER_MS)
+    lingerTimers.set(taskId, timer)
+  }
 }
 
-function focusQuickAdd() {
+async function handleMobileAddClick() {
+  mobileQuickAddOpen.value = true
+  await nextTick()
+  scrollContainerRef.value?.scrollTo({ top: 0, behavior: 'smooth' })
+  quickAddRef.value?.focus()
+}
+
+function handleQuickAddBlurEmpty() {
+  mobileQuickAddOpen.value = false
+}
+
+async function focusQuickAdd() {
+  if (typeof window !== 'undefined' && window.innerWidth < 768 && !mobileQuickAddOpen.value) {
+    mobileQuickAddOpen.value = true
+    await nextTick()
+  }
   quickAddRef.value?.focus()
 }
 
@@ -191,79 +420,61 @@ async function toggleMobileSearch() {
   }
 }
 
-defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
+defineExpose({
+  focusQuickAdd,
+  focusSearch,
+  toggleCompleteWithUndo,
+  navigableTasks: displayedNavigableTasks,
+})
 </script>
 
 <template>
-  <section class="todo-canvas-bg flex flex-1 flex-col min-w-0" :class="activeTheme.canvasClass">
+  <section class="todo-canvas-bg flex flex-1 flex-col min-w-0 relative" :class="activeTheme.canvasClass">
     <header
-      class="px-4 py-3 border-b transition-colors duration-150 sm:px-6"
+      class="px-4 pb-3 pt-5 border-b transition-colors duration-150 sm:px-6 sm:pb-4 sm:pt-8"
       :class="isScrolled
-        ? 'border-border/70 bg-bg/75 backdrop-blur-md'
+        ? 'border-border/60 bg-bg/85 backdrop-blur-md'
         : 'border-transparent bg-transparent'"
     >
       <div class="mx-auto flex gap-3 max-w-780px items-center justify-between">
-        <div class="flex flex-1 gap-2.5 min-w-0 items-center">
+        <div class="flex flex-1 gap-2.5 min-w-0 items-center sm:gap-3">
           <button
             type="button"
             aria-label="打开侧边栏"
-            class="text-fg-muted rounded-ylf-sm shrink-0 grid h-9 w-9 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 md:hidden"
+            class="text-fg-muted rounded-ylf-sm shrink-0 grid h-9 w-9 cursor-pointer transition place-items-center md:hidden [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5"
             @click="emit('openSidebar')"
           >
             <span class="i-lucide-menu size-4.5" />
           </button>
 
           <span
-            class="rounded-ylf-sm shrink-0 h-9 w-9 hidden place-items-center sm:grid"
-            :class="[activeTheme.iconBgClass, activeTheme.iconTextClass]"
+            v-if="parsedCurrentListTitle?.emoji"
+            class="text-2xl leading-none shrink-0 hidden sm:inline"
+            aria-hidden="true"
           >
-            <span
-              v-if="parsedCurrentListTitle?.emoji"
-              class="text-lg leading-none"
-              aria-hidden="true"
-            >
-              {{ parsedCurrentListTitle.emoji }}
-            </span>
-            <span v-else class="size-5" :class="activeTheme.icon" />
+            {{ parsedCurrentListTitle.emoji }}
           </span>
 
-          <div class="min-w-0">
-            <div class="flex gap-2 items-center">
-              <h1 class="text-lg text-fg leading-tight font-heading font-semibold truncate">
+          <div class="flex-col min-h-12 min-w-0 hidden justify-center sm:flex">
+            <div class="flex gap-2.5 items-baseline">
+              <h1 class="text-[28px] text-fg leading-tight tracking-[-0.025em] font-bold font-heading truncate">
                 {{ headerTitle }}
               </h1>
 
               <span
-                v-if="store.initialized && store.viewProgress.total > 0 && !isCompletedView"
-                :title="`当前视图已完成 ${store.viewProgress.completed} / ${store.viewProgress.total} 项 (${store.viewProgress.percent}%)`"
-                class="text-xs text-fg-subtle gap-1.5 hidden items-center tabular-nums sm:inline-flex"
+                v-if="store.initialized && !isCompletedView && store.activeTasks.length > 0"
+                class="text-xs text-fg-subtle font-normal shrink-0 tabular-nums"
               >
-                <svg viewBox="0 0 24 24" class="size-4.5 -rotate-90" aria-hidden="true">
-                  <circle
-                    cx="12"
-                    cy="12"
-                    :r="RING_RADIUS"
-                    fill="none"
-                    stroke="var(--ylf-c-border-strong)"
-                    stroke-width="2.5"
-                  />
-                  <circle
-                    cx="12"
-                    cy="12"
-                    :r="RING_RADIUS"
-                    fill="none"
-                    :stroke="activeTheme.ringStrokeVar"
-                    stroke-width="2.5"
-                    stroke-linecap="round"
-                    :stroke-dasharray="RING_CIRCUMFERENCE"
-                    :stroke-dashoffset="ringDashoffset"
-                    class="transition-[stroke-dashoffset] duration-300"
-                  />
-                </svg>
-                <span>{{ store.viewProgress.completed }}/{{ store.viewProgress.total }}</span>
+                剩 {{ store.activeTasks.length }} 项
+              </span>
+              <span
+                v-else-if="store.initialized && isCompletedView && store.completedTasks.length > 0"
+                class="text-xs text-fg-subtle font-normal shrink-0 tabular-nums"
+              >
+                共 {{ store.completedTasks.length }} 项
               </span>
             </div>
-            <p class="text-[11px] text-fg-muted truncate">
+            <p v-if="isTodayView" class="text-xs text-fg-muted mt-0.5 truncate">
               {{ todaySummary }}
             </p>
           </div>
@@ -273,7 +484,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
           <button
             type="button"
             aria-label="搜索待办"
-            class="text-fg-muted rounded-ylf-sm grid h-8.5 w-8.5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 sm:hidden"
+            class="text-fg-muted rounded-ylf-sm grid h-8.5 w-8.5 cursor-pointer transition place-items-center sm:hidden [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5"
             @click="toggleMobileSearch"
           >
             <span :class="mobileSearchOpen ? 'i-lucide-x size-4' : 'i-lucide-search size-4'" />
@@ -286,13 +497,13 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
               v-model="rawSearch"
               type="search"
               placeholder="搜索待办 (/)"
-              class="text-xs text-fg pl-8 pr-7 outline-none border border-transparent rounded-ylf-sm bg-fg/5 h-8.5 w-40 transition focus:border-brand focus:bg-surface focus:w-54"
+              class="text-xs text-fg pl-8 pr-7 outline-none border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] h-8.5 w-40 transition focus:border-brand/70 focus:bg-surface focus:w-54 dark:focus:bg-surface-raised"
             >
             <button
               v-if="rawSearch"
               type="button"
               aria-label="清空搜索"
-              class="text-fg-muted rounded-ylf-2xs grid h-5 w-5 cursor-pointer right-1.5 top-1/2 place-items-center absolute hover:text-fg hover:bg-fg/5 -translate-y-1/2"
+              class="text-fg-muted rounded-ylf-2xs grid h-5 w-5 cursor-pointer right-1.5 top-1/2 place-items-center absolute -translate-y-1/2 [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5"
               @click="clearSearch"
             >
               <span class="i-lucide-x size-3.5" />
@@ -304,7 +515,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             type="button"
             title="今日建议"
             aria-label="打开今日建议"
-            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center hover:text-brand sm:px-2.5 hover:bg-brand-soft/60 sm:w-auto"
+            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto [@media(hover:hover)]:hover:text-brand [@media(hover:hover)]:hover:bg-brand-soft"
             @click="suggestionsOpen = true"
           >
             <span class="i-lucide-sparkles size-3.5" />
@@ -315,11 +526,22 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             v-if="!isCompletedView"
             type="button"
             title="切换排序方式"
-            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center hover:text-fg sm:px-2.5 hover:bg-fg/5 sm:w-auto"
+            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5"
             @click="cycleSortMode"
           >
             <span class="i-lucide-arrow-up-down size-3.5" />
             <span class="hidden sm:inline">{{ sortLabels[store.sortMode] }}</span>
+          </button>
+
+          <button
+            v-if="!isCompletedView && !store.loading && !store.loadError"
+            type="button"
+            aria-label="新建待办"
+            title="新建待办"
+            class="text-brand rounded-ylf-sm grid h-8.5 w-8.5 cursor-pointer transition place-items-center active:bg-brand-soft md:hidden"
+            @click="handleMobileAddClick"
+          >
+            <span class="i-lucide-plus size-5" />
           </button>
 
           <span
@@ -342,6 +564,36 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             <span>需重新授权</span>
           </button>
         </div>
+      </div>
+
+      <div class="mt-1.5 flex flex-col min-w-0 sm:hidden">
+        <div class="flex gap-2 items-baseline">
+          <span
+            v-if="parsedCurrentListTitle?.emoji"
+            class="text-2xl leading-none shrink-0"
+            aria-hidden="true"
+          >
+            {{ parsedCurrentListTitle.emoji }}
+          </span>
+          <h1 class="text-[28px] text-fg leading-tight tracking-[-0.025em] font-bold font-heading truncate">
+            {{ headerTitle }}
+          </h1>
+          <span
+            v-if="store.initialized && !isCompletedView && store.activeTasks.length > 0"
+            class="text-xs text-fg-subtle font-normal shrink-0 tabular-nums"
+          >
+            剩 {{ store.activeTasks.length }} 项
+          </span>
+          <span
+            v-else-if="store.initialized && isCompletedView && store.completedTasks.length > 0"
+            class="text-xs text-fg-subtle font-normal shrink-0 tabular-nums"
+          >
+            共 {{ store.completedTasks.length }} 项
+          </span>
+        </div>
+        <p v-if="isTodayView" class="text-xs text-fg-muted mt-0.5 truncate">
+          {{ todaySummary }}
+        </p>
       </div>
 
       <div v-if="mobileSearchOpen" class="mx-auto mt-2.5 max-w-780px relative sm:hidden">
@@ -402,23 +654,27 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
           </button>
         </div>
 
-        <QuickAddBar
+        <div
           v-if="!isCompletedView"
-          ref="quickAddRef"
-          :disabled="store.loading || Boolean(store.loadError)"
-        />
+          :class="mobileQuickAddOpen ? 'block' : 'hidden md:block'"
+        >
+          <QuickAddBar
+            ref="quickAddRef"
+            :disabled="store.loading || Boolean(store.loadError)"
+            @blur-empty="handleQuickAddBlurEmpty"
+          />
+        </div>
 
-        <!-- Loading skeleton for active partition load -->
         <div
           v-if="store.loading"
           aria-hidden="true"
-          class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y"
+          class="todo-task-list"
         >
-          <div v-for="n in 4" :key="n" class="px-3.5 py-3.5 flex gap-3 items-center animate-pulse">
-            <span class="rounded-ylf-pill bg-bg-soft shrink-0 h-5 w-5" />
+          <div v-for="n in 4" :key="n" class="px-3 py-3 flex gap-3 items-center animate-pulse">
+            <span class="rounded-ylf-pill bg-[var(--todo-well-bg)] shrink-0 h-5 w-5" />
             <div class="flex-1 space-y-2">
-              <div class="rounded-ylf-2xs bg-bg-soft h-3.5" :style="{ width: `${42 + n * 12}%` }" />
-              <div class="rounded-ylf-2xs bg-bg-soft/70 h-2.5 w-24" />
+              <div class="rounded-ylf-2xs bg-[var(--todo-well-bg)] h-3.5" :style="{ width: `${42 + n * 12}%` }" />
+              <div class="rounded-ylf-2xs bg-[var(--todo-well-bg)] opacity-70 h-2.5 w-24" />
             </div>
           </div>
         </div>
@@ -443,12 +699,9 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
           </button>
         </div>
 
-        <div
-          v-else-if="isCompletedView"
-          class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y"
-        >
-          <div v-if="!store.completedTasks.length" class="px-6 py-12 text-center">
-            <span class="i-lucide-check-circle-2 text-accent-green-text/75 mx-auto mb-2 size-6 block" />
+        <div v-else-if="isCompletedView">
+          <div v-if="!displayedCompletedTasks.length" class="px-6 py-14 text-center">
+            <span class="i-lucide-check-circle-2 text-accent-green-text/75 mx-auto mb-2 size-7 block" />
             <p class="text-sm text-fg font-medium">
               {{ store.searchQuery ? '没有匹配的已完成记录' : activeTheme.emptyTitle }}
             </p>
@@ -465,73 +718,9 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             </button>
           </div>
 
-          <TaskItem
-            v-for="task in store.completedTasks"
-            :key="task.id"
-            v-memo="[
-              task.version,
-              task.updatedAt,
-              task.value,
-              store.selectedTaskId === task.id,
-              keyboardTaskId === task.id,
-              showListBadges ? (task.value.listId ?? '') : '',
-              showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
-              showMyDayBadges,
-              store.todayKey,
-              isTaskReminderOverdue(task),
-            ]"
-            :task="task"
-            :selected="store.selectedTaskId === task.id"
-            :keyboard-focused="keyboardTaskId === task.id"
-            :today-key="store.todayKey"
-            :now-ms="store.nowMs"
-            :list-name="getTaskListName(task.value.listId)"
-            :show-list-badge="showListBadges"
-            :show-my-day-badge="showMyDayBadges"
-            @select="id => store.selectedTaskId = id"
-            @toggle-complete="toggleCompleteWithUndo"
-            @toggle-important="store.toggleTaskImportant"
-          />
-        </div>
-
-        <template v-else>
-          <!-- Planned view horizon groups -->
-          <div v-if="store.plannedGroups.length" class="space-y-4">
-            <div v-for="group in store.plannedGroups" :key="group.key" class="space-y-1.5">
-              <div class="px-1 flex gap-2 items-center">
-                <span class="rounded-ylf-pill h-2 w-2" :class="groupToneClasses[group.tone].dot" />
-                <h2 class="text-xs font-semibold" :class="groupToneClasses[group.tone].badge">
-                  {{ group.label }}
-                </h2>
-                <span class="text-[11px] text-fg-subtle tabular-nums">{{ group.tasks.length }}</span>
-              </div>
-
-              <div class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y">
-                <TaskItem
-                  v-for="task in group.tasks"
-                  :key="task.id"
-                  :task="task"
-                  :selected="store.selectedTaskId === task.id"
-                  :keyboard-focused="keyboardTaskId === task.id"
-                  :today-key="store.todayKey"
-                  :now-ms="store.nowMs"
-                  :list-name="getTaskListName(task.value.listId)"
-                  :show-list-badge="true"
-                  :show-my-day-badge="showMyDayBadges"
-                  @select="id => store.selectedTaskId = id"
-                  @toggle-complete="toggleCompleteWithUndo"
-                  @toggle-important="store.toggleTaskImportant"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div
-            v-else-if="store.activeTasks.length"
-            class="border border-border rounded-ylf bg-surface overflow-hidden divide-border divide-y"
-          >
+          <div v-else class="todo-task-list">
             <TaskItem
-              v-for="task in store.activeTasks"
+              v-for="task in displayedCompletedTasks"
               :key="task.id"
               v-memo="[
                 task.version,
@@ -539,6 +728,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                 task.value,
                 store.selectedTaskId === task.id,
                 keyboardTaskId === task.id,
+                lingeringEntries.has(task.id),
                 showListBadges ? (task.value.listId ?? '') : '',
                 showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
                 showMyDayBadges,
@@ -548,6 +738,76 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
               :task="task"
               :selected="store.selectedTaskId === task.id"
               :keyboard-focused="keyboardTaskId === task.id"
+              :lingering-completed="lingeringEntries.has(task.id)"
+              :today-key="store.todayKey"
+              :now-ms="store.nowMs"
+              :list-name="getTaskListName(task.value.listId)"
+              :show-list-badge="showListBadges"
+              :show-my-day-badge="showMyDayBadges"
+              @select="id => store.selectedTaskId = id"
+              @toggle-complete="toggleCompleteWithUndo"
+              @toggle-important="store.toggleTaskImportant"
+            />
+          </div>
+        </div>
+
+        <template v-else>
+          <!-- Planned view horizon groups (continuous flat list with light section headers) -->
+          <div v-if="displayedPlannedGroups.length" class="space-y-5">
+            <section v-for="group in displayedPlannedGroups" :key="group.key" class="space-y-1">
+              <div class="px-3 pb-1.5 border-b border-border/50 flex gap-2 items-center">
+                <h2 class="text-xs font-semibold" :class="groupTitleClasses[group.tone]">
+                  {{ group.label }}
+                </h2>
+                <span class="text-[11px] text-fg-subtle tabular-nums">{{ group.tasks.length }}</span>
+              </div>
+
+              <div class="todo-task-list">
+                <TaskItem
+                  v-for="task in group.tasks"
+                  :key="task.id"
+                  :task="task"
+                  :selected="store.selectedTaskId === task.id"
+                  :keyboard-focused="keyboardTaskId === task.id"
+                  :lingering-completed="lingeringEntries.has(task.id)"
+                  :today-key="store.todayKey"
+                  :now-ms="store.nowMs"
+                  :list-name="getTaskListName(task.value.listId)"
+                  :show-list-badge="true"
+                  :show-my-day-badge="showMyDayBadges"
+                  :show-due-badge="group.key === 'overdue' || group.key === 'later'"
+                  @select="id => store.selectedTaskId = id"
+                  @toggle-complete="toggleCompleteWithUndo"
+                  @toggle-important="store.toggleTaskImportant"
+                />
+              </div>
+            </section>
+          </div>
+
+          <div
+            v-else-if="displayedActiveTasks.length"
+            class="todo-task-list"
+          >
+            <TaskItem
+              v-for="task in displayedActiveTasks"
+              :key="task.id"
+              v-memo="[
+                task.version,
+                task.updatedAt,
+                task.value,
+                store.selectedTaskId === task.id,
+                keyboardTaskId === task.id,
+                lingeringEntries.has(task.id),
+                showListBadges ? (task.value.listId ?? '') : '',
+                showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
+                showMyDayBadges,
+                store.todayKey,
+                isTaskReminderOverdue(task),
+              ]"
+              :task="task"
+              :selected="store.selectedTaskId === task.id"
+              :keyboard-focused="keyboardTaskId === task.id"
+              :lingering-completed="lingeringEntries.has(task.id)"
               :today-key="store.todayKey"
               :now-ms="store.nowMs"
               :list-name="getTaskListName(task.value.listId)"
@@ -561,9 +821,9 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
 
           <div
             v-else
-            class="px-6 py-12 text-center border border-border rounded-ylf border-dashed bg-surface/65"
+            class="px-6 py-14 text-center border border-border/60 rounded-ylf border-dashed"
           >
-            <svg viewBox="0 0 64 48" class="text-brand/60 mx-auto mb-3 h-11 w-14" fill="none" aria-hidden="true">
+            <svg viewBox="0 0 64 48" class="text-brand/55 mx-auto mb-3 h-11 w-14" fill="none" aria-hidden="true">
               <rect x="6" y="8" width="52" height="32" rx="8" stroke="currentColor" stroke-width="2" stroke-dasharray="4 3" />
               <path d="M22 24.5L28 30.5L42 17.5" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
@@ -594,10 +854,10 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
             </div>
           </div>
 
-          <div v-if="store.completedTasks.length" class="pt-2">
+          <div v-if="displayedCompletedTasks.length" class="pt-3">
             <button
               type="button"
-              class="text-xs text-fg-muted font-medium mb-2 px-2 py-1 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center hover:text-fg hover:bg-bg-soft"
+              class="text-xs text-fg-muted font-medium mb-1.5 px-2.5 py-1 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-[var(--todo-well-bg)]"
               @click="showCompleted = !showCompleted"
             >
               <span
@@ -605,15 +865,15 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                 :class="{ 'rotate-90': showCompleted }"
               />
               <span>已完成</span>
-              <span class="tabular-nums">{{ store.completedTasks.length }}</span>
+              <span class="tabular-nums">{{ displayedCompletedTasks.length }}</span>
             </button>
 
             <div
               v-if="showCompleted"
-              class="border border-border/80 rounded-ylf bg-surface/80 overflow-hidden divide-border divide-y"
+              class="todo-task-list"
             >
               <TaskItem
-                v-for="task in store.completedTasks"
+                v-for="task in displayedCompletedTasks"
                 :key="task.id"
                 v-memo="[
                   task.version,
@@ -621,6 +881,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                   task.value,
                   store.selectedTaskId === task.id,
                   keyboardTaskId === task.id,
+                  lingeringEntries.has(task.id),
                   showListBadges ? (task.value.listId ?? '') : '',
                   showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
                   showMyDayBadges,
@@ -630,6 +891,7 @@ defineExpose({ focusQuickAdd, focusSearch, toggleCompleteWithUndo })
                 :task="task"
                 :selected="store.selectedTaskId === task.id"
                 :keyboard-focused="keyboardTaskId === task.id"
+                :lingering-completed="lingeringEntries.has(task.id)"
                 :today-key="store.todayKey"
                 :now-ms="store.nowMs"
                 :list-name="getTaskListName(task.value.listId)"

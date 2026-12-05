@@ -92,7 +92,7 @@ function handleSubmit() {
               type="text"
               maxlength="512"
               placeholder="例如：工作、阅读书单、周末采购"
-              class="text-sm text-fg px-3.5 py-2.5 outline-none border border-border rounded-ylf-sm bg-bg w-full transition focus:border-brand focus:ring-2 focus:ring-brand/20"
+              class="text-sm text-fg px-3.5 py-2.5 outline-none border border-border rounded-ylf-sm bg-[var(--todo-well-bg)] w-full transition focus:border-brand focus:bg-surface focus:ring-2 focus:ring-brand/20 dark:focus:bg-surface-raised"
             >
           </label>
 
@@ -101,7 +101,7 @@ function handleSubmit() {
             <SelectRoot v-model="selectedGroupValue">
               <SelectTrigger
                 aria-label="所属分组"
-                class="text-sm text-fg px-3.5 py-2.5 outline-none border border-border rounded-ylf-sm bg-bg flex w-full cursor-pointer items-center justify-between focus:border-brand"
+                class="text-sm text-fg px-3.5 py-2.5 outline-none border border-border rounded-ylf-sm bg-[var(--todo-well-bg)] flex w-full cursor-pointer items-center justify-between focus:border-brand focus:bg-surface dark:focus:bg-surface-raised"
               >
                 <SelectValue />
                 <span class="i-lucide-chevron-down text-fg-subtle size-4" />

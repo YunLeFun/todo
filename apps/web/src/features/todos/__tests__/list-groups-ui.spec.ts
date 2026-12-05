@@ -233,12 +233,12 @@ describe('list group UI components', () => {
       const findReminderBadge = () => [
         ...paneContainer.querySelectorAll('span'),
       ].find(el => el.textContent?.includes('12:00'))
-      expect(findReminderBadge()?.className).toContain('bg-bg-soft')
+      expect(findReminderBadge()?.className).toContain('text-fg-muted')
 
       // Advance clock 10 seconds inside the exact same minute (12:00:10 -> 12:00:20 > 12:00:15).
       store.nowMs = reminderDate.getTime() + 5000
       await nextTick()
-      expect(findReminderBadge()?.className).toContain('bg-warning-soft')
+      expect(findReminderBadge()?.className).toContain('text-warning-text')
     }
     finally {
       paneApp.unmount()
@@ -382,5 +382,174 @@ describe('list group UI components', () => {
       content: '未失焦备注 B',
       contentType: 'text',
     })
+  })
+
+  it('starts QuickAddBar collapsed in Today view with inline token and delays collapse on focusout', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    store.activeNav = { type: 'smart', key: 'today' }
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(QuickAddBar)
+    app.use(pinia)
+    app.mount(container)
+    await nextTick()
+
+    try {
+      const optionsWrapper = container.querySelector('.quick-add-options')
+      expect(optionsWrapper?.getAttribute('aria-hidden')).toBe('true')
+      expect(container.textContent).toContain('今天')
+
+      const input = container.querySelector<HTMLInputElement>('input[type="text"]')!
+      input.focus()
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+      await nextTick()
+      expect(optionsWrapper?.getAttribute('aria-hidden')).toBe('false')
+
+      // Blur to outside element -> remains expanded briefly so task-row click targets don't shift mid-click
+      input.dispatchEvent(new FocusEvent('focusout', { bubbles: true, relatedTarget: document.body }))
+      await nextTick()
+      expect(optionsWrapper?.getAttribute('aria-hidden')).toBe('false')
+
+      await new Promise(resolve => setTimeout(resolve, 210))
+      await nextTick()
+      expect(optionsWrapper?.getAttribute('aria-hidden')).toBe('true')
+    }
+    finally {
+      app.unmount()
+      container.remove()
+    }
+  })
+
+  it('persists completion immediately while lingering row removal for 650ms and opens mobile quick add via focusQuickAdd', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    await store.createTask({ title: '立即持久化测试' })
+    store.activeNav = { type: 'smart', key: 'inbox' }
+
+    const prevMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+      value: vi.fn().mockImplementation((query: string) => ({
+        matches: false,
+        media: query,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      })),
+      configurable: true,
+    })
+
+    const prevInnerWidth = window.innerWidth
+    Object.defineProperty(window, 'innerWidth', {
+      value: 390,
+      configurable: true,
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const paneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
+    const Host = defineComponent({
+      components: { TaskListPane },
+      setup() {
+        return { paneRef }
+      },
+      template: '<TaskListPane ref="paneRef" />',
+    })
+    const app = createApp(Host)
+    app.use(pinia)
+    app.mount(container)
+    await nextTick()
+
+    try {
+      const quickAddWrapper = container.querySelector('form')?.parentElement
+      expect(quickAddWrapper?.className).toContain('hidden')
+
+      await paneRef.value?.focusQuickAdd()
+      await nextTick()
+      expect(quickAddWrapper?.className).not.toContain('hidden')
+
+      const task = store.tasks[0]
+      const checkbox = container.querySelector<HTMLButtonElement>(`[data-task-id="${task.id}"] [role="checkbox"]`)!
+      checkbox.click()
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 20))
+
+      // Persisted immediately in store before linger finishes
+      expect(store.tasks.find(t => t.id === task.id)?.value.status).toBe('completed')
+      // Row still lingers visually in the active list
+      expect(container.querySelector(`[data-task-id="${task.id}"]`)).not.toBeNull()
+
+      // After 650ms linger, row is removed from active list
+      await new Promise(resolve => setTimeout(resolve, 680))
+      await nextTick()
+      expect(container.querySelector(`[data-task-id="${task.id}"]`)).toBeNull()
+
+      // Fallback reopen when lingering task receives another mutation before unchecking
+      await store.createTask({ title: '重开回退测试' })
+      await nextTick()
+      const task2 = store.tasks.find(t => t.value.title === '重开回退测试')!
+      container.querySelector<HTMLButtonElement>(`[data-task-id="${task2.id}"] [role="checkbox"]`)!.click()
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(store.tasks.find(t => t.id === task2.id)?.value.status).toBe('completed')
+
+      // Advance mutation seq via star toggle so undoCompleteTask rejects and toggleTaskComplete reopens it
+      await store.toggleTaskImportant(task2.id)
+      await nextTick()
+      container.querySelector<HTMLButtonElement>(`[data-task-id="${task2.id}"] [role="checkbox"]`)!.click()
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(store.tasks.find(t => t.id === task2.id)?.value.status).toBe('notStarted')
+    }
+    finally {
+      app.unmount()
+      container.remove()
+      Object.defineProperty(window, 'matchMedia', {
+        value: prevMatchMedia,
+        configurable: true,
+      })
+      Object.defineProperty(window, 'innerWidth', {
+        value: prevInnerWidth,
+        configurable: true,
+      })
+    }
   })
 })

@@ -66,7 +66,7 @@ function handleSubmit() {
             type="text"
             maxlength="256"
             placeholder="例如：开源社区、工作项目、生活琐事"
-            class="text-sm text-fg px-3.5 py-2.5 outline-none border border-border rounded-ylf-sm bg-bg w-full transition focus:border-brand focus:ring-2 focus:ring-brand/20"
+            class="text-sm text-fg px-3.5 py-2.5 outline-none border border-border rounded-ylf-sm bg-[var(--todo-well-bg)] w-full transition focus:border-brand focus:bg-surface focus:ring-2 focus:ring-brand/20 dark:focus:bg-surface-raised"
           >
 
           <div class="flex gap-2 items-center justify-end">

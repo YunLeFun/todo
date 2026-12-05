@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { addDaysToKey, formatCustomDueDateLabel, getNextMondayKey } from './date-utils'
 import { useTodoStore } from './store'
 import { useToast } from './use-toast'
@@ -11,6 +11,10 @@ interface Props {
 const props = withDefaults(defineProps<Props>(), {
   disabled: false,
 })
+
+const emit = defineEmits<{
+  blurEmpty: []
+}>()
 
 const store = useTodoStore()
 const { showToast } = useToast()
@@ -97,8 +101,45 @@ const destinationLabel = computed(() => {
   return parts.join(' · ')
 })
 
+const hasCustomOverrides = computed(() => {
+  const nav = store.activeNav
+  const defaultMyDay = nav.type === 'smart' && nav.key === 'today'
+  const defaultImportant = nav.type === 'smart' && nav.key === 'important'
+  const defaultTodayDue = nav.type === 'smart' && (nav.key === 'today' || nav.key === 'planned')
+  const expectedDue = defaultTodayDue
+    ? store.todayKey
+    : ''
+  return myDay.value !== defaultMyDay || important.value !== defaultImportant || dueDate.value !== expectedDue
+})
+
 const showOptions = computed(() => {
-  return isFocused.value || Boolean(title.value.trim()) || myDay.value || important.value || Boolean(dueDate.value)
+  return isFocused.value || Boolean(title.value.trim()) || hasCustomOverrides.value
+})
+
+const inlineDefaultToken = computed(() => {
+  if (showOptions.value)
+    return null
+  const nav = store.activeNav
+  if (nav.type === 'smart' && nav.key === 'today' && myDay.value && dueDate.value === todayStr.value)
+    return { icon: 'i-lucide-sun', label: '今天', class: 'bg-fg/5 text-fg-muted dark:bg-white/8' }
+  if (nav.type === 'smart' && nav.key === 'important' && important.value)
+    return { icon: 'i-lucide-star', label: '重要', class: 'bg-fg/5 text-fg-muted dark:bg-white/8' }
+  if (nav.type === 'smart' && nav.key === 'planned' && dueDate.value === todayStr.value)
+    return { icon: 'i-lucide-calendar', label: '今天', class: 'bg-fg/5 text-fg-muted dark:bg-white/8' }
+  return null
+})
+
+let collapseTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearCollapseTimer() {
+  if (collapseTimer !== null) {
+    clearTimeout(collapseTimer)
+    collapseTimer = null
+  }
+}
+
+onBeforeUnmount(() => {
+  clearCollapseTimer()
 })
 
 function focus() {
@@ -139,11 +180,23 @@ function openDatePicker(event?: MouseEvent) {
   el.focus()
 }
 
+function handleFocusIn() {
+  clearCollapseTimer()
+  isFocused.value = true
+}
+
 function handleFocusOut(event: FocusEvent) {
   const nextTarget = event.relatedTarget as Node | null
   if (nextTarget && formRef.value?.contains(nextTarget))
     return
-  isFocused.value = false
+  clearCollapseTimer()
+  // Delay collapse slightly so clicking a task row directly below QuickAdd never misses its target.
+  collapseTimer = setTimeout(() => {
+    isFocused.value = false
+    collapseTimer = null
+    if (!title.value.trim())
+      emit('blurEmpty')
+  }, 180)
 }
 
 async function submit() {
@@ -185,18 +238,16 @@ defineExpose({ focus })
 <template>
   <form
     ref="formRef"
-    class="px-3.5 py-2.5 border border-border rounded-ylf bg-surface transition-all focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15 focus-within:shadow-control"
-    @focusin="isFocused = true"
+    class="px-3 py-2 border border-transparent rounded-[10px] bg-[var(--todo-well-bg)] transition-colors focus-within:border-brand/35 focus-within:bg-[var(--todo-well-hover)]"
+    @focusin="handleFocusIn"
     @focusout="handleFocusOut"
     @submit.prevent="submit"
   >
-    <div class="flex gap-3 items-center">
+    <div class="flex gap-2.5 min-h-7 items-center">
       <span
-        class="rounded-ylf-pill shrink-0 grid h-5 w-5 transition-colors place-items-center"
-        :class="isFocused || title.trim() ? 'bg-brand text-fg-onAccent' : 'bg-brand-soft text-brand'"
-      >
-        <span class="i-lucide-plus size-3.5" />
-      </span>
+        class="i-lucide-plus shrink-0 size-4 transition-colors"
+        :class="isFocused || title.trim() ? 'text-brand' : 'text-fg-subtle'"
+      />
       <input
         ref="inputRef"
         v-model="title"
@@ -207,115 +258,139 @@ defineExpose({ focus })
         class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle disabled:opacity-55 disabled:cursor-not-allowed"
       >
       <button
+        v-if="inlineDefaultToken"
+        type="button"
+        tabindex="-1"
+        class="text-[11px] font-medium px-2 py-0.5 rounded-ylf-pill inline-flex shrink-0 gap-1 cursor-pointer items-center"
+        :class="inlineDefaultToken.class"
+        @click="focus()"
+      >
+        <span class="size-3" :class="inlineDefaultToken.icon" />
+        <span>{{ inlineDefaultToken.label }}</span>
+      </button>
+      <button
+        v-if="title.trim()"
         type="submit"
-        :disabled="disabled || submitting || !title.trim()"
-        class="text-xs text-fg-onAccent font-medium px-3.5 rounded-ylf-sm bg-brand shrink-0 h-8 cursor-pointer transition disabled:text-fg-subtle disabled:bg-bg-soft hover:bg-brand-hover disabled:opacity-100 disabled:cursor-not-allowed disabled:hover:bg-bg-soft"
+        :disabled="disabled || submitting"
+        class="text-xs text-fg-onAccent font-medium px-3 rounded-[7px] bg-brand shrink-0 h-7 cursor-pointer transition disabled:opacity-55 disabled:cursor-not-allowed [@media(hover:hover)]:hover:bg-brand-hover"
       >
         添加
       </button>
     </div>
 
     <div
-      v-if="showOptions"
-      class="mt-2.5 pt-2 border-t border-border/60 flex flex-wrap gap-1.5 items-center justify-between"
+      class="quick-add-options grid transition-[grid-template-rows,opacity] duration-180 ease-out"
+      :class="showOptions ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0 pointer-events-none'"
+      :aria-hidden="!showOptions"
     >
-      <div class="flex flex-wrap gap-1.5 items-center">
-        <button
-          type="button"
-          :aria-pressed="myDay"
-          class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
-          :class="myDay ? 'bg-accent-blue-soft text-accent-blue-text font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-          @click="myDay = !myDay"
-        >
-          <span class="i-lucide-sun size-3.5" />
-          <span>我的一天</span>
-        </button>
-
-        <button
-          type="button"
-          :aria-pressed="important"
-          class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
-          :class="important ? 'bg-warning-soft text-warning-text font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-          @click="important = !important"
-        >
-          <span class="i-lucide-star size-3.5" />
-          <span>重要</span>
-        </button>
-
-        <button
-          type="button"
-          :aria-pressed="dueDate === todayStr"
-          class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
-          :class="dueDate === todayStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-          @click="togglePreset(todayStr)"
-        >
-          <span>今天</span>
-        </button>
-
-        <button
-          type="button"
-          :aria-pressed="dueDate === tomorrowStr"
-          class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
-          :class="dueDate === tomorrowStr ? 'bg-accent-cyan-soft text-accent-cyan-text font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-          @click="togglePreset(tomorrowStr)"
-        >
-          <span>明天</span>
-        </button>
-
-        <button
-          type="button"
-          :aria-pressed="dueDate === nextMondayStr"
-          class="text-xs px-2 rounded-ylf-xs h-7 hidden cursor-pointer transition items-center sm:inline-flex"
-          :class="dueDate === nextMondayStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-          @click="togglePreset(nextMondayStr)"
-        >
-          <span>下周一</span>
-        </button>
-
-        <div
-          class="text-xs rounded-ylf-xs inline-flex h-7 transition items-center"
-          :class="isCustomDate
-            ? 'bg-brand-soft text-brand font-medium'
-            : 'text-fg-muted hover:bg-bg-soft hover:text-fg'"
-        >
-          <div class="h-full relative">
+      <div class="overflow-hidden">
+        <div class="mt-2 pt-2 border-t border-border/60 flex flex-wrap gap-1.5 items-center justify-between">
+          <div class="flex flex-wrap gap-1.5 items-center">
             <button
               type="button"
-              title="选择自定义日期"
-              :aria-pressed="isCustomDate"
-              class="px-2 rounded-ylf-xs inline-flex gap-1 h-full cursor-pointer items-center"
-              @click="openDatePicker()"
+              :tabindex="showOptions ? 0 : -1"
+              :aria-pressed="myDay"
+              class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
+              :class="myDay ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted [@media(hover:hover)]:hover:bg-fg/5 [@media(hover:hover)]:hover:text-fg'"
+              @click="myDay = !myDay"
             >
-              <span class="i-lucide-calendar shrink-0 size-3.5" />
-              <span>{{ customDateLabel ?? '日期' }}</span>
+              <span class="i-lucide-sun size-3.5" />
+              <span>我的一天</span>
             </button>
-            <input
-              ref="dateInputRef"
-              :value="dueDate"
-              type="date"
-              tabindex="-1"
-              aria-label="截止日期"
-              class="opacity-0 cursor-pointer inset-0 absolute"
-              @click="openDatePicker($event)"
-              @input="handleDateInput(($event.target as HTMLInputElement).value)"
+
+            <button
+              type="button"
+              :tabindex="showOptions ? 0 : -1"
+              :aria-pressed="important"
+              class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
+              :class="important ? 'bg-accent-sun-soft text-accent-sun-text font-medium' : 'text-fg-muted [@media(hover:hover)]:hover:bg-fg/5 [@media(hover:hover)]:hover:text-fg'"
+              @click="important = !important"
             >
+              <span class="i-lucide-star size-3.5" />
+              <span>重要</span>
+            </button>
+
+            <button
+              type="button"
+              :tabindex="showOptions ? 0 : -1"
+              :aria-pressed="dueDate === todayStr"
+              class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
+              :class="dueDate === todayStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted [@media(hover:hover)]:hover:bg-fg/5 [@media(hover:hover)]:hover:text-fg'"
+              @click="togglePreset(todayStr)"
+            >
+              <span>今天</span>
+            </button>
+
+            <button
+              type="button"
+              :tabindex="showOptions ? 0 : -1"
+              :aria-pressed="dueDate === tomorrowStr"
+              class="text-xs px-2 rounded-ylf-xs inline-flex gap-1 h-7 cursor-pointer transition items-center"
+              :class="dueDate === tomorrowStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted [@media(hover:hover)]:hover:bg-fg/5 [@media(hover:hover)]:hover:text-fg'"
+              @click="togglePreset(tomorrowStr)"
+            >
+              <span>明天</span>
+            </button>
+
+            <button
+              type="button"
+              :tabindex="showOptions ? 0 : -1"
+              :aria-pressed="dueDate === nextMondayStr"
+              class="text-xs px-2 rounded-ylf-xs h-7 hidden cursor-pointer transition items-center sm:inline-flex"
+              :class="dueDate === nextMondayStr ? 'bg-brand-soft text-brand font-medium' : 'text-fg-muted [@media(hover:hover)]:hover:bg-fg/5 [@media(hover:hover)]:hover:text-fg'"
+              @click="togglePreset(nextMondayStr)"
+            >
+              <span>下周一</span>
+            </button>
+
+            <div
+              class="text-xs rounded-ylf-xs inline-flex h-7 transition items-center"
+              :class="isCustomDate
+                ? 'bg-brand-soft text-brand font-medium'
+                : 'text-fg-muted [@media(hover:hover)]:hover:bg-[var(--todo-well-bg)] [@media(hover:hover)]:hover:text-fg'"
+            >
+              <div class="h-full relative">
+                <button
+                  type="button"
+                  :tabindex="showOptions ? 0 : -1"
+                  title="选择自定义日期"
+                  :aria-pressed="isCustomDate"
+                  class="px-2 rounded-ylf-xs inline-flex gap-1 h-full cursor-pointer items-center"
+                  @click="openDatePicker()"
+                >
+                  <span class="i-lucide-calendar shrink-0 size-3.5" />
+                  <span>{{ customDateLabel ?? '日期' }}</span>
+                </button>
+                <input
+                  ref="dateInputRef"
+                  :value="dueDate"
+                  type="date"
+                  tabindex="-1"
+                  aria-label="截止日期"
+                  class="opacity-0 cursor-pointer inset-0 absolute"
+                  @click="openDatePicker($event)"
+                  @input="handleDateInput(($event.target as HTMLInputElement).value)"
+                >
+              </div>
+              <button
+                v-if="isCustomDate"
+                type="button"
+                :tabindex="showOptions ? 0 : -1"
+                aria-label="清除自定义日期"
+                title="清除日期"
+                class="mr-1 rounded-ylf-2xs grid h-5 w-5 cursor-pointer transition place-items-center hover:bg-brand/15"
+                @click="clearDueDate"
+              >
+                <span class="i-lucide-x size-3" />
+              </button>
+            </div>
           </div>
-          <button
-            v-if="isCustomDate"
-            type="button"
-            aria-label="清除自定义日期"
-            title="清除日期"
-            class="mr-1 rounded-ylf-2xs grid h-5 w-5 cursor-pointer transition place-items-center hover:bg-brand/15"
-            @click="clearDueDate"
-          >
-            <span class="i-lucide-x size-3" />
-          </button>
+
+          <span class="text-[11px] text-fg-subtle hidden truncate sm:inline">
+            存入 {{ destinationLabel }}
+          </span>
         </div>
       </div>
-
-      <span class="text-[11px] text-fg-subtle hidden truncate sm:inline">
-        存入 {{ destinationLabel }}
-      </span>
     </div>
   </form>
 </template>

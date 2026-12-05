@@ -23,49 +23,31 @@ function selectTab(key: SmartViewKey) {
 <template>
   <nav
     aria-label="移动端快捷导航"
-    class="safe-bottom px-2 pt-1.5 border-t border-border flex items-center inset-x-0 bottom-0 justify-around fixed ylf-glass z-ylf-sticky md:hidden"
+    class="safe-bottom px-2 pt-1.5 border-t border-border border-x-0 border-b-0 flex items-center inset-x-0 bottom-0 justify-around fixed ylf-glass z-ylf-sticky md:hidden"
   >
     <button
       v-for="tab in tabs"
       :key="tab.key"
       type="button"
-      class="text-[11px] px-2.5 py-1 rounded-ylf-sm flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center relative"
+      class="text-[10px] px-2.5 py-1 rounded-ylf-sm flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center"
       :class="store.activeNav.type === 'smart' && store.activeNav.key === tab.key
-        ? 'text-brand font-semibold'
-        : 'text-fg-muted hover:text-fg'"
+        ? 'text-brand font-medium'
+        : 'text-fg-muted [@media(hover:hover)]:hover:text-fg'"
       @click="selectTab(tab.key)"
     >
-      <span
-        v-if="store.activeNav.type === 'smart' && store.activeNav.key === tab.key"
-        aria-hidden="true"
-        class="rounded-ylf-pill bg-brand h-0.5 w-5 left-1/2 top-0 absolute -translate-x-1/2"
-      />
-      <span class="grid place-items-center relative">
-        <span class="size-5" :class="tab.icon" />
-        <span
-          v-if="store.smartCounts[tab.key] > 0"
-          class="text-[10px] text-fg-onAccent leading-none px-1 rounded-ylf-pill bg-brand flex h-4 min-w-4 items-center justify-center absolute tabular-nums -right-2.5 -top-1.5"
-        >
-          {{ store.smartCounts[tab.key] > 99 ? '99+' : store.smartCounts[tab.key] }}
-        </span>
-      </span>
+      <span class="size-5.5" :class="tab.icon" />
       <span>{{ tab.label }}</span>
     </button>
 
     <button
       type="button"
-      class="text-[11px] px-2.5 py-1 rounded-ylf-sm flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center relative"
+      class="text-[10px] px-2.5 py-1 rounded-ylf-sm flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center"
       :class="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'important' || store.activeNav.key === 'all' || store.activeNav.key === 'completed'))
-        ? 'text-brand font-semibold'
-        : 'text-fg-muted hover:text-fg'"
+        ? 'text-brand font-medium'
+        : 'text-fg-muted [@media(hover:hover)]:hover:text-fg'"
       @click="emit('openLists')"
     >
-      <span
-        v-if="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'important' || store.activeNav.key === 'all' || store.activeNav.key === 'completed'))"
-        aria-hidden="true"
-        class="rounded-ylf-pill bg-brand h-0.5 w-5 left-1/2 top-0 absolute -translate-x-1/2"
-      />
-      <span class="i-lucide-layout-list size-5" />
+      <span class="i-lucide-layout-list size-5.5" />
       <span>清单</span>
     </button>
   </nav>

@@ -14,7 +14,9 @@ interface Props {
   listName?: string
   showListBadge?: boolean
   showMyDayBadge?: boolean
+  showDueBadge?: boolean
   keyboardFocused?: boolean
+  lingeringCompleted?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -22,7 +24,9 @@ const props = withDefaults(defineProps<Props>(), {
   listName: undefined,
   showListBadge: false,
   showMyDayBadge: true,
+  showDueBadge: true,
   keyboardFocused: false,
+  lingeringCompleted: false,
 })
 
 const emit = defineEmits<{
@@ -32,6 +36,7 @@ const emit = defineEmits<{
 }>()
 
 const isCompleted = computed(() => props.task.value.status === 'completed')
+const isVisuallyCompleted = computed(() => isCompleted.value || props.lingeringCompleted)
 const isImportant = computed(() => props.task.value.importance === 'high')
 const inMyDay = computed(() => props.showMyDayBadge && isTaskInMyDay(props.task.value, props.todayKey))
 
@@ -50,22 +55,22 @@ const dueMeta = computed(() => {
   return formatDueDateMeta(dueDate.value, props.todayKey)
 })
 
-const duePillClass = computed(() => {
+const dueTextClass = computed(() => {
   if (!dueMeta.value)
     return ''
-  if (isCompleted.value)
-    return 'bg-bg-soft text-fg-subtle'
+  if (isVisuallyCompleted.value)
+    return 'text-fg-subtle'
   switch (dueMeta.value.tone) {
     case 'overdue':
-      return 'bg-danger-soft text-danger-text font-medium'
+      return 'text-danger-text font-medium'
     case 'today':
-      return 'bg-brand-soft text-brand font-medium'
-    case 'tomorrow':
-      return 'bg-accent-cyan-soft text-accent-cyan-text font-medium'
+      return 'text-fg font-medium'
     default:
-      return 'bg-bg-soft text-fg-muted'
+      return 'text-fg-muted'
   }
 })
+
+const visibleDueMeta = computed(() => (props.showDueBadge ? dueMeta.value : null))
 
 const secondaryStatusLabel = computed(() => {
   const status = props.task.value.status
@@ -85,7 +90,6 @@ const checklistProgress = computed(() => {
   return {
     done,
     total: validItems.length,
-    percent: Math.round((done / validItems.length) * 100),
   }
 })
 
@@ -112,37 +116,34 @@ const parsedListBadge = computed(() => {
     tabindex="0"
     :data-task-id="task.id"
     :aria-current="selected ? 'true' : undefined"
-    class="todo-row-virtual group px-3.5 py-3 flex gap-3 min-h-48px cursor-pointer transition-colors items-start relative"
-    :class="selected
-      ? 'bg-brand-soft'
-      : keyboardFocused
-        ? 'bg-bg-soft/90 dark:bg-surface-raised/80'
-        : 'hover:bg-bg-soft/65 dark:hover:bg-surface-raised/60'"
+    class="todo-task-row todo-row-virtual group px-3 py-2.5 rounded-ylf-sm flex gap-3 min-h-44px cursor-pointer transition-[background-color,opacity] items-start relative"
+    :class="[
+      selected
+        ? 'bg-fg/6 dark:bg-white/9'
+        : keyboardFocused
+          ? 'bg-fg/4 dark:bg-white/5'
+          : '[@media(hover:hover)]:hover:bg-fg/[3.5%] dark:[@media(hover:hover)]:hover:bg-white/4',
+      lingeringCompleted ? 'opacity-65' : '',
+    ]"
     @click="emit('select', task.id)"
     @keydown.enter.self="emit('select', task.id)"
   >
-    <span
-      v-if="selected"
-      aria-hidden="true"
-      class="bg-brand w-2px inset-y-0 left-0 absolute"
-    />
-
     <button
       type="button"
       role="checkbox"
-      :aria-checked="isCompleted"
+      :aria-checked="isVisuallyCompleted"
       aria-label="切换待办完成状态"
       class="todo-check-btn rounded-ylf-pill shrink-0 grid h-8 w-8 cursor-pointer transition-transform place-items-center -m-1.5 active:scale-90"
       @click.stop="emit('toggleComplete', task.id)"
     >
       <span
         class="border-[1.5px] rounded-ylf-pill grid h-5 w-5 transition-colors place-items-center"
-        :class="isCompleted
+        :class="isVisuallyCompleted
           ? 'border-brand bg-brand text-fg-onAccent todo-check-pop'
-          : 'todo-check-circle border-border-strong bg-surface'"
+          : 'todo-check-circle border-border-strong bg-transparent'"
       >
         <svg
-          v-if="isCompleted"
+          v-if="isVisuallyCompleted"
           viewBox="0 0 16 16"
           class="size-3.5"
           fill="none"
@@ -177,88 +178,83 @@ const parsedListBadge = computed(() => {
 
     <div class="flex-1 min-w-0">
       <p
-        class="text-sm leading-snug break-words transition-colors"
-        :class="isCompleted ? 'text-fg-subtle line-through decoration-fg-subtle/50' : 'text-fg font-medium'"
+        class="text-[14.5px] leading-[1.45] font-normal break-words transition-colors"
+        :class="isVisuallyCompleted ? 'text-fg-subtle line-through decoration-fg-subtle/50' : 'text-fg'"
       >
         {{ task.value.title }}
       </p>
 
       <div
-        v-if="inMyDay || dueMeta || reminderDisplay || recurrenceLabel || secondaryStatusLabel || checklistProgress || hasNote || parsedListBadge"
-        class="text-xs text-fg-muted mt-1.5 flex flex-wrap gap-1.5 items-center"
+        v-if="inMyDay || visibleDueMeta || reminderDisplay || recurrenceLabel || secondaryStatusLabel || checklistProgress || hasNote || parsedListBadge"
+        class="todo-meta-strip text-xs text-fg-muted mt-1 flex flex-wrap gap-x-2 gap-y-0.5 items-center"
       >
         <span
           v-if="inMyDay"
-          class="text-accent-blue-text px-1.5 py-0.5 rounded-ylf-2xs bg-accent-blue-soft inline-flex gap-1 items-center"
+          title="我的一天"
+          aria-label="我的一天"
+          class="todo-meta-icon-only text-fg-muted inline-flex shrink-0 items-center"
         >
-          <span class="i-lucide-sun size-3" />
-          我的一天
+          <span class="i-lucide-sun size-3.5" />
         </span>
 
         <span
-          v-if="dueMeta"
+          v-if="visibleDueMeta"
           :title="dueDate"
-          class="px-1.5 py-0.5 rounded-ylf-2xs inline-flex gap-1 items-center tabular-nums"
-          :class="duePillClass"
+          class="inline-flex shrink-0 gap-1 items-center tabular-nums"
+          :class="dueTextClass"
         >
           <span class="i-lucide-calendar size-3" />
-          {{ dueMeta.label }}
+          <span>{{ visibleDueMeta.label }}</span>
         </span>
 
         <span
           v-if="reminderDisplay"
-          class="px-1.5 py-0.5 rounded-ylf-2xs inline-flex gap-1 items-center tabular-nums"
-          :class="reminderDisplay.isPast && !isCompleted
-            ? 'bg-warning-soft text-warning-text font-medium'
-            : 'bg-bg-soft text-fg-muted'"
+          class="inline-flex shrink-0 gap-1 items-center tabular-nums"
+          :class="reminderDisplay.isPast && !isVisuallyCompleted
+            ? 'text-warning-text font-medium'
+            : 'text-fg-muted'"
         >
           <span class="i-lucide-bell size-3" />
-          {{ reminderDisplay.label }}
+          <span>{{ reminderDisplay.label }}</span>
         </span>
 
         <span
           v-if="recurrenceLabel"
-          class="text-fg-muted px-1.5 py-0.5 rounded-ylf-2xs bg-bg-soft inline-flex gap-1 items-center"
+          class="text-fg-muted inline-flex shrink-0 gap-1 items-center"
         >
           <span class="i-lucide-repeat size-3" />
-          {{ recurrenceLabel }}
+          <span>{{ recurrenceLabel }}</span>
         </span>
 
         <span
           v-if="secondaryStatusLabel"
-          class="text-accent-cyan-text px-1.5 py-0.5 rounded-ylf-2xs bg-accent-cyan-soft/75 inline-flex gap-1 items-center"
+          class="text-fg-muted inline-flex shrink-0 gap-1 items-center"
         >
           <span class="i-lucide-clock size-3" />
-          {{ secondaryStatusLabel }}
+          <span>{{ secondaryStatusLabel }}</span>
         </span>
 
         <span
-          v-if="checklistProgress"
-          class="text-fg-muted px-1.5 py-0.5 rounded-ylf-2xs bg-bg-soft inline-flex gap-1.5 items-center tabular-nums"
+          v-if="checklistProgress || hasNote"
+          class="text-fg-muted inline-flex shrink-0 gap-1.5 items-center tabular-nums"
         >
-          <span class="i-lucide-list-checks size-3" />
-          <span>{{ checklistProgress.done }}/{{ checklistProgress.total }}</span>
-          <span class="rounded-ylf-pill bg-border-strong/60 h-1 w-7 overflow-hidden">
-            <span
-              class="rounded-ylf-pill bg-brand h-full block transition-all"
-              :style="{ width: `${checklistProgress.percent}%` }"
-            />
+          <span v-if="checklistProgress" class="inline-flex gap-1 items-center">
+            <span class="i-lucide-list-checks size-3" />
+            <span>{{ checklistProgress.done }}/{{ checklistProgress.total }}</span>
           </span>
-        </span>
-
-        <span
-          v-if="hasNote"
-          title="包含备注"
-          class="text-fg-subtle inline-flex items-center"
-        >
-          <span class="i-lucide-file-text size-3.5" />
+          <span
+            v-if="hasNote"
+            title="包含备注"
+            aria-label="包含备注"
+            class="i-lucide-file-text text-fg-subtle size-3"
+          />
         </span>
 
         <span
           v-if="parsedListBadge"
-          class="text-fg-muted px-1.5 py-0.5 rounded-ylf-2xs bg-bg-soft inline-flex gap-1 items-center"
+          class="text-fg-muted inline-flex gap-1 min-w-0 items-center"
         >
-          <span v-if="parsedListBadge.emoji" class="leading-none" aria-hidden="true">{{ parsedListBadge.emoji }}</span>
+          <span v-if="parsedListBadge.emoji" class="leading-none shrink-0" aria-hidden="true">{{ parsedListBadge.emoji }}</span>
           <span class="max-w-120px truncate">{{ parsedListBadge.label }}</span>
         </span>
       </div>
@@ -270,8 +266,8 @@ const parsedListBadge = computed(() => {
       :aria-pressed="isImportant"
       class="touch-visible rounded-ylf-xs shrink-0 grid h-8 w-8 cursor-pointer transition place-items-center"
       :class="isImportant
-        ? 'text-palette-sun opacity-100 todo-star-pop hover:bg-warning-soft/50'
-        : 'text-fg-subtle opacity-0 group-hover:opacity-100 hover:bg-fg/6 hover:text-fg focus-visible:opacity-100'"
+        ? 'text-palette-sun opacity-100 todo-star-pop [@media(hover:hover)]:hover:bg-warning-soft/50'
+        : 'text-fg-subtle opacity-0 [@media(hover:hover)]:group-hover:opacity-100 [@media(hover:hover)]:hover:bg-fg/6 [@media(hover:hover)]:hover:text-fg focus-visible:opacity-100'"
       @click.stop="emit('toggleImportant', task.id)"
     >
       <svg viewBox="0 0 24 24" class="h-4.5 w-4.5" aria-hidden="true">

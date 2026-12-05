@@ -126,6 +126,9 @@ watch(uid, async (nextUid, prevUid) => {
 })
 
 const navigableTasks = computed(() => {
+  const exposed = listPaneRef.value?.navigableTasks
+  if (exposed)
+    return exposed
   if (store.activeNav.type === 'smart' && store.activeNav.key === 'completed')
     return store.completedTasks
   if (store.plannedGroups.length)
@@ -348,11 +351,11 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <Transition name="drawer-slide" @after-leave="onDrawerAfterLeave">
       <div
         v-if="store.selectedTask"
-        class="bg-surface inset-0 fixed overflow-hidden z-ylf-modal lg:shrink-0 lg:h-full lg:w-372px lg:static lg:z-auto"
+        class="bg-[var(--todo-inspector-bg)] inset-0 fixed overflow-hidden z-ylf-modal lg:shrink-0 lg:h-full lg:w-372px lg:static lg:z-auto"
       >
         <TaskDetailDrawer
           :task="drawerTask"
-          :on-toggle-complete="id => listPaneRef?.toggleCompleteWithUndo(id)"
+          :on-toggle-complete="id => listPaneRef?.toggleCompleteWithUndo(id, { immediate: true })"
         />
       </div>
     </Transition>

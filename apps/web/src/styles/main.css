@@ -7,33 +7,74 @@
   --ylf-radius: 12px;
   --ylf-radius-lg: 16px;
   --ylf-radius-xl: 20px;
+
+  /* Apple HIG Light 3-column surfaces & ink hierarchy */
+  --ylf-c-bg: #ffffff;
+  --ylf-c-bg-soft: #f5f5f7;
+  --ylf-c-surface: #ffffff;
+  --ylf-c-surface-raised: #ffffff;
+  --ylf-c-surface-inset: #f5f5f7;
+  --ylf-c-text: #1d1d1f;
+  --ylf-c-text-2: #5e5e63;
+  --ylf-c-text-3: #707075;
+  --ylf-c-placeholder: var(--ylf-c-text-3);
+  --ylf-c-border: rgba(0, 0, 0, 0.08);
+  --ylf-c-border-strong: rgba(0, 0, 0, 0.18);
+
+  /* Apple System Colors (AA-accessible blue tint + semantic red + refined system orange) */
+  --ylf-palette-blue: #006ee0;
+  --ylf-palette-sun: #ff9500;
+  --ylf-palette-coral: #ff3b30;
+  --ylf-palette-green: #34c759;
+
+  --ylf-c-brand: #006ee0;
+  --ylf-c-brand-hover: #005ec4;
+  --ylf-c-brand-active: #004ea3;
+  --ylf-c-brand-soft: rgba(0, 110, 224, 0.1);
+
+  --ylf-accent-sun-soft: rgba(255, 149, 0, 0.12);
+  --ylf-accent-sun-text: #b25000;
+  --ylf-status-danger: #ff3b30;
+  --ylf-status-danger-hover: #e02e24;
+  --ylf-status-danger-soft: rgba(255, 59, 48, 0.1);
+  --ylf-status-danger-text: #d70015;
+  --ylf-status-warning-soft: rgba(255, 149, 0, 0.12);
+  --ylf-status-warning-text: #b25000;
+
+  /* Apple Inspector & Segmented Control tokens */
+  --todo-well-bg: rgba(0, 0, 0, 0.04);
+  --todo-well-hover: rgba(0, 0, 0, 0.07);
+  --todo-inspector-bg: #f5f5f7;
+  --todo-inspector-card: #ffffff;
+  --todo-segment-bg: rgba(0, 0, 0, 0.055);
+  --todo-segment-active: #ffffff;
 }
 
 html.dark {
   color-scheme: dark;
 
-  /* Apple HIG Dark neutral surfaces */
-  --ylf-c-bg: #000000;
-  --ylf-c-bg-soft: #121214;
-  --ylf-c-surface: #1c1c1e;
+  /* Apple HIG Dark 3-column surfaces */
+  --ylf-c-bg: #1c1c1e;
+  --ylf-c-bg-soft: #161618;
+  --ylf-c-surface: #242426;
   --ylf-c-surface-raised: #2c2c2e;
-  --ylf-c-surface-inset: #0a0a0c;
+  --ylf-c-surface-inset: #161618;
   --ylf-c-bg-mute: #2c2c2e;
 
   /* Apple HIG Dark labels */
   --ylf-c-text: #f5f5f7;
-  --ylf-c-text-2: #98989f;
+  --ylf-c-text-2: #98989d;
   --ylf-c-text-3: #636366;
   --ylf-c-placeholder: var(--ylf-c-text-3);
   --ylf-c-text-on-accent: #ffffff;
 
-  /* Apple HIG Dark separators */
-  --ylf-c-border: rgba(84, 84, 88, 0.55);
-  --ylf-c-border-strong: #48484a;
+  /* Crisp hairline separators */
+  --ylf-c-border: rgba(255, 255, 255, 0.08);
+  --ylf-c-border-strong: rgba(255, 255, 255, 0.18);
 
   /* Apple HIG Dark system accent & semantic colors */
   --ylf-palette-blue: #0a84ff;
-  --ylf-palette-sun: #ffd60a;
+  --ylf-palette-sun: #ff9f0a;
   --ylf-palette-cyan: #64d2ff;
   --ylf-palette-coral: #ff453a;
   --ylf-palette-pink: #ff375f;
@@ -44,8 +85,8 @@ html.dark {
   --ylf-c-brand-active: #0071e3;
   --ylf-c-brand-soft: rgba(10, 132, 255, 0.16);
 
-  --ylf-accent-sun-soft: rgba(255, 214, 10, 0.16);
-  --ylf-accent-sun-text: #ffd60a;
+  --ylf-accent-sun-soft: rgba(255, 159, 10, 0.16);
+  --ylf-accent-sun-text: #ff9f0a;
   --ylf-accent-cyan-soft: rgba(100, 210, 255, 0.16);
   --ylf-accent-cyan-text: #64d2ff;
   --ylf-accent-coral-soft: rgba(255, 69, 58, 0.16);
@@ -54,6 +95,21 @@ html.dark {
   --ylf-accent-pink-text: #ff6482;
   --ylf-accent-green-soft: rgba(48, 209, 88, 0.16);
   --ylf-accent-green-text: #30d158;
+
+  --ylf-status-danger: #ff453a;
+  --ylf-status-danger-hover: #ff6961;
+  --ylf-status-danger-soft: rgba(255, 69, 58, 0.15);
+  --ylf-status-danger-text: #ff6961;
+  --ylf-status-warning-soft: rgba(255, 159, 10, 0.15);
+  --ylf-status-warning-text: #ff9f0a;
+
+  /* Apple Dark Inspector & Segmented Control tokens */
+  --todo-well-bg: rgba(255, 255, 255, 0.06);
+  --todo-well-hover: rgba(255, 255, 255, 0.1);
+  --todo-inspector-bg: #161618;
+  --todo-inspector-card: #242426;
+  --todo-segment-bg: rgba(255, 255, 255, 0.07);
+  --todo-segment-active: #3a3a3c;
 
   /* Neutral dark panels, glass, shadows & overlays (no blue tint) */
   --ylf-c-panel: rgba(28, 28, 30, 0.96);
@@ -91,53 +147,49 @@ body,
 
 [data-task-id]:focus-visible {
   outline-offset: -2px;
-  border-radius: inherit;
+  border-radius: var(--ylf-radius-sm);
 }
 
-[data-task-id]:first-child:focus-visible {
-  border-top-left-radius: calc(var(--ylf-radius) - 1px);
-  border-top-right-radius: calc(var(--ylf-radius) - 1px);
+/* De-cardified task list inset hairlines & metadata dot separators */
+.todo-task-row:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 2.75rem;
+  right: 0.75rem;
+  bottom: 0;
+  height: 1px;
+  background-color: var(--ylf-c-border);
+  opacity: 0.75;
+  pointer-events: none;
 }
 
-[data-task-id]:last-child:focus-visible {
-  border-bottom-left-radius: calc(var(--ylf-radius) - 1px);
-  border-bottom-right-radius: calc(var(--ylf-radius) - 1px);
+.todo-task-row[aria-current='true']::after,
+.todo-task-row:has(+ .todo-task-row[aria-current='true'])::after {
+  opacity: 0;
 }
 
-/* Per-view atmospheric canvas tints */
+@media (hover: hover) {
+  .todo-task-row:hover::after,
+  .todo-task-row:has(+ .todo-task-row:hover)::after {
+    opacity: 0;
+  }
+}
+
+.todo-meta-strip > * + *::before {
+  content: '·';
+  margin-right: 0.5rem;
+  color: var(--ylf-c-text-3);
+  opacity: 0.7;
+}
+
+.todo-meta-strip > .todo-meta-icon-only + *::before {
+  content: none;
+}
+
+/* Neutral workspace canvas */
 .todo-canvas-bg {
-  --canvas-glow: color-mix(in srgb, var(--ylf-c-sky) 55%, transparent);
   background-color: var(--ylf-c-bg);
-  background-image: radial-gradient(760px 400px at 84% -8%, var(--canvas-glow), transparent 72%);
   transition: background-color 220ms var(--ylf-ease-standard);
-}
-
-.canvas-tone-blue {
-  --canvas-glow: color-mix(in srgb, var(--ylf-c-sky) 58%, transparent);
-}
-
-.canvas-tone-sun {
-  --canvas-glow: color-mix(in srgb, var(--ylf-palette-sun) 16%, transparent);
-}
-
-.canvas-tone-cyan {
-  --canvas-glow: color-mix(in srgb, var(--ylf-palette-cyan) 14%, transparent);
-}
-
-.canvas-tone-green {
-  --canvas-glow: color-mix(in srgb, var(--ylf-palette-green) 14%, transparent);
-}
-
-.canvas-tone-coral {
-  --canvas-glow: color-mix(in srgb, var(--ylf-palette-coral) 13%, transparent);
-}
-
-.canvas-tone-pink {
-  --canvas-glow: color-mix(in srgb, var(--ylf-palette-pink) 13%, transparent);
-}
-
-html.dark .todo-canvas-bg {
-  background-image: none;
 }
 
 .todo-row-virtual {
@@ -312,6 +364,7 @@ html.dark .todo-canvas-bg {
 
 @media (prefers-reduced-motion: reduce) {
   .todo-canvas-bg,
+  .quick-add-options,
   .todo-check-pop,
   .todo-check-stroke,
   .todo-check-preview,

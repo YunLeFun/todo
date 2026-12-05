@@ -1,8 +1,16 @@
 <script setup lang="ts">
 import type { SmartViewKey, TodoListGroupView, TodoListItem } from './store'
 import { useDark, useToggle } from '@vueuse/core'
+import {
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuPortal,
+  DropdownMenuRoot,
+  DropdownMenuTrigger,
+} from 'reka-ui'
 import { computed, defineAsyncComponent, ref } from 'vue'
 import { getAppSubtitle } from '@/config/env'
+import { useAuth } from '@/features/auth'
 import AccountMenu from './AccountMenu.vue'
 import SidebarListItem from './SidebarListItem.vue'
 import { useTodoStore } from './store'
@@ -20,6 +28,16 @@ const GroupDialog = defineAsyncComponent(() => import('./GroupDialog.vue'))
 const UngroupDialog = defineAsyncComponent(() => import('./UngroupDialog.vue'))
 
 const store = useTodoStore()
+const { isAuthenticated } = useAuth()
+
+const visibleSubtitle = computed(() => {
+  if (!isAuthenticated.value)
+    return ''
+  const sub = getAppSubtitle().trim()
+  if (!sub || /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(sub))
+    return ''
+  return sub
+})
 
 const isDark = useDark({
   selector: 'html',
@@ -196,7 +214,7 @@ async function onUngroupedDrop(event: DragEvent) {
         </span>
         <div>
           <span class="text-sm text-fg leading-tight font-heading font-semibold block">云待办</span>
-          <span class="text-[11px] text-fg-muted block">{{ getAppSubtitle() }}</span>
+          <span v-if="visibleSubtitle" class="text-[11px] text-fg-muted block">{{ visibleSubtitle }}</span>
         </div>
       </div>
 
@@ -230,15 +248,15 @@ async function onUngroupedDrop(event: DragEvent) {
             type="button"
             class="group text-sm px-2.5 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center max-md:min-h-11"
             :class="store.activeNav.type === 'smart' && store.activeNav.key === view.key
-              ? 'bg-surface text-fg font-medium ring-1 ring-border/70 dark:bg-surface-raised dark:ring-border'
-              : 'text-fg hover:bg-fg/5'"
+              ? 'bg-fg/7 text-fg font-medium dark:bg-white/10'
+              : 'text-fg [@media(hover:hover)]:hover:bg-fg/[4.5%] dark:[@media(hover:hover)]:hover:bg-white/5'"
             @click="selectSmart(view.key)"
           >
             <span
-              class="rounded-ylf-xs shrink-0 grid h-6 w-6 transition-colors place-items-center"
-              :class="[view.iconBgClass, view.iconTextClass]"
+              class="shrink-0 grid h-5 w-5 transition-colors place-items-center"
+              :class="store.activeNav.type === 'smart' && store.activeNav.key === view.key ? 'text-brand' : 'text-fg-muted [@media(hover:hover)]:group-hover:text-fg'"
             >
-              <span class="size-3.5" :class="view.icon" />
+              <span class="size-4" :class="view.icon" />
             </span>
             <span class="text-left flex-1 truncate">{{ view.label }}</span>
             <span
@@ -296,7 +314,7 @@ async function onUngroupedDrop(event: DragEvent) {
                 <button
                   type="button"
                   :aria-expanded="group.isExpanded"
-                  class="text-sm text-fg px-2.5 pr-22 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center hover:bg-fg/5 max-md:min-h-11"
+                  class="text-sm text-fg px-2.5 pr-12 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center [@media(hover:none)]:pr-14 group-has-[:focus-visible]:pr-22 max-md:min-h-11 [@media(hover:hover)]:group-hover:pr-22 [@media(hover:hover)]:hover:bg-fg/[4.5%] dark:[@media(hover:hover)]:hover:bg-white/5"
                   @click="store.toggleGroupExpanded(group.id)"
                 >
                   <span class="shrink-0 grid h-5 w-5 place-items-center">
@@ -311,11 +329,11 @@ async function onUngroupedDrop(event: DragEvent) {
                 <div class="flex gap-0.5 items-center right-1.5 absolute">
                   <span
                     v-if="!group.isExpanded && group.openTaskCount > 0"
-                    class="text-xs text-fg-subtle pr-1 tabular-nums group-focus-within:hidden group-hover:hidden"
+                    class="text-xs text-fg-subtle pr-1 tabular-nums group-has-[:focus-visible]:hidden [@media(hover:hover)]:group-hover:hidden"
                   >
                     {{ group.openTaskCount }}
                   </span>
-                  <div class="gap-0.5 hidden items-center [@media(hover:none)]:flex group-focus-within:flex group-hover:flex">
+                  <div class="gap-0.5 hidden items-center group-has-[:focus-visible]:flex [@media(hover:hover)]:group-hover:flex">
                     <button
                       type="button"
                       aria-label="在此分组新建清单"
@@ -344,6 +362,48 @@ async function onUngroupedDrop(event: DragEvent) {
                       <span class="i-lucide-folder-x size-3.5" />
                     </button>
                   </div>
+
+                  <DropdownMenuRoot>
+                    <DropdownMenuTrigger as-child>
+                      <button
+                        type="button"
+                        aria-label="分组更多操作"
+                        class="text-fg-muted rounded-ylf-2xs h-7 w-7 hidden cursor-pointer transition place-items-center active:bg-fg/8 [@media(hover:none)]:grid"
+                        @click.stop
+                      >
+                        <span class="i-lucide-more-horizontal size-4" />
+                      </button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuPortal>
+                      <DropdownMenuContent
+                        align="end"
+                        :side-offset="4"
+                        class="p-1 border border-border rounded-ylf bg-surface min-w-140px shadow-panel z-ylf-popover"
+                      >
+                        <DropdownMenuItem
+                          class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                          @select="openCreateList(group.id)"
+                        >
+                          <span class="i-lucide-plus size-3.5" />
+                          <span>在此分组新建清单</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                          @select="openRenameGroup(group)"
+                        >
+                          <span class="i-lucide-pencil size-3.5" />
+                          <span>重命名分组</span>
+                        </DropdownMenuItem>
+                        <DropdownMenuItem
+                          class="text-xs text-danger-text px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:bg-danger-soft"
+                          @select="pendingUngroup = group"
+                        >
+                          <span class="i-lucide-folder-x size-3.5" />
+                          <span>解散分组</span>
+                        </DropdownMenuItem>
+                      </DropdownMenuContent>
+                    </DropdownMenuPortal>
+                  </DropdownMenuRoot>
                 </div>
               </div>
 
