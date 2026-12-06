@@ -11,7 +11,8 @@ import WidgetKit
 @MainActor
 @Observable
 final class TodoAppContainer {
-    private static var backgroundHandlerRegistered = false
+    private let backgroundSyncScheduler: BackgroundSyncScheduling
+    private let enableBackgroundSync: Bool
 
     private(set) var localStore: SqliteTodoLocalStore?
     private(set) var authManager: TodoAuthManager
@@ -33,10 +34,16 @@ final class TodoAppContainer {
     private var pathMonitor: NWPathMonitor?
     private var wasOffline = false
 
-    init() {
-        let isXCTest = TodoConfig.isRunningUnderXCTest
-        let authStorage: AuthSessionStorage = isXCTest ? InMemoryAuthStorage() : KeychainAuthStorage()
-        let authManager = TodoAuthManager(storage: authStorage)
+    init(
+        authStorage: AuthSessionStorage? = nil,
+        backgroundSyncScheduler: BackgroundSyncScheduling? = nil,
+        isXCTest: Bool = TodoConfig.isRunningUnderXCTest
+    ) {
+        let resolvedAuthStorage: AuthSessionStorage = authStorage ?? (isXCTest ? InMemoryAuthStorage() : KeychainAuthStorage())
+        let resolvedBackgroundScheduler: BackgroundSyncScheduling = backgroundSyncScheduler ?? SystemBackgroundSyncScheduler.shared
+        self.backgroundSyncScheduler = resolvedBackgroundScheduler
+        self.enableBackgroundSync = (backgroundSyncScheduler != nil) || !isXCTest
+        let authManager = TodoAuthManager(storage: resolvedAuthStorage)
         self.authManager = authManager
         self.authSnapshot = authManager.snapshot
 
@@ -127,6 +134,10 @@ final class TodoAppContainer {
         }
         notificationScheduler.configure()
 
+        if enableBackgroundSync {
+            registerBackgroundSync()
+        }
+
         applyAuthSnapshotToRepository(authManager.snapshot)
 
         self.authObserverId = authManager.observeSnapshot { [weak self] snapshot in
@@ -139,7 +150,6 @@ final class TodoAppContainer {
 
         if !isXCTest {
             startNetworkMonitor()
-            registerBackgroundSync()
             startExternalStoreObserver()
         }
     }
@@ -357,7 +367,9 @@ final class TodoAppContainer {
         guard authManager.signOut() else { return }
         syncTask?.cancel()
         notificationScheduler.invalidatePendingPasses()
-        BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: TodoConfig.backgroundSyncTaskIdentifier)
+        if enableBackgroundSync {
+            backgroundSyncScheduler.cancel(identifier: TodoConfig.backgroundSyncTaskIdentifier)
+        }
         repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
     }
 
@@ -439,57 +451,63 @@ final class TodoAppContainer {
     }
 
     private func registerBackgroundSync() {
-        guard !Self.backgroundHandlerRegistered else { return }
-        Self.backgroundHandlerRegistered = true
-        // Pass `.main` explicitly so Swift 6 MainActor-isolated launchHandler executes on the main queue.
-        BGTaskScheduler.shared.register(
-            forTaskWithIdentifier: TodoConfig.backgroundSyncTaskIdentifier,
-            using: .main
+        _ = backgroundSyncScheduler.register(
+            identifier: TodoConfig.backgroundSyncTaskIdentifier
         ) { [weak self] task in
-            guard let refreshTask = task as? BGAppRefreshTask else {
+            guard let self else {
                 task.setTaskCompleted(success: false)
                 return
             }
-            guard let self else {
+            self.handleBackgroundSyncTask(task)
+        }
+    }
+
+    func handleBackgroundSyncTask(_ task: BGTask) {
+        guard let refreshTask = task as? BGAppRefreshTask else {
+            task.setTaskCompleted(success: false)
+            return
+        }
+        scheduleBackgroundSync()
+        let expirationFlag = BackgroundExpirationFlag()
+        let bgWork = Task { @MainActor in
+            guard self.storageUnavailableError == nil,
+                  self.authSnapshot.status == .authenticated
+            else {
+                return true
+            }
+            let result = await self.repository.syncNow()
+            return (try? result.get()) != nil
+        }
+        refreshTask.expirationHandler = { @Sendable in
+            expirationFlag.markExpired()
+            bgWork.cancel()
+        }
+        Task { @MainActor in
+            let ok = await bgWork.value
+            guard !expirationFlag.isExpired else {
                 refreshTask.setTaskCompleted(success: false)
                 return
             }
-            self.scheduleBackgroundSync()
-            let expirationFlag = BackgroundExpirationFlag()
-            let bgWork = Task { @MainActor in
-                guard self.storageUnavailableError == nil,
-                      self.authSnapshot.status == .authenticated
-                else {
-                    return true
-                }
-                let result = await self.repository.syncNow()
-                return (try? result.get()) != nil
-            }
-            refreshTask.expirationHandler = {
-                expirationFlag.markExpired()
-                bgWork.cancel()
-            }
-            Task { @MainActor in
-                let ok = await bgWork.value
-                guard !expirationFlag.isExpired else {
-                    refreshTask.setTaskCompleted(success: false)
-                    return
-                }
-                await self.reconcileLocalRemindersAsync()
-                refreshTask.setTaskCompleted(success: ok)
-            }
+            await self.reconcileLocalRemindersAsync()
+            refreshTask.setTaskCompleted(success: ok)
         }
     }
 
     func scheduleBackgroundSync() {
-        guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
+        guard enableBackgroundSync,
+              storageUnavailableError == nil,
+              authSnapshot.status == .authenticated,
+              backgroundSyncScheduler.isRegistered(identifier: TodoConfig.backgroundSyncTaskIdentifier)
+        else {
+            return
+        }
         let request = BGAppRefreshTaskRequest(identifier: TodoConfig.backgroundSyncTaskIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+        try? backgroundSyncScheduler.submit(request: request)
     }
 }
 
-private final class BackgroundExpirationFlag: @unchecked Sendable {
+private nonisolated final class BackgroundExpirationFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var expired = false
 
