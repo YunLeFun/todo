@@ -22,6 +22,7 @@ export interface CreateTodoRoutesOptions {
   eventHub?: TodoEventHub
   sseHeartbeatMs?: number
   onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
+  onTaskDeleted?: (uid: string, taskId: string, waitUntil?: (promise: Promise<unknown>) => void) => Promise<void> | void
 }
 
 const DEFAULT_SSE_HEARTBEAT_MS = 25_000
@@ -174,8 +175,17 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
 
       if (result.status === 'ok') {
         options.eventHub?.publish(principalOrResp.uid, 'mutation')
+        const waitUntil = tryGetWaitUntil(c)
+        if (mutation.kind === 'task' && mutation.value === null && options.onTaskDeleted) {
+          try {
+            await options.onTaskDeleted(principalOrResp.uid, mutation.id, waitUntil)
+          }
+          catch {
+            // Never fail a task deletion because of attachment cleanup
+          }
+        }
         try {
-          options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
+          options.onTodosChanged?.(principalOrResp.uid, waitUntil)
         }
         catch {
           // Never fail a todo mutation because of integration scheduling

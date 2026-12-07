@@ -1,4 +1,14 @@
 import type { PoolConfig } from 'pg'
+import type {
+  AttachmentUsageSummary,
+  CommitAttachmentResult,
+  DeleteAttachmentResult,
+  PendingCosDeleteItem,
+  ReserveAttachmentInput,
+  ReserveAttachmentResult,
+  StoredAttachmentRecord,
+  TodoAttachmentStore,
+} from '../attachments/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type {
   MicrosoftIntegrationStore,
@@ -14,11 +24,20 @@ import type {
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from '../todo/types.js'
-import type { RawMicrosoftConnectionRow, RawMicrosoftOAuthStateRow } from './sql-common.js'
+import type { RawAttachmentRow, RawMicrosoftConnectionRow, RawMicrosoftOAuthStateRow } from './sql-common.js'
 import { Pool } from 'pg'
+import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
-import { mapMicrosoftConnectionRow, mapMicrosoftOAuthStateRow } from './sql-common.js'
+import {
+  appendAttachmentToTaskValue,
+  attachmentsReserveMatches,
+  mapAttachmentRow,
+  mapMicrosoftConnectionRow,
+  mapMicrosoftOAuthStateRow,
+  removeAttachmentFromTaskValue,
+  toCloudAttachmentMeta,
+} from './sql-common.js'
 
 export interface PgQueryResult<T = Record<string, unknown>> {
   rows: T[]
@@ -168,7 +187,7 @@ const ISSUER_BINDING_RECORD_ID = '00000000-0000-0000-0000-000000000001'
  */
 export function createPostgresTodoStore(
   options: CreatePostgresTodoStoreOptions,
-): TodoStore & IntegrationStore & MicrosoftIntegrationStore & { close: () => Promise<void> } {
+): TodoStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & { close: () => Promise<void> } {
   const pool: PgPoolLike | undefined = options.pool ?? (
     options.connectionString
       ? new Pool(buildPgPoolConfig(options.connectionString, options.sslCa))
@@ -644,6 +663,492 @@ export function createPostgresTodoStore(
         client.release(true)
         throw error
       }
+    },
+
+    async getAttachmentUsage(uid: string, nowIso = new Date().toISOString()): Promise<AttachmentUsageSummary> {
+      return await runIntegrationTx(uid, async (client) => {
+        await client.query(`insert into todo_sync.accounts (owner_uid) values ($1) on conflict do nothing`, [uid])
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [uid])
+        await client.query(
+          `update todo_sync.attachments
+           set status = 'expired', updated_at = $2::timestamptz
+           where owner_uid = $1 and status = 'reserved'
+             and reservation_expires_at is not null and reservation_expires_at <= $2::timestamptz`,
+          [uid, nowIso],
+        )
+        const res = await client.query<{ used_bytes: string, reserved_bytes: string }>(
+          `select
+             coalesce(sum(case when status = 'committed' or (status in ('deleted', 'expired') and cos_deleted_at is null) then size_bytes else 0 end), 0)::text as used_bytes,
+             coalesce(sum(case when status = 'reserved' then size_bytes else 0 end), 0)::text as reserved_bytes
+           from todo_sync.attachments
+           where owner_uid = $1 and (status in ('committed', 'reserved') or (status in ('deleted', 'expired') and cos_deleted_at is null))`,
+          [uid],
+        )
+        const row = res.rows[0]
+        return {
+          usedBytes: Number(row?.used_bytes ?? 0),
+          reservedBytes: Number(row?.reserved_bytes ?? 0),
+        }
+      })
+    },
+
+    async reserveAttachment(
+      uid: string,
+      input: ReserveAttachmentInput,
+      quotaLimitBytes: number,
+      nowIso = new Date().toISOString(),
+    ): Promise<ReserveAttachmentResult> {
+      return await runIntegrationTx(uid, async (client) => {
+        const taskId = input.taskId.toLowerCase()
+        const mutationId = input.mutationId.toLowerCase()
+        await client.query(`insert into todo_sync.accounts (owner_uid) values ($1) on conflict do nothing`, [uid])
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [uid])
+        await client.query(
+          `update todo_sync.attachments
+           set status = 'expired', updated_at = $2::timestamptz
+           where owner_uid = $1 and status = 'reserved'
+             and reservation_expires_at is not null and reservation_expires_at <= $2::timestamptz`,
+          [uid, nowIso],
+        )
+
+        const existingRes = await client.query<RawAttachmentRow>(
+          `select owner_uid as uid, id, task_id::text as task_id, mutation_id::text as mutation_id,
+                  status, name, content_type, size_bytes, sha256, width, height, object_key, staging_key,
+                  reservation_expires_at, created_at, committed_at, deleted_at, cos_deleted_at, updated_at
+           from todo_sync.attachments where owner_uid = $1 and mutation_id = $2::uuid`,
+          [uid, mutationId],
+        )
+        if (existingRes.rows[0]) {
+          const mapped = mapAttachmentRow(existingRes.rows[0])
+          if (mapped.status === 'committed')
+            return { status: 'conflict', error: 'already_committed' }
+          if (mapped.status === 'reserved' && attachmentsReserveMatches(mapped, input))
+            return { status: 'reserved', attachment: mapped, deduped: true }
+          return {
+            status: 'conflict',
+            error: mapped.status === 'expired'
+              ? 'reservation_expired'
+              : 'mutation_reused',
+          }
+        }
+
+        const taskRes = await client.query<{ kind: string, deleted_at: string | Date | null }>(
+          `select kind, deleted_at from todo_sync.records where owner_uid = $1 and id = $2::uuid`,
+          [uid, taskId],
+        )
+        const taskRow = taskRes.rows[0]
+        if (!taskRow || taskRow.kind !== 'task' || taskRow.deleted_at !== null)
+          return { status: 'conflict', error: 'task_not_found' }
+
+        const countRes = await client.query<{ cnt: string }>(
+          `select count(*)::text as cnt from todo_sync.attachments
+           where owner_uid = $1 and task_id = $2::uuid and status in ('reserved', 'committed')`,
+          [uid, taskId],
+        )
+        if (Number(countRes.rows[0]?.cnt ?? 0) >= MAX_ATTACHMENTS_PER_TASK)
+          return { status: 'conflict', error: 'attachment_limit_exceeded' }
+
+        const usageRes = await client.query<{ total_bytes: string }>(
+          `select coalesce(sum(size_bytes), 0)::text as total_bytes
+           from todo_sync.attachments
+           where owner_uid = $1 and (status in ('reserved', 'committed') or (status in ('deleted', 'expired') and cos_deleted_at is null))`,
+          [uid],
+        )
+        if (Number(usageRes.rows[0]?.total_bytes ?? 0) + input.sizeBytes > quotaLimitBytes)
+          return { status: 'conflict', error: 'quota_exceeded' }
+
+        await client.query(
+          `delete from todo_sync.attachments
+           where owner_uid = $1 and id = $2 and status = 'expired' and cos_deleted_at is not null and mutation_id <> $3::uuid`,
+          [uid, input.id, mutationId],
+        )
+
+        const insertedRes = await client.query<RawAttachmentRow>(
+          `insert into todo_sync.attachments (
+             owner_uid, id, task_id, mutation_id, status, name, content_type, size_bytes, sha256,
+             width, height, object_key, staging_key, reservation_expires_at, created_at, updated_at
+           ) values ($1, $2, $3::uuid, $4::uuid, 'reserved', $5, $6, $7, $8, $9, $10, $11, $12, $13::timestamptz, $14::timestamptz, $14::timestamptz)
+           returning owner_uid as uid, id, task_id::text as task_id, mutation_id::text as mutation_id,
+                     status, name, content_type, size_bytes, sha256, width, height, object_key, staging_key,
+                     reservation_expires_at, created_at, committed_at, deleted_at, cos_deleted_at, updated_at`,
+          [
+            uid,
+            input.id,
+            taskId,
+            mutationId,
+            input.name,
+            input.contentType,
+            input.sizeBytes,
+            input.sha256,
+            input.width,
+            input.height,
+            input.objectKey,
+            input.stagingKey,
+            input.reservationExpiresAt,
+            nowIso,
+          ],
+        )
+        return {
+          status: 'reserved',
+          attachment: mapAttachmentRow(insertedRes.rows[0]),
+          deduped: false,
+        }
+      })
+    },
+
+    async getAttachment(uid: string, attachmentId: string): Promise<StoredAttachmentRecord | null> {
+      return await runIntegrationTx(uid, async (client) => {
+        const res = await client.query<RawAttachmentRow>(
+          `select a.owner_uid as uid, a.id, a.task_id::text as task_id, a.mutation_id::text as mutation_id,
+                  a.status, a.name, a.content_type, a.size_bytes, a.sha256, a.width, a.height, a.object_key, a.staging_key,
+                  a.reservation_expires_at, a.created_at, a.committed_at, a.deleted_at, a.cos_deleted_at, a.updated_at,
+                  (r.id is null or r.deleted_at is not null) as task_deleted
+           from todo_sync.attachments a
+           left join todo_sync.records r on r.owner_uid = a.owner_uid and r.id = a.task_id
+           where a.owner_uid = $1 and a.id = $2`,
+          [uid, attachmentId],
+        )
+        return res.rows[0]
+          ? mapAttachmentRow(res.rows[0])
+          : null
+      })
+    },
+
+    async commitAttachment(
+      uid: string,
+      taskIdRaw: string,
+      attachmentId: string,
+      mutationIdRaw: string,
+      nowIso = new Date().toISOString(),
+      verifiedDims?: { width: number, height: number },
+    ): Promise<CommitAttachmentResult> {
+      return await runIntegrationTx(uid, async (client) => {
+        const taskId = taskIdRaw.toLowerCase()
+        const mutationId = mutationIdRaw.toLowerCase()
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [uid])
+
+        const attRes = await client.query<RawAttachmentRow>(
+          `select owner_uid as uid, id, task_id::text as task_id, mutation_id::text as mutation_id,
+                  status, name, content_type, size_bytes, sha256, width, height, object_key, staging_key,
+                  reservation_expires_at, created_at, committed_at, deleted_at, cos_deleted_at, updated_at
+           from todo_sync.attachments where owner_uid = $1 and id = $2`,
+          [uid, attachmentId],
+        )
+        const existingAtt = attRes.rows[0]
+          ? mapAttachmentRow(attRes.rows[0])
+          : null
+        if (!existingAtt || existingAtt.taskId !== taskId)
+          return { status: 'conflict', error: 'not_found' }
+        if (existingAtt.mutationId !== mutationId)
+          return { status: 'conflict', error: 'mutation_reused' }
+
+        const taskRes = await client.query<{
+          id: string
+          kind: string
+          version: number
+          value: Record<string, unknown> | null
+          updated_at: string | Date
+          deleted_at: string | Date | null
+        }>(
+          `select id::text as id, kind, version, value, updated_at, deleted_at
+           from todo_sync.records where owner_uid = $1 and id = $2::uuid`,
+          [uid, taskId],
+        )
+        const taskRow = taskRes.rows[0]
+        if (!taskRow || taskRow.kind !== 'task' || taskRow.deleted_at !== null || !taskRow.value)
+          return { status: 'conflict', error: 'task_not_found' }
+
+        if (existingAtt.status === 'committed') {
+          return {
+            status: 'ok',
+            attachment: toCloudAttachmentMeta(existingAtt),
+            record: {
+              id: taskRow.id,
+              kind: 'task',
+              version: Number(taskRow.version),
+              value: taskRow.value as TodoRecord['value'],
+              updatedAt: toIsoStringOrNull(taskRow.updated_at) ?? nowIso,
+              deletedAt: null,
+            },
+            deduped: true,
+          }
+        }
+        if (existingAtt.status !== 'reserved') {
+          return {
+            status: 'conflict',
+            error: existingAtt.status === 'expired'
+              ? 'reservation_expired'
+              : 'not_found',
+          }
+        }
+        if (existingAtt.reservationExpiresAt && existingAtt.reservationExpiresAt <= nowIso) {
+          await client.query(
+            `update todo_sync.attachments set status = 'expired', updated_at = $3::timestamptz where owner_uid = $1 and id = $2 and status = 'reserved'`,
+            [uid, attachmentId, nowIso],
+          )
+          return { status: 'conflict', error: 'reservation_expired' }
+        }
+
+        const nextWidth = verifiedDims
+          ? verifiedDims.width
+          : existingAtt.width
+        const nextHeight = verifiedDims
+          ? verifiedDims.height
+          : existingAtt.height
+        const committedMeta = toCloudAttachmentMeta({
+          ...existingAtt,
+          width: nextWidth,
+          height: nextHeight,
+          committedAt: nowIso,
+        })
+        const updatedValue = appendAttachmentToTaskValue(taskRow.value, committedMeta)
+        if (!updatedValue.ok)
+          return { status: 'conflict', error: updatedValue.error }
+
+        const transitionRes = await client.query<{ id: string }>(
+          `update todo_sync.attachments
+           set status = 'committed', width = $4::integer, height = $5::integer, committed_at = $3::timestamptz, updated_at = $3::timestamptz
+           where owner_uid = $1 and id = $2 and status = 'reserved'
+             and (reservation_expires_at is null or reservation_expires_at > $3::timestamptz)
+           returning id`,
+          [
+            uid,
+            attachmentId,
+            nowIso,
+            nextWidth,
+            nextHeight,
+          ],
+        )
+        if (transitionRes.rows.length !== 1)
+          return { status: 'conflict', error: 'reservation_expired' }
+
+        const seqRes = await client.query<{ change_seq: string }>(
+          `update todo_sync.accounts set change_seq = change_seq + 1 where owner_uid = $1 returning change_seq::text as change_seq`,
+          [uid],
+        )
+        const nextSeq = seqRes.rows[0].change_seq
+        const updatedRes = await client.query<{
+          id: string
+          kind: string
+          version: number
+          value: Record<string, unknown> | null
+          updated_at: string | Date
+          deleted_at: string | Date | null
+        }>(
+          `update todo_sync.records
+           set version = version + 1, change_seq = $3::bigint, value = $4::jsonb, updated_at = $5::timestamptz
+           where owner_uid = $1 and id = $2::uuid and deleted_at is null
+           returning id::text as id, kind, version, value, updated_at, deleted_at`,
+          [
+            uid,
+            taskId,
+            nextSeq,
+            updatedValue.serializedJson,
+            nowIso,
+          ],
+        )
+        const nextTask = updatedRes.rows[0]
+        return {
+          status: 'ok',
+          attachment: committedMeta,
+          record: {
+            id: nextTask.id,
+            kind: 'task',
+            version: Number(nextTask.version),
+            value: nextTask.value as TodoRecord['value'],
+            updatedAt: toIsoStringOrNull(nextTask.updated_at) ?? nowIso,
+            deletedAt: null,
+          },
+          deduped: false,
+        }
+      })
+    },
+
+    async deleteAttachment(
+      uid: string,
+      taskIdRaw: string,
+      attachmentId: string,
+      nowIso = new Date().toISOString(),
+    ): Promise<DeleteAttachmentResult> {
+      return await runIntegrationTx(uid, async (client) => {
+        const taskId = taskIdRaw.toLowerCase()
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [uid])
+
+        const attRes = await client.query<RawAttachmentRow>(
+          `select owner_uid as uid, id, task_id::text as task_id, mutation_id::text as mutation_id,
+                  status, name, content_type, size_bytes, sha256, width, height, object_key, staging_key,
+                  reservation_expires_at, created_at, committed_at, deleted_at, cos_deleted_at, updated_at
+           from todo_sync.attachments where owner_uid = $1 and id = $2 and task_id = $3::uuid`,
+          [uid, attachmentId, taskId],
+        )
+        const existingAtt = attRes.rows[0]
+          ? mapAttachmentRow(attRes.rows[0])
+          : null
+
+        const taskRes = await client.query<{
+          id: string
+          kind: string
+          version: number
+          value: Record<string, unknown> | null
+          updated_at: string | Date
+          deleted_at: string | Date | null
+        }>(
+          `select id::text as id, kind, version, value, updated_at, deleted_at
+           from todo_sync.records where owner_uid = $1 and id = $2::uuid`,
+          [uid, taskId],
+        )
+        const taskRow = taskRes.rows[0]
+        if (!taskRow || taskRow.kind !== 'task' || taskRow.deleted_at !== null || !taskRow.value)
+          return { status: 'conflict', error: 'task_not_found' }
+        if (!existingAtt)
+          return { status: 'conflict', error: 'not_found' }
+
+        if (existingAtt.status === 'deleted') {
+          return {
+            status: 'ok',
+            record: {
+              id: taskRow.id,
+              kind: 'task',
+              version: Number(taskRow.version),
+              value: taskRow.value as TodoRecord['value'],
+              updatedAt: toIsoStringOrNull(taskRow.updated_at) ?? nowIso,
+              deletedAt: null,
+            },
+            deletedObjectKey: existingAtt.cosDeletedAt ? null : existingAtt.objectKey,
+            deletedStagingKey: existingAtt.cosDeletedAt ? null : existingAtt.stagingKey,
+          }
+        }
+        if (existingAtt.status === 'expired')
+          return { status: 'conflict', error: 'not_found' }
+
+        const updatedValue = removeAttachmentFromTaskValue(taskRow.value, attachmentId)
+        if (!updatedValue.ok)
+          return { status: 'conflict', error: updatedValue.error }
+
+        if (existingAtt.status === 'reserved') {
+          await client.query(
+            `update todo_sync.attachments set status = 'expired', updated_at = $3::timestamptz
+             where owner_uid = $1 and id = $2 and status = 'reserved'`,
+            [uid, attachmentId, nowIso],
+          )
+        }
+        else {
+          await client.query(
+            `update todo_sync.attachments set status = 'deleted', deleted_at = $3::timestamptz, updated_at = $3::timestamptz
+             where owner_uid = $1 and id = $2`,
+            [uid, attachmentId, nowIso],
+          )
+        }
+
+        const hasInRecord = Array.isArray(taskRow.value.attachments)
+          && taskRow.value.attachments.some(item => item && typeof item === 'object' && (item as { id?: unknown }).id === attachmentId)
+
+        let nextTask = taskRow
+        if (hasInRecord) {
+          const seqRes = await client.query<{ change_seq: string }>(
+            `update todo_sync.accounts set change_seq = change_seq + 1 where owner_uid = $1 returning change_seq::text as change_seq`,
+            [uid],
+          )
+          const updatedRes = await client.query<typeof taskRow>(
+            `update todo_sync.records
+             set version = version + 1, change_seq = $3::bigint, value = $4::jsonb, updated_at = $5::timestamptz
+             where owner_uid = $1 and id = $2::uuid and deleted_at is null
+             returning id::text as id, kind, version, value, updated_at, deleted_at`,
+            [
+              uid,
+              taskId,
+              seqRes.rows[0].change_seq,
+              updatedValue.serializedJson,
+              nowIso,
+            ],
+          )
+          nextTask = updatedRes.rows[0]
+        }
+
+        return {
+          status: 'ok',
+          record: {
+            id: nextTask.id,
+            kind: 'task',
+            version: Number(nextTask.version),
+            value: nextTask.value as TodoRecord['value'],
+            updatedAt: toIsoStringOrNull(nextTask.updated_at) ?? nowIso,
+            deletedAt: null,
+          },
+          deletedObjectKey: existingAtt.objectKey,
+          deletedStagingKey: existingAtt.stagingKey,
+        }
+      })
+    },
+
+    async markTaskAttachmentsDeleted(uid: string, taskIdRaw: string, nowIso = new Date().toISOString()): Promise<PendingCosDeleteItem[]> {
+      try {
+        return await runIntegrationTx(uid, async (client) => {
+          const taskId = taskIdRaw.toLowerCase()
+          const targetRes = await client.query<{ id: string, object_key: string, staging_key: string | null }>(
+            `select id, object_key, staging_key from todo_sync.attachments
+             where owner_uid = $1 and task_id = $2::uuid
+               and (status in ('reserved', 'committed') or (status in ('deleted', 'expired') and cos_deleted_at is null))`,
+            [uid, taskId],
+          )
+          if (targetRes.rows.length > 0) {
+            await client.query(
+              `update todo_sync.attachments
+               set status = 'deleted', deleted_at = $3::timestamptz, updated_at = $3::timestamptz
+               where owner_uid = $1 and task_id = $2::uuid and status in ('reserved', 'committed')`,
+              [uid, taskId, nowIso],
+            )
+          }
+          return targetRes.rows.map(r => ({
+            id: r.id,
+            objectKey: r.object_key,
+            stagingKey: r.staging_key ?? null,
+          }))
+        })
+      }
+      catch (error) {
+        if (error instanceof IntegrationStorageNotReadyError)
+          return []
+        throw error
+      }
+    },
+
+    async listPendingCosDeletes(uid: string, limit = 10, nowIso = new Date().toISOString()): Promise<PendingCosDeleteItem[]> {
+      return await runIntegrationTx(uid, async (client) => {
+        await client.query(`insert into todo_sync.accounts (owner_uid) values ($1) on conflict do nothing`, [uid])
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [uid])
+        await client.query(
+          `update todo_sync.attachments
+           set status = 'expired', updated_at = $2::timestamptz
+           where owner_uid = $1 and status = 'reserved'
+             and reservation_expires_at is not null and reservation_expires_at <= $2::timestamptz`,
+          [uid, nowIso],
+        )
+        const safeLimit = Math.max(1, Math.min(50, limit))
+        const res = await client.query<{ id: string, object_key: string, staging_key: string | null }>(
+          `select id, object_key, staging_key from todo_sync.attachments
+           where owner_uid = $1 and status in ('deleted', 'expired') and cos_deleted_at is null
+           order by updated_at asc
+           limit $2`,
+          [uid, safeLimit],
+        )
+        return res.rows.map(r => ({
+          id: r.id,
+          objectKey: r.object_key,
+          stagingKey: r.staging_key ?? null,
+        }))
+      })
+    },
+
+    async markAttachmentCosDeleted(uid: string, attachmentId: string, nowIso = new Date().toISOString()): Promise<void> {
+      await runIntegrationTx(uid, async (client) => {
+        await client.query(
+          `update todo_sync.attachments
+           set cos_deleted_at = $3::timestamptz, updated_at = $3::timestamptz
+           where owner_uid = $1 and id = $2 and status in ('deleted', 'expired')`,
+          [uid, attachmentId, nowIso],
+        )
+      })
     },
   }
 

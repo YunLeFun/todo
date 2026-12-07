@@ -102,3 +102,17 @@ pnpm ios:build              # iOS Simulator 构建
 2. 登录云待办 Web 端，点击左上角账户菜单中的 **「外部集成（墨水屏）」**，填入上述凭据并选择展示范围（我的一天 / 重要 / 计划内 / 全部未完成 / 指定清单）、最大条数与可选 NFC 碰一碰跳转链接。
 3. 弹窗提供实时黑白墨水屏预览与表单试推；保存并启用后，无论从 **Web、iOS 还是 Android** 变更待办，同步到服务端后都会自动异步更新墨水屏，无需手机端额外配置。
 4. **部署要求**：自建 `self-hosted` 模式开箱复用 `JWT_SECRET` 加密存储用户 API Key；生产 `AUTH_MODE=external` 需配置 `INTEGRATION_ENCRYPTION_KEY` 并执行集成表迁移，详见 [docs/self-hosting.md](docs/self-hosting.md)。
+
+## 待办图片附件直传（腾讯云 COS + 配额控制）
+
+服务端内建零 CloudBase 依赖的腾讯云 COS V5 预签名与两阶段提交（直传私有 `staging/*` 后服务端读取校验真实图片魔数、尺寸与 SHA-256，并由服务端将已校验字节以 `x-cos-acl: private` 直接写入只写一次的 `todo/*` 路径），支持每用户默认 100 MiB、会员 1 GiB 及外部统一配额查询（`TODO_ATTACHMENT_QUOTA_URL` 需显式返回 `quotaBytes` 与 `externalUsedBytes`；Todo 服务在本地事务内基于 `quotaBytes - externalUsedBytes` 原子扣减 Todo 占用；跨多服务严格共享上限时需由外部账本统一协调）。
+
+```bash
+# 1. 一键初始化私有 COS 桶（私有 ACL + AES256 加密 + staging/ 1 天清理 + CORS）
+COS_SECRET_ID=... COS_SECRET_KEY=... node scripts/configure-todo-cos.mjs \
+  --bucket yunlefun-todo-prod-1325586649 \
+  --region ap-guangzhou \
+  --cors-origin https://todo.yunle.fun
+```
+
+随后按顺序执行表结构迁移（SQLite/D1 `0004_attachments.sql`，PostgreSQL `20261207190000_todo_attachments.sql`）并在服务端配置 `TODO_COS_*`（建议使用仅授予 `todo/*` 与 `staging/*` 对象读写删的最小权限子账号密钥，详见 [docs/self-hosting.md](docs/self-hosting.md)）。

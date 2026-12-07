@@ -1,4 +1,7 @@
 import type { Context } from 'hono'
+import type { CosAttachmentClient } from './attachments/cos-client.js'
+import type { AttachmentQuotaResolver } from './attachments/quota.js'
+import type { TodoAttachmentStore } from './attachments/types.js'
 import type { AccountStatusDecision } from './auth/external-verifier.js'
 import type { AuthVerifier } from './auth/types.js'
 import type { ServerConfig } from './config.js'
@@ -6,6 +9,9 @@ import type { IntegrationProvider, IntegrationStore } from './integrations/types
 import type { AuthStore, MicrosoftIntegrationStore, TodoStore } from './todo/store.js'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
+import { createCosAttachmentClient } from './attachments/cos-client.js'
+import { createAttachmentQuotaResolver } from './attachments/quota.js'
+import { createAttachmentRoutes } from './attachments/routes.js'
 import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './auth/external-verifier.js'
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
@@ -19,9 +25,11 @@ import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
   config: ServerConfig
-  store: TodoStore & Partial<AuthStore> & Partial<IntegrationStore> & Partial<MicrosoftIntegrationStore>
+  store: TodoStore & Partial<AuthStore> & Partial<IntegrationStore> & Partial<MicrosoftIntegrationStore> & Partial<TodoAttachmentStore>
   authVerifier?: AuthVerifier
   checkAccountStatus?: (uid: string, clientId: string) => Promise<AccountStatusDecision>
+  cosClient?: CosAttachmentClient
+  quotaResolver?: AttachmentQuotaResolver
   fetchImpl?: typeof fetch
   now?: () => number
   serveRuntimeConfig?: boolean
@@ -31,6 +39,20 @@ export interface CreateServerAppOptions {
   integrationDebounceMs?: number
   sseHeartbeatMs?: number
   dotApiBaseUrl?: string
+}
+
+function isAttachmentStore(store: unknown): store is TodoAttachmentStore {
+  if (!store || typeof store !== 'object')
+    return false
+  const candidate = store as Partial<TodoAttachmentStore>
+  return (
+    typeof candidate.getAttachmentUsage === 'function'
+    && typeof candidate.reserveAttachment === 'function'
+    && typeof candidate.getAttachment === 'function'
+    && typeof candidate.commitAttachment === 'function'
+    && typeof candidate.deleteAttachment === 'function'
+    && typeof candidate.markTaskAttachmentsDeleted === 'function'
+  )
 }
 
 function isIntegrationStore(store: unknown): store is IntegrationStore {
@@ -166,17 +188,37 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   app.use('/api/auth/oauth2/token', corsMiddleware)
   app.use('/api/auth/oauth2/userinfo', corsMiddleware)
 
+  const membershipCache = new Map<string, { active: boolean, updatedAt: number }>()
+  let httpStatusChecker: ((uid: string, clientId: string) => Promise<AccountStatusDecision>) | undefined
+
+  if (config.authMode === 'external' && config.externalAccountStatusUrl && config.externalAccountStatusSecret) {
+    httpStatusChecker = createHttpAccountStatusChecker({
+      url: config.externalAccountStatusUrl,
+      secret: config.externalAccountStatusSecret,
+      fetchImpl: options.fetchImpl,
+      onStatusResolved: (uid, _clientId, membershipActive) => {
+        const nowMs = options.now
+          ? options.now()
+          : Date.now()
+        if (typeof membershipActive === 'boolean') {
+          if (membershipCache.size >= 1024) {
+            const oldestKey = membershipCache.keys().next().value
+            if (oldestKey)
+              membershipCache.delete(oldestKey)
+          }
+          membershipCache.set(uid, { active: membershipActive, updatedAt: nowMs })
+        }
+        else {
+          membershipCache.delete(uid)
+        }
+      },
+    })
+  }
+
   let authVerifier = options.authVerifier
   if (!authVerifier) {
     if (config.authMode === 'external') {
-      const checkAccountStatus = options.checkAccountStatus ?? (
-        config.externalAccountStatusUrl && config.externalAccountStatusSecret
-          ? createHttpAccountStatusChecker({
-              url: config.externalAccountStatusUrl,
-              secret: config.externalAccountStatusSecret,
-            })
-          : undefined
-      )
+      const checkAccountStatus = options.checkAccountStatus ?? httpStatusChecker
       authVerifier = createExternalAuthVerifier({
         issuer: config.externalAuthIssuer,
         jwksUrl: config.externalJwksUrl,
@@ -242,6 +284,45 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     : undefined
 
   const eventHub = createTodoEventHub()
+  const resolvedCosClient = options.cosClient ?? (
+    config.attachmentsEnabled
+      ? createCosAttachmentClient({
+          bucket: config.attachmentCosBucket,
+          region: config.attachmentCosRegion,
+          secretId: config.attachmentCosSecretId,
+          secretKey: config.attachmentCosSecretKey,
+          sessionToken: config.attachmentCosSessionToken || undefined,
+          publicHost: config.attachmentCosPublicHost || undefined,
+          fetchImpl: options.fetchImpl,
+          now: options.now,
+        })
+      : undefined
+  )
+
+  const resolvedQuotaResolver: AttachmentQuotaResolver = options.quotaResolver ?? createAttachmentQuotaResolver({
+    userQuotaBytes: config.attachmentUserQuotaBytes,
+    memberQuotaBytes: config.attachmentMemberQuotaBytes,
+    quotaUrl: config.attachmentQuotaUrl || undefined,
+    quotaSecret: config.attachmentQuotaSecret || undefined,
+    resolveMembershipActive: httpStatusChecker
+      ? async (uid, clientId) => {
+        const nowMs = options.now
+          ? options.now()
+          : Date.now()
+        const cached = membershipCache.get(uid)
+        if (cached && nowMs - cached.updatedAt < 10 * 60 * 1000)
+          return cached.active
+        membershipCache.delete(uid)
+        await httpStatusChecker!(uid, clientId)
+        return membershipCache.get(uid)?.active ?? false
+      }
+      : undefined,
+    fetchImpl: options.fetchImpl,
+  })
+
+  const attachmentStore = isAttachmentStore(store)
+    ? store
+    : undefined
   const todoRoutes = createTodoRoutes({
     store,
     authVerifier,
@@ -251,14 +332,52 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     onTodosChanged: integrationDispatcher
       ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
       : undefined,
+    onTaskDeleted: resolvedCosClient && attachmentStore
+      ? async (uid, taskId, waitUntil) => {
+        const currentIso = new Date(options.now
+          ? options.now()
+          : Date.now()).toISOString()
+        const items = await attachmentStore.markTaskAttachmentsDeleted(uid, taskId, currentIso)
+        if (items.length === 0)
+          return
+        const cleanup = Promise.allSettled(
+          items.map(async (item) => {
+            await resolvedCosClient.deleteObject(item.objectKey)
+            if (item.stagingKey)
+              await resolvedCosClient.deleteObject(item.stagingKey)
+            await attachmentStore.markAttachmentCosDeleted?.(uid, item.id, currentIso)
+          }),
+        )
+        if (waitUntil)
+          waitUntil(cleanup)
+        else
+          await cleanup
+      }
+      : undefined,
   })
   app.route('/v1/todos', todoRoutes)
+
+  const attachmentRoutes = createAttachmentRoutes({
+    store,
+    authVerifier,
+    cosClient: resolvedCosClient,
+    quotaResolver: resolvedQuotaResolver,
+    now: options.now,
+  })
+  app.route('/v1/todos', attachmentRoutes)
 
   // Mount Microsoft To Do routes before `/v1/integrations/:provider` so `DELETE /v1/integrations/microsoft-todo` is not matched as a provider param.
   const microsoftTodoRoutes = createMicrosoftTodoRoutes({
     config,
     store,
     authVerifier,
+    attachmentImporter: resolvedCosClient && attachmentStore
+      ? {
+          store: attachmentStore,
+          cosClient: resolvedCosClient,
+          quotaResolver: resolvedQuotaResolver,
+        }
+      : undefined,
     fetchImpl: options.fetchImpl,
     now: options.now,
   })

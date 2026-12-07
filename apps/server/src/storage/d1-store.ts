@@ -1,3 +1,13 @@
+import type {
+  AttachmentUsageSummary,
+  CommitAttachmentResult,
+  DeleteAttachmentResult,
+  PendingCosDeleteItem,
+  ReserveAttachmentInput,
+  ReserveAttachmentResult,
+  StoredAttachmentRecord,
+  TodoAttachmentStore,
+} from '../attachments/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type {
   AuthSessionRecord,
@@ -21,16 +31,29 @@ import type {
   ValidatedMutationInput,
 } from '../todo/types.js'
 import type {
+  RawAttachmentRow,
   RawMicrosoftConnectionRow,
   RawMicrosoftOAuthStateRow,
   RawMutationRow,
   RawTodoRecordRow,
   RawUserRow,
 } from './sql-common.js'
+import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
-import { canonicalJsonStringify } from '../todo/validation.js'
-import { mapMicrosoftConnectionRow, mapMicrosoftOAuthStateRow, mapTodoRow, mapUserRow } from './sql-common.js'
+import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
+import {
+  appendAttachmentToTaskValue,
+  attachmentsReserveMatches,
+  buildEffectiveValueJson,
+  mapAttachmentRow,
+  mapMicrosoftConnectionRow,
+  mapMicrosoftOAuthStateRow,
+  mapTodoRow,
+  mapUserRow,
+  removeAttachmentFromTaskValue,
+  toCloudAttachmentMeta,
+} from './sql-common.js'
 
 async function withD1Guard<T>(fn: () => Promise<T>): Promise<T> {
   try {
@@ -66,7 +89,7 @@ const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000
 /**
  * Create a Cloudflare D1-backed implementation of TodoStore, AuthStore, and IntegrationStore using atomic `db.batch()` statements.
  */
-export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore & IntegrationStore & MicrosoftIntegrationStore {
+export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore {
   return {
     dialect: 'd1',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
@@ -149,6 +172,20 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         const rawValueJson = mutation.value !== null
           ? JSON.stringify(mutation.value)
           : null
+        if (mutation.kind === 'task' && mutation.version > 0 && rawValueJson !== null && new TextEncoder().encode(rawValueJson).byteLength > 48_000) {
+          const existingRow = await db
+            .prepare(
+              `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+               FROM todo_records WHERE uid = ? AND id = ?`,
+            )
+            .bind(uid, mutation.id)
+            .first<RawTodoRecordRow>()
+          if (existingRow) {
+            const effective = buildEffectiveValueJson(mutation, existingRow)
+            if (effective !== null && measurePgJsonbTextBytes(JSON.parse(effective)) > 65536)
+              throw new StoreBadRequestError('待办正文与附件元数据超出大小上限')
+          }
+        }
         const preserveGroupFlag = mutation.preserveGroupWhenOmitted ? 1 : 0
 
         const seqStmt = db
@@ -193,7 +230,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             )
         }
         else if (rawValueJson !== null) {
-        // Compute preserved group purely inside SQLite's conditional UPDATE so concurrent renames cannot drop groups.
+        // Compute preserved group or server-owned task attachments atomically inside SQLite's conditional UPDATE.
           writeStmt = db
             .prepare(
               `UPDATE todo_records
@@ -201,6 +238,8 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                  value_json = CASE
                    WHEN ? = 1 AND kind = 'list' AND json_type(value_json, '$.group') IS NOT NULL
                      THEN json_set(?, '$.group', json(json_extract(value_json, '$.group')))
+                   WHEN kind = 'task' AND json_type(value_json, '$.attachments') = 'array'
+                     THEN json_set(?, '$.attachments', json(json_extract(value_json, '$.attachments')))
                    ELSE ?
                  END,
                  list_id = ?,
@@ -221,6 +260,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             )
             .bind(
               preserveGroupFlag,
+              rawValueJson,
               rawValueJson,
               rawValueJson,
               mutation.listId,
@@ -325,14 +365,42 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
               )
               .bind(mutation.listId, uid, mutation.listId)
 
-        const batchResults = await db.batch([
+        const baseStatements = [
           seqStmt,
           writeStmt,
           receiptInsertStmt,
           readMutStmt,
           readRecordStmt,
           checkListOrEmptyStmt,
-        ])
+        ]
+        let batchResults: Awaited<ReturnType<typeof db.batch>>
+        if (rawValueJson === null && mutation.kind === 'task') {
+          const markAttachmentsStmt = db
+            .prepare(
+              `UPDATE todo_attachments
+               SET status = 'deleted', deleted_at = COALESCE(deleted_at, ?), updated_at = ?
+               WHERE uid = ? AND task_id = ? AND status IN ('reserved', 'committed')
+                 AND EXISTS (
+                   SELECT 1 FROM todo_records r
+                   WHERE r.uid = ? AND r.id = ? AND r.attempt_id = ? AND r.kind = 'task' AND r.deleted_at IS NOT NULL
+                 )`,
+            )
+            .bind(nowIso, nowIso, uid, mutation.id.toLowerCase(), uid, mutation.id, attemptId)
+          try {
+            batchResults = await db.batch([...baseStatements, markAttachmentsStmt])
+          }
+          catch (err) {
+            const msg = err instanceof Error
+              ? err.message
+              : String(err)
+            if (!/no such table:\s*todo_attachments/i.test(msg))
+              throw err
+            batchResults = await db.batch(baseStatements)
+          }
+        }
+        else {
+          batchResults = await db.batch(baseStatements)
+        }
 
         const mutRow = batchResults[3]?.results?.[0] as RawMutationRow | undefined
         if (mutRow) {
@@ -1515,6 +1583,482 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         if (!row)
           return null
         return mapMicrosoftOAuthStateRow(row)
+      })
+    },
+
+    async getAttachmentUsage(uid: string, nowIso = new Date().toISOString()): Promise<AttachmentUsageSummary> {
+      return withD1Guard(async () => {
+        const res = await db.batch([
+          db
+            .prepare(
+              `UPDATE todo_attachments
+               SET status = 'expired', updated_at = ?
+               WHERE uid = ? AND status = 'reserved' AND reservation_expires_at IS NOT NULL AND reservation_expires_at <= ?`,
+            )
+            .bind(nowIso, uid, nowIso),
+          db
+            .prepare(
+              `SELECT
+                 COALESCE(SUM(CASE WHEN status = 'committed' OR (status IN ('deleted', 'expired') AND cos_deleted_at IS NULL) THEN size_bytes ELSE 0 END), 0) AS used_bytes,
+                 COALESCE(SUM(CASE WHEN status = 'reserved' THEN size_bytes ELSE 0 END), 0) AS reserved_bytes
+               FROM todo_attachments
+               WHERE uid = ? AND (status IN ('committed', 'reserved') OR (status IN ('deleted', 'expired') AND cos_deleted_at IS NULL))`,
+            )
+            .bind(uid),
+        ])
+        const row = res[1]?.results?.[0] as { used_bytes?: number, reserved_bytes?: number } | undefined
+        return {
+          usedBytes: Number(row?.used_bytes ?? 0),
+          reservedBytes: Number(row?.reserved_bytes ?? 0),
+        }
+      })
+    },
+
+    async reserveAttachment(
+      uid: string,
+      input: ReserveAttachmentInput,
+      quotaLimitBytes: number,
+      nowIso = new Date().toISOString(),
+    ): Promise<ReserveAttachmentResult> {
+      return withD1Guard(async () => {
+        const taskId = input.taskId.toLowerCase()
+        const mutationId = input.mutationId.toLowerCase()
+        const res = await db.batch([
+          db
+            .prepare(
+              `UPDATE todo_attachments
+               SET status = 'expired', updated_at = ?
+               WHERE uid = ? AND status = 'reserved' AND reservation_expires_at IS NOT NULL AND reservation_expires_at <= ?`,
+            )
+            .bind(nowIso, uid, nowIso),
+          db
+            .prepare(
+              `DELETE FROM todo_attachments
+               WHERE uid = ? AND id = ? AND status = 'expired' AND cos_deleted_at IS NOT NULL AND mutation_id != ?`,
+            )
+            .bind(uid, input.id, mutationId),
+          db
+            .prepare(
+              `INSERT INTO todo_attachments (
+                 uid, id, task_id, mutation_id, status, name, content_type, size_bytes, sha256,
+                 width, height, object_key, staging_key, reservation_expires_at, created_at, committed_at, deleted_at, cos_deleted_at, updated_at
+               )
+               SELECT ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?
+               WHERE NOT EXISTS (SELECT 1 FROM todo_attachments WHERE uid = ? AND mutation_id = ?)
+                 AND EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ? AND kind = 'task' AND deleted_at IS NULL)
+                 AND (SELECT COUNT(*) FROM todo_attachments WHERE uid = ? AND task_id = ? AND status IN ('reserved', 'committed')) < ?
+                 AND COALESCE((SELECT SUM(size_bytes) FROM todo_attachments WHERE uid = ? AND (status IN ('reserved', 'committed') OR (status IN ('deleted', 'expired') AND cos_deleted_at IS NULL))), 0) + ? <= ?`,
+            )
+            .bind(
+              uid,
+              input.id,
+              taskId,
+              mutationId,
+              input.name,
+              input.contentType,
+              input.sizeBytes,
+              input.sha256,
+              input.width,
+              input.height,
+              input.objectKey,
+              input.stagingKey,
+              input.reservationExpiresAt,
+              nowIso,
+              nowIso,
+              uid,
+              mutationId,
+              uid,
+              taskId,
+              uid,
+              taskId,
+              MAX_ATTACHMENTS_PER_TASK,
+              uid,
+              input.sizeBytes,
+              quotaLimitBytes,
+            ),
+          db
+            .prepare(`SELECT * FROM todo_attachments WHERE uid = ? AND mutation_id = ?`)
+            .bind(uid, mutationId),
+          db
+            .prepare(`SELECT kind, deleted_at FROM todo_records WHERE uid = ? AND id = ?`)
+            .bind(uid, taskId),
+          db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM todo_attachments
+               WHERE uid = ? AND task_id = ? AND status IN ('reserved', 'committed')`,
+            )
+            .bind(uid, taskId),
+        ])
+
+        const row = res[3]?.results?.[0] as unknown as RawAttachmentRow | undefined
+        if (row) {
+          const mapped = mapAttachmentRow(row)
+          const insertedNow = (res[2]?.meta?.changes ?? 0) > 0
+          if (insertedNow)
+            return { status: 'reserved', attachment: mapped, deduped: false }
+          if (mapped.status === 'committed')
+            return { status: 'conflict', error: 'already_committed' }
+          if (mapped.status === 'reserved' && attachmentsReserveMatches(mapped, input))
+            return { status: 'reserved', attachment: mapped, deduped: true }
+          return {
+            status: 'conflict',
+            error: mapped.status === 'expired'
+              ? 'reservation_expired'
+              : 'mutation_reused',
+          }
+        }
+
+        const taskRow = res[4]?.results?.[0] as { kind?: string, deleted_at?: string | null } | undefined
+        if (!taskRow || taskRow.kind !== 'task' || taskRow.deleted_at !== null)
+          return { status: 'conflict', error: 'task_not_found' }
+
+        const countRow = res[5]?.results?.[0] as { cnt?: number } | undefined
+        if (Number(countRow?.cnt ?? 0) >= MAX_ATTACHMENTS_PER_TASK)
+          return { status: 'conflict', error: 'attachment_limit_exceeded' }
+
+        return { status: 'conflict', error: 'quota_exceeded' }
+      })
+    },
+
+    async getAttachment(uid: string, attachmentId: string): Promise<StoredAttachmentRecord | null> {
+      return withD1Guard(async () => {
+        const row = await db
+          .prepare(
+            `SELECT a.*, CASE WHEN r.id IS NULL OR r.deleted_at IS NOT NULL THEN 1 ELSE 0 END AS task_deleted
+             FROM todo_attachments a
+             LEFT JOIN todo_records r ON r.uid = a.uid AND r.id = a.task_id
+             WHERE a.uid = ? AND a.id = ?`,
+          )
+          .bind(uid, attachmentId)
+          .first<RawAttachmentRow>()
+        return row
+          ? mapAttachmentRow(row)
+          : null
+      })
+    },
+
+    async commitAttachment(
+      uid: string,
+      taskIdRaw: string,
+      attachmentId: string,
+      mutationIdRaw: string,
+      nowIso = new Date().toISOString(),
+      verifiedDims?: { width: number, height: number },
+    ): Promise<CommitAttachmentResult> {
+      return withD1Guard(async () => {
+        const taskId = taskIdRaw.toLowerCase()
+        const mutationId = mutationIdRaw.toLowerCase()
+
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const readRes = await db.batch([
+            db.prepare(`SELECT * FROM todo_attachments WHERE uid = ? AND id = ?`).bind(uid, attachmentId),
+            db.prepare(`SELECT * FROM todo_records WHERE uid = ? AND id = ?`).bind(uid, taskId),
+          ])
+          const existingAttRow = readRes[0]?.results?.[0] as unknown as RawAttachmentRow | undefined
+          if (!existingAttRow)
+            return { status: 'conflict', error: 'not_found' }
+          const attachment = mapAttachmentRow(existingAttRow)
+          if (attachment.taskId !== taskId)
+            return { status: 'conflict', error: 'not_found' }
+          if (attachment.mutationId !== mutationId)
+            return { status: 'conflict', error: 'mutation_reused' }
+
+          const taskRow = readRes[1]?.results?.[0] as unknown as RawTodoRecordRow | undefined
+          if (!taskRow || taskRow.kind !== 'task' || taskRow.deleted_at !== null || !taskRow.value_json)
+            return { status: 'conflict', error: 'task_not_found' }
+
+          if (attachment.status === 'committed') {
+            return {
+              status: 'ok',
+              attachment: toCloudAttachmentMeta(attachment),
+              record: mapTodoRow(taskRow),
+              deduped: true,
+            }
+          }
+          if (attachment.status !== 'reserved') {
+            return {
+              status: 'conflict',
+              error: attachment.status === 'expired'
+                ? 'reservation_expired'
+                : 'not_found',
+            }
+          }
+          if (attachment.reservationExpiresAt && attachment.reservationExpiresAt <= nowIso) {
+            await db
+              .prepare(`UPDATE todo_attachments SET status = 'expired', updated_at = ? WHERE uid = ? AND id = ? AND status = 'reserved'`)
+              .bind(nowIso, uid, attachmentId)
+              .run()
+            return { status: 'conflict', error: 'reservation_expired' }
+          }
+
+          const nextWidth = verifiedDims
+            ? verifiedDims.width
+            : attachment.width
+          const nextHeight = verifiedDims
+            ? verifiedDims.height
+            : attachment.height
+          const parsedValue = JSON.parse(taskRow.value_json) as Record<string, unknown>
+          const committedMeta = toCloudAttachmentMeta({
+            ...attachment,
+            width: nextWidth,
+            height: nextHeight,
+            committedAt: nowIso,
+          })
+          const updatedValue = appendAttachmentToTaskValue(parsedValue, committedMeta)
+          if (!updatedValue.ok)
+            return { status: 'conflict', error: updatedValue.error }
+
+          const expectedVersion = Number(taskRow.version)
+          const writeRes = await db.batch([
+            db
+              .prepare(`INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1) ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1`)
+              .bind(uid),
+            db
+              .prepare(
+                `UPDATE todo_records
+                 SET version = version + 1,
+                     value_json = ?,
+                     updated_at = ?,
+                     change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
+                 WHERE uid = ? AND id = ? AND version = ? AND deleted_at IS NULL
+                   AND EXISTS (
+                     SELECT 1 FROM todo_attachments
+                     WHERE uid = ? AND id = ? AND status = 'reserved'
+                       AND (reservation_expires_at IS NULL OR reservation_expires_at > ?)
+                   )`,
+              )
+              .bind(updatedValue.serializedJson, nowIso, uid, uid, taskId, expectedVersion, uid, attachmentId, nowIso),
+            db
+              .prepare(
+                `UPDATE todo_attachments
+                 SET status = 'committed', width = ?, height = ?, committed_at = ?, updated_at = ?
+                 WHERE uid = ? AND id = ? AND status = 'reserved'
+                   AND (reservation_expires_at IS NULL OR reservation_expires_at > ?)
+                   AND EXISTS (
+                     SELECT 1 FROM todo_records
+                     WHERE uid = ? AND id = ? AND version = ? AND value_json = ? AND deleted_at IS NULL
+                   )`,
+              )
+              .bind(nextWidth, nextHeight, nowIso, nowIso, uid, attachmentId, nowIso, uid, taskId, expectedVersion + 1, updatedValue.serializedJson),
+            db
+              .prepare(`SELECT * FROM todo_records WHERE uid = ? AND id = ?`)
+              .bind(uid, taskId),
+          ])
+
+          if ((writeRes[1]?.meta?.changes ?? 0) === 1 && (writeRes[2]?.meta?.changes ?? 0) === 1) {
+            const nextTask = writeRes[3]?.results?.[0] as unknown as RawTodoRecordRow
+            return {
+              status: 'ok',
+              attachment: committedMeta,
+              record: mapTodoRow(nextTask),
+              deduped: false,
+            }
+          }
+        }
+        throw new ExportSnapshotConflictError('提交附件时待办状态发生并发变更，请重试')
+      })
+    },
+
+    async deleteAttachment(
+      uid: string,
+      taskIdRaw: string,
+      attachmentId: string,
+      nowIso = new Date().toISOString(),
+    ): Promise<DeleteAttachmentResult> {
+      return withD1Guard(async () => {
+        const taskId = taskIdRaw.toLowerCase()
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const readRes = await db.batch([
+            db.prepare(`SELECT * FROM todo_attachments WHERE uid = ? AND id = ? AND task_id = ?`).bind(uid, attachmentId, taskId),
+            db.prepare(`SELECT * FROM todo_records WHERE uid = ? AND id = ?`).bind(uid, taskId),
+          ])
+          const existingAttRow = readRes[0]?.results?.[0] as unknown as RawAttachmentRow | undefined
+          const taskRow = readRes[1]?.results?.[0] as unknown as RawTodoRecordRow | undefined
+          if (!taskRow || taskRow.kind !== 'task' || taskRow.deleted_at !== null || !taskRow.value_json)
+            return { status: 'conflict', error: 'task_not_found' }
+          if (!existingAttRow)
+            return { status: 'conflict', error: 'not_found' }
+
+          const existingAtt = mapAttachmentRow(existingAttRow)
+          if (existingAtt.status === 'deleted') {
+            return {
+              status: 'ok',
+              record: mapTodoRow(taskRow),
+              deletedObjectKey: existingAtt.cosDeletedAt ? null : existingAtt.objectKey,
+              deletedStagingKey: existingAtt.cosDeletedAt ? null : existingAtt.stagingKey,
+            }
+          }
+          if (existingAtt.status === 'expired')
+            return { status: 'conflict', error: 'not_found' }
+
+          const parsedValue = JSON.parse(taskRow.value_json) as Record<string, unknown>
+          const updatedValue = removeAttachmentFromTaskValue(parsedValue, attachmentId)
+          if (!updatedValue.ok)
+            return { status: 'conflict', error: updatedValue.error }
+
+          const expectedVersion = Number(taskRow.version)
+          const hasInRecord = Array.isArray(parsedValue.attachments)
+            && parsedValue.attachments.some(item => item && typeof item === 'object' && (item as { id?: unknown }).id === attachmentId)
+
+          if (!hasInRecord) {
+            const attRes = existingAtt.status === 'reserved'
+              ? await db
+                  .prepare(
+                    `UPDATE todo_attachments
+                     SET status = 'expired', updated_at = ?
+                     WHERE uid = ? AND id = ? AND status = 'reserved'
+                       AND EXISTS (
+                         SELECT 1 FROM todo_records
+                         WHERE uid = ? AND id = ? AND version = ? AND value_json = ? AND deleted_at IS NULL
+                       )`,
+                  )
+                  .bind(nowIso, uid, attachmentId, uid, taskId, expectedVersion, taskRow.value_json)
+                  .run()
+              : await db
+                  .prepare(
+                    `UPDATE todo_attachments
+                     SET status = 'deleted', deleted_at = ?, updated_at = ?
+                     WHERE uid = ? AND id = ? AND status = 'committed'
+                       AND EXISTS (
+                         SELECT 1 FROM todo_records
+                         WHERE uid = ? AND id = ? AND version = ? AND value_json = ? AND deleted_at IS NULL
+                       )`,
+                  )
+                  .bind(nowIso, nowIso, uid, attachmentId, uid, taskId, expectedVersion, taskRow.value_json)
+                  .run()
+            if ((attRes?.meta?.changes ?? 0) === 1) {
+              return {
+                status: 'ok',
+                record: mapTodoRow(taskRow),
+                deletedObjectKey: existingAtt.objectKey,
+                deletedStagingKey: existingAtt.stagingKey,
+              }
+            }
+            continue
+          }
+
+          const writeRes = await db.batch([
+            db
+              .prepare(`INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1) ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1`)
+              .bind(uid),
+            db
+              .prepare(
+                `UPDATE todo_records
+                 SET version = version + 1,
+                     value_json = ?,
+                     updated_at = ?,
+                     change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
+                 WHERE uid = ? AND id = ? AND version = ? AND deleted_at IS NULL
+                   AND EXISTS (SELECT 1 FROM todo_attachments WHERE uid = ? AND id = ? AND status IN ('reserved', 'committed'))`,
+              )
+              .bind(updatedValue.serializedJson, nowIso, uid, uid, taskId, expectedVersion, uid, attachmentId),
+            db
+              .prepare(
+                `UPDATE todo_attachments
+                 SET status = 'deleted', deleted_at = ?, updated_at = ?
+                 WHERE uid = ? AND id = ? AND status IN ('reserved', 'committed')
+                   AND EXISTS (
+                     SELECT 1 FROM todo_records
+                     WHERE uid = ? AND id = ? AND version = ? AND value_json = ? AND deleted_at IS NULL
+                   )`,
+              )
+              .bind(nowIso, nowIso, uid, attachmentId, uid, taskId, expectedVersion + 1, updatedValue.serializedJson),
+            db
+              .prepare(`SELECT * FROM todo_records WHERE uid = ? AND id = ?`)
+              .bind(uid, taskId),
+          ])
+
+          if ((writeRes[1]?.meta?.changes ?? 0) === 1 && (writeRes[2]?.meta?.changes ?? 0) === 1) {
+            const nextTask = writeRes[3]?.results?.[0] as unknown as RawTodoRecordRow
+            return {
+              status: 'ok',
+              record: mapTodoRow(nextTask),
+              deletedObjectKey: existingAtt.objectKey,
+              deletedStagingKey: existingAtt.stagingKey,
+            }
+          }
+        }
+        throw new ExportSnapshotConflictError('删除附件时待办状态发生并发变更，请重试')
+      })
+    },
+
+    async markTaskAttachmentsDeleted(uid: string, taskIdRaw: string, nowIso = new Date().toISOString()): Promise<PendingCosDeleteItem[]> {
+      try {
+        return await withD1Guard(async () => {
+          const taskId = taskIdRaw.toLowerCase()
+          const res = await db.batch([
+            db
+              .prepare(
+                `SELECT id, object_key, staging_key FROM todo_attachments
+                 WHERE uid = ? AND task_id = ?
+                   AND (status IN ('reserved', 'committed') OR (status IN ('deleted', 'expired') AND cos_deleted_at IS NULL))`,
+              )
+              .bind(uid, taskId),
+            db
+              .prepare(
+                `UPDATE todo_attachments
+                 SET status = 'deleted', deleted_at = ?, updated_at = ?
+                 WHERE uid = ? AND task_id = ? AND status IN ('reserved', 'committed')`,
+              )
+              .bind(nowIso, nowIso, uid, taskId),
+          ])
+          const rows = (res[0]?.results ?? []) as Array<{ id: string, object_key: string, staging_key: string | null }>
+          return rows.map(r => ({
+            id: r.id,
+            objectKey: r.object_key,
+            stagingKey: r.staging_key ?? null,
+          }))
+        })
+      }
+      catch (error) {
+        const msg = error instanceof Error
+          ? error.message
+          : String(error)
+        if (/no such table/i.test(msg))
+          return []
+        throw error
+      }
+    },
+
+    async listPendingCosDeletes(uid: string, limit = 10, nowIso = new Date().toISOString()): Promise<PendingCosDeleteItem[]> {
+      return withD1Guard(async () => {
+        const safeLimit = Math.max(1, Math.min(50, limit))
+        const res = await db.batch([
+          db
+            .prepare(
+              `UPDATE todo_attachments
+               SET status = 'expired', updated_at = ?
+               WHERE uid = ? AND status = 'reserved' AND reservation_expires_at IS NOT NULL AND reservation_expires_at <= ?`,
+            )
+            .bind(nowIso, uid, nowIso),
+          db
+            .prepare(
+              `SELECT id, object_key, staging_key FROM todo_attachments
+               WHERE uid = ? AND status IN ('deleted', 'expired') AND cos_deleted_at IS NULL
+               ORDER BY updated_at ASC
+               LIMIT ?`,
+            )
+            .bind(uid, safeLimit),
+        ])
+        const rows = (res[1]?.results ?? []) as Array<{ id: string, object_key: string, staging_key: string | null }>
+        return rows.map(r => ({
+          id: r.id,
+          objectKey: r.object_key,
+          stagingKey: r.staging_key ?? null,
+        }))
+      })
+    },
+
+    async markAttachmentCosDeleted(uid: string, attachmentId: string, nowIso = new Date().toISOString()): Promise<void> {
+      await withD1Guard(async () => {
+        await db
+          .prepare(
+            `UPDATE todo_attachments
+             SET cos_deleted_at = ?, updated_at = ?
+             WHERE uid = ? AND id = ? AND status IN ('deleted', 'expired')`,
+          )
+          .bind(nowIso, nowIso, uid, attachmentId)
+          .run()
       })
     },
   }

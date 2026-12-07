@@ -1,3 +1,8 @@
+import {
+  DEFAULT_ATTACHMENT_MEMBER_QUOTA_BYTES,
+  DEFAULT_ATTACHMENT_USER_QUOTA_BYTES,
+} from './attachments/types.js'
+
 export type AuthMode = 'external' | 'self-hosted'
 
 export interface OAuthClientRegistration {
@@ -62,6 +67,19 @@ export interface ServerConfig {
   msTodoAuthOrigin: string
   msTodoCallbackUrl: string
   msTodoEnabled: boolean
+
+  // COS attachments & per-user storage quota
+  attachmentCosBucket: string
+  attachmentCosRegion: string
+  attachmentCosSecretId: string
+  attachmentCosSecretKey: string
+  attachmentCosSessionToken: string
+  attachmentCosPublicHost: string
+  attachmentUserQuotaBytes: number
+  attachmentMemberQuotaBytes: number
+  attachmentQuotaUrl: string
+  attachmentQuotaSecret: string
+  attachmentsEnabled: boolean
 }
 
 const DEFAULT_PUBLIC_ORIGIN = 'http://localhost:8787'
@@ -250,6 +268,25 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     || `${defaultMsCallbackOrigin}/v1/integrations/microsoft-todo/callback`
   const msTodoEnabled = Boolean(msTodoClientId && msTodoClientSecret && msTodoTokenEncryptionKey)
 
+  // COS attachments & per-user storage quota (optional, CloudBase-free)
+  const attachmentCosBucket = (env.TODO_COS_BUCKET || '').trim()
+  const attachmentCosRegion = (env.TODO_COS_REGION || 'ap-guangzhou').trim() || 'ap-guangzhou'
+  const attachmentCosSecretId = (env.TODO_COS_SECRET_ID || '').trim()
+  const attachmentCosSecretKey = (env.TODO_COS_SECRET_KEY || '').trim()
+  const attachmentCosSessionToken = (env.TODO_COS_SESSION_TOKEN || '').trim()
+  const attachmentCosPublicHost = (env.TODO_COS_PUBLIC_HOST || '')
+    .trim()
+    .replace(/^https?:\/\//i, '')
+    .replace(/\/+$/, '')
+    .toLowerCase()
+  const attachmentUserQuotaBytes = parsePositiveInt(env.TODO_ATTACHMENT_USER_QUOTA_BYTES, DEFAULT_ATTACHMENT_USER_QUOTA_BYTES)
+  const attachmentMemberQuotaBytes = parsePositiveInt(env.TODO_ATTACHMENT_MEMBER_QUOTA_BYTES, DEFAULT_ATTACHMENT_MEMBER_QUOTA_BYTES)
+  const attachmentQuotaUrl = (env.TODO_ATTACHMENT_QUOTA_URL || '').trim()
+  const attachmentQuotaSecret = (env.TODO_ATTACHMENT_QUOTA_SECRET || '').trim()
+  if (Boolean(attachmentQuotaUrl) !== Boolean(attachmentQuotaSecret))
+    throw new Error('TODO_ATTACHMENT_QUOTA_URL and TODO_ATTACHMENT_QUOTA_SECRET must be configured together')
+  const attachmentsEnabled = Boolean(attachmentCosBucket && attachmentCosSecretId && attachmentCosSecretKey)
+
   if (authMode === 'self-hosted') {
     if (databaseUrl)
       throw new Error('DATABASE_URL / TODO_SYNC_DATABASE_URL (PostgreSQL) currently requires AUTH_MODE=external; use SQLite or D1 for self-hosted auth mode')
@@ -346,5 +383,16 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     msTodoAuthOrigin,
     msTodoCallbackUrl,
     msTodoEnabled,
+    attachmentCosBucket,
+    attachmentCosRegion,
+    attachmentCosSecretId,
+    attachmentCosSecretKey,
+    attachmentCosSessionToken,
+    attachmentCosPublicHost,
+    attachmentUserQuotaBytes,
+    attachmentMemberQuotaBytes,
+    attachmentQuotaUrl,
+    attachmentQuotaSecret,
+    attachmentsEnabled,
   }
 }

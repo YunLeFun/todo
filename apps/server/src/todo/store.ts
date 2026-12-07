@@ -178,6 +178,8 @@ export interface StoredMicrosoftSyncSummary {
   skippedDuplicates: number
   filteredCompleted: number
   oversizedTasks: number
+  importedAttachments?: number
+  skippedAttachments?: number
 }
 
 export interface StoredMicrosoftConnection {

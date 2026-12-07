@@ -221,6 +221,12 @@ function normalizeAndValidateValue(
     delete normalized.sortOrder
   else if (sortOrder !== undefined)
     normalized.sortOrder = sortOrder
+  delete (normalized as Record<string, unknown>).attachments
+
+  const cleanRawValue: TodoTaskValue = {
+    ...(rawValue as TodoTaskValue),
+  }
+  delete (cleanRawValue as Record<string, unknown>).attachments
 
   let listId: string | null = null
   if (dialect === 'postgres') {
@@ -252,7 +258,7 @@ function normalizeAndValidateValue(
 
   return {
     value: normalized,
-    rawValue: rawValue as TodoTaskValue,
+    rawValue: cleanRawValue,
     listId,
   }
 }
@@ -431,14 +437,16 @@ export async function validateImportRequest(
       ) as TodoTaskValue
       if (importSortOrder === null)
         delete (normalizedValue as Record<string, unknown>).sortOrder
+      delete (normalizedValue as Record<string, unknown>).attachments
       pgValue = (
         typeof rawValue.listId === 'string'
           ? {
               ...rawValue,
               listId: rawValue.listId.toLowerCase(),
             }
-          : rawValue
+          : { ...rawValue }
       ) as TodoTaskValue
+      delete (pgValue as Record<string, unknown>).attachments
     }
 
     const recordId = rawId.toLowerCase()

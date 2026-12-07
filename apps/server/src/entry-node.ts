@@ -29,7 +29,12 @@ function resolveStaticContentType(filePath: string): string {
   return MIME_TYPES.get(ext) ?? 'application/octet-stream'
 }
 
-function buildSpaCsp(authOrigin: string, apiOrigin: string, publicOrigin: string): string {
+function buildSpaCsp(
+  authOrigin: string,
+  apiOrigin: string,
+  publicOrigin: string,
+  extraConnectOrigins: string[] = [],
+): string {
   const connectSources = [
     ...new Set([
       '\'self\'',
@@ -37,6 +42,7 @@ function buildSpaCsp(authOrigin: string, apiOrigin: string, publicOrigin: string
       apiOrigin,
       'https://login.microsoftonline.com',
       'https://graph.microsoft.com',
+      ...extraConnectOrigins,
     ]),
   ]
   const parts = [
@@ -144,7 +150,12 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
 
   if (staticDir && existsSync(staticDir)) {
     const indexPath = path.join(staticDir, 'index.html')
-    const csp = buildSpaCsp(config.authOrigin, config.publicOrigin, config.publicOrigin)
+    const cosConnectOrigins = config.attachmentsEnabled
+      ? [
+          `https://${(config.attachmentCosPublicHost || `${config.attachmentCosBucket}.cos.${config.attachmentCosRegion}.myqcloud.com`).toLowerCase()}`,
+        ]
+      : []
+    const csp = buildSpaCsp(config.authOrigin, config.publicOrigin, config.publicOrigin, cosConnectOrigins)
 
     app.get('*', async (c, next) => {
       const reqPath = c.req.path

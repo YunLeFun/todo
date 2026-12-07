@@ -1,5 +1,42 @@
 export { createServerApp, type CreateServerAppOptions } from './app.js'
 export {
+  assertSafeCosKey,
+  camSafeUrlEncode,
+  type CosAttachmentClient,
+  type CosAttachmentClientOptions,
+  type CosHeadObjectResult,
+  type CosPresignedDownload,
+  type CosPresignedUpload,
+  CosRequestError,
+  createCosAttachmentClient,
+} from './attachments/cos-client.js'
+export {
+  type AttachmentQuotaResolver,
+  AttachmentQuotaUnavailableError,
+  createAttachmentQuotaResolver,
+  type CreateAttachmentQuotaResolverOptions,
+  type ResolvedUserQuota,
+} from './attachments/quota.js'
+export { createAttachmentRoutes, type CreateAttachmentRoutesOptions } from './attachments/routes.js'
+export {
+  type AttachmentQuotaSnapshot,
+  type AttachmentUsageSummary,
+  type CommitAttachmentResult,
+  DEFAULT_ATTACHMENT_MEMBER_QUOTA_BYTES,
+  DEFAULT_ATTACHMENT_USER_QUOTA_BYTES,
+  type DeleteAttachmentResult,
+  detectImageContentType,
+  detectImageDimensions,
+  MAX_ATTACHMENT_UPLOAD_BYTES,
+  MAX_ATTACHMENTS_PER_TASK,
+  type PendingCosDeleteItem,
+  type ReserveAttachmentInput,
+  type ReserveAttachmentResult,
+  type StoredAttachmentRecord,
+  type TodoAttachmentStore,
+  type TodoCloudAttachmentMeta,
+} from './attachments/types.js'
+export {
   type AccountStatusDecision,
   createExternalAuthVerifier,
   createHttpAccountStatusChecker,

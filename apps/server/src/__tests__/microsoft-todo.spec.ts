@@ -1,10 +1,12 @@
+import { Buffer } from 'node:buffer'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { createServerApp } from '../app.js'
+import { createCosAttachmentClient } from '../attachments/cos-client.js'
 import { resolveServerConfig } from '../config.js'
-import { decryptSecret, encryptSecret } from '../crypto.js'
+import { decryptSecret, encryptSecret, sha256Hex } from '../crypto.js'
 import { MS_TODO_UUID_NAMESPACE, uuidv5 } from '../integrations/microsoft-todo.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 
@@ -20,7 +22,11 @@ const MIGRATION_0003 = readFileSync(
   fileURLToPath(new URL('../../migrations/0003_microsoft_todo.sql', import.meta.url).href),
   'utf8',
 )
-const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}`
+const MIGRATION_0004 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0004_attachments.sql', import.meta.url).href),
+  'utf8',
+)
+const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}\n\n${MIGRATION_0004}`
 
 const TEST_ENCRYPTION_KEY = 'test-ms-todo-encryption-secret-32bytes-minimum!'
 
@@ -400,6 +406,295 @@ describe('server Microsoft To Do integration', () => {
       })
       expect(afterDelSync.status).toBe(409)
       expect((await afterDelSync.json() as { error: string }).error).toBe('microsoft_not_connected')
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('imports Microsoft To Do attachments via Graph $value, enforces quota, and resumes without resurrecting deleted files', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const cosObjects = new Map<string, { body: Uint8Array, contentType: string }>()
+
+    const pngBytes = Buffer.from([
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x0C,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ])
+    const expectedSha = await sha256Hex(pngBytes)
+    const secondPngBytes = Buffer.concat([
+      pngBytes,
+      Buffer.alloc(15, 5),
+    ]) // 60 bytes
+    const secondSha = await sha256Hex(secondPngBytes)
+    let dynamicQuotaBytes = 50
+
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      MS_TODO_CLIENT_ID: 'ms-client-id',
+      MS_TODO_CLIENT_SECRET: 'ms-client-secret',
+      MS_TODO_TOKEN_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+      TODO_COS_BUCKET: 'yunlefun-todo-prod-1325586649',
+      TODO_COS_REGION: 'ap-guangzhou',
+      TODO_COS_SECRET_ID: 'cos-id',
+      TODO_COS_SECRET_KEY: 'cos-key',
+    })
+
+    const cosClient = createCosAttachmentClient({
+      bucket: config.attachmentCosBucket,
+      region: config.attachmentCosRegion,
+      secretId: config.attachmentCosSecretId,
+      secretKey: config.attachmentCosSecretKey,
+      fetchImpl: async (input, init) => {
+        const url = typeof input === 'string'
+          ? new URL(input)
+          : input instanceof URL
+            ? input
+            : new URL(input.url)
+        const key = decodeURIComponent(url.pathname.replace(/^\/+/, ''))
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'PUT') {
+          const raw = init?.body instanceof Uint8Array
+            ? init.body
+            : new Uint8Array(0)
+          cosObjects.set(key, {
+            body: new Uint8Array(raw),
+            contentType: new Headers(init?.headers).get('Content-Type') ?? 'application/octet-stream',
+          })
+          return new Response(null, { status: 200 })
+        }
+        if (method === 'HEAD') {
+          const found = cosObjects.get(key)
+          return found
+            ? new Response(null, {
+                status: 200,
+                headers: {
+                  'Content-Length': String(found.body.byteLength),
+                },
+              })
+            : new Response(null, { status: 404 })
+        }
+        if (method === 'DELETE') {
+          cosObjects.delete(key)
+          return new Response(null, { status: 204 })
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+
+    const mockGraphFetch: typeof fetch = async (input) => {
+      const url = typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url
+      if (url === 'https://login.microsoftonline.com/common/oauth2/v2.0/token') {
+        return Response.json({
+          token_type: 'Bearer',
+          expires_in: 3600,
+          access_token: 'ms-access-att',
+          refresh_token: 'ms-refresh-att',
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: 'ms-att-list', displayName: '带图清单' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-att-list/tasks?')) {
+        return Response.json({
+          value: [
+            {
+              id: 'ms-att-task',
+              title: '带附件的任务',
+              status: 'notStarted',
+              hasAttachments: true,
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/lists/ms-att-list/tasks/ms-att-task/attachments')) {
+        return Response.json({
+          value: [
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'att-ok',
+              'name': 'photo.png',
+              'contentType': null,
+              'size': pngBytes.byteLength,
+            },
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'att-pdf',
+              'name': 'manual.pdf',
+              'contentType': 'application/pdf',
+              'size': 8,
+            },
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'att-over',
+              'name': 'too-large-quota.png',
+              'contentType': 'image/png',
+              'size': secondPngBytes.byteLength,
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/attachments/att-ok/$value')) {
+        return new Response(pngBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        })
+      }
+      if (url.endsWith('/attachments/att-over/$value')) {
+        return new Response(secondPngBytes, {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }
+
+    const app = createServerApp({
+      config,
+      store,
+      cosClient,
+      quotaResolver: async () => ({
+        quotaBytes: dynamicQuotaBytes,
+        externalUsedBytes: 0,
+        membershipActive: false,
+        source: 'fixed',
+      }),
+      authVerifier: createAuthVerifier(),
+      fetchImpl: mockGraphFetch,
+    })
+
+    try {
+      const uid = 'uid_ms_att_1'
+      await store.upsertMicrosoftConnection({
+        uid,
+        encryptedRefreshToken: await encryptSecret('seed-refresh', TEST_ENCRYPTION_KEY, uid),
+        includeCompleted: false,
+        listIdMapping: {},
+        connectedAt: '2026-12-07T00:00:00.000Z',
+        lastSyncedAt: null,
+        lastSyncSummary: null,
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      })
+
+      const syncRes = await app.request('/v1/integrations/microsoft-todo/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${uid}.augma-todo-macos` },
+      })
+      expect(syncRes.status).toBe(200)
+      const summary = await syncRes.json() as {
+        newLists: number
+        newTasks: number
+        importedAttachments?: number
+        skippedAttachments?: number
+      }
+      expect(summary.newLists).toBe(1)
+      expect(summary.newTasks).toBe(1)
+      expect(summary.importedAttachments).toBe(1)
+      expect(summary.skippedAttachments).toBe(2)
+
+      const pullRes = await app.request('/v1/todos/sync?cursor=0&limit=50', {
+        headers: { Authorization: `Bearer ${uid}.augma-todo-macos` },
+      })
+      const pull = await pullRes.json() as {
+        records: Array<{ id: string, kind: string, value: { title?: string, attachments?: Array<{ id: string, name: string, contentType: string, sha256: string, size: number, width?: number, height?: number }> } | null }>
+      }
+      const importedTask = pull.records.find(r => r.kind === 'task' && r.value?.title === '带附件的任务')
+      expect(importedTask?.value?.attachments).toHaveLength(1)
+      const firstAtt = importedTask!.value!.attachments![0]!
+      expect(firstAtt).toMatchObject({
+        name: 'photo.png',
+        contentType: 'image/png',
+        sha256: expectedSha,
+        size: pngBytes.byteLength,
+        width: 12,
+        height: 10,
+      })
+
+      // User deletes the imported attachment; then raises quota and re-syncs
+      const delRes = await app.request(`/v1/todos/tasks/${importedTask!.id}/attachments/${firstAtt.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${uid}.augma-todo-macos` },
+      })
+      expect(delRes.status).toBe(200)
+      dynamicQuotaBytes = 200
+
+      const sync2Res = await app.request('/v1/integrations/microsoft-todo/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${uid}.augma-todo-macos` },
+      })
+      expect(sync2Res.status).toBe(200)
+      const summary2 = await sync2Res.json() as { importedAttachments?: number, skippedAttachments?: number }
+      expect(summary2.importedAttachments).toBe(1)
+      expect(summary2.skippedAttachments).toBe(1)
+
+      const pull2Res = await app.request('/v1/todos/sync?cursor=0&limit=50', {
+        headers: { Authorization: `Bearer ${uid}.augma-todo-macos` },
+      })
+      const pull2 = await pull2Res.json() as typeof pull
+      const taskAfter2 = pull2.records.find(r => r.id === importedTask!.id)
+      // Previously user-deleted photo.png stays deleted; only the resumed second image is attached
+      expect(taskAfter2?.value?.attachments).toHaveLength(1)
+      expect(taskAfter2?.value?.attachments?.[0]).toMatchObject({
+        name: 'too-large-quota.png',
+        sha256: secondSha,
+        size: secondPngBytes.byteLength,
+      })
     }
     finally {
       db.close()

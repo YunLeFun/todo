@@ -85,6 +85,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       { name: 'System', description: '健康检查与规范发现' },
       { name: 'Sync', description: '增量同步与备份导出' },
       { name: 'Mutations', description: '版本乐观锁与幂等写入' },
+      { name: 'Attachments', description: 'COS 预签名图片附件直传与配额控制' },
       { name: 'Import', description: '批量迁移导入（预览与原子写入）' },
       { name: 'Integrations', description: '外部设备推送（如 Dot. 墨水屏）与第三方待办集成（Microsoft To Do）' },
     ],
@@ -828,6 +829,339 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/v1/todos/attachments/quota': {
+        get: {
+          tags: ['Attachments'],
+          summary: '查询当前用户的附件云盘配额与已用空间',
+          operationId: 'getAttachmentQuota',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read'],
+            },
+          ],
+          responses: {
+            200: {
+              description: '配额快照',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/AttachmentQuotaResponse' },
+                },
+              },
+            },
+            501: {
+              description: '服务端未启用云盘附件功能',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/todos/tasks/{taskId}/attachments/presign': {
+        post: {
+          tags: ['Attachments'],
+          summary: '申请待办图片附件 COS 预签名直传授权',
+          operationId: 'presignTaskAttachment',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          parameters: [
+            {
+              name: 'taskId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string', format: 'uuid' },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/AttachmentPresignRequest' },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '直传预签名信息',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/AttachmentPresignResponse' },
+                },
+              },
+            },
+            400: {
+              description: '参数校验失败（ID、MIME 类型、SHA-256 或尺寸非法）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            402: {
+              description: '云盘空间已满',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            404: {
+              description: '任务不存在或已被删除',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            409: {
+              description: '任务附件达到上限、幂等键冲突或已完成提交',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            413: {
+              description: '单张图片大小超过限制',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            415: {
+              description: '不支持的图片 MIME 类型',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            501: {
+              description: '服务端未启用云盘附件功能',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/todos/tasks/{taskId}/attachments/{attachmentId}/commit': {
+        post: {
+          tags: ['Attachments'],
+          summary: '校验直传对象并正式提交附件到待办任务',
+          operationId: 'commitTaskAttachment',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          parameters: [
+            {
+              name: 'taskId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string', format: 'uuid' },
+            },
+            {
+              name: 'attachmentId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string' },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['mutationId'],
+                  properties: {
+                    mutationId: { type: 'string', format: 'uuid' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '提交成功并返回最新任务记录',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/AttachmentCommitResponse' },
+                },
+              },
+            },
+            400: {
+              description: '参数或图片文件格式与尺寸校验失败',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            404: {
+              description: '任务或附件不存在',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            409: {
+              description: '对象尚未上传、校验不匹配或授权已过期',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            413: {
+              description: '待办正文与附件元数据超出大小上限',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            415: {
+              description: '真实文件魔数与声明的图片格式不匹配',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            501: {
+              description: '服务端未启用云盘附件功能',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            502: {
+              description: 'COS 对象存储读写或转存失败',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/todos/attachments/{attachmentId}/download-url': {
+        get: {
+          tags: ['Attachments'],
+          summary: '获取已提交附件的短时 COS 下载预签名链接',
+          operationId: 'getAttachmentDownloadUrl',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read'],
+            },
+          ],
+          parameters: [
+            {
+              name: 'attachmentId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string' },
+            },
+          ],
+          responses: {
+            200: {
+              description: '下载链接信息',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/AttachmentDownloadResponse' },
+                },
+              },
+            },
+            404: {
+              description: '附件不存在或所属任务已删除',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/todos/tasks/{taskId}/attachments/{attachmentId}': {
+        delete: {
+          tags: ['Attachments'],
+          summary: '移除待办图片附件并释放对应 COS 存储空间',
+          operationId: 'deleteTaskAttachment',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          parameters: [
+            {
+              name: 'taskId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string', format: 'uuid' },
+            },
+            {
+              name: 'attachmentId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string' },
+            },
+          ],
+          responses: {
+            200: {
+              description: '删除成功并返回最新任务记录',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['record'],
+                    properties: {
+                      record: { $ref: '#/components/schemas/TodoTaskRecord' },
+                    },
+                  },
+                },
+              },
+            },
+            404: {
+              description: '待办或附件不存在',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
     },
     components: {
       securitySchemes: {
@@ -925,6 +1259,12 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             sortOrder: {
               type: 'number',
               description: '自定义排序权重（数值越小越靠前，用于跨端自定义排序同步）',
+            },
+            attachments: {
+              type: 'array',
+              description: '服务端托管的只读云端图片附件元数据数组（客户端写入或导入时会被服务端剥离或保留原值）',
+              readOnly: true,
+              items: { $ref: '#/components/schemas/TodoCloudAttachmentMeta' },
             },
           },
         },
@@ -1341,6 +1681,8 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             skippedDuplicates: { type: 'integer', minimum: 0 },
             filteredCompleted: { type: 'integer', minimum: 0 },
             oversizedTasks: { type: 'integer', minimum: 0 },
+            importedAttachments: { type: 'integer', minimum: 0 },
+            skippedAttachments: { type: 'integer', minimum: 0 },
           },
         },
         MicrosoftTodoStatus: {
@@ -1384,6 +1726,108 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           required: ['authorizeUrl'],
           properties: {
             authorizeUrl: { type: 'string', format: 'uri' },
+          },
+        },
+        AttachmentQuotaResponse: {
+          type: 'object',
+          required: [
+            'quotaBytes',
+            'usedBytes',
+            'reservedBytes',
+            'availableBytes',
+            'isOverQuota',
+            'membershipActive',
+          ],
+          properties: {
+            quotaBytes: { type: 'integer', minimum: 0 },
+            usedBytes: { type: 'integer', minimum: 0 },
+            reservedBytes: { type: 'integer', minimum: 0 },
+            availableBytes: { type: 'integer', minimum: 0 },
+            isOverQuota: { type: 'boolean' },
+            membershipActive: { type: 'boolean' },
+          },
+        },
+        AttachmentPresignRequest: {
+          type: 'object',
+          required: [
+            'mutationId',
+            'contentType',
+            'size',
+            'sha256',
+          ],
+          properties: {
+            mutationId: { type: 'string', format: 'uuid' },
+            filename: { type: 'string', maxLength: 255 },
+            contentType: {
+              type: 'string',
+              enum: [
+                'image/png',
+                'image/jpeg',
+                'image/webp',
+                'image/heic',
+                'image/gif',
+              ],
+            },
+            size: { type: 'integer', minimum: 1, maximum: 10485760 },
+            sha256: { type: 'string', pattern: '^[a-fA-F0-9]{64}$' },
+            width: { type: 'integer', minimum: 1, maximum: 16384 },
+            height: { type: 'integer', minimum: 1, maximum: 16384 },
+          },
+        },
+        AttachmentPresignResponse: {
+          type: 'object',
+          required: [
+            'attachmentId',
+            'uploadUrl',
+            'method',
+            'headers',
+            'expiresAt',
+          ],
+          properties: {
+            attachmentId: { type: 'string' },
+            uploadUrl: { type: 'string', format: 'uri' },
+            method: { type: 'string', const: 'PUT' },
+            headers: {
+              type: 'object',
+              additionalProperties: { type: 'string' },
+            },
+            expiresAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        TodoCloudAttachmentMeta: {
+          type: 'object',
+          required: [
+            'id',
+            'name',
+            'contentType',
+            'size',
+            'sha256',
+          ],
+          properties: {
+            id: { type: 'string' },
+            name: { type: 'string' },
+            contentType: { type: 'string' },
+            size: { type: 'integer', minimum: 1 },
+            sha256: { type: 'string' },
+            width: { type: 'integer', minimum: 1 },
+            height: { type: 'integer', minimum: 1 },
+            createdAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        AttachmentCommitResponse: {
+          type: 'object',
+          required: ['attachment', 'record'],
+          properties: {
+            attachment: { $ref: '#/components/schemas/TodoCloudAttachmentMeta' },
+            record: { $ref: '#/components/schemas/TodoTaskRecord' },
+          },
+        },
+        AttachmentDownloadResponse: {
+          type: 'object',
+          required: ['url', 'expiresAt'],
+          properties: {
+            url: { type: 'string', format: 'uri' },
+            expiresAt: { type: 'string', format: 'date-time' },
           },
         },
       },

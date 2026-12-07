@@ -88,9 +88,9 @@ pnpm docs:openapi
 ### 4.3 批量迁移与全量备份
 
 - **`POST /v1/todos/import/preview` & `POST /v1/todos/import/apply`**：
-  - 接收 `{ mutations: [...] }`，每批 `1`–`50` 条 `version: 0` 活跃记录，单条不超过 `60,000` 字节（PG `jsonb::text` 不超 `65,536` 字节），整批不超过 `90,000` 字节；清单可与依赖它的待办放在同批提交（lists-first 顺序执行）。
+  - 接收 `{ mutations: [...] }`，每批 `1`–`50` 条 `version: 0` 活跃记录，单条不超过 `60,000` 字节（PG `jsonb::text` 含托管 `attachments` 不超 `65,536` 字节），整批不超过 `90,000` 字节；清单可与依赖它的待办放在同批提交（lists-first 顺序执行）。客户端传入的 `attachments` 字段会在校验/导入阶段被服务端剥离，不包含 COS 附件实体迁移。
   - 按条返回 `{ items: [{ id, status }] }`，状态为 `ready`、`created`、`existing`、`conflict`、`deleted` 或 `missing_list`。
-- **`GET /v1/todos/export`**：导出 `{ format: "yunlefun/todo-backup", version: 1, exportedAt, records }` 全量存活快照；`200` 响应附带 `Content-Disposition` 附件头，遭遇并发读写快照冲突时返回 `503 export_conflict` 与 `Retry-After: 1`（上述响应头均已加入 CORS `Access-Control-Expose-Headers`）。
+- **`GET /v1/todos/export`**：导出 `{ format: "yunlefun/todo-backup", version: 1, exportedAt, records }` 全量存活快照（包含任务的云端 `attachments` 元数据但不内嵌 COS 二进制图片字节）；`200` 响应附带 `Content-Disposition` 附件头，遭遇并发读写快照冲突时返回 `503 export_conflict` 与 `Retry-After: 1`（上述响应头均已加入 CORS `Access-Control-Expose-Headers`）。
 
 ### 4.4 外部集成（Dot. 墨水屏 Text API）
 

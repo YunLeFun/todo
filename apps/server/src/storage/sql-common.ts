@@ -1,11 +1,20 @@
 import type {
+  StoredAttachmentRecord,
+  StoredAttachmentStatus,
+  TodoCloudAttachmentMeta,
+} from '../attachments/types.js'
+import type {
   StoredMicrosoftConnection,
   StoredMicrosoftOAuthState,
   StoredMicrosoftSyncSummary,
   StoredUser,
 } from '../todo/store.js'
 import type { TodoListValue, TodoRecord, TodoRecordKind, ValidatedMutationInput } from '../todo/types.js'
+import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
+import { MAX_VALUE_JSON_BYTES, measurePgJsonbTextBytes } from '../todo/validation.js'
 import { isSafePlainValue } from './utils.js'
+
+const textEncoder = new TextEncoder()
 
 export interface RawUserRow {
   id: string
@@ -78,7 +87,10 @@ export function buildEffectiveValueJson(
   if (mutation.value === null)
     return null
 
-  const valueCopy = JSON.parse(JSON.stringify(mutation.value)) as TodoListValue
+  const valueCopy = JSON.parse(JSON.stringify(mutation.value)) as Record<string, unknown>
+  if (mutation.kind === 'task')
+    delete valueCopy.attachments
+
   if (
     mutation.kind === 'list'
     && mutation.preserveGroupWhenOmitted
@@ -90,9 +102,27 @@ export function buildEffectiveValueJson(
     && existingRow.value_json
   ) {
     const existingValue = JSON.parse(existingRow.value_json) as unknown
-    if (isSafePlainValue(existingValue) && 'group' in existingValue && existingValue.group !== undefined) {
-      valueCopy.group = existingValue.group as TodoListValue['group']
+    if (isSafePlainValue(existingValue) && 'group' in existingValue && existingValue.group !== undefined)
+      (valueCopy as TodoListValue).group = existingValue.group as TodoListValue['group']
+  }
+  else if (
+    mutation.kind === 'task'
+    && mutation.version > 0
+    && existingRow
+    && existingRow.kind === 'task'
+    && existingRow.deleted_at === null
+    && Number(existingRow.version) === mutation.version
+    && existingRow.value_json
+  ) {
+    let existingValue: unknown = null
+    try {
+      existingValue = JSON.parse(existingRow.value_json) as unknown
     }
+    catch {
+      existingValue = null
+    }
+    if (isSafePlainValue(existingValue) && Array.isArray(existingValue.attachments) && existingValue.attachments.length > 0)
+      valueCopy.attachments = existingValue.attachments
   }
   return JSON.stringify(valueCopy)
 }
@@ -173,6 +203,12 @@ export function mapMicrosoftConnectionRow(row: RawMicrosoftConnectionRow): Store
       skippedDuplicates: rawSummary.skippedDuplicates,
       filteredCompleted: rawSummary.filteredCompleted,
       oversizedTasks: rawSummary.oversizedTasks,
+      ...(typeof rawSummary.importedAttachments === 'number'
+        ? { importedAttachments: rawSummary.importedAttachments }
+        : {}),
+      ...(typeof rawSummary.skippedAttachments === 'number'
+        ? { skippedAttachments: rawSummary.skippedAttachments }
+        : {}),
     }
   }
 
@@ -199,4 +235,131 @@ export function mapMicrosoftOAuthStateRow(row: RawMicrosoftOAuthStateRow): Store
     expiresAt: Number(row.expires_at),
     createdAt: Number(row.created_at),
   }
+}
+
+export interface RawAttachmentRow {
+  uid: string
+  id: string
+  task_id: string
+  mutation_id: string
+  status: string
+  name: string
+  content_type: string
+  size_bytes: number | string
+  sha256: string
+  width: number | null
+  height: number | null
+  object_key: string
+  staging_key?: string | null
+  reservation_expires_at: string | Date | null
+  created_at: string | Date
+  committed_at: string | Date | null
+  deleted_at: string | Date | null
+  cos_deleted_at?: string | Date | null
+  updated_at: string | Date
+  task_deleted?: number | boolean | null
+}
+
+export function mapAttachmentRow(row: RawAttachmentRow): StoredAttachmentRecord {
+  return {
+    uid: row.uid,
+    id: row.id,
+    taskId: row.task_id.toLowerCase(),
+    mutationId: row.mutation_id.toLowerCase(),
+    status: row.status as StoredAttachmentStatus,
+    name: row.name,
+    contentType: row.content_type,
+    sizeBytes: Number(row.size_bytes),
+    sha256: row.sha256,
+    width: row.width === null || row.width === undefined
+      ? null
+      : Number(row.width),
+    height: row.height === null || row.height === undefined
+      ? null
+      : Number(row.height),
+    objectKey: row.object_key,
+    stagingKey: row.staging_key ?? null,
+    reservationExpiresAt: formatOptionalIso(row.reservation_expires_at),
+    createdAt: formatOptionalIso(row.created_at) ?? new Date().toISOString(),
+    committedAt: formatOptionalIso(row.committed_at),
+    deletedAt: formatOptionalIso(row.deleted_at),
+    cosDeletedAt: formatOptionalIso(row.cos_deleted_at),
+    updatedAt: formatOptionalIso(row.updated_at) ?? new Date().toISOString(),
+    ...(row.task_deleted !== undefined && row.task_deleted !== null
+      ? {
+          taskDeleted: Boolean(row.task_deleted),
+        }
+      : {}),
+  }
+}
+
+export function toCloudAttachmentMeta(record: StoredAttachmentRecord): TodoCloudAttachmentMeta {
+  return {
+    id: record.id,
+    name: record.name,
+    contentType: record.contentType,
+    size: record.sizeBytes,
+    sha256: record.sha256,
+    ...(record.width !== null && record.height !== null
+      ? { width: record.width, height: record.height }
+      : {}),
+    createdAt: record.committedAt ?? record.createdAt,
+  }
+}
+
+export function attachmentsReserveMatches(existing: StoredAttachmentRecord, input: {
+  taskId: string
+  contentType: string
+  sizeBytes: number
+  sha256: string
+}): boolean {
+  return existing.taskId === input.taskId.toLowerCase()
+    && existing.contentType === input.contentType
+    && existing.sizeBytes === input.sizeBytes
+    && existing.sha256 === input.sha256
+}
+
+export function appendAttachmentToTaskValue(
+  currentValue: Record<string, unknown>,
+  meta: TodoCloudAttachmentMeta,
+): { ok: true, nextValue: Record<string, unknown>, serializedJson: string } | { ok: false, error: 'attachment_limit_exceeded' | 'payload_too_large' } {
+  const existingList = Array.isArray(currentValue.attachments)
+    ? currentValue.attachments.filter((entry): entry is Record<string, unknown> => isSafePlainValue(entry) && typeof entry.id === 'string')
+    : []
+  const alreadyPresent = existingList.some(entry => entry.id === meta.id)
+  const nextAttachments = alreadyPresent
+    ? existingList
+    : [...existingList, meta]
+  if (nextAttachments.length > MAX_ATTACHMENTS_PER_TASK)
+    return { ok: false, error: 'attachment_limit_exceeded' }
+
+  const nextValue: Record<string, unknown> = {
+    ...currentValue,
+    attachments: nextAttachments,
+  }
+  const serializedJson = JSON.stringify(nextValue)
+  if (textEncoder.encode(serializedJson).byteLength > MAX_VALUE_JSON_BYTES || measurePgJsonbTextBytes(nextValue) > MAX_VALUE_JSON_BYTES)
+    return { ok: false, error: 'payload_too_large' }
+
+  return { ok: true, nextValue, serializedJson }
+}
+
+export function removeAttachmentFromTaskValue(
+  currentValue: Record<string, unknown>,
+  attachmentId: string,
+): { ok: true, nextValue: Record<string, unknown>, serializedJson: string } | { ok: false, error: 'payload_too_large' } {
+  const existingList = Array.isArray(currentValue.attachments)
+    ? currentValue.attachments.filter(entry => !isSafePlainValue(entry) || entry.id !== attachmentId)
+    : []
+  const nextValue: Record<string, unknown> = { ...currentValue }
+  if (existingList.length > 0)
+    nextValue.attachments = existingList
+  else
+    delete nextValue.attachments
+
+  const serializedJson = JSON.stringify(nextValue)
+  if (textEncoder.encode(serializedJson).byteLength > MAX_VALUE_JSON_BYTES || measurePgJsonbTextBytes(nextValue) > MAX_VALUE_JSON_BYTES)
+    return { ok: false, error: 'payload_too_large' }
+
+  return { ok: true, nextValue, serializedJson }
 }

@@ -2,6 +2,7 @@ import type { Context } from 'hono'
 import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
 import type { ServerConfig } from '../config.js'
 import type { MicrosoftIntegrationStore, StoredMicrosoftConnection, TodoStore } from '../todo/store.js'
+import type { MicrosoftAttachmentImporter } from './microsoft-todo.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
 import { encryptSecret, generateToken, sha256Base64Url, sha256Hex } from '../crypto.js'
@@ -21,6 +22,7 @@ export interface CreateMicrosoftTodoRoutesOptions {
   config: ServerConfig
   store: TodoStore & Partial<MicrosoftIntegrationStore>
   authVerifier: AuthVerifier
+  attachmentImporter?: MicrosoftAttachmentImporter
   fetchImpl?: typeof fetch
   sleep?: (ms: number) => Promise<void>
   now?: () => number
@@ -404,6 +406,7 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
             store,
             config,
             includeCompletedOverride: oauthState.includeCompleted,
+            attachmentImporter: options.attachmentImporter,
             fetchImpl: options.fetchImpl,
             sleep: options.sleep,
             now: options.now,
@@ -480,6 +483,12 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         store,
         config,
         includeCompletedOverride,
+        attachmentImporter: options.attachmentImporter
+          ? {
+              ...options.attachmentImporter,
+              clientId: principalOrResp.clientId,
+            }
+          : undefined,
         fetchImpl: options.fetchImpl,
         sleep: options.sleep,
         now: options.now,

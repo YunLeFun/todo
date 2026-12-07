@@ -38,6 +38,7 @@ export interface HttpAccountStatusCheckerOptions {
   url: string
   secret: string
   fetchImpl?: typeof fetch
+  onStatusResolved?: (uid: string, clientId: string, membershipActive: boolean | undefined) => void
 }
 
 /**
@@ -67,13 +68,25 @@ export function createHttpAccountStatusChecker(
       })
       if (!response.ok)
         throw new Error('Status service unavailable')
-      const result = await response.json() as { uid?: unknown, clientId?: unknown, active?: unknown } | null
+      const result = await response.json() as {
+        uid?: unknown
+        clientId?: unknown
+        active?: unknown
+        membershipActive?: unknown
+      } | null
       // Status services predating the iOS client only handled Augma.
       const statusClient = result?.clientId ?? 'augma-todo-macos'
       if (statusClient !== clientId)
         return 'unavailable'
       if (result?.uid !== uid || typeof result.active !== 'boolean')
         throw new Error('Invalid status response')
+      options.onStatusResolved?.(
+        uid,
+        clientId,
+        typeof result.membershipActive === 'boolean'
+          ? result.membershipActive
+          : undefined,
+      )
       return result.active
         ? 'allow'
         : 'deny'
