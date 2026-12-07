@@ -40,9 +40,15 @@ function parseArgs(argv) {
 function loadCredentials(credFile) {
   if (credFile) {
     const parsed = JSON.parse(readFileSync(credFile, 'utf8'))
+    if (parsed.expiresAt !== undefined && parsed.expiresAt !== null) {
+      const expiresAtSec = Number(parsed.expiresAt)
+      if (Number.isFinite(expiresAtSec) && expiresAtSec > 0 && expiresAtSec * 1000 <= Date.now()) {
+        throw new Error(`凭据文件已过期（expiresAt=${expiresAtSec}），请重新登录 tccli 或改用 COS_SECRET_ID / COS_SECRET_KEY 环境变量`)
+      }
+    }
     const secretId = String(parsed.SecretId ?? parsed.secretId ?? '').trim()
     const secretKey = String(parsed.SecretKey ?? parsed.secretKey ?? '').trim()
-    const sessionToken = String(parsed.Token ?? parsed.sessionToken ?? '').trim()
+    const sessionToken = String(parsed.Token ?? parsed.sessionToken ?? parsed.token ?? '').trim()
     if (!secretId || !secretKey)
       throw new Error('凭据文件中缺少 SecretId 或 SecretKey')
     return { secretId, secretKey, sessionToken }
