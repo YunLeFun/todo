@@ -34,7 +34,7 @@
     },
     {
       "name": "Integrations",
-      "description": "外部设备与服务集成（如 Dot. 墨水屏）"
+      "description": "外部设备推送（如 Dot. 墨水屏）与第三方待办集成（Microsoft To Do）"
     }
   ],
   "paths": {
@@ -964,6 +964,448 @@
           }
         }
       }
+    },
+    "/v1/integrations/microsoft-todo/status": {
+      "get": {
+        "tags": [
+          "Integrations"
+        ],
+        "summary": "查询当前账号的微软 To Do 集成状态",
+        "operationId": "getMicrosoftTodoStatus",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前服务端微软集成启用状态、绑定状态与最近同步摘要",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MicrosoftTodoStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/integrations/microsoft-todo/connect": {
+      "post": {
+        "tags": [
+          "Integrations"
+        ],
+        "summary": "发起微软 To Do OAuth2 只读授权绑定",
+        "operationId": "connectMicrosoftTodo",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MicrosoftTodoConnectRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回可打开的微软登录授权 URL",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MicrosoftTodoConnectResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数或 returnTo 地址无效",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "服务端未开启微软 To Do 同步集成",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/integrations/microsoft-todo/sync": {
+      "post": {
+        "tags": [
+          "Integrations"
+        ],
+        "summary": "一键将微软 To Do 新增待办增量同步至当前云乐坊账号",
+        "operationId": "syncMicrosoftTodo",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "includeCompleted": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "增量同步结果摘要",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MicrosoftTodoSyncSummary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "尚未绑定或微软授权已过期（`microsoft_not_connected` / `microsoft_reauth_required`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "服务端未开启微软 To Do 同步集成",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/integrations/microsoft-todo/preferences": {
+      "patch": {
+        "tags": [
+          "Integrations"
+        ],
+        "summary": "更新微软 To Do 同步偏好设置",
+        "operationId": "updateMicrosoftTodoPreferences",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "includeCompleted"
+                ],
+                "properties": {
+                  "includeCompleted": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "更新后的集成状态",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MicrosoftTodoStatus"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "服务端未开启微软 To Do 同步集成",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/integrations/microsoft-todo": {
+      "delete": {
+        "tags": [
+          "Integrations"
+        ],
+        "summary": "断开当前账号的微软 To Do 连接并销毁已存储令牌",
+        "operationId": "disconnectMicrosoftTodo",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已断开连接",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "ok"
+                  ],
+                  "properties": {
+                    "ok": {
+                      "type": "boolean",
+                      "const": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "服务端未开启微软 To Do 同步集成",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1770,6 +2212,124 @@
           },
           "preview": {
             "$ref": "#/components/schemas/IntegrationCardPreview"
+          }
+        }
+      },
+      "MicrosoftTodoSyncSummary": {
+        "type": "object",
+        "required": [
+          "syncedAt",
+          "newLists",
+          "newTasks",
+          "skippedDuplicates",
+          "filteredCompleted",
+          "oversizedTasks"
+        ],
+        "properties": {
+          "syncedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "newLists": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "newTasks": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "skippedDuplicates": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "filteredCompleted": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "oversizedTasks": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "MicrosoftTodoStatus": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "connected",
+          "includeCompleted"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "includeCompleted": {
+            "type": "boolean"
+          },
+          "connectedAt": {
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastSyncedAt": {
+            "oneOf": [
+              {
+                "type": "string",
+                "format": "date-time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lastSyncSummary": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MicrosoftTodoSyncSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "MicrosoftTodoConnectRequest": {
+        "type": "object",
+        "properties": {
+          "returnTo": {
+            "type": "string",
+            "format": "uri"
+          },
+          "includeCompleted": {
+            "type": "boolean"
+          },
+          "autoSync": {
+            "type": "boolean"
+          },
+          "switchAccount": {
+            "type": "boolean"
+          }
+        }
+      },
+      "MicrosoftTodoConnectResponse": {
+        "type": "object",
+        "required": [
+          "authorizeUrl"
+        ],
+        "properties": {
+          "authorizeUrl": {
+            "type": "string",
+            "format": "uri"
           }
         }
       }

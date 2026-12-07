@@ -37,6 +37,7 @@ export interface FetchMicrosoftWorkspaceOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
   signal?: AbortSignal
   onProgress?: (progress: MsImportFetchProgress) => void
+  shouldFetchTaskDetails?: (list: MsTodoTaskList, task: MsTodoTask) => boolean | Promise<boolean>
 }
 
 function createAbortError(): Error {
@@ -395,12 +396,17 @@ export async function fetchMicrosoftTodoWorkspace(
         : linkedNext
 
       if (checklistUrl || linkedResourcesUrl) {
-        detailJobs.push({
-          listId: list.id,
-          task,
-          checklistUrl,
-          linkedResourcesUrl,
-        })
+        const shouldFetch = options.shouldFetchTaskDetails
+          ? await options.shouldFetchTaskDetails(list, task)
+          : true
+        if (shouldFetch) {
+          detailJobs.push({
+            listId: list.id,
+            task,
+            checklistUrl,
+            linkedResourcesUrl,
+          })
+        }
       }
     }
 

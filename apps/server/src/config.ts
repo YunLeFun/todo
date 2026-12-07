@@ -52,6 +52,16 @@ export interface ServerConfig {
   iosRedirectUri: string
   devAllowLocalhost: boolean
   registeredClients: OAuthClientRegistration[]
+
+  // Microsoft To Do integration
+  msTodoClientId: string
+  msTodoClientSecret: string
+  msTodoTenant: string
+  msTodoTokenEncryptionKey: string
+  msTodoGraphOrigin: string
+  msTodoAuthOrigin: string
+  msTodoCallbackUrl: string
+  msTodoEnabled: boolean
 }
 
 const DEFAULT_PUBLIC_ORIGIN = 'http://localhost:8787'
@@ -222,6 +232,24 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   const trustProxy = parseBool(env.TRUST_PROXY, false)
   const allowIssuerSwitch = parseBool(env.ALLOW_ISSUER_SWITCH, false)
 
+  // Microsoft To Do integration (optional)
+  const msTodoClientId = (env.MS_TODO_CLIENT_ID || '').trim()
+  const msTodoClientSecret = (env.MS_TODO_CLIENT_SECRET || '').trim()
+  const msTodoTenant = (env.MS_TODO_TENANT || 'common').trim() || 'common'
+  const msTodoTokenEncryptionKey = (env.MS_TODO_TOKEN_ENCRYPTION_KEY || '').trim()
+  if (msTodoTokenEncryptionKey && new TextEncoder().encode(msTodoTokenEncryptionKey).byteLength < 32)
+    throw new Error('MS_TODO_TOKEN_ENCRYPTION_KEY must be at least 32 UTF-8 bytes')
+  const msTodoGraphOrigin = normalizeHttpOrigin(env.MS_TODO_GRAPH_ORIGIN, 'https://graph.microsoft.com')
+  const msTodoAuthOrigin = normalizeHttpOrigin(env.MS_TODO_AUTH_ORIGIN, 'https://login.microsoftonline.com')
+  const defaultMsCallbackOrigin = publicOriginExplicit
+    ? publicOrigin
+    : (authMode === 'external'
+        ? normalizeHttpOrigin(todoResource, publicOrigin)
+        : publicOrigin)
+  const msTodoCallbackUrl = (env.MS_TODO_CALLBACK_URL || '').trim()
+    || `${defaultMsCallbackOrigin}/v1/integrations/microsoft-todo/callback`
+  const msTodoEnabled = Boolean(msTodoClientId && msTodoClientSecret && msTodoTokenEncryptionKey)
+
   if (authMode === 'self-hosted') {
     if (databaseUrl)
       throw new Error('DATABASE_URL / TODO_SYNC_DATABASE_URL (PostgreSQL) currently requires AUTH_MODE=external; use SQLite or D1 for self-hosted auth mode')
@@ -310,5 +338,13 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     iosRedirectUri,
     devAllowLocalhost,
     registeredClients,
+    msTodoClientId,
+    msTodoClientSecret,
+    msTodoTenant,
+    msTodoTokenEncryptionKey,
+    msTodoGraphOrigin,
+    msTodoAuthOrigin,
+    msTodoCallbackUrl,
+    msTodoEnabled,
   }
 }

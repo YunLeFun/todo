@@ -2,9 +2,12 @@ import type { IntegrationStore, StoredIntegration } from '../integrations/types.
 import type {
   AuthSessionRecord,
   AuthStore,
+  MicrosoftIntegrationStore,
   OAuthAuthorizeTransaction,
   OAuthCodeRecord,
   OAuthRefreshTokenRecord,
+  StoredMicrosoftConnection,
+  StoredMicrosoftOAuthState,
   StoredUser,
   TodoStore,
 } from '../todo/store.js'
@@ -17,11 +20,17 @@ import type {
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from '../todo/types.js'
-import type { RawMutationRow, RawTodoRecordRow, RawUserRow } from './sql-common.js'
+import type {
+  RawMicrosoftConnectionRow,
+  RawMicrosoftOAuthStateRow,
+  RawMutationRow,
+  RawTodoRecordRow,
+  RawUserRow,
+} from './sql-common.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import { canonicalJsonStringify } from '../todo/validation.js'
-import { mapTodoRow, mapUserRow } from './sql-common.js'
+import { mapMicrosoftConnectionRow, mapMicrosoftOAuthStateRow, mapTodoRow, mapUserRow } from './sql-common.js'
 
 async function withD1Guard<T>(fn: () => Promise<T>): Promise<T> {
   try {
@@ -57,7 +66,7 @@ const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000
 /**
  * Create a Cloudflare D1-backed implementation of TodoStore, AuthStore, and IntegrationStore using atomic `db.batch()` statements.
  */
-export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore & IntegrationStore {
+export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore & IntegrationStore & MicrosoftIntegrationStore {
   return {
     dialect: 'd1',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
@@ -1403,6 +1412,109 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             .bind(status.lastPushedAt, status.lastError, status.updatedAt, uid, provider)
             .run()
         }
+      })
+    },
+
+    async getMicrosoftConnection(uid: string): Promise<StoredMicrosoftConnection | null> {
+      return withD1Guard(async () => {
+        const row = await db
+          .prepare(
+            `SELECT uid, encrypted_refresh_token, include_completed, list_id_mapping_json, connected_at, last_synced_at, last_sync_summary_json, updated_at
+             FROM ms_todo_connections WHERE uid = ?`,
+          )
+          .bind(uid)
+          .first<RawMicrosoftConnectionRow>()
+        return row
+          ? mapMicrosoftConnectionRow(row)
+          : null
+      })
+    },
+
+    async upsertMicrosoftConnection(conn: StoredMicrosoftConnection): Promise<void> {
+      return withD1Guard(async () => {
+        await db
+          .prepare(
+            `INSERT INTO ms_todo_connections (
+               uid, encrypted_refresh_token, include_completed, list_id_mapping_json, connected_at, last_synced_at, last_sync_summary_json, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(uid) DO UPDATE SET
+               encrypted_refresh_token = excluded.encrypted_refresh_token,
+               include_completed = excluded.include_completed,
+               list_id_mapping_json = excluded.list_id_mapping_json,
+               connected_at = excluded.connected_at,
+               last_synced_at = excluded.last_synced_at,
+               last_sync_summary_json = excluded.last_sync_summary_json,
+               updated_at = excluded.updated_at`,
+          )
+          .bind(
+            conn.uid,
+            conn.encryptedRefreshToken,
+            conn.includeCompleted ? 1 : 0,
+            JSON.stringify(conn.listIdMapping),
+            conn.connectedAt,
+            conn.lastSyncedAt,
+            conn.lastSyncSummary
+              ? JSON.stringify(conn.lastSyncSummary)
+              : null,
+            conn.updatedAt,
+          )
+          .run()
+      })
+    },
+
+    async deleteMicrosoftConnection(uid: string): Promise<void> {
+      return withD1Guard(async () => {
+        await db.prepare(`DELETE FROM ms_todo_connections WHERE uid = ?`).bind(uid).run()
+      })
+    },
+
+    async saveMicrosoftOAuthState(state: StoredMicrosoftOAuthState): Promise<void> {
+      return withD1Guard(async () => {
+        await db.batch([
+          db
+            .prepare(`DELETE FROM ms_todo_oauth_states WHERE expires_at <= ?`)
+            .bind(state.createdAt),
+          db
+            .prepare(
+              `INSERT INTO ms_todo_oauth_states (
+                 state_hash, uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            )
+            .bind(
+              state.stateHash,
+              state.uid,
+              state.codeVerifier,
+              state.returnTo,
+              state.includeCompleted ? 1 : 0,
+              state.autoSync ? 1 : 0,
+              state.expiresAt,
+              state.createdAt,
+            ),
+        ])
+      })
+    },
+
+    async consumeMicrosoftOAuthState(stateHash: string, nowMs: number): Promise<StoredMicrosoftOAuthState | null> {
+      return withD1Guard(async () => {
+        const res = await db.batch([
+          db
+            .prepare(
+              `SELECT state_hash, uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at
+               FROM ms_todo_oauth_states
+               WHERE state_hash = ? AND expires_at > ?`,
+            )
+            .bind(stateHash, nowMs),
+          db
+            .prepare(`DELETE FROM ms_todo_oauth_states WHERE state_hash = ?`)
+            .bind(stateHash),
+          db
+            .prepare(`DELETE FROM ms_todo_oauth_states WHERE expires_at <= ?`)
+            .bind(nowMs),
+        ])
+        const row = res[0]?.results?.[0] as RawMicrosoftOAuthStateRow | undefined
+        if (!row)
+          return null
+        return mapMicrosoftOAuthStateRow(row)
       })
     },
   }

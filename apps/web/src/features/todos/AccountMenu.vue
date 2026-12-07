@@ -3,6 +3,7 @@ import { onClickOutside, useOnline } from '@vueuse/core'
 import { computed, nextTick, ref, watch } from 'vue'
 import { getTodoClientDownloadsConfig } from '@/config/env'
 import { useAuth } from '@/features/auth'
+import { useMicrosoftSync } from '@/features/microsoft-import'
 import { formatRelativeTimestamp } from './date-utils'
 import { GUEST_PARTITION, useTodoStore } from './store'
 import { useToast } from './use-toast'
@@ -34,6 +35,7 @@ const {
   signOut,
 } = useAuth()
 const { showToast } = useToast()
+const msSync = useMicrosoftSync()
 const isOnline = useOnline()
 
 const menuOpen = ref(false)
@@ -339,7 +341,13 @@ async function handleUpgradeProfileScope() {
           @click="closeMenu(); emit('openMicrosoftImport')"
         >
           <span class="i-lucide-cloud-download shrink-0 size-4.5" />
-          <span>从微软 To Do 导入</span>
+          <span class="flex-1 truncate">微软 To Do 同步与导入</span>
+          <span
+            v-if="msSync.isConnected.value"
+            class="text-[10px] text-brand px-1.5 py-0.5 rounded-ylf-pill bg-brand-soft shrink-0"
+          >
+            已连接
+          </span>
         </button>
 
         <button

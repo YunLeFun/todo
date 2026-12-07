@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { BuiltMicrosoftImportPlan } from './mapper'
-import type { MsFetchedWorkspace, MsImportFetchProgress } from './types'
+import type { MsFetchedWorkspace, MsImportFetchProgress, MsImportFlowMode } from './types'
 import type { ImportCommitResult, SyncOutcome } from '@/features/todos/store'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -19,15 +19,23 @@ import {
   MS_IMPORT_CALLBACK_PATH,
   startMicrosoftImportAuth,
 } from './oauth'
+import {
+  getMsConnectionMetadata,
+  recordMsSyncResult,
+  saveMsFlashToast,
+  saveMsTokens,
+} from './session'
+import { executeIncrementalSyncWithToken, notifyMsConnectionChanged } from './use-microsoft-sync'
 
 type WizardPhase = 'loading' | 'preview' | 'importing' | 'done' | 'error'
 
 const router = useRouter()
 const store = useTodoStore()
-const { uid, displayName, isAuthenticated, needsReauth } = useAuth()
+const { uid, sessionId, displayName, isAuthenticated, needsReauth } = useAuth()
 const config = getMicrosoftImportConfig()
 
 const phase = ref<WizardPhase>('loading')
+const flowMode = ref<MsImportFlowMode>('preview')
 const errorMessage = ref<string | null>(null)
 const loadingStep = ref('正在核对授权并准备本地分区…')
 const fetchProgress = ref<MsImportFetchProgress>({
@@ -226,6 +234,17 @@ async function handleConfirmImport() {
         syncingCloud.value = false
       }
     }
+
+    recordMsSyncResult(targetUid, {
+      syncedAt: Date.now(),
+      newLists: result.importedLists,
+      newTasks: result.importedTasks,
+      skippedDuplicates: latestPlan.skippedTasksCount + result.skipped,
+      filteredCompleted: latestPlan.filteredCompletedCount,
+      oversizedTasks: latestPlan.oversizedTasksCount,
+      cloudSynced: targetUid === GUEST_PARTITION || (syncOutcome.value === 'synced' && rejectedCount.value === 0),
+    })
+    notifyMsConnectionChanged()
   }
   catch (error) {
     errorMessage.value = error instanceof Error
@@ -240,7 +259,10 @@ async function handleConfirmImport() {
 
 async function handleRetryAuth() {
   try {
-    await startMicrosoftImportAuth(config, getCurrentPartitionUid())
+    await startMicrosoftImportAuth(config, getCurrentPartitionUid(), {
+      mode: flowMode.value,
+      includeCompleted: includeCompleted.value,
+    })
   }
   catch (error) {
     errorMessage.value = error instanceof Error
@@ -274,6 +296,10 @@ onMounted(async () => {
     if (!pendingFlow)
       throw new Error('微软导入授权会话已过期或与当前页面不匹配，请重新发起导入。')
 
+    const resolvedMode: MsImportFlowMode = pendingFlow.mode ?? 'preview'
+    flowMode.value = resolvedMode
+    includeCompleted.value = pendingFlow.includeCompleted ?? (resolvedMode === 'preview')
+
     if (!isTargetAccountMatched(pendingFlow.targetUid)) {
       throw new Error('当前云乐坊账号与发起授权时不一致，已取消导入以防止数据写入错误账号。')
     }
@@ -295,7 +321,7 @@ onMounted(async () => {
       }
     })()
 
-    loadingStep.value = '正在向微软换取临时只读凭证…'
+    loadingStep.value = '正在向微软换取授权凭证…'
     const tokenRes = await exchangeMicrosoftCode(config, {
       code,
       redirectUri: pendingFlow.redirectUri,
@@ -305,8 +331,44 @@ onMounted(async () => {
     if (!isTargetAccountMatched(pendingFlow.targetUid))
       throw new Error('检测到云乐坊账号状态已变更，已中止本次导入。')
 
-    loadingStep.value = '正在读取微软 To Do 清单与任务…'
+    saveMsTokens(pendingFlow.targetUid, tokenRes)
+    notifyMsConnectionChanged()
+
     fetchController = new AbortController()
+
+    if (resolvedMode === 'quick-sync') {
+      loadingStep.value = '正在同步云乐坊数据以完成增量去重…'
+      await preparePartition
+
+      if (!isTargetAccountMatched(pendingFlow.targetUid) || store.activeUid !== pendingFlow.targetUid)
+        throw new Error('检测到云乐坊账号状态已变更，已中止本次同步。')
+
+      const syncIncludeCompleted = pendingFlow.includeCompleted
+        ?? getMsConnectionMetadata(pendingFlow.targetUid).includeCompleted
+      const executed = await executeIncrementalSyncWithToken(tokenRes.access_token, {
+        targetUid: pendingFlow.targetUid,
+        expectedSessionId: pendingFlow.targetUid === GUEST_PARTITION
+          ? undefined
+          : sessionId.value,
+        includeCompleted: syncIncludeCompleted,
+        skipInitialCloudSync: true,
+        graphOrigin: config.graphOrigin,
+        signal: fetchController.signal,
+        onProgress: (text) => {
+          loadingStep.value = text
+        },
+      })
+
+      saveMsFlashToast({
+        ...executed.toast,
+        createdAt: Date.now(),
+        targetUid: pendingFlow.targetUid,
+      })
+      await router.replace('/')
+      return
+    }
+
+    loadingStep.value = '正在读取微软 To Do 清单与任务…'
     const fetched = await fetchMicrosoftTodoWorkspace(tokenRes.access_token, {
       graphOrigin: config.graphOrigin,
       signal: fetchController.signal,

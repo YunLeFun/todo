@@ -63,12 +63,16 @@ export interface MsFetchedWorkspace {
   fetchedAt: number
 }
 
+export type MsImportFlowMode = 'preview' | 'quick-sync'
+
 export interface MsImportPendingFlow {
   state: string
   codeVerifier: string
   redirectUri: string
   targetUid: string
   createdAt: number
+  mode?: MsImportFlowMode
+  includeCompleted?: boolean
 }
 
 export interface MsTokenResponse {
@@ -76,6 +80,37 @@ export interface MsTokenResponse {
   scope?: string
   expires_in?: number
   access_token: string
+  refresh_token?: string
+}
+
+export interface MsSyncPreferences {
+  includeCompleted: boolean
+}
+
+export interface MsLastSyncSummary {
+  syncedAt: number
+  newLists: number
+  newTasks: number
+  skippedDuplicates: number
+  filteredCompleted: number
+  oversizedTasks: number
+  cloudSynced: boolean
+}
+
+export interface MsConnectionMetadata {
+  connected: boolean
+  hasRefreshToken: boolean
+  connectedAt: number | null
+  lastSyncedAt: number | null
+  lastSyncSummary: MsLastSyncSummary | null
+  includeCompleted: boolean
+}
+
+export interface MsFlashToastNotice {
+  message: string
+  tone: 'default' | 'success' | 'warning'
+  createdAt: number
+  targetUid: string
 }
 
 export interface MsImportFetchProgress {

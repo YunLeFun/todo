@@ -68,15 +68,30 @@ pnpm ios:build              # iOS Simulator 构建
 - [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 静态规范 (openapi.json)](docs/openapi.json)
 - [自建部署指南（Docker / Cloudflare Workers + D1 / 三端覆写 / 官方生产配置）](docs/self-hosting.md)
 
-## 微软 To Do 一键授权导入配置（Web）
+## 微软 To Do 一键同步与导入配置（服务端 + Web / Augma）
 
-前端内置了基于 Microsoft Entra ID（OAuth2 PKCE SPA）+ Microsoft Graph API 的微软 To Do 一键只读迁移向导：
+### 方式 A：服务端统一托管同步（推荐，Web + Augma 多端共享 90 天授权）
+
+在 `apps/server` 配置以下 3 个环境变量后，开启 `/v1/integrations/microsoft-todo/*` 统一接口，用户在任意端授权一次即可在网页端与 Augma macOS 客户端一键增量同步：
+
+1. 在 [Microsoft Entra admin center](https://entra.microsoft.com/) 为应用添加 **Web** 平台回调地址：
+   - 线上：`https://todo-api.yunle.fun/v1/integrations/microsoft-todo/callback`
+   - 本地开发：`http://localhost:8787/v1/integrations/microsoft-todo/callback`
+2. 创建客户端密钥（Client Secret），并执行数据库迁移（PostgreSQL 执行 `apps/server/migrations/postgres/20261207180000_microsoft_todo_integration.sql`，D1 执行 `0003_microsoft_todo.sql`）。
+3. 为 `apps/server` 配置环境变量：
+   - `MS_TODO_CLIENT_ID`：微软应用 Client ID
+   - `MS_TODO_CLIENT_SECRET`：微软应用 Client Secret
+   - `MS_TODO_TOKEN_ENCRYPTION_KEY`：至少 32 字节随机密钥（用于 AES-256-GCM 加密存储用户的刷新令牌，如 `openssl rand -base64 48`）
+
+### 方式 B：纯静态 Web 回退（SPA PKCE 直连）
+
+若服务端未配置上述密钥，Web 客户端会自动回退至纯浏览器 SPA 直连导入：
 
 1. 在 [Microsoft Entra admin center](https://entra.microsoft.com/) 注册应用，受支持账户类型建议选择「任何组织目录中的账户和个人 Microsoft 账户（`common`）」。
 2. 在 **Authentication → Add a platform → Single-page application (SPA)** 添加回调地址：
    - 线上：`https://todo.yunle.fun/import/microsoft/callback`
    - 本地开发：`http://localhost:5173/import/microsoft/callback`
-3. 在 **API permissions** 添加 Microsoft Graph 委派权限 `Tasks.Read`（仅只读拉取清单、待办、子步骤和关联链接）。
+3. 在 **API permissions** 添加 Microsoft Graph 委派权限 `Tasks.Read`（客户端同时请求 `offline_access` 以便授权一次后直接在工作台工具栏点击「同步微软」一键拉取新增待办，仅只读拉取清单、待办、子步骤和关联链接）。
 4. `VITE_MS_TODO_CLIENT_ID` 默认使用官方 `todo.yunle.fun` 公开 SPA Client ID（`f0724970-3af8-4449-aea0-c6f982275072`）；自建部署可在 `apps/web/.env.local` 中覆盖 `VITE_MS_TODO_CLIENT_ID`（可选 `VITE_MS_TODO_TENANT`，默认为 `common`）。
 
 ## 外部集成：Dot. / Quote/0 墨水屏（Text API）

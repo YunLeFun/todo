@@ -9,17 +9,19 @@ import {
   DialogRoot,
   DialogTitle,
 } from 'reka-ui'
-import { computed, ref } from 'vue'
-import { getMicrosoftImportConfig } from '@/config/env'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
+import { formatRelativeTimestamp } from '@/features/todos/date-utils'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
-import { MS_IMPORT_CALLBACK_PATH, startMicrosoftImportAuth } from './oauth'
+import { MS_IMPORT_CALLBACK_PATH } from './oauth'
+import { useMicrosoftSync } from './use-microsoft-sync'
 
 const open = defineModel<boolean>('open', { required: true })
 
 const store = useTodoStore()
 const { isAuthenticated, needsReauth, uid, displayName, startLogin } = useAuth()
+const msSync = useMicrosoftSync()
 const accountLabel = computed(() => {
   if (displayName.value && uid.value && displayName.value !== uid.value)
     return `${displayName.value}（${uid.value}）`
@@ -28,29 +30,101 @@ const accountLabel = computed(() => {
 const { showToast } = useToast()
 const isOnline = useOnline()
 
-const config = getMicrosoftImportConfig()
-const isConfigured = computed(() => Boolean(config.clientId))
+const isConfigured = msSync.isConfigured
 const callbackUrl = computed(() => {
   if (typeof window === 'undefined')
     return MS_IMPORT_CALLBACK_PATH
   return `${window.location.origin}${MS_IMPORT_CALLBACK_PATH}`
 })
 
+const lastSyncedLabel = computed(() => {
+  const ts = msSync.connection.value.lastSyncedAt
+  if (!ts)
+    return '尚未一键同步'
+  return formatRelativeTimestamp(ts, store.nowMs).label
+})
+
+const lastSummaryText = computed(() => {
+  const s = msSync.connection.value.lastSyncSummary
+  if (!s)
+    return null
+  if (s.newTasks === 0 && s.newLists === 0)
+    return `上次暂无新增（已自动跳过 ${s.skippedDuplicates} 条已有记录）`
+  return `上次新增 ${s.newTasks} 条待办${s.newLists > 0
+    ? `、${s.newLists} 个清单`
+    : ''}`
+})
+
+const includeCompleted = computed({
+  get: () => msSync.connection.value.includeCompleted,
+  set: (value: boolean) => {
+    void msSync.setIncludeCompleted(value)
+  },
+})
+
+onMounted(() => {
+  if (isAuthenticated.value)
+    void msSync.refreshServerStatus()
+})
+
+watch(open, (isOpen) => {
+  if (isOpen && isAuthenticated.value)
+    void msSync.refreshServerStatus({ force: true })
+})
+
 const starting = ref(false)
 const errorMessage = ref<string | null>(null)
 
-async function handleStartAuth() {
-  if (starting.value || !isConfigured.value)
+async function handlePrimarySync() {
+  if (starting.value || msSync.syncing.value || !isConfigured.value)
     return
   errorMessage.value = null
+  if (msSync.isConnected.value) {
+    open.value = false
+    await msSync.syncNewFromMicrosoft({ allowRedirect: true })
+    return
+  }
+
   starting.value = true
   try {
-    await startMicrosoftImportAuth(config, store.activeUid)
+    await msSync.connectAndQuickSync()
   }
   catch (error) {
     errorMessage.value = error instanceof Error
       ? error.message
       : '无法启动微软账号授权，请稍后重试。'
+    starting.value = false
+  }
+}
+
+async function handleStartPreviewImport() {
+  if (starting.value || msSync.syncing.value || !isConfigured.value)
+    return
+  errorMessage.value = null
+  starting.value = true
+  try {
+    await msSync.startPreviewImport()
+  }
+  catch (error) {
+    errorMessage.value = error instanceof Error
+      ? error.message
+      : '无法启动微软账号授权，请稍后重试。'
+    starting.value = false
+  }
+}
+
+async function handleSwitchMicrosoftAccount() {
+  if (starting.value || !isConfigured.value)
+    return
+  errorMessage.value = null
+  starting.value = true
+  try {
+    await msSync.switchMicrosoftAccount()
+  }
+  catch (error) {
+    errorMessage.value = error instanceof Error
+      ? error.message
+      : '无法切换微软账号，请稍后重试。'
     starting.value = false
   }
 }
@@ -80,10 +154,10 @@ async function copyCallbackUrl() {
             </span>
             <div>
               <DialogTitle class="text-base text-fg font-heading font-semibold">
-                从微软 To Do 导入
+                微软 To Do 同步与导入
               </DialogTitle>
               <DialogDescription class="text-xs text-fg-muted mt-0.5">
-                通过微软官方 OAuth2 只读授权，一键迁移清单与待办
+                连接一次后，可随时一键将微软 To Do 新增待办同步过来
               </DialogDescription>
             </div>
           </div>
@@ -100,16 +174,71 @@ async function copyCallbackUrl() {
         </div>
 
         <div class="mt-4 space-y-3">
+          <div
+            v-if="msSync.isConnected.value"
+            class="p-3.5 border border-brand/25 rounded-ylf bg-brand-soft/45 space-y-2"
+          >
+            <div class="flex gap-2 items-center justify-between">
+              <div class="flex gap-2 items-center">
+                <span class="i-lucide-check-circle-2 text-accent-green-text shrink-0 size-4" />
+                <span class="text-xs text-fg font-semibold">已连接微软 To Do</span>
+              </div>
+              <span class="text-[11px] text-fg-muted tabular-nums">
+                最近同步：{{ lastSyncedLabel }}
+              </span>
+            </div>
+
+            <p v-if="lastSummaryText" class="text-[11px] text-fg-muted">
+              {{ lastSummaryText }}
+            </p>
+
+            <div class="pt-0.5 flex gap-2 items-center">
+              <button
+                type="button"
+                :disabled="starting || !isOnline"
+                class="text-[11px] text-fg px-2.5 py-1 border border-border rounded-ylf-xs bg-surface cursor-pointer transition hover:bg-bg-soft disabled:opacity-50"
+                @click="handleSwitchMicrosoftAccount"
+              >
+                切换微软账号
+              </button>
+              <button
+                type="button"
+                :disabled="starting"
+                class="text-[11px] text-danger-text px-2.5 py-1 border border-danger/25 rounded-ylf-xs bg-surface cursor-pointer transition hover:bg-danger-soft disabled:opacity-50"
+                @click="msSync.disconnectMicrosoft()"
+              >
+                断开连接
+              </button>
+            </div>
+          </div>
+
           <div class="p-3.5 border border-border rounded-ylf bg-bg/70 space-y-2">
             <div class="text-xs text-fg flex gap-2 items-start">
               <span class="i-lucide-shield-check text-accent-green-text mt-0.5 shrink-0 size-4" />
-              <span>仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code>），不会修改或删除你在微软 To Do 中的任何数据，也不会保存微软登录令牌。</span>
+              <span v-if="msSync.isServerUnified.value">
+                仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code> 与 <code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">offline_access</code>），由云乐坊服务端加密托管刷新令牌（支持 90 天长效续期），Web 与 Augma 多端共享一次授权，可随时断开。
+              </span>
+              <span v-else>
+                仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code> 与 <code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">offline_access</code>），不会修改或删除你在微软 To Do 中的任何数据；刷新令牌仅保存在本机浏览器以便一键同步，可随时断开。
+              </span>
             </div>
             <div class="text-xs text-fg flex gap-2 items-start">
               <span class="i-lucide-layers text-brand mt-0.5 shrink-0 size-4" />
-              <span>自动迁移自定义清单、默认「任务」并入收集箱、重要标记、截止日期、子步骤、备注和关联链接，并按记录 ID 自动跳过已导入的未移动待办。</span>
+              <span>每次同步仅拉取微软 To Do 新增的待办与清单，按记录 ID 自动跳过已导入或已删除项，不会覆盖你在云待办的修改。</span>
             </div>
           </div>
+
+          <label class="px-3.5 py-2.5 border border-border rounded-ylf-sm bg-bg/50 flex gap-2.5 cursor-pointer select-none items-start">
+            <input
+              v-model="includeCompleted"
+              type="checkbox"
+              class="mt-0.5 accent-brand rounded shrink-0 h-4 w-4 cursor-pointer"
+            >
+            <span class="text-xs leading-relaxed">
+              <span class="text-fg font-medium block">一键同步时包含已完成待办</span>
+              <span class="text-[11px] text-fg-muted block">开启后将同时拉取微软 To Do 中新增的已完成待办</span>
+            </span>
+          </label>
 
           <div
             class="text-xs px-3.5 py-2.5 border rounded-ylf-sm flex gap-2 items-center"
@@ -128,10 +257,10 @@ async function copyCallbackUrl() {
                   : 'i-lucide-hard-drive text-fg-muted'"
             />
             <span v-if="isAuthenticated && uid">
-              将导入到当前云乐坊账号（<strong class="text-fg font-medium">{{ accountLabel }}</strong>）并自动同步到各端。
+              将同步到当前云乐坊账号（<strong class="text-fg font-medium">{{ accountLabel }}</strong>）并自动同步到各端。
             </span>
             <span v-else-if="needsReauth && uid">
-              当前云乐坊账号（<strong class="text-fg font-medium">{{ accountLabel }}</strong>）授权已过期，请先重新授权后再导入，以免云端同步中断。
+              当前云乐坊账号（<strong class="text-fg font-medium">{{ accountLabel }}</strong>）授权已过期，请先重新授权后再同步，以免云端同步中断。
             </span>
             <span v-else>
               当前处于本地离线模式，数据将保存在本机浏览器，后续登录云乐坊账号时可继续保留或单独迁移。
@@ -171,7 +300,7 @@ async function copyCallbackUrl() {
           </p>
         </div>
 
-        <div class="mt-5 flex gap-2 items-center justify-end">
+        <div class="mt-5 flex flex-wrap gap-2 items-center justify-end">
           <DialogClose as-child>
             <button
               type="button"
@@ -191,17 +320,38 @@ async function copyCallbackUrl() {
             <span>重新授权云乐坊账号</span>
           </button>
 
-          <button
-            v-if="isConfigured"
-            type="button"
-            :disabled="starting || !isOnline || (needsReauth && Boolean(uid))"
-            class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand inline-flex gap-2 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-50 disabled:cursor-not-allowed"
-            @click="handleStartAuth"
-          >
-            <span v-if="starting" class="i-lucide-loader-2 size-4.5 animate-spin" />
-            <span v-else class="i-lucide-arrow-right size-4.5" />
-            <span>{{ !isOnline ? '当前离线，无法连接微软' : starting ? '正在跳转微软授权…' : '授权并读取微软 To Do' }}</span>
-          </button>
+          <template v-if="isConfigured">
+            <button
+              v-if="msSync.config.clientId"
+              type="button"
+              :disabled="starting || msSync.syncing.value || !isOnline || (needsReauth && Boolean(uid))"
+              class="text-sm text-fg font-medium px-3.5 py-2 border border-border rounded-ylf-sm bg-surface inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-bg-soft disabled:opacity-50 disabled:cursor-not-allowed"
+              @click="handleStartPreviewImport"
+            >
+              <span>选择清单导入…</span>
+            </button>
+
+            <button
+              type="button"
+              :disabled="starting || msSync.syncing.value || !isOnline || (needsReauth && Boolean(uid))"
+              class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand inline-flex gap-2 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-50 disabled:cursor-not-allowed"
+              @click="handlePrimarySync"
+            >
+              <span v-if="starting || msSync.syncing.value" class="i-lucide-loader-2 size-4.5 animate-spin" />
+              <span v-else class="i-lucide-refresh-cw size-4.5" />
+              <span>
+                {{
+                  !isOnline
+                    ? '当前离线，无法连接微软'
+                    : starting
+                      ? '正在跳转微软授权…'
+                      : msSync.isConnected.value
+                        ? '一键同步新增待办'
+                        : '连接并一键同步新增待办'
+                }}
+              </span>
+            </button>
+          </template>
         </div>
       </DialogContent>
     </DialogPortal>

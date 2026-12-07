@@ -346,10 +346,31 @@ export interface BuildMicrosoftImportPlanOptions {
   includeCompleted: boolean
   tzOffsetMinutes?: number
   listIdMapping?: Record<string, string>
+  skipEmptyNewLists?: boolean
 }
 
 export interface BuiltMicrosoftImportPlan extends MsImportPlan {
   resolvedListMappings: Record<string, string>
+}
+
+/**
+ * Determine whether a Microsoft Graph task already exists (active or tombstoned) in `existingIds`.
+ */
+export async function isExistingMicrosoftTask(
+  msListId: string,
+  msTaskId: string,
+  existingIds: ReadonlySet<string>,
+): Promise<boolean> {
+  const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}`)
+  if (existingIds.has(taskId))
+    return true
+  const legacyTaskId = await legacyCliStableId([
+    LEGACY_CLI_BACKUP_FORMAT,
+    'task',
+    msListId,
+    msTaskId,
+  ])
+  return existingIds.has(legacyTaskId)
 }
 
 /**
@@ -453,7 +474,7 @@ export async function buildMicrosoftImportPlan(
         needsCreateList = true
       }
 
-      if (isSelected && targetListId)
+      if (isSelected && targetListId && !(needsCreateList && options.skipEmptyNewLists))
         resolvedListMappings[msList.id] = targetListId
     }
 
@@ -512,7 +533,13 @@ export async function buildMicrosoftImportPlan(
       })
     }
 
-    if (isSelected && needsCreateList && targetListId) {
+    const shouldCreateList = isSelected
+      && needsCreateList
+      && Boolean(targetListId)
+      && (!options.skipEmptyNewLists || listNewTasks > 0)
+
+    if (shouldCreateList && targetListId) {
+      resolvedListMappings[msList.id] = targetListId
       listsToCreate.push({
         id: targetListId,
         kind: 'list',

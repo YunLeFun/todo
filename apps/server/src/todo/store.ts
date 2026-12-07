@@ -170,3 +170,42 @@ export interface AuthStore {
   revokeAllUserAuth: (uid: string, nowMs: number, keepSessionHash?: string) => Promise<void>
   checkOrBindIssuer?: (issuerKey: string, allowSwitch: boolean) => Promise<boolean>
 }
+
+export interface StoredMicrosoftSyncSummary {
+  syncedAt: string
+  newLists: number
+  newTasks: number
+  skippedDuplicates: number
+  filteredCompleted: number
+  oversizedTasks: number
+}
+
+export interface StoredMicrosoftConnection {
+  uid: string
+  encryptedRefreshToken: string | null
+  includeCompleted: boolean
+  listIdMapping: Record<string, string>
+  connectedAt: string | null
+  lastSyncedAt: string | null
+  lastSyncSummary: StoredMicrosoftSyncSummary | null
+  updatedAt: string
+}
+
+export interface StoredMicrosoftOAuthState {
+  stateHash: string
+  uid: string
+  codeVerifier: string
+  returnTo: string | null
+  includeCompleted: boolean
+  autoSync: boolean
+  expiresAt: number
+  createdAt: number
+}
+
+export interface MicrosoftIntegrationStore {
+  getMicrosoftConnection: (uid: string) => Promise<StoredMicrosoftConnection | null>
+  upsertMicrosoftConnection: (conn: StoredMicrosoftConnection) => Promise<void>
+  deleteMicrosoftConnection: (uid: string) => Promise<void>
+  saveMicrosoftOAuthState: (state: StoredMicrosoftOAuthState) => Promise<void>
+  consumeMicrosoftOAuthState: (stateHash: string, nowMs: number) => Promise<StoredMicrosoftOAuthState | null>
+}

@@ -3,7 +3,7 @@ import type { AccountStatusDecision } from './auth/external-verifier.js'
 import type { AuthVerifier } from './auth/types.js'
 import type { ServerConfig } from './config.js'
 import type { IntegrationProvider, IntegrationStore } from './integrations/types.js'
-import type { AuthStore, TodoStore } from './todo/store.js'
+import type { AuthStore, MicrosoftIntegrationStore, TodoStore } from './todo/store.js'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './auth/external-verifier.js'
@@ -11,15 +11,17 @@ import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
 import { createIntegrationDispatcher } from './integrations/dispatcher.js'
+import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.js'
 import { createIntegrationRoutes } from './integrations/routes.js'
 import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
   config: ServerConfig
-  store: TodoStore & Partial<AuthStore> & Partial<IntegrationStore>
+  store: TodoStore & Partial<AuthStore> & Partial<IntegrationStore> & Partial<MicrosoftIntegrationStore>
   authVerifier?: AuthVerifier
   checkAccountStatus?: (uid: string, clientId: string) => Promise<AccountStatusDecision>
+  fetchImpl?: typeof fetch
   now?: () => number
   serveRuntimeConfig?: boolean
   integrationStore?: IntegrationStore
@@ -56,6 +58,7 @@ function buildCorsMiddleware(allowedOrigins: string[]) {
       'GET',
       'POST',
       'PUT',
+      'PATCH',
       'DELETE',
       'OPTIONS',
     ],
@@ -245,6 +248,16 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       : undefined,
   })
   app.route('/v1/todos', todoRoutes)
+
+  // Mount Microsoft To Do routes before `/v1/integrations/:provider` so `DELETE /v1/integrations/microsoft-todo` is not matched as a provider param.
+  const microsoftTodoRoutes = createMicrosoftTodoRoutes({
+    config,
+    store,
+    authVerifier,
+    fetchImpl: options.fetchImpl,
+    now: options.now,
+  })
+  app.route('/v1/integrations/microsoft-todo', microsoftTodoRoutes)
 
   if (integrationDispatcher) {
     const integrationRoutes = createIntegrationRoutes({

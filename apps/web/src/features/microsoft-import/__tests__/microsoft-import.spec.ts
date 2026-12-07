@@ -1,17 +1,26 @@
 import type { MicrosoftImportConfig } from '@/config/env'
 import type { TodoRecord, TodoTaskValue } from '@/features/sync'
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createApp, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import { getMicrosoftImportConfig, setRuntimeConfigOverride } from '@/config/env'
+import { sharedTokenManager } from '@/features/auth'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
-import { useTodoStore } from '@/features/todos/store'
+import { GUEST_PARTITION, useTodoStore } from '@/features/todos/store'
+import { useToast } from '@/features/todos/use-toast'
 import {
   buildMicrosoftAuthorizeUrl,
   buildMicrosoftImportPlan,
+  clearMsConnection,
+  clearMsMemoryTokens,
+  consumeMsFlashToast,
   consumePendingMsImportFlow,
   exchangeMicrosoftCode,
   fetchMicrosoftTodoWorkspace,
+  getMsConnectionMetadata,
+  getValidMsAccessToken,
+  isExistingMicrosoftTask,
   LEGACY_CLI_BACKUP_FORMAT,
   legacyCliStableId,
   loadPersistedListMapping,
@@ -20,8 +29,15 @@ import {
   MicrosoftGraphError,
   MS_TODO_UUID_NAMESPACE,
   normalizeMicrosoftDueDate,
+  recordMsSyncResult,
+  refreshMicrosoftAccessToken,
+  resetServerMsStatusCache,
+  saveMsFlashToast,
+  saveMsSyncPreferences,
+  saveMsTokens,
   savePendingMsImportFlow,
   savePersistedListMapping,
+  useMicrosoftSync,
   uuidv5,
 } from '../index'
 import MicrosoftImportCallbackView from '../MicrosoftImportCallbackView.vue'
@@ -1079,5 +1095,695 @@ describe('store.importRecords, createOnly atomicity, and callback UI guards', ()
     expect(plan1.oversizedTasksCount).toBe(1)
     expect(plan1.oversizedTaskTitles).toEqual(['超大关联链接任务'])
     expect(plan1.newTasksCount).toBe(0)
+  })
+})
+
+describe('microsoft-import one-click incremental sync', () => {
+  let prevLocalStorageDescriptor: PropertyDescriptor | undefined
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    clearMsMemoryTokens()
+    resetServerMsStatusCache()
+    prevLocalStorageDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage')
+    Object.defineProperty(window, 'localStorage', {
+      value: createMemorySessionStorage(),
+      configurable: true,
+    })
+    window.sessionStorage.clear()
+    setRuntimeConfigOverride(null)
+    useToast().dismissToast()
+  })
+
+  afterEach(() => {
+    sharedTokenManager.clearSession()
+    resetServerMsStatusCache()
+    clearMsMemoryTokens()
+    if (prevLocalStorageDescriptor)
+      Object.defineProperty(window, 'localStorage', prevLocalStorageDescriptor)
+    else
+      delete (window as { localStorage?: Storage }).localStorage
+    setRuntimeConfigOverride(null)
+    useToast().dismissToast()
+  })
+
+  it('includes offline_access in config scopes, supports prompt=null in authorize URL, and refreshes tokens', async () => {
+    const cfg = getMicrosoftImportConfig()
+    expect(cfg.scopes).toBe('https://graph.microsoft.com/Tasks.Read offline_access')
+
+    const silentUrl = new URL(
+      buildMicrosoftAuthorizeUrl(TEST_CONFIG, {
+        redirectUri: 'https://todo.yunle.fun/import/microsoft/callback',
+        state: 'state-silent',
+        codeChallenge: 'challenge-1',
+        prompt: null,
+      }),
+    )
+    expect(silentUrl.searchParams.get('prompt')).toBeNull()
+
+    let capturedBody = ''
+    const refreshed = await refreshMicrosoftAccessToken(
+      TEST_CONFIG,
+      'ms-refresh-1',
+      async (_input, init) => {
+        capturedBody = String(init?.body ?? '')
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-access-2',
+          refresh_token: 'ms-refresh-2',
+          expires_in: 3600,
+        })
+      },
+    )
+
+    expect(refreshed.access_token).toBe('ms-access-2')
+    expect(refreshed.refresh_token).toBe('ms-refresh-2')
+    const params = new URLSearchParams(capturedBody)
+    expect(params.get('grant_type')).toBe('refresh_token')
+    expect(params.get('refresh_token')).toBe('ms-refresh-1')
+    expect(params.get('client_secret')).toBeNull()
+
+    await expect(
+      refreshMicrosoftAccessToken(
+        TEST_CONFIG,
+        'ms-refresh-expired',
+        async () => Response.json(
+          { error: 'invalid_grant', error_description: 'Token revoked' },
+          { status: 400 },
+        ),
+      ),
+    ).rejects.toMatchObject({
+      name: 'MicrosoftAuthError',
+      status: 400,
+      code: 'invalid_grant',
+      message: 'Token revoked',
+    } satisfies Partial<MicrosoftAuthError>)
+  })
+
+  it('manages session tokens, rotation, invalid_grant cleanup, deployment+uid isolation, and flash toasts', async () => {
+    const storage = createMemorySessionStorage()
+    const sessionStorage = createMemorySessionStorage()
+    let now = 1_000_000
+
+    saveMsSyncPreferences('uid-a', { includeCompleted: true }, storage)
+    saveMsTokens('uid-a', {
+      access_token: 'at-1',
+      refresh_token: 'rt-1',
+      expires_in: 3600,
+    }, { storage, now })
+
+    expect(getMsConnectionMetadata('uid-a', storage, now)).toMatchObject({
+      connected: true,
+      hasRefreshToken: true,
+      includeCompleted: true,
+    })
+    expect(getMsConnectionMetadata('uid-b', storage, now).connected).toBe(false)
+
+    // Deployment isolation
+    setRuntimeConfigOverride({
+      authOrigin: 'https://custom-auth.example',
+      apiOrigin: 'https://custom-api.example',
+      clientId: 'todo-web-custom',
+    })
+    expect(getMsConnectionMetadata('uid-a', storage, now).connected).toBe(false)
+    setRuntimeConfigOverride(null)
+
+    let refreshCalls = 0
+    const tokenCached = await getValidMsAccessToken(TEST_CONFIG, 'uid-a', {
+      storage,
+      now: () => now,
+      locks: null,
+      fetchImpl: async () => {
+        refreshCalls += 1
+        return Response.json({ access_token: 'unexpected' })
+      },
+    })
+    expect(tokenCached).toBe('at-1')
+    expect(refreshCalls).toBe(0)
+
+    // Advance past expiry -> refreshes and rotates refresh_token
+    now += 3600 * 1000
+    const tokenRotated = await getValidMsAccessToken(TEST_CONFIG, 'uid-a', {
+      storage,
+      now: () => now,
+      locks: null,
+      fetchImpl: async () => {
+        refreshCalls += 1
+        return Response.json({
+          access_token: 'at-2',
+          refresh_token: 'rt-2',
+          expires_in: 3600,
+        })
+      },
+    })
+    expect(tokenRotated).toBe('at-2')
+    expect(refreshCalls).toBe(1)
+
+    recordMsSyncResult('uid-a', {
+      syncedAt: now,
+      newLists: 1,
+      newTasks: 2,
+      skippedDuplicates: 3,
+      filteredCompleted: 0,
+      oversizedTasks: 0,
+      cloudSynced: true,
+    }, storage)
+
+    // invalid_grant clears refresh token while preserving preferences & lastSyncedAt
+    await expect(
+      getValidMsAccessToken(TEST_CONFIG, 'uid-a', {
+        forceRefresh: true,
+        storage,
+        now: () => now,
+        locks: null,
+        fetchImpl: async () => Response.json({ error: 'invalid_grant' }, { status: 400 }),
+      }),
+    ).rejects.toMatchObject({ code: 'invalid_grant' })
+
+    expect(getMsConnectionMetadata('uid-a', storage, now)).toMatchObject({
+      connected: false,
+      hasRefreshToken: false,
+      includeCompleted: true,
+      lastSyncedAt: now,
+    })
+
+    clearMsConnection('uid-a', storage)
+    expect(getMsConnectionMetadata('uid-a', storage, now).lastSyncedAt).toBeNull()
+
+    // Flash toast TTL + UID matching
+    saveMsFlashToast({
+      message: '已从微软 To Do 同步 2 条新增待办',
+      tone: 'success',
+      createdAt: now,
+      targetUid: 'uid-a',
+    }, sessionStorage)
+    expect(consumeMsFlashToast('uid-other', sessionStorage, now + 1000)).toBeNull()
+
+    saveMsFlashToast({
+      message: '已从微软 To Do 同步 2 条新增待办',
+      tone: 'success',
+      createdAt: now,
+      targetUid: 'uid-a',
+    }, sessionStorage)
+    expect(consumeMsFlashToast('uid-a', sessionStorage, now + 3 * 60 * 1000)).toBeNull()
+
+    saveMsFlashToast({
+      message: '已从微软 To Do 同步 2 条新增待办',
+      tone: 'success',
+      createdAt: now,
+      targetUid: 'uid-a',
+    }, sessionStorage)
+    expect(consumeMsFlashToast('uid-a', sessionStorage, now + 1000)?.message).toBe('已从微软 To Do 同步 2 条新增待办')
+    expect(consumeMsFlashToast('uid-a', sessionStorage, now + 1000)).toBeNull()
+  })
+
+  it('skips detail requests for existing tasks and omits empty new lists during incremental planning', async () => {
+    const existingTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:t-existing')
+    const existingIds = new Set([existingTaskId])
+
+    expect(await isExistingMicrosoftTask('l-empty', 't-existing', existingIds)).toBe(true)
+    expect(await isExistingMicrosoftTask('l-new', 't-brand-new', existingIds)).toBe(false)
+
+    const requestedUrls: string[] = []
+    const ws = await fetchMicrosoftTodoWorkspace('ms-token', {
+      sleep: async () => {},
+      shouldFetchTaskDetails: async (list, task) => {
+        if (task.status === 'completed')
+          return false
+        return !(await isExistingMicrosoftTask(list.id, task.id, existingIds))
+      },
+      fetchImpl: async (input) => {
+        const url = String(input)
+        requestedUrls.push(url)
+        if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+          return Response.json({
+            value: [
+              { id: 'l-empty', displayName: '只有旧任务的新清单' },
+              { id: 'l-new', displayName: '含新任务的清单' },
+            ],
+          })
+        }
+        if (url.includes('/lists/l-empty/tasks?$expand=')) {
+          return Response.json({
+            value: [
+              { id: 't-existing', title: 'Old task', status: 'notStarted' },
+              { id: 't-done', title: 'Done task', status: 'completed' },
+            ],
+          })
+        }
+        if (url.includes('/lists/l-new/tasks?$expand=')) {
+          return Response.json({
+            value: [
+              { id: 't-brand-new', title: 'Brand new task', status: 'notStarted' },
+            ],
+          })
+        }
+        if (url.endsWith('/checklistItems') || url.endsWith('/linkedResources'))
+          return Response.json({ value: [] })
+        return Response.json({}, { status: 404 })
+      },
+    })
+
+    expect(requestedUrls.some(u => u.includes('/t-existing/'))).toBe(false)
+    expect(requestedUrls.some(u => u.includes('/t-done/'))).toBe(false)
+    expect(requestedUrls.some(u => u.includes('/t-brand-new/checklistItems'))).toBe(true)
+
+    const plan = await buildMicrosoftImportPlan(
+      ws,
+      [
+        {
+          id: existingTaskId,
+          kind: 'task',
+          version: 1,
+          value: { title: 'Old task', status: 'notStarted' },
+          updatedAt: '2026-12-01T00:00:00.000Z',
+          deletedAt: null,
+        },
+      ],
+      {
+        selectedListIds: new Set(['l-empty', 'l-new']),
+        includeCompleted: false,
+        skipEmptyNewLists: true,
+      },
+    )
+
+    expect(plan.newListsCount).toBe(1)
+    expect(plan.newTasksCount).toBe(1)
+    expect(plan.items.filter(i => i.kind === 'list').map(i => i.value.title)).toEqual(['含新任务的清单'])
+    expect(plan.resolvedListMappings['l-empty']).toBeUndefined()
+    expect(plan.resolvedListMappings['l-new']).toBeTruthy()
+  })
+
+  it('auto-imports only new active tasks in quick-sync callback mode and redirects home with flash toast', async () => {
+    const existingTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-existing')
+    const deletedTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-deleted')
+    const newTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-new')
+
+    const storage = createMemoryStorage()
+    await storage.putRecords(GUEST_PARTITION, [
+      {
+        id: existingTaskId,
+        kind: 'task',
+        version: 1,
+        value: { title: '已同步任务', status: 'notStarted' },
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: deletedTaskId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+    ])
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+
+    savePendingMsImportFlow({
+      state: 'quick-sync-state',
+      codeVerifier: 'verifier-qs',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid: GUEST_PARTITION,
+      createdAt: Date.now(),
+      mode: 'quick-sync',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-qs&state=quick-sync-state')
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-qs',
+          refresh_token: 'ms-rt-qs',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: 'ms-inbox', displayName: 'Tasks', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-inbox/tasks?$expand=')) {
+        return Response.json({
+          value: [
+            {
+              id: 'ms-existing',
+              title: '已同步任务',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+            {
+              id: 'ms-deleted',
+              title: '已删除任务',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+            {
+              id: 'ms-done',
+              title: '已完成任务',
+              status: 'completed',
+              checklistItems: [],
+              linkedResources: [],
+            },
+            {
+              id: 'ms-new',
+              title: '新增微软待办',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      for (let i = 0; i < 40 && router.currentRoute.value.path !== '/'; i++)
+        await new Promise(resolve => setTimeout(resolve, 15))
+
+      expect(router.currentRoute.value.path).toBe('/')
+      expect(getMsConnectionMetadata(GUEST_PARTITION).hasRefreshToken).toBe(true)
+      expect(store.getAllRecords().some(r => r.id === newTaskId && r.deletedAt === null)).toBe(true)
+      expect(store.tasks.map(t => t.value.title)).toEqual(['新增微软待办', '已同步任务'])
+
+      const flash = consumeMsFlashToast(GUEST_PARTITION)
+      expect(flash?.message).toBe('已从微软 To Do 同步 1 条新增待办')
+      expect(flash?.tone).toBe('success')
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('performs in-place one-click incremental sync via useMicrosoftSync without redirect', async () => {
+    const existingTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-1')
+    const newTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-2')
+    const storage = createMemoryStorage()
+    const pushedIds: string[] = []
+    let msTasks = [
+      {
+        id: 'ms-1',
+        title: '老任务',
+        status: 'notStarted',
+        checklistItems: [],
+        linkedResources: [],
+      },
+      {
+        id: 'ms-2',
+        title: '微软新增待办',
+        status: 'notStarted',
+        importance: 'high',
+        checklistItems: [],
+        linkedResources: [],
+      },
+      {
+        id: 'ms-3',
+        title: '微软已完成',
+        status: 'completed',
+        checklistItems: [],
+        linkedResources: [],
+      },
+    ]
+
+    await storage.putRecords('uid-ms-sync', [
+      {
+        id: existingTaskId,
+        kind: 'task',
+        version: 1,
+        value: { title: '老任务', status: 'notStarted' },
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ])
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'yunle-token',
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.includes('/v1/todos/sync')) {
+          return Response.json(
+            { records: [], cursor: '1', hasMore: false },
+            {
+              headers: { 'Yunle-Todo-Subject': 'uid-ms-sync' },
+            },
+          )
+        }
+        if (url.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { id: string, kind: string, value: unknown }
+          pushedIds.push(body.id)
+          return Response.json({
+            record: {
+              id: body.id,
+              kind: body.kind,
+              version: 1,
+              value: body.value,
+              updatedAt: new Date().toISOString(),
+              deletedAt: null,
+            },
+          })
+        }
+        return Response.json({}, { status: 404 })
+      },
+    })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({ status: 'authenticated', uid: 'uid-ms-sync', sessionId: 's-1' }),
+      isOnline: () => true,
+    })
+    await store.switchPartition('uid-ms-sync')
+
+    saveMsTokens('uid-ms-sync', {
+      access_token: 'ms-expired',
+      refresh_token: 'ms-rt-1',
+      expires_in: 1,
+    }, { now: Date.now() - 120_000 })
+
+    const msSync = useMicrosoftSync({
+      getAccessToken: async () => 'yunle-at-1',
+      getAuthState: () => ({
+        isAuthenticated: true,
+        needsReauth: false,
+        uid: 'uid-server-ms',
+        sessionId: 'sess-srv-1',
+      }),
+    })
+    expect(msSync.isConnected.value).toBe(true)
+
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-fresh',
+          refresh_token: 'ms-rt-2',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: 'ms-inbox', displayName: 'Tasks', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-inbox/tasks?$expand=')) {
+        return Response.json({ value: msTasks })
+      }
+      return Response.json({}, { status: 404 })
+    }
+
+    const firstOutcome = await msSync.syncNewFromMicrosoft({
+      fetchImpl,
+      sleep: async () => {},
+    })
+    expect(firstOutcome).toBe('synced')
+    expect(pushedIds).toEqual([newTaskId])
+    expect(store.tasks.some(t => t.id === newTaskId && t.value.title === '微软新增待办' && t.value.importance === 'high')).toBe(true)
+    expect(msSync.connection.value.lastSyncSummary).toMatchObject({
+      newLists: 0,
+      newTasks: 1,
+      skippedDuplicates: 1,
+      filteredCompleted: 1,
+      cloudSynced: true,
+    })
+    expect(useToast().activeToast.value?.message).toBe('已从微软 To Do 同步 1 条新增待办')
+
+    // Second click with no new items returns zero-diff notice
+    msTasks = [...msTasks]
+    const secondOutcome = await msSync.syncNewFromMicrosoft({
+      fetchImpl,
+      sleep: async () => {},
+    })
+    expect(secondOutcome).toBe('synced')
+    expect(pushedIds).toEqual([newTaskId])
+    expect(useToast().activeToast.value?.message).toBe('微软 To Do 暂无新增待办')
+  })
+
+  it('prefers server-unified Microsoft sync when authenticated and enabled, and handles disconnect/preferences', async () => {
+    const storage = createMemoryStorage()
+    const syncedTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:srv-1')
+    let serverSynced = false
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'yunle-at-1',
+      },
+      fetchImpl: async () => {
+        return Response.json(
+          {
+            records: serverSynced
+              ? [
+                  {
+                    id: syncedTaskId,
+                    kind: 'task',
+                    version: 1,
+                    value: { title: '服务端同步任务', status: 'notStarted' },
+                    updatedAt: new Date().toISOString(),
+                    deletedAt: null,
+                  },
+                ]
+              : [],
+            cursor: serverSynced ? '1' : '0',
+            hasMore: false,
+          },
+          {
+            headers: { 'Yunle-Todo-Subject': 'uid-server-ms' },
+          },
+        )
+      },
+    })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({ status: 'authenticated', uid: 'uid-server-ms', sessionId: 'sess-srv-1' }),
+      isOnline: () => true,
+    })
+    await store.switchPartition('uid-server-ms')
+
+    let serverConnected = true
+    let serverIncludeCompleted = false
+    const serverFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/v1/integrations/microsoft-todo/status')) {
+        return Response.json({
+          enabled: true,
+          connected: serverConnected,
+          includeCompleted: serverIncludeCompleted,
+          connectedAt: serverConnected ? '2026-12-07T08:00:00.000Z' : null,
+          lastSyncedAt: null,
+          lastSyncSummary: null,
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/sync')) {
+        if (!serverConnected)
+          return Response.json({ error: 'microsoft_not_connected', message: '尚未连接' }, { status: 409 })
+        serverSynced = true
+        return Response.json({
+          syncedAt: '2026-12-07T08:10:00.000Z',
+          newLists: 0,
+          newTasks: 1,
+          skippedDuplicates: 0,
+          filteredCompleted: 0,
+          oversizedTasks: 0,
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/preferences') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body ?? '{}')) as { includeCompleted: boolean }
+        serverIncludeCompleted = body.includeCompleted
+        return Response.json({
+          enabled: true,
+          connected: serverConnected,
+          includeCompleted: serverIncludeCompleted,
+          connectedAt: '2026-12-07T08:00:00.000Z',
+          lastSyncedAt: '2026-12-07T08:10:00.000Z',
+          lastSyncSummary: null,
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo') && init?.method === 'DELETE') {
+        serverConnected = false
+        return Response.json({ ok: true })
+      }
+      return Response.json({}, { status: 404 })
+    }
+
+    const msSync = useMicrosoftSync({
+      getAccessToken: async () => 'yunle-at-1',
+      getAuthState: () => ({
+        isAuthenticated: true,
+        needsReauth: false,
+        uid: 'uid-server-ms',
+        sessionId: 'sess-srv-1',
+      }),
+    })
+    await msSync.refreshServerStatus({ force: true, fetchImpl: serverFetch })
+    expect(msSync.isServerUnified.value).toBe(true)
+    expect(msSync.isConnected.value).toBe(true)
+
+    const outcome = await msSync.syncNewFromMicrosoft({ fetchImpl: serverFetch })
+    expect(outcome).toBe('synced')
+    expect(store.tasks.some(t => t.id === syncedTaskId && t.value.title === '服务端同步任务')).toBe(true)
+    expect(useToast().activeToast.value?.message).toBe('已从微软 To Do 同步 1 条新增待办')
+
+    await msSync.setIncludeCompleted(true, serverFetch)
+    expect(msSync.connection.value.includeCompleted).toBe(true)
+
+    await msSync.disconnectMicrosoft(serverFetch)
+    expect(msSync.isConnected.value).toBe(false)
+
+    const afterDisconnect = await msSync.syncNewFromMicrosoft({ fetchImpl: serverFetch, allowRedirect: false })
+    expect(afterDisconnect).toBe('needs-dialog')
   })
 })

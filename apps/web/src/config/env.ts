@@ -323,7 +323,7 @@ export function getTodoConfig(): AuthConfig {
 }
 
 export const MICROSOFT_GRAPH_ORIGIN = 'https://graph.microsoft.com'
-export const MICROSOFT_TODO_SCOPES = 'https://graph.microsoft.com/Tasks.Read'
+export const MICROSOFT_TODO_SCOPES = 'https://graph.microsoft.com/Tasks.Read offline_access'
 export const DEFAULT_MS_TODO_CLIENT_ID = 'f0724970-3af8-4449-aea0-c6f982275072'
 export const DEFAULT_MS_TODO_TENANT = 'common'
 

@@ -4,6 +4,7 @@ import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { useAuth } from '@/features/auth'
+import { consumeMsFlashToast, useMicrosoftSync } from '@/features/microsoft-import'
 import { createReminderScheduler, getNotificationPermission } from '@/features/sync'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
@@ -29,6 +30,7 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
 
 const store = useTodoStore()
 const { uid, isAuthenticated, refreshProfile } = useAuth()
+const msSync = useMicrosoftSync()
 const { showToast, dismissToast } = useToast()
 
 const deploymentId = getDeploymentId(getTodoConfig())
@@ -100,11 +102,78 @@ const listPaneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
 void store.switchPartition(uid.value)
 
 let stopExternalGroupSync: (() => void) | null = null
+function flushMicrosoftFlashToast(targetUid: string) {
+  const flash = consumeMsFlashToast(targetUid)
+  if (flash) {
+    showToast({
+      message: flash.message,
+      tone: flash.tone,
+    })
+  }
+}
+
+function handleServerMicrosoftCallbackQuery() {
+  if (typeof window === 'undefined')
+    return
+  const params = new URLSearchParams(window.location.search)
+  const msSyncResult = params.get('ms_sync')
+  if (!msSyncResult)
+    return
+
+  const tasksCount = Number.parseInt(params.get('ms_tasks') || '0', 10) || 0
+  const listsCount = Number.parseInt(params.get('ms_lists') || '0', 10) || 0
+  for (const key of ['ms_sync', 'ms_tasks', 'ms_lists'])
+    params.delete(key)
+  const cleanQuery = params.toString()
+  window.history.replaceState({}, '', cleanQuery
+    ? `${window.location.pathname}?${cleanQuery}`
+    : window.location.pathname)
+
+  if (msSyncResult === 'ok') {
+    void (async () => {
+      const wasSyncing = store.syncing
+      const outcome = await store.syncNow()
+      if (wasSyncing && outcome === 'synced')
+        await store.syncNow()
+    })()
+    void msSync.refreshServerStatus({ force: true })
+    if (tasksCount === 0 && listsCount === 0) {
+      showToast({ message: '已连接微软 To Do，暂无新增待办', tone: 'default' })
+    }
+    else {
+      showToast({
+        message: `已连接微软 To Do，并同步 ${tasksCount} 条新增待办${listsCount > 0
+          ? `（含 ${listsCount} 个新清单）`
+          : ''}`,
+        tone: 'success',
+      })
+    }
+  }
+  else if (msSyncResult === 'connected') {
+    void msSync.refreshServerStatus({ force: true })
+    showToast({ message: '已绑定微软 To Do 账号', tone: 'success' })
+  }
+  else if (msSyncResult === 'sync_error') {
+    void msSync.refreshServerStatus({ force: true })
+    showToast({ message: '已绑定微软账号，但首次同步失败，请稍后点击「同步微软」重试', tone: 'warning' })
+  }
+  else if (msSyncResult === 'cancelled') {
+    showToast({ message: '已取消微软账号绑定', tone: 'default' })
+  }
+  else {
+    showToast({ message: '未能完成微软账号绑定，请稍后重试', tone: 'warning' })
+  }
+}
+
 onMounted(() => {
   stopExternalGroupSync = store.subscribeExternalGroupChanges()
   reminderScheduler.reconcile(store.tasks)
-  if (isAuthenticated.value)
+  flushMicrosoftFlashToast(store.activeUid)
+  handleServerMicrosoftCallbackQuery()
+  if (isAuthenticated.value) {
     void refreshProfile()
+    void msSync.refreshServerStatus()
+  }
 })
 onBeforeUnmount(() => {
   stopExternalGroupSync?.()
@@ -117,8 +186,13 @@ watch(() => store.tasks, (nextTasks) => {
 })
 
 watch(isAuthenticated, (authed) => {
-  if (authed)
+  if (authed) {
     void refreshProfile()
+    void msSync.refreshServerStatus({ force: true })
+  }
+  else {
+    void msSync.refreshServerStatus()
+  }
 })
 
 watch(uid, async (nextUid, prevUid) => {
@@ -126,6 +200,7 @@ watch(uid, async (nextUid, prevUid) => {
     lastSelectedTask.value = null
     dismissToast()
     await store.switchPartition(nextUid)
+    flushMicrosoftFlashToast(store.activeUid)
   }
 })
 
@@ -352,6 +427,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       ref="listPaneRef"
       :keyboard-task-id="keyboardTaskId"
       @open-sidebar="mobileSidebarOpen = true"
+      @open-microsoft-import="microsoftImportOpen = true"
     />
 
     <MobileTabBar @open-lists="mobileSidebarOpen = true" />

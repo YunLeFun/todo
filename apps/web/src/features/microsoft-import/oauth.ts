@@ -1,10 +1,17 @@
-import type { MsImportPendingFlow, MsTokenResponse } from './types'
+import type { MsImportFlowMode, MsImportPendingFlow, MsTokenResponse } from './types'
 import type { MicrosoftImportConfig } from '@/config/env'
 import { computeCodeChallenge, generateRandomToken } from '@/features/auth/pkce'
 
 export const MS_IMPORT_CALLBACK_PATH = '/import/microsoft/callback'
 const MS_PENDING_FLOW_KEY = 'yunlefun.todo.ms-import.pending.v1'
 const FLOW_TTL_MS = 10 * 60 * 1000
+const REAUTH_ERROR_CODES = new Set([
+  'invalid_grant',
+  'interaction_required',
+  'consent_required',
+  'login_required',
+  'expired_token',
+])
 
 export class MicrosoftAuthError extends Error {
   readonly status: number
@@ -22,12 +29,32 @@ export interface MsAuthorizeUrlParams {
   redirectUri: string
   state: string
   codeChallenge: string
+  prompt?: 'select_account' | 'none' | 'consent' | null
 }
 
 export interface MsCodeExchangeParams {
   code: string
   redirectUri: string
   codeVerifier: string
+}
+
+export interface StartMicrosoftAuthOptions {
+  mode?: MsImportFlowMode
+  includeCompleted?: boolean
+  prompt?: 'select_account' | 'none' | 'consent' | null
+}
+
+/**
+ * Determine whether an OAuth or Graph error requires interactive Microsoft re-authentication.
+ */
+export function isMicrosoftReauthError(error: unknown): boolean {
+  if (error instanceof MicrosoftAuthError) {
+    return (error.status === 400 || error.status === 401) && REAUTH_ERROR_CODES.has(error.code)
+  }
+  if (error instanceof Error && error.name === 'MicrosoftGraphError') {
+    return (error as { status?: unknown }).status === 401
+  }
+  return false
 }
 
 /**
@@ -46,8 +73,9 @@ export function buildMicrosoftAuthorizeUrl(
     state: params.state,
     code_challenge: params.codeChallenge,
     code_challenge_method: 'S256',
-    prompt: 'select_account',
   })
+  if (params.prompt !== null)
+    query.set('prompt', params.prompt ?? 'select_account')
   return `${config.authority}/oauth2/v2.0/authorize?${query.toString()}`
 }
 
@@ -92,7 +120,19 @@ export function consumePendingMsImportFlow(
     if (parsed.state !== expectedState)
       return null
     storage.removeItem(MS_PENDING_FLOW_KEY)
-    return parsed as MsImportPendingFlow
+    return {
+      state: parsed.state,
+      codeVerifier: parsed.codeVerifier,
+      redirectUri: parsed.redirectUri,
+      targetUid: parsed.targetUid,
+      createdAt: parsed.createdAt,
+      ...(parsed.mode === 'preview' || parsed.mode === 'quick-sync'
+        ? { mode: parsed.mode }
+        : {}),
+      ...(typeof parsed.includeCompleted === 'boolean'
+        ? { includeCompleted: parsed.includeCompleted }
+        : {}),
+    }
   }
   catch {
     storage.removeItem(MS_PENDING_FLOW_KEY)
@@ -106,6 +146,7 @@ export function consumePendingMsImportFlow(
 export async function startMicrosoftImportAuth(
   config: MicrosoftImportConfig,
   targetUid: string,
+  options: StartMicrosoftAuthOptions = {},
 ): Promise<void> {
   if (!config.clientId) {
     throw new MicrosoftAuthError(
@@ -126,24 +167,26 @@ export async function startMicrosoftImportAuth(
     redirectUri,
     targetUid,
     createdAt: Date.now(),
+    mode: options.mode ?? 'preview',
+    ...(options.includeCompleted !== undefined
+      ? { includeCompleted: options.includeCompleted }
+      : {}),
   })
 
   const authorizeUrl = buildMicrosoftAuthorizeUrl(config, {
     redirectUri,
     state,
     codeChallenge,
+    prompt: options.prompt,
   })
   window.location.assign(authorizeUrl)
 }
 
-/**
- * Exchange an authorization code + PKCE verifier at Microsoft Entra ID's SPA token endpoint.
- * Never sends a client_secret (public SPA client) and does not persist the returned token.
- */
-export async function exchangeMicrosoftCode(
+async function postMicrosoftTokenEndpoint(
   config: MicrosoftImportConfig,
-  params: MsCodeExchangeParams,
-  fetchImpl: typeof fetch = fetch,
+  formParams: Record<string, string>,
+  fetchImpl: typeof fetch,
+  fallbackMessage: string,
 ): Promise<MsTokenResponse> {
   const response = await fetchImpl(`${config.authority}/oauth2/v2.0/token`, {
     method: 'POST',
@@ -151,19 +194,12 @@ export async function exchangeMicrosoftCode(
     headers: {
       'Content-Type': 'application/x-www-form-urlencoded',
     },
-    body: new URLSearchParams({
-      client_id: config.clientId,
-      grant_type: 'authorization_code',
-      code: params.code,
-      redirect_uri: params.redirectUri,
-      code_verifier: params.codeVerifier,
-      scope: config.scopes,
-    }).toString(),
+    body: new URLSearchParams(formParams).toString(),
   })
 
   if (!response.ok) {
     let code = 'ms_token_exchange_failed'
-    let message = `微软授权令牌换取失败 (HTTP ${response.status})`
+    let message = `${fallbackMessage} (HTTP ${response.status})`
     try {
       const body = (await response.json()) as { error?: string, error_description?: string }
       if (typeof body.error === 'string' && body.error)
@@ -183,4 +219,49 @@ export async function exchangeMicrosoftCode(
   }
 
   return data as MsTokenResponse
+}
+
+/**
+ * Exchange an authorization code + PKCE verifier at Microsoft Entra ID's SPA token endpoint.
+ * Never sends a client_secret (public SPA client).
+ */
+export async function exchangeMicrosoftCode(
+  config: MicrosoftImportConfig,
+  params: MsCodeExchangeParams,
+  fetchImpl: typeof fetch = fetch,
+): Promise<MsTokenResponse> {
+  return postMicrosoftTokenEndpoint(
+    config,
+    {
+      client_id: config.clientId,
+      grant_type: 'authorization_code',
+      code: params.code,
+      redirect_uri: params.redirectUri,
+      code_verifier: params.codeVerifier,
+      scope: config.scopes,
+    },
+    fetchImpl,
+    '微软授权令牌换取失败',
+  )
+}
+
+/**
+ * Refresh a short-lived Microsoft Graph access token using a stored SPA refresh token.
+ */
+export async function refreshMicrosoftAccessToken(
+  config: MicrosoftImportConfig,
+  refreshToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<MsTokenResponse> {
+  return postMicrosoftTokenEndpoint(
+    config,
+    {
+      client_id: config.clientId,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+      scope: config.scopes,
+    },
+    fetchImpl,
+    '微软授权令牌刷新失败',
+  )
 }

@@ -1,6 +1,11 @@
 import type { PoolConfig } from 'pg'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
-import type { TodoStore } from '../todo/store.js'
+import type {
+  MicrosoftIntegrationStore,
+  StoredMicrosoftConnection,
+  StoredMicrosoftOAuthState,
+  TodoStore,
+} from '../todo/store.js'
 import type {
   MutationApplyResult,
   SyncPage,
@@ -9,9 +14,11 @@ import type {
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from '../todo/types.js'
+import type { RawMicrosoftConnectionRow, RawMicrosoftOAuthStateRow } from './sql-common.js'
 import { Pool } from 'pg'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import { mapMicrosoftConnectionRow, mapMicrosoftOAuthStateRow } from './sql-common.js'
 
 export interface PgQueryResult<T = Record<string, unknown>> {
   rows: T[]
@@ -161,7 +168,7 @@ const ISSUER_BINDING_RECORD_ID = '00000000-0000-0000-0000-000000000001'
  */
 export function createPostgresTodoStore(
   options: CreatePostgresTodoStoreOptions,
-): TodoStore & IntegrationStore & { close: () => Promise<void> } {
+): TodoStore & IntegrationStore & MicrosoftIntegrationStore & { close: () => Promise<void> } {
   const pool: PgPoolLike | undefined = options.pool ?? (
     options.connectionString
       ? new Pool(buildPgPoolConfig(options.connectionString, options.sslCa))
@@ -479,6 +486,164 @@ export function createPostgresTodoStore(
     async close(): Promise<void> {
       if (pool)
         await pool.end()
+    },
+
+    async getMicrosoftConnection(uid: string): Promise<StoredMicrosoftConnection | null> {
+      if (!pool)
+        throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
+
+      const client = await pool.connect()
+      try {
+        await client.query('begin')
+        await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [uid])
+        const res = await client.query<RawMicrosoftConnectionRow>(
+          `select owner_uid as uid,
+                  encrypted_refresh_token,
+                  include_completed,
+                  list_id_mapping as list_id_mapping_json,
+                  connected_at,
+                  last_synced_at,
+                  last_sync_summary as last_sync_summary_json,
+                  updated_at
+           from todo_sync.microsoft_connections
+           where owner_uid = $1`,
+          [uid],
+        )
+        await client.query('commit')
+        client.release()
+        const row = res.rows[0]
+        return row
+          ? mapMicrosoftConnectionRow(row)
+          : null
+      }
+      catch (error) {
+        await client.query('rollback').catch(() => undefined)
+        client.release(true)
+        throw error
+      }
+    },
+
+    async upsertMicrosoftConnection(conn: StoredMicrosoftConnection): Promise<void> {
+      if (!pool)
+        throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
+
+      const client = await pool.connect()
+      try {
+        await client.query('begin')
+        await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [conn.uid])
+        await client.query(
+          `insert into todo_sync.microsoft_connections (
+             owner_uid, encrypted_refresh_token, include_completed, list_id_mapping, connected_at, last_synced_at, last_sync_summary, updated_at
+           ) values ($1, $2, $3, $4::jsonb, $5::timestamptz, $6::timestamptz, $7::jsonb, $8::timestamptz)
+           on conflict (owner_uid) do update set
+             encrypted_refresh_token = excluded.encrypted_refresh_token,
+             include_completed = excluded.include_completed,
+             list_id_mapping = excluded.list_id_mapping,
+             connected_at = excluded.connected_at,
+             last_synced_at = excluded.last_synced_at,
+             last_sync_summary = excluded.last_sync_summary,
+             updated_at = excluded.updated_at`,
+          [
+            conn.uid,
+            conn.encryptedRefreshToken,
+            conn.includeCompleted,
+            JSON.stringify(conn.listIdMapping),
+            conn.connectedAt,
+            conn.lastSyncedAt,
+            conn.lastSyncSummary
+              ? JSON.stringify(conn.lastSyncSummary)
+              : null,
+            conn.updatedAt,
+          ],
+        )
+        await client.query('commit')
+        client.release()
+      }
+      catch (error) {
+        await client.query('rollback').catch(() => undefined)
+        client.release(true)
+        throw error
+      }
+    },
+
+    async deleteMicrosoftConnection(uid: string): Promise<void> {
+      if (!pool)
+        throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
+
+      const client = await pool.connect()
+      try {
+        await client.query('begin')
+        await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [uid])
+        await client.query(`delete from todo_sync.microsoft_connections where owner_uid = $1`, [uid])
+        await client.query('commit')
+        client.release()
+      }
+      catch (error) {
+        await client.query('rollback').catch(() => undefined)
+        client.release(true)
+        throw error
+      }
+    },
+
+    async saveMicrosoftOAuthState(state: StoredMicrosoftOAuthState): Promise<void> {
+      if (!pool)
+        throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
+
+      const client = await pool.connect()
+      try {
+        await client.query('begin')
+        await client.query(`delete from todo_sync.microsoft_oauth_states where expires_at <= $1`, [state.createdAt])
+        await client.query(
+          `insert into todo_sync.microsoft_oauth_states (
+             state_hash, owner_uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at
+           ) values ($1, $2, $3, $4, $5, $6, $7, $8)`,
+          [
+            state.stateHash,
+            state.uid,
+            state.codeVerifier,
+            state.returnTo,
+            state.includeCompleted,
+            state.autoSync,
+            state.expiresAt,
+            state.createdAt,
+          ],
+        )
+        await client.query('commit')
+        client.release()
+      }
+      catch (error) {
+        await client.query('rollback').catch(() => undefined)
+        client.release(true)
+        throw error
+      }
+    },
+
+    async consumeMicrosoftOAuthState(stateHash: string, nowMs: number): Promise<StoredMicrosoftOAuthState | null> {
+      if (!pool)
+        throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
+
+      const client = await pool.connect()
+      try {
+        await client.query('begin')
+        await client.query(`delete from todo_sync.microsoft_oauth_states where expires_at <= $1`, [nowMs])
+        const res = await client.query<RawMicrosoftOAuthStateRow>(
+          `delete from todo_sync.microsoft_oauth_states
+           where state_hash = $1 and expires_at > $2
+           returning state_hash, owner_uid as uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at`,
+          [stateHash, nowMs],
+        )
+        await client.query('commit')
+        client.release()
+        const row = res.rows[0]
+        return row
+          ? mapMicrosoftOAuthStateRow(row)
+          : null
+      }
+      catch (error) {
+        await client.query('rollback').catch(() => undefined)
+        client.release(true)
+        throw error
+      }
     },
   }
 

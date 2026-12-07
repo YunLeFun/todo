@@ -5,8 +5,9 @@ import type { TodoStatus } from '@/features/sync'
 import { refDebounced, useOnline, useScroll } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
+import { useMicrosoftSync } from '@/features/microsoft-import'
 import { isReminderActive, parseReminderDate } from '@/features/sync'
-import { formatHeaderDate } from './date-utils'
+import { formatHeaderDate, formatRelativeTimestamp } from './date-utils'
 import { parseListTitle } from './list-title'
 import QuickAddBar from './QuickAddBar.vue'
 import { useTodoStore } from './store'
@@ -20,6 +21,7 @@ withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   openSidebar: []
+  openMicrosoftImport: []
 }>()
 
 const MyDaySuggestionsDialog = defineAsyncComponent(() => import('./MyDaySuggestionsDialog.vue'))
@@ -31,9 +33,28 @@ interface Props {
 const COMPLETE_LINGER_MS = 650
 
 const store = useTodoStore()
-const { sessionId, needsReauth, startLogin } = useAuth()
+const { uid, sessionId, needsReauth, startLogin } = useAuth()
+const msSync = useMicrosoftSync()
 const { showToast, dismissToast } = useToast()
 const isOnline = useOnline()
+
+const msSyncButtonTitle = computed(() => {
+  if (msSync.syncing.value)
+    return msSync.progressText.value || '正在同步微软 To Do 新增待办…'
+  if (msSync.isConnected.value) {
+    const ts = msSync.connection.value.lastSyncedAt
+    return ts
+      ? `一键同步微软 To Do 新增待办（上次：${formatRelativeTimestamp(ts, store.nowMs).label}）`
+      : '一键同步微软 To Do 新增待办'
+  }
+  return '连接并同步微软 To Do 新增待办'
+})
+
+async function handleMicrosoftQuickSync() {
+  const outcome = await msSync.syncNewFromMicrosoft({ allowRedirect: false })
+  if (outcome === 'needs-dialog')
+    emit('openMicrosoftImport')
+}
 
 const scrollContainerRef = ref<HTMLElement | null>(null)
 const { arrivedState } = useScroll(scrollContainerRef)
@@ -531,6 +552,26 @@ defineExpose({
           >
             <span class="i-lucide-arrow-up-down size-3.5" />
             <span class="hidden sm:inline">{{ sortLabels[store.sortMode] }}</span>
+          </button>
+
+          <button
+            v-if="msSync.isConfigured.value"
+            type="button"
+            data-testid="ms-quick-sync-button"
+            :title="msSyncButtonTitle"
+            :aria-label="msSyncButtonTitle"
+            :disabled="msSync.syncing.value || !isOnline || (needsReauth && Boolean(uid))"
+            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center relative sm:px-2.5 disabled:opacity-45 sm:w-auto disabled:cursor-not-allowed"
+            :class="msSync.isConnected.value
+              ? 'text-brand [@media(hover:hover)]:hover:bg-brand-soft'
+              : 'text-fg-muted [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5'"
+            @click="handleMicrosoftQuickSync"
+          >
+            <span
+              class="size-3.5"
+              :class="msSync.syncing.value ? 'i-lucide-loader-2 animate-spin' : 'i-lucide-cloud-download'"
+            />
+            <span class="hidden sm:inline">{{ msSync.syncing.value ? '同步微软中…' : '同步微软' }}</span>
           </button>
 
           <button

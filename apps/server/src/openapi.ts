@@ -86,7 +86,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       { name: 'Sync', description: '增量同步与备份导出' },
       { name: 'Mutations', description: '版本乐观锁与幂等写入' },
       { name: 'Import', description: '批量迁移导入（预览与原子写入）' },
-      { name: 'Integrations', description: '外部设备与服务集成（如 Dot. 墨水屏）' },
+      { name: 'Integrations', description: '外部设备推送（如 Dot. 墨水屏）与第三方待办集成（Microsoft To Do）' },
     ],
     paths: {
       '/health': {
@@ -588,6 +588,220 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/v1/integrations/microsoft-todo/status': {
+        get: {
+          tags: ['Integrations'],
+          summary: '查询当前账号的微软 To Do 集成状态',
+          operationId: 'getMicrosoftTodoStatus',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read'],
+            },
+          ],
+          responses: {
+            200: {
+              description: '当前服务端微软集成启用状态、绑定状态与最近同步摘要',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/MicrosoftTodoStatus' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/integrations/microsoft-todo/connect': {
+        post: {
+          tags: ['Integrations'],
+          summary: '发起微软 To Do OAuth2 只读授权绑定',
+          operationId: 'connectMicrosoftTodo',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/MicrosoftTodoConnectRequest' },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '返回可打开的微软登录授权 URL',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/MicrosoftTodoConnectResponse' },
+                },
+              },
+            },
+            400: {
+              description: '请求参数或 returnTo 地址无效',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            501: {
+              description: '服务端未开启微软 To Do 同步集成',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/integrations/microsoft-todo/sync': {
+        post: {
+          tags: ['Integrations'],
+          summary: '一键将微软 To Do 新增待办增量同步至当前云乐坊账号',
+          operationId: 'syncMicrosoftTodo',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  properties: {
+                    includeCompleted: { type: 'boolean' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '增量同步结果摘要',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/MicrosoftTodoSyncSummary' },
+                },
+              },
+            },
+            409: {
+              description: '尚未绑定或微软授权已过期（`microsoft_not_connected` / `microsoft_reauth_required`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            501: {
+              description: '服务端未开启微软 To Do 同步集成',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/integrations/microsoft-todo/preferences': {
+        patch: {
+          tags: ['Integrations'],
+          summary: '更新微软 To Do 同步偏好设置',
+          operationId: 'updateMicrosoftTodoPreferences',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['includeCompleted'],
+                  properties: {
+                    includeCompleted: { type: 'boolean' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '更新后的集成状态',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/MicrosoftTodoStatus' },
+                },
+              },
+            },
+            501: {
+              description: '服务端未开启微软 To Do 同步集成',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/integrations/microsoft-todo': {
+        delete: {
+          tags: ['Integrations'],
+          summary: '断开当前账号的微软 To Do 连接并销毁已存储令牌',
+          operationId: 'disconnectMicrosoftTodo',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          responses: {
+            200: {
+              description: '已断开连接',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['ok'],
+                    properties: {
+                      ok: { type: 'boolean', const: true },
+                    },
+                  },
+                },
+              },
+            },
+            501: {
+              description: '服务端未开启微软 To Do 同步集成',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
     },
     components: {
       securitySchemes: {
@@ -1078,6 +1292,68 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             retryAfterSeconds: { type: 'integer' },
             pushedAt: { type: 'string', format: 'date-time' },
             preview: { $ref: '#/components/schemas/IntegrationCardPreview' },
+          },
+        },
+        MicrosoftTodoSyncSummary: {
+          type: 'object',
+          required: [
+            'syncedAt',
+            'newLists',
+            'newTasks',
+            'skippedDuplicates',
+            'filteredCompleted',
+            'oversizedTasks',
+          ],
+          properties: {
+            syncedAt: { type: 'string', format: 'date-time' },
+            newLists: { type: 'integer', minimum: 0 },
+            newTasks: { type: 'integer', minimum: 0 },
+            skippedDuplicates: { type: 'integer', minimum: 0 },
+            filteredCompleted: { type: 'integer', minimum: 0 },
+            oversizedTasks: { type: 'integer', minimum: 0 },
+          },
+        },
+        MicrosoftTodoStatus: {
+          type: 'object',
+          required: ['enabled', 'connected', 'includeCompleted'],
+          properties: {
+            enabled: { type: 'boolean' },
+            connected: { type: 'boolean' },
+            includeCompleted: { type: 'boolean' },
+            connectedAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+            },
+            lastSyncedAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+            },
+            lastSyncSummary: {
+              oneOf: [
+                { $ref: '#/components/schemas/MicrosoftTodoSyncSummary' },
+                { type: 'null' },
+              ],
+            },
+          },
+        },
+        MicrosoftTodoConnectRequest: {
+          type: 'object',
+          properties: {
+            returnTo: { type: 'string', format: 'uri' },
+            includeCompleted: { type: 'boolean' },
+            autoSync: { type: 'boolean' },
+            switchAccount: { type: 'boolean' },
+          },
+        },
+        MicrosoftTodoConnectResponse: {
+          type: 'object',
+          required: ['authorizeUrl'],
+          properties: {
+            authorizeUrl: { type: 'string', format: 'uri' },
           },
         },
       },

@@ -148,9 +148,9 @@ export async function deriveAesGcmKey(masterSecret: string): Promise<CryptoKey> 
 }
 
 /**
- * Encrypt a plaintext integration credential using Web Crypto AES-256-GCM.
+ * Encrypt a plaintext integration credential using Web Crypto AES-256-GCM (optionally bound to `aad`).
  */
-export async function encryptSecret(plaintext: string, masterSecret: string): Promise<string> {
+export async function encryptSecret(plaintext: string, masterSecret: string, aad?: string): Promise<string> {
   const key = await deriveAesGcmKey(masterSecret)
   const iv = new Uint8Array(12)
   crypto.getRandomValues(iv)
@@ -158,7 +158,13 @@ export async function encryptSecret(plaintext: string, masterSecret: string): Pr
   const plaintextCopy = new Uint8Array(encoded.byteLength)
   plaintextCopy.set(encoded)
   const encrypted = await crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
+    aad
+      ? {
+          name: 'AES-GCM',
+          iv,
+          additionalData: textEncoder.encode(aad),
+        }
+      : { name: 'AES-GCM', iv },
     key,
     plaintextCopy,
   )
@@ -166,9 +172,9 @@ export async function encryptSecret(plaintext: string, masterSecret: string): Pr
 }
 
 /**
- * Decrypt a versioned `v1$<iv>$<ciphertext>` integration credential; returns null if invalid or tampered.
+ * Decrypt a versioned `v1$<iv>$<ciphertext>` integration credential (optionally verified against `aad`).
  */
-export async function decryptSecret(encoded: string, masterSecret: string): Promise<string | null> {
+export async function decryptSecret(encoded: string, masterSecret: string, aad?: string): Promise<string | null> {
   const trimmedKey = masterSecret.trim()
   if (!trimmedKey || !encoded)
     return null
@@ -177,7 +183,7 @@ export async function decryptSecret(encoded: string, masterSecret: string): Prom
     return null
   const iv = fromBase64Url(parts[1])
   const ciphertext = fromBase64Url(parts[2])
-  if (!iv || !ciphertext || iv.length !== 12 || ciphertext.length === 0)
+  if (!iv || !ciphertext || iv.length !== 12 || ciphertext.length < 16)
     return null
   try {
     const key = await deriveAesGcmKey(trimmedKey)
@@ -186,7 +192,13 @@ export async function decryptSecret(encoded: string, masterSecret: string): Prom
     const ctCopy = new Uint8Array(ciphertext.byteLength)
     ctCopy.set(ciphertext)
     const decrypted = await crypto.subtle.decrypt(
-      { name: 'AES-GCM', iv: ivCopy },
+      aad
+        ? {
+            name: 'AES-GCM',
+            iv: ivCopy,
+            additionalData: textEncoder.encode(aad),
+          }
+        : { name: 'AES-GCM', iv: ivCopy },
       key,
       ctCopy,
     )
