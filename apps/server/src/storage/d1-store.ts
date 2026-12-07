@@ -1,3 +1,4 @@
+import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type {
   AuthSessionRecord,
   AuthStore,
@@ -17,6 +18,7 @@ import type {
   ValidatedMutationInput,
 } from '../todo/types.js'
 import type { RawMutationRow, RawTodoRecordRow, RawUserRow } from './sql-common.js'
+import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import { canonicalJsonStringify } from '../todo/validation.js'
 import { mapTodoRow, mapUserRow } from './sql-common.js'
@@ -53,9 +55,9 @@ const REFRESH_RETENTION_MS = 7 * 24 * 3600 * 1000
 const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000
 
 /**
- * Create a Cloudflare D1-backed implementation of both TodoStore and AuthStore using atomic `db.batch()` statements.
+ * Create a Cloudflare D1-backed implementation of TodoStore, AuthStore, and IntegrationStore using atomic `db.batch()` statements.
  */
-export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore {
+export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore & IntegrationStore {
   return {
     dialect: 'd1',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
@@ -1304,5 +1306,150 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         .run()
       return true
     },
+
+    async listUserIntegrations(uid: string): Promise<StoredIntegration[]> {
+      return withD1IntegrationGuard(async () => {
+        const { results } = await db
+          .prepare(
+            `SELECT uid, provider, enabled, config_json, secret_ciphertext, last_pushed_at, last_error, updated_at
+             FROM user_integrations
+             WHERE uid = ?
+             ORDER BY provider ASC`,
+          )
+          .bind(uid)
+          .all<RawD1IntegrationRow>()
+        return results.map(mapD1IntegrationRow)
+      })
+    },
+
+    async getUserIntegration(uid: string, provider: string): Promise<StoredIntegration | null> {
+      return withD1IntegrationGuard(async () => {
+        const row = await db
+          .prepare(
+            `SELECT uid, provider, enabled, config_json, secret_ciphertext, last_pushed_at, last_error, updated_at
+             FROM user_integrations
+             WHERE uid = ? AND provider = ?`,
+          )
+          .bind(uid, provider)
+          .first<RawD1IntegrationRow>()
+        return row
+          ? mapD1IntegrationRow(row)
+          : null
+      })
+    },
+
+    async upsertUserIntegration(record: StoredIntegration): Promise<void> {
+      return withD1IntegrationGuard(async () => {
+        await db
+          .prepare(
+            `INSERT INTO user_integrations (
+               uid, provider, enabled, config_json, secret_ciphertext, last_pushed_at, last_error, updated_at
+             )
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT (uid, provider) DO UPDATE SET
+               enabled = excluded.enabled,
+               config_json = excluded.config_json,
+               secret_ciphertext = excluded.secret_ciphertext,
+               last_pushed_at = excluded.last_pushed_at,
+               last_error = excluded.last_error,
+               updated_at = excluded.updated_at`,
+          )
+          .bind(
+            record.uid,
+            record.provider,
+            record.enabled ? 1 : 0,
+            record.configJson,
+            record.secretCiphertext,
+            record.lastPushedAt,
+            record.lastError,
+            record.updatedAt,
+          )
+          .run()
+      })
+    },
+
+    async deleteUserIntegration(uid: string, provider: string): Promise<void> {
+      return withD1IntegrationGuard(async () => {
+        await db
+          .prepare(`DELETE FROM user_integrations WHERE uid = ? AND provider = ?`)
+          .bind(uid, provider)
+          .run()
+      })
+    },
+
+    async updateIntegrationPushStatus(
+      uid: string,
+      provider: string,
+      status: { lastPushedAt?: string | null, lastError: string | null, updatedAt: string },
+    ): Promise<void> {
+      return withD1IntegrationGuard(async () => {
+        if (status.lastPushedAt === undefined) {
+          await db
+            .prepare(
+              `UPDATE user_integrations
+               SET last_error = ?, updated_at = ?
+               WHERE uid = ? AND provider = ?`,
+            )
+            .bind(status.lastError, status.updatedAt, uid, provider)
+            .run()
+        }
+        else {
+          await db
+            .prepare(
+              `UPDATE user_integrations
+               SET last_pushed_at = ?, last_error = ?, updated_at = ?
+               WHERE uid = ? AND provider = ?`,
+            )
+            .bind(status.lastPushedAt, status.lastError, status.updatedAt, uid, provider)
+            .run()
+        }
+      })
+    },
+  }
+}
+
+interface RawD1IntegrationRow {
+  uid: string
+  provider: string
+  enabled: number
+  config_json: string
+  secret_ciphertext: string | null
+  last_pushed_at: string | null
+  last_error: string | null
+  updated_at: string
+}
+
+function mapD1IntegrationRow(row: RawD1IntegrationRow): StoredIntegration {
+  return {
+    uid: row.uid,
+    provider: row.provider,
+    enabled: Boolean(row.enabled),
+    configJson: row.config_json,
+    secretCiphertext: row.secret_ciphertext,
+    lastPushedAt: row.last_pushed_at,
+    lastError: row.last_error,
+    updatedAt: row.updated_at,
+  }
+}
+
+async function withD1IntegrationGuard<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn()
+  }
+  catch (error) {
+    if (
+      error instanceof ExportSnapshotConflictError
+      || error instanceof StoreBadRequestError
+      || error instanceof StoreUnavailableError
+      || error instanceof IntegrationStorageNotReadyError
+    ) {
+      throw error
+    }
+    const msg = error instanceof Error
+      ? error.message
+      : String(error)
+    if (/no such table(?::\s*user_integrations)?/i.test(msg))
+      throw new IntegrationStorageNotReadyError()
+    throw new StoreUnavailableError('Cloudflare D1 存储服务暂不可用')
   }
 }

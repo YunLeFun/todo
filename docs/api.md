@@ -45,8 +45,8 @@ pnpm docs:openapi
    - `resource`：固定填写目标同步服务域名（官方生产为 `https://todo-api.yunle.fun`）。
    - `scope`：`openid profile offline_access todos:read todos:write`（只读客户端可省略 `todos:write`，不展示头像/昵称可省略 `profile`）。
 2. **令牌结构与校验**：访问令牌为短效 JWT（官方生产 `at+jwt` 为 `300` 秒有效期，自建模式默认 `900` 秒，客户端统一以响应 `expires_in` 为准），服务端校验 `iss`、`aud`（含 `resource`）、`azp === client_id` 与所需 Scope：
-   - `todos:read`：`GET /v1/todos/sync`、`GET /v1/todos/export`
-   - `todos:write`：`POST /v1/todos/mutations`、`POST /v1/todos/import/preview`、`POST /v1/todos/import/apply`
+   - `todos:read`：`GET /v1/todos/sync`、`GET /v1/todos/export`、`GET /v1/integrations`
+   - `todos:write`：`POST /v1/todos/mutations`、`POST /v1/todos/import/preview`、`POST /v1/todos/import/apply`、`PUT /v1/integrations/{provider}`、`DELETE /v1/integrations/{provider}`、`POST /v1/integrations/{provider}/push`
 3. **权威主体确认与多端数据隔离**：
    - 登录后先调用一次 `GET /v1/todos/sync?cursor=0&limit=1`，读取响应头 **`Yunle-Todo-Subject`**，以服务端验签确认后的 UID 作为本地存储分区键与离线队列归属键。
 4. **用户信息（昵称 / 头像）**：
@@ -92,20 +92,29 @@ pnpm docs:openapi
   - 按条返回 `{ items: [{ id, status }] }`，状态为 `ready`、`created`、`existing`、`conflict`、`deleted` 或 `missing_list`。
 - **`GET /v1/todos/export`**：导出 `{ format: "yunlefun/todo-backup", version: 1, exportedAt, records }` 全量存活快照；`200` 响应附带 `Content-Disposition` 附件头，遭遇并发读写快照冲突时返回 `503 export_conflict` 与 `Retry-After: 1`（上述响应头均已加入 CORS `Access-Control-Expose-Headers`）。
 
-### 4.4 错误码约定
+### 4.4 外部集成（Dot. 墨水屏 Text API）
+
+- **`GET /v1/integrations`**（需 `todos:read`）：列出已注册的外部集成渠道（当前内置 `dot_text_api`）及当前用户的脱敏配置、密钥掩码与最近推送状态，响应带 `Cache-Control: private, no-store`。
+- **`PUT /v1/integrations/{provider}`**（需 `todos:write`）：保存或更新指定渠道配置与第三方密钥（如 Dot. API Key）。密钥在服务端使用 Web Crypto **AES-256-GCM**（`INTEGRATION_ENCRYPTION_KEY`，`self-hosted` 模式可回退复用 `JWT_SECRET`）加密存储，接口响应永不返回明文；更新配置时若省略 `secret` 则保留已保存密钥。
+- **`DELETE /v1/integrations/{provider}`**（需 `todos:write`）：删除当前用户在该渠道的配置与加密凭据。
+- **`POST /v1/integrations/{provider}/push`**（需 `todos:write`）：立即触发一次推送或仅生成本地预览（传 `{ dryRun: true }` 时不下发第三方接口，也支持传入未保存的 `config` / `secret` 进行表单试推）。上游 HTTP 异常通过 `200` 响应中的 `{ ok: false, upstreamStatus, message }` 返回，便于前端精准提示。
+- **变更联动**：当 `POST /v1/todos/mutations` 或 `POST /v1/todos/import/apply`（有新建记录）成功提交后，服务端会异步防抖/冷却触发已启用渠道推送；推送失败或尚未执行集成表迁移时仅静默降级，不影响核心待办同步主链路。
+
+### 4.5 错误码约定
 
 | HTTP 状态 | `error` 常见取值 | 客户端处理建议 |
 |---|---|---|
 | `401` | `unauthorized`、`invalid_token` | 刷新访问令牌后重试一次；若仍失败则重新登录 |
 | `403` | `forbidden`、`insufficient_scope`、`account_disabled` | 检查权限范围、准入白名单或账号状态；停止自动重发 |
+| `404` | `unknown_provider` | 指定的外部集成渠道未注册 |
 | `409` | `version_conflict`、`mutation_reused`、`list_not_found`、`list_not_empty` | `version_conflict` 附带服务端当前 `record`；合并后用新 `mutationId` 与最新版本提交 |
-| `400` / `413` | `invalid_*`、`payload_too_large` | 修正客户端载荷格式或拆分导入批次 |
-| 网络中断 / `503` | `auth_unavailable`、`status_unavailable`、`service_unavailable`、`export_conflict` | 保留本地离线队列与原 `mutationId`，退避后原样重放（若带 `Retry-After` 优先遵守） |
+| `400` / `413` | `invalid_*`、`missing_secret`、`payload_too_large` | 修正客户端载荷或集成配置字段格式，或拆分导入批次 |
+| 网络中断 / `503` | `auth_unavailable`、`status_unavailable`、`service_unavailable`、`export_conflict`、`integration_storage_not_ready`、`integration_encryption_unconfigured` | 核心同步保留离线队列与原 `mutationId`，退避后原样重放（若带 `Retry-After` 优先遵守）；集成类 `503` 提示服务端完成表迁移或配置 `INTEGRATION_ENCRYPTION_KEY` |
 
 ---
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序在业务库执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`）。
-- **SQLite / D1 Schema**：[apps/server/migrations/0001_init.sql](../apps/server/migrations/0001_init.sql)。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序在业务库执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`）。
+- **SQLite / D1 Schema**：[apps/server/migrations/0001_init.sql](../apps/server/migrations/0001_init.sql) 与 [apps/server/migrations/0002_integrations.sql](../apps/server/migrations/0002_integrations.sql)（Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。

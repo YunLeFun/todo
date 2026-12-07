@@ -1,5 +1,5 @@
 import type { AuthStore, TodoStore } from './todo/store.js'
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
 import process from 'node:process'
 import { DatabaseSync } from 'node:sqlite'
@@ -65,16 +65,21 @@ export interface NodeServerHandle {
 }
 
 function readDefaultMigrationSql(): string {
-  const candidates = [
-    fileURLToPath(new URL('../migrations/0001_init.sql', import.meta.url).href),
-    path.resolve(process.cwd(), 'apps/server/migrations/0001_init.sql'),
-    path.resolve(process.cwd(), 'migrations/0001_init.sql'),
+  const dirCandidates = [
+    fileURLToPath(new URL('../migrations', import.meta.url).href),
+    path.resolve(process.cwd(), 'apps/server/migrations'),
+    path.resolve(process.cwd(), 'migrations'),
   ]
-  for (const candidate of candidates) {
-    if (existsSync(candidate))
-      return readFileSync(candidate, 'utf8')
+  for (const dir of dirCandidates) {
+    if (!existsSync(dir) || !statSync(dir).isDirectory())
+      continue
+    const files = readdirSync(dir)
+      .filter(name => /^\d+_.*\.sql$/.test(name))
+      .sort()
+    if (files.length > 0)
+      return files.map(file => readFileSync(path.join(dir, file), 'utf8')).join('\n\n')
   }
-  throw new Error('Could not locate migrations/0001_init.sql')
+  throw new Error('Could not locate SQL migrations directory')
 }
 
 /**

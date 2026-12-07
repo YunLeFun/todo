@@ -86,6 +86,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       { name: 'Sync', description: '增量同步与备份导出' },
       { name: 'Mutations', description: '版本乐观锁与幂等写入' },
       { name: 'Import', description: '批量迁移导入（预览与原子写入）' },
+      { name: 'Integrations', description: '外部设备与服务集成（如 Dot. 墨水屏）' },
     ],
     paths: {
       '/health': {
@@ -406,6 +407,184 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
               },
             },
+          },
+        },
+      },
+      '/v1/integrations': {
+        get: {
+          tags: ['Integrations'],
+          summary: '列出当前账号可用的集成提供方与已保存配置',
+          operationId: 'listIntegrations',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read'],
+            },
+          ],
+          responses: {
+            200: {
+              description: '已配置集成列表（脱敏，不返回明文密钥）',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/IntegrationsListResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/integrations/{provider}': {
+        parameters: [
+          {
+            name: 'provider',
+            in: 'path',
+            required: true,
+            description: '集成提供方 ID（如 `dot_text_api`）',
+            schema: { type: 'string', example: 'dot_text_api' },
+          },
+        ],
+        put: {
+          tags: ['Integrations'],
+          summary: '创建或更新指定外部集成配置（密钥服务端加密存储）',
+          operationId: 'upsertIntegration',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/UpsertIntegrationRequest' },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '保存成功，返回脱敏后的集成配置',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/UpsertIntegrationResponse' },
+                },
+              },
+            },
+            400: {
+              description: '配置字段或密钥格式不合法',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            404: {
+              description: '未知的集成提供方',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+        delete: {
+          tags: ['Integrations'],
+          summary: '删除指定外部集成配置及已保存密钥',
+          operationId: 'deleteIntegration',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          responses: {
+            200: {
+              description: '已移除集成配置',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['ok'],
+                    properties: {
+                      ok: { type: 'boolean', const: true },
+                    },
+                  },
+                },
+              },
+            },
+            404: {
+              description: '未知的集成提供方',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/integrations/{provider}/push': {
+        parameters: [
+          {
+            name: 'provider',
+            in: 'path',
+            required: true,
+            description: '集成提供方 ID（如 `dot_text_api`）',
+            schema: { type: 'string', example: 'dot_text_api' },
+          },
+        ],
+        post: {
+          tags: ['Integrations'],
+          summary: '立即测试推送或预览集成渲染卡片',
+          operationId: 'pushIntegration',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: false,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/PushIntegrationRequest' },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '执行结果（包含 `ok`、`message` 及卡片 `preview`）',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/PushIntegrationResponse' },
+                },
+              },
+            },
+            400: {
+              description: '参数不合法或尚未配置密钥/设备',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            404: {
+              description: '未知的集成提供方',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
           },
         },
       },
@@ -793,6 +972,112 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             statusCode: { type: 'integer' },
             error: { type: 'string' },
             message: { type: 'string' },
+          },
+        },
+        IntegrationProviderMeta: {
+          type: 'object',
+          required: [
+            'id',
+            'displayName',
+            'description',
+            'requiresSecret',
+          ],
+          properties: {
+            id: { type: 'string' },
+            displayName: { type: 'string' },
+            description: { type: 'string' },
+            requiresSecret: { type: 'boolean' },
+          },
+        },
+        IntegrationCardPreview: {
+          type: 'object',
+          required: ['title', 'message', 'signature'],
+          properties: {
+            title: { type: 'string' },
+            message: { type: 'string' },
+            signature: { type: 'string' },
+          },
+        },
+        SanitizedIntegration: {
+          type: 'object',
+          required: [
+            'provider',
+            'enabled',
+            'config',
+            'hasSecret',
+            'secretHint',
+            'lastPushedAt',
+            'lastError',
+            'updatedAt',
+          ],
+          properties: {
+            provider: { type: 'string' },
+            enabled: { type: 'boolean' },
+            config: { type: 'object', additionalProperties: true },
+            hasSecret: { type: 'boolean' },
+            secretHint: {
+              type: ['string', 'null'],
+            },
+            lastPushedAt: {
+              type: ['string', 'null'],
+              format: 'date-time',
+            },
+            lastError: {
+              type: ['string', 'null'],
+            },
+            updatedAt: { type: 'string', format: 'date-time' },
+          },
+        },
+        IntegrationsListResponse: {
+          type: 'object',
+          required: ['encryptionConfigured', 'providers', 'integrations'],
+          properties: {
+            encryptionConfigured: { type: 'boolean' },
+            providers: {
+              type: 'array',
+              items: { $ref: '#/components/schemas/IntegrationProviderMeta' },
+            },
+            integrations: {
+              type: 'array',
+              items: { $ref: '#/components/schemas/SanitizedIntegration' },
+            },
+          },
+        },
+        UpsertIntegrationRequest: {
+          type: 'object',
+          required: ['enabled', 'config'],
+          properties: {
+            enabled: { type: 'boolean' },
+            config: { type: 'object', additionalProperties: true },
+            secret: { type: 'string' },
+            clearSecret: { type: 'boolean' },
+          },
+        },
+        UpsertIntegrationResponse: {
+          type: 'object',
+          required: ['integration'],
+          properties: {
+            integration: { $ref: '#/components/schemas/SanitizedIntegration' },
+          },
+        },
+        PushIntegrationRequest: {
+          type: 'object',
+          properties: {
+            config: { type: 'object', additionalProperties: true },
+            secret: { type: 'string' },
+            dryRun: { type: 'boolean' },
+          },
+        },
+        PushIntegrationResponse: {
+          type: 'object',
+          required: ['ok', 'message'],
+          properties: {
+            ok: { type: 'boolean' },
+            message: { type: 'string' },
+            statusCode: { type: 'integer' },
+            retryAfterSeconds: { type: 'integer' },
+            pushedAt: { type: 'string', format: 'date-time' },
+            preview: { $ref: '#/components/schemas/IntegrationCardPreview' },
           },
         },
       },

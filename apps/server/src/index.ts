@@ -10,6 +10,44 @@ export { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 export { createSelfHostedAuthVerifier, type SelfHostedAuthVerifierOptions } from './auth/self-hosted-verifier.js'
 export { type AuthPrincipal, AuthVerificationError, type AuthVerifier } from './auth/types.js'
 export { type AuthMode, DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS, type OAuthClientRegistration, resolveServerConfig, type ServerConfig } from './config.js'
+export {
+  createIntegrationDispatcher,
+  type CreateIntegrationDispatcherOptions,
+  type IntegrationDispatcher,
+  type IntegrationListPayload,
+  type PushIntegrationOverrides,
+  UnknownIntegrationProviderError,
+  type UpsertIntegrationInput,
+} from './integrations/dispatcher.js'
+export {
+  createDotTextApiProvider,
+  type CreateDotTextApiProviderOptions,
+  DOT_TEXT_API_PROVIDER_ID,
+  type DotTextApiConfig,
+} from './integrations/providers/dot-text-api.js'
+export { createIntegrationRoutes, type CreateIntegrationRoutesOptions } from './integrations/routes.js'
+export {
+  buildTodoCardSummary,
+  formatDateKeyInTimeZone,
+  formatTimeInTimeZone,
+  isValidTimeZone,
+  TODO_INTEGRATION_SCOPES,
+  type TodoCardSummaryOptions,
+  type TodoIntegrationScope,
+} from './integrations/todo-summary.js'
+export {
+  type IntegrationCardPreview,
+  IntegrationEncryptionUnconfiguredError,
+  type IntegrationProvider,
+  type IntegrationProviderMeta,
+  type IntegrationPushContext,
+  type IntegrationPushResult,
+  IntegrationStorageNotReadyError,
+  type IntegrationStore,
+  IntegrationValidationError,
+  type SanitizedIntegrationView,
+  type StoredIntegration,
+} from './integrations/types.js'
 export { buildOpenApiSpec, type BuildOpenApiSpecOptions, renderScalarDocsHtml, type RenderScalarDocsHtmlOptions } from './openapi.js'
 export { createD1Store, type D1DatabaseLike, type D1PreparedStatementLike } from './storage/d1-store.js'
 export { createTodoRoutes, type CreateTodoRoutesOptions } from './todo/routes.js'

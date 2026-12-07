@@ -8,6 +8,7 @@ import { useToast } from './use-toast'
 
 const emit = defineEmits<{
   openMicrosoftImport: []
+  openIntegrations: []
 }>()
 
 const store = useTodoStore()
@@ -335,6 +336,16 @@ async function handleUpgradeProfileScope() {
         >
           <span class="i-lucide-cloud-download shrink-0 size-4.5" />
           <span>从微软 To Do 导入</span>
+        </button>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+          @click="closeMenu(); emit('openIntegrations')"
+        >
+          <span class="i-lucide-monitor-smartphone shrink-0 size-4.5" />
+          <span>外部集成（墨水屏）</span>
         </button>
 
         <button

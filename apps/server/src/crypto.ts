@@ -125,3 +125,84 @@ export async function verifyPassword(password: string, encoded: string): Promise
   const derived = await derivePbkdf2Sha256(password, salt, iterations, expected.length * 8)
   return constantTimeEqualBytes(derived, expected)
 }
+
+const INTEGRATION_KEY_DOMAIN = 'yunle-todo-integration-v1:'
+
+/**
+ * Derive a 256-bit AES-GCM key from the configured server integration secret.
+ */
+export async function deriveAesGcmKey(masterSecret: string): Promise<CryptoKey> {
+  const trimmed = masterSecret.trim()
+  if (!trimmed)
+    throw new Error('Integration encryption key is empty')
+  const keyBytes = await sha256Bytes(`${INTEGRATION_KEY_DOMAIN}${trimmed}`)
+  const keyCopy = new Uint8Array(keyBytes.byteLength)
+  keyCopy.set(keyBytes)
+  return crypto.subtle.importKey(
+    'raw',
+    keyCopy,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  )
+}
+
+/**
+ * Encrypt a plaintext integration credential using Web Crypto AES-256-GCM.
+ */
+export async function encryptSecret(plaintext: string, masterSecret: string): Promise<string> {
+  const key = await deriveAesGcmKey(masterSecret)
+  const iv = new Uint8Array(12)
+  crypto.getRandomValues(iv)
+  const encoded = textEncoder.encode(plaintext)
+  const plaintextCopy = new Uint8Array(encoded.byteLength)
+  plaintextCopy.set(encoded)
+  const encrypted = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    plaintextCopy,
+  )
+  return `v1$${toBase64Url(iv)}$${toBase64Url(new Uint8Array(encrypted))}`
+}
+
+/**
+ * Decrypt a versioned `v1$<iv>$<ciphertext>` integration credential; returns null if invalid or tampered.
+ */
+export async function decryptSecret(encoded: string, masterSecret: string): Promise<string | null> {
+  const trimmedKey = masterSecret.trim()
+  if (!trimmedKey || !encoded)
+    return null
+  const parts = encoded.split('$')
+  if (parts.length !== 3 || parts[0] !== 'v1')
+    return null
+  const iv = fromBase64Url(parts[1])
+  const ciphertext = fromBase64Url(parts[2])
+  if (!iv || !ciphertext || iv.length !== 12 || ciphertext.length === 0)
+    return null
+  try {
+    const key = await deriveAesGcmKey(trimmedKey)
+    const ivCopy = new Uint8Array(iv.byteLength)
+    ivCopy.set(iv)
+    const ctCopy = new Uint8Array(ciphertext.byteLength)
+    ctCopy.set(ciphertext)
+    const decrypted = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: ivCopy },
+      key,
+      ctCopy,
+    )
+    return new TextDecoder().decode(decrypted)
+  }
+  catch {
+    return null
+  }
+}
+
+/**
+ * Return a non-sensitive masked display hint for a stored integration secret.
+ */
+export function maskSecretHint(secret: string): string {
+  const trimmed = secret.trim()
+  if (trimmed.length >= 8)
+    return `••••${trimmed.slice(-4)}`
+  return '••••'
+}

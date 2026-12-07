@@ -14,7 +14,7 @@ interface CachedWorkerApp {
 let cached: CachedWorkerApp | null = null
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const stringEnv: Record<string, string | undefined> = {}
     for (const [key, value] of Object.entries(env as unknown as Record<string, unknown>)) {
       if (typeof value === 'string')
@@ -51,6 +51,6 @@ export default {
       cached.issuerChecked = true
     }
 
-    return cached.app.fetch(request)
+    return cached.app.fetch(request, env, ctx)
   },
 } satisfies ExportedHandler<Env>

@@ -1,4 +1,5 @@
 import type { PoolConfig } from 'pg'
+import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type { TodoStore } from '../todo/store.js'
 import type {
   MutationApplyResult,
@@ -9,6 +10,7 @@ import type {
   ValidatedMutationInput,
 } from '../todo/types.js'
 import { Pool } from 'pg'
+import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 
 export interface PgQueryResult<T = Record<string, unknown>> {
@@ -155,11 +157,11 @@ const ISSUER_BINDING_OWNER = '!issuer-binding!'
 const ISSUER_BINDING_RECORD_ID = '00000000-0000-0000-0000-000000000001'
 
 /**
- * Create a PostgreSQL-backed TodoStore executing `todo_sync.*` stored procedures inside per-user RLS transactions.
+ * Create a PostgreSQL-backed TodoStore and IntegrationStore executing `todo_sync.*` operations inside per-user RLS transactions.
  */
 export function createPostgresTodoStore(
   options: CreatePostgresTodoStoreOptions,
-): TodoStore & { close: () => Promise<void> } {
+): TodoStore & IntegrationStore & { close: () => Promise<void> } {
   const pool: PgPoolLike | undefined = options.pool ?? (
     options.connectionString
       ? new Pool(buildPgPoolConfig(options.connectionString, options.sslCa))
@@ -370,9 +372,177 @@ export function createPostgresTodoStore(
       }
     },
 
+    async listUserIntegrations(uid: string): Promise<StoredIntegration[]> {
+      return runIntegrationTx(uid, async (client) => {
+        const res = await client.query<PgIntegrationRow>(
+          `select owner_uid, provider, enabled, config, secret_ciphertext, last_pushed_at, last_error, updated_at
+           from todo_sync.integrations
+           where owner_uid = $1
+           order by provider asc`,
+          [uid],
+        )
+        return res.rows.map(mapPgIntegrationRow)
+      })
+    },
+
+    async getUserIntegration(uid: string, provider: string): Promise<StoredIntegration | null> {
+      return runIntegrationTx(uid, async (client) => {
+        const res = await client.query<PgIntegrationRow>(
+          `select owner_uid, provider, enabled, config, secret_ciphertext, last_pushed_at, last_error, updated_at
+           from todo_sync.integrations
+           where owner_uid = $1 and provider = $2`,
+          [uid, provider],
+        )
+        return res.rows[0]
+          ? mapPgIntegrationRow(res.rows[0])
+          : null
+      })
+    },
+
+    async upsertUserIntegration(record: StoredIntegration): Promise<void> {
+      await runIntegrationTx(record.uid, async (client) => {
+        await client.query(
+          `insert into todo_sync.accounts (owner_uid) values ($1) on conflict do nothing`,
+          [record.uid],
+        )
+        await client.query(
+          `insert into todo_sync.integrations (
+             owner_uid, provider, enabled, config, secret_ciphertext, last_pushed_at, last_error, updated_at
+           )
+           values ($1, $2, $3, $4::jsonb, $5, $6::timestamptz, $7, $8::timestamptz)
+           on conflict (owner_uid, provider) do update set
+             enabled = excluded.enabled,
+             config = excluded.config,
+             secret_ciphertext = excluded.secret_ciphertext,
+             last_pushed_at = excluded.last_pushed_at,
+             last_error = excluded.last_error,
+             updated_at = excluded.updated_at`,
+          [
+            record.uid,
+            record.provider,
+            record.enabled,
+            record.configJson,
+            record.secretCiphertext,
+            record.lastPushedAt,
+            record.lastError,
+            record.updatedAt,
+          ],
+        )
+      })
+    },
+
+    async deleteUserIntegration(uid: string, provider: string): Promise<void> {
+      await runIntegrationTx(uid, async (client) => {
+        await client.query(
+          `delete from todo_sync.integrations where owner_uid = $1 and provider = $2`,
+          [uid, provider],
+        )
+      })
+    },
+
+    async updateIntegrationPushStatus(
+      uid: string,
+      provider: string,
+      status: { lastPushedAt?: string | null, lastError: string | null, updatedAt: string },
+    ): Promise<void> {
+      await runIntegrationTx(uid, async (client) => {
+        if (status.lastPushedAt === undefined) {
+          await client.query(
+            `update todo_sync.integrations
+             set last_error = $3, updated_at = $4::timestamptz
+             where owner_uid = $1 and provider = $2`,
+            [
+              uid,
+              provider,
+              status.lastError,
+              status.updatedAt,
+            ],
+          )
+        }
+        else {
+          await client.query(
+            `update todo_sync.integrations
+             set last_pushed_at = $3::timestamptz, last_error = $4, updated_at = $5::timestamptz
+             where owner_uid = $1 and provider = $2`,
+            [
+              uid,
+              provider,
+              status.lastPushedAt,
+              status.lastError,
+              status.updatedAt,
+            ],
+          )
+        }
+      })
+    },
+
     async close(): Promise<void> {
       if (pool)
         await pool.end()
     },
+  }
+
+  async function runIntegrationTx<T>(uid: string, fn: (client: PgClientLike) => Promise<T>): Promise<T> {
+    if (!pool)
+      throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
+
+    try {
+      const client = await pool.connect()
+      let result: T
+      try {
+        await client.query('begin')
+        await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [uid])
+        result = await fn(client)
+        await client.query('commit')
+      }
+      catch (error) {
+        await client.query('rollback').catch(() => undefined)
+        client.release(true)
+        throw error
+      }
+      client.release()
+      return result
+    }
+    catch (error) {
+      if (error instanceof StoreUnavailableError || error instanceof StoreBadRequestError || error instanceof IntegrationStorageNotReadyError)
+        throw error
+      if (isPlainRecord(error) && ['42P01', '42501'].includes(String(error.code)))
+        throw new IntegrationStorageNotReadyError()
+      throw new StoreUnavailableError('PostgreSQL 集成存储暂不可用')
+    }
+  }
+}
+
+interface PgIntegrationRow {
+  owner_uid: string
+  provider: string
+  enabled: boolean
+  config: unknown
+  secret_ciphertext: string | null
+  last_pushed_at: string | Date | null
+  last_error: string | null
+  updated_at: string | Date
+}
+
+function toIsoStringOrNull(value: string | Date | null | undefined): string | null {
+  if (!value)
+    return null
+  return value instanceof Date
+    ? value.toISOString()
+    : String(value)
+}
+
+function mapPgIntegrationRow(row: PgIntegrationRow): StoredIntegration {
+  return {
+    uid: row.owner_uid,
+    provider: row.provider,
+    enabled: Boolean(row.enabled),
+    configJson: typeof row.config === 'string'
+      ? row.config
+      : JSON.stringify(row.config ?? {}),
+    secretCiphertext: row.secret_ciphertext ?? null,
+    lastPushedAt: toIsoStringOrNull(row.last_pushed_at),
+    lastError: row.last_error ?? null,
+    updatedAt: toIsoStringOrNull(row.updated_at) ?? new Date().toISOString(),
   }
 }

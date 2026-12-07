@@ -18,6 +18,19 @@ export interface CreateTodoRoutesOptions {
   store: TodoStore
   authVerifier: AuthVerifier
   webClientIds?: string[]
+  onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
+}
+
+function tryGetWaitUntil(c: Context): ((promise: Promise<unknown>) => void) | undefined {
+  try {
+    const execCtx = c.executionCtx
+    if (execCtx && typeof execCtx.waitUntil === 'function')
+      return promise => execCtx.waitUntil(promise)
+  }
+  catch {
+    // c.executionCtx throws outside Cloudflare Workers runtime
+  }
+  return undefined
 }
 
 function extractBearerToken(headerValue: string | undefined): string | null {
@@ -149,8 +162,15 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
 
-      if (result.status === 'ok')
+      if (result.status === 'ok') {
+        try {
+          options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
+        }
+        catch {
+          // Never fail a todo mutation because of integration scheduling
+        }
         return c.json({ record: result.record }, 200)
+      }
 
       if (result.error === 'version_conflict')
         return c.json({ error: result.error, record: result.record ?? null }, 409)
@@ -205,6 +225,14 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
 
     try {
       const result = await options.store.importBatch(principalOrResp.uid, items, applyChanges)
+      if (applyChanges && result.items.some(item => item.status === 'created')) {
+        try {
+          options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
+        }
+        catch {
+          // Never fail a todo import because of integration scheduling
+        }
+      }
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
       return c.json(result, 200)

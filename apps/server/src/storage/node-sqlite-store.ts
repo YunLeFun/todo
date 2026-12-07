@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
+import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type {
   AuthSessionRecord,
   AuthStore,
@@ -18,6 +19,7 @@ import type {
   ValidatedMutationInput,
 } from '../todo/types.js'
 import type { RawMutationRow, RawTodoRecordRow, RawUserRow } from './sql-common.js'
+import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import { canonicalJsonStringify } from '../todo/validation.js'
 import { buildEffectiveValueJson, mapTodoRow, mapUserRow } from './sql-common.js'
@@ -78,9 +80,9 @@ export function initNodeSqliteSchema(db: DatabaseSync, migrationSql: string): vo
 }
 
 /**
- * Create a Node 24 `node:sqlite` implementation of TodoStore & AuthStore using synchronous `BEGIN IMMEDIATE` transactions.
+ * Create a Node 24 `node:sqlite` implementation of TodoStore, AuthStore, and IntegrationStore using synchronous `BEGIN IMMEDIATE` transactions.
  */
-export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore {
+export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore & IntegrationStore {
   return {
     dialect: 'sqlite',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
@@ -847,5 +849,124 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore {
         return true
       })
     },
+
+    async listUserIntegrations(uid: string): Promise<StoredIntegration[]> {
+      return withSqliteIntegrationGuard(() => {
+        const rows = db.prepare(
+          `SELECT uid, provider, enabled, config_json, secret_ciphertext, last_pushed_at, last_error, updated_at
+           FROM user_integrations
+           WHERE uid = ?
+           ORDER BY provider ASC`,
+        ).all(uid) as unknown as RawIntegrationRow[]
+        return rows.map(mapIntegrationRow)
+      })
+    },
+
+    async getUserIntegration(uid: string, provider: string): Promise<StoredIntegration | null> {
+      return withSqliteIntegrationGuard(() => {
+        const row = db.prepare(
+          `SELECT uid, provider, enabled, config_json, secret_ciphertext, last_pushed_at, last_error, updated_at
+           FROM user_integrations
+           WHERE uid = ? AND provider = ?`,
+        ).get(uid, provider) as unknown as RawIntegrationRow | undefined
+        return row
+          ? mapIntegrationRow(row)
+          : null
+      })
+    },
+
+    async upsertUserIntegration(record: StoredIntegration): Promise<void> {
+      withSqliteIntegrationGuard(() => {
+        db.prepare(
+          `INSERT INTO user_integrations (
+             uid, provider, enabled, config_json, secret_ciphertext, last_pushed_at, last_error, updated_at
+           )
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (uid, provider) DO UPDATE SET
+             enabled = excluded.enabled,
+             config_json = excluded.config_json,
+             secret_ciphertext = excluded.secret_ciphertext,
+             last_pushed_at = excluded.last_pushed_at,
+             last_error = excluded.last_error,
+             updated_at = excluded.updated_at`,
+        ).run(
+          record.uid,
+          record.provider,
+          record.enabled ? 1 : 0,
+          record.configJson,
+          record.secretCiphertext,
+          record.lastPushedAt,
+          record.lastError,
+          record.updatedAt,
+        )
+      })
+    },
+
+    async deleteUserIntegration(uid: string, provider: string): Promise<void> {
+      withSqliteIntegrationGuard(() => {
+        db.prepare(`DELETE FROM user_integrations WHERE uid = ? AND provider = ?`).run(uid, provider)
+      })
+    },
+
+    async updateIntegrationPushStatus(
+      uid: string,
+      provider: string,
+      status: { lastPushedAt?: string | null, lastError: string | null, updatedAt: string },
+    ): Promise<void> {
+      withSqliteIntegrationGuard(() => {
+        if (status.lastPushedAt === undefined) {
+          db.prepare(
+            `UPDATE user_integrations
+             SET last_error = ?, updated_at = ?
+             WHERE uid = ? AND provider = ?`,
+          ).run(status.lastError, status.updatedAt, uid, provider)
+        }
+        else {
+          db.prepare(
+            `UPDATE user_integrations
+             SET last_pushed_at = ?, last_error = ?, updated_at = ?
+             WHERE uid = ? AND provider = ?`,
+          ).run(status.lastPushedAt, status.lastError, status.updatedAt, uid, provider)
+        }
+      })
+    },
+  }
+}
+
+interface RawIntegrationRow {
+  uid: string
+  provider: string
+  enabled: number
+  config_json: string
+  secret_ciphertext: string | null
+  last_pushed_at: string | null
+  last_error: string | null
+  updated_at: string
+}
+
+function mapIntegrationRow(row: RawIntegrationRow): StoredIntegration {
+  return {
+    uid: row.uid,
+    provider: row.provider,
+    enabled: Boolean(row.enabled),
+    configJson: row.config_json,
+    secretCiphertext: row.secret_ciphertext,
+    lastPushedAt: row.last_pushed_at,
+    lastError: row.last_error,
+    updatedAt: row.updated_at,
+  }
+}
+
+function withSqliteIntegrationGuard<T>(fn: () => T): T {
+  try {
+    return withSqliteGuard(fn)
+  }
+  catch (error) {
+    const msg = error instanceof Error
+      ? error.message
+      : String(error)
+    if (/no such table:\s*user_integrations/i.test(msg))
+      throw new IntegrationStorageNotReadyError()
+    throw error
   }
 }

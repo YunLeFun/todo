@@ -4,10 +4,10 @@
 
 ## 仓库结构
 
-- `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持我的一天与智能推荐、重复任务、标签页内提醒通知、微软 To Do 一键导入、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
+- `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持我的一天与智能推荐、重复任务、标签页内提醒通知、微软 To Do 一键导入、Dot. 墨水屏外部集成配置与实时预览、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
 - `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持我的一天与推荐、重复任务、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
 - `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 重复任务 / 我的一天 + JSON 备份导出 + SQLite3 离线存储）
-- `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**
+- `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**，并内置解耦的外部集成调度层（如 Dot. Text API 墨水屏推送，凭据经 AES-256-GCM 加密存储）
 
 ## 本地开发
 
@@ -78,3 +78,12 @@ pnpm ios:build              # iOS Simulator 构建
    - 本地开发：`http://localhost:5173/import/microsoft/callback`
 3. 在 **API permissions** 添加 Microsoft Graph 委派权限 `Tasks.Read`（仅只读拉取清单、待办、子步骤和关联链接）。
 4. `VITE_MS_TODO_CLIENT_ID` 默认使用官方 `todo.yunle.fun` 公开 SPA Client ID（`f0724970-3af8-4449-aea0-c6f982275072`）；自建部署可在 `apps/web/.env.local` 中覆盖 `VITE_MS_TODO_CLIENT_ID`（可选 `VITE_MS_TODO_TENANT`，默认为 `common`）。
+
+## 外部集成：Dot. / Quote/0 墨水屏（Text API）
+
+服务端内置了解耦的 `dot_text_api` 集成 Provider，可将云端待办摘要自动推送到 MindReset Dot. / Quote/0 墨水屏的文本内容卡片：
+
+1. 在 Dot. App 中创建「文本 API」内容卡片，获取 **API Key**（`dot_app_...`）、**设备序列号（Device ID）**，若使用固定展示位可选填 **Task Key**。
+2. 登录云待办 Web 端，点击左上角账户菜单中的 **「外部集成（墨水屏）」**，填入上述凭据并选择展示范围（我的一天 / 重要 / 计划内 / 全部未完成 / 指定清单）、最大条数与可选 NFC 碰一碰跳转链接。
+3. 弹窗提供实时黑白墨水屏预览与表单试推；保存并启用后，无论从 **Web、iOS 还是 Android** 变更待办，同步到服务端后都会自动异步更新墨水屏，无需手机端额外配置。
+4. **部署要求**：自建 `self-hosted` 模式开箱复用 `JWT_SECRET` 加密存储用户 API Key；生产 `AUTH_MODE=external` 需配置 `INTEGRATION_ENCRYPTION_KEY` 并执行集成表迁移，详见 [docs/self-hosting.md](docs/self-hosting.md)。

@@ -15,6 +15,7 @@ import { useToast } from './use-toast'
 const TaskDetailDrawer = defineAsyncComponent(() => import('./TaskDetailDrawer.vue'))
 const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue'))
 const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
+const IntegrationsDialog = defineAsyncComponent(() => import('@/features/integrations/IntegrationsDialog.vue'))
 
 const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
   'today',
@@ -88,6 +89,7 @@ function onDrawerAfterLeave() {
 const mobileSidebarOpen = ref(false)
 const shortcutsOpen = ref(false)
 const microsoftImportOpen = ref(false)
+const integrationsOpen = ref(false)
 const shortcutsEnabled = useStorage('ylf-todo-shortcuts-enabled', true)
 const keyboardTaskId = ref<string | null>(null)
 const listPaneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
@@ -316,6 +318,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       <AppSidebar
         @open-shortcuts="shortcutsOpen = true"
         @open-microsoft-import="microsoftImportOpen = true"
+        @open-integrations="integrationsOpen = true"
       />
     </div>
 
@@ -336,6 +339,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
           @navigate="mobileSidebarOpen = false"
           @open-shortcuts="mobileSidebarOpen = false; shortcutsOpen = true"
           @open-microsoft-import="mobileSidebarOpen = false; microsoftImportOpen = true"
+          @open-integrations="mobileSidebarOpen = false; integrationsOpen = true"
         />
       </div>
     </Transition>
@@ -371,6 +375,11 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <MicrosoftImportDialog
       v-if="microsoftImportOpen"
       v-model:open="microsoftImportOpen"
+    />
+
+    <IntegrationsDialog
+      v-if="integrationsOpen"
+      v-model:open="integrationsOpen"
     />
   </div>
 </template>

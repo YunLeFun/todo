@@ -36,6 +36,9 @@ export interface ServerConfig {
   allowedSubjects: string[]
   requireSubjectAllowlist: boolean
 
+  // Integration secret encryption
+  integrationEncryptionKey: string
+
   // Self-hosted single-user / family mode
   jwtSecret: string
   adminUsername: string
@@ -200,6 +203,13 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
 
   // Self-hosted mode configuration
   const jwtSecret = (env.JWT_SECRET || '').trim()
+  const integrationEncryptionKey = (
+    env.INTEGRATION_ENCRYPTION_KEY
+    || env.TODO_INTEGRATION_ENCRYPTION_KEY
+    || (authMode === 'self-hosted'
+      ? jwtSecret
+      : '')
+  ).trim()
   const adminUsername = (env.ADMIN_USERNAME || 'admin').trim().toLowerCase() || 'admin'
   const adminPassword = env.ADMIN_PASSWORD || ''
   const adminPasswordHash = (env.ADMIN_PASSWORD_HASH || '').trim()
@@ -287,6 +297,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     ),
     allowedSubjects: parseCsvList(env.ALLOWED_SUBJECTS || env.TODO_SYNC_ALLOWED_UIDS),
     requireSubjectAllowlist: parseBool(env.REQUIRE_SUBJECT_ALLOWLIST, true),
+    integrationEncryptionKey,
     jwtSecret,
     adminUsername,
     adminPassword,

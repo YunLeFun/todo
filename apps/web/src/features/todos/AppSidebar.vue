@@ -20,6 +20,7 @@ const emit = defineEmits<{
   navigate: []
   openShortcuts: []
   openMicrosoftImport: []
+  openIntegrations: []
 }>()
 
 const ListDialog = defineAsyncComponent(() => import('./ListDialog.vue'))
@@ -460,7 +461,10 @@ async function onUngroupedDrop(event: DragEvent) {
     </nav>
 
     <div class="safe-bottom p-3 border-t border-border/70">
-      <AccountMenu @open-microsoft-import="emit('openMicrosoftImport')" />
+      <AccountMenu
+        @open-microsoft-import="emit('openMicrosoftImport')"
+        @open-integrations="emit('openIntegrations')"
+      />
     </div>
 
     <ListDialog

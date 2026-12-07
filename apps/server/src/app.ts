@@ -2,6 +2,7 @@ import type { Context } from 'hono'
 import type { AccountStatusDecision } from './auth/external-verifier.js'
 import type { AuthVerifier } from './auth/types.js'
 import type { ServerConfig } from './config.js'
+import type { IntegrationProvider, IntegrationStore } from './integrations/types.js'
 import type { AuthStore, TodoStore } from './todo/store.js'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
@@ -9,16 +10,36 @@ import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './au
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
+import { createIntegrationDispatcher } from './integrations/dispatcher.js'
+import { createIntegrationRoutes } from './integrations/routes.js'
 import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
   config: ServerConfig
-  store: TodoStore & Partial<AuthStore>
+  store: TodoStore & Partial<AuthStore> & Partial<IntegrationStore>
   authVerifier?: AuthVerifier
   checkAccountStatus?: (uid: string, clientId: string) => Promise<AccountStatusDecision>
   now?: () => number
   serveRuntimeConfig?: boolean
+  integrationStore?: IntegrationStore
+  integrationFetch?: typeof fetch
+  integrationProviders?: Array<IntegrationProvider<any>>
+  integrationDebounceMs?: number
+  dotApiBaseUrl?: string
+}
+
+function isIntegrationStore(store: unknown): store is IntegrationStore {
+  if (!store || typeof store !== 'object')
+    return false
+  const candidate = store as Partial<IntegrationStore>
+  return (
+    typeof candidate.listUserIntegrations === 'function'
+    && typeof candidate.getUserIntegration === 'function'
+    && typeof candidate.upsertUserIntegration === 'function'
+    && typeof candidate.deleteUserIntegration === 'function'
+    && typeof candidate.updateIntegrationPushStatus === 'function'
+  )
 }
 
 function buildCorsMiddleware(allowedOrigins: string[]) {
@@ -31,7 +52,13 @@ function buildCorsMiddleware(allowedOrigins: string[]) {
         ? origin
         : null
     },
-    allowMethods: ['GET', 'POST', 'OPTIONS'],
+    allowMethods: [
+      'GET',
+      'POST',
+      'PUT',
+      'DELETE',
+      'OPTIONS',
+    ],
     allowHeaders: ['Authorization', 'Content-Type'],
     exposeHeaders: ['Yunle-Todo-Subject', 'Content-Disposition', 'Retry-After'],
     maxAge: 86_400,
@@ -190,12 +217,60 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     app.route('/api/auth', authRoutes)
   }
 
+  const resolvedIntegrationStore = options.integrationStore
+    ?? (isIntegrationStore(store)
+      ? store
+      : undefined)
+  const integrationDispatcher = resolvedIntegrationStore
+    ? createIntegrationDispatcher({
+        store,
+        integrationStore: resolvedIntegrationStore,
+        providers: options.integrationProviders,
+        encryptionKey: config.integrationEncryptionKey,
+        dotApiBaseUrl: options.dotApiBaseUrl,
+        fetchImpl: options.integrationFetch,
+        now: options.now
+          ? () => new Date(options.now!())
+          : undefined,
+        debounceMs: options.integrationDebounceMs,
+      })
+    : undefined
+
   const todoRoutes = createTodoRoutes({
     store,
     authVerifier,
     webClientIds: config.webClientIds,
+    onTodosChanged: integrationDispatcher
+      ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
+      : undefined,
   })
   app.route('/v1/todos', todoRoutes)
+
+  if (integrationDispatcher) {
+    const integrationRoutes = createIntegrationRoutes({
+      dispatcher: integrationDispatcher,
+      authVerifier,
+    })
+    app.route('/v1/integrations', integrationRoutes)
+  }
+  else {
+    app.all('/v1/integrations/*', (c) => {
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        statusCode: 503,
+        error: 'integration_store_unavailable',
+        message: '当前存储后端不支持外部集成配置',
+      }, 503)
+    })
+    app.all('/v1/integrations', (c) => {
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        statusCode: 503,
+        error: 'integration_store_unavailable',
+        message: '当前存储后端不支持外部集成配置',
+      }, 503)
+    })
+  }
 
   app.onError((err, c) => {
     if (err instanceof InvalidBodyEncodingError)
