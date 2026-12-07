@@ -12,6 +12,7 @@ export const DEFAULT_LANDING_URL = 'https://www.yunle.fun/apps/todo'
 export const DEFAULT_DOCS_URL = 'https://docs.yunle.fun/apps/todo'
 export const DEFAULT_GITHUB_REPO_URL = 'https://github.com/YunLeFun/todo'
 export const DEFAULT_GITHUB_RELEASES_URL = 'https://github.com/YunLeFun/todo/releases'
+export const DEFAULT_IOS_TESTFLIGHT_URL = 'https://testflight.apple.com/join/5hP2TQn8'
 
 const RUNTIME_CONFIG_CACHE_KEY = 'yunlefun.todo.runtime-config.v1'
 
@@ -354,7 +355,7 @@ export function getTodoClientDownloadsConfig(): TodoClientDownloadsConfig {
     githubRepoUrl: resolveDownloadUrl(activeRuntimeOverride?.githubRepoUrl, env.VITE_TODO_GITHUB_REPO_URL, DEFAULT_GITHUB_REPO_URL),
     githubReleasesUrl: resolveDownloadUrl(activeRuntimeOverride?.githubReleasesUrl, env.VITE_TODO_GITHUB_RELEASES_URL, DEFAULT_GITHUB_RELEASES_URL),
     iosAppStoreUrl: resolveDownloadUrl(activeRuntimeOverride?.iosAppStoreUrl, env.VITE_TODO_IOS_APP_STORE_URL),
-    iosTestFlightUrl: resolveDownloadUrl(activeRuntimeOverride?.iosTestFlightUrl, env.VITE_TODO_IOS_TESTFLIGHT_URL),
+    iosTestFlightUrl: resolveDownloadUrl(activeRuntimeOverride?.iosTestFlightUrl, env.VITE_TODO_IOS_TESTFLIGHT_URL, DEFAULT_IOS_TESTFLIGHT_URL),
     androidApkUrl: resolveDownloadUrl(activeRuntimeOverride?.androidApkUrl, env.VITE_TODO_ANDROID_APK_URL),
   }
 }

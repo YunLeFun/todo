@@ -5,6 +5,7 @@ import {
   DEFAULT_DOCS_URL,
   DEFAULT_GITHUB_RELEASES_URL,
   DEFAULT_GITHUB_REPO_URL,
+  DEFAULT_IOS_TESTFLIGHT_URL,
   DEFAULT_LANDING_URL,
   getDeploymentId,
   getDeploymentStorageSuffix,
@@ -87,7 +88,7 @@ describe('todo env & runtime config', () => {
       githubRepoUrl: DEFAULT_GITHUB_REPO_URL,
       githubReleasesUrl: DEFAULT_GITHUB_RELEASES_URL,
       iosAppStoreUrl: null,
-      iosTestFlightUrl: null,
+      iosTestFlightUrl: DEFAULT_IOS_TESTFLIGHT_URL,
       androidApkUrl: null,
     })
 

@@ -3,6 +3,7 @@ import { createApp, nextTick } from 'vue'
 import {
   DEFAULT_GITHUB_RELEASES_URL,
   DEFAULT_GITHUB_REPO_URL,
+  DEFAULT_IOS_TESTFLIGHT_URL,
   DEFAULT_LANDING_URL,
   setRuntimeConfigOverride,
 } from '@/config/env'
@@ -28,13 +29,13 @@ describe('clientDownloadsDialog', () => {
     setRuntimeConfigOverride(null)
   })
 
-  it('shows landing page, GitHub links, and upcoming status when native URLs are unset', async () => {
+  it('shows default TestFlight link, landing page, and GitHub links when extra native URLs are unset', async () => {
     const { cleanup } = mountDownloadsDialog()
     try {
       await nextTick()
       const text = document.body.textContent ?? ''
       expect(text).toContain('下载云待办客户端')
-      expect(text).toContain('App Store / TestFlight 即将开放')
+      expect(text).toContain('加入 TestFlight 内测')
       expect(document.body.querySelector('[data-platform="ios"] svg')).not.toBeNull()
       expect(document.body.querySelector('[data-platform="android"] svg')).not.toBeNull()
 
@@ -42,6 +43,7 @@ describe('clientDownloadsDialog', () => {
         ...document.body.querySelectorAll('a'),
       ]
       const hrefs = links.map(link => link.getAttribute('href'))
+      expect(hrefs).toContain(DEFAULT_IOS_TESTFLIGHT_URL)
       expect(hrefs).toContain(DEFAULT_LANDING_URL)
       expect(hrefs).toContain(DEFAULT_GITHUB_RELEASES_URL)
       expect(hrefs).toContain(DEFAULT_GITHUB_REPO_URL)
