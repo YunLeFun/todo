@@ -1,6 +1,6 @@
 # 云待办自建部署指南（Self-Hosting Guide）
 
-> 相关入口：[在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 (`docs.yunle.fun/app/todo`)](https://docs.yunle.fun/app/todo) · [API 协议与 OpenAPI 接入指南](./api.md) · [在线交互文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs)
+> 相关入口：[在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 (`docs.yunle.fun/apps/todo`)](https://docs.yunle.fun/apps/todo) · [API 协议与 OpenAPI 接入指南](./api.md) · [在线交互文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs)
 
 `@yunlefun/todo` 的全部客户端（Web、Android、iOS）均支持通过构建/运行时参数指向自建后端；`apps/server` 提供了一个轻量、无外部数据库依赖的可复用 TypeScript 后端，支持两种部署形态：
 

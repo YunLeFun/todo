@@ -9,7 +9,7 @@ export const DEFAULT_CLIENT_ID = 'todo-web'
 export const OFFICIAL_DEPLOYMENT_ID = `${DEFAULT_AUTH_ORIGIN}|${DEFAULT_API_ORIGIN}|${DEFAULT_CLIENT_ID}|${DEFAULT_RESOURCE}`
 
 export const DEFAULT_LANDING_URL = 'https://www.yunle.fun/apps/todo'
-export const DEFAULT_DOCS_URL = 'https://docs.yunle.fun/app/todo'
+export const DEFAULT_DOCS_URL = 'https://docs.yunle.fun/apps/todo'
 export const DEFAULT_GITHUB_REPO_URL = 'https://github.com/YunLeFun/todo'
 export const DEFAULT_GITHUB_RELEASES_URL = 'https://github.com/YunLeFun/todo/releases'
 

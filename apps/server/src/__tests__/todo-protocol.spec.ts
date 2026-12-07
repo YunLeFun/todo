@@ -1020,7 +1020,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       }
       expect(liveSpec.openapi).toBe('3.1.0')
       expect(liveSpec.servers[0]?.url).toBe('https://todo-api.example.com')
-      expect(liveSpec.externalDocs?.url).toBe('https://docs.yunle.fun/app/todo')
+      expect(liveSpec.externalDocs?.url).toBe('https://docs.yunle.fun/apps/todo')
       for (const p of [
         '/v1/todos/sync',
         '/v1/todos/mutations',

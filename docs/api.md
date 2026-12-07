@@ -1,6 +1,6 @@
 # 云待办同步 API 协议与接入指南
 
-> 在线 Web 应用：**[todo.yunle.fun](https://todo.yunle.fun)** · 云乐坊开发者文档：**[docs.yunle.fun/app/todo](https://docs.yunle.fun/app/todo)** · 自建指南：**[self-hosting.md](./self-hosting.md)**
+> 在线 Web 应用：**[todo.yunle.fun](https://todo.yunle.fun)** · 云乐坊开发者文档：**[docs.yunle.fun/apps/todo](https://docs.yunle.fun/apps/todo)** · 自建指南：**[self-hosting.md](./self-hosting.md)**
 >
 > 在线交互文档：**[https://todo-api.yunle.fun/docs](https://todo-api.yunle.fun/docs)**（自建实例：`<PUBLIC_ORIGIN>/docs`）
 >

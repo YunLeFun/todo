@@ -64,14 +64,14 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       description: [
         '离线优先跨端待办增量同步、幂等变更、批量迁移导入与全量备份导出协议。所有客户端通过 OAuth2 S256 PKCE 换取短效 `at+jwt` 资源令牌（官方生产 300 秒、自建模式 900 秒，以响应 `expires_in` 为准）并按 `Yunle-Todo-Subject` 隔离本地数据分区。',
         '',
-        '相关入口：[Web 客户端 (todo.yunle.fun)](https://todo.yunle.fun) · [云乐坊开发者文档](https://docs.yunle.fun/app/todo) · [GitHub 仓库 (YunLeFun/todo)](https://github.com/YunLeFun/todo) · [自建部署指南](https://github.com/YunLeFun/todo/blob/main/docs/self-hosting.md)',
+        '相关入口：[Web 客户端 (todo.yunle.fun)](https://todo.yunle.fun) · [云乐坊开发者文档](https://docs.yunle.fun/apps/todo) · [GitHub 仓库 (YunLeFun/todo)](https://github.com/YunLeFun/todo) · [自建部署指南](https://github.com/YunLeFun/todo/blob/main/docs/self-hosting.md)',
         '',
         '交互调试提示：在 Scalar 页面调试受保护接口时，请直接粘贴已签发的 `at+jwt` Bearer 访问令牌（`bearerAuth`）；OAuth2 授权码流程须使用已登记的回调地址、S256 PKCE 与对应 `resource` 参数。',
       ].join('\n'),
     },
     externalDocs: {
       description: '云乐坊开发者文档 · 云待办同步 API 接入指南',
-      url: 'https://docs.yunle.fun/app/todo',
+      url: 'https://docs.yunle.fun/apps/todo',
     },
     servers: [
       {
