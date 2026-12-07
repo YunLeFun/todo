@@ -11,17 +11,20 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        maven { url = uri("https://raw.githubusercontent.com/YunLeFun/ylf/maven") }
     }
 }
 
 rootProject.name = "YunleTodo"
 include(":app")
 
-val localYlfAndroidAuth = file("../../../ylf/packages/android-auth")
-if (localYlfAndroidAuth.isDirectory) {
-    includeBuild(localYlfAndroidAuth) {
-        dependencySubstitution {
-            substitute(module("fun.yunle:auth")).using(project(":auth"))
+if (providers.gradleProperty("useLocalYlfAuth").orNull == "true") {
+    val localYlfAndroidAuth = file("../../../ylf/packages/android-auth")
+    if (localYlfAndroidAuth.isDirectory) {
+        includeBuild(localYlfAndroidAuth) {
+            dependencySubstitution {
+                substitute(module("fun.yunle:auth")).using(project(":auth"))
+            }
         }
     }
 }
