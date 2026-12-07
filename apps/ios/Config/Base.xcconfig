@@ -12,7 +12,7 @@ TODO_CLIENT_ID = todo-ios
 TODO_CALLBACK_SCHEME = fun.yunle.todo
 TODO_REDIRECT_URI = $(TODO_CALLBACK_SCHEME):/oauth/callback
 TODO_WEB_ORIGIN = https:/$()/todo.yunle.fun
-TODO_PRIVACY_POLICY_URL = https:/$()/www.yunle.fun/privacy
+TODO_PRIVACY_POLICY_URL = https:/$()/www.yunle.fun/docs/privacy-policy
 TODO_ACCOUNT_MANAGEMENT_URL = $(TODO_AUTH_ORIGIN)
 
 #include? "Local.xcconfig"

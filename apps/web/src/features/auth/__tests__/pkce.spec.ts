@@ -67,9 +67,9 @@ describe('pkce and OAuth authorize helpers', () => {
       scopes: 'openid offline_access todos:read todos:write',
     }, {
       redirectUri: 'https://todo.yunle.fun/auth/callback',
-      state: 's1',
-      nonce: 'n1',
-      codeChallenge: 'c1',
+      state: 'state-1234567890abcdef',
+      nonce: 'nonce-1234567890abcdef',
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
     }))
 
     expect(url.origin).toBe('https://auth.yunle.fun')
@@ -87,11 +87,26 @@ describe('pkce and OAuth authorize helpers', () => {
       scopes: 'openid offline_access todos:read todos:write',
     }, {
       redirectUri: 'https://todo.yunle.fun/auth/callback',
-      state: 's2',
-      nonce: 'n2',
-      codeChallenge: 'c2',
+      state: 'state-2234567890abcdef',
+      nonce: 'nonce-2234567890abcdef',
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
       prompt: 'login select_account',
     }))
     expect(switchUrl.searchParams.get('prompt')).toBe('login select_account')
+
+    const silentUrl = new URL(buildAuthorizeUrl({
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-web',
+      resource: 'https://todo-api.yunle.fun',
+      scopes: 'openid offline_access todos:read todos:write',
+    }, {
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      state: 'state-3234567890abcdef',
+      nonce: 'nonce-3234567890abcdef',
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
+      prompt: 'none',
+    }))
+    expect(silentUrl.searchParams.get('prompt')).toBe('none')
   })
 })

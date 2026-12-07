@@ -174,6 +174,7 @@ data class TodoTaskValue(
     val myDayDate: String? = null,
     val checklistItems: List<TodoChecklistItem> = emptyList(),
     val linkedResources: List<TodoLinkedResource> = emptyList(),
+    val sortOrder: Double? = null,
     val rawJson: String,
 ) {
     val isCompleted: Boolean get() = status == TodoStatus.COMPLETED

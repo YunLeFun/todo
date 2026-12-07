@@ -99,6 +99,9 @@ object TodoJson {
         } else {
             reminderDateTime != null
         }
+        val checklistItems = parseChecklistItems(obj.optJSONArray("checklistItems"))
+        val linkedResources = parseLinkedResources(obj.optJSONArray("linkedResources"))
+        val sortOrder = (obj.opt("sortOrder") as? Number)?.toDouble()?.takeIf { it.isFinite() }
         return TodoTaskValue(
             title = obj.optString("title", ""),
             status = TodoStatus.fromWire(obj.optString("status", "")),
@@ -111,8 +114,9 @@ object TodoJson {
             isReminderOn = isReminderOn,
             recurrence = parseRecurrence(obj.optJSONObject("recurrence")),
             myDayDate = obj.optString("myDayDate", "").trim().takeIf { it.isNotEmpty() },
-            checklistItems = parseChecklistItems(obj.optJSONArray("checklistItems")),
-            linkedResources = parseLinkedResources(obj.optJSONArray("linkedResources")),
+            checklistItems = checklistItems,
+            linkedResources = linkedResources,
+            sortOrder = sortOrder,
             rawJson = rawJson,
         )
     }
@@ -208,6 +212,7 @@ object TodoJson {
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
+        sortOrder: OptionalPatch<Double?> = OptionalPatch.Unchanged,
         nowIso: String = Instant.now().toString(),
     ): String {
         val obj = JSONObject(existingRawJson)
@@ -372,6 +377,18 @@ object TodoJson {
                     obj.remove("checklistItems")
                 } else {
                     obj.put("checklistItems", arr)
+                }
+            }
+            OptionalPatch.Unchanged -> Unit
+        }
+
+        when (sortOrder) {
+            is OptionalPatch.Set -> {
+                val nextOrder = sortOrder.value
+                if (nextOrder != null && nextOrder.isFinite()) {
+                    obj.put("sortOrder", nextOrder)
+                } else {
+                    obj.remove("sortOrder")
                 }
             }
             OptionalPatch.Unchanged -> Unit

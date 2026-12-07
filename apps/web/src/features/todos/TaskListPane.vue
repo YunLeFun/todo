@@ -78,10 +78,16 @@ const sortLabels: Record<TodoSortMode, string> = {
   updated: '最近更新',
   dueDate: '截止日期',
   importance: '重要优先',
+  manual: '自定义排序',
 }
 
 function cycleSortMode() {
-  const order: TodoSortMode[] = ['updated', 'dueDate', 'importance']
+  const order: TodoSortMode[] = [
+    'updated',
+    'dueDate',
+    'importance',
+    'manual',
+  ]
   const next = order[(order.indexOf(store.sortMode) + 1) % order.length]
   store.sortMode = next
 }
@@ -213,6 +219,82 @@ const displayedActiveTasks = computed(() => {
     return []
   return insertLingeringTasks(store.activeTasks, null, true)
 })
+
+const draggedTaskId = ref<string | null>(null)
+const dragOverTaskId = ref<string | null>(null)
+const dragDropPosition = ref<'before' | 'after' | null>(null)
+
+const canDragReorder = computed(() => {
+  return !isCompletedView.value
+    && !isPlannedGrouped.value
+    && !store.searchQuery.trim()
+    && store.activeTasks.length > 1
+    && lingeringEntries.value.size === 0
+})
+
+function resetDragState() {
+  draggedTaskId.value = null
+  dragOverTaskId.value = null
+  dragDropPosition.value = null
+}
+
+function handleTaskDragStart(taskId: string, event: DragEvent) {
+  if (!canDragReorder.value) {
+    event.preventDefault()
+    return
+  }
+  draggedTaskId.value = taskId
+  dragOverTaskId.value = taskId
+  dragDropPosition.value = null
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData('text/plain', taskId)
+  }
+}
+
+function handleTaskDragOver(taskId: string, event: DragEvent) {
+  if (!canDragReorder.value || !draggedTaskId.value || draggedTaskId.value === taskId)
+    return
+  event.preventDefault()
+  if (event.dataTransfer)
+    event.dataTransfer.dropEffect = 'move'
+  const currentTarget = event.currentTarget as HTMLElement | null
+  if (currentTarget) {
+    const rect = currentTarget.getBoundingClientRect()
+    dragDropPosition.value = event.clientY < rect.top + rect.height / 2
+      ? 'before'
+      : 'after'
+  }
+  else {
+    dragDropPosition.value = 'after'
+  }
+  dragOverTaskId.value = taskId
+}
+
+function handleTaskDrop(targetTaskId: string, event: DragEvent) {
+  event.preventDefault()
+  const sourceId = draggedTaskId.value
+  const position = dragDropPosition.value ?? 'after'
+  resetDragState()
+  if (!canDragReorder.value || !sourceId || sourceId === targetTaskId)
+    return
+
+  const orderedIds = displayedActiveTasks.value.map(t => t.id)
+  const fromIndex = orderedIds.indexOf(sourceId)
+  const rawTargetIndex = orderedIds.indexOf(targetTaskId)
+  if (fromIndex === -1 || rawTargetIndex === -1)
+    return
+
+  let toIndex = position === 'before'
+    ? rawTargetIndex
+    : rawTargetIndex + 1
+  if (fromIndex < toIndex)
+    toIndex -= 1
+  if (fromIndex === toIndex || toIndex < 0 || toIndex >= orderedIds.length)
+    return
+
+  void store.reorderTasks(orderedIds, fromIndex, toIndex)
+}
 
 const displayedCompletedTasks = computed(() => {
   if (lingeringEntries.value.size === 0)
@@ -775,11 +857,17 @@ defineExpose({
                 showMyDayBadges,
                 store.todayKey,
                 isTaskReminderOverdue(task),
+                canDragReorder,
+                draggedTaskId === task.id,
+                dragOverTaskId === task.id ? dragDropPosition : null,
               ]"
               :task="task"
               :selected="store.selectedTaskId === task.id"
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
+              :draggable="canDragReorder"
+              :dragging="draggedTaskId === task.id"
+              :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
               :today-key="store.todayKey"
               :now-ms="store.nowMs"
               :list-name="getTaskListName(task.value.listId)"
@@ -788,6 +876,10 @@ defineExpose({
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
+              @drag-start="handleTaskDragStart"
+              @drag-over="handleTaskDragOver"
+              @drop-task="handleTaskDrop"
+              @drag-end="resetDragState"
             />
           </div>
         </div>
@@ -844,11 +936,17 @@ defineExpose({
                 showMyDayBadges,
                 store.todayKey,
                 isTaskReminderOverdue(task),
+                canDragReorder,
+                draggedTaskId === task.id,
+                dragOverTaskId === task.id ? dragDropPosition : null,
               ]"
               :task="task"
               :selected="store.selectedTaskId === task.id"
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
+              :draggable="canDragReorder"
+              :dragging="draggedTaskId === task.id"
+              :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
               :today-key="store.todayKey"
               :now-ms="store.nowMs"
               :list-name="getTaskListName(task.value.listId)"
@@ -857,6 +955,10 @@ defineExpose({
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
+              @drag-start="handleTaskDragStart"
+              @drag-over="handleTaskDragOver"
+              @drop-task="handleTaskDrop"
+              @drag-end="resetDragState"
             />
           </div>
 

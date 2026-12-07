@@ -131,6 +131,7 @@ nonisolated enum TodoJson {
             .nonEmpty
         let checklistItems = parseChecklistItems(obj["checklistItems"] as? [Any])
         let linkedResources = parseLinkedResources(obj["linkedResources"] as? [Any])
+        let sortOrder = parseSortOrder(obj["sortOrder"])
         return TodoTaskValue(
             title: title,
             status: status,
@@ -145,6 +146,7 @@ nonisolated enum TodoJson {
             myDayDate: myDayDate,
             checklistItems: checklistItems,
             linkedResources: linkedResources,
+            sortOrder: sortOrder,
             rawJson: rawJson
         )
     }
@@ -202,7 +204,8 @@ nonisolated enum TodoJson {
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
         checklistItems: [TodoChecklistItem] = [],
-        linkedResources: [TodoLinkedResource] = []
+        linkedResources: [TodoLinkedResource] = [],
+        sortOrder: Double? = nil
     ) -> String {
         var obj: [String: Any] = [
             "title": title.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -242,6 +245,9 @@ nonisolated enum TodoJson {
                 obj["linkedResources"] = encoded
             }
         }
+        if let sortOrder, sortOrder.isFinite {
+            obj["sortOrder"] = sortOrder
+        }
         return jsonString(from: obj) ?? "{\"title\":\"\",\"status\":\"notStarted\"}"
     }
 
@@ -258,6 +264,7 @@ nonisolated enum TodoJson {
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
         checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
+        sortOrder: OptionalPatch<Double?> = .unchanged,
         nowIso: String = TodoDateUtils.iso8601NowString()
     ) -> String {
         var obj = jsonObject(from: existingRawJson) ?? [:]
@@ -370,6 +377,17 @@ nonisolated enum TodoJson {
                 obj.removeValue(forKey: "checklistItems")
             } else {
                 obj["checklistItems"] = outArr
+            }
+        case .unchanged:
+            break
+        }
+
+        switch sortOrder {
+        case .set(let nextSortOrder):
+            if let nextSortOrder, nextSortOrder.isFinite {
+                obj["sortOrder"] = nextSortOrder
+            } else {
+                obj.removeValue(forKey: "sortOrder")
             }
         case .unchanged:
             break
@@ -499,6 +517,13 @@ nonisolated enum TodoJson {
             obj["deletedAt"] = NSNull()
         }
         return obj
+    }
+
+    private static func parseSortOrder(_ raw: Any?) -> Double? {
+        guard let num = raw as? NSNumber else { return nil }
+        if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+        let value = num.doubleValue
+        return value.isFinite ? value : nil
     }
 
     private static func parseDateTime(_ dict: [String: Any]?) -> TodoDateTime? {

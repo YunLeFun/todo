@@ -1,4 +1,13 @@
+import type { AuthPrompt, AuthTokenResponse } from '@yunlefun/auth'
 import type { AuthConfig, AuthProfile, OAuthTokenResponse } from './types'
+import {
+  AuthTokenError,
+  AuthVerificationError,
+  buildAuthorizationUrl,
+  exchangeAuthCode,
+  fetchUserInfo as fetchYunleUserInfo,
+  refreshAuthToken,
+} from '@yunlefun/auth'
 
 export class OAuthTokenError extends Error {
   readonly status: number
@@ -17,89 +26,13 @@ export interface AuthorizeUrlParams {
   state: string
   nonce: string
   codeChallenge: string
-  prompt?: 'login select_account'
+  prompt?: AuthPrompt
 }
 
 export interface CodeExchangeParams {
   code: string
   redirectUri: string
   codeVerifier: string
-}
-
-/**
- * Build the Better Auth OAuth2 authorization URL matching server validation constraints.
- */
-export function buildAuthorizeUrl(config: AuthConfig, params: AuthorizeUrlParams): string {
-  const query = new URLSearchParams({
-    response_type: 'code',
-    client_id: config.clientId,
-    redirect_uri: params.redirectUri,
-    resource: config.resource,
-    scope: config.scopes,
-    state: params.state,
-    nonce: params.nonce,
-    code_challenge_method: 'S256',
-    code_challenge: params.codeChallenge,
-  })
-  if (params.prompt)
-    query.set('prompt', params.prompt)
-  return `${config.authOrigin}/api/auth/oauth2/authorize?${query.toString()}`
-}
-
-async function postTokenForm(
-  config: AuthConfig,
-  params: Record<string, string>,
-  fetchImpl: typeof fetch,
-): Promise<OAuthTokenResponse> {
-  const response = await fetchImpl(`${config.authOrigin}/api/auth/oauth2/token`, {
-    method: 'POST',
-    credentials: 'omit',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-    },
-    body: new URLSearchParams(params).toString(),
-  })
-
-  if (!response.ok) {
-    let code = 'token_request_failed'
-    let description = `HTTP ${response.status}`
-    try {
-      const data = (await response.json()) as { error?: string, error_description?: string }
-      if (typeof data.error === 'string' && data.error)
-        code = data.error
-      if (typeof data.error_description === 'string' && data.error_description)
-        description = data.error_description
-    }
-    catch {
-      // Non-JSON error bodies still map cleanly to status + default code.
-    }
-    throw new OAuthTokenError(response.status, code, description)
-  }
-
-  return response.json() as Promise<OAuthTokenResponse>
-}
-
-/**
- * Exchange an authorization code + PKCE verifier for access and refresh tokens.
- */
-export function exchangeAuthorizationCode(
-  config: AuthConfig,
-  params: CodeExchangeParams,
-  fetchImpl: typeof fetch = fetch,
-): Promise<OAuthTokenResponse> {
-  return postTokenForm(config, {
-    grant_type: 'authorization_code',
-    client_id: config.clientId,
-    resource: config.resource,
-    redirect_uri: params.redirectUri,
-    code: params.code,
-    code_verifier: params.codeVerifier,
-  }, fetchImpl)
-}
-
-export interface UserInfoResult {
-  sub: string
-  profile: AuthProfile
 }
 
 const LOOPBACK_HOSTS = new Set([
@@ -117,6 +50,85 @@ function isLoopbackOrigin(rawUrl: string): boolean {
   catch {
     return false
   }
+}
+
+function resolveIssuer(config: AuthConfig): string {
+  return `${config.authOrigin.replace(/\/+$/, '')}/api/auth`
+}
+
+function toLegacyTokenResponse(tokens: AuthTokenResponse): OAuthTokenResponse {
+  return {
+    access_token: tokens.accessToken,
+    token_type: tokens.tokenType,
+    ...(tokens.expiresIn !== undefined
+      ? { expires_in: tokens.expiresIn }
+      : {}),
+    ...(tokens.refreshToken !== undefined
+      ? { refresh_token: tokens.refreshToken }
+      : {}),
+    ...(tokens.scope !== undefined
+      ? { scope: tokens.scope }
+      : {}),
+    ...(tokens.idToken !== undefined
+      ? { id_token: tokens.idToken }
+      : {}),
+  }
+}
+
+function mapTokenError(error: unknown): never {
+  if (error instanceof AuthTokenError)
+    throw new OAuthTokenError(error.statusCode, error.code, error.description || error.message)
+  throw error
+}
+
+/**
+ * Build the Better Auth OAuth2 authorization URL matching server validation constraints via `@yunlefun/auth`.
+ */
+export function buildAuthorizeUrl(config: AuthConfig, params: AuthorizeUrlParams): string {
+  return buildAuthorizationUrl({
+    issuer: resolveIssuer(config),
+    clientId: config.clientId,
+    redirectUri: params.redirectUri,
+    resource: config.resource,
+    scope: config.scopes,
+    state: params.state,
+    nonce: params.nonce,
+    codeChallenge: params.codeChallenge,
+    prompt: params.prompt,
+    allowLocalhostHttp: isLoopbackOrigin(config.authOrigin),
+  })
+}
+
+/**
+ * Exchange an authorization code + PKCE verifier for access and refresh tokens via `@yunlefun/auth`.
+ */
+export async function exchangeAuthorizationCode(
+  config: AuthConfig,
+  params: CodeExchangeParams,
+  fetchImpl: typeof fetch = fetch,
+): Promise<OAuthTokenResponse> {
+  try {
+    const tokens = await exchangeAuthCode({
+      issuer: resolveIssuer(config),
+      clientId: config.clientId,
+      resource: config.resource,
+      redirectUri: params.redirectUri,
+      code: params.code,
+      codeVerifier: params.codeVerifier,
+    }, {
+      allowLocalhostHttp: isLoopbackOrigin(config.authOrigin),
+      fetch: fetchImpl,
+    })
+    return toLegacyTokenResponse(tokens)
+  }
+  catch (error) {
+    return mapTokenError(error)
+  }
+}
+
+export interface UserInfoResult {
+  sub: string
+  profile: AuthProfile
 }
 
 export function sanitizeAvatarUrl(raw: unknown, authOrigin: string): string | undefined {
@@ -142,7 +154,7 @@ export function sanitizeAvatarUrl(raw: unknown, authOrigin: string): string | un
 }
 
 /**
- * Fetch and sanitize OIDC userinfo claims (display name, handle, and avatar URL).
+ * Fetch and sanitize OIDC userinfo claims (display name, handle, and avatar URL) via `@yunlefun/auth`.
  */
 export async function fetchUserInfo(
   config: AuthConfig,
@@ -151,59 +163,77 @@ export async function fetchUserInfo(
   now: () => number = () => Date.now(),
 ): Promise<UserInfoResult> {
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), 5_000)
-  let raw: Record<string, unknown>
+  let timedOut = false
+  let timeoutReason: unknown = null
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 5_000)
+
+  const wrappedFetch: typeof fetch = async (input, init) => {
+    const signal = init?.signal && typeof AbortSignal.any === 'function'
+      ? AbortSignal.any([init.signal, controller.signal])
+      : controller.signal
+    try {
+      return await fetchImpl(input, {
+        ...init,
+        signal,
+      })
+    }
+    catch (err) {
+      if (timedOut)
+        timeoutReason = err
+      throw err
+    }
+  }
+
   try {
-    const response = await fetchImpl(`${config.authOrigin}/api/auth/oauth2/userinfo`, {
-      method: 'GET',
-      credentials: 'omit',
-      redirect: 'error',
-      cache: 'no-store',
-      signal: controller.signal,
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        Accept: 'application/json',
-      },
+    const info = await fetchYunleUserInfo(accessToken, {
+      issuer: resolveIssuer(config),
+      allowLocalhostHttp: isLoopbackOrigin(config.authOrigin),
+      fetch: wrappedFetch,
+      stripPlaceholderEmail: true,
     })
 
-    if (!response.ok)
-      throw new OAuthTokenError(response.status, 'userinfo_failed', `HTTP ${response.status}`)
+    const rawName = info.name ?? info.nickname ?? ''
+    const preferredUsername = info.preferredUsername ?? ''
+    const avatarUrl = sanitizeAvatarUrl(info.picture, config.authOrigin)
 
-    raw = (await response.json()) as Record<string, unknown>
+    return {
+      sub: info.userId,
+      profile: {
+        ...(rawName
+          ? { name: rawName }
+          : {}),
+        ...(preferredUsername
+          ? { preferredUsername }
+          : {}),
+        ...(avatarUrl
+          ? { avatarUrl }
+          : {}),
+        updatedAt: now(),
+      },
+    }
+  }
+  catch (error) {
+    if (timedOut) {
+      throw timeoutReason instanceof Error
+        ? timeoutReason
+        : new DOMException('Aborted', 'AbortError')
+    }
+    if (error instanceof AuthVerificationError) {
+      const code = error.statusCode === 401 && error.message.includes('missing sub')
+        ? 'invalid_userinfo'
+        : 'userinfo_failed'
+      const status = code === 'invalid_userinfo'
+        ? 502
+        : error.statusCode
+      throw new OAuthTokenError(status, code, error.message)
+    }
+    throw error
   }
   finally {
     clearTimeout(timer)
-  }
-  const sub = typeof raw?.sub === 'string'
-    ? raw.sub.trim()
-    : ''
-  if (!sub)
-    throw new OAuthTokenError(502, 'invalid_userinfo', 'Userinfo payload missing sub')
-
-  const rawName = typeof raw.name === 'string' && raw.name.trim()
-    ? raw.name.trim()
-    : typeof raw.nickname === 'string' && raw.nickname.trim()
-      ? raw.nickname.trim()
-      : ''
-  const preferredUsername = typeof raw.preferred_username === 'string' && raw.preferred_username.trim()
-    ? raw.preferred_username.trim()
-    : ''
-  const avatarUrl = sanitizeAvatarUrl(raw.picture, config.authOrigin)
-
-  return {
-    sub,
-    profile: {
-      ...(rawName
-        ? { name: rawName }
-        : {}),
-      ...(preferredUsername
-        ? { preferredUsername }
-        : {}),
-      ...(avatarUrl
-        ? { avatarUrl }
-        : {}),
-      updatedAt: now(),
-    },
   }
 }
 
@@ -232,17 +262,25 @@ export function extractJwtScopes(accessToken: string): string[] | null {
 }
 
 /**
- * Rotate a refresh token to obtain a fresh short-lived access token.
+ * Rotate a refresh token to obtain a fresh short-lived access token via `@yunlefun/auth`.
  */
-export function refreshAccessToken(
+export async function refreshAccessToken(
   config: AuthConfig,
   refreshToken: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<OAuthTokenResponse> {
-  return postTokenForm(config, {
-    grant_type: 'refresh_token',
-    client_id: config.clientId,
-    resource: config.resource,
-    refresh_token: refreshToken,
-  }, fetchImpl)
+  try {
+    const tokens = await refreshAuthToken({
+      refreshToken,
+      clientId: config.clientId,
+      resource: config.resource,
+      issuer: resolveIssuer(config),
+      allowLocalhostHttp: isLoopbackOrigin(config.authOrigin),
+      fetch: fetchImpl,
+    })
+    return toLegacyTokenResponse(tokens)
+  }
+  catch (error) {
+    return mapTokenError(error)
+  }
 }

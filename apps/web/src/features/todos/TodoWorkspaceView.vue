@@ -3,12 +3,12 @@ import type { SmartViewKey, TodoTaskItem } from './store'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
-import { useAuth } from '@/features/auth'
+import { sharedTokenManager, useAuth } from '@/features/auth'
 import { consumeMsFlashToast, useMicrosoftSync } from '@/features/microsoft-import'
-import { createReminderScheduler, getNotificationPermission } from '@/features/sync'
+import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermission } from '@/features/sync'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
-import { useTodoStore } from './store'
+import { GUEST_PARTITION, useTodoStore } from './store'
 import TaskListPane from './TaskListPane.vue'
 import TodoToast from './TodoToast.vue'
 import { useToast } from './use-toast'
@@ -29,11 +29,12 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
 ]
 
 const store = useTodoStore()
-const { uid, isAuthenticated, refreshProfile } = useAuth()
+const { uid, sessionId, isAuthenticated, needsReauth, refreshProfile, trySilentLogin } = useAuth()
 const msSync = useMicrosoftSync()
 const { showToast, dismissToast } = useToast()
 
-const deploymentId = getDeploymentId(getTodoConfig())
+const todoConfig = getTodoConfig()
+const deploymentId = getDeploymentId(todoConfig)
 
 const reminderScheduler = createReminderScheduler({
   scopeKey: () => `${deploymentId}:${uid.value || 'local'}`,
@@ -100,6 +101,39 @@ const listPaneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
 
 // Start loading the local IndexedDB partition immediately instead of waiting for mount.
 void store.switchPartition(uid.value)
+
+const realtimeClient = createTodoRealtimeClient({
+  apiOrigin: todoConfig.apiOrigin,
+  getAccessToken: async () => {
+    if (!isAuthenticated.value || !uid.value)
+      return null
+    try {
+      return await sharedTokenManager.getAccessToken({
+        expectedUid: uid.value,
+        expectedSessionId: sessionId.value ?? undefined,
+      })
+    }
+    catch {
+      return null
+    }
+  },
+  onTodosChanged: () => {
+    if (isAuthenticated.value && store.activeUid !== GUEST_PARTITION)
+      void store.syncNow()
+  },
+})
+
+function syncRealtimeState() {
+  const isOnline = typeof navigator === 'undefined' || navigator.onLine !== false
+  const isVisible = typeof document === 'undefined' || document.visibilityState === 'visible'
+  realtimeClient.setActive(
+    isAuthenticated.value
+    && Boolean(uid.value)
+    && store.activeUid !== GUEST_PARTITION
+    && isOnline
+    && isVisible,
+  )
+}
 
 let stopExternalGroupSync: (() => void) | null = null
 function flushMicrosoftFlashToast(targetUid: string) {
@@ -170,14 +204,19 @@ onMounted(() => {
   reminderScheduler.reconcile(store.tasks)
   flushMicrosoftFlashToast(store.activeUid)
   handleServerMicrosoftCallbackQuery()
+  syncRealtimeState()
   if (isAuthenticated.value) {
     void refreshProfile()
     void msSync.refreshServerStatus()
+  }
+  else if (!needsReauth.value) {
+    void trySilentLogin()
   }
 })
 onBeforeUnmount(() => {
   stopExternalGroupSync?.()
   stopExternalGroupSync = null
+  realtimeClient.stop()
   reminderScheduler.dispose()
 })
 
@@ -193,14 +232,17 @@ watch(isAuthenticated, (authed) => {
   else {
     void msSync.refreshServerStatus()
   }
+  syncRealtimeState()
 })
 
 watch(uid, async (nextUid, prevUid) => {
   if (nextUid !== prevUid) {
     lastSelectedTask.value = null
     dismissToast()
+    realtimeClient.stop()
     await store.switchPartition(nextUid)
     flushMicrosoftFlashToast(store.activeUid)
+    syncRealtimeState()
   }
 })
 
@@ -225,8 +267,13 @@ watch(navigableTasks, (list) => {
 })
 
 useEventListener(window, 'online', () => {
+  syncRealtimeState()
   void store.syncNow()
   void refreshProfile()
+})
+
+useEventListener(window, 'offline', () => {
+  syncRealtimeState()
 })
 
 useIntervalFn(() => {
@@ -234,6 +281,7 @@ useIntervalFn(() => {
 }, 60_000)
 
 useEventListener(document, 'visibilitychange', () => {
+  syncRealtimeState()
   if (document.visibilityState === 'visible') {
     store.refreshTodayKey()
     void store.syncNow()

@@ -14,8 +14,8 @@ onMounted(async () => {
   try {
     const params = new URLSearchParams(window.location.search)
     window.history.replaceState({}, '', '/auth/callback')
-    await completeCallback(params)
-    await router.replace('/')
+    const result = await completeCallback(params)
+    await router.replace(result.returnTo || '/')
   }
   catch (error) {
     isUpgradeAborted.value = error instanceof UpgradeAuthAbortedError

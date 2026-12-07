@@ -211,6 +211,32 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/v1/todos/events': {
+        get: {
+          tags: ['Sync'],
+          summary: '订阅前台实时变更通知流（Server-Sent Events）',
+          description: '建立单连接 SSE 流，连接成功时先推送 `connected` 事件；同账号其他在线端提交变更或批量导入后推送 `todos_changed` 事件，提示客户端立即执行一次增量 `/v1/todos/sync`。客户端应在无状态/无事件支持环境下自动退避降级为普通同步。',
+          operationId: 'subscribeTodoEvents',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read'],
+            },
+          ],
+          responses: {
+            200: {
+              description: 'SSE 实时事件流（`event: connected` / `event: todos_changed` / `: ping` 心跳）',
+              headers: subjectHeaderRef,
+              content: {
+                'text/event-stream': {
+                  schema: { type: 'string' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
       '/v1/todos/mutations': {
         post: {
           tags: ['Mutations'],
@@ -895,6 +921,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 { type: 'null' },
               ],
               description: '所属清单 UUID；省略或为 null 表示放在默认收件箱',
+            },
+            sortOrder: {
+              type: 'number',
+              description: '自定义排序权重（数值越小越靠前，用于跨端自定义排序同步）',
             },
           },
         },

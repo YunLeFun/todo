@@ -37,6 +37,29 @@ nonisolated struct GuestMigrationOutcome: Equatable, Sendable {
     var tasksMigrated: Int
 }
 
+nonisolated struct BackupImportOutcome: Equatable, Sendable {
+    var listsImported: Int
+    var tasksImported: Int
+    var skipped: Int
+}
+
+nonisolated enum BackupImportError: LocalizedError, Sendable {
+    case invalidJson
+    case unsupportedFormat
+    case invalidRecords(Int)
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidJson:
+            return "备份文件不是有效的 JSON 格式"
+        case .unsupportedFormat:
+            return "不支持的备份格式（需为 yunlefun/todo-backup）"
+        case .invalidRecords(let count):
+            return "备份文件中包含 \(count) 条格式无效或超出大小限制的记录"
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class TodoRepository {
@@ -517,6 +540,7 @@ final class TodoRepository {
         myDayDate: OptionalPatch<String?> = .unchanged,
         checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
         checklistChanges: [TodoChecklistChange] = [],
+        sortOrder: OptionalPatch<Double?> = .unchanged,
         today: Date = Date()
     ) -> TodoTaskItem? {
         if let title {
@@ -565,7 +589,8 @@ final class TodoRepository {
                     isReminderOn: isReminderOn,
                     recurrence: recurrence,
                     myDayDate: myDayDate,
-                    checklistItems: resolvedChecklistPatch
+                    checklistItems: resolvedChecklistPatch,
+                    sortOrder: sortOrder
                 )
                 guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
                     rejectedBySize = true
@@ -588,6 +613,56 @@ final class TodoRepository {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return nil
         }
+    }
+
+    @discardableResult
+    func reorderTasks(orderedTasks: [TodoTaskItem], fromOffsets: IndexSet, toOffset: Int) -> Bool {
+        guard !orderedTasks.isEmpty, !fromOffsets.isEmpty else { return false }
+        var reordered = orderedTasks
+        reordered.move(fromOffsets: fromOffsets, toOffset: toOffset)
+
+        let step = 1024.0
+        let minGap = 1e-4
+        var updates: [(id: String, sortOrder: Double)] = []
+
+        if fromOffsets.count == 1,
+           let sourceIdx = fromOffsets.first,
+           orderedTasks.indices.contains(sourceIdx)
+        {
+            let movedId = orderedTasks[sourceIdx].id
+            if let destIndex = reordered.firstIndex(where: { $0.id == movedId }) {
+                let prev = destIndex > 0 ? reordered[destIndex - 1] : nil
+                let next = destIndex + 1 < reordered.count ? reordered[destIndex + 1] : nil
+                let prevOrder = prev?.value.sortOrder.flatMap { $0.isFinite ? $0 : nil }
+                let nextOrder = next?.value.sortOrder.flatMap { $0.isFinite ? $0 : nil }
+
+                if prev != nil, next != nil, let prevOrder, let nextOrder, nextOrder - prevOrder >= minGap {
+                    updates.append((movedId, (prevOrder + nextOrder) / 2.0))
+                } else if prev == nil, let nextOrder {
+                    updates.append((movedId, nextOrder - step))
+                } else if next == nil, let prevOrder {
+                    updates.append((movedId, prevOrder + step))
+                }
+            }
+        }
+
+        if updates.isEmpty {
+            for (index, item) in reordered.enumerated() {
+                let targetOrder = Double(index + 1) * step
+                if item.value.sortOrder != targetOrder {
+                    updates.append((item.id, targetOrder))
+                }
+            }
+        }
+
+        guard !updates.isEmpty else { return false }
+        var allOk = true
+        for update in updates {
+            if updateTask(taskId: update.id, sortOrder: .set(update.sortOrder)) == nil {
+                allOk = false
+            }
+        }
+        return allOk
     }
 
     @discardableResult
@@ -961,6 +1036,203 @@ final class TodoRepository {
             lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return ""
         }
+    }
+
+    func importBackupJson(
+        _ rawJson: String,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) throws -> BackupImportOutcome {
+        if let expectedUid, expectedUid != activeUid {
+            throw SessionSwitchedError()
+        }
+        if let expectedSessionId, expectedSessionId != activeSessionId {
+            throw SessionSwitchedError()
+        }
+
+        guard let data = rawJson.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            throw BackupImportError.invalidJson
+        }
+        guard (root["format"] as? String) == "yunlefun/todo-backup",
+              let rawRecords = root["records"] as? [Any]
+        else {
+            throw BackupImportError.unsupportedFormat
+        }
+
+        struct PreparedBackupItem {
+            let id: String
+            let kind: TodoRecordKind
+            let valueJson: String
+        }
+
+        var listItems: [PreparedBackupItem] = []
+        var taskItems: [PreparedBackupItem] = []
+        var invalidCount = 0
+
+        for entry in rawRecords {
+            guard let rec = entry as? [String: Any] else {
+                invalidCount += 1
+                continue
+            }
+            if let deletedAt = rec["deletedAt"], !(deletedAt is NSNull) {
+                continue
+            }
+            guard let rawId = rec["id"] as? String else {
+                invalidCount += 1
+                continue
+            }
+            let normalizedId = rawId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !normalizedId.isEmpty,
+                  let kindRaw = rec["kind"] as? String,
+                  let kind = TodoRecordKind(rawValue: kindRaw),
+                  var valueObj = rec["value"] as? [String: Any]
+            else {
+                invalidCount += 1
+                continue
+            }
+
+            switch kind {
+            case .list:
+                guard let rawTitle = valueObj["title"] as? String else {
+                    invalidCount += 1
+                    continue
+                }
+                let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isValidTitle(trimmedTitle) else {
+                    invalidCount += 1
+                    continue
+                }
+                if let rawGroup = valueObj["group"] {
+                    if let groupDict = rawGroup as? [String: Any],
+                       let gid = (groupDict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       let gname = (groupDict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       let sanitized = sanitizeGroupRef(TodoListGroupRef(id: gid, name: gname))
+                    {
+                        valueObj["group"] = ["id": sanitized.id, "name": sanitized.name]
+                    } else {
+                        valueObj.removeValue(forKey: "group")
+                    }
+                }
+                guard let valueJson = TodoJson.jsonString(from: valueObj),
+                      TodoJson.fitsMutationPayloadLimit(valueJson)
+                else {
+                    invalidCount += 1
+                    continue
+                }
+                listItems.append(PreparedBackupItem(id: normalizedId, kind: .list, valueJson: valueJson))
+
+            case .task:
+                guard let rawTitle = valueObj["title"] as? String else {
+                    invalidCount += 1
+                    continue
+                }
+                let trimmedTitle = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isValidTitle(trimmedTitle) else {
+                    invalidCount += 1
+                    continue
+                }
+                if let rawBody = valueObj["body"], !(rawBody is NSNull) {
+                    if let bodyDict = rawBody as? [String: Any] {
+                        guard bodyDict["content"] is String else {
+                            invalidCount += 1
+                            continue
+                        }
+                    } else if !(rawBody is String) {
+                        invalidCount += 1
+                        continue
+                    }
+                }
+                if let rawStatus = valueObj["status"] {
+                    guard rawStatus is String else {
+                        invalidCount += 1
+                        continue
+                    }
+                } else {
+                    valueObj["status"] = TodoStatus.notStarted.rawValue
+                }
+                guard let valueJson = TodoJson.jsonString(from: valueObj),
+                      TodoJson.fitsMutationPayloadLimit(valueJson)
+                else {
+                    invalidCount += 1
+                    continue
+                }
+                taskItems.append(PreparedBackupItem(id: normalizedId, kind: .task, valueJson: valueJson))
+            }
+        }
+
+        if invalidCount > 0 {
+            throw BackupImportError.invalidRecords(invalidCount)
+        }
+        if listItems.isEmpty && taskItems.isEmpty {
+            return BackupImportOutcome(listsImported: 0, tasksImported: 0, skipped: 0)
+        }
+
+        let targetUid = activeUid
+        let localOnly = isLocalOnly
+        var validListIds = Set(
+            loadSnapshotLists(uid: targetUid).map(\.id)
+        )
+        for item in listItems {
+            validListIds.insert(item.id)
+        }
+
+        var seenIds = Set<String>()
+        var listsImported = 0
+        var tasksImported = 0
+        var skipped = 0
+
+        for item in listItems {
+            if !seenIds.insert(item.id).inserted || localStore.getRecord(uid: targetUid, id: item.id) != nil {
+                skipped += 1
+                continue
+            }
+            _ = try syncEngine.enqueueMutation(
+                uid: targetUid,
+                id: item.id,
+                kind: .list,
+                expectedVersion: 0,
+                valueJson: item.valueJson,
+                localOnly: localOnly
+            )
+            listsImported += 1
+        }
+
+        for item in taskItems {
+            if !seenIds.insert(item.id).inserted || localStore.getRecord(uid: targetUid, id: item.id) != nil {
+                skipped += 1
+                continue
+            }
+            let parsedTask = TodoJson.parseTaskValue(item.valueJson)
+            let normalizedListId = parsedTask?.listId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let finalJson: String = if let normalizedListId, !normalizedListId.isEmpty, !validListIds.contains(normalizedListId) {
+                TodoJson.updateTaskJson(existingRawJson: item.valueJson, listId: .set(nil))
+            } else {
+                item.valueJson
+            }
+            _ = try syncEngine.enqueueMutation(
+                uid: targetUid,
+                id: item.id,
+                kind: .task,
+                expectedVersion: 0,
+                valueJson: finalJson,
+                localOnly: localOnly
+            )
+            tasksImported += 1
+        }
+
+        if listsImported > 0 || tasksImported > 0 {
+            lastActionError = nil
+            snapshot = buildSnapshot(uid: targetUid)
+            notifyMutated()
+        }
+
+        return BackupImportOutcome(
+            listsImported: listsImported,
+            tasksImported: tasksImported,
+            skipped: skipped
+        )
     }
 
     func getWidgetTasks(limit: Int = 15, today: Date = Date()) -> [TodoTaskItem] {

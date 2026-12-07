@@ -59,6 +59,7 @@ export interface TaskUpdatePatch {
   status?: TodoStatus
   listId?: string | null
   importance?: TodoImportance
+  sortOrder?: number | null
   dueDate?: string | null
   myDayDate?: string | null
   reminderDateTime?: TodoDateTime | null
@@ -100,6 +101,13 @@ export function buildUpdatedTaskValue(existing: TodoTaskValue, patch: TaskUpdate
 
   if (patch.importance !== undefined)
     next.importance = patch.importance
+
+  if (patch.sortOrder !== undefined) {
+    if (typeof patch.sortOrder === 'number' && Number.isFinite(patch.sortOrder))
+      next.sortOrder = patch.sortOrder
+    else
+      delete next.sortOrder
+  }
 
   if (patch.dueDate !== undefined) {
     if (patch.dueDate) {

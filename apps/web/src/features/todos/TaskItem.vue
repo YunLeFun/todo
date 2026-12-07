@@ -17,6 +17,9 @@ interface Props {
   showDueBadge?: boolean
   keyboardFocused?: boolean
   lingeringCompleted?: boolean
+  draggable?: boolean
+  dragging?: boolean
+  dropIndicator?: 'before' | 'after' | null
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -27,12 +30,19 @@ const props = withDefaults(defineProps<Props>(), {
   showDueBadge: true,
   keyboardFocused: false,
   lingeringCompleted: false,
+  draggable: false,
+  dragging: false,
+  dropIndicator: null,
 })
 
 const emit = defineEmits<{
   select: [taskId: string]
   toggleComplete: [taskId: string]
   toggleImportant: [taskId: string]
+  dragStart: [taskId: string, event: DragEvent]
+  dragOver: [taskId: string, event: DragEvent]
+  dropTask: [taskId: string, event: DragEvent]
+  dragEnd: []
 }>()
 
 const isCompleted = computed(() => props.task.value.status === 'completed')
@@ -114,6 +124,7 @@ const parsedListBadge = computed(() => {
   <div
     role="button"
     tabindex="0"
+    :draggable="draggable || undefined"
     :data-task-id="task.id"
     :aria-current="selected ? 'true' : undefined"
     class="todo-task-row todo-row-virtual group px-3 py-2.5 rounded-ylf-sm flex gap-3 min-h-44px cursor-pointer transition-[background-color,opacity] items-start relative"
@@ -124,10 +135,30 @@ const parsedListBadge = computed(() => {
           ? 'bg-fg/4 dark:bg-white/5'
           : '[@media(hover:hover)]:hover:bg-fg/[3.5%] dark:[@media(hover:hover)]:hover:bg-white/4',
       lingeringCompleted ? 'opacity-65' : '',
+      dragging ? 'opacity-45' : '',
     ]"
     @click="emit('select', task.id)"
     @keydown.enter.self="emit('select', task.id)"
+    @dragstart="draggable && emit('dragStart', task.id, $event)"
+    @dragover="draggable && emit('dragOver', task.id, $event)"
+    @drop="draggable && emit('dropTask', task.id, $event)"
+    @dragend="draggable && emit('dragEnd')"
   >
+    <span
+      v-if="dropIndicator === 'before'"
+      aria-hidden="true"
+      class="rounded-full bg-brand h-0.5 pointer-events-none left-2 right-2 top-0 absolute z-1"
+    />
+    <span
+      v-else-if="dropIndicator === 'after'"
+      aria-hidden="true"
+      class="rounded-full bg-brand h-0.5 pointer-events-none bottom-0 left-2 right-2 absolute z-1"
+    />
+    <span
+      v-if="draggable"
+      aria-hidden="true"
+      class="i-lucide-grip-vertical text-fg-subtle opacity-0 size-3.5 pointer-events-none transition-opacity left-0.5 top-3.5 absolute [@media(hover:hover)]:group-hover:opacity-70"
+    />
     <button
       type="button"
       role="checkbox"

@@ -57,6 +57,7 @@ describe('tokenManager', () => {
 
       return Response.json({
         access_token: 'at-rotated',
+        token_type: 'Bearer',
         refresh_token: 'rt-rotated',
         expires_in: 300,
       })
@@ -144,6 +145,7 @@ describe('tokenManager', () => {
 
     resolveStaleRefresh(Response.json({
       access_token: 'at-stale-winner',
+      token_type: 'Bearer',
       refresh_token: 'rt-stale-winner',
       expires_in: 300,
     }))
@@ -206,6 +208,7 @@ describe('tokenManager', () => {
       locks: null,
       fetchImpl: async () => Response.json({
         access_token: 'at-rotated',
+        token_type: 'Bearer',
         refresh_token: 'rt-rotated',
         expires_in: 300,
       }),
@@ -363,6 +366,7 @@ describe('tokenManager', () => {
       locks: null,
       fetchImpl: async () => Response.json({
         access_token: makeFakeJwt(rotatedScope),
+        token_type: 'Bearer',
         refresh_token: 'rt-rotated',
         expires_in: 300,
       }),

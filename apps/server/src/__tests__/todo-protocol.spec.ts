@@ -1023,6 +1023,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       expect(liveSpec.externalDocs?.url).toBe('https://docs.yunle.fun/apps/todo')
       for (const p of [
         '/v1/todos/sync',
+        '/v1/todos/events',
         '/v1/todos/mutations',
         '/v1/todos/import/preview',
         '/v1/todos/import/apply',
@@ -1070,6 +1071,127 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const docsSlashRes = await app.request('/docs/')
       expect(docsSlashRes.status).toBe(301)
       expect(docsSlashRes.headers.get('Location')).toBe('/docs')
+
+      // sortOrder round-trips through mutations/sync and rejects non-numeric values
+      const sortTaskId = '55555555-5555-4555-8555-555555555501'
+      const invalidSortRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer u-sort.todo-web.token123',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mutationId: '55555555-5555-4555-8555-555555555599',
+          id: sortTaskId,
+          kind: 'task',
+          version: 0,
+          value: {
+            title: '排序校验',
+            status: 'notStarted',
+            sortOrder: 'bad',
+          },
+        }),
+      })
+      expect(invalidSortRes.status).toBe(400)
+      expect(await invalidSortRes.json()).toMatchObject({ error: 'invalid_sort_order' })
+
+      const validSortRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer u-sort.todo-web.token123',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mutationId: '55555555-5555-4555-8555-555555555502',
+          id: sortTaskId,
+          kind: 'task',
+          version: 0,
+          value: {
+            title: '置顶排序任务',
+            status: 'notStarted',
+            sortOrder: 512,
+          },
+        }),
+      })
+      expect(validSortRes.status).toBe(200)
+      const sortSyncRes = await app.request('/v1/todos/sync?cursor=0', {
+        headers: { Authorization: 'Bearer u-sort.todo-web.token123' },
+      })
+      expect(sortSyncRes.status).toBe(200)
+      const sortSyncBody = await sortSyncRes.json() as { records: Array<{ id: string, value: { sortOrder?: number } | null }> }
+      expect(sortSyncBody.records.find(r => r.id === sortTaskId)?.value?.sortOrder).toBe(512)
+
+      // SSE /v1/todos/events enforces auth and pushes per-UID todos_changed frames
+      const unauthEventsRes = await app.request('/v1/todos/events')
+      expect(unauthEventsRes.status).toBe(401)
+
+      const sseController = new AbortController()
+      const sseRes = await app.request('/v1/todos/events', {
+        headers: { Authorization: 'Bearer u-sse.todo-web.token123' },
+        signal: sseController.signal,
+      })
+      expect(sseRes.status).toBe(200)
+      expect(sseRes.headers.get('Content-Type')).toContain('text/event-stream')
+      expect(sseRes.headers.get('Yunle-Todo-Subject')).toBe('u-sse')
+
+      const reader = sseRes.body!.getReader()
+      const decoder = new TextDecoder()
+      const readUntil = async (needle: string): Promise<string> => {
+        let acc = ''
+        for (let i = 0; i < 10; i++) {
+          const { done, value } = await reader.read()
+          if (done)
+            break
+          acc += decoder.decode(value, { stream: true })
+          if (acc.includes(needle))
+            return acc
+        }
+        return acc
+      }
+
+      const connectedChunk = await readUntil('event: connected')
+      expect(connectedChunk).toContain('u-sse')
+
+      // Mutation by another user must NOT reach u-sse stream
+      const otherMutationRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer u-other-sse.todo-web.token123',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mutationId: '66666666-6666-4666-8666-666666666601',
+          id: '66666666-6666-4666-8666-666666666602',
+          kind: 'task',
+          version: 0,
+          value: { title: '别人家的任务', status: 'notStarted' },
+        }),
+      })
+      expect(otherMutationRes.status).toBe(200)
+
+      // Mutation by u-sse must emit todos_changed
+      const ownMutationRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: {
+          'Authorization': 'Bearer u-sse.todo-web.token123',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          mutationId: '66666666-6666-4666-8666-666666666603',
+          id: '66666666-6666-4666-8666-666666666604',
+          kind: 'task',
+          version: 0,
+          value: { title: '触发实时通知', status: 'notStarted' },
+        }),
+      })
+      expect(ownMutationRes.status).toBe(200)
+
+      const changeChunk = await readUntil('event: todos_changed')
+      expect(changeChunk).toContain('"uid":"u-sse"')
+      expect(changeChunk).not.toContain('u-other-sse')
+
+      sseController.abort()
+      await reader.cancel().catch(() => {})
     }
     finally {
       cleanup()

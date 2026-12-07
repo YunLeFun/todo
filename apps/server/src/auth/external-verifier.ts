@@ -1,5 +1,9 @@
 import type { JWTVerifyGetKey } from 'jose'
 import type { AuthPrincipal, AuthVerifier } from './types.js'
+import {
+  verifyAccessToken as verifyYunleAccessToken,
+  AuthVerificationError as YunleAuthVerificationError,
+} from '@yunlefun/auth/server'
 import { createRemoteJWKSet, errors, jwtVerify } from 'jose'
 import { AuthVerificationError } from './types.js'
 
@@ -85,6 +89,22 @@ export function createHttpAccountStatusChecker(
 }
 
 const OFFICIAL_UID_RE = /^[\w#@~=*(){}[\]:.,<>+-]{4,64}$/
+const LOOPBACK_HOSTS = new Set([
+  'localhost',
+  '127.0.0.1',
+  '[::1]',
+  '::1',
+])
+
+function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const host = new URL(rawUrl).hostname.toLowerCase()
+    return LOOPBACK_HOSTS.has(host) || host.endsWith('.localhost')
+  }
+  catch {
+    return false
+  }
+}
 
 function validateAudienceClaim(
   aud: unknown,
@@ -153,6 +173,13 @@ export function createExternalAuthVerifier(options: ExternalAuthVerifierOptions)
   const jwks = options.jwks ?? createRemoteJWKSet(new URL(options.jwksUrl), {
     timeoutDuration: 2_000,
   })
+  const usesYunleAuthSdk
+    = algs.length === 1
+      && algs[0] === 'EdDSA'
+      && expectedTyp === 'at+jwt'
+      && requireAzpMatch
+  const allowLocalhostHttp
+    = isLoopbackUrl(issuer) || isLoopbackUrl(options.todoResource) || isLoopbackUrl(options.jwksUrl)
 
   return {
     async verifyAccessToken(token: string, requiredScope: string): Promise<AuthPrincipal> {
@@ -162,38 +189,63 @@ export function createExternalAuthVerifier(options: ExternalAuthVerifierOptions)
         throw new AuthVerificationError(503, 'status_unavailable', '账号状态服务尚未配置')
 
       let payload: Record<string, unknown>
-      try {
-        const verified = await jwtVerify(token, jwks, {
-          issuer,
-          algorithms: algs,
-          ...(expectedTyp
-            ? { typ: expectedTyp }
-            : {}),
-          ...(maxTokenAgeSeconds > 0
-            ? { maxTokenAge: `${maxTokenAgeSeconds}s` }
-            : {}),
-          requiredClaims: requireAzpMatch
-            ? [
-                'sub',
-                'iat',
-                'exp',
-                'azp',
-                'client_id',
-              ]
-            : ['sub', 'iat', 'exp'],
-        })
-        payload = verified.payload as Record<string, unknown>
-      }
-      catch (error) {
-        if (
-          error instanceof errors.JWKSInvalid
-          || error instanceof errors.JWKSTimeout
-          || error instanceof TypeError
-          || (error instanceof errors.JOSEError && error.code === 'ERR_JOSE_GENERIC')
-        ) {
-          throw new AuthVerificationError(503, 'auth_unavailable', '无法验证外部认证密钥，请稍后重试')
+      if (usesYunleAuthSdk) {
+        try {
+          const verified = await verifyYunleAccessToken(token, {
+            resource: options.todoResource,
+            issuer,
+            jwksUri: options.jwksUrl,
+            ...(maxTokenAgeSeconds > 0
+              ? { maxTokenAgeSeconds }
+              : {}),
+            allowLocalhostHttp,
+          }, {
+            ...(options.jwks
+              ? { key: options.jwks }
+              : {}),
+          })
+          payload = verified.claims as Record<string, unknown>
         }
-        throw new AuthVerificationError(401, 'invalid_token', '访问令牌已过期或签名无效')
+        catch (error) {
+          if (error instanceof YunleAuthVerificationError && error.statusCode === 503)
+            throw new AuthVerificationError(503, 'auth_unavailable', '无法验证外部认证密钥，请稍后重试')
+          throw new AuthVerificationError(401, 'invalid_token', '访问令牌已过期或签名无效')
+        }
+      }
+      else {
+        try {
+          const verified = await jwtVerify(token, jwks, {
+            issuer,
+            algorithms: algs,
+            ...(expectedTyp
+              ? { typ: expectedTyp }
+              : {}),
+            ...(maxTokenAgeSeconds > 0
+              ? { maxTokenAge: `${maxTokenAgeSeconds}s` }
+              : {}),
+            requiredClaims: requireAzpMatch
+              ? [
+                  'sub',
+                  'iat',
+                  'exp',
+                  'azp',
+                  'client_id',
+                ]
+              : ['sub', 'iat', 'exp'],
+          })
+          payload = verified.payload as Record<string, unknown>
+        }
+        catch (error) {
+          if (
+            error instanceof errors.JWKSInvalid
+            || error instanceof errors.JWKSTimeout
+            || error instanceof TypeError
+            || (error instanceof errors.JOSEError && error.code === 'ERR_JOSE_GENERIC')
+          ) {
+            throw new AuthVerificationError(503, 'auth_unavailable', '无法验证外部认证密钥，请稍后重试')
+          }
+          throw new AuthVerificationError(401, 'invalid_token', '访问令牌已过期或签名无效')
+        }
       }
 
       if (!validateAudienceClaim(payload.aud, options.todoResource, allowedExtraAud))

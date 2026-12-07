@@ -47,6 +47,7 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -90,6 +91,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -119,6 +121,7 @@ import `fun`.yunle.todo.auth.TodoAuthManager
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
+import `fun`.yunle.todo.data.BackupImportOutcome
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
@@ -153,6 +156,7 @@ sealed interface TodoFilter {
 
 enum class TodoSortMode(val key: String, val label: String) {
     DEFAULT("default", "默认排序"),
+    MANUAL("manual", "自定义排序"),
     DUE_DATE("due", "按截止日期"),
     IMPORTANCE("importance", "按重要性"),
     UPDATED("updated", "按最近更新"),
@@ -473,6 +477,9 @@ fun TodoHomeScreen(
                         onToggleComplete = ::handleToggleComplete,
                         onToggleImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        onReorderTasks = { fromIndex, toIndex ->
+                            repository.reorderTasks(activeTasks, fromIndex, toIndex)
+                        },
                         onCreateTask = { title, inMyDay, dueToday, important ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
                             repository.createTask(
@@ -566,6 +573,9 @@ fun TodoHomeScreen(
                         onToggleComplete = ::handleToggleComplete,
                         onToggleImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        onReorderTasks = { fromIndex, toIndex ->
+                            repository.reorderTasks(activeTasks, fromIndex, toIndex)
+                        },
                         onCreateTask = { title, inMyDay, dueToday, important ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
                             repository.createTask(
@@ -703,6 +713,9 @@ fun TodoHomeScreen(
                 onExportBackupJson = { expectedUid, expectedSessionId ->
                     repository.exportBackupJson(expectedUid, expectedSessionId)
                 },
+                onImportBackupJson = { rawJson, expectedUid, expectedSessionId ->
+                    repository.importBackupJson(rawJson, expectedUid, expectedSessionId)
+                },
                 onSignOut = {
                     onSignOut()
                     showSyncSheet = false
@@ -741,6 +754,7 @@ private fun TaskListPane(
     onToggleComplete: (TodoTaskItem) -> Unit,
     onToggleImportant: (TodoTaskItem) -> Unit,
     onClickTask: (String) -> Unit,
+    onReorderTasks: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
     onCreateTask: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean) -> Unit,
 ) {
     var showSortMenu by remember { mutableStateOf(false) }
@@ -1029,7 +1043,11 @@ private fun TaskListPane(
                             }
                         }
                     } else {
-                        items(activeTasks, key = { it.id }) { task ->
+                        val showReorderControls = sortMode == TodoSortMode.MANUAL &&
+                            activeFilter !is TodoFilter.Planned &&
+                            !isSearching &&
+                            activeTasks.size > 1
+                        itemsIndexed(activeTasks, key = { _, task -> task.id }) { index, task ->
                             TaskRowCard(
                                 task = task,
                                 listTitle = if (activeFilter is TodoFilter.CustomList && !isSearching) {
@@ -1041,6 +1059,11 @@ private fun TaskListPane(
                                 onToggleComplete = { onToggleComplete(task) },
                                 onToggleImportant = { onToggleImportant(task) },
                                 onClick = { onClickTask(task.id) },
+                                showReorderControls = showReorderControls,
+                                canMoveUp = index > 0,
+                                canMoveDown = index < activeTasks.lastIndex,
+                                onMoveUp = { onReorderTasks(index, index - 1) },
+                                onMoveDown = { onReorderTasks(index, index + 1) },
                             )
                         }
                     }
@@ -1114,6 +1137,12 @@ private fun sortActiveTasks(
             .thenByDescending { it.value.isImportant }
             .thenByDescending { it.updatedAt },
     )
+    TodoSortMode.MANUAL -> tasks.sortedWith(
+        compareBy<TodoTaskItem> {
+            it.value.sortOrder?.takeIf { order -> order.isFinite() } ?: Double.POSITIVE_INFINITY
+        }
+            .thenByDescending { it.updatedAt },
+    )
     TodoSortMode.DUE_DATE -> tasks.sortedWith(
         compareBy<TodoTaskItem> { it.value.dueDateKey ?: "9999-99-99" }
             .thenByDescending { it.value.isImportant }
@@ -1135,6 +1164,11 @@ internal fun TaskRowCard(
     onToggleComplete: () -> Unit,
     onToggleImportant: () -> Unit,
     onClick: () -> Unit,
+    showReorderControls: Boolean = false,
+    canMoveUp: Boolean = false,
+    canMoveDown: Boolean = false,
+    onMoveUp: () -> Unit = {},
+    onMoveDown: () -> Unit = {},
 ) {
     val completed = task.value.isCompleted
     val dueDisplay = remember(task.value.dueDateKey, today) {
@@ -1322,6 +1356,45 @@ internal fun TaskRowCard(
                                 )
                             }
                         }
+                    }
+                }
+            }
+
+            if (showReorderControls) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = onMoveUp,
+                        enabled = canMoveUp,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_chevron_down),
+                            contentDescription = "上移",
+                            tint = if (canMoveUp) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                            },
+                            modifier = Modifier
+                                .size(16.dp)
+                                .rotate(180f),
+                        )
+                    }
+                    IconButton(
+                        onClick = onMoveDown,
+                        enabled = canMoveDown,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_chevron_down),
+                            contentDescription = "下移",
+                            tint = if (canMoveDown) {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                            },
+                            modifier = Modifier.size(16.dp),
+                        )
                     }
                 }
             }
@@ -1822,6 +1895,7 @@ private fun SyncInfoSheet(
     onSyncNow: () -> Unit,
     onMigrateLocal: () -> Unit,
     onExportBackupJson: (expectedUid: String, expectedSessionId: String?) -> String,
+    onImportBackupJson: (rawJson: String, expectedUid: String, expectedSessionId: String?) -> BackupImportOutcome,
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -1829,6 +1903,7 @@ private fun SyncInfoSheet(
     val lifecycleOwner = LocalLifecycleOwner.current
     var backupFeedback by remember { mutableStateOf<String?>(null) }
     var pendingExportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var pendingImportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var widgetPinFeedback by remember { mutableStateOf<String?>(null) }
     var hasNotificationPermission by remember {
         mutableStateOf(checkNotificationPermission(context))
@@ -1862,6 +1937,47 @@ private fun SyncInfoSheet(
             backupFeedback = outcome.fold(
                 onSuccess = { "已导出当前分区 JSON 备份" },
                 onFailure = { err -> "导出备份失败：${err.message ?: "未知错误"}" },
+            )
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        val importTarget = pendingImportTarget
+        pendingImportTarget = null
+        if (uri == null || importTarget == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val outcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    val maxBytes = 10 * 1024 * 1024
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        val buffer = ByteArray(16 * 1024)
+                        val out = java.io.ByteArrayOutputStream()
+                        var total = 0
+                        while (true) {
+                            val read = stream.read(buffer)
+                            if (read <= 0) break
+                            total += read
+                            if (total > maxBytes) {
+                                error("文件超过 10 MB 上限")
+                            }
+                            out.write(buffer, 0, read)
+                        }
+                        out.toByteArray()
+                    } ?: error("无法读取备份文件")
+                    val rawJson = bytes.toString(Charsets.UTF_8)
+                    onImportBackupJson(rawJson, importTarget.first, importTarget.second)
+                }
+            }
+            backupFeedback = outcome.fold(
+                onSuccess = { res ->
+                    if (res.listsImported == 0 && res.tasksImported == 0 && res.skipped > 0) {
+                        "备份内 ${res.skipped} 条记录均已存在，无需重复导入"
+                    } else {
+                        "已导入 ${res.listsImported} 个清单和 ${res.tasksImported} 条待办（跳过 ${res.skipped} 项已存在）"
+                    }
+                },
+                onFailure = { err -> "导入备份失败：${err.message ?: "未知错误"}" },
             )
         }
     }
@@ -2125,11 +2241,20 @@ private fun SyncInfoSheet(
             ) {
                 Text("导出当前分区 JSON 备份")
             }
+            OutlinedButton(
+                onClick = {
+                    pendingImportTarget = activeUid to authSnapshot.sessionId
+                    importLauncher.launch(arrayOf("application/json", "text/plain"))
+                },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("导入 JSON 备份恢复")
+            }
             if (!backupFeedback.isNullOrBlank()) {
                 Text(
                     text = backupFeedback!!,
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (backupFeedback!!.startsWith("导出备份失败")) {
+                    color = if (backupFeedback!!.startsWith("导出备份失败") || backupFeedback!!.startsWith("导入备份失败")) {
                         MaterialTheme.colorScheme.error
                     } else {
                         MaterialTheme.colorScheme.primary
@@ -2237,6 +2362,15 @@ private fun SyncInfoSheet(
                         },
                     ) {
                         Text("微软 To Do 导入（网页版）")
+                    }
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
+                            }
+                        },
+                    ) {
+                        Text("Dot. 墨水屏集成（网页版）")
                     }
                 }
                 if (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty()) {

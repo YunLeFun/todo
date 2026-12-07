@@ -169,6 +169,9 @@ struct TodoRootView: View {
                 onExportBackupJson: {
                     repo.exportBackupJson()
                 },
+                onImportBackupJson: { rawJson, expectedUid, expectedSessionId in
+                    try repo.importBackupJson(rawJson, expectedUid: expectedUid, expectedSessionId: expectedSessionId)
+                },
                 onSignOut: {
                     container.signOut()
                 }
@@ -397,6 +400,9 @@ struct TodoRootView: View {
             },
             onDeleteCustomList: { listId in
                 deletingListId = listId
+            },
+            onMoveTasks: { orderedTasks, fromOffsets, toOffset in
+                repo.reorderTasks(orderedTasks: orderedTasks, fromOffsets: fromOffsets, toOffset: toOffset)
             }
         )
     }

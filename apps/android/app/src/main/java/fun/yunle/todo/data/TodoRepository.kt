@@ -26,6 +26,7 @@ import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONObject
 import java.time.LocalDate
 import java.util.UUID
 
@@ -53,6 +54,14 @@ data class TaskCompletionResult(
     val spawnedSuccessor: TodoTaskItem?,
     val previousStatus: TodoStatus,
 )
+
+data class BackupImportOutcome(
+    val listsImported: Int,
+    val tasksImported: Int,
+    val skipped: Int,
+)
+
+class BackupImportException(message: String) : IllegalArgumentException(message)
 
 class TodoRepository(
     private val localStore: TodoLocalStore,
@@ -662,6 +671,7 @@ class TodoRepository(
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
+        sortOrder: OptionalPatch<Double?> = OptionalPatch.Unchanged,
     ): TodoTaskItem? {
         if (title != null && !isValidTitle(title.trim())) return null
         val record = synchronized(lock) {
@@ -686,6 +696,7 @@ class TodoRepository(
                     myDayDate = myDayDate,
                     noteText = noteText,
                     checklistItems = checklistItems,
+                    sortOrder = sortOrder,
                 )
                 if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
                     return@completeTaskWithRecurrence MutationDraft.Abort
@@ -697,6 +708,58 @@ class TodoRepository(
         }
         notifyMutated()
         return record.toTaskItemOrNull()
+    }
+
+    fun reorderTasks(
+        orderedTasks: List<TodoTaskItem>,
+        fromIndex: Int,
+        toIndex: Int,
+    ): Boolean {
+        if (
+            fromIndex !in orderedTasks.indices ||
+            toIndex !in orderedTasks.indices ||
+            fromIndex == toIndex
+        ) {
+            return false
+        }
+
+        val reordered = orderedTasks.toMutableList()
+        val moved = reordered.removeAt(fromIndex)
+        reordered.add(toIndex, moved)
+
+        val prev = reordered.getOrNull(toIndex - 1)
+        val next = reordered.getOrNull(toIndex + 1)
+        val prevOrder = prev?.value?.sortOrder?.takeIf { it.isFinite() }
+        val nextOrder = next?.value?.sortOrder?.takeIf { it.isFinite() }
+
+        val step = 1024.0
+        val minGap = 1e-4
+
+        val updates = buildList {
+            if (prev != null && next != null && prevOrder != null && nextOrder != null && nextOrder - prevOrder >= minGap) {
+                add(moved.id to ((prevOrder + nextOrder) / 2.0))
+            } else if (prev == null && next != null && nextOrder != null) {
+                add(moved.id to (nextOrder - step))
+            } else if (next == null && prev != null && prevOrder != null) {
+                add(moved.id to (prevOrder + step))
+            } else {
+                reordered.forEachIndexed { idx, item ->
+                    val targetOrder = (idx + 1) * step
+                    if (item.value.sortOrder != targetOrder) {
+                        add(item.id to targetOrder)
+                    }
+                }
+            }
+        }
+
+        if (updates.isEmpty()) return false
+        var allOk = true
+        for ((id, nextSortOrder) in updates) {
+            if (updateTask(taskId = id, sortOrder = OptionalPatch.Set(nextSortOrder)) == null) {
+                allOk = false
+            }
+        }
+        return allOk
     }
 
     fun addChecklistItem(taskId: String, displayName: String): TodoTaskItem? {
@@ -1005,6 +1068,208 @@ class TodoRepository(
             throw SessionSwitchedException()
         }
         localStore.exportLocalSnapshotJson(activeUid)
+    }
+
+    fun importBackupJson(
+        rawJson: String,
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+    ): BackupImportOutcome {
+        val outcome = synchronized(lock) {
+            if (expectedUid != null && expectedUid != activeUid) {
+                throw SessionSwitchedException()
+            }
+            if (expectedSessionId != null && expectedSessionId != activeSessionId) {
+                throw SessionSwitchedException()
+            }
+
+            val root = runCatching { JSONObject(rawJson) }.getOrNull()
+                ?: throw BackupImportException("备份文件不是有效的 JSON 格式")
+            if (root.opt("format") as? String != "yunlefun/todo-backup") {
+                throw BackupImportException("不支持的备份格式（需为 yunlefun/todo-backup）")
+            }
+            val rawRecords = root.optJSONArray("records")
+                ?: throw BackupImportException("不支持的备份格式（需为 yunlefun/todo-backup）")
+
+            data class PreparedBackupItem(
+                val id: String,
+                val kind: TodoRecordKind,
+                val valueJson: String,
+            )
+
+            val listItems = mutableListOf<PreparedBackupItem>()
+            val taskItems = mutableListOf<PreparedBackupItem>()
+            var invalidCount = 0
+
+            for (i in 0 until rawRecords.length()) {
+                val rec = rawRecords.optJSONObject(i)
+                if (rec == null) {
+                    invalidCount += 1
+                    continue
+                }
+                if (rec.has("deletedAt") && !rec.isNull("deletedAt")) {
+                    continue
+                }
+                val rawId = rec.opt("id") as? String
+                val normalizedId = rawId?.trim()?.lowercase().orEmpty()
+                val kindRaw = rec.opt("kind") as? String
+                val kind = kindRaw?.let { TodoRecordKind.fromWire(it) }
+                val rawValueObj = rec.optJSONObject("value")
+                if (normalizedId.isEmpty() || kind == null || rawValueObj == null) {
+                    invalidCount += 1
+                    continue
+                }
+                val valueObj = JSONObject(rawValueObj.toString())
+
+                when (kind) {
+                    TodoRecordKind.LIST -> {
+                        val trimmedTitle = (valueObj.opt("title") as? String)?.trim().orEmpty()
+                        if (!isValidTitle(trimmedTitle)) {
+                            invalidCount += 1
+                            continue
+                        }
+                        if (valueObj.has("group") && !valueObj.isNull("group")) {
+                            val groupObj = valueObj.optJSONObject("group")
+                            val gid = (groupObj?.opt("id") as? String)?.trim().orEmpty()
+                            val gname = (groupObj?.opt("name") as? String)?.trim().orEmpty()
+                            val sanitized = sanitizeGroupRef(TodoListGroupRef(id = gid, name = gname))
+                            if (sanitized != null) {
+                                valueObj.put(
+                                    "group",
+                                    JSONObject().apply {
+                                        put("id", sanitized.id)
+                                        put("name", sanitized.name)
+                                    },
+                                )
+                            } else {
+                                valueObj.remove("group")
+                            }
+                        } else if (valueObj.has("group")) {
+                            valueObj.remove("group")
+                        }
+                        val valueJson = valueObj.toString()
+                        if (!TodoJson.fitsMutationPayloadLimit(valueJson)) {
+                            invalidCount += 1
+                            continue
+                        }
+                        listItems.add(PreparedBackupItem(id = normalizedId, kind = TodoRecordKind.LIST, valueJson = valueJson))
+                    }
+
+                    TodoRecordKind.TASK -> {
+                        val trimmedTitle = (valueObj.opt("title") as? String)?.trim().orEmpty()
+                        if (!isValidTitle(trimmedTitle)) {
+                            invalidCount += 1
+                            continue
+                        }
+                        if (valueObj.has("body") && !valueObj.isNull("body")) {
+                            val rawBody = valueObj.opt("body")
+                            when (rawBody) {
+                                is JSONObject -> {
+                                    if (rawBody.opt("content") !is String) {
+                                        invalidCount += 1
+                                        continue
+                                    }
+                                }
+                                is String -> Unit
+                                else -> {
+                                    invalidCount += 1
+                                    continue
+                                }
+                            }
+                        }
+                        if (valueObj.has("status") && !valueObj.isNull("status")) {
+                            if (valueObj.opt("status") !is String) {
+                                invalidCount += 1
+                                continue
+                            }
+                        } else {
+                            valueObj.put("status", TodoStatus.NOT_STARTED.wireValue)
+                        }
+                        val valueJson = valueObj.toString()
+                        if (!TodoJson.fitsMutationPayloadLimit(valueJson)) {
+                            invalidCount += 1
+                            continue
+                        }
+                        taskItems.add(PreparedBackupItem(id = normalizedId, kind = TodoRecordKind.TASK, valueJson = valueJson))
+                    }
+                }
+            }
+
+            if (invalidCount > 0) {
+                throw BackupImportException("备份文件中包含 $invalidCount 条格式无效或超出大小限制的记录")
+            }
+            if (listItems.isEmpty() && taskItems.isEmpty()) {
+                return@synchronized BackupImportOutcome(listsImported = 0, tasksImported = 0, skipped = 0)
+            }
+
+            val uid = activeUid
+            val localOnly = isLocalOnly
+            val validListIds = loadSnapshotLists(uid).mapTo(mutableSetOf()) { it.id }
+            for (item in listItems) {
+                validListIds.add(item.id)
+            }
+
+            val seenIds = mutableSetOf<String>()
+            var listsImported = 0
+            var tasksImported = 0
+            var skipped = 0
+
+            for (item in listItems) {
+                if (!seenIds.add(item.id) || localStore.getRecord(uid, item.id) != null) {
+                    skipped += 1
+                    continue
+                }
+                syncEngine.enqueueMutation(
+                    uid = uid,
+                    id = item.id,
+                    kind = TodoRecordKind.LIST,
+                    expectedVersion = 0,
+                    valueJson = item.valueJson,
+                    localOnly = localOnly,
+                )
+                listsImported += 1
+            }
+
+            for (item in taskItems) {
+                if (!seenIds.add(item.id) || localStore.getRecord(uid, item.id) != null) {
+                    skipped += 1
+                    continue
+                }
+                val parsedTask = TodoJson.parseTaskValue(item.valueJson)
+                val normalizedListId = parsedTask.listId?.trim()?.lowercase()
+                val finalJson = if (!normalizedListId.isNullOrEmpty() && !validListIds.contains(normalizedListId)) {
+                    TodoJson.updateTaskJson(
+                        existingRawJson = item.valueJson,
+                        listId = OptionalPatch.Set(null),
+                    )
+                } else {
+                    item.valueJson
+                }
+                syncEngine.enqueueMutation(
+                    uid = uid,
+                    id = item.id,
+                    kind = TodoRecordKind.TASK,
+                    expectedVersion = 0,
+                    valueJson = finalJson,
+                    localOnly = localOnly,
+                )
+                tasksImported += 1
+            }
+
+            if (listsImported > 0 || tasksImported > 0) {
+                _snapshot.value = buildSnapshot(uid)
+            }
+            BackupImportOutcome(
+                listsImported = listsImported,
+                tasksImported = tasksImported,
+                skipped = skipped,
+            )
+        }
+
+        if (outcome.listsImported > 0 || outcome.tasksImported > 0) {
+            notifyMutated()
+        }
+        return outcome
     }
 
     fun getWidgetTasks(limit: Int = 15, today: LocalDate = LocalDate.now()): List<TodoTaskItem> =

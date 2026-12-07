@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AccountSyncSheet: View {
     let authSnapshot: AuthSnapshot
@@ -11,6 +12,7 @@ struct AccountSyncSheet: View {
     let onSyncNow: () async -> Void
     let onMigrateLocalData: () -> GuestMigrationOutcome
     let onExportBackupJson: () -> String
+    let onImportBackupJson: (_ rawJson: String, _ expectedUid: String, _ expectedSessionId: String?) throws -> BackupImportOutcome
     let onSignOut: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -20,6 +22,10 @@ struct AccountSyncSheet: View {
     @State private var migrationToast: String?
     @State private var exportedFileURL: URL?
     @State private var exportErrorMessage: String?
+    @State private var isBackupImporterPresented = false
+    @State private var importFeedbackMessage: String?
+    @State private var importFeedbackIsError = false
+    @State private var pendingImportTarget: (uid: String, sessionId: String?)?
 
     var body: some View {
         NavigationStack {
@@ -152,7 +158,7 @@ struct AccountSyncSheet: View {
                 }
 
                 if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
-                    Section("微软 To Do 迁移") {
+                    Section("网页版扩展工具") {
                         Button {
                             openURL(webUrl)
                         } label: {
@@ -164,6 +170,22 @@ struct AccountSyncSheet: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+
+                        Button {
+                            openURL(webUrl)
+                        } label: {
+                            HStack {
+                                Label("Dot. 墨水屏外部集成（网页版）", systemImage: "rectangle.inset.filled")
+                                Spacer()
+                                Image(systemName: "arrow.up.right.square")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Text("在网页版「外部集成（墨水屏）」绑定设备后，手机端变更待办将自动异步推送至 Dot. 墨水屏。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
@@ -180,6 +202,17 @@ struct AccountSyncSheet: View {
                         } label: {
                             Label("导出当前分区 JSON 备份", systemImage: "doc.badge.arrow.up")
                         }
+                    }
+                    Button {
+                        pendingImportTarget = (uid: snapshot.activeUid, sessionId: authSnapshot.sessionId)
+                        isBackupImporterPresented = true
+                    } label: {
+                        Label("导入 JSON 备份恢复", systemImage: "square.and.arrow.down")
+                    }
+                    if let importFeedbackMessage {
+                        Text(importFeedbackMessage)
+                            .font(.caption)
+                            .foregroundStyle(importFeedbackIsError ? TodoColors.overdueRed : TodoColors.todayGreen)
                     }
                     if let exportErrorMessage {
                         Text(exportErrorMessage)
@@ -214,12 +247,20 @@ struct AccountSyncSheet: View {
             .onChange(of: snapshot.activeUid) { _, _ in
                 clearPreparedBackup()
                 migrationToast = nil
+                importFeedbackMessage = nil
             }
             .onChange(of: authSnapshot.uid) { _, _ in
                 clearPreparedBackup()
             }
             .onDisappear {
                 clearPreparedBackup()
+            }
+            .fileImporter(
+                isPresented: $isBackupImporterPresented,
+                allowedContentTypes: [.json],
+                allowsMultipleSelection: false
+            ) { result in
+                handleBackupImportResult(result)
             }
             .task(id: "\(authSnapshot.status.rawValue)|\(authSnapshot.uid ?? "")|\(authSnapshot.sessionId ?? "")") {
                 guard authSnapshot.status == .authenticated else { return }
@@ -302,6 +343,54 @@ struct AccountSyncSheet: View {
             exportedFileURL = url
         } catch {
             exportErrorMessage = "写入临时备份文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func handleBackupImportResult(_ result: Result<[URL], Error>) {
+        let target = pendingImportTarget ?? (uid: snapshot.activeUid, sessionId: authSnapshot.sessionId)
+        pendingImportTarget = nil
+        switch result {
+        case .failure(let error):
+            importFeedbackIsError = true
+            importFeedbackMessage = "读取备份失败：\(error.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let attrs = try url.resourceValues(forKeys: [.fileSizeKey])
+                if let fileSize = attrs.fileSize, fileSize > 10 * 1024 * 1024 {
+                    importFeedbackIsError = true
+                    importFeedbackMessage = "导入备份失败：文件超过 10 MB 上限"
+                    return
+                }
+                let data = try Data(contentsOf: url)
+                guard data.count <= 10 * 1024 * 1024 else {
+                    importFeedbackIsError = true
+                    importFeedbackMessage = "导入备份失败：文件超过 10 MB 上限"
+                    return
+                }
+                guard let rawJson = String(data: data, encoding: .utf8) else {
+                    importFeedbackIsError = true
+                    importFeedbackMessage = "导入备份失败：仅支持 UTF-8 编码的 JSON 文件"
+                    return
+                }
+                let outcome = try onImportBackupJson(rawJson, target.uid, target.sessionId)
+                importFeedbackIsError = false
+                if outcome.listsImported == 0 && outcome.tasksImported == 0 && outcome.skipped > 0 {
+                    importFeedbackMessage = "备份内 \(outcome.skipped) 条记录均已存在，无需重复导入"
+                } else {
+                    importFeedbackMessage = "已导入 \(outcome.listsImported) 个清单和 \(outcome.tasksImported) 条待办（跳过 \(outcome.skipped) 项已存在）"
+                }
+            } catch {
+                importFeedbackIsError = true
+                let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                importFeedbackMessage = "导入备份失败：\(detail)"
+            }
         }
     }
 

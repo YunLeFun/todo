@@ -129,6 +129,16 @@ function validateListGroup(raw: unknown): TodoListGroupRef {
   return { id: raw.id, name: raw.name }
 }
 
+function validateOptionalSortOrder(rawValue: Record<string, unknown>): number | null | undefined {
+  if (!('sortOrder' in rawValue) || rawValue.sortOrder === undefined)
+    return undefined
+  if (rawValue.sortOrder === null)
+    return null
+  if (typeof rawValue.sortOrder !== 'number' || !Number.isFinite(rawValue.sortOrder))
+    throw new MutationValidationError(400, 'invalid_sort_order', 'sortOrder 必须是有限数值')
+  return rawValue.sortOrder
+}
+
 function validateListKeysAndGroup(rawValue: Record<string, unknown>): TodoListValue {
   for (const key of Object.keys(rawValue)) {
     if (key !== 'title' && key !== 'group')
@@ -206,6 +216,11 @@ function normalizeAndValidateValue(
     title: rawTitle,
     status: status as TodoTaskValue['status'],
   }
+  const sortOrder = validateOptionalSortOrder(rawValue)
+  if (sortOrder === null)
+    delete normalized.sortOrder
+  else if (sortOrder !== undefined)
+    normalized.sortOrder = sortOrder
 
   let listId: string | null = null
   if (dialect === 'postgres') {
@@ -405,6 +420,7 @@ export async function validateImportRequest(
         throw new MutationValidationError(400, 'invalid_import', '导入任务状态值无效')
       if (rawValue.listId != null && (typeof rawValue.listId !== 'string' || !UUID_RE.test(rawValue.listId)))
         throw new MutationValidationError(400, 'invalid_import', '导入任务的 listId 必须是有效 UUID')
+      const importSortOrder = validateOptionalSortOrder(rawValue)
       listId = typeof rawValue.listId === 'string'
         ? rawValue.listId.toLowerCase()
         : null
@@ -413,6 +429,8 @@ export async function validateImportRequest(
           ? { ...rawValue, listId }
           : { ...rawValue }
       ) as TodoTaskValue
+      if (importSortOrder === null)
+        delete (normalizedValue as Record<string, unknown>).sortOrder
       pgValue = (
         typeof rawValue.listId === 'string'
           ? {

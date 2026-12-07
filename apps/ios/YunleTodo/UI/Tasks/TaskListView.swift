@@ -32,6 +32,7 @@ struct TaskListView: View {
     let onQuickAdd: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?) -> Bool
     let onRenameCustomList: ((_ listId: String) -> Void)?
     let onDeleteCustomList: ((_ listId: String) -> Void)?
+    var onMoveTasks: ((_ orderedTasks: [TodoTaskItem], _ fromOffsets: IndexSet, _ toOffset: Int) -> Void)? = nil
 
     @State private var showCompleted: Bool = false
     @Environment(\.colorScheme) private var colorScheme
@@ -124,6 +125,10 @@ struct TaskListView: View {
                             showListChip: showListChip,
                             showMyDayBadge: showMyDayBadge
                         )
+                    }
+                    .onMove { offsets, destination in
+                        sortMode = .manual
+                        onMoveTasks?(activeTasks, offsets, destination)
                     }
                 }
             }
@@ -429,6 +434,15 @@ struct TaskListView: View {
                 let lDate = lhs.value.dueDateKey ?? "9999-99-99"
                 let rDate = rhs.value.dueDateKey ?? "9999-99-99"
                 if lDate != rDate { return lDate < rDate }
+                return lhs.updatedAt > rhs.updatedAt
+            }
+        case .manual:
+            return tasks.sorted { lhs, rhs in
+                let lOrder = lhs.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? Double.infinity
+                let rOrder = rhs.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? Double.infinity
+                if lOrder != rOrder {
+                    return lOrder < rOrder
+                }
                 return lhs.updatedAt > rhs.updatedAt
             }
         case .dueDate:

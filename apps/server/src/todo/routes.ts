@@ -1,5 +1,6 @@
 import type { Context } from 'hono'
 import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
+import type { TodoEventHub } from './events.js'
 import type { TodoStore } from './store.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
@@ -18,7 +19,16 @@ export interface CreateTodoRoutesOptions {
   store: TodoStore
   authVerifier: AuthVerifier
   webClientIds?: string[]
+  eventHub?: TodoEventHub
+  sseHeartbeatMs?: number
   onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
+}
+
+const DEFAULT_SSE_HEARTBEAT_MS = 25_000
+const sseEncoder = new TextEncoder()
+
+function formatSseFrame(eventName: string, payload: unknown): Uint8Array {
+  return sseEncoder.encode(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
 }
 
 function tryGetWaitUntil(c: Context): ((promise: Promise<unknown>) => void) | undefined {
@@ -163,6 +173,7 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
       c.header('Cache-Control', 'private, no-store')
 
       if (result.status === 'ok') {
+        options.eventHub?.publish(principalOrResp.uid, 'mutation')
         try {
           options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
         }
@@ -226,6 +237,7 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     try {
       const result = await options.store.importBatch(principalOrResp.uid, items, applyChanges)
       if (applyChanges && result.items.some(item => item.status === 'created')) {
+        options.eventHub?.publish(principalOrResp.uid, 'import')
         try {
           options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
         }
@@ -271,6 +283,101 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
         return handled
       throw error
     }
+  })
+
+  app.get('/events', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:read')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    const uid = principalOrResp.uid
+    const heartbeatMs = options.sseHeartbeatMs ?? DEFAULT_SSE_HEARTBEAT_MS
+    let cleanup: (() => void) | null = null
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        let closed = false
+        let heartbeatTimer: ReturnType<typeof setInterval> | null = null
+        let unsubscribe: (() => void) | null = null
+        let onAbortListener: (() => void) | null = null
+
+        const teardown = (shouldCloseController: boolean) => {
+          if (closed)
+            return
+          closed = true
+          if (heartbeatTimer !== null) {
+            clearInterval(heartbeatTimer)
+            heartbeatTimer = null
+          }
+          unsubscribe?.()
+          unsubscribe = null
+          if (onAbortListener) {
+            c.req.raw.signal.removeEventListener('abort', onAbortListener)
+            onAbortListener = null
+          }
+          if (shouldCloseController) {
+            try {
+              controller.close()
+            }
+            catch {
+              // Ignore already-closed controller errors.
+            }
+          }
+        }
+
+        onAbortListener = () => teardown(true)
+        cleanup = () => teardown(false)
+
+        if (c.req.raw.signal.aborted) {
+          teardown(true)
+          return
+        }
+
+        c.req.raw.signal.addEventListener('abort', onAbortListener, { once: true })
+
+        controller.enqueue(formatSseFrame('connected', {
+          uid,
+          timestamp: new Date().toISOString(),
+        }))
+
+        if (options.eventHub) {
+          unsubscribe = options.eventHub.subscribe(uid, (event) => {
+            if (closed)
+              return
+            try {
+              controller.enqueue(formatSseFrame('todos_changed', event))
+            }
+            catch {
+              teardown(false)
+            }
+          })
+        }
+
+        if (heartbeatMs > 0) {
+          heartbeatTimer = setInterval(() => {
+            if (closed)
+              return
+            try {
+              controller.enqueue(sseEncoder.encode(': ping\n\n'))
+            }
+            catch {
+              teardown(false)
+            }
+          }, heartbeatMs)
+        }
+      },
+      cancel() {
+        cleanup?.()
+      },
+    })
+
+    return c.newResponse(stream, 200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'private, no-cache, no-store, no-transform',
+      'Connection': 'keep-alive',
+      'X-Accel-Buffering': 'no',
+      'Yunle-Todo-Subject': uid,
+    })
   })
 
   return app

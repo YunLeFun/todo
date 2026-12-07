@@ -1,4 +1,5 @@
 import type { PendingAuthFlow } from './types'
+import { derivePkceChallenge, generateRandomBase64Url } from '@yunlefun/auth'
 import { OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
 
 const PENDING_FLOW_KEY = 'yunlefun.todo.oauth.pending.v1'
@@ -8,29 +9,18 @@ function pendingFlowStorageKey(storageSuffix = ''): string {
   return `${PENDING_FLOW_KEY}${storageSuffix}`
 }
 
-function toBase64Url(bytes: Uint8Array): string {
-  let binary = ''
-  for (const byte of bytes)
-    binary += String.fromCharCode(byte)
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
-}
-
 /**
  * Generate a URL-safe cryptographically random token.
  */
 export function generateRandomToken(byteLength = 32): string {
-  const bytes = new Uint8Array(byteLength)
-  crypto.getRandomValues(bytes)
-  return toBase64Url(bytes)
+  return generateRandomBase64Url(byteLength)
 }
 
 /**
  * Compute an RFC 7636 S256 code challenge for a PKCE verifier.
  */
 export async function computeCodeChallenge(verifier: string): Promise<string> {
-  const encoded = new TextEncoder().encode(verifier)
-  const digest = await crypto.subtle.digest('SHA-256', encoded)
-  return toBase64Url(new Uint8Array(digest))
+  return derivePkceChallenge(verifier)
 }
 
 /**

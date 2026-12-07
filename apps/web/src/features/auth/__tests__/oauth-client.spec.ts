@@ -1,6 +1,6 @@
 import type { AuthConfig } from '../types'
 import { describe, expect, it, vi } from 'vitest'
-import { buildAuthorizeUrl, extractJwtScopes, fetchUserInfo } from '../oauth-client'
+import { buildAuthorizeUrl, exchangeAuthorizationCode, extractJwtScopes, fetchUserInfo, refreshAccessToken } from '../oauth-client'
 
 const config: AuthConfig = {
   authOrigin: 'https://auth.yunle.fun',
@@ -14,15 +14,15 @@ describe('oauthClient', () => {
   it('includes profile scope in authorization URL', () => {
     const url = new URL(buildAuthorizeUrl(config, {
       redirectUri: 'https://todo.yunle.fun/auth/callback',
-      state: 'state-123',
-      nonce: 'nonce-123',
-      codeChallenge: 'challenge-123',
+      state: 'state-1234567890abcdef',
+      nonce: 'nonce-1234567890abcdef',
+      codeChallenge: 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM',
     }))
     expect(url.searchParams.get('scope')?.split(' ')).toContain('profile')
   })
 
   it('fetches userinfo, validates sub, and sanitizes unsafe picture URLs', async () => {
-    const valid = await fetchUserInfo(config, 'at-123', async (input, init) => {
+    const valid = await fetchUserInfo(config, 'at-1234567890abcdef', async (input, init) => {
       expect(input).toBe('https://auth.yunle.fun/api/auth/oauth2/userinfo')
       expect(init?.credentials).toBe('omit')
       expect(init?.redirect).toBe('error')
@@ -44,7 +44,7 @@ describe('oauthClient', () => {
       },
     })
 
-    const unsafePicture = await fetchUserInfo(config, 'at-123', async () => Response.json({
+    const unsafePicture = await fetchUserInfo(config, 'at-1234567890abcdef', async () => Response.json({
       sub: 'uid-1',
       nickname: '备用昵称',
       picture: 'cloud://env.bucket/avatars/a.png',
@@ -58,15 +58,52 @@ describe('oauthClient', () => {
       },
     })
 
-    await expect(fetchUserInfo(config, 'at-123', async () => Response.json({
+    await expect(fetchUserInfo(config, 'at-1234567890abcdef', async () => Response.json({
       name: 'NoSub',
-    }))).rejects.toThrow('Userinfo payload missing sub')
+    }))).rejects.toThrow('Userinfo payload is missing sub')
+  })
+
+  it('exchanges authorization codes and refreshes tokens through @yunlefun/auth', async () => {
+    const exchanged = await exchangeAuthorizationCode(config, {
+      code: 'auth-code-123',
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+    }, async (input, init) => {
+      expect(input).toBe('https://auth.yunle.fun/api/auth/oauth2/token')
+      expect(init?.credentials).toBe('omit')
+      const body = new URLSearchParams(String(init?.body))
+      expect(body.get('grant_type')).toBe('authorization_code')
+      expect(body.get('code')).toBe('auth-code-123')
+      expect(body.get('client_id')).toBe('todo-web')
+      expect(body.get('resource')).toBe('https://todo-api.yunle.fun')
+      return Response.json({
+        access_token: 'at-exchanged-123456',
+        token_type: 'Bearer',
+        refresh_token: 'rt-exchanged-123456',
+        expires_in: 300,
+      })
+    })
+    expect(exchanged).toEqual({
+      access_token: 'at-exchanged-123456',
+      token_type: 'Bearer',
+      refresh_token: 'rt-exchanged-123456',
+      expires_in: 300,
+    })
+
+    const refreshed = await refreshAccessToken(config, 'rt-exchanged-123456', async () => Response.json({
+      access_token: 'at-refreshed-123456',
+      token_type: 'Bearer',
+      refresh_token: 'rt-refreshed-123456',
+      expires_in: 300,
+    }))
+    expect(refreshed.access_token).toBe('at-refreshed-123456')
+    expect(refreshed.refresh_token).toBe('rt-refreshed-123456')
   })
 
   it('aborts userinfo requests on timeout with AbortController fallback', async () => {
     vi.useFakeTimers()
     try {
-      const pending = fetchUserInfo(config, 'at-123', async (_input, init) => {
+      const pending = fetchUserInfo(config, 'at-1234567890abcdef', async (_input, init) => {
         return await new Promise<Response>((_resolve, reject) => {
           init?.signal?.addEventListener('abort', () => {
             reject(new DOMException('Aborted', 'AbortError'))

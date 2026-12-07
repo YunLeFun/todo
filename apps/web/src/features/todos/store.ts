@@ -45,7 +45,7 @@ import { createDefaultGroupStorage } from './group-storage'
 import { useToast } from './use-toast'
 
 export type SmartViewKey = 'today' | 'important' | 'planned' | 'inbox' | 'all' | 'completed'
-export type TodoSortMode = 'updated' | 'dueDate' | 'importance'
+export type TodoSortMode = 'updated' | 'dueDate' | 'importance' | 'manual'
 export type SyncOutcome = 'synced' | 'pending' | 'offline' | 'unauthenticated' | 'reauth_required' | 'conflict' | 'error' | 'aborted'
 export type ChecklistItemSelector = number | { id?: string, displayName: string, occurrence?: number }
 
@@ -473,6 +473,19 @@ export const useTodoStore = defineStore('todo', () => {
           ? 1
           : 0
         return ib - ia || compareDesc(a.updatedAt, b.updatedAt)
+      })
+    }
+    if (sortMode.value === 'manual') {
+      return [...active].sort((a, b) => {
+        const sa = typeof a.value.sortOrder === 'number' && Number.isFinite(a.value.sortOrder)
+          ? a.value.sortOrder
+          : Number.POSITIVE_INFINITY
+        const sb = typeof b.value.sortOrder === 'number' && Number.isFinite(b.value.sortOrder)
+          ? b.value.sortOrder
+          : Number.POSITIVE_INFINITY
+        if (sa !== sb)
+          return sa - sb
+        return compareDesc(a.updatedAt, b.updatedAt)
       })
     }
     return active
@@ -1376,6 +1389,92 @@ export const useTodoStore = defineStore('todo', () => {
       return res.ok
     })
     return Boolean(committed)
+  }
+
+  function computeReorderSortOrders(
+    orderedTasks: TodoTaskItem[],
+    fromIndex: number,
+    toIndex: number,
+  ): Array<{ id: string, sortOrder: number }> {
+    if (
+      fromIndex < 0
+      || toIndex < 0
+      || fromIndex >= orderedTasks.length
+      || toIndex >= orderedTasks.length
+      || fromIndex === toIndex
+    ) {
+      return []
+    }
+
+    const reordered = [...orderedTasks]
+    const [moved] = reordered.splice(fromIndex, 1)
+    reordered.splice(toIndex, 0, moved)
+
+    const prev = toIndex > 0
+      ? reordered[toIndex - 1]
+      : undefined
+    const next = toIndex < reordered.length - 1
+      ? reordered[toIndex + 1]
+      : undefined
+    const prevOrder = prev && typeof prev.value.sortOrder === 'number' && Number.isFinite(prev.value.sortOrder)
+      ? prev.value.sortOrder
+      : undefined
+    const nextOrder = next && typeof next.value.sortOrder === 'number' && Number.isFinite(next.value.sortOrder)
+      ? next.value.sortOrder
+      : undefined
+
+    const STEP = 1024
+    const MIN_GAP = 1e-4
+
+    if (prev && next && prevOrder !== undefined && nextOrder !== undefined && nextOrder - prevOrder >= MIN_GAP) {
+      return [
+        { id: moved.id, sortOrder: (prevOrder + nextOrder) / 2 },
+      ]
+    }
+    if (!prev && next && nextOrder !== undefined) {
+      return [
+        { id: moved.id, sortOrder: nextOrder - STEP },
+      ]
+    }
+    if (!next && prev && prevOrder !== undefined) {
+      return [
+        { id: moved.id, sortOrder: prevOrder + STEP },
+      ]
+    }
+
+    const updates: Array<{ id: string, sortOrder: number }> = []
+    for (let i = 0; i < reordered.length; i++) {
+      const item = reordered[i]
+      const targetOrder = (i + 1) * STEP
+      if (item.value.sortOrder !== targetOrder)
+        updates.push({ id: item.id, sortOrder: targetOrder })
+    }
+    return updates
+  }
+
+  async function reorderTasks(orderedTaskIds: string[], fromIndex: number, toIndex: number): Promise<boolean> {
+    if (fromIndex === toIndex || fromIndex < 0 || toIndex < 0 || fromIndex >= orderedTaskIds.length || toIndex >= orderedTaskIds.length)
+      return false
+    const resolvedTasks: TodoTaskItem[] = []
+    for (const id of orderedTaskIds) {
+      const task = getTaskById(id)
+      if (!task)
+        return false
+      resolvedTasks.push(task)
+    }
+
+    sortMode.value = 'manual'
+    const updates = computeReorderSortOrders(resolvedTasks, fromIndex, toIndex)
+    if (!updates.length)
+      return false
+
+    let allOk = true
+    for (const update of updates) {
+      const ok = await updateTask(update.id, { sortOrder: update.sortOrder })
+      if (!ok)
+        allOk = false
+    }
+    return allOk
   }
 
   async function completeTask(taskId: string): Promise<{ previousStatus: TodoStatus, seq: number, spawnedChildId?: string } | null> {
@@ -2597,6 +2696,7 @@ export const useTodoStore = defineStore('todo', () => {
     syncNow,
     createTask,
     updateTask,
+    reorderTasks,
     completeTask,
     undoCompleteTask,
     toggleTaskComplete,

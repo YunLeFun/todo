@@ -1328,4 +1328,48 @@ describe('useTodoStore', () => {
     await store2.switchPartition('uid-export-a')
     await expect(store2.exportJson()).rejects.toThrow('当前账号已切换')
   })
+
+  it('supports manual task reordering with initial rebalance and midpoint single-mutation updates', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage: createMemoryGroupStorage(),
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+
+    await store.switchPartition(null)
+    await store.createTask({ title: '任务 A' })
+    await store.createTask({ title: '任务 B' })
+    await store.createTask({ title: '任务 C' })
+
+    const initialIds = store.activeTasks.map(t => t.id)
+    expect(initialIds).toHaveLength(3)
+
+    // Move index 2 to index 0 -> initial rebalance assigns 1024, 2048, 3072
+    const reordered = await store.reorderTasks(initialIds, 2, 0)
+    expect(reordered).toBe(true)
+    expect(store.sortMode).toBe('manual')
+    expect(store.activeTasks.map(t => t.id)).toEqual([initialIds[2], initialIds[0], initialIds[1]])
+    expect(store.activeTasks.map(t => t.value.sortOrder)).toEqual([1024, 2048, 3072])
+
+    // Subsequent move into the middle only mutates the moved task (midpoint 2560)
+    const beforeVersions = store.activeTasks.map(t => t.version)
+    const movedId = store.activeTasks[0].id
+    await store.reorderTasks(store.activeTasks.map(t => t.id), 0, 1)
+    expect(store.activeTasks.map(t => t.id)).toEqual([initialIds[0], movedId, initialIds[1]])
+    expect(store.activeTasks.map(t => t.value.sortOrder)).toEqual([2048, 2560, 3072])
+    expect(store.activeTasks[0].version).toBe(beforeVersions[1])
+    expect(store.activeTasks[2].version).toBe(beforeVersions[2])
+    expect(store.activeTasks[1].version).toBeGreaterThan(beforeVersions[0])
+  })
 })

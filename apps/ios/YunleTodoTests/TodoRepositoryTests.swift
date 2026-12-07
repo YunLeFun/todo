@@ -353,4 +353,72 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         XCTAssertEqual(edited?.value.checklistItems.first?.isChecked, true)
         _ = rawNoId
     }
+
+    @MainActor
+    func testImportBackupJsonRestoresListsAndTasksDeduplicatesAndRejectsMalformed() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let workList = try XCTUnwrap(repo.createList(title: "工作清单"))
+        let task = try XCTUnwrap(repo.createTask(title: "核对备份", listId: workList.id, important: true))
+        let backupJson = repo.exportBackupJson()
+        XCTAssertFalse(backupJson.isEmpty)
+
+        // Switch to a clean cloud account partition and import the exported backup.
+        repo.setActiveSession(uid: "uid-backup-restore", sessionId: "sess-restore")
+        XCTAssertTrue(repo.snapshot.lists.isEmpty)
+        XCTAssertTrue(repo.snapshot.tasks.isEmpty)
+
+        let firstImport = try repo.importBackupJson(
+            backupJson,
+            expectedUid: "uid-backup-restore",
+            expectedSessionId: "sess-restore"
+        )
+        XCTAssertEqual(firstImport, BackupImportOutcome(listsImported: 1, tasksImported: 1, skipped: 0))
+        XCTAssertEqual(repo.snapshot.lists.first?.value.title, "工作清单")
+        XCTAssertEqual(repo.getTask(taskId: task.id)?.value.listId, workList.id)
+
+        // Repeating the import is idempotent and skips existing records.
+        let secondImport = try repo.importBackupJson(backupJson)
+        XCTAssertEqual(secondImport, BackupImportOutcome(listsImported: 0, tasksImported: 0, skipped: 2))
+
+        // Invalid records fail atomically without writing anything, and dangling listId falls back to Inbox.
+        let malformedJson = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-ok","kind":"task","value":{"title":"有效任务"}},{"id":"t-bad","kind":"task","value":{"title":"坏任务","body":{"content":123}}}]}"#
+        XCTAssertThrowsError(try repo.importBackupJson(malformedJson))
+        XCTAssertNil(repo.getTask(taskId: "t-ok"))
+
+        let danglingListJson = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-orphan","kind":"task","value":{"title":"孤儿清单任务","listId":"missing-list-id"}}]}"#
+        let orphanOutcome = try repo.importBackupJson(danglingListJson)
+        XCTAssertEqual(orphanOutcome, BackupImportOutcome(listsImported: 0, tasksImported: 1, skipped: 0))
+        XCTAssertNil(repo.getTask(taskId: "t-orphan")?.value.listId)
+    }
+
+    @MainActor
+    func testReorderTasksPersistsSortOrderAndUsesMidpoint() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let t1 = try XCTUnwrap(repo.createTask(title: "第一条"))
+        let t2 = try XCTUnwrap(repo.createTask(title: "第二条"))
+        let t3 = try XCTUnwrap(repo.createTask(title: "第三条"))
+
+        // Initial reorder moves index 2 -> 0, assigning 1024, 2048, 3072
+        XCTAssertTrue(repo.reorderTasks(orderedTasks: [t1, t2, t3], fromOffsets: IndexSet(integer: 2), toOffset: 0))
+        let afterFirst = [t3, t1, t2].compactMap { repo.getTask(taskId: $0.id) }
+        XCTAssertEqual(afterFirst.map { $0.value.sortOrder }, [1024, 2048, 3072])
+
+        // Moving first task between t1 (2048) and t2 (3072) only updates the moved task to 2560
+        let versionsBefore = afterFirst.map(\.version)
+        XCTAssertTrue(repo.reorderTasks(orderedTasks: afterFirst, fromOffsets: IndexSet(integer: 0), toOffset: 2))
+        XCTAssertEqual(repo.getTask(taskId: t3.id)?.value.sortOrder, 2560)
+        XCTAssertEqual(repo.getTask(taskId: t1.id)?.version, versionsBefore[1])
+        XCTAssertEqual(repo.getTask(taskId: t2.id)?.version, versionsBefore[2])
+        XCTAssertGreaterThan(repo.getTask(taskId: t3.id)?.version ?? 0, versionsBefore[0])
+    }
 }

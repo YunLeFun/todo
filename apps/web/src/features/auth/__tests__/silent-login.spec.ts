@@ -1,0 +1,117 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { getDeploymentId, getDeploymentStorageSuffix } from '@/config/env'
+import { savePendingAuthFlow } from '../pkce'
+import { sharedTokenManager, useAuth } from '../use-auth'
+
+describe('hint-based silent auto-login', () => {
+  const assignSpy = vi.fn()
+  const originalLocation = window.location
+
+  beforeEach(() => {
+    assignSpy.mockReset()
+    window.sessionStorage.clear()
+    if (typeof window.localStorage?.clear === 'function')
+      window.localStorage.clear()
+    sharedTokenManager.clearSession()
+    document.cookie = 'ylf_auth_hint=; expires=Thu, 01 Jan 1970 00:00:00 GMT; path=/'
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        origin: 'https://todo.yunle.fun',
+        pathname: '/',
+        search: '',
+        hash: '',
+        assign: assignSpy,
+      },
+    })
+  })
+
+  afterEach(() => {
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: originalLocation,
+    })
+  })
+
+  it('skips silent login when ylf_auth_hint cookie is absent', async () => {
+    const { trySilentLogin } = useAuth()
+    const triggered = await trySilentLogin()
+
+    expect(triggered).toBe(false)
+    expect(assignSpy).not.toHaveBeenCalled()
+  })
+
+  it('triggers prompt=none once when ylf_auth_hint=1 is present and respects signOut flag', async () => {
+    document.cookie = 'ylf_auth_hint=1; path=/'
+    const { trySilentLogin, signOut } = useAuth()
+
+    const first = await trySilentLogin({ returnTo: '/today?view=1' })
+    expect(first).toBe(true)
+    expect(assignSpy).toHaveBeenCalledTimes(1)
+
+    const authUrl = new URL(String(assignSpy.mock.calls[0]![0]))
+    expect(authUrl.searchParams.get('prompt')).toBe('none')
+    expect(authUrl.searchParams.get('client_id')).toBe('todo-web')
+
+    // Loop protection prevents firing a second silent login in the same tab.
+    const second = await trySilentLogin()
+    expect(second).toBe(false)
+    expect(assignSpy).toHaveBeenCalledTimes(1)
+
+    // Explicit sign-out also suppresses automatic silent login.
+    signOut()
+    const afterSignOut = await trySilentLogin()
+    expect(afterSignOut).toBe(false)
+    expect(assignSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('ignores silent auth errors gracefully during completeCallback', async () => {
+    const { config, completeCallback } = useAuth()
+    const state = 'silent-state-1234567890'
+    savePendingAuthFlow({
+      state,
+      nonce: 'silent-nonce-1234567890',
+      codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
+      redirectUri: 'https://todo.yunle.fun/auth/callback',
+      deploymentId: getDeploymentId(config),
+      silent: true,
+      returnTo: '/important',
+      createdAt: Date.now(),
+    }, window.sessionStorage, getDeploymentStorageSuffix(config))
+
+    const result = await completeCallback(new URLSearchParams({
+      error: 'login_required',
+      state,
+    }))
+
+    expect(result).toEqual({
+      outcome: 'silent_ignored',
+      returnTo: '/important',
+    })
+  })
+
+  it('clears local session, sets logged_out flag, and redirects to authOrigin logout on signOutGlobal', async () => {
+    document.cookie = 'ylf_auth_hint=1; path=/'
+    const { config, canGlobalSignOut, signOutGlobal, trySilentLogin } = useAuth()
+    expect(canGlobalSignOut.value).toBe(true)
+
+    sharedTokenManager.setSession('user-global-1', {
+      access_token: 'access-token-1234567890',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+
+    signOutGlobal()
+
+    expect(sharedTokenManager.getSnapshot().status).toBe('guest')
+    expect(assignSpy).toHaveBeenCalledTimes(1)
+    const logoutUrl = new URL(String(assignSpy.mock.calls[0]![0]))
+    expect(logoutUrl.origin).toBe(config.authOrigin)
+    expect(logoutUrl.pathname).toBe('/logout')
+    expect(logoutUrl.searchParams.get('client_id')).toBe(config.clientId)
+    expect(logoutUrl.searchParams.get('post_logout_redirect_uri')).toBe('https://todo.yunle.fun/')
+
+    const retried = await trySilentLogin()
+    expect(retried).toBe(false)
+  })
+})

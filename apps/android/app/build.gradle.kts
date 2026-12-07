@@ -44,7 +44,7 @@ val todoClientId = resolveTodoConfig("TODO_CLIENT_ID", "todo-android")
 val todoCallbackScheme = resolveTodoConfig("TODO_CALLBACK_SCHEME", "fun.yunle.todo")
 val todoRedirectUri = resolveTodoConfig("TODO_REDIRECT_URI", "$todoCallbackScheme:/oauth/callback")
 val todoWebOrigin = resolveTodoConfigAllowEmpty("TODO_WEB_ORIGIN", "https://todo.yunle.fun").trimEnd('/')
-val todoPrivacyPolicyUrl = resolveTodoConfigAllowEmpty("TODO_PRIVACY_POLICY_URL", "https://www.yunle.fun/privacy")
+val todoPrivacyPolicyUrl = resolveTodoConfigAllowEmpty("TODO_PRIVACY_POLICY_URL", "https://www.yunle.fun/docs/privacy-policy")
 val todoAccountManagementUrl = resolveTodoConfigAllowEmpty("TODO_ACCOUNT_MANAGEMENT_URL", todoAuthOrigin)
 
 val parsedRedirectScheme = runCatching { URI(todoRedirectUri).scheme }.getOrNull()

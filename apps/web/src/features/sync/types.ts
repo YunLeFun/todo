@@ -85,6 +85,7 @@ export interface TodoTaskValue {
   status: TodoStatus
   listId?: string
   importance?: TodoImportance
+  sortOrder?: number
   body?: TodoBody | string
   dueDateTime?: TodoDateTime
   completedDateTime?: TodoDateTime

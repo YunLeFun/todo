@@ -1,5 +1,6 @@
 export * from './api-client'
 export * from './notes'
+export * from './realtime-events'
 export * from './recurrence'
 export * from './reminder'
 export * from './reminder-scheduler'

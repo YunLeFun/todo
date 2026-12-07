@@ -28,11 +28,13 @@ const {
   isAuthenticated,
   needsReauth,
   needsProfileScopeUpgrade,
+  canGlobalSignOut,
   startLogin,
   upgradeProfileScope,
   switchAccount,
   refreshProfile,
   signOut,
+  signOutGlobal,
 } = useAuth()
 const { showToast } = useToast()
 const msSync = useMicrosoftSync()
@@ -252,6 +254,12 @@ async function handleSignOut() {
   showToast({ message: '已退出账号并切换为本地模式' })
 }
 
+async function handleGlobalSignOut() {
+  closeMenu()
+  await store.switchPartition(null)
+  signOutGlobal()
+}
+
 async function handleUpgradeProfileScope() {
   closeMenu()
   try {
@@ -449,6 +457,16 @@ async function handleUpgradeProfileScope() {
           >
             <span class="i-lucide-log-out shrink-0 size-4.5" />
             <span>退出账号（切回本地）</span>
+          </button>
+          <button
+            v-if="canGlobalSignOut"
+            type="button"
+            role="menuitem"
+            class="text-fg-muted px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-danger-text hover:text-danger-text focus-visible:bg-danger-soft hover:bg-danger-soft"
+            @click="handleGlobalSignOut"
+          >
+            <span class="i-lucide-shield-off shrink-0 size-4.5" />
+            <span>退出云乐坊全局登录</span>
           </button>
         </template>
       </div>

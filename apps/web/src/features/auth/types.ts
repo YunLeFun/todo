@@ -43,6 +43,8 @@ export interface PendingAuthFlow {
   deploymentId?: string
   expectedUpgradeUid?: string
   expectedUpgradeSessionId?: string
+  silent?: boolean
+  returnTo?: string
   createdAt: number
 }
 

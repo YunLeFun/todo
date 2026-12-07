@@ -225,6 +225,7 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
     var myDayDate: String?
     var checklistItems: [TodoChecklistItem] = []
     var linkedResources: [TodoLinkedResource] = []
+    var sortOrder: Double? = nil
     var rawJson: String
 
     var isCompleted: Bool { status == .completed }
@@ -371,6 +372,7 @@ nonisolated enum TodoFilter: Hashable, Sendable {
 
 nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
     case `default` = "default"
+    case manual = "manual"
     case dueDate = "due"
     case importance = "importance"
     case updated = "updated"
@@ -378,6 +380,7 @@ nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
     var label: String {
         switch self {
         case .default: return "默认排序"
+        case .manual: return "自定义排序"
         case .dueDate: return "按截止日期"
         case .importance: return "按重要性"
         case .updated: return "按最近更新"

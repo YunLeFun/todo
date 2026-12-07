@@ -14,6 +14,7 @@ import { createIntegrationDispatcher } from './integrations/dispatcher.js'
 import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.js'
 import { createIntegrationRoutes } from './integrations/routes.js'
 import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
+import { createTodoEventHub } from './todo/events.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
@@ -28,6 +29,7 @@ export interface CreateServerAppOptions {
   integrationFetch?: typeof fetch
   integrationProviders?: Array<IntegrationProvider<any>>
   integrationDebounceMs?: number
+  sseHeartbeatMs?: number
   dotApiBaseUrl?: string
 }
 
@@ -239,10 +241,13 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       })
     : undefined
 
+  const eventHub = createTodoEventHub()
   const todoRoutes = createTodoRoutes({
     store,
     authVerifier,
     webClientIds: config.webClientIds,
+    eventHub,
+    sseHeartbeatMs: options.sseHeartbeatMs,
     onTodosChanged: integrationDispatcher
       ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
       : undefined,

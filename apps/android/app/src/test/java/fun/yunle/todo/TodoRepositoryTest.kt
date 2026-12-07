@@ -1,5 +1,8 @@
 package `fun`.yunle.todo
 
+import `fun`.yunle.todo.auth.SessionSwitchedException
+import `fun`.yunle.todo.data.BackupImportException
+import `fun`.yunle.todo.data.BackupImportOutcome
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
@@ -328,5 +331,70 @@ class TodoRepositoryTest {
         // Explicit completion is idempotent, does not toggle back to incomplete.
         assertFalse(repo.completeTaskFromWidget(task.id, expectedUid = repo.snapshot.value.activeUid))
         assertTrue(repo.getTask(task.id)!!.value.isCompleted)
+    }
+
+    @Test
+    fun importBackupJsonRestoresListsAndTasksDeduplicatesAndRejectsMalformed() {
+        val repo = createRepository()
+        val workList = repo.createList("工作清单")!!
+        val task = repo.createTask(title = "核对备份", listId = workList.id, important = true)!!
+        val backupJson = repo.exportBackupJson()
+        assertTrue(backupJson.isNotBlank())
+
+        // Switch to a fresh cloud partition and restore the backup.
+        repo.setActiveSession(uid = "uid-backup-restore", sessionId = "sess-restore")
+        assertTrue(repo.snapshot.value.lists.isEmpty())
+        assertTrue(repo.snapshot.value.tasks.isEmpty())
+
+        val firstImport = repo.importBackupJson(
+            backupJson,
+            expectedUid = "uid-backup-restore",
+            expectedSessionId = "sess-restore",
+        )
+        assertEquals(BackupImportOutcome(listsImported = 1, tasksImported = 1, skipped = 0), firstImport)
+        assertEquals("工作清单", repo.snapshot.value.lists.firstOrNull()?.value?.title)
+        assertEquals(workList.id, repo.getTask(task.id)?.value?.listId)
+
+        // Repeating the import skips already-present records.
+        val secondImport = repo.importBackupJson(backupJson)
+        assertEquals(BackupImportOutcome(listsImported = 0, tasksImported = 0, skipped = 2), secondImport)
+
+        // Malformed records reject atomically before writing anything.
+        val malformedJson = """{"format":"yunlefun/todo-backup","records":[{"id":"t-ok","kind":"task","value":{"title":"有效任务"}},{"id":"t-bad","kind":"task","value":{"title":"坏任务","body":{"content":123}}}]}"""
+        val rejected = runCatching { repo.importBackupJson(malformedJson) }.exceptionOrNull()
+        assertTrue(rejected is BackupImportException)
+        assertNull(repo.getTask("t-ok"))
+
+        // Tasks referencing a missing listId fall back to Inbox, and session switch throws SessionSwitchedException.
+        val danglingListJson = """{"format":"yunlefun/todo-backup","records":[{"id":"t-orphan","kind":"task","value":{"title":"孤儿清单任务","listId":"missing-list-id"}}]}"""
+        val orphanOutcome = repo.importBackupJson(danglingListJson)
+        assertEquals(BackupImportOutcome(listsImported = 0, tasksImported = 1, skipped = 0), orphanOutcome)
+        assertNull(repo.getTask("t-orphan")?.value?.listId)
+
+        val switched = runCatching {
+            repo.importBackupJson(backupJson, expectedUid = "other-uid", expectedSessionId = "sess-restore")
+        }.exceptionOrNull()
+        assertTrue(switched is SessionSwitchedException)
+    }
+
+    @Test
+    fun reorderTasksPersistsSortOrderAndUsesMidpoint() {
+        val repo = createRepository()
+        val t1 = repo.createTask(title = "第一条")!!
+        val t2 = repo.createTask(title = "第二条")!!
+        val t3 = repo.createTask(title = "第三条")!!
+
+        // Initial reorder moves index 2 to index 0 -> assigns 1024, 2048, 3072
+        assertTrue(repo.reorderTasks(listOf(t1, t2, t3), fromIndex = 2, toIndex = 0))
+        val afterFirst = listOf(t3, t1, t2).map { repo.getTask(it.id)!! }
+        assertEquals(listOf(1024.0, 2048.0, 3072.0), afterFirst.map { it.value.sortOrder })
+
+        // Subsequent move into the middle only updates moved item (midpoint 2560)
+        val versionsBefore = afterFirst.map { it.version }
+        assertTrue(repo.reorderTasks(afterFirst, fromIndex = 0, toIndex = 1))
+        assertEquals(2560.0, repo.getTask(t3.id)!!.value.sortOrder!!, 0.001)
+        assertEquals(versionsBefore[1], repo.getTask(t1.id)!!.version)
+        assertEquals(versionsBefore[2], repo.getTask(t2.id)!!.version)
+        assertTrue(repo.getTask(t3.id)!!.version > versionsBefore[0])
     }
 }

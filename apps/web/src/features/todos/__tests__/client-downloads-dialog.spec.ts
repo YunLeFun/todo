@@ -35,6 +35,8 @@ describe('clientDownloadsDialog', () => {
       const text = document.body.textContent ?? ''
       expect(text).toContain('下载云待办客户端')
       expect(text).toContain('App Store / TestFlight 即将开放')
+      expect(document.body.querySelector('[data-platform="ios"] svg')).not.toBeNull()
+      expect(document.body.querySelector('[data-platform="android"] svg')).not.toBeNull()
 
       const links = [
         ...document.body.querySelectorAll('a'),
