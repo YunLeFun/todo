@@ -1,31 +1,25 @@
-import CryptoKit
 import Foundation
-import Security
+import YunleAuth
 
 nonisolated enum PkceUtils {
     static func generateRandomToken(byteCount: Int = 32) -> String {
-        var bytes = [UInt8](repeating: 0, count: max(16, byteCount))
-        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        if status == errSecSuccess {
-            return base64URL(Data(bytes))
+        do {
+            return try YunleAuth.PkceUtils.generateRandomToken(byteCount: max(16, byteCount))
+        } catch {
+            var fallback = [UInt8]()
+            fallback.reserveCapacity(max(16, byteCount))
+            for _ in 0 ..< max(16, byteCount) {
+                fallback.append(UInt8.random(in: 0 ... 255))
+            }
+            return base64URL(Data(fallback))
         }
-        var fallback = [UInt8]()
-        fallback.reserveCapacity(byteCount)
-        for _ in 0 ..< max(16, byteCount) {
-            fallback.append(UInt8.random(in: 0 ... 255))
-        }
-        return base64URL(Data(fallback))
     }
 
     static func computeCodeChallenge(_ codeVerifier: String) -> String {
-        let digest = SHA256.hash(data: Data(codeVerifier.utf8))
-        return base64URL(Data(digest))
+        (try? YunleAuth.PkceUtils.computeCodeChallenge(codeVerifier)) ?? ""
     }
 
     static func base64URL(_ data: Data) -> String {
-        data.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
+        YunleAuth.PkceUtils.base64URL(data)
     }
 }

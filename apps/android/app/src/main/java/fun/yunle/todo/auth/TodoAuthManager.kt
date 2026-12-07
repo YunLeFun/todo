@@ -1,9 +1,10 @@
 package `fun`.yunle.todo.auth
 
 import android.content.Context
-import android.content.Intent
 import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
+import `fun`.yunle.auth.AuthRedirect
+import `fun`.yunle.auth.PendingSignInRequest
+import `fun`.yunle.auth.YunleAuthBrowser
 import `fun`.yunle.todo.config.TodoConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,16 +64,16 @@ class TodoAuthManager(
 
     fun launchCustomTab(context: Context, switchAccount: Boolean = false) {
         val url = beginAuthUrl(switchAccount = switchAccount)
-        val uri = Uri.parse(url)
-        val customTabs = CustomTabsIntent.Builder().setShowTitle(true).build()
-        runCatching {
-            customTabs.launchUrl(context, uri)
-        }.onFailure {
-            val fallback = Intent(Intent.ACTION_VIEW, uri).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(fallback)
-        }
+        val state = Uri.parse(url).getQueryParameter("state").orEmpty()
+        YunleAuthBrowser.launch(
+            context = context,
+            request = PendingSignInRequest(
+                attemptId = state,
+                authorizationUrl = url,
+                redirect = AuthRedirect.CustomScheme(TodoConfig.CALLBACK_SCHEME, TodoConfig.CALLBACK_PATH),
+                state = state,
+            ),
+        )
     }
 
     suspend fun completeCallback(uri: Uri): Result<AuthSnapshot> {

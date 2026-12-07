@@ -1,13 +1,16 @@
 package `fun`.yunle.todo.auth
 
 import android.content.Context
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
 import android.util.Base64
+import `fun`.yunle.auth.AuthSessionStorage as SdkAuthSessionStorage
+import `fun`.yunle.auth.KeystoreAuthStorage as SdkKeystoreAuthStorage
+import `fun`.yunle.auth.PendingAuthFlow as SdkPendingAuthFlow
+import `fun`.yunle.auth.PersistedAuthSession as SdkPersistedAuthSession
+import `fun`.yunle.auth.YunleAuthException
+import `fun`.yunle.todo.config.TodoConfig
 import org.json.JSONObject
 import java.security.KeyStore
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
@@ -20,138 +23,96 @@ interface AuthSessionStorage {
 }
 
 /**
- * Persists OAuth refresh credentials encrypted via AndroidKeyStore AES-256-GCM.
- * Fails closed with [SecurityException] if hardware/OS keystore encryption is unavailable.
+ * Persists OAuth refresh credentials and pending PKCE flows via `fun.yunle:auth`'s
+ * [SdkKeystoreAuthStorage] (AES-256-GCM inside `noBackupFilesDir`, bound to namespace AAD).
+ *
+ * Includes an idempotent one-time migrator from the legacy `yunle_todo_auth_secure`
+ * SharedPreferences store (`yunle_todo_auth_key_v1`) and deletes any legacy plaintext records.
  */
 class KeystoreAuthSessionStorage(
     context: Context,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
 ) : AuthSessionStorage {
     private val appContext = context.applicationContext
-    private val sessionPrefs = appContext.getSharedPreferences(PREFS_SESSION, Context.MODE_PRIVATE)
-    private val flowPrefs = appContext.getSharedPreferences(PREFS_FLOW, Context.MODE_PRIVATE)
+    private val sdkStorage = SdkKeystoreAuthStorage(
+        context = appContext,
+        flowTtlMs = FLOW_TTL_MS,
+        nowMs = nowMs,
+    )
+    private val namespace: String = TodoConfig.DEPLOYMENT_ID
 
     @Synchronized
     override fun readSession(): PersistedAuthSession? {
-        val raw = sessionPrefs.getString(KEY_SESSION_BLOB, null) ?: return null
-        if (raw.startsWith("plain:v1:")) {
-            // Remove recoverable plaintext credentials written by pre-hardening builds.
-            sessionPrefs.edit().remove(KEY_SESSION_BLOB).apply()
-            return null
-        }
-        val json = decryptString(raw) ?: return null
-        return runCatching {
-            val obj = JSONObject(json)
-            val uid = obj.optString("uid", "").trim()
-            val refreshToken = obj.optString("refreshToken", "")
-            val sessionId = obj.optString("sessionId", "").ifBlank { "legacy" }
-            if (uid.isEmpty()) return@runCatching null
-            PersistedAuthSession(
-                uid = uid,
-                sessionId = sessionId,
-                deploymentId = obj.optString("deploymentId", "").takeIf { it.isNotBlank() },
-                refreshToken = refreshToken,
-                reauthRequired = obj.optBoolean("reauthRequired", false),
-                updatedAt = obj.optLong("updatedAt", 0L),
-                displayName = obj.optString("displayName", "").takeIf { it.isNotBlank() },
-                avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
-                profileUpdatedAt = if (obj.has("profileUpdatedAt") && !obj.isNull("profileUpdatedAt")) {
-                    obj.optLong("profileUpdatedAt")
-                } else {
-                    null
-                },
-            )
-        }.getOrNull()
+        migrateLegacySessionIfNeeded()
+        return runCatching { sdkStorage.readSession(namespace) }.getOrNull()?.toTodoSession()
     }
 
     @Synchronized
     override fun writeSession(session: PersistedAuthSession?) {
-        if (session == null) {
-            sessionPrefs.edit().remove(KEY_SESSION_BLOB).apply()
-            return
+        try {
+            sdkStorage.writeSession(session?.toSdkSession(namespace), namespace)
+        } catch (e: YunleAuthException) {
+            throw SecurityException(e.message, e)
         }
-        val json = JSONObject().apply {
-            put("uid", session.uid)
-            put("sessionId", session.sessionId)
-            if (!session.deploymentId.isNullOrBlank()) put("deploymentId", session.deploymentId)
-            put("refreshToken", session.refreshToken)
-            put("reauthRequired", session.reauthRequired)
-            put("updatedAt", session.updatedAt)
-            if (!session.displayName.isNullOrBlank()) put("displayName", session.displayName)
-            if (!session.avatarUrl.isNullOrBlank()) put("avatarUrl", session.avatarUrl)
-            if (session.profileUpdatedAt != null) put("profileUpdatedAt", session.profileUpdatedAt)
-        }.toString()
-        val encrypted = encryptString(json)
-        sessionPrefs.edit().putString(KEY_SESSION_BLOB, encrypted).apply()
     }
 
     @Synchronized
     override fun consumePendingFlow(state: String): PendingAuthFlow? {
-        val raw = flowPrefs.getString(KEY_PENDING_FLOW, null) ?: return null
-        val parsed = runCatching {
-            val obj = JSONObject(raw)
-            PendingAuthFlow(
-                state = obj.getString("state"),
-                nonce = obj.getString("nonce"),
-                codeVerifier = obj.getString("codeVerifier"),
-                redirectUri = obj.getString("redirectUri"),
-                deploymentId = obj.optString("deploymentId", "").takeIf { it.isNotBlank() },
-                createdAt = obj.getLong("createdAt"),
-            )
-        }.getOrNull()
-        if (parsed == null) {
-            flowPrefs.edit().remove(KEY_PENDING_FLOW).apply()
-            return null
-        }
-
-        val ageMs = nowMs() - parsed.createdAt
-        if (ageMs < 0L || ageMs > FLOW_TTL_MS) {
-            flowPrefs.edit().remove(KEY_PENDING_FLOW).apply()
-            return null
-        }
-        if (parsed.state != state) {
-            // Preserve the active flow so an older delayed callback cannot cancel a newer login.
-            return null
-        }
-        flowPrefs.edit().remove(KEY_PENDING_FLOW).apply()
-        return parsed
+        clearLegacyPlaintextFlowPrefs()
+        return runCatching { sdkStorage.consumePendingFlow(state, namespace) }.getOrNull()?.toTodoFlow()
     }
 
     @Synchronized
     override fun writePendingFlow(flow: PendingAuthFlow) {
-        val json = JSONObject().apply {
-            put("state", flow.state)
-            put("nonce", flow.nonce)
-            put("codeVerifier", flow.codeVerifier)
-            put("redirectUri", flow.redirectUri)
-            if (!flow.deploymentId.isNullOrBlank()) put("deploymentId", flow.deploymentId)
-            put("createdAt", flow.createdAt)
-        }.toString()
-        flowPrefs.edit().putString(KEY_PENDING_FLOW, json).apply()
+        clearLegacyPlaintextFlowPrefs()
+        try {
+            sdkStorage.writePendingFlow(flow.toSdkFlow(namespace), namespace)
+        } catch (e: YunleAuthException) {
+            throw SecurityException(e.message, e)
+        }
     }
 
     @Synchronized
     override fun clearPendingFlow() {
-        flowPrefs.edit().remove(KEY_PENDING_FLOW).apply()
+        clearLegacyPlaintextFlowPrefs()
+        runCatching { sdkStorage.clearPendingFlow(namespace) }
     }
 
-    private fun encryptString(plaintext: String): String {
-        val secretKey = getOrCreateSecretKey()
-        val cipher = Cipher.getInstance(TRANSFORMATION)
-        cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-        val iv = cipher.iv
-        val ciphertext = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-        val combined = ByteArray(iv.size + ciphertext.size)
-        System.arraycopy(iv, 0, combined, 0, iv.size)
-        System.arraycopy(ciphertext, 0, combined, iv.size, ciphertext.size)
-        return PREFIX_GCM + Base64.encodeToString(combined, Base64.NO_WRAP)
+    private fun migrateLegacySessionIfNeeded() {
+        val legacyPrefs = appContext.getSharedPreferences(LEGACY_PREFS_SESSION, Context.MODE_PRIVATE)
+        val raw = legacyPrefs.getString(LEGACY_KEY_SESSION_BLOB, null) ?: return
+        if (raw.startsWith("plain:v1:")) {
+            legacyPrefs.edit().remove(LEGACY_KEY_SESSION_BLOB).apply()
+            return
+        }
+        val decryptedJson = decryptLegacyGcm(raw) ?: return
+        val legacySession = parseLegacyJson(decryptedJson) ?: return
+        val targetNamespace = legacySession.deploymentId?.takeIf { it.isNotBlank() }
+            ?: TodoConfig.OFFICIAL_DEPLOYMENT_ID
+        val migrated = legacySession.copy(deploymentId = targetNamespace).toSdkSession(targetNamespace)
+        val wrote = runCatching {
+            sdkStorage.writeSession(migrated, targetNamespace)
+            true
+        }.getOrDefault(false)
+        if (wrote) {
+            legacyPrefs.edit().remove(LEGACY_KEY_SESSION_BLOB).apply()
+            clearLegacyPlaintextFlowPrefs()
+        }
     }
 
-    private fun decryptString(blob: String): String? {
-        if (!blob.startsWith(PREFIX_GCM)) return null
+    private fun clearLegacyPlaintextFlowPrefs() {
+        val legacyFlowPrefs = appContext.getSharedPreferences(LEGACY_PREFS_FLOW, Context.MODE_PRIVATE)
+        if (legacyFlowPrefs.contains(LEGACY_KEY_PENDING_FLOW)) {
+            legacyFlowPrefs.edit().remove(LEGACY_KEY_PENDING_FLOW).apply()
+        }
+    }
+
+    private fun decryptLegacyGcm(blob: String): String? {
+        if (!blob.startsWith(LEGACY_PREFIX_GCM)) return null
         return runCatching {
-            val secretKey = getOrCreateSecretKey()
-            val combined = Base64.decode(blob.removePrefix(PREFIX_GCM), Base64.NO_WRAP)
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val secretKey = keyStore.getKey(LEGACY_KEY_ALIAS, null) as? SecretKey ?: return@runCatching null
+            val combined = Base64.decode(blob.removePrefix(LEGACY_PREFIX_GCM), Base64.NO_WRAP)
             if (combined.size <= GCM_IV_LENGTH) return@runCatching null
             val iv = combined.copyOfRange(0, GCM_IV_LENGTH)
             val ciphertext = combined.copyOfRange(GCM_IV_LENGTH, combined.size)
@@ -161,40 +122,89 @@ class KeystoreAuthSessionStorage(
         }.getOrNull()
     }
 
-    private fun getOrCreateSecretKey(): SecretKey {
-        try {
-            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-            val existing = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-            if (existing != null) return existing
+    private fun parseLegacyJson(json: String): PersistedAuthSession? = runCatching {
+        val obj = JSONObject(json)
+        val uid = obj.optString("uid", "").trim()
+        val refreshToken = obj.optString("refreshToken", "")
+        val sessionId = obj.optString("sessionId", "").ifBlank { "legacy" }
+        if (uid.isEmpty()) return@runCatching null
+        PersistedAuthSession(
+            uid = uid,
+            sessionId = sessionId,
+            deploymentId = obj.optString("deploymentId", "").takeIf { it.isNotBlank() },
+            refreshToken = refreshToken,
+            reauthRequired = obj.optBoolean("reauthRequired", false),
+            updatedAt = obj.optLong("updatedAt", 0L),
+            displayName = obj.optString("displayName", "").takeIf { it.isNotBlank() },
+            avatarUrl = obj.optString("avatarUrl", "").takeIf { it.isNotBlank() },
+            profileUpdatedAt = if (obj.has("profileUpdatedAt") && !obj.isNull("profileUpdatedAt")) {
+                obj.optLong("profileUpdatedAt")
+            } else {
+                null
+            },
+        )
+    }.getOrNull()
 
-            val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-            generator.init(
-                KeyGenParameterSpec.Builder(
-                    KEY_ALIAS,
-                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-                )
-                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                    .setKeySize(256)
-                    .build(),
-            )
-            return generator.generateKey()
-        } catch (e: Exception) {
-            throw SecurityException("AndroidKeyStore 不可用，无法安全保存登录凭据", e)
-        }
-    }
+    private fun PersistedAuthSession.toSdkSession(ns: String) = SdkPersistedAuthSession(
+        uid = uid,
+        sessionId = sessionId,
+        namespace = deploymentId?.takeIf { it.isNotBlank() } ?: ns,
+        issuer = "${TodoConfig.AUTH_ORIGIN}/api/auth",
+        clientId = TodoConfig.CLIENT_ID,
+        resource = TodoConfig.TODO_RESOURCE,
+        refreshToken = refreshToken,
+        reauthRequired = reauthRequired,
+        updatedAtMs = updatedAt,
+        displayName = displayName,
+        avatarUrl = avatarUrl,
+        profileUpdatedAtMs = profileUpdatedAt,
+    )
+
+    private fun SdkPersistedAuthSession.toTodoSession() = PersistedAuthSession(
+        uid = uid,
+        sessionId = sessionId,
+        deploymentId = namespace,
+        refreshToken = refreshToken,
+        reauthRequired = reauthRequired,
+        updatedAt = updatedAtMs,
+        displayName = displayName,
+        avatarUrl = avatarUrl,
+        profileUpdatedAt = profileUpdatedAtMs,
+    )
+
+    private fun PendingAuthFlow.toSdkFlow(ns: String) = SdkPendingAuthFlow(
+        attemptId = state,
+        state = state,
+        nonce = nonce,
+        codeVerifier = codeVerifier,
+        redirectUri = redirectUri,
+        issuer = "${TodoConfig.AUTH_ORIGIN}/api/auth",
+        clientId = TodoConfig.CLIENT_ID,
+        resource = TodoConfig.TODO_RESOURCE,
+        namespace = deploymentId?.takeIf { it.isNotBlank() } ?: ns,
+        createdAtMs = createdAt,
+    )
+
+    private fun SdkPendingAuthFlow.toTodoFlow() = PendingAuthFlow(
+        state = state,
+        nonce = nonce,
+        codeVerifier = codeVerifier,
+        redirectUri = redirectUri,
+        deploymentId = namespace,
+        createdAt = createdAtMs,
+    )
 
     companion object {
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
-        private const val KEY_ALIAS = "yunle_todo_auth_key_v1"
+        private const val LEGACY_KEY_ALIAS = "yunle_todo_auth_key_v1"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
         private const val GCM_IV_LENGTH = 12
         private const val GCM_TAG_BITS = 128
-        private const val PREFIX_GCM = "gcm:v1:"
-        private const val PREFS_SESSION = "yunle_todo_auth_secure"
-        private const val PREFS_FLOW = "yunle_todo_auth_flow"
-        private const val KEY_SESSION_BLOB = "session_v1"
-        private const val KEY_PENDING_FLOW = "pending_flow_v1"
-        private const val FLOW_TTL_MS = 15 * 60 * 1000L
+        private const val LEGACY_PREFIX_GCM = "gcm:v1:"
+        private const val LEGACY_PREFS_SESSION = "yunle_todo_auth_secure"
+        private const val LEGACY_PREFS_FLOW = "yunle_todo_auth_flow"
+        private const val LEGACY_KEY_SESSION_BLOB = "session_v1"
+        private const val LEGACY_KEY_PENDING_FLOW = "pending_flow_v1"
+        private const val FLOW_TTL_MS = SdkAuthSessionStorage.DEFAULT_FLOW_TTL_MS
     }
 }

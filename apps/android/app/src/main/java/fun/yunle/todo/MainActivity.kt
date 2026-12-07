@@ -8,6 +8,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import `fun`.yunle.auth.AuthRedirect
+import `fun`.yunle.auth.YunleAuthBrowser
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.ui.TodoHomeScreen
@@ -62,9 +64,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?, app: TodoApplication) {
-        val data = intent?.data
-        if (data != null && data.scheme.equals(TodoConfig.CALLBACK_SCHEME, ignoreCase = true)) {
-            app.handleAuthCallback(data)
+        val callbackUri = YunleAuthBrowser.extractCallbackUri(
+            intent = intent,
+            redirect = AuthRedirect.CustomScheme(TodoConfig.CALLBACK_SCHEME, TodoConfig.CALLBACK_PATH),
+        )
+        if (callbackUri != null) {
+            app.handleAuthCallback(callbackUri)
             return
         }
         intent?.getStringExtra(EXTRA_FILTER_KEY)?.takeIf { it.isNotBlank() }?.let { filterKey ->

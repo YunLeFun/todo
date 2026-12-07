@@ -1,14 +1,18 @@
 package `fun`.yunle.todo.auth
 
 import android.net.Uri
+import `fun`.yunle.auth.AuthPromptToken
+import `fun`.yunle.auth.AuthRedirect
+import `fun`.yunle.auth.CallbackParseResult as SdkCallbackParseResult
+import `fun`.yunle.auth.OAuthHttpClient
+import `fun`.yunle.auth.OAuthProtocol
+import `fun`.yunle.auth.YunleAuthConfig
+import `fun`.yunle.auth.YunleAuthException
 import `fun`.yunle.todo.config.TodoConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLDecoder
-import java.net.URLEncoder
 
 sealed interface CallbackParseResult {
     data class Success(val code: String, val state: String) : CallbackParseResult
@@ -33,6 +37,23 @@ class OAuthClient(
     private val normalizedApiOrigin = apiOrigin.trimEnd('/')
     private val expectedIssuer = "$normalizedAuthOrigin/api/auth"
 
+    private val sdkConfig = YunleAuthConfig(
+        issuer = expectedIssuer,
+        clientId = clientId,
+        redirect = AuthRedirect.CustomScheme(callbackScheme, callbackPath),
+        resource = resource,
+        scopes = scopes.trim().split(Regex("\\s+")).filter { it.isNotEmpty() },
+        storageNamespace = "todo",
+        requireIss = false,
+        allowLocalhostHttp = isLoopbackOrigin(normalizedAuthOrigin),
+    )
+
+    private val sdkHttpClient = OAuthHttpClient(
+        config = sdkConfig,
+        ioDispatcher = Dispatchers.IO,
+        connectionFactory = connectionFactory,
+    )
+
     fun buildAuthorizeUrl(
         redirectUri: String = TodoConfig.REDIRECT_URI,
         state: String,
@@ -40,83 +61,87 @@ class OAuthClient(
         codeChallenge: String,
         prompt: String? = null,
     ): String {
-        val params = buildList {
-            add("response_type" to "code")
-            add("client_id" to clientId)
-            add("redirect_uri" to redirectUri)
-            add("resource" to resource)
-            add("scope" to scopes)
-            add("state" to state)
-            add("nonce" to nonce)
-            add("code_challenge_method" to "S256")
-            add("code_challenge" to codeChallenge)
-            if (!prompt.isNullOrBlank()) {
-                add("prompt" to prompt)
-            }
+        val effectiveConfig = if (redirectUri == sdkConfig.redirect.uriString) {
+            sdkConfig
+        } else {
+            sdkConfig.copy(redirect = parseRedirect(redirectUri, sdkConfig.redirect))
         }
-        return "$normalizedAuthOrigin/api/auth/oauth2/authorize?${encodeForm(params)}"
+        val prompts = (prompt.orEmpty())
+            .trim()
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .mapNotNull { token -> AuthPromptToken.entries.firstOrNull { it.wireValue == token } }
+        return OAuthProtocol.buildAuthorizeUrl(
+            config = effectiveConfig,
+            state = state,
+            nonce = nonce,
+            codeChallenge = codeChallenge,
+            prompts = prompts,
+        )
     }
 
     fun parseCallbackUri(uri: Uri): CallbackParseResult {
-        if (!uri.scheme.equals(callbackScheme, ignoreCase = true)) {
-            return CallbackParseResult.Failure("未知的回调协议")
+        return when (
+            val parsed = OAuthProtocol.parseCallbackUrl(
+                rawUrl = uri.toString(),
+                redirect = sdkConfig.redirect,
+                expectedIssuer = expectedIssuer,
+                requireIss = false,
+            )
+        ) {
+            is SdkCallbackParseResult.Success -> CallbackParseResult.Success(
+                code = parsed.code,
+                state = parsed.state,
+            )
+            is SdkCallbackParseResult.Failure -> when (val err = parsed.error) {
+                is YunleAuthException.ProviderError -> CallbackParseResult.Failure(
+                    message = err.message,
+                    state = parsed.state,
+                    isProviderError = true,
+                )
+                else -> CallbackParseResult.Failure(
+                    message = err.message,
+                    state = parsed.state,
+                    isProviderError = false,
+                )
+            }
         }
-        if (!uri.authority.isNullOrEmpty()) {
-            return CallbackParseResult.Failure("回调地址格式无效")
-        }
-        val path = uri.path ?: uri.schemeSpecificPart?.substringBefore('?')
-        if (path != callbackPath) {
-            return CallbackParseResult.Failure("回调路径不匹配")
-        }
-
-        val params = parseQueryParamsSafely(uri)
-            ?: return CallbackParseResult.Failure("回调参数格式无效")
-
-        val state = params["state"]?.takeIf { it.isNotBlank() }
-        val iss = params["iss"]
-        if (!iss.isNullOrBlank() && iss != expectedIssuer) {
-            return CallbackParseResult.Failure("授权签发方不匹配", state = state)
-        }
-
-        val oauthError = params["error"]
-        if (!oauthError.isNullOrBlank()) {
-            val desc = params["error_description"]?.takeIf { it.isNotBlank() } ?: oauthError
-            return CallbackParseResult.Failure("授权未完成：$desc", state = state, isProviderError = true)
-        }
-
-        val code = params["code"].orEmpty()
-        if (code.isBlank() || state.isNullOrBlank()) {
-            return CallbackParseResult.Failure("回调参数缺少授权码或状态校验", state = state)
-        }
-        return CallbackParseResult.Success(code = code, state = state)
     }
 
     suspend fun exchangeAuthorizationCode(
         code: String,
         redirectUri: String = TodoConfig.REDIRECT_URI,
         codeVerifier: String,
-    ): OAuthTokenResponse = withContext(Dispatchers.IO) {
-        postTokenForm(
-            listOf(
-                "grant_type" to "authorization_code",
-                "client_id" to clientId,
-                "resource" to resource,
-                "redirect_uri" to redirectUri,
-                "code" to code,
-                "code_verifier" to codeVerifier,
-            ),
-        )
+    ): OAuthTokenResponse {
+        return try {
+            val resp = sdkHttpClient.exchangeAuthorizationCode(
+                code = code,
+                redirectUri = redirectUri,
+                codeVerifier = codeVerifier,
+            )
+            OAuthTokenResponse(
+                accessToken = resp.accessToken,
+                refreshToken = resp.refreshToken,
+                tokenType = resp.tokenType,
+                expiresIn = resp.expiresIn,
+            )
+        } catch (e: YunleAuthException) {
+            throw mapTokenException(e)
+        }
     }
 
-    suspend fun refreshAccessToken(refreshToken: String): OAuthTokenResponse = withContext(Dispatchers.IO) {
-        postTokenForm(
-            listOf(
-                "grant_type" to "refresh_token",
-                "client_id" to clientId,
-                "resource" to resource,
-                "refresh_token" to refreshToken,
-            ),
-        )
+    suspend fun refreshAccessToken(refreshToken: String): OAuthTokenResponse {
+        return try {
+            val resp = sdkHttpClient.refreshAccessToken(refreshToken)
+            OAuthTokenResponse(
+                accessToken = resp.accessToken,
+                refreshToken = resp.refreshToken,
+                tokenType = resp.tokenType,
+                expiresIn = resp.expiresIn,
+            )
+        } catch (e: YunleAuthException) {
+            throw mapTokenException(e)
+        }
     }
 
     suspend fun probeSubject(accessToken: String): String = withContext(Dispatchers.IO) {
@@ -146,138 +171,40 @@ class OAuthClient(
         }
     }
 
-    suspend fun fetchUserInfo(accessToken: String): AuthUserInfo = withContext(Dispatchers.IO) {
-        val url = URL("$normalizedAuthOrigin/api/auth/oauth2/userinfo")
-        val conn = connectionFactory(url).apply {
-            requestMethod = "GET"
-            connectTimeout = 10_000
-            readTimeout = 10_000
-            setRequestProperty("Authorization", "Bearer $accessToken")
-            setRequestProperty("Accept", "application/json")
-        }
-        try {
-            val status = conn.responseCode
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (status !in 200..299) {
-                throw OAuthTokenException(status, "userinfo_failed", "获取账号资料失败（HTTP $status）")
-            }
-            val obj = JSONObject(body)
-            val sub = obj.optString("sub", "").trim()
-            if (sub.isEmpty()) {
-                throw OAuthTokenException(502, "invalid_userinfo", "认证服务返回了无效的用户资料")
-            }
-            val hasProfileClaims = obj.has("name") ||
-                obj.has("nickname") ||
-                obj.has("preferred_username") ||
-                obj.has("picture")
-            val displayName = listOf("name", "nickname", "preferred_username")
-                .asSequence()
-                .filter { !obj.isNull(it) }
-                .map { obj.optString(it, "").trim() }
-                .firstOrNull { it.isNotEmpty() }
-            val rawPicture = if (obj.isNull("picture")) "" else obj.optString("picture", "").trim()
-            val avatarUrl = sanitizeAvatarUrl(rawPicture)
-            val pictureRejected = rawPicture.isNotEmpty() && avatarUrl == null
+    suspend fun fetchUserInfo(accessToken: String): AuthUserInfo {
+        return try {
+            val info = sdkHttpClient.fetchUserInfo(accessToken)
             AuthUserInfo(
-                sub = sub,
-                displayName = displayName,
-                avatarUrl = avatarUrl,
-                hasProfileClaims = hasProfileClaims,
-                pictureRejected = pictureRejected,
+                sub = info.sub,
+                displayName = info.displayName,
+                avatarUrl = info.avatarUrl,
+                hasProfileClaims = info.hasProfileClaims,
+                pictureRejected = info.pictureRejected,
             )
-        } finally {
-            conn.disconnect()
+        } catch (e: YunleAuthException) {
+            throw mapTokenException(e)
         }
     }
 
-    private fun sanitizeAvatarUrl(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.length > 512) return null
-        val parsed = runCatching { URL(trimmed) }.getOrNull() ?: return null
-        if (!parsed.userInfo.isNullOrEmpty()) return null
-        val scheme = parsed.protocol?.lowercase() ?: return null
-        val host = parsed.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
-        if (scheme == "https") return parsed.toExternalForm()
-        if (scheme == "http" && isLoopbackOrigin(normalizedAuthOrigin) && isLoopbackHost(host)) {
-            return parsed.toExternalForm()
+    private fun mapTokenException(error: YunleAuthException): OAuthTokenException = when (error) {
+        is YunleAuthException.TokenRequestFailed -> OAuthTokenException(error.status, error.code, error.message)
+        is YunleAuthException.InactiveAccount -> OAuthTokenException(403, "inactive_account", error.message)
+        else -> OAuthTokenException(502, "auth_error", error.message)
+    }
+
+    private fun parseRedirect(raw: String, fallback: AuthRedirect): AuthRedirect {
+        if (raw.startsWith("https://", ignoreCase = true) || raw.startsWith("http://", ignoreCase = true)) {
+            return AuthRedirect.Https(raw)
         }
-        return null
+        val idx = raw.indexOf(':')
+        if (idx > 0 && idx < raw.length - 1) {
+            return AuthRedirect.CustomScheme(raw.substring(0, idx), raw.substring(idx + 1))
+        }
+        return fallback
     }
 
     private fun isLoopbackOrigin(rawUrl: String): Boolean {
         val host = runCatching { URL(rawUrl).host?.lowercase() }.getOrNull() ?: return false
-        return isLoopbackHost(host)
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]"
     }
-
-    private fun isLoopbackHost(host: String): Boolean =
-        host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.endsWith(".localhost")
-
-    private fun postTokenForm(params: List<Pair<String, String>>): OAuthTokenResponse {
-        val url = URL("$normalizedAuthOrigin/api/auth/oauth2/token")
-        val encodedBody = encodeForm(params)
-        val conn = connectionFactory(url).apply {
-            requestMethod = "POST"
-            connectTimeout = 12_000
-            readTimeout = 20_000
-            doOutput = true
-            setRequestProperty("Content-Type", "application/x-www-form-urlencoded")
-            setRequestProperty("Accept", "application/json")
-        }
-        try {
-            conn.outputStream.use { it.write(encodedBody.toByteArray(Charsets.UTF_8)) }
-            val status = conn.responseCode
-            val stream = if (status in 200..299) conn.inputStream else conn.errorStream
-            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
-            if (status !in 200..299) {
-                var code = "token_request_failed"
-                var description = "HTTP $status"
-                runCatching {
-                    val obj = JSONObject(body)
-                    obj.optString("error", "").takeIf { it.isNotBlank() }?.let { code = it }
-                    obj.optString("error_description", "").takeIf { it.isNotBlank() }?.let { description = it }
-                }
-                throw OAuthTokenException(status, code, description)
-            }
-            val obj = JSONObject(body)
-            val accessToken = obj.optString("access_token", "")
-            val refreshToken = obj.optString("refresh_token", "").takeIf { it.isNotBlank() }
-            val tokenType = obj.optString("token_type", "Bearer")
-            val expiresIn = obj.optLong("expires_in", 300L)
-            if (accessToken.isBlank() || expiresIn <= 0L) {
-                throw OAuthTokenException(502, "invalid_token_response", "认证服务返回了无效的令牌响应")
-            }
-            return OAuthTokenResponse(
-                accessToken = accessToken,
-                refreshToken = refreshToken,
-                tokenType = tokenType,
-                expiresIn = expiresIn,
-            )
-        } finally {
-            conn.disconnect()
-        }
-    }
-
-    private fun parseQueryParamsSafely(uri: Uri): Map<String, String>? = runCatching {
-        val rawQuery = uri.encodedQuery ?: uri.schemeSpecificPart?.substringAfter('?', "") ?: ""
-        if (rawQuery.isBlank()) return@runCatching emptyMap()
-        val result = linkedMapOf<String, String>()
-        for (pair in rawQuery.split('&')) {
-            if (pair.isBlank()) continue
-            val idx = pair.indexOf('=')
-            val key = decodeQueryComponent(if (idx >= 0) pair.substring(0, idx) else pair)
-            val value = if (idx >= 0) decodeQueryComponent(pair.substring(idx + 1)) else ""
-            if (result.containsKey(key)) return@runCatching null
-            result[key] = value
-        }
-        result
-    }.getOrNull()
-
-    private fun decodeQueryComponent(raw: String): String =
-        URLDecoder.decode(raw, Charsets.UTF_8.name())
-
-    private fun encodeForm(params: List<Pair<String, String>>): String =
-        params.joinToString("&") { (k, v) ->
-            "${URLEncoder.encode(k, Charsets.UTF_8.name())}=${URLEncoder.encode(v, Charsets.UTF_8.name())}"
-        }
 }
