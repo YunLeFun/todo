@@ -2,8 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createLocalGroupStorage } from '@/features/todos/group-storage'
 import {
   DEFAULT_AUTH_ORIGIN,
+  DEFAULT_DOCS_URL,
+  DEFAULT_GITHUB_RELEASES_URL,
+  DEFAULT_GITHUB_REPO_URL,
+  DEFAULT_LANDING_URL,
   getDeploymentId,
   getDeploymentStorageSuffix,
+  getTodoClientDownloadsConfig,
   getTodoConfig,
   setRuntimeConfigOverride,
 } from '../env'
@@ -72,5 +77,33 @@ describe('todo env & runtime config', () => {
       if (prevDescriptor)
         Object.defineProperty(window, 'localStorage', prevDescriptor)
     }
+  })
+
+  it('resolves default client download links, applies runtime overrides, and rejects unsafe URLs', () => {
+    const defaults = getTodoClientDownloadsConfig()
+    expect(defaults).toEqual({
+      landingUrl: DEFAULT_LANDING_URL,
+      docsUrl: DEFAULT_DOCS_URL,
+      githubRepoUrl: DEFAULT_GITHUB_REPO_URL,
+      githubReleasesUrl: DEFAULT_GITHUB_RELEASES_URL,
+      iosAppStoreUrl: null,
+      iosTestFlightUrl: null,
+      androidApkUrl: null,
+    })
+
+    setRuntimeConfigOverride({
+      iosAppStoreUrl: 'https://apps.apple.com/app/id1234567890',
+      iosTestFlightUrl: 'https://testflight.apple.com/join/demo',
+      androidApkUrl: 'https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.apk',
+      landingUrl: 'javascript:alert(1)',
+      docsUrl: 'data:text/html,hi',
+    })
+
+    const overridden = getTodoClientDownloadsConfig()
+    expect(overridden.iosAppStoreUrl).toBe('https://apps.apple.com/app/id1234567890')
+    expect(overridden.iosTestFlightUrl).toBe('https://testflight.apple.com/join/demo')
+    expect(overridden.androidApkUrl).toBe('https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.apk')
+    expect(overridden.landingUrl).toBe(DEFAULT_LANDING_URL)
+    expect(overridden.docsUrl).toBe(DEFAULT_DOCS_URL)
   })
 })

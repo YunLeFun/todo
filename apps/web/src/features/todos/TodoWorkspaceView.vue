@@ -14,6 +14,7 @@ import { useToast } from './use-toast'
 
 const TaskDetailDrawer = defineAsyncComponent(() => import('./TaskDetailDrawer.vue'))
 const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue'))
+const ClientDownloadsDialog = defineAsyncComponent(() => import('./ClientDownloadsDialog.vue'))
 const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
 const IntegrationsDialog = defineAsyncComponent(() => import('@/features/integrations/IntegrationsDialog.vue'))
 
@@ -88,6 +89,7 @@ function onDrawerAfterLeave() {
 
 const mobileSidebarOpen = ref(false)
 const shortcutsOpen = ref(false)
+const downloadsOpen = ref(false)
 const microsoftImportOpen = ref(false)
 const integrationsOpen = ref(false)
 const shortcutsEnabled = useStorage('ylf-todo-shortcuts-enabled', true)
@@ -319,6 +321,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         @open-shortcuts="shortcutsOpen = true"
         @open-microsoft-import="microsoftImportOpen = true"
         @open-integrations="integrationsOpen = true"
+        @open-downloads="downloadsOpen = true"
       />
     </div>
 
@@ -340,6 +343,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
           @open-shortcuts="mobileSidebarOpen = false; shortcutsOpen = true"
           @open-microsoft-import="mobileSidebarOpen = false; microsoftImportOpen = true"
           @open-integrations="mobileSidebarOpen = false; integrationsOpen = true"
+          @open-downloads="mobileSidebarOpen = false; downloadsOpen = true"
         />
       </div>
     </Transition>
@@ -380,6 +384,11 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <IntegrationsDialog
       v-if="integrationsOpen"
       v-model:open="integrationsOpen"
+    />
+
+    <ClientDownloadsDialog
+      v-if="downloadsOpen"
+      v-model:open="downloadsOpen"
     />
   </div>
 </template>

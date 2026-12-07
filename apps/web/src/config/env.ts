@@ -8,6 +8,11 @@ export const TODO_SCOPES = 'openid profile offline_access todos:read todos:write
 export const DEFAULT_CLIENT_ID = 'todo-web'
 export const OFFICIAL_DEPLOYMENT_ID = `${DEFAULT_AUTH_ORIGIN}|${DEFAULT_API_ORIGIN}|${DEFAULT_CLIENT_ID}|${DEFAULT_RESOURCE}`
 
+export const DEFAULT_LANDING_URL = 'https://www.yunle.fun/apps/todo'
+export const DEFAULT_DOCS_URL = 'https://docs.yunle.fun/app/todo'
+export const DEFAULT_GITHUB_REPO_URL = 'https://github.com/YunLeFun/todo'
+export const DEFAULT_GITHUB_RELEASES_URL = 'https://github.com/YunLeFun/todo/releases'
+
 const RUNTIME_CONFIG_CACHE_KEY = 'yunlefun.todo.runtime-config.v1'
 
 export interface RuntimeTodoConfigOverride {
@@ -16,6 +21,23 @@ export interface RuntimeTodoConfigOverride {
   resource?: string
   clientId?: string
   appSubtitle?: string
+  landingUrl?: string
+  docsUrl?: string
+  githubRepoUrl?: string
+  githubReleasesUrl?: string
+  iosAppStoreUrl?: string
+  iosTestFlightUrl?: string
+  androidApkUrl?: string
+}
+
+export interface TodoClientDownloadsConfig {
+  landingUrl: string | null
+  docsUrl: string | null
+  githubRepoUrl: string | null
+  githubReleasesUrl: string | null
+  iosAppStoreUrl: string | null
+  iosTestFlightUrl: string | null
+  androidApkUrl: string | null
 }
 
 let activeRuntimeOverride: RuntimeTodoConfigOverride | null = null
@@ -55,6 +77,23 @@ function normalizeResource(raw: unknown): string | undefined {
   }
 }
 
+function normalizeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string')
+    return undefined
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return undefined
+  try {
+    const url = new URL(trimmed)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:')
+      return undefined
+    return url.href
+  }
+  catch {
+    return undefined
+  }
+}
+
 function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null {
   if (!raw || typeof raw !== 'object')
     return null
@@ -68,8 +107,29 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
   const appSubtitle = typeof candidate.appSubtitle === 'string' && candidate.appSubtitle.trim()
     ? candidate.appSubtitle.trim()
     : undefined
-  if (!authOrigin && !apiOrigin && !resource && !clientId && !appSubtitle)
+  const landingUrl = normalizeHttpUrl(candidate.landingUrl)
+  const docsUrl = normalizeHttpUrl(candidate.docsUrl)
+  const githubRepoUrl = normalizeHttpUrl(candidate.githubRepoUrl)
+  const githubReleasesUrl = normalizeHttpUrl(candidate.githubReleasesUrl)
+  const iosAppStoreUrl = normalizeHttpUrl(candidate.iosAppStoreUrl)
+  const iosTestFlightUrl = normalizeHttpUrl(candidate.iosTestFlightUrl)
+  const androidApkUrl = normalizeHttpUrl(candidate.androidApkUrl)
+  if (
+    !authOrigin
+    && !apiOrigin
+    && !resource
+    && !clientId
+    && !appSubtitle
+    && !landingUrl
+    && !docsUrl
+    && !githubRepoUrl
+    && !githubReleasesUrl
+    && !iosAppStoreUrl
+    && !iosTestFlightUrl
+    && !androidApkUrl
+  ) {
     return null
+  }
   return {
     ...(authOrigin
       ? { authOrigin }
@@ -85,6 +145,27 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
       : {}),
     ...(appSubtitle
       ? { appSubtitle }
+      : {}),
+    ...(landingUrl
+      ? { landingUrl }
+      : {}),
+    ...(docsUrl
+      ? { docsUrl }
+      : {}),
+    ...(githubRepoUrl
+      ? { githubRepoUrl }
+      : {}),
+    ...(githubReleasesUrl
+      ? { githubReleasesUrl }
+      : {}),
+    ...(iosAppStoreUrl
+      ? { iosAppStoreUrl }
+      : {}),
+    ...(iosTestFlightUrl
+      ? { iosTestFlightUrl }
+      : {}),
+    ...(androidApkUrl
+      ? { androidApkUrl }
       : {}),
   }
 }
@@ -245,6 +326,38 @@ export const MICROSOFT_GRAPH_ORIGIN = 'https://graph.microsoft.com'
 export const MICROSOFT_TODO_SCOPES = 'https://graph.microsoft.com/Tasks.Read'
 export const DEFAULT_MS_TODO_CLIENT_ID = 'f0724970-3af8-4449-aea0-c6f982275072'
 export const DEFAULT_MS_TODO_TENANT = 'common'
+
+function resolveDownloadUrl(
+  runtimeValue: string | undefined,
+  envValue: string | undefined,
+  fallback?: string,
+): string | null {
+  if (runtimeValue)
+    return runtimeValue
+  if (envValue !== undefined) {
+    if (envValue.trim() === '')
+      return null
+    return normalizeHttpUrl(envValue) ?? fallback ?? null
+  }
+  return fallback ?? null
+}
+
+/**
+ * Resolve product landing page, documentation, and native client download URLs.
+ * Setting an env var explicitly to an empty string hides that link for self-hosted builds.
+ */
+export function getTodoClientDownloadsConfig(): TodoClientDownloadsConfig {
+  const env = import.meta.env
+  return {
+    landingUrl: resolveDownloadUrl(activeRuntimeOverride?.landingUrl, env.VITE_TODO_LANDING_URL, DEFAULT_LANDING_URL),
+    docsUrl: resolveDownloadUrl(activeRuntimeOverride?.docsUrl, env.VITE_TODO_DOCS_URL, DEFAULT_DOCS_URL),
+    githubRepoUrl: resolveDownloadUrl(activeRuntimeOverride?.githubRepoUrl, env.VITE_TODO_GITHUB_REPO_URL, DEFAULT_GITHUB_REPO_URL),
+    githubReleasesUrl: resolveDownloadUrl(activeRuntimeOverride?.githubReleasesUrl, env.VITE_TODO_GITHUB_RELEASES_URL, DEFAULT_GITHUB_RELEASES_URL),
+    iosAppStoreUrl: resolveDownloadUrl(activeRuntimeOverride?.iosAppStoreUrl, env.VITE_TODO_IOS_APP_STORE_URL),
+    iosTestFlightUrl: resolveDownloadUrl(activeRuntimeOverride?.iosTestFlightUrl, env.VITE_TODO_IOS_TESTFLIGHT_URL),
+    androidApkUrl: resolveDownloadUrl(activeRuntimeOverride?.androidApkUrl, env.VITE_TODO_ANDROID_APK_URL),
+  }
+}
 
 export interface MicrosoftImportConfig {
   clientId: string

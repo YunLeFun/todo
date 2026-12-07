@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onClickOutside, useOnline } from '@vueuse/core'
 import { computed, nextTick, ref, watch } from 'vue'
+import { getTodoClientDownloadsConfig } from '@/config/env'
 import { useAuth } from '@/features/auth'
 import { formatRelativeTimestamp } from './date-utils'
 import { GUEST_PARTITION, useTodoStore } from './store'
@@ -9,7 +10,10 @@ import { useToast } from './use-toast'
 const emit = defineEmits<{
   openMicrosoftImport: []
   openIntegrations: []
+  openDownloads: []
 }>()
+
+const downloadsConfig = computed(() => getTodoClientDownloadsConfig())
 
 const store = useTodoStore()
 const {
@@ -392,9 +396,20 @@ async function handleUpgradeProfileScope() {
 
         <div class="my-1 bg-border h-px" role="separator" />
 
-        <a
+        <button
+          type="button"
           role="menuitem"
-          href="https://docs.yunle.fun/app/todo"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+          @click="closeMenu(); emit('openDownloads')"
+        >
+          <span class="i-lucide-smartphone shrink-0 size-4.5" />
+          <span>下载客户端（iOS / Android）</span>
+        </button>
+
+        <a
+          v-if="downloadsConfig.docsUrl"
+          role="menuitem"
+          :href="downloadsConfig.docsUrl"
           target="_blank"
           rel="noopener noreferrer"
           class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
