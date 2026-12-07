@@ -13,8 +13,13 @@ nonisolated struct AuthSnapshot: Equatable, Sendable {
     var displayName: String?
     var avatarUrl: String?
     var profileUpdatedAt: Int64?
+    var profileScopeGranted: Bool?
     var busy: Bool = false
     var errorMessage: String?
+
+    var needsProfileScopeUpgrade: Bool {
+        status == .authenticated && profileScopeGranted == false
+    }
 }
 
 nonisolated struct PersistedAuthSession: Codable, Equatable, Sendable {
@@ -27,6 +32,7 @@ nonisolated struct PersistedAuthSession: Codable, Equatable, Sendable {
     var displayName: String?
     var avatarUrl: String?
     var profileUpdatedAt: Int64?
+    var profileScopeGranted: Bool? = nil
 }
 
 nonisolated struct AuthUserInfo: Equatable, Sendable {
@@ -57,6 +63,8 @@ nonisolated struct PendingAuthFlow: Codable, Equatable, Sendable {
     var codeVerifier: String
     var redirectUri: String
     var deploymentId: String?
+    var expectedUpgradeUid: String? = nil
+    var expectedUpgradeSessionId: String? = nil
     var createdAt: Int64
 }
 
@@ -65,6 +73,7 @@ nonisolated struct OAuthTokenResponse: Equatable, Sendable {
     var refreshToken: String?
     var tokenType: String
     var expiresIn: Int64
+    var scope: String? = nil
 }
 
 nonisolated struct OAuthTokenError: Error, LocalizedError, Sendable {
@@ -91,6 +100,12 @@ nonisolated struct SessionSwitchedError: Error, LocalizedError, Sendable {
     init(message: String = "账号会话已切换") {
         self.message = message
     }
+
+    var errorDescription: String? { message }
+}
+
+nonisolated struct UpgradeAuthAbortedError: Error, LocalizedError, Sendable {
+    let message: String
 
     var errorDescription: String? { message }
 }

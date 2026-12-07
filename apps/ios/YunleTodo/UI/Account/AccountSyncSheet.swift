@@ -6,6 +6,8 @@ struct AccountSyncSheet: View {
     let syncState: SyncUiState
     let guestMigratableCount: Int
     let onStartLogin: (_ switchAccount: Bool) async -> Void
+    let onUpgradeProfileScope: () async -> Void
+    let onRefreshProfileIfNeeded: (_ force: Bool) async -> Void
     let onSyncNow: () async -> Void
     let onMigrateLocalData: () -> GuestMigrationOutcome
     let onExportBackupJson: () -> String
@@ -56,6 +58,16 @@ struct AccountSyncSheet: View {
                         .disabled(authSnapshot.busy)
 
                     case .authenticated:
+                        if authSnapshot.needsProfileScopeUpgrade {
+                            Button {
+                                Task { await onUpgradeProfileScope() }
+                            } label: {
+                                Label("同步昵称与头像（升级授权）", systemImage: "person.crop.circle.badge.plus")
+                                    .foregroundStyle(TodoColors.accent(for: colorScheme))
+                            }
+                            .disabled(authSnapshot.busy)
+                        }
+
                         Button {
                             Task { await onSyncNow() }
                         } label: {
@@ -209,6 +221,13 @@ struct AccountSyncSheet: View {
             .onDisappear {
                 clearPreparedBackup()
             }
+            .task(id: "\(authSnapshot.status.rawValue)|\(authSnapshot.uid ?? "")|\(authSnapshot.sessionId ?? "")") {
+                guard authSnapshot.status == .authenticated else { return }
+                let hasFriendlyName = !(authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                if !hasFriendlyName || authSnapshot.profileScopeGranted == nil {
+                    await onRefreshProfileIfNeeded(!hasFriendlyName && authSnapshot.profileScopeGranted != false)
+                }
+            }
         }
     }
 
@@ -248,6 +267,9 @@ struct AccountSyncSheet: View {
     private var statusDescription: String {
         switch authSnapshot.status {
         case .authenticated:
+            if authSnapshot.needsProfileScopeUpgrade {
+                return "UID：\(authSnapshot.uid ?? "-") · 旧会话未授予资料权限，升级授权后即可显示昵称与头像"
+            }
             return "UID：\(authSnapshot.uid ?? "-")"
         case .reauthRequired:
             return "刷新令牌已失效，本地未提交改动已安全保留"

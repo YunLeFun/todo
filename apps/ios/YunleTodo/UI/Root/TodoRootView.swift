@@ -154,6 +154,12 @@ struct TodoRootView: View {
                 onStartLogin: { switchAccount in
                     await container.startLogin(switchAccount: switchAccount)
                 },
+                onUpgradeProfileScope: {
+                    await container.upgradeProfileScope()
+                },
+                onRefreshProfileIfNeeded: { force in
+                    await container.refreshProfileIfNeeded(force: force)
+                },
                 onSyncNow: {
                     await container.syncNow()
                 },

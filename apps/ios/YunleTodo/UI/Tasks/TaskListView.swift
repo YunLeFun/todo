@@ -218,7 +218,7 @@ struct TaskListView: View {
                 } label: {
                     accountStatusIcon
                 }
-                .accessibilityLabel("账号与云同步")
+                .accessibilityLabel(accountAccessibilityLabel)
             }
         }
     }
@@ -269,8 +269,17 @@ struct TaskListView: View {
         }
     }
 
+    private var accountAccessibilityLabel: String {
+        if let name = authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return "\(name)，账号与云同步"
+        }
+        return "账号与云同步"
+    }
+
     @ViewBuilder
     private var accountStatusIcon: some View {
+        let hasProfileData = !(authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || !(authSnapshot.avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         if syncState.isSyncing {
             ProgressView()
                 .controlSize(.small)
@@ -278,8 +287,33 @@ struct TaskListView: View {
             Image(systemName: "exclamationmark.icloud")
                 .foregroundStyle(TodoColors.overdueRed)
         } else if authSnapshot.status == .authenticated {
-            Image(systemName: snapshot.pendingMutationCount > 0 ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud")
-                .foregroundStyle(TodoColors.accent(for: colorScheme))
+            if hasProfileData {
+                AccountAvatarView(
+                    authSnapshot: authSnapshot,
+                    tint: TodoColors.accent(for: colorScheme),
+                    fallbackIcon: snapshot.pendingMutationCount > 0 ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud",
+                    size: 26
+                )
+                .overlay(alignment: .topTrailing) {
+                    if snapshot.pendingMutationCount > 0 {
+                        Circle()
+                            .fill(TodoColors.importantAmber)
+                            .frame(width: 8, height: 8)
+                            .offset(x: 2, y: -2)
+                    }
+                }
+            } else {
+                Image(systemName: snapshot.pendingMutationCount > 0 ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud")
+                    .foregroundStyle(TodoColors.accent(for: colorScheme))
+                    .overlay(alignment: .topTrailing) {
+                        if authSnapshot.needsProfileScopeUpgrade {
+                            Circle()
+                                .fill(TodoColors.importantAmber)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 2, y: -2)
+                        }
+                    }
+            }
         } else {
             Image(systemName: "icloud.slash")
                 .foregroundStyle(.secondary)

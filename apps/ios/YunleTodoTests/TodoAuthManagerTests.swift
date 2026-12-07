@@ -491,6 +491,408 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         XCTAssertEqual(manager.snapshot.status, .guest)
         XCTAssertNotNil(try storage.readSession())
     }
+
+    func testExtractJwtScopesHandlesValidOpaqueAndMalformedTokens() {
+        let withProfile = makeTestJwt(scope: "openid profile todos:read")
+        let legacy = makeTestJwt(scope: "openid offline_access todos:read")
+
+        XCTAssertEqual(OAuthClient.extractJwtScopes(withProfile), ["openid", "profile", "todos:read"])
+        XCTAssertEqual(OAuthClient.extractJwtScopes(legacy), ["openid", "offline_access", "todos:read"])
+        XCTAssertNil(OAuthClient.extractJwtScopes("opaque-token"))
+        XCTAssertNil(OAuthClient.extractJwtScopes("a.not-valid-base64!.c"))
+    }
+
+    func testLegacyJwtWithoutProfileScopeMarksUpgradeNeededAndSkipsUserinfo() async throws {
+        let clock = ClockBox(1_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-legacy-jwt",
+                sessionId: "sess-legacy-jwt",
+                refreshToken: "ref-legacy-jwt",
+                updatedAt: 500
+            )
+        )
+
+        let legacyAccessToken = makeTestJwt(scope: "openid offline_access todos:read todos:write")
+        let userInfoCalls = StatusBox(0)
+        let tokenCalls = StatusBox(0)
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                let count = await tokenCalls.get()
+                await tokenCalls.set(count + 1)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = #"{"access_token":"\#(legacyAccessToken)","refresh_token":"ref-legacy-jwt-2","token_type":"Bearer","expires_in":300}"#
+                return (Data(body.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let count = await userInfoCalls.get()
+                await userInfoCalls.set(count + 1)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"uid-legacy-jwt","name":"ShouldNotFetch"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+        await manager.refreshProfileIfNeeded()
+
+        XCTAssertEqual(manager.snapshot.profileScopeGranted, false)
+        XCTAssertTrue(manager.snapshot.needsProfileScopeUpgrade)
+        let fetchedAfterFirst = await userInfoCalls.get()
+        XCTAssertEqual(fetchedAfterFirst, 0)
+        let tokensAfterFirst = await tokenCalls.get()
+        XCTAssertEqual(tokensAfterFirst, 1)
+
+        // Subsequent non-forced refresh must not hit token or userinfo endpoints again.
+        clock.set(1_000_000 + 20 * 60 * 1000)
+        await manager.refreshProfileIfNeeded()
+        let fetchedAfterSecond = await userInfoCalls.get()
+        let tokensAfterSecond = await tokenCalls.get()
+        XCTAssertEqual(fetchedAfterSecond, 0)
+        XCTAssertEqual(tokensAfterSecond, 1)
+    }
+
+    func testProfileScopeUpgradeUpdatesSameAccountAndRejectsAccountMismatchOrSignOut() async throws {
+        let clock = ClockBox(2_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-up-1",
+                sessionId: "sess-up-1",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "ref-up-1",
+                updatedAt: 1_000,
+                profileScopeGranted: false
+            )
+        )
+
+        let upgradedJwt = makeTestJwt(scope: "openid profile offline_access todos:read todos:write")
+        let nextSubject = PictureBox("uid-other")
+        let gateExchange = StatusBox(0)
+        let exchangeStarted = TestSignal()
+        let allowExchangeFinish = TestSignal()
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                if await gateExchange.get() == 1 {
+                    await exchangeStarted.signal()
+                    await allowExchangeFinish.wait()
+                }
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = #"{"access_token":"\#(upgradedJwt)","refresh_token":"ref-up-2","token_type":"Bearer","expires_in":300}"#
+                return (Data(body.utf8), resp)
+            }
+            if url.path.hasSuffix("/v1/todos/sync") {
+                let sub = await nextSubject.get()
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Yunle-Todo-Subject": sub]
+                )!
+                return (Data(#"{"records":[],"cursor":"0","hasMore":false}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let sub = await nextSubject.get()
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"\#(sub)","name":"云游升级","picture":"https://api.yunle.fun/v1/avatars/up.webp"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+        XCTAssertTrue(manager.snapshot.needsProfileScopeUpgrade)
+
+        // 1. Mismatched account during upgrade must abort and preserve original session.
+        let mismatchUrl = try XCTUnwrap(manager.beginProfileUpgradeAuthUrl())
+        let mismatchState = try XCTUnwrap(URLComponents(url: mismatchUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
+        await nextSubject.set("uid-other")
+        let mismatchRes = await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-mis&state=\(mismatchState)")!)
+        if case .failure(let error) = mismatchRes {
+            XCTAssertTrue(error is UpgradeAuthAbortedError)
+        } else {
+            XCTFail("Expected UpgradeAuthAbortedError for mismatched account")
+        }
+        XCTAssertFalse(manager.snapshot.busy)
+        XCTAssertEqual(manager.snapshot.uid, "uid-up-1")
+        XCTAssertEqual(manager.snapshot.sessionId, "sess-up-1")
+        XCTAssertEqual(try storage.readSession()?.refreshToken, "ref-up-1")
+        XCTAssertNotNil(manager.snapshot.errorMessage)
+
+        // 2. Signing out while upgrade is in flight must abort and remain guest.
+        let signOutUrl = try XCTUnwrap(manager.beginProfileUpgradeAuthUrl())
+        let signOutState = try XCTUnwrap(URLComponents(url: signOutUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
+        await nextSubject.set("uid-up-1")
+        await gateExchange.set(1)
+        let signOutTask = Task {
+            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-out&state=\(signOutState)")!)
+        }
+        await exchangeStarted.wait()
+        XCTAssertTrue(manager.signOut())
+        await allowExchangeFinish.signal()
+        await gateExchange.set(0)
+        let signOutRes = await signOutTask.value
+        if case .failure(let error) = signOutRes {
+            XCTAssertTrue(error is UpgradeAuthAbortedError)
+        } else {
+            XCTFail("Expected UpgradeAuthAbortedError when signed out mid-upgrade")
+        }
+        XCTAssertFalse(manager.snapshot.busy)
+        XCTAssertEqual(manager.snapshot.status, .guest)
+        XCTAssertNil(try storage.readSession())
+
+        // 3. Re-seed legacy session and complete same-account upgrade -> profileScopeGranted = true + profile populated.
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-up-1",
+                sessionId: "sess-up-2",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "ref-up-old",
+                updatedAt: 1_500,
+                profileScopeGranted: false
+            )
+        )
+        manager.reloadSessionFromStorage()
+        XCTAssertTrue(manager.snapshot.needsProfileScopeUpgrade)
+
+        let okUrl = try XCTUnwrap(manager.beginProfileUpgradeAuthUrl())
+        let okState = try XCTUnwrap(URLComponents(url: okUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
+        let upgraded = try await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-ok&state=\(okState)")!).get()
+
+        XCTAssertEqual(upgraded.status, .authenticated)
+        XCTAssertEqual(upgraded.uid, "uid-up-1")
+        XCTAssertEqual(upgraded.profileScopeGranted, true)
+        XCTAssertFalse(upgraded.needsProfileScopeUpgrade)
+        XCTAssertEqual(upgraded.displayName, "云游升级")
+        XCTAssertEqual(upgraded.avatarUrl, "https://api.yunle.fun/v1/avatars/up.webp")
+    }
+
+    func testBeginProfileUpgradeRejectsReauthRequiredAndGuestSession() throws {
+        let clock = ClockBox(3_000_000)
+        final class RecordingStorage: AuthSessionStorage, @unchecked Sendable {
+            let base: InMemoryAuthStorage
+            var pendingWriteCount = 0
+            init(base: InMemoryAuthStorage) { self.base = base }
+            func readSession() throws -> PersistedAuthSession? { try base.readSession() }
+            func writeSession(_ session: PersistedAuthSession?) throws { try base.writeSession(session) }
+            func writePendingFlow(_ flow: PendingAuthFlow) throws {
+                pendingWriteCount += 1
+                try base.writePendingFlow(flow)
+            }
+            func consumePendingFlow(state: String) throws -> PendingAuthFlow? { try base.consumePendingFlow(state: state) }
+            func clearPendingFlow() { base.clearPendingFlow() }
+        }
+
+        let base1 = InMemoryAuthStorage(nowMs: { clock.get() })
+        try base1.writeSession(
+            PersistedAuthSession(
+                uid: "uid-reauth",
+                sessionId: "sess-reauth",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "ref-reauth",
+                reauthRequired: true,
+                updatedAt: 1_000,
+                profileScopeGranted: false
+            )
+        )
+        let storage1 = RecordingStorage(base: base1)
+        let manager = TodoAuthManager(storage: storage1, nowMs: { clock.get() })
+        XCTAssertNil(manager.beginProfileUpgradeAuthUrl())
+        XCTAssertEqual(storage1.pendingWriteCount, 0)
+        XCTAssertNotNil(manager.snapshot.errorMessage)
+
+        let base2 = InMemoryAuthStorage(nowMs: { clock.get() })
+        let storage2 = RecordingStorage(base: base2)
+        let guestManager = TodoAuthManager(storage: storage2, nowMs: { clock.get() })
+        XCTAssertNil(guestManager.beginProfileUpgradeAuthUrl())
+        XCTAssertEqual(storage2.pendingWriteCount, 0)
+
+        let base3 = InMemoryAuthStorage(nowMs: { clock.get() })
+        base3.readError = KeychainStorageError(status: -25308)
+        let storage3 = RecordingStorage(base: base3)
+        let brokenManager = TodoAuthManager(storage: storage3, nowMs: { clock.get() })
+        XCTAssertNil(brokenManager.beginProfileUpgradeAuthUrl())
+        XCTAssertEqual(storage3.pendingWriteCount, 0)
+    }
+
+    func testProfileScopeUpgradeCompletesWhenSessionMarkedReauthMidFlight() async throws {
+        let clock = ClockBox(3_100_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-mid-reauth",
+                sessionId: "sess-mid-1",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "ref-mid-old",
+                updatedAt: 1_000,
+                profileScopeGranted: false
+            )
+        )
+        let upgradedJwt = makeTestJwt(scope: "openid profile offline_access todos:read todos:write")
+        let tokenStarted = TestSignal()
+        let allowTokenFinish = TestSignal()
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                await tokenStarted.signal()
+                await allowTokenFinish.wait()
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = #"{"access_token":"\#(upgradedJwt)","refresh_token":"ref-mid-new","token_type":"Bearer","expires_in":300}"#
+                return (Data(body.utf8), resp)
+            }
+            if url.path.hasSuffix("/v1/todos/sync") {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Yunle-Todo-Subject": "uid-mid-reauth"]
+                )!
+                return (Data(#"{"records":[],"cursor":"0","hasMore":false}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"uid-mid-reauth","name":"升级成功"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+        let upgradeUrl = try XCTUnwrap(manager.beginProfileUpgradeAuthUrl())
+        let state = try XCTUnwrap(URLComponents(url: upgradeUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
+
+        let callbackTask = Task {
+            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-mid&state=\(state)")!)
+        }
+        await tokenStarted.wait()
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-mid-reauth",
+                sessionId: "sess-mid-1",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "ref-mid-old",
+                reauthRequired: true,
+                updatedAt: 2_000,
+                profileScopeGranted: false
+            )
+        )
+        await allowTokenFinish.signal()
+
+        let snapshot = try await callbackTask.value.get()
+        XCTAssertEqual(snapshot.status, .authenticated)
+        XCTAssertEqual(snapshot.profileScopeGranted, true)
+        XCTAssertEqual(snapshot.displayName, "升级成功")
+    }
+
+    func testForcedProfileRefreshFetchesUserInfoAfterJoiningScopeOnlyCheck() async throws {
+        let clock = ClockBox(5_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-join",
+                sessionId: "sess-join",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "ref-join",
+                updatedAt: 1_000,
+                displayName: "旧昵称",
+                profileUpdatedAt: 4_995_000,
+                profileScopeGranted: nil
+            )
+        )
+        let profileJwt = makeTestJwt(scope: "openid profile offline_access todos:read todos:write")
+        let tokenStarted = TestSignal()
+        let allowTokenFinish = TestSignal()
+        let userInfoCalls = StatusBox(0)
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                await tokenStarted.signal()
+                await allowTokenFinish.wait()
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = #"{"access_token":"\#(profileJwt)","refresh_token":"ref-join-2","token_type":"Bearer","expires_in":300}"#
+                return (Data(body.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let count = await userInfoCalls.get()
+                await userInfoCalls.set(count + 1)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"uid-join","name":"最新昵称"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+        let startupTask = Task { await manager.refreshProfileIfNeeded(force: false) }
+        await tokenStarted.wait()
+        let forcedTask = Task { await manager.refreshProfileIfNeeded(force: true) }
+        try await Task.sleep(nanoseconds: 30_000_000)
+        await allowTokenFinish.signal()
+        await startupTask.value
+        await forcedTask.value
+
+        let fetched = await userInfoCalls.get()
+        XCTAssertEqual(fetched, 1)
+        XCTAssertEqual(manager.snapshot.displayName, "最新昵称")
+        XCTAssertEqual(manager.snapshot.profileScopeGranted, true)
+    }
+
+    func testPerformProfileRefreshSkipsUserInfoWhenRefreshResponseOmitsProfileScope() async throws {
+        let clock = ClockBox(6_000_000)
+        let storage = InMemoryAuthStorage(nowMs: { clock.get() })
+        try storage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-opaque-scope",
+                sessionId: "sess-opaque-1",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "ref-opaque-1",
+                updatedAt: 1_000,
+                profileScopeGranted: nil
+            )
+        )
+        let userInfoCalls = StatusBox(0)
+
+        let oauthClient = OAuthClient(transport: { request in
+            let url = try XCTUnwrap(request.url)
+            if url.path.hasSuffix("/oauth2/token") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = #"{"access_token":"opaque-no-jwt-claims","refresh_token":"ref-opaque-2","token_type":"Bearer","expires_in":300,"scope":"openid offline_access todos:read"}"#
+                return (Data(body.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let count = await userInfoCalls.get()
+                await userInfoCalls.set(count + 1)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"uid-opaque-scope","name":"不应拉取"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+
+        let manager = TodoAuthManager(storage: storage, oauthClient: oauthClient, nowMs: { clock.get() })
+        await manager.refreshProfileIfNeeded()
+
+        XCTAssertEqual(manager.snapshot.profileScopeGranted, false)
+        XCTAssertTrue(manager.snapshot.needsProfileScopeUpgrade)
+        let fetched = await userInfoCalls.get()
+        XCTAssertEqual(fetched, 0)
+    }
+
+    private func makeTestJwt(scope: String) -> String {
+        func base64Url(_ object: [String: Any]) -> String {
+            let data = try! JSONSerialization.data(withJSONObject: object)
+            return data.base64EncodedString()
+                .replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "=", with: "")
+        }
+        let header = base64Url(["alg": "EdDSA", "typ": "JWT"])
+        let payload = base64Url(["sub": "u1", "scope": scope])
+        return "\(header).\(payload).sig"
+    }
 }
 
 private actor PictureBox {

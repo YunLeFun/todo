@@ -331,10 +331,17 @@ final class TodoAppContainer {
     func syncNow() async {
         guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
         syncTask?.cancel()
+        let shouldForceProfile = (authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            && authSnapshot.profileScopeGranted != false
         Task { [authManager] in
-            await authManager.refreshProfileIfNeeded()
+            await authManager.refreshProfileIfNeeded(force: shouldForceProfile)
         }
         _ = await repository.syncNow()
+    }
+
+    func refreshProfileIfNeeded(force: Bool = false) async {
+        guard authSnapshot.status == .authenticated else { return }
+        await authManager.refreshProfileIfNeeded(force: force)
     }
 
     func startLogin(switchAccount: Bool = false) async {
@@ -342,11 +349,23 @@ final class TodoAppContainer {
         authManager.setBusy(true)
         defer { authManager.setBusy(false) }
         guard let url = authManager.beginAuthUrl(switchAccount: switchAccount) else { return }
+        await performWebAuth(url: url, ephemeral: switchAccount)
+    }
+
+    func upgradeProfileScope() async {
+        authManager.clearError()
+        authManager.setBusy(true)
+        defer { authManager.setBusy(false) }
+        guard let url = authManager.beginProfileUpgradeAuthUrl() else { return }
+        await performWebAuth(url: url, ephemeral: false)
+    }
+
+    private func performWebAuth(url: URL, ephemeral: Bool) async {
         do {
             let callbackURL = try await webAuthPresenter.authenticate(
                 url: url,
                 callbackScheme: TodoConfig.callbackScheme,
-                ephemeral: switchAccount
+                ephemeral: ephemeral
             )
             let outcome = await authManager.completeCallback(url: callbackURL)
             if case .failure(let error) = outcome,

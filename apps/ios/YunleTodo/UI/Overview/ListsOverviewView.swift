@@ -424,6 +424,9 @@ struct ListsOverviewView: View {
             if snapshot.pendingMutationCount > 0 {
                 return "待同步变更 \(snapshot.pendingMutationCount) 项"
             }
+            if authSnapshot.needsProfileScopeUpgrade {
+                return "点击升级授权，同步昵称与头像"
+            }
             return identityLabel
         case .reauthRequired:
             return authSnapshot.errorMessage ?? "点击重新登录恢复同步"

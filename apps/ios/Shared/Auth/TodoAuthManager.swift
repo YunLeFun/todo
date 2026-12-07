@@ -6,6 +6,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         let sessionId: String
         let token: String
         let expiresAtMs: Int64
+        let profileScopeGranted: Bool?
     }
 
     private static let tokenSkewMs: Int64 = 15_000
@@ -21,8 +22,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     private var activeCallbackGeneration: Int64?
     private var sessionGeneration: Int64 = 0
     private var memoryAccessToken: MemoryAccessToken?
-    private var inFlightRefresh: (generation: Int64, task: Task<String, Error>)?
-    private var inFlightProfileRefresh: (generation: Int64, task: Task<Void, Never>)?
+    private var inFlightRefresh: (generation: Int64, task: Task<(token: String, profileScopeGranted: Bool?), Error>)?
+    private var inFlightProfileRefresh: (generation: Int64, fetchesProfile: Bool, task: Task<Void, Never>)?
     private var _snapshot: AuthSnapshot
     private var snapshotObservers: [UUID: @Sendable (AuthSnapshot) -> Void] = [:]
 
@@ -67,6 +68,37 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     }
 
     func beginAuthUrl(switchAccount: Bool = false) -> URL? {
+        beginAuthUrlInternal(
+            switchAccount: switchAccount,
+            expectedUpgradeUid: nil,
+            expectedUpgradeSessionId: nil
+        )
+    }
+
+    func beginProfileUpgradeAuthUrl() -> URL? {
+        let target: (uid: String, sessionId: String)? = withLock {
+            guard let session = try? readMatchingSessionLocked(),
+                  !session.reauthRequired,
+                  !session.uid.isEmpty
+            else {
+                updateSnapshotLocked(_snapshot.with(errorMessage: "当前会话状态无效，请重新登录后再试"))
+                return nil
+            }
+            return (session.uid, session.sessionId)
+        }
+        guard let target else { return nil }
+        return beginAuthUrlInternal(
+            switchAccount: false,
+            expectedUpgradeUid: target.uid,
+            expectedUpgradeSessionId: target.sessionId
+        )
+    }
+
+    private func beginAuthUrlInternal(
+        switchAccount: Bool,
+        expectedUpgradeUid: String?,
+        expectedUpgradeSessionId: String?
+    ) -> URL? {
         let state = PkceUtils.generateRandomToken(byteCount: 24)
         let nonce = PkceUtils.generateRandomToken(byteCount: 24)
         let codeVerifier = PkceUtils.generateRandomToken(byteCount: 32)
@@ -83,6 +115,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         codeVerifier: codeVerifier,
                         redirectUri: redirectUri,
                         deploymentId: deploymentId,
+                        expectedUpgradeUid: expectedUpgradeUid,
+                        expectedUpgradeSessionId: expectedUpgradeSessionId,
                         createdAt: nowMs()
                     )
                 )
@@ -176,12 +210,31 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     codeVerifier: prepared.flow.codeVerifier
                 )
                 let uid = try await oauthClient.probeSubject(accessToken: tokens.accessToken)
+                if let expectedUid = prepared.flow.expectedUpgradeUid, expectedUid != uid {
+                    throw UpgradeAuthAbortedError(
+                        message: "当前云乐坊登录账号（\(uid)）与待升级账号（\(expectedUid)）不一致，已取消切换；请使用「切换账号」"
+                    )
+                }
                 guard let refreshToken = tokens.refreshToken, !refreshToken.isEmpty else {
                     throw OAuthTokenError(status: 502, code: "missing_refresh_token", message: "认证服务未返回离线刷新令牌")
                 }
+                let profileScopeGranted = oauthClient.resolveProfileScopeGranted(
+                    accessToken: tokens.accessToken,
+                    responseScope: tokens.scope
+                )
                 let sessionId = UUID().uuidString.lowercased()
 
                 let persistedOutcome: Result<(snapshot: AuthSnapshot, generation: Int64), Error> = try withLock {
+                    if let expectedUid = prepared.flow.expectedUpgradeUid {
+                        guard let active = try? readMatchingSessionLocked(),
+                              active.uid == expectedUid,
+                              prepared.flow.expectedUpgradeSessionId == nil || active.sessionId == prepared.flow.expectedUpgradeSessionId
+                        else {
+                            throw UpgradeAuthAbortedError(
+                                message: "授权期间当前账号已退出或已切换，已取消本次授权升级"
+                            )
+                        }
+                    }
                     if callbackGeneration != prepared.startGeneration {
                         return .failure(SessionSwitchedError())
                     }
@@ -192,7 +245,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                             deploymentId: deploymentId,
                             refreshToken: refreshToken,
                             reauthRequired: false,
-                            updatedAt: nowMs()
+                            updatedAt: nowMs(),
+                            profileScopeGranted: profileScopeGranted
                         )
                     )
                     callbackGeneration += 1
@@ -205,12 +259,14 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         uid: uid,
                         sessionId: sessionId,
                         token: tokens.accessToken,
-                        expiresAtMs: nowMs() + tokens.expiresIn * 1000
+                        expiresAtMs: nowMs() + tokens.expiresIn * 1000,
+                        profileScopeGranted: profileScopeGranted
                     )
                     let authenticated = AuthSnapshot(
                         status: .authenticated,
                         uid: uid,
-                        sessionId: sessionId
+                        sessionId: sessionId,
+                        profileScopeGranted: profileScopeGranted
                     )
                     updateSnapshotLocked(authenticated)
                     return .success((authenticated, newGeneration))
@@ -224,7 +280,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     initial = value
                 }
 
-                if let info = try? await oauthClient.fetchUserInfo(accessToken: tokens.accessToken),
+                if profileScopeGranted != false,
+                   let info = try? await oauthClient.fetchUserInfo(accessToken: tokens.accessToken),
                    info.sub == uid
                 {
                     let enriched: AuthSnapshot = withLock {
@@ -236,6 +293,9 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                             return initial.snapshot
                         }
                         let profileUpdatedAt = nowMs()
+                        let nextProfileScopeGranted = current.profileScopeGranted
+                            ?? profileScopeGranted
+                            ?? (info.hasProfileClaims ? true : nil)
                         try? storage.writeSession(
                             PersistedAuthSession(
                                 uid: current.uid,
@@ -246,7 +306,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                                 updatedAt: current.updatedAt,
                                 displayName: info.displayName,
                                 avatarUrl: info.avatarUrl,
-                                profileUpdatedAt: profileUpdatedAt
+                                profileUpdatedAt: profileUpdatedAt,
+                                profileScopeGranted: nextProfileScopeGranted
                             )
                         )
                         let updatedSnapshot = AuthSnapshot(
@@ -256,6 +317,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                             displayName: info.displayName,
                             avatarUrl: info.avatarUrl,
                             profileUpdatedAt: profileUpdatedAt,
+                            profileScopeGranted: nextProfileScopeGranted,
                             busy: activeCallbackGeneration != nil,
                             errorMessage: _snapshot.errorMessage
                         )
@@ -287,9 +349,23 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         expectedSessionId: String? = nil,
         allowReauthOnFailure: Bool = true
     ) async throws -> String {
+        try await getAccessTokenWithGrant(
+            forceRefresh: forceRefresh,
+            expectedUid: expectedUid,
+            expectedSessionId: expectedSessionId,
+            allowReauthOnFailure: allowReauthOnFailure
+        ).token
+    }
+
+    private func getAccessTokenWithGrant(
+        forceRefresh: Bool = false,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil,
+        allowReauthOnFailure: Bool = true
+    ) async throws -> (token: String, profileScopeGranted: Bool?) {
         enum AccessLookup {
-            case cached(String)
-            case refresh(task: Task<String, Error>, uid: String, sessionId: String, generation: Int64)
+            case cached(token: String, profileScopeGranted: Bool?)
+            case refresh(task: Task<(token: String, profileScopeGranted: Bool?), Error>, uid: String, sessionId: String, generation: Int64)
         }
 
         let lookup: AccessLookup = try withLock {
@@ -306,7 +382,10 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                current.sessionId == session.sessionId,
                current.expiresAtMs - Self.tokenSkewMs > nowMs()
             {
-                return .cached(current.token)
+                return .cached(
+                    token: current.token,
+                    profileScopeGranted: current.profileScopeGranted ?? session.profileScopeGranted
+                )
             }
             let uid = session.uid
             let sessionId = session.sessionId
@@ -315,7 +394,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 return .refresh(task: existing.task, uid: uid, sessionId: sessionId, generation: generation)
             }
             let refreshToken = session.refreshToken
-            let task = Task<String, Error> { [self] in
+            let task = Task<(token: String, profileScopeGranted: Bool?), Error> { [self] in
                 try await performRefresh(
                     uid: uid,
                     sessionId: sessionId,
@@ -328,8 +407,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         }
 
         switch lookup {
-        case .cached(let token):
-            return token
+        case .cached(let token, let profileScopeGranted):
+            return (token: token, profileScopeGranted: profileScopeGranted)
         case .refresh(let task, let uid, let sessionId, let generation):
             do {
                 return try await task.value
@@ -365,7 +444,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         sessionId: String,
         refreshToken: String,
         generation: Int64
-    ) async throws -> String {
+    ) async throws -> (token: String, profileScopeGranted: Bool?) {
         defer {
             withLock {
                 if inFlightRefresh?.generation == generation {
@@ -387,6 +466,11 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 }
 
                 let nextRefresh = refreshed.refreshToken ?? currentAfter.refreshToken
+                let resolvedProfileScopeGranted = oauthClient.resolveProfileScopeGranted(
+                    accessToken: refreshed.accessToken,
+                    responseScope: refreshed.scope
+                )
+                let nextProfileScopeGranted = resolvedProfileScopeGranted ?? currentAfter.profileScopeGranted
                 try storage.writeSession(
                     PersistedAuthSession(
                         uid: currentAfter.uid,
@@ -397,14 +481,16 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         updatedAt: nowMs(),
                         displayName: currentAfter.displayName,
                         avatarUrl: currentAfter.avatarUrl,
-                        profileUpdatedAt: currentAfter.profileUpdatedAt
+                        profileUpdatedAt: currentAfter.profileUpdatedAt,
+                        profileScopeGranted: nextProfileScopeGranted
                     )
                 )
                 memoryAccessToken = MemoryAccessToken(
                     uid: uid,
                     sessionId: sessionId,
                     token: refreshed.accessToken,
-                    expiresAtMs: nowMs() + refreshed.expiresIn * 1000
+                    expiresAtMs: nowMs() + refreshed.expiresIn * 1000,
+                    profileScopeGranted: nextProfileScopeGranted
                 )
                 updateSnapshotLocked(
                     AuthSnapshot(
@@ -414,11 +500,12 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         displayName: currentAfter.displayName,
                         avatarUrl: currentAfter.avatarUrl,
                         profileUpdatedAt: currentAfter.profileUpdatedAt,
+                        profileScopeGranted: nextProfileScopeGranted,
                         busy: activeCallbackGeneration != nil,
                         errorMessage: activeCallbackGeneration != nil ? _snapshot.errorMessage : nil
                     )
                 )
-                return refreshed.accessToken
+                return (token: refreshed.accessToken, profileScopeGranted: nextProfileScopeGranted)
             }
         } catch let tokenError as OAuthTokenError {
             let sessionValid = withLock {
@@ -435,37 +522,76 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
     }
 
     func refreshProfileIfNeeded(force: Bool = false) async {
-        let task: Task<Void, Never>? = withLock {
-            guard let session = try? readMatchingSessionLocked(),
-                  !session.reauthRequired,
-                  !session.refreshToken.isEmpty
-            else {
-                return nil
+        while true {
+            enum Lookup {
+                case none
+                case join(Task<Void, Never>)
+                case awaitBeforeRetry(Task<Void, Never>)
             }
-            if !force,
-               let updatedAt = session.profileUpdatedAt
-            {
-                let age = nowMs() - updatedAt
-                if age >= 0 && age < Self.profileTtlMs {
-                    return nil
+
+            let lookup: Lookup = withLock {
+                guard let session = try? readMatchingSessionLocked(),
+                      !session.reauthRequired,
+                      !session.refreshToken.isEmpty
+                else {
+                    return .none
                 }
+                if !force && session.profileScopeGranted == false {
+                    return .none
+                }
+                let profileFresh: Bool
+                if let updatedAt = session.profileUpdatedAt {
+                    let age = nowMs() - updatedAt
+                    profileFresh = age >= 0 && age < Self.profileTtlMs
+                } else {
+                    profileFresh = false
+                }
+                let grantUnknown = (session.profileScopeGranted == nil)
+                if !force && !grantUnknown && profileFresh {
+                    return .none
+                }
+                let fetchesProfile = force || !profileFresh
+                if let existing = inFlightProfileRefresh, existing.generation == sessionGeneration {
+                    if force && !existing.fetchesProfile {
+                        return .awaitBeforeRetry(existing.task)
+                    }
+                    return .join(existing.task)
+                }
+                let uid = session.uid
+                let sessionId = session.sessionId
+                let generation = sessionGeneration
+                let created = Task<Void, Never> { [self] in
+                    await performProfileRefresh(
+                        uid: uid,
+                        sessionId: sessionId,
+                        generation: generation,
+                        force: force,
+                        profileFresh: profileFresh
+                    )
+                }
+                inFlightProfileRefresh = (generation: generation, fetchesProfile: fetchesProfile, task: created)
+                return .join(created)
             }
-            if let existing = inFlightProfileRefresh, existing.generation == sessionGeneration {
-                return existing.task
+
+            switch lookup {
+            case .none:
+                return
+            case .join(let task):
+                await task.value
+                return
+            case .awaitBeforeRetry(let task):
+                await task.value
             }
-            let uid = session.uid
-            let sessionId = session.sessionId
-            let generation = sessionGeneration
-            let created = Task<Void, Never> { [self] in
-                await performProfileRefresh(uid: uid, sessionId: sessionId, generation: generation)
-            }
-            inFlightProfileRefresh = (generation: generation, task: created)
-            return created
         }
-        await task?.value
     }
 
-    private func performProfileRefresh(uid: String, sessionId: String, generation: Int64) async {
+    private func performProfileRefresh(
+        uid: String,
+        sessionId: String,
+        generation: Int64,
+        force: Bool,
+        profileFresh: Bool
+    ) async {
         defer {
             withLock {
                 if inFlightProfileRefresh?.generation == generation {
@@ -474,22 +600,52 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
             }
         }
         do {
-            let initialToken = try await getAccessToken(
+            let initial = try await getAccessTokenWithGrant(
                 expectedUid: uid,
                 expectedSessionId: sessionId,
                 allowReauthOnFailure: false
             )
+            if let detectedGrant = oauthClient.resolveProfileScopeGranted(accessToken: initial.token, responseScope: nil) {
+                persistDetectedProfileScopeGranted(
+                    detectedGrant,
+                    uid: uid,
+                    sessionId: sessionId,
+                    generation: generation
+                )
+                if detectedGrant == false {
+                    return
+                }
+            } else if initial.profileScopeGranted == false {
+                return
+            }
+            if !force && profileFresh {
+                return
+            }
             let info: AuthUserInfo
             do {
-                info = try await oauthClient.fetchUserInfo(accessToken: initialToken)
+                info = try await oauthClient.fetchUserInfo(accessToken: initial.token)
             } catch let error as OAuthTokenError where error.status == 401 {
-                let refreshedToken = try await getAccessToken(
+                let refreshed = try await getAccessTokenWithGrant(
                     forceRefresh: true,
                     expectedUid: uid,
                     expectedSessionId: sessionId,
                     allowReauthOnFailure: false
                 )
-                info = try await oauthClient.fetchUserInfo(accessToken: refreshedToken)
+                let refreshedGrant = oauthClient.resolveProfileScopeGranted(accessToken: refreshed.token, responseScope: nil)
+                if let refreshedGrant {
+                    persistDetectedProfileScopeGranted(
+                        refreshedGrant,
+                        uid: uid,
+                        sessionId: sessionId,
+                        generation: generation
+                    )
+                    if refreshedGrant == false {
+                        return
+                    }
+                } else if refreshed.profileScopeGranted == false {
+                    return
+                }
+                info = try await oauthClient.fetchUserInfo(accessToken: refreshed.token)
             }
             guard info.sub == uid else { return }
             withLock {
@@ -506,6 +662,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 } else {
                     current.avatarUrl
                 }
+                let nextProfileScopeGranted = current.profileScopeGranted ?? (info.hasProfileClaims ? true : nil)
                 let checkedAt = nowMs()
                 let updated = PersistedAuthSession(
                     uid: current.uid,
@@ -516,7 +673,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     updatedAt: current.updatedAt,
                     displayName: nextDisplayName,
                     avatarUrl: nextAvatarUrl,
-                    profileUpdatedAt: checkedAt
+                    profileUpdatedAt: checkedAt,
+                    profileScopeGranted: nextProfileScopeGranted
                 )
                 try? storage.writeSession(updated)
                 updateSnapshotLocked(
@@ -527,6 +685,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         displayName: nextDisplayName,
                         avatarUrl: nextAvatarUrl,
                         profileUpdatedAt: checkedAt,
+                        profileScopeGranted: nextProfileScopeGranted,
                         busy: activeCallbackGeneration != nil,
                         errorMessage: _snapshot.errorMessage
                     )
@@ -534,6 +693,39 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
             }
         } catch {
             // Best-effort profile refresh must never fail sync or force reauth.
+        }
+    }
+
+    private func persistDetectedProfileScopeGranted(
+        _ granted: Bool,
+        uid: String,
+        sessionId: String,
+        generation: Int64
+    ) {
+        withLock {
+            guard sessionGeneration == generation,
+                  var current = try? readMatchingSessionLocked(),
+                  current.uid == uid,
+                  current.sessionId == sessionId,
+                  current.profileScopeGranted == nil || (granted == false && current.profileScopeGranted != false)
+            else {
+                return
+            }
+            current.profileScopeGranted = granted
+            try? storage.writeSession(current)
+            updateSnapshotLocked(
+                AuthSnapshot(
+                    status: current.reauthRequired ? .reauthRequired : .authenticated,
+                    uid: current.uid,
+                    sessionId: current.sessionId,
+                    displayName: current.displayName,
+                    avatarUrl: current.avatarUrl,
+                    profileUpdatedAt: current.profileUpdatedAt,
+                    profileScopeGranted: granted,
+                    busy: activeCallbackGeneration != nil,
+                    errorMessage: _snapshot.errorMessage
+                )
+            )
         }
     }
 
@@ -620,6 +812,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 displayName: existing.displayName,
                 avatarUrl: existing.avatarUrl,
                 profileUpdatedAt: existing.profileUpdatedAt,
+                profileScopeGranted: existing.profileScopeGranted,
                 busy: false,
                 errorMessage: errorMessage
             )
@@ -670,7 +863,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     sessionId: persisted.sessionId,
                     displayName: persisted.displayName,
                     avatarUrl: persisted.avatarUrl,
-                    profileUpdatedAt: persisted.profileUpdatedAt
+                    profileUpdatedAt: persisted.profileUpdatedAt,
+                    profileScopeGranted: persisted.profileScopeGranted
                 )
             }
             return AuthSnapshot(
@@ -679,7 +873,8 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                 sessionId: persisted.sessionId,
                 displayName: persisted.displayName,
                 avatarUrl: persisted.avatarUrl,
-                profileUpdatedAt: persisted.profileUpdatedAt
+                profileUpdatedAt: persisted.profileUpdatedAt,
+                profileScopeGranted: persisted.profileScopeGranted
             )
         } catch {
             return AuthSnapshot(
