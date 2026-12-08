@@ -16,6 +16,9 @@ export interface ServerMsStatusResponse {
   connectedAt: string | null
   lastSyncedAt: string | null
   lastSyncSummary: ServerMsSyncSummary | null
+  managedSyncAllowed?: boolean
+  membershipRequired?: boolean
+  membershipStatus?: 'not_applicable' | 'active' | 'inactive' | 'unavailable'
 }
 
 export interface ServerMsConnectRequest {

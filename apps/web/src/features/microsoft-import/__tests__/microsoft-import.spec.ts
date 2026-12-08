@@ -1786,4 +1786,38 @@ describe('microsoft-import one-click incremental sync', () => {
     const afterDisconnect = await msSync.syncNewFromMicrosoft({ fetchImpl: serverFetch, allowRedirect: false })
     expect(afterDisconnect).toBe('needs-dialog')
   })
+
+  it('uses free Web SPA fallback when server returns managedSyncAllowed=false for non-members', async () => {
+    const freeServerFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/v1/integrations/microsoft-todo/status')) {
+        return Response.json({
+          enabled: true,
+          connected: false,
+          includeCompleted: false,
+          connectedAt: null,
+          lastSyncedAt: null,
+          lastSyncSummary: null,
+          managedSyncAllowed: false,
+          membershipRequired: true,
+          membershipStatus: 'inactive',
+        })
+      }
+      throw new Error(`Unexpected server call: ${url}`)
+    }
+
+    const msSync = useMicrosoftSync({
+      getAccessToken: async () => 'yunle-at-free',
+      getAuthState: () => ({
+        isAuthenticated: true,
+        needsReauth: false,
+        uid: 'uid-free-ms',
+        sessionId: 'sess-free-1',
+      }),
+    })
+
+    await msSync.refreshServerStatus({ force: true, fetchImpl: freeServerFetch })
+    expect(msSync.isServerUnified.value).toBe(false)
+    expect(msSync.serverMembershipRequired.value).toBe(true)
+  })
 })

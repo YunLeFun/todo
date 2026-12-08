@@ -852,6 +852,7 @@ defineExpose({
                 store.selectedTaskId === task.id,
                 keyboardTaskId === task.id,
                 lingeringEntries.has(task.id),
+                store.deferredTaskErrors.get(task.id) ?? '',
                 showListBadges ? (task.value.listId ?? '') : '',
                 showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
                 showMyDayBadges,
@@ -865,6 +866,7 @@ defineExpose({
               :selected="store.selectedTaskId === task.id"
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
+              :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
               :draggable="canDragReorder"
               :dragging="draggedTaskId === task.id"
               :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
@@ -903,6 +905,7 @@ defineExpose({
                   :selected="store.selectedTaskId === task.id"
                   :keyboard-focused="keyboardTaskId === task.id"
                   :lingering-completed="lingeringEntries.has(task.id)"
+                  :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
                   :today-key="store.todayKey"
                   :now-ms="store.nowMs"
                   :list-name="getTaskListName(task.value.listId)"
@@ -931,6 +934,7 @@ defineExpose({
                 store.selectedTaskId === task.id,
                 keyboardTaskId === task.id,
                 lingeringEntries.has(task.id),
+                store.deferredTaskErrors.get(task.id) ?? '',
                 showListBadges ? (task.value.listId ?? '') : '',
                 showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
                 showMyDayBadges,
@@ -944,6 +948,7 @@ defineExpose({
               :selected="store.selectedTaskId === task.id"
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
+              :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
               :draggable="canDragReorder"
               :dragging="draggedTaskId === task.id"
               :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
@@ -1025,6 +1030,7 @@ defineExpose({
                   store.selectedTaskId === task.id,
                   keyboardTaskId === task.id,
                   lingeringEntries.has(task.id),
+                  store.deferredTaskErrors.get(task.id) ?? '',
                   showListBadges ? (task.value.listId ?? '') : '',
                   showListBadges ? (getTaskListName(task.value.listId) ?? '') : '',
                   showMyDayBadges,
@@ -1035,6 +1041,7 @@ defineExpose({
                 :selected="store.selectedTaskId === task.id"
                 :keyboard-focused="keyboardTaskId === task.id"
                 :lingering-completed="lingeringEntries.has(task.id)"
+                :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
                 :today-key="store.todayKey"
                 :now-ms="store.nowMs"
                 :list-name="getTaskListName(task.value.listId)"

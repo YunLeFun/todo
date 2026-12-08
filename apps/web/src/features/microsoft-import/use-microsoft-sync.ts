@@ -327,7 +327,29 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
       authState.value.isAuthenticated
       && authState.value.uid
       && serverStatusUid.value === authState.value.uid
-      && serverStatus.value?.enabled,
+      && serverStatus.value?.enabled
+      && serverStatus.value?.managedSyncAllowed !== false,
+    )
+  })
+
+  const serverMembershipRequired = computed(() => {
+    return Boolean(
+      authState.value.isAuthenticated
+      && authState.value.uid
+      && serverStatusUid.value === authState.value.uid
+      && serverStatus.value?.enabled
+      && serverStatus.value?.managedSyncAllowed === false
+      && serverStatus.value?.membershipRequired,
+    )
+  })
+
+  const hasServerConnection = computed(() => {
+    return Boolean(
+      authState.value.isAuthenticated
+      && authState.value.uid
+      && serverStatusUid.value === authState.value.uid
+      && serverStatus.value?.enabled
+      && serverStatus.value?.connected,
     )
   })
 
@@ -497,6 +519,24 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
           }
           serverStatusUid.value = targetUid
           return 'fallback-spa'
+        }
+        if (error.status === 402 && error.code === 'membership_required') {
+          if (serverStatus.value) {
+            serverStatus.value = {
+              ...serverStatus.value,
+              managedSyncAllowed: false,
+              membershipRequired: true,
+              membershipStatus: 'inactive',
+            }
+          }
+          if (msConfig.clientId)
+            return 'fallback-spa'
+          showToast({ message: error.message, tone: 'warning' })
+          return 'needs-dialog'
+        }
+        if (error.status === 503 && error.code === 'entitlements_unavailable') {
+          showToast({ message: error.message, tone: 'warning' })
+          return 'error'
         }
         if (error.code === 'microsoft_not_connected' || error.code === 'microsoft_reauth_required') {
           if (serverStatus.value) {
@@ -752,7 +792,7 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
 
   async function disconnectMicrosoft(fetchImpl?: typeof fetch): Promise<void> {
     const currentAuth = authState.value
-    if (isServerUnified.value && currentAuth.uid) {
+    if ((isServerUnified.value || hasServerConnection.value) && currentAuth.uid) {
       try {
         const accessToken = await obtainAccessToken({
           expectedUid: currentAuth.uid,
@@ -787,6 +827,8 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
     config: msConfig,
     isConfigured,
     isServerUnified,
+    serverMembershipRequired,
+    hasServerConnection,
     isConnected,
     connection,
     syncing,

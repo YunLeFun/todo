@@ -17,6 +17,7 @@ interface Props {
   showDueBadge?: boolean
   keyboardFocused?: boolean
   lingeringCompleted?: boolean
+  deferredError?: string | null
   draggable?: boolean
   dragging?: boolean
   dropIndicator?: 'before' | 'after' | null
@@ -30,6 +31,7 @@ const props = withDefaults(defineProps<Props>(), {
   showDueBadge: true,
   keyboardFocused: false,
   lingeringCompleted: false,
+  deferredError: null,
   draggable: false,
   dragging: false,
   dropIndicator: null,
@@ -111,6 +113,13 @@ const hasNote = computed(() => {
     ? body
     : body.content
   return Boolean(text?.trim())
+})
+
+const attachmentCount = computed(() => {
+  const list = props.task.value.attachments
+  return Array.isArray(list)
+    ? list.length
+    : 0
 })
 
 const parsedListBadge = computed(() => {
@@ -266,7 +275,7 @@ const parsedListBadge = computed(() => {
         </span>
 
         <span
-          v-if="checklistProgress || hasNote"
+          v-if="checklistProgress || hasNote || attachmentCount > 0"
           class="text-fg-muted inline-flex shrink-0 gap-1.5 items-center tabular-nums"
         >
           <span v-if="checklistProgress" class="inline-flex gap-1 items-center">
@@ -279,6 +288,23 @@ const parsedListBadge = computed(() => {
             aria-label="包含备注"
             class="i-lucide-file-text text-fg-subtle size-3"
           />
+          <span
+            v-if="attachmentCount > 0"
+            :title="`包含 ${attachmentCount} 个图片附件`"
+            class="inline-flex gap-0.5 items-center"
+          >
+            <span class="i-lucide-paperclip text-fg-subtle size-3" />
+            <span>{{ attachmentCount }}</span>
+          </span>
+        </span>
+
+        <span
+          v-if="deferredError"
+          :title="deferredError"
+          class="text-[10px] text-warning-text font-medium px-1.5 py-0.25 rounded-ylf-xs bg-warning-soft inline-flex shrink-0 gap-1 items-center"
+        >
+          <span class="i-lucide-cloud-off size-2.5" />
+          <span>仅本地暂存</span>
         </span>
 
         <span

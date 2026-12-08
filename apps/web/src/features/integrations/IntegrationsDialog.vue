@@ -41,6 +41,8 @@ const saving = shallowRef(false)
 const pushing = shallowRef(false)
 const deleting = shallowRef(false)
 const encryptionConfigured = shallowRef(true)
+const autoPushAllowed = shallowRef(true)
+const manualPushCooldownSeconds = shallowRef(0)
 const loadError = shallowRef<string | null>(null)
 const integrationRecord = ref<IntegrationRecordView | null>(null)
 
@@ -54,6 +56,8 @@ async function loadIntegrations() {
   try {
     const res = await apiClient.list(uid.value, sessionId.value ?? undefined)
     encryptionConfigured.value = res.encryptionConfigured
+    autoPushAllowed.value = res.autoPushAllowed ?? true
+    manualPushCooldownSeconds.value = res.manualPushCooldownSeconds ?? 0
     integrationRecord.value = res.integrations.find(item => item.provider === DOT_PROVIDER_ID) ?? null
   }
   catch (error) {
@@ -88,9 +92,11 @@ async function handleSave(payload: UpsertIntegrationPayload) {
     )
     integrationRecord.value = res.integration
     showToast({
-      message: res.integration.enabled
-        ? '已保存并启用 Dot. 墨水屏自动推送'
-        : '已保存 Dot. 墨水屏配置（当前已暂停）',
+      message: !autoPushAllowed.value
+        ? '已保存 Dot. 墨水屏配置（当前支持预览与手动推送）'
+        : res.integration.enabled
+          ? '已保存并启用 Dot. 墨水屏自动推送'
+          : '已保存 Dot. 墨水屏配置（当前已暂停）',
       tone: 'success',
     })
   }
@@ -255,6 +261,8 @@ async function handleDelete() {
             v-else
             :initial-record="integrationRecord"
             :encryption-configured="encryptionConfigured"
+            :auto-push-allowed="autoPushAllowed"
+            :manual-push-cooldown-seconds="manualPushCooldownSeconds"
             :lists="store.lists"
             :tasks="store.tasks"
             :today-key="store.todayKey"

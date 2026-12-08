@@ -80,6 +80,17 @@ export interface TodoListValue {
   [key: string]: unknown
 }
 
+export interface TodoCloudAttachmentMeta {
+  id: string
+  name: string
+  contentType: string
+  size: number
+  sha256: string
+  width?: number
+  height?: number
+  createdAt?: string
+}
+
 export interface TodoTaskValue {
   title: string
   status: TodoStatus
@@ -97,6 +108,7 @@ export interface TodoTaskValue {
   recurrence?: TodoRecurrence | Record<string, unknown>
   checklistItems?: TodoChecklistItem[]
   linkedResources?: TodoLinkedResource[]
+  attachments?: TodoCloudAttachmentMeta[]
   [key: string]: unknown
 }
 
@@ -155,4 +167,71 @@ export interface SyncNotice {
   id: string
   kind: 'conflict' | 'error'
   message: string
+}
+
+export type EntitlementTier = 'self_hosted' | 'member' | 'free'
+export type MembershipCheckStatus = 'not_applicable' | 'active' | 'inactive' | 'unavailable'
+
+export interface TodoEntitlementsSnapshot {
+  tier: EntitlementTier
+  membershipActive: boolean
+  membershipStatus: MembershipCheckStatus
+  limits: {
+    maxTasks: number | null
+  }
+  features: {
+    microsoftManagedSync: boolean
+    microsoftAttachmentImport: boolean
+    dotAutoPush: boolean
+    dotManualPush: boolean
+    dotManualPushCooldownSeconds: number
+  }
+  usage: {
+    activeTasks: number
+    totalLiveTasks: number
+    totalLiveLists: number
+  }
+  attachments: {
+    enabled: boolean
+    maxUploadBytes: number
+    maxPerTask: number
+    quotaUnavailable?: boolean
+    quota: {
+      quotaBytes: number
+      usedBytes: number
+      todoUsedBytes: number
+      externalUsedBytes: number
+      reservedBytes: number
+      availableBytes: number
+      isOverQuota: boolean
+    } | null
+  }
+}
+
+export interface PresignAttachmentRequest {
+  mutationId: string
+  filename: string
+  contentType: string
+  size: number
+  sha256: string
+  width?: number
+  height?: number
+}
+
+export interface PresignAttachmentResponse {
+  attachmentId: string
+  uploadUrl: string
+  method: 'PUT'
+  headers: Record<string, string>
+  expiresAt: string
+}
+
+export interface CommitAttachmentResponse {
+  attachment: TodoCloudAttachmentMeta
+  record: TodoRecord
+}
+
+export interface AttachmentDownloadUrlResponse {
+  url: string
+  expiresAt: string
 }

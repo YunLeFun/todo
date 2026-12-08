@@ -239,6 +239,7 @@ export const useTodoStore = defineStore('todo', () => {
   const notices = ref<SyncNotice[]>([])
   const lastSyncNotices = shallowRef<SyncNotice[]>([])
   const lastSyncOutcomes = shallowRef<Map<string, 'confirmed' | 'rejected' | 'conflict'>>(new Map())
+  const deferredTaskErrors = shallowRef<Map<string, string>>(new Map())
 
   function getAuth() {
     return deps.getAuthSnapshot
@@ -775,10 +776,28 @@ export const useTodoStore = defineStore('todo', () => {
     if (partitionEpoch !== expectedEpoch || activeUid.value !== expectedUid)
       return
     recordsMap.value = new Map(loaded.records.map(record => [record.id, record]))
+    const nextDeferred = new Map<string, string>()
+    for (const mutation of loaded.mutations) {
+      if (mutation.kind === 'task' && mutation.version === 0 && mutation.lastError?.trim())
+        nextDeferred.set(mutation.id, mutation.lastError.trim())
+    }
+    deferredTaskErrors.value = nextDeferred
     pendingCount.value = loaded.mutations.length
     lastSyncedAt.value = loaded.meta.lastSyncedAt
     reconcileGroupsFromLists({ authoritative: false, uid: expectedUid, epoch: expectedEpoch })
     await refreshGuestMigratableCount(expectedUid, expectedEpoch)
+  }
+
+  async function applyServerRecord(record: TodoRecord, expectedUid = activeUid.value) {
+    if (activeUid.value !== expectedUid)
+      return
+    await storage.putRecords(expectedUid, [record])
+    if (activeUid.value !== expectedUid)
+      return
+    const next = new Map(recordsMap.value)
+    next.set(record.id, record)
+    recordsMap.value = next
+    reconcileGroupsFromLists({ authoritative: false, uid: expectedUid })
   }
 
   async function switchPartition(uid: string | null) {
@@ -800,6 +819,7 @@ export const useTodoStore = defineStore('todo', () => {
     notices.value = []
     lastSyncNotices.value = []
     lastSyncOutcomes.value = new Map()
+    deferredTaskErrors.value = new Map()
     activeNav.value = { type: 'smart', key: 'today' }
 
     try {
@@ -2674,6 +2694,7 @@ export const useTodoStore = defineStore('todo', () => {
     notices,
     lastSyncNotices,
     lastSyncOutcomes,
+    deferredTaskErrors,
     lists,
     listGroups,
     ungroupedLists,
@@ -2690,6 +2711,7 @@ export const useTodoStore = defineStore('todo', () => {
     currentHeading,
     configureDeps,
     refreshFromStorage,
+    applyServerRecord,
     subscribeExternalGroupChanges,
     switchPartition,
     retryLoadPartition,

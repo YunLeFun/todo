@@ -43,6 +43,8 @@ export interface IntegrationsListResponse {
   encryptionConfigured: boolean
   providers: IntegrationProviderMeta[]
   integrations: IntegrationRecordView[]
+  autoPushAllowed?: boolean
+  manualPushCooldownSeconds?: number
 }
 
 export interface UpsertIntegrationPayload {

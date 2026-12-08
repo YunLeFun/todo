@@ -2,7 +2,7 @@
 import { onClickOutside, useOnline } from '@vueuse/core'
 import { computed, nextTick, ref, watch } from 'vue'
 import { getTodoClientDownloadsConfig } from '@/config/env'
-import { useAuth } from '@/features/auth'
+import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
 import { useMicrosoftSync } from '@/features/microsoft-import'
 import { formatRelativeTimestamp } from './date-utils'
 import { GUEST_PARTITION, useTodoStore } from './store'
@@ -39,6 +39,78 @@ const {
 const { showToast } = useToast()
 const msSync = useMicrosoftSync()
 const isOnline = useOnline()
+const { entitlements, loading: entitlementsLoading, refreshEntitlements } = useEntitlements()
+
+const tierBadge = computed(() => {
+  const ent = entitlements.value
+  if (!ent)
+    return null
+  if (ent.tier === 'member') {
+    return {
+      label: '云乐坊会员',
+      cls: 'bg-brand-soft text-brand',
+    }
+  }
+  if (ent.tier === 'self_hosted') {
+    return {
+      label: '自建模式',
+      cls: 'bg-fg/8 text-fg-muted',
+    }
+  }
+  if (ent.membershipStatus === 'unavailable') {
+    return {
+      label: '会员状态待确认',
+      cls: 'bg-warning-soft text-warning-text',
+    }
+  }
+  return {
+    label: '普通用户',
+    cls: 'bg-fg/8 text-fg-muted',
+  }
+})
+
+const storageQuotaSummary = computed(() => {
+  const att = entitlements.value?.attachments
+  if (!att?.enabled)
+    return null
+  if (att.quotaUnavailable || !att.quota) {
+    return {
+      unavailable: true as const,
+      label: '云盘配额暂不可用',
+    }
+  }
+  const { quotaBytes, usedBytes, todoUsedBytes, externalUsedBytes, reservedBytes, isOverQuota } = att.quota
+  const occupiedBytes = usedBytes + reservedBytes
+  const percent = quotaBytes > 0
+    ? Math.min(100, Math.round((occupiedBytes / quotaBytes) * 100))
+    : 100
+  const breakdownParts: string[] = [`云待办 ${formatStorageBytes(todoUsedBytes)}`]
+  if (externalUsedBytes > 0)
+    breakdownParts.push(`其他应用 ${formatStorageBytes(externalUsedBytes)}`)
+  if (reservedBytes > 0)
+    breakdownParts.push(`上传中 ${formatStorageBytes(reservedBytes)}`)
+  return {
+    unavailable: false as const,
+    usedLabel: formatStorageBytes(occupiedBytes),
+    totalLabel: formatStorageBytes(quotaBytes),
+    percent,
+    isOverQuota,
+    tooltip: `全站共享云盘：${breakdownParts.join(' · ')}`,
+  }
+})
+
+const taskLimitSummary = computed(() => {
+  const ent = entitlements.value
+  if (!ent || ent.limits.maxTasks === null)
+    return null
+  const count = ent.usage.totalLiveTasks
+  const max = ent.limits.maxTasks
+  return {
+    count,
+    max,
+    nearLimit: count >= Math.floor(max * 0.8),
+  }
+})
 
 const menuOpen = ref(false)
 const avatarLoadFailed = ref(false)
@@ -103,6 +175,8 @@ async function toggleMenu() {
   if (menuOpen.value) {
     if (isAuthenticated.value && (!hasFriendlyName.value || needsProfileScopeUpgrade.value === false))
       void refreshProfile({ force: !hasFriendlyName.value })
+    if (isAuthenticated.value)
+      void refreshEntitlements()
     await nextTick()
     getMenuItems()[0]?.focus()
   }
@@ -288,18 +362,77 @@ async function handleUpgradeProfileScope() {
         @keydown="handleMenuKeydown"
       >
         <div
-          v-if="(isAuthenticated || needsReauth) && hasFriendlyName && uid"
-          class="px-2.5 py-1.5"
+          v-if="(isAuthenticated || needsReauth) && (hasFriendlyName || tierBadge) && uid"
+          class="px-2.5 py-1.5 space-y-1.5"
         >
-          <p class="text-xs text-fg font-semibold truncate">
-            {{ displayName }}
-          </p>
-          <p class="text-[11px] text-fg-muted font-mono truncate">
-            UID: {{ uid }}
-          </p>
+          <div v-if="hasFriendlyName || tierBadge" class="flex gap-2 items-center justify-between">
+            <div class="min-w-0">
+              <p v-if="hasFriendlyName" class="text-xs text-fg font-semibold truncate">
+                {{ displayName }}
+              </p>
+              <p class="text-[11px] text-fg-muted font-mono truncate">
+                UID: {{ uid }}
+              </p>
+            </div>
+            <div v-if="tierBadge" class="flex shrink-0 gap-1 items-center">
+              <span
+                class="text-[10px] font-medium px-1.5 py-0.5 rounded-ylf-pill"
+                :class="tierBadge.cls"
+              >
+                {{ tierBadge.label }}
+              </span>
+              <button
+                v-if="isAuthenticated"
+                type="button"
+                aria-label="刷新会员与配额状态"
+                title="刷新会员与配额状态"
+                class="text-fg-muted rounded-ylf-xs grid h-5 w-5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
+                @click.stop="refreshEntitlements({ force: true, refreshServer: true })"
+              >
+                <span class="i-lucide-refresh-cw size-3" :class="entitlementsLoading ? 'animate-spin' : ''" />
+              </button>
+            </div>
+          </div>
+
+          <div v-if="storageQuotaSummary" :title="storageQuotaSummary.unavailable ? undefined : storageQuotaSummary.tooltip" class="space-y-1">
+            <div class="text-[11px] flex gap-2 items-center justify-between">
+              <span class="text-fg-muted">共享云盘</span>
+              <span v-if="storageQuotaSummary.unavailable" class="text-warning-text">
+                {{ storageQuotaSummary.label }}
+              </span>
+              <span v-else class="tabular-nums" :class="storageQuotaSummary.isOverQuota ? 'text-danger-text font-medium' : 'text-fg'">
+                {{ storageQuotaSummary.usedLabel }} / {{ storageQuotaSummary.totalLabel }}
+              </span>
+            </div>
+            <div v-if="!storageQuotaSummary.unavailable" class="rounded-full bg-fg/10 h-1 overflow-hidden">
+              <div
+                class="h-full transition-all"
+                :class="storageQuotaSummary.isOverQuota ? 'bg-danger' : 'bg-brand'"
+                :style="{ width: `${storageQuotaSummary.percent}%` }"
+              />
+            </div>
+          </div>
+
+          <div v-if="taskLimitSummary" class="text-[11px] flex gap-2 items-center justify-between">
+            <span class="text-fg-muted">待办条数</span>
+            <span class="tabular-nums" :class="taskLimitSummary.nearLimit ? 'text-warning-text font-medium' : 'text-fg-muted'">
+              {{ taskLimitSummary.count }} / {{ taskLimitSummary.max }}
+            </span>
+          </div>
+
+          <a
+            v-if="entitlements?.tier === 'free' && downloadsConfig.membershipUrl"
+            :href="downloadsConfig.membershipUrl"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-[11px] text-brand font-medium pt-0.5 inline-flex gap-1 items-center hover:underline"
+          >
+            <span>升级会员扩容共享云盘与无限待办</span>
+            <span class="i-lucide-external-link size-3" />
+          </a>
         </div>
         <div
-          v-if="(isAuthenticated || needsReauth) && hasFriendlyName && uid"
+          v-if="(isAuthenticated || needsReauth) && (hasFriendlyName || tierBadge) && uid"
           class="my-1 bg-border h-px"
           role="separator"
         />

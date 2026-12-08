@@ -23,9 +23,9 @@ function parseOrigin(raw?: string): string | null {
   }
 }
 
-function buildEdgeOneHeaders(authOrigin: string, apiOrigin: string) {
+function buildEdgeOneHeaders(authOrigin: string, apiOrigin: string, attachmentOrigin: string | null = null) {
   const headers = structuredClone(edgeone.headers)
-  if (authOrigin === DEFAULT_AUTH_ORIGIN && apiOrigin === DEFAULT_API_ORIGIN)
+  if (authOrigin === DEFAULT_AUTH_ORIGIN && apiOrigin === DEFAULT_API_ORIGIN && !attachmentOrigin)
     return headers
 
   for (const rule of headers) {
@@ -44,6 +44,8 @@ function buildEdgeOneHeaders(authOrigin: string, apiOrigin: string) {
         filtered.splice(1, 0, authOrigin)
       if (!filtered.includes(apiOrigin))
         filtered.splice(2, 0, apiOrigin)
+      if (attachmentOrigin && !filtered.includes(attachmentOrigin))
+        filtered.splice(3, 0, attachmentOrigin)
       return `connect-src ${filtered.join(' ')}`
     }).join('; ')
   }
@@ -55,6 +57,7 @@ export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, envDir, 'VITE_')
   const authOrigin = parseOrigin(env.VITE_TODO_AUTH_ORIGIN) ?? DEFAULT_AUTH_ORIGIN
   const apiOrigin = parseOrigin(env.VITE_TODO_API_ORIGIN) ?? DEFAULT_API_ORIGIN
+  const attachmentOrigin = parseOrigin(env.VITE_TODO_ATTACHMENT_ORIGIN)
   const hasRuntimeConfigEndpoint = Boolean(env.VITE_RUNTIME_CONFIG_ENDPOINT?.trim())
 
   return {
@@ -63,7 +66,7 @@ export default defineConfig(({ mode }) => {
         name: 'edgeone-direct-upload',
         generateBundle() {
           const { rewrites } = edgeone
-          const headers = buildEdgeOneHeaders(authOrigin, apiOrigin)
+          const headers = buildEdgeOneHeaders(authOrigin, apiOrigin, attachmentOrigin)
           this.emitFile({
             type: 'asset',
             fileName: 'edgeone.json',

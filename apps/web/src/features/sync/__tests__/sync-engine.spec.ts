@@ -890,4 +890,126 @@ describe('notes & syncEngine', () => {
     expect(current?.version).toBe(4)
     expect((current?.value as { title: string }).title).toBe('Newer Tab Version 4')
   })
+
+  it('preserves local draft on 402 task_limit_exceeded, allows subsequent deletion, and retries into freed slot', async () => {
+    const storage = createMemoryStorage()
+    const existingTaskId = '11111111-1111-4111-8111-111111111111'
+    const newTaskId = '22222222-2222-4222-8222-222222222222'
+    await storage.putRecords('uid-cap', [
+      {
+        id: existingTaskId,
+        kind: 'task',
+        version: 1,
+        value: { title: '已有待办', status: 'notStarted' },
+        updatedAt: '2026-12-01T10:00:00Z',
+        deletedAt: null,
+      },
+    ])
+
+    let liveSlotsUsed = 1
+    const maxSlots = 1
+    const attemptedIds: string[] = []
+
+    const engine = createSyncEngine({
+      storage,
+      apiClient: createTodoApiClient({
+        apiOrigin: 'https://todo-api.yunle.fun',
+        tokenManager: {
+          getAccessToken: async () => 'token-cap',
+        },
+        fetchImpl: async (input, init) => {
+          const url = String(input)
+          if (url.includes('/v1/todos/sync')) {
+            return Response.json(
+              { records: [], cursor: '0', hasMore: false },
+              {
+                headers: { 'Yunle-Todo-Subject': 'uid-cap' },
+              },
+            )
+          }
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            id: string
+            version: number
+            value: { title: string, status: string } | null
+          }
+          attemptedIds.push(body.id)
+          if (body.version === 0 && body.value !== null) {
+            if (liveSlotsUsed >= maxSlots) {
+              return Response.json(
+                {
+                  statusCode: 402,
+                  error: 'task_limit_exceeded',
+                  message: '普通用户待办条数已达 1000 条上限（含已完成）',
+                },
+                { status: 402 },
+              )
+            }
+            liveSlotsUsed += 1
+            return Response.json({
+              record: {
+                id: body.id,
+                kind: 'task',
+                version: 1,
+                value: body.value,
+                updatedAt: '2026-12-01T10:05:00Z',
+                deletedAt: null,
+              },
+            })
+          }
+          if (body.id === existingTaskId && body.value === null)
+            liveSlotsUsed = Math.max(0, liveSlotsUsed - 1)
+          return Response.json({
+            record: {
+              id: body.id,
+              kind: 'task',
+              version: body.version + 1,
+              value: body.value,
+              updatedAt: '2026-12-01T10:05:00Z',
+              deletedAt: body.value === null
+                ? '2026-12-01T10:05:00Z'
+                : null,
+            },
+          })
+        },
+      }),
+    })
+
+    // Enqueue blocked creation FIRST, then deletion SECOND
+    await engine.enqueueMutation('uid-cap', {
+      id: newTaskId,
+      kind: 'task',
+      expectedVersion: 0,
+      mutationId: 'm-new-over-cap',
+      value: { title: '离线新建草稿', status: 'notStarted' },
+    })
+    await engine.enqueueMutation('uid-cap', {
+      id: existingTaskId,
+      kind: 'task',
+      expectedVersion: 1,
+      mutationId: 'm-delete-existing',
+      value: null,
+    })
+
+    const result = await engine.syncPartition('uid-cap')
+    // Blocked creation was deferred while deletion flushed, freeing a slot for retry pass!
+    expect(attemptedIds).toEqual([newTaskId, existingTaskId, newTaskId])
+    expect(result.flushedCount).toBe(2)
+    expect(await storage.listMutations('uid-cap')).toEqual([])
+    expect((await storage.getRecord?.('uid-cap', newTaskId))?.version).toBe(1)
+
+    // Verify if slot stays full, local draft and mutation are preserved (never deleted!)
+    liveSlotsUsed = 1
+    const thirdTaskId = '33333333-3333-4333-8333-333333333333'
+    await engine.enqueueMutation('uid-cap', {
+      id: thirdTaskId,
+      kind: 'task',
+      expectedVersion: 0,
+      mutationId: 'm-still-blocked',
+      value: { title: '保留在本地的草稿', status: 'notStarted' },
+    })
+    const blockedRun = await engine.syncPartition('uid-cap')
+    expect(blockedRun.notices[0]?.kind).toBe('error')
+    expect(await storage.listMutations('uid-cap')).toHaveLength(1)
+    expect((await storage.getRecord?.('uid-cap', thirdTaskId))?.value).toMatchObject({ title: '保留在本地的草稿' })
+  })
 })

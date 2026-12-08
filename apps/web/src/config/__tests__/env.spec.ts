@@ -7,6 +7,7 @@ import {
   DEFAULT_GITHUB_REPO_URL,
   DEFAULT_IOS_TESTFLIGHT_URL,
   DEFAULT_LANDING_URL,
+  DEFAULT_MEMBERSHIP_URL,
   getDeploymentId,
   getDeploymentStorageSuffix,
   getTodoClientDownloadsConfig,
@@ -90,6 +91,7 @@ describe('todo env & runtime config', () => {
       iosAppStoreUrl: null,
       iosTestFlightUrl: DEFAULT_IOS_TESTFLIGHT_URL,
       androidApkUrl: null,
+      membershipUrl: DEFAULT_MEMBERSHIP_URL,
     })
 
     setRuntimeConfigOverride({
@@ -106,5 +108,12 @@ describe('todo env & runtime config', () => {
     expect(overridden.androidApkUrl).toBe('https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.apk')
     expect(overridden.landingUrl).toBe(DEFAULT_LANDING_URL)
     expect(overridden.docsUrl).toBe(DEFAULT_DOCS_URL)
+    expect(overridden.membershipUrl).toBe(DEFAULT_MEMBERSHIP_URL)
+
+    // Non-official apiOrigin omits membershipUrl unless explicitly provided
+    setRuntimeConfigOverride({
+      apiOrigin: 'https://todo.home.arpa',
+    })
+    expect(getTodoClientDownloadsConfig().membershipUrl).toBeNull()
   })
 })

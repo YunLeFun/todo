@@ -399,13 +399,22 @@ export function createSyncEngine(deps: {
     const notices: SyncNotice[] = []
     let flushedCount = 0
     let needsReconcile = false
+    const deferredRecordIds = new Set<string>()
+    let freedTaskSlot = false
+    let emittedLimitNotice = false
 
     while (true) {
       const queue = await storage.listMutations(uid)
-      if (!queue.length)
+      const mutation = queue.find(item => !deferredRecordIds.has(item.id))
+      if (!mutation) {
+        if (deferredRecordIds.size > 0 && freedTaskSlot) {
+          deferredRecordIds.clear()
+          freedTaskSlot = false
+          continue
+        }
         break
+      }
 
-      const mutation = queue[0]
       let result: MutationSuccessResponse | null = null
       try {
         result = await apiClient.applyMutation(mutation, uid, expectedSessionId)
@@ -425,6 +434,24 @@ export function createSyncEngine(deps: {
 
         if (error instanceof TodoApiError && (error.status === 401 || error.status === 403))
           throw error
+
+        if (error instanceof TodoApiError && error.status === 402 && error.code === 'task_limit_exceeded') {
+          const message = error.message || '普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。'
+          mutation.lastError = message
+          await storage.putMutation(mutation)
+          deferredRecordIds.add(mutation.id)
+          if (!emittedLimitNotice) {
+            emittedLimitNotice = true
+            const notice: SyncNotice = {
+              id: crypto.randomUUID(),
+              kind: 'error',
+              message,
+            }
+            notices.push(notice)
+            hooks?.onNotice?.(notice)
+          }
+          continue
+        }
 
         if (error instanceof TodoApiError && error.status === 409) {
           if (error.code === 'version_conflict') {
@@ -533,6 +560,8 @@ export function createSyncEngine(deps: {
 
       // Confirm outside the API catch so a local storage failure (e.g. QuotaExceededError) preserves the mutationId.
       await storage.confirmMutation(uid, mutation.mutationId, result.record)
+      if (mutation.kind === 'task' && mutation.value === null)
+        freedTaskSlot = true
       hooks?.onMutationOutcome?.({ id: mutation.id, status: 'confirmed' })
       flushedCount++
     }

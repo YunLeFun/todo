@@ -44,6 +44,7 @@ import {
 import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
 import { parseListTitle } from './list-title'
 import { isTaskInMyDay, STATUS_LABELS, useTodoStore } from './store'
+import TaskAttachmentsCard from './TaskAttachmentsCard.vue'
 import { useToast } from './use-toast'
 
 const props = defineProps<{
@@ -1105,6 +1106,9 @@ async function handleDeleteTask() {
           </a>
         </div>
       </div>
+
+      <!-- Card 5: Cloud Image Attachments -->
+      <TaskAttachmentsCard :task="task" />
     </div>
 
     <div class="safe-bottom text-xs text-fg-muted px-4 py-3 border-t border-border/60 flex items-center justify-between">

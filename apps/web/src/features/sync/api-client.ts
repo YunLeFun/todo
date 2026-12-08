@@ -1,8 +1,13 @@
 import type {
+  AttachmentDownloadUrlResponse,
+  CommitAttachmentResponse,
   MutationConflictResponse,
   MutationSuccessResponse,
+  PresignAttachmentRequest,
+  PresignAttachmentResponse,
   QueuedMutation,
   SyncPageResponse,
+  TodoEntitlementsSnapshot,
   TodoExportSnapshot,
   TodoRecord,
 } from './types'
@@ -44,6 +49,11 @@ export interface TodoApiClient {
   sync: (cursor: string, limit?: number, expectedUid?: string, expectedSessionId?: string) => Promise<SyncPageResponse>
   applyMutation: (mutation: QueuedMutation, expectedUid?: string, expectedSessionId?: string) => Promise<MutationSuccessResponse>
   exportSnapshot: (expectedUid?: string, expectedSessionId?: string) => Promise<TodoExportSnapshot>
+  getEntitlements: (options?: { refresh?: boolean, expectedUid?: string, expectedSessionId?: string }) => Promise<TodoEntitlementsSnapshot>
+  presignAttachment: (taskId: string, body: PresignAttachmentRequest, expectedUid?: string, expectedSessionId?: string) => Promise<PresignAttachmentResponse>
+  commitAttachment: (taskId: string, attachmentId: string, mutationId: string, expectedUid?: string, expectedSessionId?: string) => Promise<CommitAttachmentResponse>
+  getAttachmentDownloadUrl: (attachmentId: string, expectedUid?: string, expectedSessionId?: string) => Promise<AttachmentDownloadUrlResponse>
+  deleteAttachment: (taskId: string, attachmentId: string, expectedUid?: string, expectedSessionId?: string) => Promise<MutationSuccessResponse>
 }
 
 /**
@@ -145,6 +155,101 @@ export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClien
         throw await parseError(response)
 
       return response.json() as Promise<TodoExportSnapshot>
+    },
+
+    async getEntitlements(opts = {}) {
+      const path = opts.refresh
+        ? '/v1/todos/entitlements?refresh=1'
+        : '/v1/todos/entitlements'
+      const response = await requestWithAuth(path, { method: 'GET' }, opts.expectedUid, opts.expectedSessionId)
+      if (!response.ok)
+        throw await parseError(response)
+
+      const subject = response.headers.get('Yunle-Todo-Subject')?.trim() ?? null
+      if (opts.expectedUid && subject !== opts.expectedUid)
+        throw new SubjectMismatchError(opts.expectedUid, subject)
+
+      return response.json() as Promise<TodoEntitlementsSnapshot>
+    },
+
+    async presignAttachment(taskId, body, expectedUid, expectedSessionId) {
+      const response = await requestWithAuth(
+        `/v1/todos/tasks/${encodeURIComponent(taskId)}/attachments/presign`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        },
+        expectedUid,
+        expectedSessionId,
+      )
+      if (!response.ok)
+        throw await parseError(response)
+
+      const subject = response.headers.get('Yunle-Todo-Subject')?.trim() ?? null
+      if (expectedUid && subject !== expectedUid)
+        throw new SubjectMismatchError(expectedUid, subject)
+
+      return response.json() as Promise<PresignAttachmentResponse>
+    },
+
+    async commitAttachment(taskId, attachmentId, mutationId, expectedUid, expectedSessionId) {
+      const response = await requestWithAuth(
+        `/v1/todos/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attachmentId)}/commit`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ mutationId }),
+        },
+        expectedUid,
+        expectedSessionId,
+      )
+      if (!response.ok)
+        throw await parseError(response)
+
+      const subject = response.headers.get('Yunle-Todo-Subject')?.trim() ?? null
+      if (expectedUid && subject !== expectedUid)
+        throw new SubjectMismatchError(expectedUid, subject)
+
+      return response.json() as Promise<CommitAttachmentResponse>
+    },
+
+    async getAttachmentDownloadUrl(attachmentId, expectedUid, expectedSessionId) {
+      const response = await requestWithAuth(
+        `/v1/todos/attachments/${encodeURIComponent(attachmentId)}/download-url`,
+        { method: 'GET' },
+        expectedUid,
+        expectedSessionId,
+      )
+      if (!response.ok)
+        throw await parseError(response)
+
+      const subject = response.headers.get('Yunle-Todo-Subject')?.trim() ?? null
+      if (expectedUid && subject !== expectedUid)
+        throw new SubjectMismatchError(expectedUid, subject)
+
+      return response.json() as Promise<AttachmentDownloadUrlResponse>
+    },
+
+    async deleteAttachment(taskId, attachmentId, expectedUid, expectedSessionId) {
+      const response = await requestWithAuth(
+        `/v1/todos/tasks/${encodeURIComponent(taskId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { method: 'DELETE' },
+        expectedUid,
+        expectedSessionId,
+      )
+      if (!response.ok)
+        throw await parseError(response)
+
+      const subject = response.headers.get('Yunle-Todo-Subject')?.trim() ?? null
+      if (expectedUid && subject !== expectedUid)
+        throw new SubjectMismatchError(expectedUid, subject)
+
+      return response.json() as Promise<MutationSuccessResponse>
     },
   }
 }

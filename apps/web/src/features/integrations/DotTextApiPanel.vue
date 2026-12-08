@@ -9,12 +9,15 @@ import type {
 } from './types'
 import type { TodoListItem, TodoTaskItem } from '@/features/todos/store'
 import { computed, shallowRef, watch } from 'vue'
+import { getTodoClientDownloadsConfig } from '@/config/env'
 import { formatRelativeTimestamp } from '@/features/todos/date-utils'
 import { buildLocalDotCardPreview } from './preview'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   initialRecord: IntegrationRecordView | null
   encryptionConfigured: boolean
+  autoPushAllowed?: boolean
+  manualPushCooldownSeconds?: number
   lists: TodoListItem[]
   tasks: TodoTaskItem[]
   todayKey: string
@@ -23,7 +26,10 @@ const props = defineProps<{
   saving: boolean
   pushing: boolean
   deleting: boolean
-}>()
+}>(), {
+  autoPushAllowed: true,
+  manualPushCooldownSeconds: 0,
+})
 
 const emit = defineEmits<{
   save: [payload: UpsertIntegrationPayload]
@@ -54,6 +60,7 @@ function getDefaultWebLink(): string {
   return 'https://todo.yunle.fun'
 }
 
+const downloadsConfig = computed(() => getTodoClientDownloadsConfig())
 const enabled = shallowRef(false)
 const secretInput = shallowRef('')
 const showSecret = shallowRef(false)
@@ -125,6 +132,12 @@ const statusBadge = computed(() => {
     return {
       label: '未配置',
       cls: 'bg-fg/8 text-fg-muted',
+    }
+  }
+  if (!props.autoPushAllowed) {
+    return {
+      label: '已保存配置（手动推送）',
+      cls: 'bg-warning-soft text-warning-text',
     }
   }
   if (props.initialRecord.enabled) {
@@ -283,6 +296,26 @@ function handleTestPush() {
     </div>
 
     <div
+      v-if="!autoPushAllowed"
+      class="text-xs text-warning-text px-3.5 py-2.5 border border-warning/35 rounded-ylf-sm bg-warning-soft/55 flex gap-2 items-start"
+    >
+      <span class="i-lucide-sparkles mt-0.5 shrink-0 size-4" />
+      <span>
+        普通用户免费支持保存配置、实时预览与手动推送{{ manualPushCooldownSeconds > 0 ? `（间隔 ${manualPushCooldownSeconds} 秒）` : '' }}；待办变更自动推送为云乐坊会员权益。
+        <a
+          v-if="downloadsConfig.membershipUrl"
+          :href="downloadsConfig.membershipUrl"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-brand font-medium ml-1 inline-flex gap-0.5 items-center hover:underline"
+        >
+          <span>升级云乐坊会员</span>
+          <span class="i-lucide-external-link size-3" />
+        </a>
+      </span>
+    </div>
+
+    <div
       v-if="initialRecord?.lastError"
       class="text-xs text-danger-text px-3.5 py-2.5 border border-danger/25 rounded-ylf-sm bg-danger-soft flex gap-2 items-start"
     >
@@ -312,15 +345,29 @@ function handleTestPush() {
 
     <!-- Form -->
     <div class="space-y-3">
-      <label class="px-3.5 py-2.5 border border-border rounded-ylf-sm bg-bg/60 flex cursor-pointer items-center justify-between">
+      <label
+        class="px-3.5 py-2.5 border border-border rounded-ylf-sm bg-bg/60 flex items-center justify-between"
+        :class="autoPushAllowed ? 'cursor-pointer' : 'opacity-75 cursor-not-allowed'"
+      >
         <div>
-          <div class="text-sm text-fg font-medium">启用待办变更自动推送</div>
-          <div class="text-xs text-fg-muted">Web / iOS / Android 同步待办后，由服务端自动刷新墨水屏</div>
+          <div class="text-sm text-fg font-medium flex gap-2 items-center">
+            <span>启用待办变更自动推送</span>
+            <span
+              v-if="!autoPushAllowed"
+              class="text-[10px] text-warning-text font-medium px-1.5 py-0.5 rounded-ylf-pill bg-warning-soft"
+            >
+              云乐坊会员
+            </span>
+          </div>
+          <div class="text-xs text-fg-muted">
+            Web / iOS / Android 同步待办后，由服务端自动刷新墨水屏
+          </div>
         </div>
         <input
           v-model="enabled"
           type="checkbox"
-          class="accent-[var(--todo-accent)] h-4.5 w-4.5 cursor-pointer"
+          :disabled="!autoPushAllowed"
+          class="accent-[var(--todo-accent)] h-4.5 w-4.5 cursor-pointer disabled:cursor-not-allowed"
         >
       </label>
 

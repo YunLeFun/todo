@@ -13,6 +13,7 @@ export const DEFAULT_DOCS_URL = 'https://docs.yunle.fun/apps/todo'
 export const DEFAULT_GITHUB_REPO_URL = 'https://github.com/YunLeFun/todo'
 export const DEFAULT_GITHUB_RELEASES_URL = 'https://github.com/YunLeFun/todo/releases'
 export const DEFAULT_IOS_TESTFLIGHT_URL = 'https://testflight.apple.com/join/5hP2TQn8'
+export const DEFAULT_MEMBERSHIP_URL = 'https://www.yunle.fun/pricing'
 
 const RUNTIME_CONFIG_CACHE_KEY = 'yunlefun.todo.runtime-config.v1'
 
@@ -29,6 +30,7 @@ export interface RuntimeTodoConfigOverride {
   iosAppStoreUrl?: string
   iosTestFlightUrl?: string
   androidApkUrl?: string
+  membershipUrl?: string
 }
 
 export interface TodoClientDownloadsConfig {
@@ -39,6 +41,7 @@ export interface TodoClientDownloadsConfig {
   iosAppStoreUrl: string | null
   iosTestFlightUrl: string | null
   androidApkUrl: string | null
+  membershipUrl: string | null
 }
 
 let activeRuntimeOverride: RuntimeTodoConfigOverride | null = null
@@ -115,6 +118,7 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
   const iosAppStoreUrl = normalizeHttpUrl(candidate.iosAppStoreUrl)
   const iosTestFlightUrl = normalizeHttpUrl(candidate.iosTestFlightUrl)
   const androidApkUrl = normalizeHttpUrl(candidate.androidApkUrl)
+  const membershipUrl = normalizeHttpUrl(candidate.membershipUrl)
   if (
     !authOrigin
     && !apiOrigin
@@ -128,6 +132,7 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
     && !iosAppStoreUrl
     && !iosTestFlightUrl
     && !androidApkUrl
+    && !membershipUrl
   ) {
     return null
   }
@@ -167,6 +172,9 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
       : {}),
     ...(androidApkUrl
       ? { androidApkUrl }
+      : {}),
+    ...(membershipUrl
+      ? { membershipUrl }
       : {}),
   }
 }
@@ -349,6 +357,9 @@ function resolveDownloadUrl(
  */
 export function getTodoClientDownloadsConfig(): TodoClientDownloadsConfig {
   const env = import.meta.env
+  const fallbackMembershipUrl = getTodoConfig().apiOrigin === DEFAULT_API_ORIGIN
+    ? DEFAULT_MEMBERSHIP_URL
+    : undefined
   return {
     landingUrl: resolveDownloadUrl(activeRuntimeOverride?.landingUrl, env.VITE_TODO_LANDING_URL, DEFAULT_LANDING_URL),
     docsUrl: resolveDownloadUrl(activeRuntimeOverride?.docsUrl, env.VITE_TODO_DOCS_URL, DEFAULT_DOCS_URL),
@@ -357,6 +368,7 @@ export function getTodoClientDownloadsConfig(): TodoClientDownloadsConfig {
     iosAppStoreUrl: resolveDownloadUrl(activeRuntimeOverride?.iosAppStoreUrl, env.VITE_TODO_IOS_APP_STORE_URL),
     iosTestFlightUrl: resolveDownloadUrl(activeRuntimeOverride?.iosTestFlightUrl, env.VITE_TODO_IOS_TESTFLIGHT_URL, DEFAULT_IOS_TESTFLIGHT_URL),
     androidApkUrl: resolveDownloadUrl(activeRuntimeOverride?.androidApkUrl, env.VITE_TODO_ANDROID_APK_URL),
+    membershipUrl: resolveDownloadUrl(activeRuntimeOverride?.membershipUrl, env.VITE_TODO_MEMBERSHIP_URL, fallbackMembershipUrl),
   }
 }
 

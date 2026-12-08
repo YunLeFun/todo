@@ -10,6 +10,7 @@ import {
   DialogTitle,
 } from 'reka-ui'
 import { computed, onMounted, ref, watch } from 'vue'
+import { getTodoClientDownloadsConfig } from '@/config/env'
 import { useAuth } from '@/features/auth'
 import { formatRelativeTimestamp } from '@/features/todos/date-utils'
 import { useTodoStore } from '@/features/todos/store'
@@ -20,6 +21,7 @@ import { useMicrosoftSync } from './use-microsoft-sync'
 const open = defineModel<boolean>('open', { required: true })
 
 const store = useTodoStore()
+const downloadsConfig = computed(() => getTodoClientDownloadsConfig())
 const { isAuthenticated, needsReauth, uid, displayName, startLogin } = useAuth()
 const msSync = useMicrosoftSync()
 const accountLabel = computed(() => {
@@ -175,6 +177,40 @@ async function copyCallbackUrl() {
 
         <div class="mt-4 space-y-3">
           <div
+            v-if="msSync.serverMembershipRequired.value"
+            class="p-3.5 border border-warning/35 rounded-ylf bg-warning-soft/55 space-y-2"
+          >
+            <div class="flex gap-2 items-center justify-between">
+              <div class="flex gap-2 items-center">
+                <span class="i-lucide-sparkles text-warning-text shrink-0 size-4" />
+                <span class="text-xs text-fg font-semibold">服务端云托管同步为云乐坊会员权益</span>
+              </div>
+              <button
+                v-if="msSync.hasServerConnection.value"
+                type="button"
+                :disabled="starting"
+                class="text-[11px] text-danger-text px-2 py-0.5 border border-danger/25 rounded-ylf-xs bg-surface cursor-pointer transition hover:bg-danger-soft disabled:opacity-50"
+                @click="msSync.disconnectMicrosoft()"
+              >
+                断开云端授权
+              </button>
+            </div>
+            <p class="text-[11px] text-fg-muted leading-relaxed">
+              普通用户可继续在网页端免费使用「手动预览导入（免费）」按需导入并自动去重；升级云乐坊会员后可解锁服务端持续托管授权与图片附件转存。
+              <a
+                v-if="downloadsConfig.membershipUrl"
+                :href="downloadsConfig.membershipUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-brand font-medium ml-1 inline-flex gap-0.5 items-center hover:underline"
+              >
+                <span>了解云乐坊会员</span>
+                <span class="i-lucide-external-link size-3" />
+              </a>
+            </p>
+          </div>
+
+          <div
             v-if="msSync.isConnected.value"
             class="p-3.5 border border-brand/25 rounded-ylf bg-brand-soft/45 space-y-2"
           >
@@ -216,7 +252,7 @@ async function copyCallbackUrl() {
             <div class="text-xs text-fg flex gap-2 items-start">
               <span class="i-lucide-shield-check text-accent-green-text mt-0.5 shrink-0 size-4" />
               <span v-if="msSync.isServerUnified.value">
-                仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code> 与 <code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">offline_access</code>），由云乐坊服务端加密托管刷新令牌（支持 90 天长效续期），Web 与 Augma 多端共享一次授权，可随时断开。
+                仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code> 与 <code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">offline_access</code>），由云乐坊服务端加密托管持续授权（失效时重新连接），支持多端按需补录与图片附件转存，可随时断开。
               </span>
               <span v-else>
                 仅申请只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code> 与 <code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">offline_access</code>），不会修改或删除你在微软 To Do 中的任何数据；刷新令牌仅保存在本机浏览器以便一键同步，可随时断开。
@@ -328,7 +364,7 @@ async function copyCallbackUrl() {
               class="text-sm text-fg font-medium px-3.5 py-2 border border-border rounded-ylf-sm bg-surface inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-bg-soft disabled:opacity-50 disabled:cursor-not-allowed"
               @click="handleStartPreviewImport"
             >
-              <span>选择清单导入…</span>
+              <span>{{ msSync.isServerUnified.value ? '选择清单导入…' : '手动预览导入（免费）' }}</span>
             </button>
 
             <button
