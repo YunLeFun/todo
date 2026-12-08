@@ -175,7 +175,7 @@ pnpm ios:build
 - `issuer` 与 `resource`（即待办 API 容器）通过 `network_mode: service:issuer` 共享网络命名空间，使待办服务可通过本机回环调用内部账号状态接口 `AUTH_STATUS_URL=http://127.0.0.1:3001/internal/account-status`（配置来自 `sync.env`）。
 - Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 中的统一 `Host(\`todo-api.yunle.fun\`)` 路由（`priority: 130`，TLS `letsencrypt`）将所有请求（含 `/v1/todos/*` 的 `OPTIONS` 预检与 `at+jwt` Bearer 请求，以及 `/docs`、`/docs/`、`/openapi.json`、`/health`、`/healthz` 的匿名 `GET`）转发至 `http://yunlefun-auth-issuer-1:9000`（同一网络命名空间下的 `resource` 容器）；若使用旧版仅匹配 `PathPrefix(\`/v1/todos/\`)` 的 Compose Label 规则，需补充上述发现/文档路径规则或改用统一 Host 路由。
 
-构建独立部署产物：
+构建独立部署产物（生产镜像统一命名为 `yunlefun/todo:<tag>`，生成的 `Dockerfile` 会在构建阶段执行 `RUN node dist/entry-node.js --check` 以校验运行时依赖与启动链路，避免缺包镜像上线）：
 
 ```bash
 pnpm server:artifact:cloudbase

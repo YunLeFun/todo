@@ -46,6 +46,7 @@ COPY --from=builder /app/apps/web/dist ./public
 RUN mkdir -p /data && chown -R node:node /app /data
 
 USER node
+RUN node apps/server/dist/entry-node.js --check
 EXPOSE 8787
 VOLUME ["/data"]
 

@@ -250,7 +250,69 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
 const isDirectEntry = process.argv[1]
   && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url
 
-if (isDirectEntry) {
+/**
+ * Run a non-binding runtime smoke check verifying production imports, SQL migrations,
+ * external OIDC verifier wiring, and core health/auth routes without opening a socket.
+ */
+export async function runNodeBootCheck(): Promise<void> {
+  const requiredFns: Array<[string, unknown]> = [
+    ['serve', serve],
+    ['createServerApp', createServerApp],
+    ['resolveServerConfig', resolveServerConfig],
+    ['createPostgresTodoStore', createPostgresTodoStore],
+    ['createNodeSqliteStore', createNodeSqliteStore],
+    ['initNodeSqliteSchema', initNodeSqliteSchema],
+  ]
+  for (const [name, fn] of requiredFns) {
+    if (typeof fn !== 'function')
+      throw new TypeError(`Expected runtime export "${name}" to be a function`)
+  }
+
+  const migrationSql = readDefaultMigrationSql()
+  if (!migrationSql.trim())
+    throw new Error('SQL migrations are empty')
+
+  const db = new DatabaseSync(':memory:')
+  try {
+    initNodeSqliteSchema(db, migrationSql)
+    const store = createNodeSqliteStore(db)
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      REQUIRE_DATABASE_URL: 'false',
+      EXTERNAL_AUTH_ISSUER: 'https://auth.yunle.fun/api/auth',
+      AUTH_STATUS_URL: 'http://127.0.0.1:3001/internal/account-status',
+      AUTH_STATUS_SECRET: 'boot-check-placeholder-secret',
+      ALLOWED_SUBJECTS: 'boot-check-uid',
+    })
+    const app = createServerApp({ config, store })
+
+    const healthRes = await app.request('/health')
+    if (healthRes.status !== 200)
+      throw new Error(`Boot check /health returned HTTP ${healthRes.status}`)
+    const healthPayload = await healthRes.json() as { ok?: unknown, mode?: unknown }
+    if (healthPayload.ok !== true || healthPayload.mode !== 'external')
+      throw new Error(`Boot check /health returned unexpected payload: ${JSON.stringify(healthPayload)}`)
+
+    const syncRes = await app.request('/v1/todos/sync')
+    if (syncRes.status !== 401)
+      throw new Error(`Boot check anonymous /v1/todos/sync returned HTTP ${syncRes.status}, expected 401`)
+  }
+  finally {
+    db.close()
+  }
+}
+
+if (isDirectEntry && process.argv.includes('--check')) {
+  runNodeBootCheck()
+    .then(() => {
+      process.stdout.write('[yunle-todo-server] boot check ok\n')
+    })
+    .catch((error) => {
+      console.error('[yunle-todo-server] boot check failed:', error)
+      process.exitCode = 1
+    })
+}
+else if (isDirectEntry) {
   startNodeServer()
     .then((handle) => {
       console.warn(`[yunle-todo-server] listening on ${handle.url}`)

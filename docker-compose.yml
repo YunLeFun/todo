@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: yunlefun-todo:latest
+    image: yunlefun/todo:latest
     container_name: yunle-todo
     restart: unless-stopped
     ports:

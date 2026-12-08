@@ -1,0 +1,68 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+// @ts-expect-error -- untyped ESM build script under repo root scripts/
+import { buildCloudbaseArtifact, collectExternalPackageImports, verifyArtifactRuntimeDependencies } from '../../../../scripts/build-todo-sync-cloudbase.mjs'
+import { runNodeBootCheck } from '../entry-node.js'
+
+const testDir = path.dirname(fileURLToPath(import.meta.url))
+const serverDir = path.resolve(testDir, '../..')
+
+describe('artifact packaging and runtime boot check', () => {
+  it('passes runNodeBootCheck() in external mode without opening a socket', async () => {
+    await expect(runNodeBootCheck()).resolves.toBeUndefined()
+  })
+
+  it('declares every external package imported by production server source in apps/server/package.json', () => {
+    const serverPkg = JSON.parse(readFileSync(path.join(serverDir, 'package.json'), 'utf8')) as {
+      dependencies?: Record<string, string>
+    }
+    const declaredDeps = serverPkg.dependencies ?? {}
+    const importsByPkg = collectExternalPackageImports(path.join(serverDir, 'src')) as Map<string, Set<string>>
+
+    const undeclared: string[] = []
+    for (const [pkg, files] of importsByPkg.entries()) {
+      if (!Object.hasOwn(declaredDeps, pkg))
+        undeclared.push(`${pkg} (${[...files].sort().join(', ')})`)
+    }
+
+    expect(undeclared).toEqual([])
+  })
+
+  it('fails verifyArtifactRuntimeDependencies when a compiled file imports an undeclared package', () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'todo-artifact-audit-'))
+    try {
+      writeFileSync(
+        path.join(tmpDir, 'broken.js'),
+        'import { verify } from \'@yunlefun/missing-dep\'\nexport { verify }\n',
+        'utf8',
+      )
+
+      expect(() => verifyArtifactRuntimeDependencies(tmpDir, { hono: '4.13.23' })).toThrow(/@yunlefun\/missing-dep/)
+    }
+    finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('builds cloudbase artifact with unified yunlefun-todo name, complete runtime deps, and Docker boot check', () => {
+    const artifactDir = buildCloudbaseArtifact({ skipBuild: false, skipLockfile: true }) as string
+    const pkg = JSON.parse(readFileSync(path.join(artifactDir, 'package.json'), 'utf8')) as {
+      name: string
+      dependencies: Record<string, string>
+    }
+    const dockerfile = readFileSync(path.join(artifactDir, 'Dockerfile'), 'utf8')
+
+    expect(pkg.name).toBe('yunlefun-todo')
+    expect(Object.keys(pkg.dependencies).sort()).toEqual([
+      '@hono/node-server',
+      '@yunlefun/auth',
+      'hono',
+      'jose',
+      'pg',
+    ])
+    expect(dockerfile).toContain('USER node\nRUN node dist/entry-node.js --check\n')
+  }, 30_000)
+})
