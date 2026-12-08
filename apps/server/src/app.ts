@@ -39,6 +39,7 @@ export interface CreateServerAppOptions {
   integrationDebounceMs?: number
   sseHeartbeatMs?: number
   dotApiBaseUrl?: string
+  callbackSyncTimeoutMs?: number
 }
 
 function isAttachmentStore(store: unknown): store is TodoAttachmentStore {
@@ -380,6 +381,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       : undefined,
     fetchImpl: options.fetchImpl,
     now: options.now,
+    callbackSyncTimeoutMs: options.callbackSyncTimeoutMs,
   })
   app.route('/v1/integrations/microsoft-todo', microsoftTodoRoutes)
 

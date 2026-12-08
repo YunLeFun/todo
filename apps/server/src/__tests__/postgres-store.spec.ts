@@ -582,4 +582,92 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       rejectUnauthorized: true,
     })
   })
+
+  it('persists and consumes Microsoft OAuth states via todo_sync.microsoft_oauth_states', async () => {
+    const { pool, client } = createFakePgPool()
+    const queryMock = client.query as unknown as ReturnType<typeof vi.fn>
+    const store = createPostgresTodoStore({ pool })
+
+    queryMock.mockReset().mockResolvedValue({ rows: [] })
+    await store.saveMicrosoftOAuthState?.({
+      stateHash: 'hash-abc',
+      uid: 'uid-pg-1',
+      codeVerifier: 'verifier-123',
+      returnTo: 'https://todo.yunle.fun/',
+      includeCompleted: true,
+      autoSync: true,
+      expiresAt: 2_000_000,
+      createdAt: 1_000_000,
+    })
+    expect(queryMock.mock.calls).toEqual([
+      ['begin'],
+      [
+        'delete from todo_sync.microsoft_oauth_states where expires_at <= $1',
+        [1_000_000],
+      ],
+      [
+        expect.stringContaining('insert into todo_sync.microsoft_oauth_states'),
+        [
+          'hash-abc',
+          'uid-pg-1',
+          'verifier-123',
+          'https://todo.yunle.fun/',
+          true,
+          true,
+          2_000_000,
+          1_000_000,
+        ],
+      ],
+      ['commit'],
+    ])
+
+    queryMock.mockReset()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            state_hash: 'hash-abc',
+            uid: 'uid-pg-1',
+            code_verifier: 'verifier-123',
+            return_to: 'https://todo.yunle.fun/',
+            include_completed: true,
+            auto_sync: true,
+            expires_at: '2000000',
+            created_at: '1000000',
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+    const consumedState = await store.consumeMicrosoftOAuthState?.('hash-abc', 1_500_000)
+    expect(consumedState).toEqual({
+      stateHash: 'hash-abc',
+      uid: 'uid-pg-1',
+      codeVerifier: 'verifier-123',
+      returnTo: 'https://todo.yunle.fun/',
+      includeCompleted: true,
+      autoSync: true,
+      expiresAt: 2_000_000,
+      createdAt: 1_000_000,
+    })
+    expect(queryMock.mock.calls).toEqual([
+      ['begin'],
+      [
+        'delete from todo_sync.microsoft_oauth_states where expires_at <= $1',
+        [1_500_000],
+      ],
+      [
+        expect.stringContaining('delete from todo_sync.microsoft_oauth_states'),
+        ['hash-abc', 1_500_000],
+      ],
+      ['commit'],
+    ])
+
+    queryMock.mockReset()
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+    expect(await store.consumeMicrosoftOAuthState?.('hash-missing', 1_500_000)).toBeNull()
+  })
 })

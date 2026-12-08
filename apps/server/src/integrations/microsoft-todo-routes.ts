@@ -1,13 +1,21 @@
 import type { Context } from 'hono'
 import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
 import type { ServerConfig } from '../config.js'
-import type { MicrosoftIntegrationStore, StoredMicrosoftConnection, TodoStore } from '../todo/store.js'
+import type {
+  MicrosoftIntegrationStore,
+  StoredMicrosoftConnection,
+  StoredMicrosoftOAuthState,
+  StoredMicrosoftSyncSummary,
+  TodoStore,
+} from '../todo/store.js'
+import type { YunleStatusCardPageOptions } from '../ui/yunle-page.js'
 import type { MicrosoftAttachmentImporter } from './microsoft-todo.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
 import { encryptSecret, generateToken, sha256Base64Url, sha256Hex } from '../crypto.js'
 import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import { renderYunleStatusCardPage, YUNLE_PAGE_CSP } from '../ui/yunle-page.js'
 import {
   buildMicrosoftServerAuthorizeUrl,
   exchangeMicrosoftServerCode,
@@ -16,7 +24,10 @@ import {
 } from './microsoft-todo.js'
 
 const MAX_BODY_BYTES = 16 * 1024
-const STATE_TTL_MS = 10 * 60 * 1000
+const STATE_TTL_MS = 20 * 60 * 1000
+const CALLBACK_CACHE_TTL_MS = 5 * 60 * 1000
+const CALLBACK_CACHE_MAX_ENTRIES = 256
+const DEFAULT_CALLBACK_SYNC_TIMEOUT_MS = 12_000
 
 export interface CreateMicrosoftTodoRoutesOptions {
   config: ServerConfig
@@ -26,6 +37,28 @@ export interface CreateMicrosoftTodoRoutesOptions {
   fetchImpl?: typeof fetch
   sleep?: (ms: number) => Promise<void>
   now?: () => number
+  callbackSyncTimeoutMs?: number
+}
+
+type CallbackHttpStatus = 200 | 400 | 502 | 503
+type CallbackPageSpec = Omit<YunleStatusCardPageOptions, 'primaryAction'>
+
+type CallbackOutcome
+  = | {
+    kind: 'redirect'
+    location: string
+  }
+  | {
+    kind: 'page'
+    status: CallbackHttpStatus
+    page: CallbackPageSpec
+    includeWebAction: boolean
+  }
+
+interface CallbackCacheEntry {
+  expiresAt: number
+  promise: Promise<CallbackOutcome>
+  settled?: CallbackOutcome
 }
 
 function extractBearerToken(headerValue: string | undefined): string | null {
@@ -49,86 +82,179 @@ function sendJsonError(
   }, status)
 }
 
-function escapeHtml(raw: string): string {
-  return raw
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll('\'', '&#39;')
-}
-
-function renderCallbackPage(c: Context, status: 200 | 400 | 502 | 503, title: string, detail: string, ok: boolean): Response {
+function applyCallbackSecurityHeaders(c: Context, includeCsp = false): void {
   c.header('Cache-Control', 'no-store')
   c.header('X-Content-Type-Options', 'nosniff')
   c.header('X-Frame-Options', 'DENY')
   c.header('Referrer-Policy', 'no-referrer')
-  c.header('Content-Security-Policy', 'default-src \'none\'; style-src \'unsafe-inline\'')
+  if (includeCsp)
+    c.header('Content-Security-Policy', YUNLE_PAGE_CSP)
+}
 
-  const badge = ok ? '✓' : '!'
-  const badgeColor = ok ? '#15803d' : '#b91c1c'
-  const badgeBg = ok ? '#dcfce7' : '#fee2e2'
+const OAUTH_PREFETCH_HEADERS = [
+  'sec-purpose',
+  'purpose',
+  'x-purpose',
+  'x-moz',
+]
 
-  const html = `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>${escapeHtml(title)} · 云待办</title>
-  <style>
-    :root { color-scheme: light dark; }
-    body {
-      margin: 0;
-      min-height: 100vh;
-      display: grid;
-      place-items: center;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: #f5f5f7;
-      color: #18181b;
-      padding: 20px;
-    }
-    @media (prefers-color-scheme: dark) {
-      body { background: #111214; color: #f4f4f5; }
-      .card { background: #1b1c1f !important; border-color: #2c2e33 !important; }
-      .muted { color: #a1a1aa !important; }
-    }
-    .card {
-      width: min(440px, 100%);
-      background: #fff;
-      border: 1px solid #e4e4e7;
-      border-radius: 16px;
-      padding: 28px;
-      box-sizing: border-box;
-      box-shadow: 0 12px 32px rgba(0,0,0,0.08);
-    }
-    .badge {
-      width: 44px;
-      height: 44px;
-      border-radius: 12px;
-      display: grid;
-      place-items: center;
-      font-size: 20px;
-      font-weight: 700;
-      background: ${badgeBg};
-      color: ${badgeColor};
-      margin-bottom: 16px;
-    }
-    h1 { margin: 0 0 8px; font-size: 18px; }
-    p { margin: 0; font-size: 14px; line-height: 1.6; }
-    .muted { color: #52525b; margin-top: 10px; font-size: 13px; }
-  </style>
-</head>
-<body>
-  <main class="card">
-    <div class="badge">${badge}</div>
-    <h1>${escapeHtml(title)}</h1>
-    <p>${escapeHtml(detail)}</p>
-    <p class="muted">现在可以关闭此浏览器标签页，返回云待办 / Augma 客户端继续使用。</p>
-  </main>
-</body>
-</html>`
+function isPrefetchRequest(c: Context): boolean {
+  for (const name of OAUTH_PREFETCH_HEADERS) {
+    const value = c.req.header(name)?.toLowerCase()
+    if (value && (value.includes('prefetch') || value.includes('prerender') || value.includes('preview')))
+      return true
+  }
+  return false
+}
 
+function getAllowedWebOrigins(config: ServerConfig): string[] {
+  return [
+    ...config.corsOrigins,
+    ...(config.authMode === 'self-hosted'
+      ? [config.publicOrigin]
+      : []),
+  ]
+}
+
+function resolveWebAppUrl(config: ServerConfig): string | undefined {
+  for (const raw of getAllowedWebOrigins(config)) {
+    try {
+      const parsed = new URL(raw)
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+        return parsed.toString()
+    }
+    catch {
+      // Ignore invalid origin entries
+    }
+  }
+  return undefined
+}
+
+function redirectOutcome(baseUrl: string, params: Record<string, string | number>): CallbackOutcome {
+  const url = new URL(baseUrl)
+  for (const [key, value] of Object.entries(params))
+    url.searchParams.set(key, String(value))
+  return {
+    kind: 'redirect',
+    location: url.toString(),
+  }
+}
+
+function pageOutcome(
+  status: CallbackHttpStatus,
+  page: CallbackPageSpec,
+  includeWebAction = true,
+): CallbackOutcome {
+  return {
+    kind: 'page',
+    status,
+    page,
+    includeWebAction,
+  }
+}
+
+function renderCallbackPage(
+  c: Context,
+  status: CallbackHttpStatus,
+  page: CallbackPageSpec,
+  config: ServerConfig,
+  includeWebAction = true,
+): Response {
+  applyCallbackSecurityHeaders(c, true)
+  const webAppUrl = includeWebAction
+    ? resolveWebAppUrl(config)
+    : undefined
+  const html = renderYunleStatusCardPage({
+    ...page,
+    primaryAction: webAppUrl
+      ? { label: '打开云待办', href: webAppUrl }
+      : undefined,
+  })
   return c.html(html, status)
+}
+
+function renderCallbackOutcome(c: Context, outcome: CallbackOutcome, config: ServerConfig): Response {
+  if (outcome.kind === 'redirect') {
+    applyCallbackSecurityHeaders(c)
+    return c.redirect(outcome.location, 302)
+  }
+  return renderCallbackPage(c, outcome.status, outcome.page, config, outcome.includeWebAction)
+}
+
+function buildSuccessOutcome(
+  oauthState: StoredMicrosoftOAuthState,
+  syncResult: {
+    syncSummary: StoredMicrosoftSyncSummary | null
+    syncFailed: boolean
+    syncTimedOut: boolean
+  },
+): CallbackOutcome {
+  if (oauthState.returnTo) {
+    if (syncResult.syncSummary) {
+      return redirectOutcome(oauthState.returnTo, {
+        ms_sync: 'ok',
+        ms_tasks: syncResult.syncSummary.newTasks,
+        ms_lists: syncResult.syncSummary.newLists,
+      })
+    }
+    return redirectOutcome(oauthState.returnTo, {
+      ms_sync: syncResult.syncFailed
+        ? 'sync_error'
+        : 'connected',
+    })
+  }
+
+  if (syncResult.syncSummary) {
+    const detail = syncResult.syncSummary.newTasks > 0
+      ? `已连接微软 To Do，并同步了 ${syncResult.syncSummary.newTasks} 条新增待办${syncResult.syncSummary.newLists > 0
+        ? `（含 ${syncResult.syncSummary.newLists} 个新清单）`
+        : ''}。`
+      : '已连接微软 To Do，目前暂无新增待办。'
+    return pageOutcome(200, {
+      title: '微软 To Do 绑定并同步成功',
+      detail,
+      tone: 'success',
+      statusLabel: '绑定并同步完成',
+      icon: 'check',
+      stats: [
+        {
+          label: '新增待办',
+          value: String(syncResult.syncSummary.newTasks),
+        },
+        {
+          label: '新增清单',
+          value: String(syncResult.syncSummary.newLists),
+        },
+      ],
+    })
+  }
+
+  if (syncResult.syncTimedOut) {
+    return pageOutcome(200, {
+      title: '微软 To Do 绑定成功',
+      detail: '已成功绑定微软 To Do 账号，后台正在同步你的待办数据，稍后返回客户端即可自动刷新。',
+      tone: 'success',
+      statusLabel: '后台同步中',
+      icon: 'cloud',
+      hint: '若待办数量较多，首次同步将在后台继续完成，无需停留在当前页面。',
+    })
+  }
+
+  return pageOutcome(200, {
+    title: '微软 To Do 绑定成功',
+    detail: syncResult.syncFailed
+      ? '已成功绑定微软 To Do 账号，但首次拉取待办遇到网络波动；请返回客户端再点击一次「同步微软」。'
+      : '已成功绑定微软 To Do 账号，后续可在各客户端一键同步新增待办。',
+    tone: syncResult.syncFailed
+      ? 'warning'
+      : 'success',
+    statusLabel: syncResult.syncFailed
+      ? '同步需重试'
+      : '绑定成功',
+    icon: syncResult.syncFailed
+      ? 'alert'
+      : 'check',
+  })
 }
 
 function validateReturnToUrl(raw: unknown, config: ServerConfig): string | null {
@@ -145,12 +271,7 @@ function validateReturnToUrl(raw: unknown, config: ServerConfig): string | null 
   }
   if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || parsed.username || parsed.password)
     throw new MicrosoftIntegrationError(400, 'invalid_return_to', '回调跳转地址必须为安全 HTTP(S) URL')
-  const allowedOrigins = new Set<string>([
-    ...config.corsOrigins,
-    ...(config.authMode === 'self-hosted'
-      ? [config.publicOrigin]
-      : []),
-  ])
+  const allowedOrigins = new Set<string>(getAllowedWebOrigins(config))
   if (!allowedOrigins.has(parsed.origin))
     throw new MicrosoftIntegrationError(400, 'invalid_return_to', '回调跳转域名不在允许列表中')
   return parsed.toString()
@@ -183,6 +304,21 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
   const app = new Hono()
   const { config, store } = options
   const nowFn = options.now ?? (() => Date.now())
+  const syncTimeoutMs = Math.max(0, options.callbackSyncTimeoutMs ?? DEFAULT_CALLBACK_SYNC_TIMEOUT_MS)
+  const callbackCache = new Map<string, CallbackCacheEntry>()
+
+  function pruneCallbackCache(nowMs: number): void {
+    for (const [key, entry] of callbackCache) {
+      if (entry.expiresAt <= nowMs)
+        callbackCache.delete(key)
+    }
+    while (callbackCache.size >= CALLBACK_CACHE_MAX_ENTRIES) {
+      const oldestKey = callbackCache.keys().next().value
+      if (!oldestKey)
+        break
+      callbackCache.delete(oldestKey)
+    }
+  }
 
   async function requireAuth(c: Context, scope: string): Promise<AuthPrincipal | Response> {
     const token = extractBearerToken(c.req.header('Authorization'))
@@ -319,89 +455,196 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     }
   })
 
+  app.on('HEAD', '/callback', (c) => {
+    applyCallbackSecurityHeaders(c)
+    return c.body(null, 204)
+  })
+
   app.get('/callback', async (c) => {
-    if (!config.msTodoEnabled || !hasMicrosoftStore(store))
-      return renderCallbackPage(c, 503, '未启用微软同步', '当前服务端尚未配置微软 To Do 集成。', false)
+    if (c.req.method === 'HEAD' || isPrefetchRequest(c)) {
+      applyCallbackSecurityHeaders(c)
+      return c.body(null, 204)
+    }
+
+    if (!config.msTodoEnabled || !hasMicrosoftStore(store)) {
+      return renderCallbackPage(
+        c,
+        503,
+        {
+          title: '未启用微软同步',
+          detail: '当前服务端尚未配置微软 To Do 集成。',
+          tone: 'warning',
+          statusLabel: '服务未启用',
+          icon: 'alert',
+        },
+        config,
+        false,
+      )
+    }
 
     const oauthError = c.req.query('error')?.trim()
     const state = c.req.query('state')?.trim() || ''
     const code = c.req.query('code')?.trim() || ''
 
-    if (!state)
-      return renderCallbackPage(c, 400, '授权回调无效', '缺少状态校验参数，请返回客户端重试。', false)
-
-    let oauthState
-    try {
-      oauthState = await store.consumeMicrosoftOAuthState(await sha256Hex(state), nowFn())
-    }
-    catch {
-      return renderCallbackPage(c, 503, '服务暂不可用', '读取授权会话失败，请稍后重试。', false)
-    }
-
-    if (!oauthState)
-      return renderCallbackPage(c, 400, '授权会话已过期', '本次授权会话已失效或已被使用，请返回客户端重新发起绑定。', false)
-
-    if (oauthError) {
-      if (oauthState.returnTo) {
-        const redirectUrl = new URL(oauthState.returnTo)
-        redirectUrl.searchParams.set('ms_sync', oauthError === 'access_denied'
-          ? 'cancelled'
-          : 'error')
-        return c.redirect(redirectUrl.toString(), 302)
-      }
-      const message = oauthError === 'access_denied'
-        ? '你已取消微软账号授权，未修改任何待办数据。'
-        : `微软授权未完成：${c.req.query('error_description') || oauthError}`
-      return renderCallbackPage(c, 400, '未能完成绑定', message, false)
-    }
-
-    if (!code) {
-      if (oauthState.returnTo) {
-        const redirectUrl = new URL(oauthState.returnTo)
-        redirectUrl.searchParams.set('ms_sync', 'error')
-        return c.redirect(redirectUrl.toString(), 302)
-      }
-      return renderCallbackPage(c, 400, '缺少授权码', '微软回调未返回有效授权码，请重试。', false)
-    }
-
-    try {
-      const tokenRes = await exchangeMicrosoftServerCode(
+    if (!state) {
+      return renderCallbackPage(
+        c,
+        400,
+        {
+          title: '授权回调无效',
+          detail: '缺少状态校验参数，请返回客户端重试。',
+          tone: 'danger',
+          statusLabel: '参数无效',
+          icon: 'alert',
+        },
         config,
-        { code, codeVerifier: oauthState.codeVerifier },
-        options.fetchImpl,
       )
-      const refreshToken = tokenRes.refresh_token?.trim()
-      if (!refreshToken) {
-        throw new MicrosoftIntegrationError(
-          502,
-          'missing_refresh_token',
-          '微软未返回 offline_access 刷新令牌，请确认授权页面勾选了离线访问权限。',
-        )
+    }
+
+    const stateHash = await sha256Hex(state)
+    const cacheKey = await sha256Hex(`${state}\0${code}\0${oauthError ?? ''}`)
+    const nowMs = nowFn()
+    const cached = callbackCache.get(cacheKey)
+    if (cached) {
+      if (nowMs < cached.expiresAt) {
+        const outcome = cached.settled ?? await cached.promise
+        return renderCallbackOutcome(c, outcome, config)
+      }
+      callbackCache.delete(cacheKey)
+    }
+
+    const expiresAt = nowMs + CALLBACK_CACHE_TTL_MS
+    let entry: CallbackCacheEntry
+
+    const setCachedOutcome = (outcome: CallbackOutcome): void => {
+      if (callbackCache.get(cacheKey) === entry && nowFn() < entry.expiresAt)
+        entry.settled = outcome
+    }
+
+    const executeCallbackFlow = async (): Promise<{ cacheable: boolean, outcome: CallbackOutcome }> => {
+      let oauthState: StoredMicrosoftOAuthState | null
+      try {
+        oauthState = await store.consumeMicrosoftOAuthState(stateHash, nowFn())
+      }
+      catch {
+        return {
+          cacheable: false,
+          outcome: pageOutcome(503, {
+            title: '服务暂不可用',
+            detail: '读取授权会话失败，请稍后重试。',
+            tone: 'danger',
+            statusLabel: '服务暂不可用',
+            icon: 'alert',
+          }),
+        }
       }
 
-      const encryptedRefreshToken = await encryptSecret(
-        refreshToken,
-        config.msTodoTokenEncryptionKey,
-        oauthState.uid,
-      )
-      const nowIso = new Date(nowFn()).toISOString()
-      const existing = await store.getMicrosoftConnection(oauthState.uid)
-      await store.upsertMicrosoftConnection({
-        uid: oauthState.uid,
-        encryptedRefreshToken,
-        includeCompleted: oauthState.includeCompleted,
-        listIdMapping: existing?.listIdMapping ?? {},
-        connectedAt: existing?.connectedAt ?? nowIso,
-        lastSyncedAt: existing?.lastSyncedAt ?? null,
-        lastSyncSummary: existing?.lastSyncSummary ?? null,
-        updatedAt: nowIso,
-      })
+      if (!oauthState) {
+        return {
+          cacheable: false,
+          outcome: pageOutcome(400, {
+            title: '授权会话已过期',
+            detail: '本次授权会话已失效或已被使用，请返回客户端重新发起绑定。',
+            tone: 'warning',
+            statusLabel: '会话已失效',
+            icon: 'clock',
+            hint: '请在云待办或 Augma 客户端中重新点击「连接微软 To Do」发起绑定；若已完成绑定，可直接返回客户端刷新查看。',
+          }),
+        }
+      }
 
-      let syncSummary = null
-      let syncFailed = false
-      if (oauthState.autoSync) {
-        try {
-          syncSummary = await runServerMicrosoftSync({
+      if (oauthError) {
+        if (oauthState.returnTo) {
+          return {
+            cacheable: true,
+            outcome: redirectOutcome(oauthState.returnTo, {
+              ms_sync: oauthError === 'access_denied'
+                ? 'cancelled'
+                : 'error',
+            }),
+          }
+        }
+        const cancelled = oauthError === 'access_denied'
+        const message = cancelled
+          ? '你已取消微软账号授权，未修改任何待办数据。'
+          : `微软授权未完成：${c.req.query('error_description') || oauthError}`
+        return {
+          cacheable: true,
+          outcome: pageOutcome(400, {
+            title: cancelled
+              ? '已取消微软账号授权'
+              : '未能完成绑定',
+            detail: message,
+            tone: cancelled
+              ? 'warning'
+              : 'danger',
+            statusLabel: cancelled
+              ? '已取消授权'
+              : '绑定失败',
+            icon: cancelled
+              ? 'cancel'
+              : 'alert',
+          }),
+        }
+      }
+
+      if (!code) {
+        if (oauthState.returnTo) {
+          return {
+            cacheable: true,
+            outcome: redirectOutcome(oauthState.returnTo, { ms_sync: 'error' }),
+          }
+        }
+        return {
+          cacheable: true,
+          outcome: pageOutcome(400, {
+            title: '缺少授权码',
+            detail: '微软回调未返回有效授权码，请重试。',
+            tone: 'danger',
+            statusLabel: '缺少授权码',
+            icon: 'alert',
+          }),
+        }
+      }
+
+      try {
+        const tokenRes = await exchangeMicrosoftServerCode(
+          config,
+          { code, codeVerifier: oauthState.codeVerifier },
+          options.fetchImpl,
+        )
+        const refreshToken = tokenRes.refresh_token?.trim()
+        if (!refreshToken) {
+          throw new MicrosoftIntegrationError(
+            502,
+            'missing_refresh_token',
+            '微软未返回 offline_access 刷新令牌，请确认授权页面勾选了离线访问权限。',
+          )
+        }
+
+        const encryptedRefreshToken = await encryptSecret(
+          refreshToken,
+          config.msTodoTokenEncryptionKey,
+          oauthState.uid,
+        )
+        const nowIso = new Date(nowFn()).toISOString()
+        const existing = await store.getMicrosoftConnection(oauthState.uid)
+        await store.upsertMicrosoftConnection({
+          uid: oauthState.uid,
+          encryptedRefreshToken,
+          includeCompleted: oauthState.includeCompleted,
+          listIdMapping: existing?.listIdMapping ?? {},
+          connectedAt: existing?.connectedAt ?? nowIso,
+          lastSyncedAt: existing?.lastSyncedAt ?? null,
+          lastSyncSummary: existing?.lastSyncSummary ?? null,
+          updatedAt: nowIso,
+        })
+
+        let syncSummary: StoredMicrosoftSyncSummary | null = null
+        let syncFailed = false
+        let syncTimedOut = false
+        if (oauthState.autoSync) {
+          const syncPromise = runServerMicrosoftSync({
             uid: oauthState.uid,
             store,
             config,
@@ -411,53 +654,101 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
             sleep: options.sleep,
             now: options.now,
           })
+
+          let timer: ReturnType<typeof setTimeout> | undefined
+          const raceOutcome = await Promise.race([
+            syncPromise.then(
+              summary => ({ status: 'ok' as const, summary }),
+              () => ({ status: 'error' as const }),
+            ),
+            new Promise<{ status: 'timeout' }>((resolve) => {
+              timer = setTimeout(resolve, syncTimeoutMs, { status: 'timeout' })
+            }),
+          ]).finally(() => {
+            if (timer !== undefined)
+              clearTimeout(timer)
+          })
+
+          if (raceOutcome.status === 'ok') {
+            syncSummary = raceOutcome.summary
+          }
+          else if (raceOutcome.status === 'error') {
+            syncFailed = true
+          }
+          else {
+            syncTimedOut = true
+            const backgroundSync = syncPromise.then(
+              summary => setCachedOutcome(buildSuccessOutcome(oauthState, {
+                syncSummary: summary,
+                syncFailed: false,
+                syncTimedOut: false,
+              })),
+              () => setCachedOutcome(buildSuccessOutcome(oauthState, {
+                syncSummary: null,
+                syncFailed: true,
+                syncTimedOut: false,
+              })),
+            )
+            try {
+              c.executionCtx.waitUntil(backgroundSync)
+            }
+            catch {
+              // Node/Vitest runtime has no Cloudflare ExecutionContext
+            }
+          }
         }
-        catch {
-          syncFailed = true
+
+        return {
+          cacheable: true,
+          outcome: buildSuccessOutcome(oauthState, {
+            syncSummary,
+            syncFailed,
+            syncTimedOut,
+          }),
         }
       }
-
-      if (oauthState.returnTo) {
-        const redirectUrl = new URL(oauthState.returnTo)
-        if (syncSummary) {
-          redirectUrl.searchParams.set('ms_sync', 'ok')
-          redirectUrl.searchParams.set('ms_tasks', String(syncSummary.newTasks))
-          redirectUrl.searchParams.set('ms_lists', String(syncSummary.newLists))
+      catch (error) {
+        if (oauthState.returnTo) {
+          return {
+            cacheable: true,
+            outcome: redirectOutcome(oauthState.returnTo, { ms_sync: 'error' }),
+          }
         }
-        else if (syncFailed) {
-          redirectUrl.searchParams.set('ms_sync', 'sync_error')
+        const message = error instanceof Error
+          ? error.message
+          : '完成微软授权绑定失败，请返回客户端重试。'
+        return {
+          cacheable: true,
+          outcome: pageOutcome(502, {
+            title: '微软 To Do 绑定失败',
+            detail: message,
+            tone: 'danger',
+            statusLabel: '绑定失败',
+            icon: 'alert',
+          }),
         }
-        else {
-          redirectUrl.searchParams.set('ms_sync', 'connected')
-        }
-        return c.redirect(redirectUrl.toString(), 302)
       }
-
-      if (syncSummary) {
-        const detail = syncSummary.newTasks > 0
-          ? `已连接微软 To Do，并同步了 ${syncSummary.newTasks} 条新增待办${syncSummary.newLists > 0
-            ? `（含 ${syncSummary.newLists} 个新清单）`
-            : ''}。`
-          : '已连接微软 To Do，目前暂无新增待办。'
-        return renderCallbackPage(c, 200, '微软 To Do 绑定并同步成功', detail, true)
-      }
-
-      const detail = syncFailed
-        ? '已成功绑定微软 To Do 账号，但首次拉取待办遇到网络波动；请返回客户端再点击一次「同步微软」。'
-        : '已成功绑定微软 To Do 账号，后续可在各客户端一键同步新增待办。'
-      return renderCallbackPage(c, 200, '微软 To Do 绑定成功', detail, true)
     }
-    catch (error) {
-      if (oauthState.returnTo) {
-        const redirectUrl = new URL(oauthState.returnTo)
-        redirectUrl.searchParams.set('ms_sync', 'error')
-        return c.redirect(redirectUrl.toString(), 302)
-      }
-      const message = error instanceof Error
-        ? error.message
-        : '完成微软授权绑定失败，请返回客户端重试。'
-      return renderCallbackPage(c, 502, '微软 To Do 绑定失败', message, false)
-    }
+
+    pruneCallbackCache(nowMs)
+    const promise = executeCallbackFlow()
+      .then((result) => {
+        if (result.cacheable)
+          setCachedOutcome(result.outcome)
+        else if (callbackCache.get(cacheKey) === entry)
+          callbackCache.delete(cacheKey)
+        return result.outcome
+      })
+      .catch((error) => {
+        if (callbackCache.get(cacheKey) === entry)
+          callbackCache.delete(cacheKey)
+        throw error
+      })
+    entry = { expiresAt, promise }
+    callbackCache.set(cacheKey, entry)
+
+    const outcome = await promise
+    return renderCallbackOutcome(c, outcome, config)
   })
 
   app.post('/sync', async (c) => {

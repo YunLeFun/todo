@@ -700,4 +700,177 @@ describe('server Microsoft To Do integration', () => {
       db.close()
     }
   })
+
+  it('ignores HEAD and prefetch callback probes, dedupes concurrent/reloaded callbacks, bounds initial autoSync, and renders YunLeFun UI', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      MS_TODO_CLIENT_ID: 'ms-client-id-resilient',
+      MS_TODO_CLIENT_SECRET: 'ms-client-secret-resilient',
+      MS_TODO_TOKEN_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+    })
+
+    let tokenExchangeCalls = 0
+    let releaseSlowLists: (() => void) | null = null
+    let slowMode = false
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url === 'https://login.microsoftonline.com/common/oauth2/v2.0/token') {
+        const body = new URLSearchParams(String(init?.body ?? ''))
+        if (body.get('grant_type') === 'authorization_code') {
+          tokenExchangeCalls += 1
+          await new Promise(resolve => setTimeout(resolve, 15))
+          return Response.json({
+            token_type: 'Bearer',
+            access_token: `ms-access-${tokenExchangeCalls}`,
+            refresh_token: `ms-refresh-${tokenExchangeCalls}`,
+            expires_in: 3600,
+          })
+        }
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-access-refresh',
+          refresh_token: 'ms-refresh-next',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        if (slowMode) {
+          await new Promise<void>((resolve) => {
+            releaseSlowLists = resolve
+          })
+        }
+        return Response.json({
+          value: [
+            { id: 'ms-list-1', displayName: '默认清单', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-list-1/tasks')) {
+        return Response.json({
+          value: [
+            {
+              id: 'ms-task-resilient-1',
+              title: '异步同步待办',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }
+
+    const app = createServerApp({
+      config,
+      store,
+      authVerifier: createAuthVerifier(),
+      fetchImpl: mockFetch,
+      callbackSyncTimeoutMs: 40,
+    })
+
+    try {
+      // 1. HEAD and prefetch/prerender probes do not burn state; concurrent + reloaded GET share one token exchange
+      const connect1 = await app.request('/v1/integrations/microsoft-todo/connect', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid_resilient_1.augma-todo-macos', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeCompleted: false, autoSync: true }),
+      })
+      expect(connect1.status).toBe(200)
+      const { authorizeUrl: authUrl1 } = await connect1.json() as { authorizeUrl: string }
+      const state1 = new URL(authUrl1).searchParams.get('state')!
+      const cbPath1 = `/v1/integrations/microsoft-todo/callback?code=ms-code-once&state=${encodeURIComponent(state1)}`
+
+      const headRes = await app.request(cbPath1, { method: 'HEAD' })
+      expect(headRes.status).toBe(204)
+      expect(tokenExchangeCalls).toBe(0)
+
+      const secPurposeRes = await app.request(cbPath1, {
+        headers: { 'Sec-Purpose': 'prefetch' },
+      })
+      expect(secPurposeRes.status).toBe(204)
+      expect(tokenExchangeCalls).toBe(0)
+
+      const purposeRes = await app.request(cbPath1, {
+        headers: { Purpose: 'prefetch' },
+      })
+      expect(purposeRes.status).toBe(204)
+      expect(tokenExchangeCalls).toBe(0)
+
+      const [concurrentA, concurrentB] = await Promise.all([
+        app.request(cbPath1),
+        app.request(cbPath1),
+      ])
+      expect(concurrentA.status).toBe(200)
+      expect(concurrentB.status).toBe(200)
+      expect(tokenExchangeCalls).toBe(1)
+
+      const htmlA = await concurrentA.text()
+      const htmlB = await concurrentB.text()
+      expect(htmlA).toContain('微软 To Do 绑定并同步成功')
+      expect(htmlA).toContain('1 条新增待办')
+      expect(htmlA).toContain('--ylf-c-brand')
+      expect(htmlA).toContain('<svg viewBox="0 0 100 100"')
+      expect(concurrentA.headers.get('content-security-policy')).toBe('default-src \'none\'; style-src \'unsafe-inline\'')
+      expect(htmlB).toBe(htmlA)
+
+      // Reloading the exact callback URL replays the cached result without another token exchange
+      const reloadRes = await app.request(cbPath1)
+      expect(reloadRes.status).toBe(200)
+      expect(tokenExchangeCalls).toBe(1)
+      expect(await reloadRes.text()).toBe(htmlA)
+
+      // Reusing the same state with a different code still fails as expired/used
+      const mismatchRes = await app.request(`/v1/integrations/microsoft-todo/callback?code=different-code&state=${encodeURIComponent(state1)}`)
+      expect(mismatchRes.status).toBe(400)
+      expect(mismatchRes.headers.get('content-security-policy')).toBe('default-src \'none\'; style-src \'unsafe-inline\'')
+      const expiredHtml = await mismatchRes.text()
+      expect(expiredHtml).toContain('授权会话已过期')
+      expect(expiredHtml).toContain('--ylf-c-brand')
+      expect(expiredHtml).toContain('<svg viewBox="0 0 100 100"')
+
+      // 2. Slow initial autoSync exceeds callbackSyncTimeoutMs -> returns 200 promptly while background sync finishes
+      slowMode = true
+      const connect2 = await app.request('/v1/integrations/microsoft-todo/connect', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid_resilient_2.augma-todo-macos', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeCompleted: false, autoSync: true }),
+      })
+      const { authorizeUrl: authUrl2 } = await connect2.json() as { authorizeUrl: string }
+      const state2 = new URL(authUrl2).searchParams.get('state')!
+      const cbPath2 = `/v1/integrations/microsoft-todo/callback?code=ms-code-slow&state=${encodeURIComponent(state2)}`
+
+      const slowCbRes = await app.request(cbPath2)
+      expect(slowCbRes.status).toBe(200)
+      const slowHtml = await slowCbRes.text()
+      expect(slowHtml).toContain('微软 To Do 绑定成功')
+      expect(slowHtml).toContain('后台同步中')
+
+      // Release slow Graph fetch and verify background sync completes and persists summary
+      expect(releaseSlowLists).toBeTruthy()
+      releaseSlowLists!()
+      await new Promise(resolve => setTimeout(resolve, 40))
+
+      const status2Res = await app.request('/v1/integrations/microsoft-todo/status', {
+        headers: { Authorization: 'Bearer uid_resilient_2.augma-todo-macos' },
+      })
+      expect(status2Res.status).toBe(200)
+      expect(await status2Res.json()).toMatchObject({
+        enabled: true,
+        connected: true,
+        lastSyncSummary: {
+          newTasks: 1,
+        },
+      })
+    }
+    finally {
+      db.close()
+    }
+  })
 })
