@@ -8,7 +8,7 @@ import ts from 'typescript'
 
 const rootDir = path.resolve(fileURLToPath(new URL('..', import.meta.url)))
 const serverDir = path.join(rootDir, 'apps', 'server')
-const targetDir = path.join(serverDir, '.cloudbase-artifact')
+const targetDir = path.join(serverDir, '.docker-artifact')
 
 /**
  * Extract the npm package name from a module specifier, or return null for
@@ -147,7 +147,7 @@ export function verifyArtifactRuntimeDependencies(distDir, dependencies) {
 /**
  * Build the standalone Docker deployment artifact for the Todo API server.
  */
-export function buildCloudbaseArtifact({ skipBuild = false, skipLockfile = false } = {}) {
+export function buildServerArtifact({ skipBuild = false, skipLockfile = false } = {}) {
   const nodeVersion = readFileSync(path.join(rootDir, '.node-version'), 'utf8').trim() || '24'
 
   if (!skipBuild)
@@ -228,6 +228,6 @@ const isDirectEntry = process.argv[1]
 if (isDirectEntry) {
   const skipLockfile = process.argv.includes('--skip-lockfile')
   const skipBuild = process.argv.includes('--skip-build')
-  const outDir = buildCloudbaseArtifact({ skipBuild, skipLockfile })
+  const outDir = buildServerArtifact({ skipBuild, skipLockfile })
   process.stdout.write(`${outDir}\n`)
 }

@@ -4,7 +4,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 // @ts-expect-error -- untyped ESM build script under repo root scripts/
-import { buildCloudbaseArtifact, collectExternalPackageImports, verifyArtifactRuntimeDependencies } from '../../../../scripts/build-todo-sync-cloudbase.mjs'
+import { buildServerArtifact, collectExternalPackageImports, verifyArtifactRuntimeDependencies } from '../../../../scripts/build-server-artifact.mjs'
 import { runNodeBootCheck } from '../entry-node.js'
 
 const testDir = path.dirname(fileURLToPath(import.meta.url))
@@ -47,14 +47,15 @@ describe('artifact packaging and runtime boot check', () => {
     }
   })
 
-  it('builds cloudbase artifact with unified yunlefun-todo name, complete runtime deps, and Docker boot check', () => {
-    const artifactDir = buildCloudbaseArtifact({ skipBuild: false, skipLockfile: true }) as string
+  it('builds server Docker artifact with unified yunlefun-todo name, complete runtime deps, and Docker boot check', () => {
+    const artifactDir = buildServerArtifact({ skipBuild: false, skipLockfile: true }) as string
     const pkg = JSON.parse(readFileSync(path.join(artifactDir, 'package.json'), 'utf8')) as {
       name: string
       dependencies: Record<string, string>
     }
     const dockerfile = readFileSync(path.join(artifactDir, 'Dockerfile'), 'utf8')
 
+    expect(path.basename(artifactDir)).toBe('.docker-artifact')
     expect(pkg.name).toBe('yunlefun-todo')
     expect(Object.keys(pkg.dependencies).sort()).toEqual([
       '@hono/node-server',

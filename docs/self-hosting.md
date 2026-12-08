@@ -178,8 +178,8 @@ pnpm ios:build
 构建独立部署产物（生产镜像统一命名为 `yunlefun/todo:<tag>`，生成的 `Dockerfile` 会在构建阶段执行 `RUN node dist/entry-node.js --check` 以校验运行时依赖与启动链路，避免缺包镜像上线）：
 
 ```bash
-pnpm server:artifact:cloudbase
-# 产物输出到 apps/server/.cloudbase-artifact/（含 dist/、精简 package.json、package-lock.json 与锁定仓库 .node-version 的 Alpine Dockerfile）
+pnpm server:artifact
+# 产物输出到 apps/server/.docker-artifact/（含 dist/、精简 package.json、package-lock.json 与锁定仓库 .node-version 的 Alpine Dockerfile）
 ```
 
 该产物默认设置 `PORT=9000`、`AUTH_MODE=external`、`REQUIRE_DATABASE_URL=true`、`EXPECTED_AUTH_ISSUER=https://auth.yunle.fun/api/auth`，兼容现有官方变量名（`TODO_SYNC_DATABASE_URL`、`TODO_SYNC_DATABASE_CA`、`TODO_SYNC_BIND`、`TODO_SYNC_CORS_ORIGINS`、`TODO_SYNC_ALLOWED_UIDS`、`AUTH_ISSUER` / `TODO_AUTH_ISSUER`、`AUTH_STATUS_URL` / `TODO_AUTH_STATUS_URL`、`AUTH_STATUS_SECRET` / `TODO_AUTH_STATUS_SECRET`）与统一别名（`DATABASE_URL`、`EXTERNAL_AUTH_ISSUER`、`ALLOWED_SUBJECTS` 等）。
