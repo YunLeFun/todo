@@ -24,7 +24,8 @@ struct TaskListView: View {
     let onOpenSuggestions: () -> Void
     let onSyncNow: () async -> Void
     let onDismissSyncNotices: () -> Void
-    let onToggleComplete: (TodoTaskItem) -> Void
+    let onToggleComplete: (TodoTaskItem) -> TaskCompletionOutcome?
+    let onUndoStatus: (_ taskId: String, _ previousStatus: TodoStatus, _ spawnedChildId: String?) -> Void
     let onToggleImportant: (TodoTaskItem) -> Void
     let onToggleMyDay: (TodoTaskItem) -> Void
     let onDeleteTask: (TodoTaskItem) -> Void
@@ -35,7 +36,11 @@ struct TaskListView: View {
     var onMoveTasks: ((_ orderedTasks: [TodoTaskItem], _ fromOffsets: IndexSet, _ toOffset: Int) -> Void)? = nil
 
     @State private var showCompleted: Bool = false
-    @Environment(\.colorScheme) private var colorScheme
+    @State private var editMode: EditMode = .inactive
+    @State private var coordinator = TaskCompletionCoordinator()
+    @State private var externalCelebrationTriggers: [String: Int] = [:]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
     var body: some View {
         let today = Date()
@@ -43,25 +48,54 @@ struct TaskListView: View {
         let filtered = filterTasks(snapshot.tasks, filter: filter, todayKey: todayKey, today: today)
         let activeTasks = sortTasks(filtered.filter { !$0.value.isCompleted }, mode: sortMode)
         let completedTasks = filtered.filter(\.value.isCompleted)
-        let listTitlesById = Dictionary(uniqueKeysWithValues: snapshot.lists.map { ($0.id, $0.value.title) })
+        let allTasksById = Dictionary(snapshot.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let displayedActiveTasks = coordinator.lingerStore.displayedActiveTasks(
+            baseActive: activeTasks,
+            allTasksById: allTasksById,
+            plannedHorizon: nil,
+            matchAnyHorizon: true
+        )
+        let displayedCompletedTasks = coordinator.lingerStore.displayedCompletedTasks(baseCompleted: completedTasks)
+        let plannedDisplayedBuckets: [(horizon: PlannedHorizon, tasks: [TodoTaskItem])] = filter == .planned
+            ? PlannedHorizon.allCases.compactMap { horizon in
+                let bucket = activeTasks.filter {
+                    TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == horizon
+                }
+                let displayedBucket = coordinator.lingerStore.displayedActiveTasks(
+                    baseActive: bucket,
+                    allTasksById: allTasksById,
+                    plannedHorizon: horizon,
+                    matchAnyHorizon: false
+                )
+                return displayedBucket.isEmpty ? nil : (horizon, displayedBucket)
+            }
+            : []
+        let hasVisibleActiveTasks = filter == .planned ? !plannedDisplayedBuckets.isEmpty : !displayedActiveTasks.isEmpty
+        let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
         let showListChip: Bool = {
             if case .customList = filter { return false }
             return true
         }()
         let showMyDayBadge: Bool = (filter != .today)
+        let cardSubtitle: String = {
+            let base = "\(activeTasks.count) 项待处理"
+            return sortMode == .default ? base : "\(base) · \(sortMode.label)"
+        }()
 
         List {
             Section {
                 ViewThemeHeaderCard(
                     title: headerSubtitle,
-                    subtitle: "\(activeTasks.count) 项待处理",
+                    subtitle: cardSubtitle,
                     systemImage: themeSymbol,
                     tint: themeTint
                 )
+                .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 12, trailing: 16))
+                .listRowSeparator(.hidden)
+                .listRowBackground(themeTint.opacity(0.10))
+                .moveDisabled(true)
+                .deleteDisabled(true)
             }
-            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
-            .listRowSeparator(.hidden)
-            .listRowBackground(Color.clear)
 
             if syncState.lastError != nil || !syncState.notices.isEmpty || authSnapshot.status == .reauthRequired {
                 Section {
@@ -71,13 +105,14 @@ struct TaskListView: View {
                         onOpenAccount: onOpenAccountSheet,
                         onDismiss: onDismissSyncNotices
                     )
+                    .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
+                    .listRowSeparator(.hidden)
+                    .moveDisabled(true)
+                    .deleteDisabled(true)
                 }
-                .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
-                .listRowSeparator(.hidden)
-                .listRowBackground(Color.clear)
             }
 
-            if activeTasks.isEmpty && completedTasks.isEmpty {
+            if !hasVisibleActiveTasks && displayedCompletedTasks.isEmpty {
                 Section {
                     ContentUnavailableView {
                         Label(emptyTitle, systemImage: emptySymbol)
@@ -86,45 +121,49 @@ struct TaskListView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 32)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .moveDisabled(true)
+                    .deleteDisabled(true)
                 }
-                .listRowBackground(Color.clear)
-                .listRowSeparator(.hidden)
             } else if filter == .planned {
-                ForEach(PlannedHorizon.allCases, id: \.self) { horizon in
-                    let bucket = activeTasks.filter {
-                        TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == horizon
-                    }
-                    if !bucket.isEmpty {
-                        Section {
-                            ForEach(bucket) { task in
-                                taskRow(
-                                    task,
-                                    listTitlesById: listTitlesById,
-                                    showListChip: showListChip,
-                                    showMyDayBadge: showMyDayBadge
-                                )
-                            }
-                        } header: {
-                            HStack {
-                                Text(horizon.label)
-                                    .foregroundStyle(horizon == .overdue ? TodoColors.overdueRed : .secondary)
-                                Spacer()
-                                Text("\(bucket.count)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                ForEach(plannedDisplayedBuckets, id: \.horizon) { bucket in
+                    Section {
+                        ForEach(bucket.tasks) { task in
+                            taskRow(
+                                task,
+                                listTitlesById: listTitlesById,
+                                showListChip: showListChip,
+                                showMyDayBadge: showMyDayBadge,
+                                displayedSlice: bucket.tasks,
+                                plannedHorizon: bucket.horizon
+                            )
+                            .moveDisabled(true)
                         }
+                    } header: {
+                        HStack {
+                            Text(bucket.horizon.label)
+                                .foregroundStyle(bucket.horizon == .overdue ? TodoColors.overdueRed : .secondary)
+                            Spacer()
+                            Text("\(bucket.tasks.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .textCase(nil)
                     }
                 }
-            } else if !activeTasks.isEmpty {
+            } else if !displayedActiveTasks.isEmpty {
                 Section {
-                    ForEach(activeTasks) { task in
+                    ForEach(displayedActiveTasks) { task in
                         taskRow(
                             task,
                             listTitlesById: listTitlesById,
                             showListChip: showListChip,
-                            showMyDayBadge: showMyDayBadge
+                            showMyDayBadge: showMyDayBadge,
+                            displayedSlice: displayedActiveTasks,
+                            plannedHorizon: nil
                         )
+                        .moveDisabled(sortMode != .manual || !coordinator.lingerStore.isEmpty)
                     }
                     .onMove { offsets, destination in
                         sortMode = .manual
@@ -136,35 +175,36 @@ struct TaskListView: View {
             if !completedTasks.isEmpty {
                 Section {
                     if showCompleted {
-                        ForEach(completedTasks) { task in
+                        ForEach(displayedCompletedTasks) { task in
                             taskRow(
                                 task,
                                 listTitlesById: listTitlesById,
                                 showListChip: showListChip,
-                                showMyDayBadge: showMyDayBadge
+                                showMyDayBadge: showMyDayBadge,
+                                displayedSlice: displayedCompletedTasks,
+                                plannedHorizon: nil
                             )
+                            .modifier(CompletedLandedRowBackgroundModifier(coordinator: coordinator, taskId: task.id))
+                            .moveDisabled(true)
                         }
                     }
                 } header: {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
+                    CompletedSectionHeaderView(
+                        coordinator: coordinator,
+                        count: completedTasks.count,
+                        showCompleted: showCompleted
+                    ) {
+                        withAnimation(.default) {
                             showCompleted.toggle()
                         }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: showCompleted ? "chevron.down" : "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                            Text("已完成 \(completedTasks.count)")
-                            Spacer()
-                        }
-                        .foregroundStyle(.secondary)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
         .listStyle(.insetGrouped)
+        .listSectionSpacing(.compact)
+        .scrollDismissesKeyboard(.interactively)
+        .environment(\.editMode, $editMode)
         .refreshable {
             await onSyncNow()
         }
@@ -173,6 +213,31 @@ struct TaskListView: View {
         }
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.large)
+        .onAppear {
+            TodoFeedbackEngine.shared.prepare()
+        }
+        .onDisappear {
+            coordinator.clearAll()
+            externalCelebrationTriggers.removeAll()
+        }
+        .onChange(of: filter) { _, _ in
+            editMode = .inactive
+            coordinator.clearAll()
+            externalCelebrationTriggers.removeAll()
+        }
+        .onChange(of: snapshot.activeUid) { _, _ in
+            coordinator.clearAll()
+            externalCelebrationTriggers.removeAll()
+        }
+        .onChange(of: sortMode) { _, _ in
+            coordinator.clearAll()
+            externalCelebrationTriggers.removeAll()
+        }
+        .onChange(of: snapshot.tasks) { _, latestTasks in
+            let validCompletedIds = Set(latestTasks.filter(\.value.isCompleted).map(\.id))
+            let activeIds = Set(latestTasks.filter { !$0.value.isCompleted }.map(\.id))
+            coordinator.prune(validCompletedTaskIds: validCompletedIds, activeTaskIds: activeIds)
+        }
         .toolbar {
             if showSidebarTrigger {
                 ToolbarItem(placement: .topBarLeading) {
@@ -185,45 +250,66 @@ struct TaskListView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if filter == .today {
-                    Button {
-                        onOpenSuggestions()
+                if editMode == .active {
+                    Button("完成") {
+                        withAnimation(.snappy) {
+                            editMode = .inactive
+                        }
+                    }
+                    .fontWeight(.semibold)
+                } else {
+                    if filter == .today {
+                        Button {
+                            onOpenSuggestions()
+                        } label: {
+                            Image(systemName: "sparkles")
+                        }
+                        .accessibilityLabel("今日建议")
+                    }
+
+                    Menu {
+                        Menu("排序方式", systemImage: "arrow.up.arrow.down") {
+                            Picker("排序方式", selection: $sortMode) {
+                                ForEach(TodoSortMode.allCases, id: \.self) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                        }
+
+                        if filter != .planned && activeTasks.count > 1 {
+                            Button("调整顺序", systemImage: "arrow.up.arrow.down.square") {
+                                withAnimation(.snappy) {
+                                    sortMode = .manual
+                                    editMode = .active
+                                }
+                            }
+                        }
+
+                        if case let .customList(listId) = filter {
+                            Divider()
+                            if let onRenameCustomList {
+                                Button("重命名清单", systemImage: "pencil") {
+                                    onRenameCustomList(listId)
+                                }
+                            }
+                            if let onDeleteCustomList {
+                                Button("删除清单", systemImage: "trash", role: .destructive) {
+                                    onDeleteCustomList(listId)
+                                }
+                            }
+                        }
                     } label: {
-                        Image(systemName: "sparkles")
+                        Image(systemName: "ellipsis.circle")
                     }
-                    .accessibilityLabel("今日建议")
-                }
+                    .accessibilityLabel("排序与更多操作")
 
-                Menu {
-                    Picker("排序方式", selection: $sortMode) {
-                        ForEach(TodoSortMode.allCases, id: \.self) { mode in
-                            Text(mode.label).tag(mode)
-                        }
+                    Button {
+                        onOpenAccountSheet()
+                    } label: {
+                        accountStatusIcon
                     }
-                    if case let .customList(listId) = filter {
-                        Divider()
-                        if let onRenameCustomList {
-                            Button("重命名清单", systemImage: "pencil") {
-                                onRenameCustomList(listId)
-                            }
-                        }
-                        if let onDeleteCustomList {
-                            Button("删除清单", systemImage: "trash", role: .destructive) {
-                                onDeleteCustomList(listId)
-                            }
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down.circle")
+                    .accessibilityLabel(accountAccessibilityLabel)
                 }
-                .accessibilityLabel("排序与更多操作")
-
-                Button {
-                    onOpenAccountSheet()
-                } label: {
-                    accountStatusIcon
-                }
-                .accessibilityLabel(accountAccessibilityLabel)
             }
         }
     }
@@ -233,45 +319,103 @@ struct TaskListView: View {
         _ task: TodoTaskItem,
         listTitlesById: [String: String],
         showListChip: Bool,
-        showMyDayBadge: Bool
+        showMyDayBadge: Bool,
+        displayedSlice: [TodoTaskItem],
+        plannedHorizon: PlannedHorizon?
     ) -> some View {
         let listTitle = task.value.listId.flatMap { listTitlesById[$0] }
         let inMyDay = task.value.isInMyDay()
+        let isLingering = coordinator.lingerStore.contains(task.id)
         TaskRowView(
             task: task,
             listTitle: listTitle,
             showListChip: showListChip,
             showMyDayBadge: showMyDayBadge,
-            onToggleComplete: { onToggleComplete(task) },
+            isLingeringCompleted: isLingering,
+            celebrationTrigger: externalCelebrationTriggers[task.id, default: 0],
+            onToggleComplete: {
+                handleToggleComplete(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)
+            },
             onToggleImportant: { onToggleImportant(task) },
             onTap: { onSelectTask(task) }
         )
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                onToggleComplete(task)
+                triggerCompleteFromExternalAction(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)
             } label: {
                 Label(
-                    task.value.isCompleted ? "标为未完成" : "完成",
-                    systemImage: task.value.isCompleted ? "arrow.uturn.backward" : "checkmark"
+                    (task.value.isCompleted || isLingering) ? "标为未完成" : "完成",
+                    systemImage: (task.value.isCompleted || isLingering) ? "arrow.uturn.backward" : "checkmark"
                 )
             }
-            .tint(TodoColors.accent(for: colorScheme))
+            .tint(TodoColors.accent)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
+                coordinator.discardLinger(taskId: task.id)
                 onDeleteTask(task)
             } label: {
                 Label("删除", systemImage: "trash")
             }
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                TodoFeedbackEngine.shared.playLightTap()
                 onToggleMyDay(task)
             } label: {
                 Label(inMyDay ? "移出今天" : "我的一天", systemImage: inMyDay ? "sun.max.slash" : "sun.max")
             }
             .tint(TodoColors.importantAmber)
         }
+        .contextMenu {
+            Button(
+                (task.value.isCompleted || isLingering) ? "标为未完成" : "完成",
+                systemImage: (task.value.isCompleted || isLingering) ? "arrow.uturn.backward" : "checkmark.circle"
+            ) {
+                triggerCompleteFromExternalAction(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)
+            }
+            Button(
+                task.value.isImportant ? "取消重要" : "标为重要",
+                systemImage: task.value.isImportant ? "star.slash" : "star"
+            ) {
+                onToggleImportant(task)
+            }
+            Button(
+                inMyDay ? "移出今天" : "加入我的一天",
+                systemImage: inMyDay ? "sun.max.slash" : "sun.max"
+            ) {
+                onToggleMyDay(task)
+            }
+            Divider()
+            Button("删除", systemImage: "trash", role: .destructive) {
+                coordinator.discardLinger(taskId: task.id)
+                onDeleteTask(task)
+            }
+        }
+    }
+
+    private func triggerCompleteFromExternalAction(
+        _ task: TodoTaskItem,
+        inDisplayedSlice slice: [TodoTaskItem],
+        plannedHorizon: PlannedHorizon?
+    ) {
+        if !task.value.isCompleted && !coordinator.lingerStore.contains(task.id) {
+            externalCelebrationTriggers[task.id, default: 0] += 1
+        }
+        handleToggleComplete(task, inDisplayedSlice: slice, plannedHorizon: plannedHorizon)
+    }
+
+    private func handleToggleComplete(
+        _ task: TodoTaskItem,
+        inDisplayedSlice slice: [TodoTaskItem],
+        plannedHorizon: PlannedHorizon?
+    ) {
+        coordinator.toggleComplete(
+            task,
+            inDisplayedSlice: slice,
+            plannedHorizon: plannedHorizon,
+            skipLinger: reduceMotion || voiceOverEnabled,
+            onToggleComplete: onToggleComplete,
+            onUndoStatus: onUndoStatus
+        )
     }
 
     private var accountAccessibilityLabel: String {
@@ -295,7 +439,7 @@ struct TaskListView: View {
             if hasProfileData {
                 AccountAvatarView(
                     authSnapshot: authSnapshot,
-                    tint: TodoColors.accent(for: colorScheme),
+                    tint: TodoColors.accent,
                     fallbackIcon: snapshot.pendingMutationCount > 0 ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud",
                     size: 26
                 )
@@ -309,7 +453,7 @@ struct TaskListView: View {
                 }
             } else {
                 Image(systemName: snapshot.pendingMutationCount > 0 ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud")
-                    .foregroundStyle(TodoColors.accent(for: colorScheme))
+                    .foregroundStyle(TodoColors.accent)
                     .overlay(alignment: .topTrailing) {
                         if authSnapshot.needsProfileScopeUpgrade {
                             Circle()
@@ -361,12 +505,12 @@ struct TaskListView: View {
 
     private var themeTint: Color {
         switch filter {
-        case .today: return TodoColors.accent(for: colorScheme)
+        case .today: return TodoColors.accent
         case .important: return TodoColors.importantAmber
         case .planned: return TodoColors.plannedPurple
         case .inbox: return TodoColors.inboxTeal
         case .all: return TodoColors.todayGreen
-        case .customList: return TodoColors.accent(for: colorScheme)
+        case .customList: return TodoColors.accent
         }
     }
 
@@ -468,6 +612,55 @@ struct TaskListView: View {
     }
 }
 
+private struct CompletedSectionHeaderView: View {
+    let coordinator: TaskCompletionCoordinator
+    let count: Int
+    let showCompleted: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        let highlighted = coordinator.completedHeaderHighlighted
+        Button(action: onToggle) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(showCompleted ? 90 : 0))
+                Text("已完成")
+                    .foregroundStyle(highlighted ? TodoColors.accent : .secondary)
+                Text("\(count)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(highlighted ? TodoColors.accent : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        highlighted ? TodoColors.accent.opacity(0.16) : Color(.tertiarySystemFill),
+                        in: Capsule()
+                    )
+                    .scaleEffect(highlighted ? 1.10 : 1.0)
+                Spacer()
+            }
+            .frame(minHeight: 28)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+            .animation(.spring(response: 0.28, dampingFraction: 0.65), value: highlighted)
+        }
+        .buttonStyle(.plain)
+        .textCase(nil)
+    }
+}
+
+private struct CompletedLandedRowBackgroundModifier: ViewModifier {
+    let coordinator: TaskCompletionCoordinator
+    let taskId: String
+
+    func body(content: Content) -> some View {
+        let isHighlighted = coordinator.recentlyLandedCompletedId == taskId
+        content.listRowBackground(
+            isHighlighted ? TodoColors.accent.opacity(0.09) : nil
+        )
+    }
+}
+
 private struct ViewThemeHeaderCard: View {
     let title: String
     let subtitle: String
@@ -490,8 +683,6 @@ private struct ViewThemeHeaderCard: View {
             }
             Spacer()
         }
-        .padding(12)
-        .background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
 
@@ -502,41 +693,45 @@ private struct SyncBannerView: View {
     let onDismiss: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 8) {
             if authSnapshot.status == .reauthRequired {
-                HStack {
+                HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(TodoColors.overdueRed)
                     Text(authSnapshot.errorMessage ?? "登录状态已过期，请重新授权云同步。")
                         .font(.caption)
                     Spacer()
                     Button("去处理", action: onOpenAccount)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .font(.caption.weight(.semibold))
                 }
             } else if let error = syncState.lastError {
-                HStack {
+                HStack(spacing: 8) {
                     Image(systemName: "wifi.exclamationmark")
                         .foregroundStyle(TodoColors.importantAmber)
                     Text(error)
                         .font(.caption)
                     Spacer()
                     Button("关闭", action: onDismiss)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .font(.caption)
                 }
             }
             ForEach(syncState.notices) { notice in
-                HStack(alignment: .top) {
+                HStack(alignment: .center, spacing: 8) {
                     Image(systemName: notice.kind == .conflict ? "arrow.triangle.merge" : "exclamationmark.circle")
                         .foregroundStyle(notice.kind == .conflict ? TodoColors.importantAmber : TodoColors.overdueRed)
                     Text(notice.message)
                         .font(.caption)
                     Spacer()
                     Button("知道了", action: onDismiss)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                         .font(.caption)
                 }
             }
         }
-        .padding(12)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 }

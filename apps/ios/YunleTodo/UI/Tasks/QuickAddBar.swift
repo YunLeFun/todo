@@ -18,76 +18,101 @@ struct QuickAddBar: View {
     @State private var listSelection: ListSelection = .inheritFilter
     @FocusState private var isFocused: Bool
 
-    @Environment(\.colorScheme) private var colorScheme
-
     var body: some View {
+        let showChips = isFocused || !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
         VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                TextField("添加一条待办…", text: $title)
-                    .textFieldStyle(.plain)
-                    .submitLabel(.done)
-                    .focused($isFocused)
-                    .onSubmit {
+            HStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    TextField("添加一条待办…", text: $title)
+                        .textFieldStyle(.plain)
+                        .submitLabel(.done)
+                        .focused($isFocused)
+                        .onSubmit {
+                            submit()
+                        }
+
+                    Button {
                         submit()
+                    } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .font(.system(size: 28))
+                            .foregroundStyle(canSubmit ? TodoColors.accent : Color.secondary.opacity(0.35))
+                            .frame(minWidth: 32, minHeight: 32)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                Button {
-                    submit()
-                } label: {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 32))
-                        .foregroundStyle(canSubmit ? TodoColors.accent(for: colorScheme) : Color.secondary.opacity(0.4))
-                        .frame(minWidth: 44, minHeight: 44)
+                    .buttonStyle(.plain)
+                    .disabled(!canSubmit)
+                    .accessibilityLabel("添加待办")
                 }
-                .disabled(!canSubmit)
-                .accessibilityLabel("添加待办")
-            }
+                .padding(.leading, 14)
+                .padding(.trailing, 6)
+                .padding(.vertical, 5)
+                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
 
-            if isFocused || !title.isEmpty || dueDateKey != nil || myDay || important || resolvedListId != nil {
+                if isFocused {
+                    Button {
+                        isFocused = false
+                    } label: {
+                        Image(systemName: "keyboard.chevron.compact.down")
+                            .font(.system(size: 18, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("收起键盘")
+                    .transition(.scale.combined(with: .opacity))
+                }
+            }
+            .padding(.horizontal, 16)
+
+            if showChips {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         Button {
+                            TodoFeedbackEngine.shared.playLightTap()
                             myDay.toggle()
                         } label: {
                             Label("我的一天", systemImage: myDay ? "sun.max.fill" : "sun.max")
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .frame(minHeight: 30)
                                 .background(
-                                    myDay ? TodoColors.accent(for: colorScheme).opacity(0.16) : Color(.secondarySystemBackground),
+                                    myDay ? TodoColors.accent.opacity(0.16) : Color(.secondarySystemBackground),
                                     in: Capsule()
                                 )
                         }
-                        .foregroundStyle(myDay ? TodoColors.accent(for: colorScheme) : .secondary)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(myDay ? TodoColors.accent : .secondary)
 
                         Button {
+                            TodoFeedbackEngine.shared.playLightTap()
                             let today = TodoDateUtils.todayKey()
                             dueDateKey = (dueDateKey == today) ? nil : today
                         } label: {
                             Label(dueDateKey == TodoDateUtils.todayKey() ? "今天截止" : "设今天", systemImage: "calendar")
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .frame(minHeight: 30)
                                 .background(
                                     dueDateKey == TodoDateUtils.todayKey()
-                                        ? TodoColors.accent(for: colorScheme).opacity(0.16)
+                                        ? TodoColors.accent.opacity(0.16)
                                         : Color(.secondarySystemBackground),
                                     in: Capsule()
                                 )
                         }
-                        .foregroundStyle(dueDateKey == TodoDateUtils.todayKey() ? TodoColors.accent(for: colorScheme) : .secondary)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(dueDateKey == TodoDateUtils.todayKey() ? TodoColors.accent : .secondary)
 
                         Button {
+                            TodoFeedbackEngine.shared.playLightTap()
                             let tomorrow = TodoDateUtils.tomorrowKey()
                             dueDateKey = (dueDateKey == tomorrow) ? nil : tomorrow
                         } label: {
                             Label("明天", systemImage: "sunrise")
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .frame(minHeight: 30)
                                 .background(
                                     dueDateKey == TodoDateUtils.tomorrowKey()
                                         ? TodoColors.plannedPurple.opacity(0.16)
@@ -95,20 +120,23 @@ struct QuickAddBar: View {
                                     in: Capsule()
                                 )
                         }
+                        .buttonStyle(.plain)
                         .foregroundStyle(dueDateKey == TodoDateUtils.tomorrowKey() ? TodoColors.plannedPurple : .secondary)
 
                         Button {
+                            TodoFeedbackEngine.shared.playLightTap()
                             important.toggle()
                         } label: {
                             Label("重要", systemImage: important ? "star.fill" : "star")
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
+                                .frame(minHeight: 30)
                                 .background(
                                     important ? TodoColors.importantAmber.opacity(0.16) : Color(.secondarySystemBackground),
                                     in: Capsule()
                                 )
                         }
+                        .buttonStyle(.plain)
                         .foregroundStyle(important ? TodoColors.importantAmber : .secondary)
 
                         if !lists.isEmpty {
@@ -138,22 +166,25 @@ struct QuickAddBar: View {
                                 Label(resolvedListTitle ?? "收集箱", systemImage: "list.bullet")
                                     .font(.caption.weight(.medium))
                                     .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
+                                    .frame(minHeight: 30)
                                     .background(Color(.secondarySystemBackground), in: Capsule())
                             }
-                            .foregroundStyle(resolvedListId != nil ? TodoColors.accent(for: colorScheme) : .secondary)
+                            .buttonStyle(.plain)
+                            .foregroundStyle(resolvedListId != nil ? TodoColors.accent : .secondary)
                         }
                     }
+                    .padding(.horizontal, 16)
                 }
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
-        .padding(.horizontal, 16)
         .padding(.vertical, 8)
         .background(.bar)
         .overlay(alignment: .top) {
             Divider()
         }
+        .animation(.snappy(duration: 0.24), value: showChips)
+        .animation(.snappy(duration: 0.2), value: isFocused)
         .onChange(of: activeFilter) { _, newFilter in
             applyDefaults(for: newFilter)
         }
@@ -214,7 +245,7 @@ struct QuickAddBar: View {
     private func submit() {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard canSubmit else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        TodoFeedbackEngine.shared.playMediumTap()
         let myDayDate = myDay ? TodoDateUtils.todayKey() : nil
         if onSubmit(trimmed, resolvedListId, important, dueDateKey, myDayDate) {
             title = ""

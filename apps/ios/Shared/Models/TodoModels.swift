@@ -226,6 +226,7 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
     var checklistItems: [TodoChecklistItem] = []
     var linkedResources: [TodoLinkedResource] = []
     var sortOrder: Double? = nil
+    var hasNote: Bool = false
     var rawJson: String
 
     var isCompleted: Bool { status == .completed }

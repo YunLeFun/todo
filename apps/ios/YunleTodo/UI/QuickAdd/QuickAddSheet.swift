@@ -13,7 +13,6 @@ struct QuickAddSheet: View {
     ) -> String?
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
 
     @State private var title: String = ""
     @State private var noteText: String = ""
@@ -55,39 +54,50 @@ struct QuickAddSheet: View {
 
                 Section("待办内容") {
                     TextField("准备做什么？", text: $title, axis: .vertical)
+                        .font(.headline)
+                        .lineLimit(1...4)
                         .focused($isTitleFocused)
                         .submitLabel(.done)
                         .onChange(of: title) { _, _ in errorMessage = nil }
                         .onSubmit { submit() }
                     TextField("备注（可选）", text: $noteText, axis: .vertical)
-                        .foregroundStyle(.secondary)
+                        .font(.subheadline)
                         .onChange(of: noteText) { _, _ in errorMessage = nil }
                 }
 
                 Section("快捷属性") {
-                    Toggle("添加到我的一天", isOn: $addToMyDay)
-                        .tint(TodoColors.accent(for: colorScheme))
+                    Toggle(isOn: $addToMyDay) {
+                        Label("添加到我的一天", systemImage: "sun.max")
+                    }
+                    .tint(TodoColors.accent)
 
-                    Toggle("标为重要", isOn: $important)
-                        .tint(TodoColors.importantAmber)
+                    Toggle(isOn: $important) {
+                        Label("标为重要", systemImage: "star")
+                    }
+                    .tint(TodoColors.importantAmber)
 
-                    Picker("截止日期", selection: $dueDateKey) {
+                    Picker(selection: $dueDateKey) {
                         Text("无日期").tag(Optional<String>.none)
                         Text("今天").tag(Optional(TodoDateUtils.todayKey()))
                         Text("明天").tag(Optional(TodoDateUtils.tomorrowKey()))
                         Text("下周一").tag(Optional(TodoDateUtils.nextMondayKey()))
+                    } label: {
+                        Label("截止日期", systemImage: "calendar")
                     }
 
                     if !lists.isEmpty {
-                        Picker("清单", selection: $selectedListId) {
+                        Picker(selection: $selectedListId) {
                             Text("收集箱").tag(Optional<String>.none)
                             ForEach(lists) { list in
                                 Text(list.value.title).tag(Optional(list.id))
                             }
+                        } label: {
+                            Label("清单", systemImage: "list.bullet")
                         }
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("快速添加")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -98,7 +108,8 @@ struct QuickAddSheet: View {
                     Button("添加") {
                         submit()
                     }
-                    .tint(TodoColors.accent(for: colorScheme))
+                    .fontWeight(.semibold)
+                    .tint(TodoColors.accent)
                     .disabled(!canSubmit)
                 }
             }
@@ -107,6 +118,7 @@ struct QuickAddSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     private var canSubmit: Bool {
@@ -116,7 +128,7 @@ struct QuickAddSheet: View {
     private func submit() {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        TodoFeedbackEngine.shared.playMediumTap()
         let myDayDate = addToMyDay ? TodoDateUtils.todayKey() : nil
         if let err = onCreate(trimmed, selectedListId, important, dueDateKey, myDayDate, noteText.isEmpty ? nil : noteText) {
             errorMessage = err

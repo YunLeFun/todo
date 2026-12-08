@@ -16,7 +16,6 @@ struct AccountSyncSheet: View {
     let onSignOut: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
 
     @State private var migrationToast: String?
@@ -26,6 +25,9 @@ struct AccountSyncSheet: View {
     @State private var importFeedbackMessage: String?
     @State private var importFeedbackIsError = false
     @State private var pendingImportTarget: (uid: String, sessionId: String?)?
+    @State private var pendingSignOutTarget: (uid: String?, sessionId: String?)?
+    @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
+    @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
 
     var body: some View {
         NavigationStack {
@@ -69,7 +71,7 @@ struct AccountSyncSheet: View {
                                 Task { await onUpgradeProfileScope() }
                             } label: {
                                 Label("同步昵称与头像（升级授权）", systemImage: "person.crop.circle.badge.plus")
-                                    .foregroundStyle(TodoColors.accent(for: colorScheme))
+                                    .foregroundStyle(TodoColors.accent)
                             }
                             .disabled(authSnapshot.busy)
                         }
@@ -102,6 +104,7 @@ struct AccountSyncSheet: View {
                         } label: {
                             HStack {
                                 Label("账号管理与注销", systemImage: "person.crop.circle.badge.checkmark")
+                                    .foregroundStyle(.primary)
                                 Spacer()
                                 Image(systemName: "arrow.up.right.square")
                                     .font(.caption)
@@ -110,9 +113,9 @@ struct AccountSyncSheet: View {
                         }
 
                         Button("退出登录（保留本机离线数据）", role: .destructive) {
-                            clearPreparedBackup()
-                            onSignOut()
+                            pendingSignOutTarget = (uid: authSnapshot.uid, sessionId: authSnapshot.sessionId)
                         }
+                        .disabled(authSnapshot.busy)
 
                     case .reauthRequired:
                         Button {
@@ -126,26 +129,27 @@ struct AccountSyncSheet: View {
                         }
                         .disabled(authSnapshot.busy)
                         Button("退出登录", role: .destructive) {
-                            clearPreparedBackup()
-                            onSignOut()
+                            pendingSignOutTarget = (uid: authSnapshot.uid, sessionId: authSnapshot.sessionId)
                         }
+                        .disabled(authSnapshot.busy)
                     }
                 }
 
                 if authSnapshot.status == .authenticated && guestMigratableCount > 0 {
-                    Section("离线数据迁移") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text("检测到本机离线模式下有 \(guestMigratableCount) 项未迁移数据（清单或待办），可一键导入当前云乐坊账号（支持幂等去重）。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Button {
-                                let outcome = onMigrateLocalData()
+                    Section {
+                        Button {
+                            TodoFeedbackEngine.shared.playLightTap()
+                            let outcome = onMigrateLocalData()
+                            withAnimation(.snappy) {
                                 migrationToast = "已迁移 \(outcome.listsMigrated) 个清单和 \(outcome.tasksMigrated) 条待办至云端队列"
-                            } label: {
-                                Label("导入本机离线数据", systemImage: "square.and.arrow.down.on.square")
                             }
+                        } label: {
+                            Label("导入本机离线数据（\(guestMigratableCount) 项）", systemImage: "square.and.arrow.down.on.square")
                         }
-                        .padding(.vertical, 4)
+                    } header: {
+                        Text("离线数据迁移")
+                    } footer: {
+                        Text("检测到本机离线模式下有 \(guestMigratableCount) 项未迁移数据（清单或待办），可一键导入当前云乐坊账号（支持幂等去重）。")
                     }
                 }
 
@@ -158,12 +162,13 @@ struct AccountSyncSheet: View {
                 }
 
                 if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
-                    Section("网页版扩展工具") {
+                    Section {
                         Button {
                             openURL(webUrl)
                         } label: {
                             HStack {
                                 Label("从微软 To Do 一键导入（网页版）", systemImage: "arrow.down.doc")
+                                    .foregroundStyle(.primary)
                                 Spacer()
                                 Image(systemName: "arrow.up.right.square")
                                     .font(.caption)
@@ -176,21 +181,51 @@ struct AccountSyncSheet: View {
                         } label: {
                             HStack {
                                 Label("Dot. 墨水屏外部集成（网页版）", systemImage: "rectangle.inset.filled")
+                                    .foregroundStyle(.primary)
                                 Spacer()
                                 Image(systemName: "arrow.up.right.square")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                         }
-
+                    } header: {
+                        Text("网页版扩展工具")
+                    } footer: {
                         Text("在网页版「外部集成（墨水屏）」绑定设备后，手机端变更待办将自动异步推送至 Dot. 墨水屏。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
                     }
                 }
 
+                Section {
+                    Toggle(isOn: $completionSoundEnabled) {
+                        Label("完成音效", systemImage: "speaker.wave.2")
+                    }
+                    .tint(TodoColors.accent)
+                    .onChange(of: completionSoundEnabled) { _, newValue in
+                        if newValue {
+                            TodoFeedbackEngine.shared.playCompletionSoundPreview()
+                        }
+                    }
+
+                    Toggle(isOn: $completionHapticsEnabled) {
+                        Label("触感反馈", systemImage: "iphone.radiowaves.left.and.right")
+                    }
+                    .tint(TodoColors.accent)
+                    .onChange(of: completionHapticsEnabled) { _, newValue in
+                        if newValue {
+                            TodoFeedbackEngine.shared.playHapticPreview()
+                        }
+                    }
+                } header: {
+                    Text("交互反馈")
+                } footer: {
+                    Text("完成音效遵循设备静音键设置，并会与正在播放的音乐或播客自然混音。")
+                }
+
                 Section("同步与备份") {
-                    LabeledContent("待发送变更", value: "\(snapshot.pendingMutationCount) 项")
+                    LabeledContent("待发送变更") {
+                        Text("\(snapshot.pendingMutationCount) 项")
+                            .monospacedDigit()
+                    }
                     LabeledContent("上次同步", value: formattedLastSync)
                     if let url = exportedFileURL {
                         ShareLink(item: url) {
@@ -229,28 +264,70 @@ struct AccountSyncSheet: View {
                     } label: {
                         HStack {
                             Label("隐私政策", systemImage: "hand.raised")
+                                .foregroundStyle(.primary)
                             Spacer()
                             Image(systemName: "arrow.up.right.square")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
                     }
+
+                    if let appVersion = appVersionText {
+                        LabeledContent("版本", value: appVersion)
+                    }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("账号与云同步")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+            .confirmationDialog(
+                "退出当前账号？",
+                isPresented: Binding(
+                    get: { pendingSignOutTarget != nil },
+                    set: { if !$0 { pendingSignOutTarget = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("退出登录", role: .destructive) {
+                    let target = pendingSignOutTarget
+                    pendingSignOutTarget = nil
+                    guard let target,
+                          authSnapshot.uid == target.uid,
+                          authSnapshot.sessionId == target.sessionId
+                    else {
+                        return
+                    }
+                    clearPreparedBackup()
+                    onSignOut()
+                }
+                Button("取消", role: .cancel) {
+                    pendingSignOutTarget = nil
+                }
+            } message: {
+                if snapshot.pendingMutationCount > 0 {
+                    Text("当前有 \(snapshot.pendingMutationCount) 项变更尚未同步到云端，退出后它们仍会安全保留在本机该账号分区中，下次登录同一账号会自动继续同步。")
+                } else {
+                    Text("退出登录后将切换回本地离线模式，本机离线数据仍会安全保留。")
                 }
             }
             .onChange(of: snapshot.activeUid) { _, _ in
                 clearPreparedBackup()
                 migrationToast = nil
                 importFeedbackMessage = nil
+                pendingSignOutTarget = nil
             }
             .onChange(of: authSnapshot.uid) { _, _ in
                 clearPreparedBackup()
+                pendingSignOutTarget = nil
+            }
+            .onChange(of: authSnapshot.sessionId) { _, _ in
+                pendingSignOutTarget = nil
             }
             .onDisappear {
                 clearPreparedBackup()
@@ -270,6 +347,21 @@ struct AccountSyncSheet: View {
                 }
             }
         }
+        .presentationDragIndicator(.visible)
+    }
+
+    private var appVersionText: String? {
+        let info = Bundle.main.infoDictionary
+        let short = info?["CFBundleShortVersionString"] as? String
+        let build = info?["CFBundleVersion"] as? String
+        switch (short, build) {
+        case let (s?, b?) where !s.isEmpty && !b.isEmpty:
+            return "\(s) (\(b))"
+        case let (s?, _) where !s.isEmpty:
+            return s
+        default:
+            return nil
+        }
     }
 
     private var statusIcon: String {
@@ -282,7 +374,7 @@ struct AccountSyncSheet: View {
 
     private var statusColor: Color {
         switch authSnapshot.status {
-        case .authenticated: return TodoColors.accent(for: colorScheme)
+        case .authenticated: return TodoColors.accent
         case .reauthRequired: return TodoColors.overdueRed
         case .guest: return .secondary
         }
@@ -340,7 +432,9 @@ struct AccountSyncSheet: View {
             .appendingPathComponent("yunle-todo-backup-\(TodoDateUtils.todayKey())-\(uniqueSuffix).json")
         do {
             try json.write(to: url, atomically: true, encoding: .utf8)
-            exportedFileURL = url
+            withAnimation(.snappy) {
+                exportedFileURL = url
+            }
         } catch {
             exportErrorMessage = "写入临时备份文件失败：\(error.localizedDescription)"
         }
@@ -474,6 +568,10 @@ struct AccountAvatarView: View {
                 fallbackContent
             }
         }
+        .overlay(
+            Circle()
+                .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
+        )
         .frame(width: size, height: size)
     }
 

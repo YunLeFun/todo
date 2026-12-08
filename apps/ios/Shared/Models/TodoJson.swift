@@ -132,6 +132,7 @@ nonisolated enum TodoJson {
         let checklistItems = parseChecklistItems(obj["checklistItems"] as? [Any])
         let linkedResources = parseLinkedResources(obj["linkedResources"] as? [Any])
         let sortOrder = parseSortOrder(obj["sortOrder"])
+        let hasNote = !extractPlainTextNote(body).isEmpty
         return TodoTaskValue(
             title: title,
             status: status,
@@ -147,6 +148,7 @@ nonisolated enum TodoJson {
             checklistItems: checklistItems,
             linkedResources: linkedResources,
             sortOrder: sortOrder,
+            hasNote: hasNote,
             rawJson: rawJson
         )
     }

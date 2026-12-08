@@ -9,6 +9,7 @@ struct TaskDetailSheet: View {
     let task: TodoTaskItem
     let lists: [TodoListItem]
     let onRequestNotificationPermission: () async -> Bool
+    let onToggleCompleteImmediate: ((_ taskId: String, _ completed: Bool) -> Bool)?
     let onSave: (
         _ taskId: String,
         _ title: String?,
@@ -27,7 +28,6 @@ struct TaskDetailSheet: View {
     let onDelete: (_ taskId: String) -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.openURL) private var openURL
 
     @State private var title: String
@@ -61,6 +61,7 @@ struct TaskDetailSheet: View {
     @State private var confirmDiscardChanges = false
     @State private var saveErrorMessage: String?
     @State private var notificationDeniedHint: String?
+    @State private var checklistCelebrationTriggers: [String: Int] = [:]
 
     private var hasUnsavedChanges: Bool {
         titleDirty || completedDirty || importantDirty || myDayDirty || listDirty ||
@@ -72,6 +73,7 @@ struct TaskDetailSheet: View {
         task: TodoTaskItem,
         lists: [TodoListItem],
         onRequestNotificationPermission: @escaping () async -> Bool = { true },
+        onToggleCompleteImmediate: ((_ taskId: String, _ completed: Bool) -> Bool)? = nil,
         onSave: @escaping (
             _ taskId: String,
             _ title: String?,
@@ -92,6 +94,7 @@ struct TaskDetailSheet: View {
         self.task = task
         self.lists = lists
         self.onRequestNotificationPermission = onRequestNotificationPermission
+        self.onToggleCompleteImmediate = onToggleCompleteImmediate
         self.onSave = onSave
         self.onDelete = onDelete
         _title = State(initialValue: task.value.title)
@@ -122,39 +125,64 @@ struct TaskDetailSheet: View {
                 }
 
                 Section {
-                    HStack(alignment: .top, spacing: 12) {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            completed.toggle()
-                            completedDirty = true
-                        } label: {
-                            Image(systemName: completed ? "checkmark.circle.fill" : "circle")
-                                .font(.title2)
-                                .foregroundStyle(completed ? TodoColors.accent(for: colorScheme) : .secondary)
-                                .frame(minWidth: 36, minHeight: 36)
+                    HStack(alignment: .top, spacing: 8) {
+                        TaskCompletionCheckbox(
+                            isCompleted: completed,
+                            accentColor: TodoColors.accent,
+                            size: 24,
+                            hitTargetSize: 44,
+                            isImportant: important,
+                            celebrationStyle: .firework,
+                            triggersCelebrationOnTap: onToggleCompleteImmediate != nil,
+                            accessibilityLabel: title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "待办完成状态" : title
+                        ) {
+                            let nextCompleted = !completed
+                            if let onToggleCompleteImmediate {
+                                if nextCompleted {
+                                    TodoFeedbackEngine.shared.playTaskCompleted()
+                                } else {
+                                    TodoFeedbackEngine.shared.playTaskUncompleted()
+                                }
+                                completed = nextCompleted
+                                if onToggleCompleteImmediate(task.id, nextCompleted) {
+                                    completedDirty = false
+                                    AccessibilityNotification.Announcement(
+                                        nextCompleted ? "已完成「\(title)」" : "已恢复未完成"
+                                    ).post()
+                                } else {
+                                    completed = !nextCompleted
+                                    saveErrorMessage = "账号状态已变更，无法更新完成状态"
+                                }
+                            } else {
+                                completed = nextCompleted
+                                completedDirty = true
+                            }
                         }
-                        .buttonStyle(.plain)
 
                         TextField("待办标题", text: $title, axis: .vertical)
                             .font(.headline)
+                            .padding(.vertical, 8)
                             .onChange(of: title) { _, _ in
                                 titleDirty = true
                                 saveErrorMessage = nil
                             }
 
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            TodoFeedbackEngine.shared.playLightTap()
                             important.toggle()
                             importantDirty = true
                         } label: {
                             Image(systemName: important ? "star.fill" : "star")
                                 .font(.title3)
                                 .foregroundStyle(important ? TodoColors.importantAmber : .secondary)
-                                .frame(minWidth: 36, minHeight: 36)
+                                .contentTransition(.symbolEffect(.replace))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(important ? "取消重要" : "标为重要")
                     }
-                    .padding(.vertical, 2)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
 
                     Toggle(isOn: Binding(
                         get: { inMyDay },
@@ -165,61 +193,62 @@ struct TaskDetailSheet: View {
                     )) {
                         Label("添加到我的一天", systemImage: "sun.max")
                     }
-                    .tint(TodoColors.accent(for: colorScheme))
+                    .tint(TodoColors.accent)
                 }
 
                 Section {
                     if !checklistRows.isEmpty {
                         let done = checklistRows.filter(\.item.isChecked).count
                         ProgressView(value: Double(done), total: Double(checklistRows.count))
-                            .tint(TodoColors.accent(for: colorScheme))
+                            .tint(TodoColors.accent)
+                            .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                     }
 
                     ForEach(checklistRows) { row in
                         let item = row.item
                         HStack(spacing: 10) {
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
-                                checklistRows[index].item.isChecked.toggle()
-                                if let stepId = item.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
-                                    if !checklistFullArrayDirty {
-                                        pendingChecklistChanges.append(.setChecked(id: stepId, isChecked: checklistRows[index].item.isChecked))
-                                    }
-                                } else {
-                                    checklistFullArrayDirty = true
-                                    pendingChecklistChanges.removeAll()
-                                }
-                            } label: {
-                                Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(item.isChecked ? TodoColors.accent(for: colorScheme) : .secondary)
-                                    .frame(minWidth: 30, minHeight: 30)
+                            TaskCompletionCheckbox(
+                                isCompleted: item.isChecked,
+                                accentColor: TodoColors.accent,
+                                size: 20,
+                                hitTargetSize: 32,
+                                celebrationStyle: .subtle,
+                                celebrationTrigger: checklistCelebrationTriggers[row.id, default: 0],
+                                accessibilityLabel: item.displayName
+                            ) {
+                                toggleChecklistRow(row)
                             }
-                            .buttonStyle(.plain)
 
-                            Text(item.displayName)
-                                .strikethrough(item.isChecked, color: .secondary)
-                                .foregroundStyle(item.isChecked ? .secondary : .primary)
-
-                            Spacer()
+                            Button {
+                                if !item.isChecked {
+                                    checklistCelebrationTriggers[row.id, default: 0] += 1
+                                }
+                                toggleChecklistRow(row)
+                            } label: {
+                                Text(item.displayName)
+                                    .strikethrough(item.isChecked, color: .secondary)
+                                    .foregroundStyle(item.isChecked ? .secondary : .primary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
 
                             Button(role: .destructive) {
-                                guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
-                                let removed = checklistRows.remove(at: index).item
-                                if let stepId = removed.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
-                                    if !checklistFullArrayDirty {
-                                        pendingChecklistChanges.append(.removed(id: stepId))
-                                    }
-                                } else {
-                                    checklistFullArrayDirty = true
-                                    pendingChecklistChanges.removeAll()
-                                }
+                                removeChecklistRow(row)
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundStyle(.tertiary)
-                                    .frame(minWidth: 30, minHeight: 30)
+                                    .frame(minWidth: 32, minHeight: 32)
+                                    .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("删除子步骤「\(item.displayName)」")
+                        }
+                    }
+                    .onDelete { offsets in
+                        for index in offsets.sorted(by: >) {
+                            guard checklistRows.indices.contains(index) else { continue }
+                            removeChecklistRow(checklistRows[index])
                         }
                     }
 
@@ -232,6 +261,7 @@ struct TaskDetailSheet: View {
                         Button("添加") {
                             addStep()
                         }
+                        .buttonStyle(.borderless)
                         .disabled(newStepText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 } header: {
@@ -240,17 +270,20 @@ struct TaskDetailSheet: View {
                         Spacer()
                         if !checklistRows.isEmpty {
                             Text("\(checklistRows.filter(\.item.isChecked).count)/\(checklistRows.count)")
-                                .font(.caption)
+                                .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .textCase(nil)
                 }
 
                 Section("提醒与重复") {
                     Toggle(isOn: Binding(
                         get: { reminderEnabled },
                         set: { enabled in
-                            reminderEnabled = enabled
+                            withAnimation(.snappy) {
+                                reminderEnabled = enabled
+                            }
                             reminderDirty = true
                             if enabled {
                                 Task {
@@ -266,7 +299,7 @@ struct TaskDetailSheet: View {
                     )) {
                         Label("提醒我", systemImage: "bell")
                     }
-                    .tint(TodoColors.accent(for: colorScheme))
+                    .tint(TodoColors.accent)
 
                     if let notificationDeniedHint {
                         Text(notificationDeniedHint)
@@ -288,8 +321,9 @@ struct TaskDetailSheet: View {
                                     presetTime(daysFromToday: 1, hour: 9, minute: 0)
                                 }
                             }
+                            .padding(.horizontal, 16)
                         }
-                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                        .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
 
                         DatePicker(
                             "提醒时间",
@@ -304,7 +338,7 @@ struct TaskDetailSheet: View {
                         )
                     }
 
-                    Picker("重复", selection: Binding(
+                    Picker(selection: Binding(
                         get: { selectedRecurrencePreset },
                         set: { next in
                             selectedRecurrencePreset = next
@@ -318,6 +352,8 @@ struct TaskDetailSheet: View {
                         ForEach(TodoRecurrencePreset.allCases) { preset in
                             Text(preset.label).tag(preset)
                         }
+                    } label: {
+                        Label("重复", systemImage: "repeat")
                     }
 
                     if !recurrenceDirty,
@@ -333,6 +369,7 @@ struct TaskDetailSheet: View {
                                 selectedRecurrencePreset = .none
                                 recurrenceDirty = true
                             }
+                            .buttonStyle(.borderless)
                             .font(.caption)
                         }
                     }
@@ -346,17 +383,20 @@ struct TaskDetailSheet: View {
                             dateQuickChip(label: "下周一", key: TodoDateUtils.nextMondayKey())
                             if selectedDueDate != nil {
                                 Button("清除", role: .destructive) {
+                                    TodoFeedbackEngine.shared.playLightTap()
                                     selectedDueDate = nil
                                     dueDateDirty = true
                                 }
+                                .buttonStyle(.borderless)
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
                                 .background(Color(.secondarySystemBackground), in: Capsule())
                             }
                         }
+                        .padding(.horizontal, 16)
                     }
-                    .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                    .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
 
                     Button {
                         if let key = selectedDueDate, let existing = TodoDateUtils.date(fromKey: key) {
@@ -364,10 +404,13 @@ struct TaskDetailSheet: View {
                         } else {
                             pickerDate = Date()
                         }
-                        showDatePicker.toggle()
+                        withAnimation(.snappy) {
+                            showDatePicker.toggle()
+                        }
                     } label: {
                         HStack {
                             Label("选择具体日期", systemImage: "calendar")
+                                .foregroundStyle(.primary)
                             Spacer()
                             if let display = TodoDateUtils.formatDueDisplay(selectedDueDate) {
                                 Text(display.label)
@@ -376,6 +419,9 @@ struct TaskDetailSheet: View {
                                 Text("未设置")
                                     .foregroundStyle(.tertiary)
                             }
+                            Image(systemName: showDatePicker ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
                         }
                     }
 
@@ -394,7 +440,7 @@ struct TaskDetailSheet: View {
                 }
 
                 Section("所属清单") {
-                    Picker("清单", selection: Binding(
+                    Picker(selection: Binding(
                         get: { selectedListId },
                         set: { newVal in
                             selectedListId = newVal
@@ -405,12 +451,24 @@ struct TaskDetailSheet: View {
                         ForEach(lists) { list in
                             Text(list.value.title).tag(Optional(list.id))
                         }
+                    } label: {
+                        Label("清单", systemImage: "list.bullet")
                     }
                 }
 
                 Section("备注") {
                     TextEditor(text: $noteText)
+                        .scrollContentBackground(.hidden)
                         .frame(minHeight: 110)
+                        .overlay(alignment: .topLeading) {
+                            if noteText.isEmpty {
+                                Text("添加备注…")
+                                    .foregroundStyle(.tertiary)
+                                    .padding(.top, 8)
+                                    .padding(.leading, 5)
+                                    .allowsHitTesting(false)
+                            }
+                        }
                         .onChange(of: noteText) { _, _ in
                             noteDirty = true
                             saveErrorMessage = nil
@@ -429,6 +487,8 @@ struct TaskDetailSheet: View {
                                             resource.displayName ?? resource.applicationName ?? url.host ?? url.absoluteString,
                                             systemImage: "link"
                                         )
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
                                         Spacer()
                                         Image(systemName: "arrow.up.right.square")
                                             .font(.caption)
@@ -444,8 +504,10 @@ struct TaskDetailSheet: View {
                     Button("删除待办", role: .destructive) {
                         confirmDelete = true
                     }
+                    .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("待办详情")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -462,6 +524,7 @@ struct TaskDetailSheet: View {
                     Button("保存") {
                         commitAndDismiss()
                     }
+                    .fontWeight(.semibold)
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
@@ -503,12 +566,18 @@ struct TaskDetailSheet: View {
                 Button("继续编辑", role: .cancel) {}
             }
         }
+        .completionFireworksHost()
+        .presentationDragIndicator(.visible)
+        .onAppear {
+            TodoFeedbackEngine.shared.prepare()
+        }
     }
 
     @ViewBuilder
     private func dateQuickChip(label: String, key: String) -> some View {
         let selected = (selectedDueDate == key)
         Button {
+            TodoFeedbackEngine.shared.playLightTap()
             selectedDueDate = selected ? nil : key
             dueDateDirty = true
         } label: {
@@ -517,16 +586,18 @@ struct TaskDetailSheet: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
                 .background(
-                    selected ? TodoColors.accent(for: colorScheme).opacity(0.16) : Color(.secondarySystemBackground),
+                    selected ? TodoColors.accent.opacity(0.16) : Color(.secondarySystemBackground),
                     in: Capsule()
                 )
         }
-        .foregroundStyle(selected ? TodoColors.accent(for: colorScheme) : .primary)
+        .buttonStyle(.borderless)
+        .foregroundStyle(selected ? TodoColors.accent : .primary)
     }
 
     @ViewBuilder
     private func reminderQuickChip(_ label: String, dateProvider: @escaping () -> Date) -> some View {
         Button {
+            TodoFeedbackEngine.shared.playLightTap()
             reminderDate = dateProvider()
             reminderDirty = true
         } label: {
@@ -536,7 +607,42 @@ struct TaskDetailSheet: View {
                 .padding(.vertical, 6)
                 .background(Color(.secondarySystemBackground), in: Capsule())
         }
+        .buttonStyle(.borderless)
         .foregroundStyle(.primary)
+    }
+
+    private func toggleChecklistRow(_ row: ChecklistDraftRow) {
+        guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
+        let isNowChecked: Bool = withAnimation(.easeInOut(duration: 0.2)) {
+            checklistRows[index].item.isChecked.toggle()
+            return checklistRows[index].item.isChecked
+        }
+        if isNowChecked {
+            TodoFeedbackEngine.shared.playSubtaskCompleted()
+        } else {
+            TodoFeedbackEngine.shared.playSubtaskUncompleted()
+        }
+        if let stepId = row.item.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
+            if !checklistFullArrayDirty {
+                pendingChecklistChanges.append(.setChecked(id: stepId, isChecked: isNowChecked))
+            }
+        } else {
+            checklistFullArrayDirty = true
+            pendingChecklistChanges.removeAll()
+        }
+    }
+
+    private func removeChecklistRow(_ row: ChecklistDraftRow) {
+        guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
+        let removed = checklistRows.remove(at: index).item
+        if let stepId = removed.id?.trimmingCharacters(in: .whitespacesAndNewlines), !stepId.isEmpty {
+            if !checklistFullArrayDirty {
+                pendingChecklistChanges.append(.removed(id: stepId))
+            }
+        } else {
+            checklistFullArrayDirty = true
+            pendingChecklistChanges.removeAll()
+        }
     }
 
     private func presetTime(daysFromToday: Int, hour: Int, minute: Int) -> Date {
@@ -552,6 +658,7 @@ struct TaskDetailSheet: View {
     private func addStep() {
         let trimmed = newStepText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        TodoFeedbackEngine.shared.playLightTap()
         let stepId = UUID().uuidString.lowercased()
         let step = TodoChecklistItem(
             id: stepId,
@@ -626,6 +733,13 @@ struct TaskDetailSheet: View {
         ) {
             saveErrorMessage = error
             return
+        }
+        if onToggleCompleteImmediate == nil && completedDirty {
+            if completed {
+                TodoFeedbackEngine.shared.playTaskCompleted()
+            } else {
+                TodoFeedbackEngine.shared.playTaskUncompleted()
+            }
         }
         dismiss()
     }

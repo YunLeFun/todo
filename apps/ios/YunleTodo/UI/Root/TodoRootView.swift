@@ -3,7 +3,6 @@ import SwiftUI
 struct TodoRootView: View {
     @Bindable var container: TodoAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
-    @Environment(\.colorScheme) private var colorScheme
 
     @State private var activeFilter: TodoFilter = .today
     @State private var sortMode: TodoSortMode = .default
@@ -76,6 +75,11 @@ struct TodoRootView: View {
             selectFilter(target)
             container.requestedFilterKey = nil
         }
+        .onChange(of: compactPath) { _, path in
+            if let last = path.last {
+                activeFilter = last
+            }
+        }
         .onChange(of: snapshot.lists) { _, lists in
             if case let .customList(id) = activeFilter, !lists.contains(where: { $0.id == id }) {
                 activeFilter = .all
@@ -99,6 +103,13 @@ struct TodoRootView: View {
                 lists: snapshot.lists,
                 onRequestNotificationPermission: {
                     await container.notificationScheduler.requestAuthorizationIfNeeded()
+                },
+                onToggleCompleteImmediate: { taskId, isCompleted in
+                    guard repo.activeUid == sheetUid else { return false }
+                    return repo.setTaskStatus(
+                        taskId: taskId,
+                        status: isCompleted ? .completed : .notStarted
+                    ) != nil
                 },
                 onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, recurrence, myDayDate, checklistItems, checklistChanges in
                     guard repo.activeUid == sheetUid else {
@@ -226,9 +237,10 @@ struct TodoRootView: View {
                 }
                 renamingListId = nil
             }
+            .disabled(renameListText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .confirmationDialog(
-            "删除这个清单？",
+            "删除清单「\(deletingListId.flatMap { snapshot.listTitle(byId: $0) } ?? "")」？",
             isPresented: Binding(
                 get: { deletingListId != nil },
                 set: { if !$0 { deletingListId = nil } }
@@ -242,9 +254,12 @@ struct TodoRootView: View {
                 deletingListId = nil
             }
             Button("取消", role: .cancel) { deletingListId = nil }
+        } message: {
+            Text("该清单中的待办不会被删除，将自动移回收集箱。")
         }
         .overlay(alignment: .bottom) {
             if let undoPayload {
+                let isShowingTaskList = (horizontalSizeClass == .regular) || !compactPath.isEmpty
                 HStack(spacing: 12) {
                     Text(undoPayload.message)
                         .font(.subheadline)
@@ -256,17 +271,23 @@ struct TodoRootView: View {
                         guard undoPayload.originatingUid == repo.activeUid else { return }
                         switch undoPayload.restoreAction {
                         case .status(let taskId, let previousStatus, let spawnedChildId):
-                            repo.undoStatusTransition(
-                                taskId: taskId,
-                                previousStatus: previousStatus,
-                                spawnedChildId: spawnedChildId
-                            )
+                            TodoFeedbackEngine.shared.playTaskUncompleted()
+                            withAnimation(.default) {
+                                _ = repo.undoStatusTransition(
+                                    taskId: taskId,
+                                    previousStatus: previousStatus,
+                                    spawnedChildId: spawnedChildId
+                                )
+                            }
                         case .deletedTask(let deleted):
-                            repo.restoreDeletedTask(deleted)
+                            TodoFeedbackEngine.shared.playLightTap()
+                            withAnimation(.default) {
+                                _ = repo.restoreDeletedTask(deleted)
+                            }
                         }
                     }
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TodoColors.accent(for: colorScheme))
+                    .foregroundStyle(TodoColors.accent)
                     Button {
                         undoDismissTask?.cancel()
                         withAnimation { self.undoPayload = nil }
@@ -274,18 +295,37 @@ struct TodoRootView: View {
                         Image(systemName: "xmark")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("关闭撤销提示")
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .padding(.leading, 16)
+                .padding(.trailing, 8)
+                .padding(.vertical, 8)
+                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.separator.opacity(0.4), lineWidth: 0.5)
+                )
                 .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
                 .padding(.horizontal, 16)
-                .padding(.bottom, 10)
+                .padding(.bottom, isShowingTaskList ? 74 : 16)
+                .gesture(
+                    DragGesture(minimumDistance: 12)
+                        .onEnded { value in
+                            if value.translation.height > 16 {
+                                undoDismissTask?.cancel()
+                                withAnimation { self.undoPayload = nil }
+                            }
+                        }
+                )
+                .id(undoPayload.id)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .completionFireworksHost()
     }
 
     private func overviewPane(isSidebar: Bool) -> some View {
@@ -326,7 +366,9 @@ struct TodoRootView: View {
                 container.isQuickAddPresented = true
             },
             onToggleComplete: { task in
-                toggleCompleteWithUndo(task)
+                withAnimation(.default) {
+                    _ = toggleCompleteWithUndo(task)
+                }
             },
             onToggleImportant: { task in
                 repo.toggleTaskImportant(taskId: task.id)
@@ -363,6 +405,13 @@ struct TodoRootView: View {
             },
             onToggleComplete: { task in
                 toggleCompleteWithUndo(task)
+            },
+            onUndoStatus: { taskId, previousStatus, spawnedChildId in
+                undoStatusTransition(
+                    taskId: taskId,
+                    previousStatus: previousStatus,
+                    spawnedChildId: spawnedChildId
+                )
             },
             onToggleImportant: { task in
                 repo.toggleTaskImportant(taskId: task.id)
@@ -407,23 +456,53 @@ struct TodoRootView: View {
         )
     }
 
-    private func toggleCompleteWithUndo(_ task: TodoTaskItem) {
+    @discardableResult
+    private func toggleCompleteWithUndo(_ task: TodoTaskItem) -> TaskCompletionOutcome? {
         let uid = container.repository.activeUid
         let prevStatus = task.value.status
-        if let outcome = container.repository.toggleTaskCompletedWithOutcome(taskId: task.id) {
-            let msg = outcome.task.value.isCompleted ? "已完成「\(task.value.title)」" : "已恢复未完成"
-            showUndo(
-                UndoBannerPayload(
-                    originatingUid: uid,
-                    message: msg,
-                    restoreAction: .status(
-                        taskId: task.id,
-                        previousStatus: prevStatus,
-                        spawnedChildId: outcome.spawnedNextId
-                    )
+        let willComplete = !task.value.isCompleted
+        if willComplete {
+            TodoFeedbackEngine.shared.playTaskCompleted()
+        } else {
+            TodoFeedbackEngine.shared.playTaskUncompleted()
+        }
+        guard let outcome = container.repository.toggleTaskCompletedWithOutcome(taskId: task.id) else {
+            return nil
+        }
+        let msg = outcome.task.value.isCompleted ? "已完成「\(task.value.title)」" : "已恢复未完成"
+        showUndo(
+            UndoBannerPayload(
+                originatingUid: uid,
+                message: msg,
+                restoreAction: .status(
+                    taskId: task.id,
+                    previousStatus: prevStatus,
+                    spawnedChildId: outcome.spawnedNextId
                 )
             )
+        )
+        return outcome
+    }
+
+    private func undoStatusTransition(
+        taskId: String,
+        previousStatus: TodoStatus,
+        spawnedChildId: String?
+    ) {
+        TodoFeedbackEngine.shared.playTaskUncompleted()
+        if case .status(let pendingTaskId, _, _) = undoPayload?.restoreAction,
+           pendingTaskId == taskId
+        {
+            undoDismissTask?.cancel()
+            withAnimation {
+                undoPayload = nil
+            }
         }
+        _ = container.repository.undoStatusTransition(
+            taskId: taskId,
+            previousStatus: previousStatus,
+            spawnedChildId: spawnedChildId
+        )
     }
 
     private func showUndo(_ payload: UndoBannerPayload) {
@@ -431,6 +510,7 @@ struct TodoRootView: View {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
             undoPayload = payload
         }
+        AccessibilityNotification.Announcement(payload.message).post()
         undoDismissTask = Task { @MainActor in
             try? await Task.sleep(for: .seconds(4))
             guard !Task.isCancelled else { return }

@@ -283,18 +283,29 @@ private struct ShareCaptureView: View {
                 }
 
                 Section("归属与状态") {
-                    Toggle("添加到今天", isOn: $addToToday)
-                    Toggle("标为重要", isOn: $important)
+                    Toggle(isOn: $addToToday) {
+                        Label("添加到今天", systemImage: "sun.max")
+                    }
+                    .tint(.accentColor)
+
+                    Toggle(isOn: $important) {
+                        Label("标为重要", systemImage: "star")
+                    }
+                    .tint(.orange)
+
                     if !lists.isEmpty {
-                        Picker("清单", selection: $selectedListId) {
+                        Picker(selection: $selectedListId) {
                             Text("收集箱").tag(Optional<String>.none)
                             ForEach(lists) { list in
                                 Text(list.value.title).tag(Optional(list.id))
                             }
+                        } label: {
+                            Label("清单", systemImage: "list.bullet")
                         }
                     }
                 }
             }
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("存为云待办")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -303,8 +314,13 @@ private struct ShareCaptureView: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
-                        errorMessage = onSave(title, selectedListId, important, addToToday)
+                        let err = onSave(title, selectedListId, important, addToToday)
+                        if err == nil {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        }
+                        errorMessage = err
                     }
+                    .fontWeight(.semibold)
                     .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }

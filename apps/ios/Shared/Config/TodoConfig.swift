@@ -80,7 +80,7 @@ nonisolated enum TodoConfig {
     }
 
     static var privacyPolicyUrl: String {
-        infoString("TodoPrivacyPolicyUrl", default: "https://www.yunle.fun/privacy")
+        infoString("TodoPrivacyPolicyUrl", default: "https://www.yunle.fun/docs/privacy-policy")
     }
 
     static var accountManagementUrl: String {

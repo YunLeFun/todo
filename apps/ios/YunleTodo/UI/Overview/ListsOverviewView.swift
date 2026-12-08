@@ -37,174 +37,78 @@ struct ListsOverviewView: View {
     @State private var renamingGroup: TodoListGroupRef?
     @State private var renameGroupText: String = ""
 
-    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var isNewListTitleFocused: Bool
+    @FocusState private var isNewGroupNameFocused: Bool
+
+    @State private var searchCelebrationTriggers: [String: Int] = [:]
 
     var body: some View {
         let today = Date()
         let activeTasks = snapshot.tasks.filter { !$0.value.isCompleted }
-        let listTitlesById = Dictionary(uniqueKeysWithValues: snapshot.lists.map { ($0.id, $0.value.title) })
+        let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches: [TodoTaskItem] = trimmedQuery.isEmpty ? [] : snapshot.tasks.filter { task in
+            let titleHit = task.value.title.localizedCaseInsensitiveContains(trimmedQuery)
+            let noteHit = TodoJson.extractPlainTextNote(task.value.body).localizedCaseInsensitiveContains(trimmedQuery)
+            let checklistHit = task.value.checklistItems.contains { $0.displayName.localizedCaseInsensitiveContains(trimmedQuery) }
+            return titleHit || noteHit || checklistHit
+        }
 
         let groupBuckets = buildGroupBuckets(snapshot.lists)
         let ungroupedLists = snapshot.lists.filter { $0.value.groupId == nil }
 
-        List {
-            if !trimmedQuery.isEmpty {
-                let matches = snapshot.tasks.filter { task in
-                    let titleHit = task.value.title.localizedCaseInsensitiveContains(trimmedQuery)
-                    let noteHit = TodoJson.extractPlainTextNote(task.value.body).localizedCaseInsensitiveContains(trimmedQuery)
-                    let checklistHit = task.value.checklistItems.contains { $0.displayName.localizedCaseInsensitiveContains(trimmedQuery) }
-                    return titleHit || noteHit || checklistHit
+        Group {
+            if !trimmedQuery.isEmpty && matches.isEmpty {
+                ContentUnavailableView.search(text: trimmedQuery)
+            } else if isSidebarMode {
+                List(selection: sidebarSelection) {
+                    listContent(
+                        today: today,
+                        activeTasks: activeTasks,
+                        listTitlesById: listTitlesById,
+                        trimmedQuery: trimmedQuery,
+                        matches: matches,
+                        groupBuckets: groupBuckets,
+                        ungroupedLists: ungroupedLists
+                    )
                 }
-                Section("搜索结果（\(matches.count)）") {
-                    if matches.isEmpty {
-                        Text("未找到与「\(trimmedQuery)」匹配的待办")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(matches) { task in
-                            TaskRowView(
-                                task: task,
-                                listTitle: task.value.listId.flatMap { listTitlesById[$0] },
-                                showListChip: true,
-                                onToggleComplete: { onToggleComplete(task) },
-                                onToggleImportant: { onToggleImportant(task) },
-                                onTap: { onSelectTask(task) }
-                            )
-                        }
-                    }
-                }
+                .listStyle(.sidebar)
             } else {
-                Section {
-                    accountSummaryRow
-                }
-
-                Section("智能视图") {
-                    smartViewRow(
-                        filter: .today,
-                        title: "我的一天 · 今天",
-                        systemImage: "sun.max.fill",
-                        tint: TodoColors.accent(for: colorScheme),
-                        count: activeTasks.filter { $0.value.isTodayOrMyDay(today: today) }.count
-                    )
-                    smartViewRow(
-                        filter: .important,
-                        title: "重要",
-                        systemImage: "star.fill",
-                        tint: TodoColors.importantAmber,
-                        count: activeTasks.filter(\.value.isImportant).count
-                    )
-                    smartViewRow(
-                        filter: .planned,
-                        title: "已计划",
-                        systemImage: "calendar",
-                        tint: TodoColors.plannedPurple,
-                        count: activeTasks.filter { $0.value.dueDateKey != nil }.count
-                    )
-                    smartViewRow(
-                        filter: .inbox,
-                        title: "收集箱",
-                        systemImage: "tray.fill",
-                        tint: TodoColors.inboxTeal,
-                        count: activeTasks.filter { $0.value.listId == nil }.count
-                    )
-                    smartViewRow(
-                        filter: .all,
-                        title: "全部",
-                        systemImage: "checklist",
-                        tint: TodoColors.todayGreen,
-                        count: activeTasks.count
+                List {
+                    listContent(
+                        today: today,
+                        activeTasks: activeTasks,
+                        listTitlesById: listTitlesById,
+                        trimmedQuery: trimmedQuery,
+                        matches: matches,
+                        groupBuckets: groupBuckets,
+                        ungroupedLists: ungroupedLists
                     )
                 }
-
-                ForEach(groupBuckets, id: \.group.id) { bucket in
-                    let collapsed = collapsedGroupIds.contains(bucket.group.id)
-                    Section {
-                        if !collapsed {
-                            ForEach(bucket.lists) { list in
-                                customListRow(list, activeTasks: activeTasks)
-                            }
-                        }
-                    } header: {
-                        HStack {
-                            Button {
-                                withAnimation(.easeInOut(duration: 0.18)) {
-                                    if collapsed {
-                                        collapsedGroupIds.remove(bucket.group.id)
-                                    } else {
-                                        collapsedGroupIds.insert(bucket.group.id)
-                                    }
-                                }
-                            } label: {
-                                HStack(spacing: 6) {
-                                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-                                        .font(.caption2.weight(.semibold))
-                                    Image(systemName: "folder")
-                                    Text(bucket.group.name)
-                                }
-                                .foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
-
-                            Spacer()
-
-                            Menu {
-                                Button("重命名分组", systemImage: "pencil") {
-                                    renamingGroup = bucket.group
-                                    renameGroupText = bucket.group.name
-                                }
-                                Button("解散分组", systemImage: "folder.badge.minus", role: .destructive) {
-                                    onUngroup(bucket.group.id)
-                                }
-                            } label: {
-                                Image(systemName: "ellipsis.circle")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-
-                Section {
-                    if snapshot.lists.isEmpty {
-                        Button {
-                            newListTitle = ""
-                            newListGroupId = nil
-                            isCreatingList = true
-                        } label: {
-                            Label("新建第一个清单", systemImage: "plus.circle")
-                        }
-                    } else {
-                        ForEach(ungroupedLists) { list in
-                            customListRow(list, activeTasks: activeTasks)
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Text("清单")
-                        Spacer()
-                        Button {
-                            newListTitle = ""
-                            newListGroupId = nil
-                            isCreatingList = true
-                        } label: {
-                            Label("新建清单", systemImage: "plus")
-                                .font(.caption.weight(.medium))
-                        }
-                    }
-                }
+                .listStyle(.insetGrouped)
             }
         }
-        .listStyle(.insetGrouped)
+        .listSectionSpacing(.compact)
+        .scrollDismissesKeyboard(.interactively)
         .searchable(text: $searchText, prompt: "搜索待办、备注或子步骤")
         .navigationTitle("云待办")
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .bottomBar) {
                 Button {
                     onOpenQuickAdd()
                 } label: {
-                    Image(systemName: "plus.circle.fill")
+                    Label("新待办", systemImage: "plus.circle.fill")
+                        .fontWeight(.semibold)
                 }
                 .accessibilityLabel("快速添加待办")
+
+                Spacer()
+
+                Button("添加清单") {
+                    newListTitle = ""
+                    newListGroupId = nil
+                    isCreatingList = true
+                }
             }
         }
         .sheet(isPresented: $isCreatingList) {
@@ -212,6 +116,11 @@ struct ListsOverviewView: View {
                 Form {
                     Section("清单名称") {
                         TextField("例如：工作、购物、周末计划", text: $newListTitle)
+                            .focused($isNewListTitleFocused)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                createListFromSheet(groupBuckets: groupBuckets)
+                            }
                     }
                     if !groupBuckets.isEmpty {
                         Section("所属分组（可选）") {
@@ -224,6 +133,7 @@ struct ListsOverviewView: View {
                         }
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .navigationTitle("新建清单")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -232,15 +142,18 @@ struct ListsOverviewView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("创建") {
-                            let groupRef = groupBuckets.first { $0.group.id == newListGroupId }?.group
-                            onCreateList(newListTitle, groupRef)
-                            isCreatingList = false
+                            createListFromSheet(groupBuckets: groupBuckets)
                         }
+                        .fontWeight(.semibold)
                         .disabled(newListTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
+                .onAppear {
+                    isNewListTitleFocused = true
+                }
             }
             .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
         }
         .alert("重命名清单", isPresented: Binding(
             get: { renamingList != nil },
@@ -254,6 +167,7 @@ struct ListsOverviewView: View {
                 }
                 renamingList = nil
             }
+            .disabled(renameListText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .alert("重命名分组", isPresented: Binding(
             get: { renamingGroup != nil },
@@ -267,6 +181,7 @@ struct ListsOverviewView: View {
                 }
                 renamingGroup = nil
             }
+            .disabled(renameGroupText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .sheet(item: $groupingList) { list in
             NavigationStack {
@@ -281,7 +196,7 @@ struct ListsOverviewView: View {
                                 Spacer()
                                 if list.value.groupId == nil {
                                     Image(systemName: "checkmark")
-                                        .foregroundStyle(TodoColors.accent(for: colorScheme))
+                                        .foregroundStyle(TodoColors.accent)
                                 }
                             }
                         }
@@ -297,7 +212,7 @@ struct ListsOverviewView: View {
                                     Spacer()
                                     if list.value.groupId == bucket.group.id {
                                         Image(systemName: "checkmark")
-                                            .foregroundStyle(TodoColors.accent(for: colorScheme))
+                                            .foregroundStyle(TodoColors.accent)
                                     }
                                 }
                             }
@@ -307,17 +222,18 @@ struct ListsOverviewView: View {
 
                     Section("或创建新分组") {
                         TextField("输入新分组名称", text: $newGroupNameText)
+                            .focused($isNewGroupNameFocused)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                createAndAssignGroup(for: list)
+                            }
                         Button("创建并移入") {
-                            let trimmed = newGroupNameText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            guard !trimmed.isEmpty else { return }
-                            let ref = TodoListGroupRef(id: UUID().uuidString.lowercased(), name: trimmed)
-                            onAssignListGroup(list.id, ref)
-                            newGroupNameText = ""
-                            groupingList = nil
+                            createAndAssignGroup(for: list)
                         }
                         .disabled(newGroupNameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .navigationTitle("移动「\(list.value.title)」")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -327,6 +243,7 @@ struct ListsOverviewView: View {
                 }
             }
             .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
         }
         .confirmationDialog(
             "删除清单「\(deletingList?.value.title ?? "")」？",
@@ -345,6 +262,201 @@ struct ListsOverviewView: View {
             Button("取消", role: .cancel) { deletingList = nil }
         } message: {
             Text("该清单中的待办不会被删除，将自动移回收集箱。")
+        }
+    }
+
+    private var sidebarSelection: Binding<TodoFilter?> {
+        Binding(
+            get: { isSidebarMode ? activeFilter : nil },
+            set: { next in
+                if let next {
+                    onSelectFilter(next)
+                }
+            }
+        )
+    }
+
+    private func createListFromSheet(groupBuckets: [GroupBucket]) {
+        let trimmed = newListTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let groupRef = groupBuckets.first { $0.group.id == newListGroupId }?.group
+        onCreateList(trimmed, groupRef)
+        isCreatingList = false
+    }
+
+    private func createAndAssignGroup(for list: TodoListItem) {
+        let trimmed = newGroupNameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let ref = TodoListGroupRef(id: UUID().uuidString.lowercased(), name: trimmed)
+        onAssignListGroup(list.id, ref)
+        newGroupNameText = ""
+        groupingList = nil
+    }
+
+    @ViewBuilder
+    private func listContent(
+        today: Date,
+        activeTasks: [TodoTaskItem],
+        listTitlesById: [String: String],
+        trimmedQuery: String,
+        matches: [TodoTaskItem],
+        groupBuckets: [GroupBucket],
+        ungroupedLists: [TodoListItem]
+    ) -> some View {
+        if !trimmedQuery.isEmpty {
+            Section("搜索结果（\(matches.count)）") {
+                ForEach(matches) { task in
+                    TaskRowView(
+                        task: task,
+                        listTitle: task.value.listId.flatMap { listTitlesById[$0] },
+                        showListChip: true,
+                        celebrationTrigger: searchCelebrationTriggers[task.id, default: 0],
+                        onToggleComplete: { onToggleComplete(task) },
+                        onToggleImportant: { onToggleImportant(task) },
+                        onTap: { onSelectTask(task) }
+                    )
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        Button {
+                            if !task.value.isCompleted {
+                                searchCelebrationTriggers[task.id, default: 0] += 1
+                            }
+                            onToggleComplete(task)
+                        } label: {
+                            Label(
+                                task.value.isCompleted ? "标为未完成" : "完成",
+                                systemImage: task.value.isCompleted ? "arrow.uturn.backward" : "checkmark"
+                            )
+                        }
+                        .tint(TodoColors.accent)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button {
+                            TodoFeedbackEngine.shared.playLightTap()
+                            onToggleImportant(task)
+                        } label: {
+                            Label(
+                                task.value.isImportant ? "取消重要" : "标为重要",
+                                systemImage: task.value.isImportant ? "star.slash" : "star.fill"
+                            )
+                        }
+                        .tint(TodoColors.importantAmber)
+                    }
+                }
+            }
+        } else {
+            Section {
+                accountSummaryRow
+            }
+
+            Section("智能视图") {
+                smartViewRow(
+                    filter: .today,
+                    title: "我的一天",
+                    systemImage: "sun.max.fill",
+                    tint: TodoColors.accent,
+                    count: activeTasks.filter { $0.value.isTodayOrMyDay(today: today) }.count
+                )
+                smartViewRow(
+                    filter: .important,
+                    title: "重要",
+                    systemImage: "star.fill",
+                    tint: TodoColors.importantAmber,
+                    count: activeTasks.filter(\.value.isImportant).count
+                )
+                smartViewRow(
+                    filter: .planned,
+                    title: "已计划",
+                    systemImage: "calendar",
+                    tint: TodoColors.plannedPurple,
+                    count: activeTasks.filter { $0.value.dueDateKey != nil }.count
+                )
+                smartViewRow(
+                    filter: .inbox,
+                    title: "收集箱",
+                    systemImage: "tray.fill",
+                    tint: TodoColors.inboxTeal,
+                    count: activeTasks.filter { $0.value.listId == nil }.count
+                )
+                smartViewRow(
+                    filter: .all,
+                    title: "全部",
+                    systemImage: "checklist",
+                    tint: TodoColors.todayGreen,
+                    count: activeTasks.count
+                )
+            }
+
+            ForEach(groupBuckets, id: \.group.id) { bucket in
+                let collapsed = collapsedGroupIds.contains(bucket.group.id)
+                Section {
+                    if !collapsed {
+                        ForEach(bucket.lists) { list in
+                            customListRow(list, activeTasks: activeTasks)
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                if collapsed {
+                                    collapsedGroupIds.remove(bucket.group.id)
+                                } else {
+                                    collapsedGroupIds.insert(bucket.group.id)
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                                Image(systemName: "folder")
+                                Text(bucket.group.name)
+                            }
+                            .foregroundStyle(.secondary)
+                            .frame(minHeight: 28)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        Menu {
+                            Button("重命名分组", systemImage: "pencil") {
+                                renamingGroup = bucket.group
+                                renameGroupText = bucket.group.name
+                            }
+                            Button("解散分组", systemImage: "folder.badge.minus", role: .destructive) {
+                                onUngroup(bucket.group.id)
+                            }
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .frame(minWidth: 32, minHeight: 32)
+                                .contentShape(Rectangle())
+                        }
+                    }
+                    .textCase(nil)
+                }
+            }
+
+            if snapshot.lists.isEmpty {
+                Section("清单") {
+                    Button {
+                        newListTitle = ""
+                        newListGroupId = nil
+                        isCreatingList = true
+                    } label: {
+                        Label("新建第一个清单", systemImage: "plus.circle")
+                    }
+                }
+            } else if !ungroupedLists.isEmpty {
+                Section("清单") {
+                    ForEach(ungroupedLists) { list in
+                        customListRow(list, activeTasks: activeTasks)
+                    }
+                }
+            }
         }
     }
 
@@ -378,8 +490,9 @@ struct ListsOverviewView: View {
                 }
             }
             .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .foregroundStyle(.primary)
     }
 
     private var accountIconName: String {
@@ -392,7 +505,7 @@ struct ListsOverviewView: View {
 
     private var accountIconColor: Color {
         switch authSnapshot.status {
-        case .authenticated: return TodoColors.accent(for: colorScheme)
+        case .authenticated: return TodoColors.accent
         case .reauthRequired: return TodoColors.overdueRed
         case .guest: return .secondary
         }
@@ -435,6 +548,7 @@ struct ListsOverviewView: View {
         }
     }
 
+    @ViewBuilder
     private func smartViewRow(
         filter: TodoFilter,
         title: String,
@@ -442,77 +556,88 @@ struct ListsOverviewView: View {
         tint: Color,
         count: Int
     ) -> some View {
-        let isSelected = isSidebarMode && activeFilter == filter
-        return Button {
-            onSelectFilter(filter)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: systemImage)
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 28, height: 28)
-                    .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        let content = HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 28, height: 28)
+                .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                Text(title)
-                    .foregroundStyle(.primary)
+            Text(title)
+                .foregroundStyle(.primary)
 
-                Spacer()
+            Spacer()
 
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
-
-                if !isSidebarMode {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
+            if count > 0 {
+                Text("\(count)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .listRowBackground(isSelected ? tint.opacity(0.14) : nil)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(count > 0 ? "\(title)，\(count) 项待办" : title)
+
+        if isSidebarMode {
+            content
+                .tag(filter)
+        } else {
+            NavigationLink(value: filter) {
+                content
+            }
+        }
     }
 
     private func customListRow(_ list: TodoListItem, activeTasks: [TodoTaskItem]) -> some View {
         let filter = TodoFilter.customList(list.id)
-        let isSelected = isSidebarMode && activeFilter == filter
         let count = activeTasks.filter { $0.value.listId == list.id }.count
 
-        return Button {
-            onSelectFilter(filter)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "list.bullet")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(TodoColors.accent(for: colorScheme))
-                    .frame(width: 28, height: 28)
-                    .background(TodoColors.accent(for: colorScheme).opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        let content = HStack(spacing: 12) {
+            Image(systemName: "list.bullet")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(TodoColors.accent)
+                .frame(width: 28, height: 28)
+                .background(TodoColors.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
-                Text(list.value.title)
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+            Text(list.value.title)
+                .foregroundStyle(.primary)
+                .lineLimit(1)
 
-                Spacer()
+            Spacer()
 
-                if count > 0 {
-                    Text("\(count)")
-                        .font(.subheadline.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
+            if count > 0 {
+                Text("\(count)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(count > 0 ? "\(list.value.title)，\(count) 项待办" : list.value.title)
 
-                if !isSidebarMode {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
+        return Group {
+            if isSidebarMode {
+                content
+                    .tag(filter)
+            } else {
+                NavigationLink(value: filter) {
+                    content
                 }
             }
-            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .listRowBackground(isSelected ? TodoColors.accent(for: colorScheme).opacity(0.14) : nil)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button {
+                deletingList = list
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            .tint(.red)
+            Button {
+                newGroupNameText = ""
+                groupingList = list
+            } label: {
+                Label("移动分组", systemImage: "folder")
+            }
+            .tint(TodoColors.plannedPurple)
+        }
         .contextMenu {
             Button("重命名", systemImage: "pencil") {
                 renamingList = list
