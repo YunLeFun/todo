@@ -7,6 +7,7 @@ TODO_APP_GROUP = group.fun.yunle.todo
 // 服务端点与 OAuth 配置（自建部署可在 Local.xcconfig 中覆盖；在 .xcconfig 中 // 须写成 /$()/ ）
 TODO_AUTH_ORIGIN = https:/$()/auth.yunle.fun
 TODO_API_ORIGIN = https:/$()/todo-api.yunle.fun
+TODO_PLATFORM_API_ORIGIN = https:/$()/api.yunle.fun
 TODO_RESOURCE = $(TODO_API_ORIGIN)
 TODO_CLIENT_ID = todo-ios
 TODO_CALLBACK_SCHEME = fun.yunle.todo

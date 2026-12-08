@@ -69,7 +69,7 @@ nonisolated final class OAuthClient: Sendable {
             resource: resource,
             scopes: scopeList,
             storageNamespace: "todo",
-            requireIss: false,
+            requireIss: true,
             allowLocalhostHttp: allowLocalhost
         )
         self.sdkConfig = config
@@ -104,7 +104,7 @@ nonisolated final class OAuthClient: Sendable {
             url,
             redirect: sdkConfig.redirect,
             expectedIssuer: expectedIssuer,
-            requireIss: false
+            requireIss: true
         ) {
         case .success(let code, let state, _):
             return .success(code: code, state: state)

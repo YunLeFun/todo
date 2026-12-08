@@ -183,6 +183,10 @@ struct TodoRootView: View {
                 onImportBackupJson: { rawJson, expectedUid, expectedSessionId in
                     try repo.importBackupJson(rawJson, expectedUid: expectedUid, expectedSessionId: expectedSessionId)
                 },
+                accountClient: container.makeAccountClient(),
+                onAccountDeletionSubmitted: {
+                    container.handleAccountDeletionSubmitted()
+                },
                 onSignOut: {
                     container.signOut()
                 }

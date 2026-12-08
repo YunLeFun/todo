@@ -8,6 +8,8 @@
   <string>$(TODO_AUTH_ORIGIN)</string>
   <key>TodoApiOrigin</key>
   <string>$(TODO_API_ORIGIN)</string>
+  <key>TodoPlatformApiOrigin</key>
+  <string>$(TODO_PLATFORM_API_ORIGIN)</string>
   <key>TodoResource</key>
   <string>$(TODO_RESOURCE)</string>
   <key>TodoClientId</key>

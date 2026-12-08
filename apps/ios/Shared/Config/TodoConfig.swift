@@ -43,6 +43,10 @@ nonisolated enum TodoConfig {
         requiredInfoString("TodoApiOrigin", default: "https://todo-api.yunle.fun", trimTrailingSlash: true)
     }
 
+    static var platformApiOrigin: String {
+        requiredInfoString("TodoPlatformApiOrigin", default: "https://api.yunle.fun", trimTrailingSlash: true)
+    }
+
     static var todoResource: String {
         requiredInfoString("TodoResource", default: apiOrigin)
     }

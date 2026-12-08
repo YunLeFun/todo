@@ -232,6 +232,7 @@ struct TaskDetailSheet: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.borderless)
+                            .tint(.primary)
 
                             Button(role: .destructive) {
                                 removeChecklistRow(row)

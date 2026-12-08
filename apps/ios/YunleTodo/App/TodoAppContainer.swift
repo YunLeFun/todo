@@ -4,6 +4,7 @@ import Foundation
 import Network
 import Observation
 import SwiftUI
+import YunleAuth
 #if canImport(WidgetKit)
 import WidgetKit
 #endif
@@ -390,6 +391,38 @@ final class TodoAppContainer {
             backgroundSyncScheduler.cancel(identifier: TodoConfig.backgroundSyncTaskIdentifier)
         }
         repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+    }
+
+    func makeAccountClient() -> YunleAccountClient {
+        let trimmedAuth = TodoConfig.authOrigin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let allowLocalhost = Self.isLoopbackOrigin(trimmedAuth)
+        let scopeList = TodoConfig.todoScopes.split(whereSeparator: \.isWhitespace).map(String.init)
+        let config = YunleAuthConfig(
+            issuerURL: "\(trimmedAuth)/api/auth",
+            clientID: TodoConfig.clientId,
+            redirect: .customScheme(scheme: TodoConfig.callbackScheme, path: TodoConfig.callbackPath),
+            resource: TodoConfig.todoResource,
+            scopes: scopeList,
+            storageNamespace: "todo",
+            requireIss: true,
+            allowLocalhostHttp: allowLocalhost
+        )
+        return YunleAccountClient(
+            config: config,
+            platformAPIOrigin: TodoConfig.platformApiOrigin,
+            transport: { request in
+                try await SharedHttpSession.ephemeral.data(for: request)
+            }
+        )
+    }
+
+    func handleAccountDeletionSubmitted() {
+        signOut()
+    }
+
+    private static func isLoopbackOrigin(_ rawOrigin: String) -> Bool {
+        guard let host = URL(string: rawOrigin)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.hasSuffix(".localhost")
     }
 
     func handleIncomingURL(_ url: URL) {

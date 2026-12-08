@@ -12,7 +12,7 @@ configFiles:
 packages:
   YunleApple:
     url: https://github.com/YunLeFun/ylf.git
-    revision: 7105cd67a9fd4830d04ee66d1d09224d90171b6d # v0.3.0
+    revision: 527c796def27051b28b83fe9981e5af75b047b75 # v0.4.0
 settings:
   base:
     SWIFT_VERSION: '6.0'
@@ -31,6 +31,8 @@ targets:
         product: YunleAuth
       - package: YunleApple
         product: YunleAuthBrowser
+      - package: YunleApple
+        product: YunleAccountUI
       - target: YunleTodoWidgets
         embed: true
       - target: YunleTodoShare
@@ -52,7 +54,7 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 7
+        CURRENT_PROJECT_VERSION: 8
   YunleTodoWidgets:
     type: app-extension
     platform: iOS
@@ -76,7 +78,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: 云待办小组件
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 7
+        CURRENT_PROJECT_VERSION: 8
   YunleTodoShare:
     type: app-extension
     platform: iOS
@@ -100,7 +102,7 @@ targets:
         INFOPLIST_KEY_CFBundleDisplayName: 存为云待办
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 0.1.0
-        CURRENT_PROJECT_VERSION: 7
+        CURRENT_PROJECT_VERSION: 8
   YunleTodoTests:
     type: bundle.unit-test
     platform: iOS

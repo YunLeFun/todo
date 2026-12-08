@@ -22,13 +22,18 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         )
         if case .failure = badAuthority {} else { XCTFail("Expected failure for non-empty host") }
 
+        let missingIssuer = client.parseCallbackUrl(
+            URL(string: "fun.yunle.todo:/oauth/callback?code=c&state=s")!
+        )
+        if case .failure = missingIssuer {} else { XCTFail("Expected failure when iss is missing") }
+
         let badIssuer = client.parseCallbackUrl(
             URL(string: "fun.yunle.todo:/oauth/callback?code=c&state=s&iss=https%3A%2F%2Fevil.example")!
         )
         if case .failure = badIssuer {} else { XCTFail("Expected failure for mismatched iss") }
 
         let denied = client.parseCallbackUrl(
-            URL(string: "fun.yunle.todo:/oauth/callback?error=access_denied&error_description=User+cancelled")!
+            URL(string: "fun.yunle.todo:/oauth/callback?error=access_denied&error_description=User+cancelled&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!
         )
         if case .failure(_, _, let isProviderError) = denied {
             XCTAssertTrue(isProviderError)
@@ -94,7 +99,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         XCTAssertTrue(authURL.absoluteString.contains("code_challenge_method=S256"))
         XCTAssertTrue(components.queryItems?.first(where: { $0.name == "scope" })?.value?.split(separator: " ").contains("profile") == true)
 
-        let callback = URL(string: "fun.yunle.todo:/oauth/callback?code=code-123&state=\(state)")!
+        let callback = URL(string: "fun.yunle.todo:/oauth/callback?code=code-123&state=\(state)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!
         let snap = try await manager.completeCallback(url: callback).get()
         XCTAssertEqual(snap.uid, "uid-ios-1")
         XCTAssertEqual(snap.displayName, "云游君")
@@ -176,7 +181,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let urlB = try XCTUnwrap(manager.beginAuthUrl(switchAccount: true))
         XCTAssertEqual(URLComponents(url: urlB, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "prompt" })?.value, "login consent select_account")
         let stateB = try XCTUnwrap(URLComponents(url: urlB, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
-        let resB = try await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=code-b&state=\(stateB)")!).get()
+        let resB = try await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=code-b&state=\(stateB)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!).get()
         await refreshGate.signal()
 
         let refreshError = await refreshTask.value
@@ -226,7 +231,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let authorizeUrl = try XCTUnwrap(manager.beginAuthUrl())
         let state = try XCTUnwrap(URLComponents(url: authorizeUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
         storage.consumeError = KeychainStorageError(status: -25300)
-        let failed = await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c1&state=\(state)")!)
+        let failed = await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c1&state=\(state)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!)
         if case .failure = failed {} else { XCTFail("Expected consume error to abort callback") }
     }
 
@@ -235,7 +240,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let manager = TodoAuthManager(storage: storage, oauthClient: OAuthClient(), nowMs: { 1_000_000 })
 
         let res = await manager.completeCallback(
-            url: URL(string: "fun.yunle.todo:/oauth/callback?error=access_denied&error_description=FakePhishingPrompt")!
+            url: URL(string: "fun.yunle.todo:/oauth/callback?error=access_denied&error_description=FakePhishingPrompt&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!
         )
         if case .failure = res {} else { XCTFail("Expected failure") }
         let shown = manager.snapshot.errorMessage ?? ""
@@ -280,7 +285,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         await refreshStarted.wait()
 
         let callbackTask = Task {
-            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=code-b&state=\(state)")!)
+            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=code-b&state=\(state)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!)
         }
         await exchangeStarted.wait()
 
@@ -611,7 +616,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let mismatchUrl = try XCTUnwrap(manager.beginProfileUpgradeAuthUrl())
         let mismatchState = try XCTUnwrap(URLComponents(url: mismatchUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
         await nextSubject.set("uid-other")
-        let mismatchRes = await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-mis&state=\(mismatchState)")!)
+        let mismatchRes = await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-mis&state=\(mismatchState)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!)
         if case .failure(let error) = mismatchRes {
             XCTAssertTrue(error is UpgradeAuthAbortedError)
         } else {
@@ -629,7 +634,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         await nextSubject.set("uid-up-1")
         await gateExchange.set(1)
         let signOutTask = Task {
-            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-out&state=\(signOutState)")!)
+            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-out&state=\(signOutState)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!)
         }
         await exchangeStarted.wait()
         XCTAssertTrue(manager.signOut())
@@ -661,7 +666,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
 
         let okUrl = try XCTUnwrap(manager.beginProfileUpgradeAuthUrl())
         let okState = try XCTUnwrap(URLComponents(url: okUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
-        let upgraded = try await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-ok&state=\(okState)")!).get()
+        let upgraded = try await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-ok&state=\(okState)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!).get()
 
         XCTAssertEqual(upgraded.status, .authenticated)
         XCTAssertEqual(upgraded.uid, "uid-up-1")
@@ -766,7 +771,7 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
         let state = try XCTUnwrap(URLComponents(url: upgradeUrl, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value)
 
         let callbackTask = Task {
-            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-mid&state=\(state)")!)
+            await manager.completeCallback(url: URL(string: "fun.yunle.todo:/oauth/callback?code=c-mid&state=\(state)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!)
         }
         await tokenStarted.wait()
         try storage.writeSession(

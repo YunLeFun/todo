@@ -1,0 +1,220 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct DataBackupView: View {
+    let authSnapshot: AuthSnapshot
+    let snapshot: TodoUiSnapshot
+    let onExportBackupJson: () -> String
+    let onImportBackupJson: (_ rawJson: String, _ expectedUid: String, _ expectedSessionId: String?) throws -> BackupImportOutcome
+
+    @Environment(\.openURL) private var openURL
+
+    @State private var exportedFileURL: URL?
+    @State private var exportErrorMessage: String?
+    @State private var isBackupImporterPresented = false
+    @State private var importFeedbackMessage: String?
+    @State private var importFeedbackIsError = false
+    @State private var pendingImportTarget: (uid: String, sessionId: String?)?
+
+    var body: some View {
+        List {
+            Section {
+                if let url = exportedFileURL {
+                    ShareLink(item: url) {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "square.and.arrow.up.fill",
+                                color: TodoColors.accent
+                            )
+                            Text("分享 / 保存备份文件")
+                        }
+                    }
+
+                    SettingsSectionNoticeRow(
+                        systemImage: "checkmark.circle.fill",
+                        text: "备份文件已准备就绪，轻点上方分享或保存到「文件」",
+                        color: TodoColors.todayGreen
+                    )
+                } else {
+                    Button {
+                        prepareBackupFile()
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "doc.badge.arrow.up.fill",
+                                color: TodoColors.accent
+                            )
+                            Text("导出 JSON 备份")
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                }
+
+                Button {
+                    pendingImportTarget = (uid: snapshot.activeUid, sessionId: authSnapshot.sessionId)
+                    isBackupImporterPresented = true
+                } label: {
+                    HStack(spacing: 12) {
+                        SettingsIconBadge(
+                            systemImage: "square.and.arrow.down.fill",
+                            color: TodoColors.inboxTeal
+                        )
+                        Text("导入 JSON 备份")
+                            .foregroundStyle(.primary)
+                    }
+                }
+
+                if let importFeedbackMessage {
+                    SettingsSectionNoticeRow(
+                        systemImage: importFeedbackIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                        text: importFeedbackMessage,
+                        color: importFeedbackIsError ? TodoColors.overdueRed : TodoColors.todayGreen
+                    )
+                }
+
+                if let exportErrorMessage {
+                    SettingsSectionNoticeRow(
+                        systemImage: "exclamationmark.triangle.fill",
+                        text: exportErrorMessage,
+                        color: TodoColors.overdueRed
+                    )
+                }
+            } header: {
+                Text("JSON 本地备份")
+            } footer: {
+                Text("仅导出或恢复当前分区（\(partitionLabel)）的清单与待办，导入时自动跳过已存在记录。")
+            }
+
+            if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
+                Section("从其他应用迁移") {
+                    Button {
+                        openURL(webUrl)
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "arrow.down.doc.fill",
+                                color: TodoColors.plannedPurple
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("从微软 To Do 一键导入")
+                                    .foregroundStyle(.primary)
+                                Text("通过网页版授权并迁移清单与任务")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            SettingsExternalLinkTrailing()
+                        }
+                    }
+                }
+            }
+        }
+        .listStyle(.insetGrouped)
+        .listSectionSpacing(.compact)
+        .navigationTitle("备份与导入")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(
+            isPresented: $isBackupImporterPresented,
+            allowedContentTypes: [.json],
+            allowsMultipleSelection: false
+        ) { result in
+            handleBackupImportResult(result)
+        }
+        .onChange(of: snapshot.activeUid) { _, _ in
+            clearPreparedBackup()
+            importFeedbackMessage = nil
+        }
+        .onChange(of: authSnapshot.uid) { _, _ in
+            clearPreparedBackup()
+        }
+        .onDisappear {
+            clearPreparedBackup()
+        }
+    }
+
+    private var partitionLabel: String {
+        if authSnapshot.status == .guest {
+            return "本地离线"
+        }
+        if let name = authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        return "当前云端账号"
+    }
+
+    private func prepareBackupFile() {
+        clearPreparedBackup()
+        let json = onExportBackupJson()
+        guard !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            exportErrorMessage = "导出备份失败，请检查本地数据库状态后重试"
+            return
+        }
+        let uniqueSuffix = UUID().uuidString.prefix(8).lowercased()
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-todo-backup-\(TodoDateUtils.todayKey())-\(uniqueSuffix).json")
+        do {
+            try json.write(to: url, atomically: true, encoding: .utf8)
+            withAnimation(.snappy) {
+                exportedFileURL = url
+            }
+        } catch {
+            exportErrorMessage = "写入临时备份文件失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func handleBackupImportResult(_ result: Result<[URL], Error>) {
+        let target = pendingImportTarget ?? (uid: snapshot.activeUid, sessionId: authSnapshot.sessionId)
+        pendingImportTarget = nil
+        switch result {
+        case .failure(let error):
+            importFeedbackIsError = true
+            importFeedbackMessage = "读取备份失败：\(error.localizedDescription)"
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let didAccess = url.startAccessingSecurityScopedResource()
+            defer {
+                if didAccess {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            do {
+                let attrs = try url.resourceValues(forKeys: [.fileSizeKey])
+                if let fileSize = attrs.fileSize, fileSize > 10 * 1024 * 1024 {
+                    importFeedbackIsError = true
+                    importFeedbackMessage = "导入备份失败：文件超过 10 MB 上限"
+                    return
+                }
+                let data = try Data(contentsOf: url)
+                guard data.count <= 10 * 1024 * 1024 else {
+                    importFeedbackIsError = true
+                    importFeedbackMessage = "导入备份失败：文件超过 10 MB 上限"
+                    return
+                }
+                guard let rawJson = String(data: data, encoding: .utf8) else {
+                    importFeedbackIsError = true
+                    importFeedbackMessage = "导入备份失败：仅支持 UTF-8 编码的 JSON 文件"
+                    return
+                }
+                let outcome = try onImportBackupJson(rawJson, target.uid, target.sessionId)
+                importFeedbackIsError = false
+                if outcome.listsImported == 0 && outcome.tasksImported == 0 && outcome.skipped > 0 {
+                    importFeedbackMessage = "备份内 \(outcome.skipped) 条记录均已存在，无需重复导入"
+                } else {
+                    importFeedbackMessage = "已导入 \(outcome.listsImported) 个清单和 \(outcome.tasksImported) 条待办（跳过 \(outcome.skipped) 项已存在）"
+                }
+            } catch {
+                importFeedbackIsError = true
+                let detail = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                importFeedbackMessage = "导入备份失败：\(detail)"
+            }
+        }
+    }
+
+    private func clearPreparedBackup() {
+        exportErrorMessage = nil
+        if let existing = exportedFileURL {
+            try? FileManager.default.removeItem(at: existing)
+            exportedFileURL = nil
+        }
+    }
+}
