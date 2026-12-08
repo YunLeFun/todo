@@ -18,12 +18,8 @@ mkdirSync(targetDir, { recursive: true })
 cpSync(path.join(serverDir, 'dist'), path.join(targetDir, 'dist'), { recursive: true })
 cpSync(path.join(serverDir, 'migrations'), path.join(targetDir, 'migrations'), { recursive: true })
 
-const runtimeDeps = [
-  'hono',
-  '@hono/node-server',
-  'jose',
-  'pg',
-]
+const serverPkg = JSON.parse(readFileSync(path.join(serverDir, 'package.json'), 'utf8'))
+const runtimeDeps = Object.keys(serverPkg.dependencies ?? {}).sort()
 const dependencies = Object.fromEntries(
   runtimeDeps.map((pkg) => {
     const pkgJsonPath = path.join(serverDir, 'node_modules', ...pkg.split('/'), 'package.json')
