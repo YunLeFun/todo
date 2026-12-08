@@ -10,6 +10,7 @@ nonisolated struct TodoUiSnapshot: Equatable, Sendable {
     var lists: [TodoListItem] = []
     var tasks: [TodoTaskItem] = []
     var pendingMutationCount: Int = 0
+    var deferredTaskErrors: [String: String] = [:]
     var lastSyncedAt: Int64?
 
     func listTitle(byId listId: String?) -> String? {
@@ -1297,6 +1298,7 @@ final class TodoRepository {
                 lists: snapshot.activeUid == uid ? snapshot.lists : [],
                 tasks: snapshot.activeUid == uid ? snapshot.tasks : [],
                 pendingMutationCount: localStore.countMutations(uid: uid),
+                deferredTaskErrors: snapshot.activeUid == uid ? snapshot.deferredTaskErrors : [:],
                 lastSyncedAt: meta.lastSyncedAt
             )
         }
@@ -1316,7 +1318,14 @@ final class TodoRepository {
         lists.sort { $0.value.title.localizedCaseInsensitiveCompare($1.value.title) == .orderedAscending }
         tasks.sort { $0.updatedAt > $1.updatedAt }
 
-        let pendingCount = localStore.countMutations(uid: uid)
+        let mutations = localStore.listMutations(uid: uid)
+        var deferredTaskErrors: [String: String] = [:]
+        for mutation in mutations where mutation.kind == .task && mutation.version == 0 {
+            if let err = mutation.lastError?.trimmingCharacters(in: .whitespacesAndNewlines), !err.isEmpty {
+                deferredTaskErrors[mutation.id] = err
+            }
+        }
+        let pendingCount = mutations.count
         let meta = localStore.getMeta(uid: uid)
 
         return TodoUiSnapshot(
@@ -1324,6 +1333,7 @@ final class TodoRepository {
             lists: lists,
             tasks: tasks,
             pendingMutationCount: pendingCount,
+            deferredTaskErrors: deferredTaskErrors,
             lastSyncedAt: meta.lastSyncedAt
         )
     }

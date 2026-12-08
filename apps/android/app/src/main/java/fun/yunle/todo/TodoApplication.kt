@@ -71,6 +71,7 @@ class TodoApplication : Application() {
                     expectedSessionId = sessionId,
                 )
             },
+            apiClient = apiClient,
         )
         repoRef = repo
         val initialAuth = authManager.snapshot.value

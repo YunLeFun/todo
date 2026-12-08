@@ -10,6 +10,7 @@ import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoDateTime
+import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoImportance
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
@@ -21,6 +22,7 @@ import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.sync.SubjectMismatchException
 import `fun`.yunle.todo.data.sync.SyncRunFailure
+import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoApiException
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,6 +37,7 @@ data class TodoUiSnapshot(
     val lists: List<TodoListItem> = emptyList(),
     val tasks: List<TodoTaskItem> = emptyList(),
     val pendingMutationCount: Int = 0,
+    val deferredTaskErrors: Map<String, String> = emptyMap(),
     val lastSyncedAt: Long? = null,
 ) {
     fun listTitleById(listId: String?): String? {
@@ -69,6 +72,7 @@ class TodoRepository(
     private val onDataChanged: () -> Unit = {},
     private val onSyncRequested: () -> Unit = {},
     private val onReauthRequired: (message: String?, uid: String, sessionId: String?) -> Unit = { _, _, _ -> },
+    private val apiClient: TodoApiClient? = null,
 ) {
     private val lock = Any()
     private val _snapshot = MutableStateFlow(TodoUiSnapshot())
@@ -76,6 +80,12 @@ class TodoRepository(
 
     private val _syncState = MutableStateFlow(SyncUiState())
     val syncState: StateFlow<SyncUiState> = _syncState.asStateFlow()
+
+    private val _entitlements = MutableStateFlow<TodoEntitlementsSnapshot?>(null)
+    val entitlements: StateFlow<TodoEntitlementsSnapshot?> = _entitlements.asStateFlow()
+
+    private val _isLoadingEntitlements = MutableStateFlow(false)
+    val isLoadingEntitlements: StateFlow<Boolean> = _isLoadingEntitlements.asStateFlow()
 
     @Volatile
     var activeUid: String = TodoConfig.LOCAL_UID
@@ -105,7 +115,41 @@ class TodoRepository(
             _snapshot.value = buildSnapshot(targetUid)
         }
         _syncState.value = SyncUiState()
+        _entitlements.value = null
         onDataChanged()
+    }
+
+    suspend fun refreshEntitlements(force: Boolean = false) {
+        val client = apiClient ?: return
+        val uid: String
+        val sessionId: String?
+        synchronized(lock) {
+            uid = activeUid
+            sessionId = activeSessionId
+        }
+        if (uid == TodoConfig.LOCAL_UID) {
+            _entitlements.value = null
+            return
+        }
+        if (!force && _entitlements.value != null) {
+            return
+        }
+        _isLoadingEntitlements.value = true
+        try {
+            val fetched = client.getEntitlements(
+                refresh = force,
+                expectedUid = uid,
+                expectedSessionId = sessionId,
+            )
+            val stillSame = synchronized(lock) { activeUid == uid && activeSessionId == sessionId }
+            if (stillSame) {
+                _entitlements.value = fetched
+            }
+        } catch (_: Exception) {
+            // Keep existing entitlements snapshot on transient errors
+        } finally {
+            _isLoadingEntitlements.value = false
+        }
     }
 
     fun refreshSnapshot(notifyWidgets: Boolean = false) {
@@ -149,6 +193,7 @@ class TodoRepository(
                     notices = result.notices,
                 )
                 onDataChanged()
+                refreshEntitlements(force = true)
             }
             Result.success(result)
         } catch (e: SyncRunFailure) {
@@ -1314,6 +1359,16 @@ class TodoRepository(
             .sortedByDescending { it.updatedAt }
 
         val mutations = localStore.listMutations(uid)
+        val deferredTaskErrors = buildMap {
+            for (mutation in mutations) {
+                if (mutation.kind == TodoRecordKind.TASK && mutation.version == 0) {
+                    val err = mutation.lastError?.trim()
+                    if (!err.isNullOrEmpty()) {
+                        put(mutation.id, err)
+                    }
+                }
+            }
+        }
         val meta = localStore.getMeta(uid)
 
         return TodoUiSnapshot(
@@ -1321,6 +1376,7 @@ class TodoRepository(
             lists = lists,
             tasks = tasks,
             pendingMutationCount = mutations.size,
+            deferredTaskErrors = deferredTaskErrors,
             lastSyncedAt = meta.lastSyncedAt,
         )
     }

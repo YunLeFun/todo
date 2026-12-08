@@ -38,6 +38,22 @@ nonisolated protocol TodoApiClientProtocol: Sendable {
         expectedUid: String?,
         expectedSessionId: String?
     ) async throws -> MutationSuccessResponse
+
+    func getEntitlements(
+        refresh: Bool,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws -> TodoEntitlementsSnapshot
+}
+
+extension TodoApiClientProtocol {
+    nonisolated func getEntitlements(
+        refresh _: Bool,
+        expectedUid _: String?,
+        expectedSessionId _: String?
+    ) async throws -> TodoEntitlementsSnapshot {
+        throw TodoApiError(status: 501, code: "not_implemented", message: "未实现权益查询")
+    }
 }
 
 nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable {
@@ -148,6 +164,81 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
             throw TodoApiError(status: 502, code: "invalid_response", message: "提交变更响应格式无效")
         }
         return MutationSuccessResponse(record: record)
+    }
+
+    func getEntitlements(
+        refresh: Bool = false,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) async throws -> TodoEntitlementsSnapshot {
+        var components = URLComponents(string: "\(normalizedApiOrigin)/v1/todos/entitlements")!
+        if refresh {
+            components.queryItems = [URLQueryItem(name: "refresh", value: "1")]
+        }
+        let response = try await requestWithAuth(
+            url: components.url!,
+            method: "GET",
+            jsonBody: nil,
+            expectedUid: expectedUid,
+            expectedSessionId: expectedSessionId
+        )
+        guard (200 ..< 300).contains(response.status) else {
+            throw parseApiError(status: response.status, data: response.data)
+        }
+
+        let subject = response.subjectHeader?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSubject = (subject?.isEmpty == false) ? subject : nil
+        if let expectedUid, resolvedSubject != expectedUid {
+            throw SubjectMismatchError(expectedUid: expectedUid, actualUid: resolvedSubject)
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+              let tier = obj["tier"] as? String,
+              let membershipStatus = obj["membershipStatus"] as? String,
+              let limitsObj = obj["limits"] as? [String: Any],
+              let usageObj = obj["usage"] as? [String: Any],
+              let attObj = obj["attachments"] as? [String: Any]
+        else {
+            throw TodoApiError(status: 502, code: "invalid_response", message: "权益响应格式无效")
+        }
+
+        let maxTasks = (limitsObj["maxTasks"] as? NSNumber)?.intValue
+        let limits = TodoEntitlementsLimits(maxTasks: maxTasks)
+        let usage = TodoEntitlementsUsage(
+            activeTasks: (usageObj["activeTasks"] as? NSNumber)?.intValue ?? 0,
+            totalLiveTasks: (usageObj["totalLiveTasks"] as? NSNumber)?.intValue ?? 0,
+            totalLiveLists: (usageObj["totalLiveLists"] as? NSNumber)?.intValue ?? 0
+        )
+
+        var quota: TodoAttachmentQuota?
+        if let quotaObj = attObj["quota"] as? [String: Any] {
+            quota = TodoAttachmentQuota(
+                quotaBytes: (quotaObj["quotaBytes"] as? NSNumber)?.int64Value ?? 0,
+                usedBytes: (quotaObj["usedBytes"] as? NSNumber)?.int64Value ?? 0,
+                todoUsedBytes: (quotaObj["todoUsedBytes"] as? NSNumber)?.int64Value ?? 0,
+                externalUsedBytes: (quotaObj["externalUsedBytes"] as? NSNumber)?.int64Value ?? 0,
+                reservedBytes: (quotaObj["reservedBytes"] as? NSNumber)?.int64Value ?? 0,
+                availableBytes: (quotaObj["availableBytes"] as? NSNumber)?.int64Value ?? 0,
+                isOverQuota: (quotaObj["isOverQuota"] as? Bool) ?? false
+            )
+        }
+
+        let attachments = TodoEntitlementsAttachments(
+            enabled: (attObj["enabled"] as? Bool) ?? false,
+            maxUploadBytes: (attObj["maxUploadBytes"] as? NSNumber)?.int64Value ?? 0,
+            maxPerTask: (attObj["maxPerTask"] as? NSNumber)?.intValue ?? 0,
+            quotaUnavailable: (attObj["quotaUnavailable"] as? Bool) ?? false,
+            quota: quota
+        )
+
+        return TodoEntitlementsSnapshot(
+            tier: tier,
+            membershipActive: (obj["membershipActive"] as? Bool) ?? false,
+            membershipStatus: membershipStatus,
+            limits: limits,
+            usage: usage,
+            attachments: attachments
+        )
     }
 
     private struct HttpResponseData {

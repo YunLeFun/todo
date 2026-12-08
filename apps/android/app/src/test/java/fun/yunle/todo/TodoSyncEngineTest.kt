@@ -8,6 +8,7 @@ import `fun`.yunle.todo.data.model.SyncPageResponse
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoRecord
 import `fun`.yunle.todo.data.model.TodoRecordKind
+import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.SubjectMismatchException
 import `fun`.yunle.todo.data.sync.SyncRunFailure
@@ -518,5 +519,82 @@ class TodoSyncEngineTest {
         assertEquals(1, caught.notices.size)
         assertEquals(SyncNotice.Kind.CONFLICT, caught.notices.single().kind)
         assertEquals(listOf("task-2"), store.listMutations("uid-partial").map { it.id })
+    }
+
+    @Test
+    fun taskLimitExceededPreservesLocalDraftAllowsCompletionAndRetries() = runTest {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val existingId = "existing-cap-task"
+        val newTaskId = "new-cap-task"
+        store.putRecords(
+            "uid-cap",
+            listOf(
+                TodoRecord(
+                    id = existingId,
+                    kind = TodoRecordKind.TASK,
+                    version = 1,
+                    valueJson = TodoJson.buildNewTaskJson("已有任务"),
+                    updatedAt = "2026-12-01T07:00:00Z",
+                ),
+            ),
+        )
+
+        var usedSlots = 1
+        val maxSlots = 1
+        val attemptedIds = mutableListOf<String>()
+
+        val fakeApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?): SyncPageResponse =
+                SyncPageResponse(emptyList(), "0", false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?): MutationSuccessResponse {
+                attemptedIds.add(mutation.id)
+                if (mutation.version == 0 && mutation.valueJson != null) {
+                    if (usedSlots >= maxSlots) {
+                        throw TodoApiException(402, "task_limit_exceeded", "普通用户待办条数已达 1000 条上限（含已完成）")
+                    }
+                    usedSlots += 1
+                    return MutationSuccessResponse(
+                        TodoRecord(id = mutation.id, kind = mutation.kind, version = 1, valueJson = mutation.valueJson, updatedAt = "2026-12-01T10:00:00Z"),
+                    )
+                }
+                if (mutation.valueJson == null) usedSlots = maxOf(0, usedSlots - 1)
+                return MutationSuccessResponse(
+                    TodoRecord(
+                        id = mutation.id,
+                        kind = mutation.kind,
+                        version = mutation.version + 1,
+                        valueJson = mutation.valueJson,
+                        updatedAt = "2026-12-01T10:00:00Z",
+                        deletedAt = if (mutation.valueJson == null) "2026-12-01T10:00:00Z" else null,
+                    ),
+                )
+            }
+        }
+
+        val engine = TodoSyncEngine(store, fakeApi)
+        engine.enqueueMutation("uid-cap", newTaskId, TodoRecordKind.TASK, 0, TodoJson.buildNewTaskJson("超限草稿"), localOnly = false)
+        engine.enqueueMutation(
+            "uid-cap",
+            existingId,
+            TodoRecordKind.TASK,
+            1,
+            null,
+            localOnly = false,
+        )
+
+        val result = engine.syncPartition("uid-cap")
+        assertEquals(listOf(newTaskId, existingId, newTaskId), attemptedIds)
+        assertEquals(2, result.flushedCount)
+        assertTrue(store.listMutations("uid-cap").isEmpty())
+        assertEquals(1, store.getRecord("uid-cap", newTaskId)?.version)
+
+        usedSlots = 1
+        val thirdId = "third-cap-task"
+        engine.enqueueMutation("uid-cap", thirdId, TodoRecordKind.TASK, 0, TodoJson.buildNewTaskJson("保留草稿"), localOnly = false)
+        val blockedResult = engine.syncPartition("uid-cap")
+        assertTrue(blockedResult.notices.any { it.kind == SyncNotice.Kind.ERROR })
+        assertEquals(listOf(thirdId), store.listMutations("uid-cap").map { it.id })
+        assertNotNull(store.getRecord("uid-cap", thirdId))
     }
 }

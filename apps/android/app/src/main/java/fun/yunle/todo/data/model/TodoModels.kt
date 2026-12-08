@@ -267,3 +267,40 @@ data class TodoTaskItem(
     val value: TodoTaskValue,
     val updatedAt: String,
 )
+
+data class TodoAttachmentQuota(
+    val quotaBytes: Long,
+    val usedBytes: Long,
+    val todoUsedBytes: Long,
+    val externalUsedBytes: Long,
+    val reservedBytes: Long,
+    val availableBytes: Long,
+    val isOverQuota: Boolean,
+)
+
+data class TodoEntitlementsAttachments(
+    val enabled: Boolean,
+    val maxUploadBytes: Long,
+    val maxPerTask: Int,
+    val quotaUnavailable: Boolean,
+    val quota: TodoAttachmentQuota?,
+)
+
+data class TodoEntitlementsLimits(
+    val maxTasks: Int?,
+)
+
+data class TodoEntitlementsUsage(
+    val activeTasks: Int,
+    val totalLiveTasks: Int,
+    val totalLiveLists: Int,
+)
+
+data class TodoEntitlementsSnapshot(
+    val tier: String,
+    val membershipActive: Boolean,
+    val membershipStatus: String,
+    val limits: TodoEntitlementsLimits,
+    val usage: TodoEntitlementsUsage,
+    val attachments: TodoEntitlementsAttachments,
+)

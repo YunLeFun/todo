@@ -6,6 +6,7 @@ struct TaskRowView: View {
     let showListChip: Bool
     let showMyDayBadge: Bool
     let isLingeringCompleted: Bool
+    let deferredError: String?
     let celebrationTrigger: Int
     let onToggleComplete: () -> Void
     let onToggleImportant: () -> Void
@@ -19,6 +20,7 @@ struct TaskRowView: View {
         showListChip: Bool,
         showMyDayBadge: Bool = true,
         isLingeringCompleted: Bool = false,
+        deferredError: String? = nil,
         celebrationTrigger: Int = 0,
         onToggleComplete: @escaping () -> Void,
         onToggleImportant: @escaping () -> Void,
@@ -29,6 +31,7 @@ struct TaskRowView: View {
         self.showListChip = showListChip
         self.showMyDayBadge = showMyDayBadge
         self.isLingeringCompleted = isLingeringCompleted
+        self.deferredError = deferredError
         self.celebrationTrigger = celebrationTrigger
         self.onToggleComplete = onToggleComplete
         self.onToggleImportant = onToggleImportant
@@ -70,6 +73,7 @@ struct TaskRowView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .animation(.easeInOut(duration: 0.22), value: isVisuallyCompleted)
 
+                    let hasDeferredError = !(deferredError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
                     let hasMeta = dueDisplay != nil
                         || reminderDisplay != nil
                         || recurrenceLabel != nil
@@ -78,6 +82,7 @@ struct TaskRowView: View {
                         || checklistTotal > 0
                         || hasNote
                         || linkCount > 0
+                        || hasDeferredError
                     if hasMeta {
                         FlowMetaRow(
                             dueDisplay: dueDisplay,
@@ -89,7 +94,8 @@ struct TaskRowView: View {
                             checklistDone: checklistDone,
                             checklistTotal: checklistTotal,
                             hasNote: hasNote,
-                            linkCount: linkCount
+                            linkCount: linkCount,
+                            isDeferredDraft: hasDeferredError
                         )
                     }
                 }
@@ -190,6 +196,7 @@ private struct FlowMetaRow: View {
     let checklistTotal: Int
     let hasNote: Bool
     let linkCount: Int
+    let isDeferredDraft: Bool
 
     var body: some View {
         FlowLayout(spacing: 8, lineSpacing: 4) {
@@ -225,6 +232,10 @@ private struct FlowMetaRow: View {
 
             if linkCount > 0 {
                 metaTag("\(linkCount)", systemImage: "link", tint: .secondary)
+            }
+
+            if isDeferredDraft {
+                metaTag("仅本地暂存", systemImage: "icloud.slash", tint: TodoColors.importantAmber)
             }
         }
     }

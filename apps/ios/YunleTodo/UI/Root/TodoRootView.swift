@@ -162,6 +162,8 @@ struct TodoRootView: View {
                 snapshot: snapshot,
                 syncState: syncState,
                 guestMigratableCount: repo.localGuestMigratableCount(),
+                entitlements: container.entitlements,
+                isLoadingEntitlements: container.isLoadingEntitlements,
                 onStartLogin: { switchAccount in
                     await container.startLogin(switchAccount: switchAccount)
                 },
@@ -170,6 +172,9 @@ struct TodoRootView: View {
                 },
                 onRefreshProfileIfNeeded: { force in
                     await container.refreshProfileIfNeeded(force: force)
+                },
+                onRefreshEntitlements: { force in
+                    await container.refreshEntitlements(force: force)
                 },
                 onSyncNow: {
                     await container.syncNow()

@@ -65,6 +65,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -125,6 +126,7 @@ import `fun`.yunle.todo.data.BackupImportOutcome
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.model.TodoListItem
@@ -183,6 +185,8 @@ fun TodoHomeScreen(
     val snapshot by repository.snapshot.collectAsState()
     val syncState by repository.syncState.collectAsState()
     val authSnapshot by authManager.snapshot.collectAsState()
+    val entitlements by repository.entitlements.collectAsState()
+    val isLoadingEntitlements by repository.isLoadingEntitlements.collectAsState()
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -420,6 +424,7 @@ fun TodoHomeScreen(
                         syncState = syncState,
                         activeUid = snapshot.activeUid,
                         pendingMutationCount = snapshot.pendingMutationCount,
+                        deferredTaskErrors = snapshot.deferredTaskErrors,
                         isSidebarMode = true,
                         onSelectFilter = ::selectFilter,
                         onCreateList = { showCreateListDialog = true },
@@ -458,6 +463,7 @@ fun TodoHomeScreen(
                         activeTasks = activeTasks,
                         completedTasks = completedTasks,
                         plannedSections = plannedSections,
+                        deferredTaskErrors = snapshot.deferredTaskErrors,
                         listTitleForTask = { task -> snapshot.listTitleById(task.value.listId) },
                         onNavigateBack = ::navigateBackToOverview,
                         onToggleSearch = {
@@ -522,6 +528,7 @@ fun TodoHomeScreen(
                         syncState = syncState,
                         activeUid = snapshot.activeUid,
                         pendingMutationCount = snapshot.pendingMutationCount,
+                        deferredTaskErrors = snapshot.deferredTaskErrors,
                         isSidebarMode = false,
                         onSelectFilter = ::selectFilter,
                         onCreateList = { showCreateListDialog = true },
@@ -554,6 +561,7 @@ fun TodoHomeScreen(
                         activeTasks = activeTasks,
                         completedTasks = completedTasks,
                         plannedSections = plannedSections,
+                        deferredTaskErrors = snapshot.deferredTaskErrors,
                         listTitleForTask = { task -> snapshot.listTitleById(task.value.listId) },
                         onNavigateBack = ::navigateBackToOverview,
                         onToggleSearch = {
@@ -701,12 +709,17 @@ fun TodoHomeScreen(
                 taskCount = snapshot.tasks.size,
                 lastSyncedAt = snapshot.lastSyncedAt,
                 localGuestTaskCount = guestCount,
+                entitlements = entitlements,
+                isLoadingEntitlements = isLoadingEntitlements,
                 onDismiss = { showSyncSheet = false },
                 onLogin = { switchAccount ->
                     authManager.clearError()
                     onStartLogin(switchAccount)
                 },
                 onSyncNow = onSyncNow,
+                onRefreshEntitlements = { force ->
+                    scope.launch { repository.refreshEntitlements(force = force) }
+                },
                 onMigrateLocal = {
                     repository.migrateLocalTasksToActiveAccount()
                 },
@@ -742,6 +755,7 @@ private fun TaskListPane(
     activeTasks: List<TodoTaskItem>,
     completedTasks: List<TodoTaskItem>,
     plannedSections: List<Pair<PlannedHorizon, List<TodoTaskItem>>>,
+    deferredTaskErrors: Map<String, String> = emptyMap(),
     listTitleForTask: (TodoTaskItem) -> String?,
     onNavigateBack: () -> Unit,
     onToggleSearch: () -> Unit,
@@ -1036,6 +1050,7 @@ private fun TaskListPane(
                                     task = task,
                                     listTitle = listTitleForTask(task),
                                     today = today,
+                                    deferredError = deferredTaskErrors[task.id],
                                     onToggleComplete = { onToggleComplete(task) },
                                     onToggleImportant = { onToggleImportant(task) },
                                     onClick = { onClickTask(task.id) },
@@ -1056,6 +1071,7 @@ private fun TaskListPane(
                                     listTitleForTask(task)
                                 },
                                 today = today,
+                                deferredError = deferredTaskErrors[task.id],
                                 onToggleComplete = { onToggleComplete(task) },
                                 onToggleImportant = { onToggleImportant(task) },
                                 onClick = { onClickTask(task.id) },
@@ -1101,6 +1117,7 @@ private fun TaskListPane(
                                         listTitleForTask(task)
                                     },
                                     today = today,
+                                    deferredError = deferredTaskErrors[task.id],
                                     onToggleComplete = { onToggleComplete(task) },
                                     onToggleImportant = { onToggleImportant(task) },
                                     onClick = { onClickTask(task.id) },
@@ -1169,6 +1186,7 @@ internal fun TaskRowCard(
     canMoveDown: Boolean = false,
     onMoveUp: () -> Unit = {},
     onMoveDown: () -> Unit = {},
+    deferredError: String? = null,
 ) {
     val completed = task.value.isCompleted
     val dueDisplay = remember(task.value.dueDateKey, today) {
@@ -1249,7 +1267,8 @@ internal fun TaskRowCard(
                     !listTitle.isNullOrBlank() ||
                     hasNote ||
                     checklistTotal > 0 ||
-                    safeLinkCount > 0
+                    safeLinkCount > 0 ||
+                    !deferredError.isNullOrBlank()
                 ) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1353,6 +1372,20 @@ internal fun TaskRowCard(
                                     text = "$safeLinkCount",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                )
+                            }
+                        }
+                        if (!deferredError.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(4.dp),
+                                color = ImportantAmber.copy(alpha = 0.16f),
+                            ) {
+                                Text(
+                                    text = "仅本地暂存",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ImportantAmber,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                 )
                             }
                         }
@@ -1890,9 +1923,12 @@ private fun SyncInfoSheet(
     taskCount: Int,
     lastSyncedAt: Long?,
     localGuestTaskCount: Int,
+    entitlements: TodoEntitlementsSnapshot?,
+    isLoadingEntitlements: Boolean,
     onDismiss: () -> Unit,
     onLogin: (switchAccount: Boolean) -> Unit,
     onSyncNow: () -> Unit,
+    onRefreshEntitlements: (force: Boolean) -> Unit,
     onMigrateLocal: () -> Unit,
     onExportBackupJson: (expectedUid: String, expectedSessionId: String?) -> String,
     onImportBackupJson: (rawJson: String, expectedUid: String, expectedSessionId: String?) -> BackupImportOutcome,
@@ -1901,6 +1937,11 @@ private fun SyncInfoSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
+    LaunchedEffect(authSnapshot.status, activeUid) {
+        if (authSnapshot.status == AuthStatus.AUTHENTICATED && entitlements == null) {
+            onRefreshEntitlements(false)
+        }
+    }
     var backupFeedback by remember { mutableStateOf<String?>(null) }
     var pendingExportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var pendingImportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
@@ -2160,6 +2201,144 @@ private fun SyncInfoSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+
+                            if (entitlements != null) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f),
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    val badgeLabel = when (entitlements.tier) {
+                                        "member" -> "云乐坊会员"
+                                        "self_hosted" -> "自托管部署"
+                                        else -> if (entitlements.membershipStatus == "unavailable") {
+                                            "普通版（权益校验不可用）"
+                                        } else {
+                                            "免费基础版"
+                                        }
+                                    }
+                                    val badgeColor = when (entitlements.tier) {
+                                        "member" -> ImportantAmber
+                                        "self_hosted" -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        else -> if (entitlements.membershipStatus == "unavailable") {
+                                            ImportantAmber
+                                        } else {
+                                            MaterialTheme.colorScheme.primary
+                                        }
+                                    }
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = badgeColor.copy(alpha = 0.14f),
+                                    ) {
+                                        Text(
+                                            text = badgeLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = badgeColor,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { onRefreshEntitlements(true) },
+                                        enabled = !isLoadingEntitlements,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                    ) {
+                                        Text(
+                                            text = if (isLoadingEntitlements) "刷新中…" else "刷新配额",
+                                            style = MaterialTheme.typography.labelSmall,
+                                        )
+                                    }
+                                }
+
+                                if (entitlements.attachments.enabled) {
+                                    if (entitlements.attachments.quotaUnavailable || entitlements.attachments.quota == null) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "共享云盘",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Text(
+                                                text = "云盘配额暂不可用",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = ImportantAmber,
+                                            )
+                                        }
+                                    } else {
+                                        val quota = entitlements.attachments.quota
+                                        val occupied = (quota.usedBytes + quota.reservedBytes).coerceAtLeast(0L)
+                                        val progress = if (quota.quotaBytes > 0L) {
+                                            (occupied.toFloat() / quota.quotaBytes.toFloat()).coerceIn(0f, 1f)
+                                        } else {
+                                            1f
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                        ) {
+                                            Text(
+                                                text = "共享云盘",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            Text(
+                                                text = "${formatAndroidStorageBytes(occupied)} / ${formatAndroidStorageBytes(quota.quotaBytes)}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (quota.isOverQuota) {
+                                                    MaterialTheme.colorScheme.error
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                            )
+                                        }
+                                        LinearProgressIndicator(
+                                            progress = { progress },
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(4.dp)
+                                                .clip(RoundedCornerShape(999.dp)),
+                                            color = if (quota.isOverQuota) {
+                                                MaterialTheme.colorScheme.error
+                                            } else {
+                                                MaterialTheme.colorScheme.primary
+                                            },
+                                        )
+                                    }
+                                }
+
+                                val maxTasks = entitlements.limits.maxTasks
+                                if (maxTasks != null) {
+                                    val liveCount = entitlements.usage.totalLiveTasks
+                                    val nearLimit = liveCount >= (maxTasks * 4) / 5
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Text(
+                                            text = "待办条数",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Text(
+                                            text = "$liveCount / $maxTasks",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = if (nearLimit) ImportantAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                            } else if (isLoadingEntitlements) {
+                                Text(
+                                    text = "正在同步账号权益与云盘配额…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
                         }
                     }
 
@@ -2793,3 +2972,16 @@ private fun fetchAndDecodeAvatar(rawUrl: String): ImageBitmap? = runCatching {
     }
     null
 }.getOrNull()
+
+private fun formatAndroidStorageBytes(bytes: Long): String {
+    val clamped = bytes.coerceAtLeast(0L)
+    if (clamped < 1024L) return "$clamped B"
+    val kb = clamped.toDouble() / 1024.0
+    if (kb < 1024.0) return String.format(java.util.Locale.US, "%.0f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) {
+        return String.format(java.util.Locale.US, if (mb >= 100.0) "%.0f MB" else "%.1f MB", mb)
+    }
+    val gb = mb / 1024.0
+    return String.format(java.util.Locale.US, "%.1f GB", gb)
+}

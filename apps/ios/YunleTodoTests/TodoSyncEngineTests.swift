@@ -547,6 +547,114 @@ nonisolated final class TodoSyncEngineTests: XCTestCase {
         XCTAssertEqual(resolvedParent.version, 2)
         XCTAssertEqual(TodoJson.parseTaskValue(try XCTUnwrap(resolvedParent.valueJson))?.isCompleted, false)
     }
+
+    func testTaskLimitExceededPreservesLocalDraftAllowsCompletionAndRetries() async throws {
+        let (store, url) = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let existingId = "existing-cap-task"
+        let newTaskId = "new-cap-task"
+        try store.putRecords(uid: "u-cap", records: [
+            TodoRecord(
+                id: existingId,
+                kind: .task,
+                version: 1,
+                valueJson: TodoJson.buildNewTaskJson(title: "已有任务"),
+                updatedAt: "2026-12-01T07:00:00Z",
+                deletedAt: nil
+            ),
+        ])
+
+        let capState = CapMockState(maxSlots: 1, usedSlots: 1)
+        let engine = TodoSyncEngine(
+            localStore: store,
+            apiClient: MockTodoApiClient(
+                onSync: { _, _, _, _ in
+                    SyncPageResponse(records: [], cursor: "0", hasMore: false)
+                },
+                onApply: { mut, _, _ in
+                    try await capState.handle(mut)
+                }
+            )
+        )
+
+        _ = try engine.enqueueMutation(
+            uid: "u-cap",
+            id: newTaskId,
+            kind: .task,
+            expectedVersion: 0,
+            valueJson: TodoJson.buildNewTaskJson(title: "超限本地草稿"),
+            localOnly: false
+        )
+        _ = try engine.enqueueMutation(
+            uid: "u-cap",
+            id: existingId,
+            kind: .task,
+            expectedVersion: 1,
+            valueJson: nil,
+            localOnly: false
+        )
+
+        let result = try await engine.syncPartition(uid: "u-cap")
+        XCTAssertEqual(result.flushedCount, 2)
+        XCTAssertEqual(try store.tryListMutations(uid: "u-cap").count, 0)
+        XCTAssertEqual(store.getRecord(uid: "u-cap", id: newTaskId)?.version, 1)
+
+        // When slot remains full, draft and pending mutation are preserved locally.
+        await capState.setUsedSlots(1)
+        let thirdId = "third-cap-task"
+        _ = try engine.enqueueMutation(
+            uid: "u-cap",
+            id: thirdId,
+            kind: .task,
+            expectedVersion: 0,
+            valueJson: TodoJson.buildNewTaskJson(title: "保留草稿"),
+            localOnly: false
+        )
+        let blockedResult = try await engine.syncPartition(uid: "u-cap")
+        XCTAssertTrue(blockedResult.notices.contains(where: { $0.kind == .error }))
+        XCTAssertEqual(try store.tryListMutations(uid: "u-cap").count, 1)
+        XCTAssertNotNil(store.getRecord(uid: "u-cap", id: thirdId))
+    }
+}
+
+private actor CapMockState {
+    private let maxSlots: Int
+    private var usedSlots: Int
+
+    init(maxSlots: Int, usedSlots: Int) {
+        self.maxSlots = maxSlots
+        self.usedSlots = usedSlots
+    }
+
+    func setUsedSlots(_ value: Int) {
+        usedSlots = value
+    }
+
+    func handle(_ mut: QueuedMutation) throws -> MutationSuccessResponse {
+        if mut.version == 0, mut.valueJson != nil {
+            if usedSlots >= maxSlots {
+                throw TodoApiError(status: 402, code: "task_limit_exceeded", message: "普通用户待办条数已达 1000 条上限（含已完成）")
+            }
+            usedSlots += 1
+            return MutationSuccessResponse(
+                record: TodoRecord(id: mut.id, kind: mut.kind, version: 1, valueJson: mut.valueJson, updatedAt: "2026-12-01T10:00:00Z")
+            )
+        }
+        if mut.valueJson == nil {
+            usedSlots = max(0, usedSlots - 1)
+        }
+        return MutationSuccessResponse(
+            record: TodoRecord(
+                id: mut.id,
+                kind: mut.kind,
+                version: mut.version + 1,
+                valueJson: mut.valueJson,
+                updatedAt: "2026-12-01T10:00:00Z",
+                deletedAt: mut.valueJson == nil ? "2026-12-01T10:00:00Z" : nil
+            )
+        )
+    }
 }
 
 private actor VersionTracker {

@@ -4,6 +4,11 @@ import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.QueuedMutation
 import `fun`.yunle.todo.data.model.SyncPageResponse
+import `fun`.yunle.todo.data.model.TodoAttachmentQuota
+import `fun`.yunle.todo.data.model.TodoEntitlementsAttachments
+import `fun`.yunle.todo.data.model.TodoEntitlementsLimits
+import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
+import `fun`.yunle.todo.data.model.TodoEntitlementsUsage
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoRecord
 import kotlinx.coroutines.Dispatchers
@@ -39,6 +44,14 @@ interface TodoApiClient {
         expectedUid: String? = mutation.uid,
         expectedSessionId: String? = null,
     ): MutationSuccessResponse
+
+    suspend fun getEntitlements(
+        refresh: Boolean = false,
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+    ): TodoEntitlementsSnapshot {
+        throw UnsupportedOperationException("getEntitlements not implemented")
+    }
 }
 
 class HttpTodoApiClient(
@@ -102,6 +115,60 @@ class HttpTodoApiClient(
 
         val obj = JSONObject(response.body)
         MutationSuccessResponse(record = TodoJson.parseRecord(obj.getJSONObject("record")))
+    }
+
+    override suspend fun getEntitlements(
+        refresh: Boolean,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): TodoEntitlementsSnapshot = withContext(Dispatchers.IO) {
+        val path = if (refresh) "/v1/todos/entitlements?refresh=1" else "/v1/todos/entitlements"
+        val response = requestWithAuth(path, "GET", null, expectedUid, expectedSessionId)
+        if (response.status !in 200..299) {
+            throw parseApiError(response.status, response.body)
+        }
+
+        val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedUid != null && subject != expectedUid) {
+            throw SubjectMismatchException(expectedUid, subject)
+        }
+
+        val obj = JSONObject(response.body)
+        val limitsObj = obj.getJSONObject("limits")
+        val usageObj = obj.getJSONObject("usage")
+        val attObj = obj.getJSONObject("attachments")
+        val quotaObj = if (attObj.isNull("quota")) null else attObj.optJSONObject("quota")
+
+        TodoEntitlementsSnapshot(
+            tier = obj.getString("tier"),
+            membershipActive = obj.optBoolean("membershipActive", false),
+            membershipStatus = obj.getString("membershipStatus"),
+            limits = TodoEntitlementsLimits(
+                maxTasks = if (limitsObj.isNull("maxTasks")) null else limitsObj.optInt("maxTasks"),
+            ),
+            usage = TodoEntitlementsUsage(
+                activeTasks = usageObj.optInt("activeTasks", 0),
+                totalLiveTasks = usageObj.optInt("totalLiveTasks", 0),
+                totalLiveLists = usageObj.optInt("totalLiveLists", 0),
+            ),
+            attachments = TodoEntitlementsAttachments(
+                enabled = attObj.optBoolean("enabled", false),
+                maxUploadBytes = attObj.optLong("maxUploadBytes", 0L),
+                maxPerTask = attObj.optInt("maxPerTask", 0),
+                quotaUnavailable = attObj.optBoolean("quotaUnavailable", false),
+                quota = quotaObj?.let { q ->
+                    TodoAttachmentQuota(
+                        quotaBytes = q.optLong("quotaBytes", 0L),
+                        usedBytes = q.optLong("usedBytes", 0L),
+                        todoUsedBytes = q.optLong("todoUsedBytes", 0L),
+                        externalUsedBytes = q.optLong("externalUsedBytes", 0L),
+                        reservedBytes = q.optLong("reservedBytes", 0L),
+                        availableBytes = q.optLong("availableBytes", 0L),
+                        isOverQuota = q.optBoolean("isOverQuota", false),
+                    )
+                },
+            ),
+        )
     }
 
     private suspend fun requestWithAuth(

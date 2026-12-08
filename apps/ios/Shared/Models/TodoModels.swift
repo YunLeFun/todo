@@ -388,3 +388,40 @@ nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
         }
     }
 }
+
+nonisolated struct TodoAttachmentQuota: Equatable, Sendable {
+    var quotaBytes: Int64
+    var usedBytes: Int64
+    var todoUsedBytes: Int64
+    var externalUsedBytes: Int64
+    var reservedBytes: Int64
+    var availableBytes: Int64
+    var isOverQuota: Bool
+}
+
+nonisolated struct TodoEntitlementsAttachments: Equatable, Sendable {
+    var enabled: Bool
+    var maxUploadBytes: Int64
+    var maxPerTask: Int
+    var quotaUnavailable: Bool
+    var quota: TodoAttachmentQuota?
+}
+
+nonisolated struct TodoEntitlementsLimits: Equatable, Sendable {
+    var maxTasks: Int?
+}
+
+nonisolated struct TodoEntitlementsUsage: Equatable, Sendable {
+    var activeTasks: Int
+    var totalLiveTasks: Int
+    var totalLiveLists: Int
+}
+
+nonisolated struct TodoEntitlementsSnapshot: Equatable, Sendable {
+    var tier: String // "self_hosted" | "member" | "free"
+    var membershipActive: Bool
+    var membershipStatus: String // "not_applicable" | "active" | "inactive" | "unavailable"
+    var limits: TodoEntitlementsLimits
+    var usage: TodoEntitlementsUsage
+    var attachments: TodoEntitlementsAttachments
+}

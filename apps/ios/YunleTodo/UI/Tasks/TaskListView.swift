@@ -332,6 +332,7 @@ struct TaskListView: View {
             showListChip: showListChip,
             showMyDayBadge: showMyDayBadge,
             isLingeringCompleted: isLingering,
+            deferredError: snapshot.deferredTaskErrors[task.id],
             celebrationTrigger: externalCelebrationTriggers[task.id, default: 0],
             onToggleComplete: {
                 handleToggleComplete(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)

@@ -17,6 +17,7 @@ final class TodoAppContainer {
 
     private(set) var localStore: SqliteTodoLocalStore?
     private(set) var authManager: TodoAuthManager
+    private(set) var apiClient: URLSessionTodoApiClient?
     private(set) var syncEngine: TodoSyncEngine?
     let notificationScheduler = TodoNotificationScheduler()
     private(set) var repository: TodoRepository
@@ -24,6 +25,8 @@ final class TodoAppContainer {
 
     private(set) var storageUnavailableError: String?
     private(set) var authSnapshot: AuthSnapshot
+    private(set) var entitlements: TodoEntitlementsSnapshot?
+    private(set) var isLoadingEntitlements: Bool = false
     var pendingDeepLinkTaskId: String?
     var isQuickAddPresented: Bool = false
     var isAccountSheetPresented: Bool = false
@@ -50,6 +53,7 @@ final class TodoAppContainer {
 
         let initResult = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
         self.localStore = initResult.store
+        self.apiClient = initResult.apiClient
         self.syncEngine = initResult.engine
         self.storageUnavailableError = initResult.error
 
@@ -166,6 +170,7 @@ final class TodoAppContainer {
         let isXCTest = TodoConfig.isRunningUnderXCTest
         let reopened = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
         self.localStore = reopened.store
+        self.apiClient = reopened.apiClient
         self.syncEngine = reopened.engine
         self.storageUnavailableError = reopened.error
         guard let store = reopened.store, let engine = reopened.engine else { return }
@@ -198,7 +203,7 @@ final class TodoAppContainer {
     private static func openDurableStore(
         authManager: TodoAuthManager,
         isXCTest: Bool = TodoConfig.isRunningUnderXCTest
-    ) -> (store: SqliteTodoLocalStore?, engine: TodoSyncEngine?, error: String?) {
+    ) -> (store: SqliteTodoLocalStore?, engine: TodoSyncEngine?, apiClient: URLSessionTodoApiClient?, error: String?) {
         do {
             let store: SqliteTodoLocalStore
             let apiClient: URLSessionTodoApiClient
@@ -218,10 +223,10 @@ final class TodoAppContainer {
                 })
             }
             let engine = TodoSyncEngine(localStore: store, apiClient: apiClient)
-            return (store, engine, nil)
+            return (store, engine, apiClient, nil)
         } catch {
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-            return (nil, nil, msg)
+            return (nil, nil, nil, msg)
         }
     }
 
@@ -235,6 +240,7 @@ final class TodoAppContainer {
         }
         lastAppliedAuthKey = nextKey
         notificationScheduler.invalidatePendingPasses()
+        entitlements = nil
 
         switch snapshot.status {
         case .authenticated:
@@ -326,6 +332,7 @@ final class TodoAppContainer {
             }
             guard !Task.isCancelled, let self else { return }
             _ = await self.repository.syncNow()
+            await self.refreshEntitlements(force: false)
         }
     }
 
@@ -338,6 +345,36 @@ final class TodoAppContainer {
             await authManager.refreshProfileIfNeeded(force: shouldForceProfile)
         }
         _ = await repository.syncNow()
+        await refreshEntitlements(force: true)
+    }
+
+    func refreshEntitlements(force: Bool = false) async {
+        guard storageUnavailableError == nil,
+              authSnapshot.status == .authenticated,
+              let uid = authSnapshot.uid, !uid.isEmpty,
+              let apiClient
+        else {
+            entitlements = nil
+            return
+        }
+        if !force && entitlements != nil {
+            return
+        }
+        let targetSessionId = authSnapshot.sessionId
+        isLoadingEntitlements = true
+        defer { isLoadingEntitlements = false }
+        do {
+            let fetched = try await apiClient.getEntitlements(
+                refresh: force,
+                expectedUid: uid,
+                expectedSessionId: targetSessionId
+            )
+            if authSnapshot.status == .authenticated && authSnapshot.uid == uid {
+                entitlements = fetched
+            }
+        } catch {
+            // Keep prior snapshot or nil if transient error occurs
+        }
     }
 
     func refreshProfileIfNeeded(force: Bool = false) async {

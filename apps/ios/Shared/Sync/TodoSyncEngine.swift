@@ -284,9 +284,21 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
         var notices: [SyncNotice] = []
         var flushedCount = 0
         var needsReconcile = false
+        var deferredRecordIds = Set<String>()
+        var freedTaskSlot = false
+        var emittedLimitNotice = false
 
-        while let mutation = try localStore.tryPeekFirstMutation(uid: uid) {
+        while true {
             try Task.checkCancellation()
+            let queue = try localStore.tryListMutations(uid: uid)
+            guard let mutation = queue.first(where: { !deferredRecordIds.contains($0.id) }) else {
+                if !deferredRecordIds.isEmpty, freedTaskSlot {
+                    deferredRecordIds.removeAll()
+                    freedTaskSlot = false
+                    continue
+                }
+                break
+            }
             do {
                 let response = try await apiClient.applyMutation(
                     mutation,
@@ -294,6 +306,9 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
                     expectedSessionId: expectedSessionId
                 )
                 try localStore.confirmMutation(uid: uid, mutationId: mutation.mutationId, serverRecord: response.record)
+                if mutation.kind == .task && mutation.valueJson == nil {
+                    freedTaskSlot = true
+                }
                 flushedCount += 1
             } catch let error as SessionSwitchedError {
                 throw wrapWithNoticesIfNeeded(error, notices: notices)
@@ -311,6 +326,27 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
                 if let apiError = error as? TodoApiError {
                     if apiError.status == 401 || apiError.status == 403 {
                         throw wrapWithNoticesIfNeeded(apiError, notices: notices)
+                    }
+
+                    if apiError.status == 402, apiError.code == "task_limit_exceeded" {
+                        let msg = apiError.message.isEmpty
+                            ? "普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。"
+                            : apiError.message
+                        var updated = mutation
+                        updated.lastError = msg
+                        try? localStore.putMutation(updated)
+                        deferredRecordIds.insert(mutation.id)
+                        if !emittedLimitNotice {
+                            emittedLimitNotice = true
+                            notices.append(
+                                SyncNotice(
+                                    id: UUID().uuidString.lowercased(),
+                                    kind: .error,
+                                    message: msg
+                                )
+                            )
+                        }
+                        continue
                     }
 
                     if apiError.status == 409 {

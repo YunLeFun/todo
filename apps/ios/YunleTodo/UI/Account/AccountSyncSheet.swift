@@ -6,9 +6,12 @@ struct AccountSyncSheet: View {
     let snapshot: TodoUiSnapshot
     let syncState: SyncUiState
     let guestMigratableCount: Int
+    let entitlements: TodoEntitlementsSnapshot?
+    let isLoadingEntitlements: Bool
     let onStartLogin: (_ switchAccount: Bool) async -> Void
     let onUpgradeProfileScope: () async -> Void
     let onRefreshProfileIfNeeded: (_ force: Bool) async -> Void
+    let onRefreshEntitlements: (_ force: Bool) async -> Void
     let onSyncNow: () async -> Void
     let onMigrateLocalData: () -> GuestMigrationOutcome
     let onExportBackupJson: () -> String
@@ -236,6 +239,9 @@ struct AccountSyncSheet: View {
                 if !hasFriendlyName || authSnapshot.profileScopeGranted == nil {
                     await onRefreshProfileIfNeeded(!hasFriendlyName && authSnapshot.profileScopeGranted != false)
                 }
+                if entitlements == nil {
+                    await onRefreshEntitlements(false)
+                }
             }
         }
         .presentationDragIndicator(.visible)
@@ -334,6 +340,19 @@ struct AccountSyncSheet: View {
                     .disabled(authSnapshot.busy)
                 }
 
+                if let entitlements {
+                    entitlementsSummaryView(entitlements)
+                } else if isLoadingEntitlements {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text("正在同步账号权益与云盘配额…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
+
             case .reauthRequired:
                 NavigationLink {
                     accountDetailDestination
@@ -426,6 +445,129 @@ struct AccountSyncSheet: View {
             return TodoColors.importantAmber
         }
         return .secondary
+    }
+
+    @ViewBuilder
+    private func entitlementsSummaryView(_ entitlements: TodoEntitlementsSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text(tierBadgeLabel(entitlements))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(tierBadgeForeground(entitlements))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(tierBadgeBackground(entitlements), in: Capsule())
+
+                Spacer()
+
+                Button {
+                    Task { await onRefreshEntitlements(true) }
+                } label: {
+                    if isLoadingEntitlements {
+                        ProgressView()
+                            .controlSize(.mini)
+                    } else {
+                        Label("刷新", systemImage: "arrow.clockwise")
+                            .font(.caption)
+                    }
+                }
+                .buttonStyle(.borderless)
+                .disabled(isLoadingEntitlements)
+            }
+
+            if entitlements.attachments.enabled {
+                if entitlements.attachments.quotaUnavailable || entitlements.attachments.quota == nil {
+                    HStack {
+                        Text("共享云盘")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("云盘配额暂不可用")
+                            .font(.caption)
+                            .foregroundStyle(TodoColors.importantAmber)
+                    }
+                } else if let quota = entitlements.attachments.quota {
+                    let occupied = max(Int64(0), quota.usedBytes + quota.reservedBytes)
+                    let progress = quota.quotaBytes > 0 ? min(1.0, Double(occupied) / Double(quota.quotaBytes)) : 1.0
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("共享云盘")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(Self.formatBytes(occupied)) / \(Self.formatBytes(quota.quotaBytes))")
+                                .font(.caption)
+                                .monospacedDigit()
+                                .foregroundStyle(quota.isOverQuota ? TodoColors.overdueRed : .primary)
+                        }
+                        ProgressView(value: progress, total: 1.0)
+                            .tint(quota.isOverQuota ? TodoColors.overdueRed : TodoColors.accent)
+                    }
+                }
+            }
+
+            if let maxTasks = entitlements.limits.maxTasks {
+                let count = entitlements.usage.totalLiveTasks
+                let nearLimit = count >= Int(Double(maxTasks) * 0.8)
+                HStack {
+                    Text("待办条数")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text("\(count) / \(maxTasks)")
+                        .font(.caption)
+                        .monospacedDigit()
+                        .foregroundStyle(nearLimit ? TodoColors.importantAmber : .secondary)
+                }
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func tierBadgeLabel(_ entitlements: TodoEntitlementsSnapshot) -> String {
+        switch entitlements.tier {
+        case "member": return "云乐坊会员"
+        case "self_hosted": return "自托管部署"
+        default:
+            return entitlements.membershipStatus == "unavailable" ? "普通版（权益校验不可用）" : "免费基础版"
+        }
+    }
+
+    private func tierBadgeForeground(_ entitlements: TodoEntitlementsSnapshot) -> Color {
+        switch entitlements.tier {
+        case "member": return TodoColors.importantAmber
+        case "self_hosted": return .secondary
+        default:
+            return entitlements.membershipStatus == "unavailable" ? TodoColors.importantAmber : TodoColors.accent
+        }
+    }
+
+    private func tierBadgeBackground(_ entitlements: TodoEntitlementsSnapshot) -> Color {
+        switch entitlements.tier {
+        case "member": return TodoColors.importantAmber.opacity(0.14)
+        case "self_hosted": return Color(.secondarySystemFill)
+        default:
+            return entitlements.membershipStatus == "unavailable"
+                ? TodoColors.importantAmber.opacity(0.14)
+                : TodoColors.accent.opacity(0.14)
+        }
+    }
+
+    private static func formatBytes(_ bytes: Int64) -> String {
+        let clamped = max(Int64(0), bytes)
+        if clamped < 1024 {
+            return "\(clamped) B"
+        }
+        let kb = Double(clamped) / 1024.0
+        if kb < 1024 {
+            return String(format: "%.0f KB", kb)
+        }
+        let mb = kb / 1024.0
+        if mb < 1024 {
+            return String(format: mb >= 100 ? "%.0f MB" : "%.1f MB", mb)
+        }
+        let gb = mb / 1024.0
+        return String(format: "%.1f GB", gb)
     }
 
     private var appVersionText: String? {

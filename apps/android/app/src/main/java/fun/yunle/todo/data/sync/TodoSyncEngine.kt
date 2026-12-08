@@ -191,12 +191,22 @@ class TodoSyncEngine(
         val notices = mutableListOf<SyncNotice>()
         var flushedCount = 0
         var needsReconcile = false
+        val deferredRecordIds = mutableSetOf<String>()
+        var freedTaskSlot = false
+        var emittedLimitNotice = false
 
         while (true) {
             val queue = localStore.listMutations(uid)
-            if (queue.isEmpty()) break
+            val mutation = queue.firstOrNull { it.id !in deferredRecordIds }
+            if (mutation == null) {
+                if (deferredRecordIds.isNotEmpty() && freedTaskSlot) {
+                    deferredRecordIds.clear()
+                    freedTaskSlot = false
+                    continue
+                }
+                break
+            }
 
-            val mutation = queue.first()
             val response = try {
                 apiClient.applyMutation(mutation, uid, expectedSessionId)
             } catch (e: Exception) {
@@ -216,6 +226,25 @@ class TodoSyncEngine(
 
                 if (e is TodoApiException && (e.status == 401 || e.status == 403)) {
                     throw wrapWithNoticesIfNeeded(e, notices)
+                }
+
+                if (e is TodoApiException && e.status == 402 && e.code == "task_limit_exceeded") {
+                    val msg = e.message.ifBlank {
+                        "普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。"
+                    }
+                    localStore.putMutation(mutation.copy(lastError = msg))
+                    deferredRecordIds.add(mutation.id)
+                    if (!emittedLimitNotice) {
+                        emittedLimitNotice = true
+                        notices.add(
+                            SyncNotice(
+                                id = UUID.randomUUID().toString(),
+                                kind = SyncNotice.Kind.ERROR,
+                                message = msg,
+                            ),
+                        )
+                    }
+                    continue
                 }
 
                 if (e is TodoApiException && e.status == 409) {
@@ -290,6 +319,9 @@ class TodoSyncEngine(
             }
 
             localStore.confirmMutation(uid, mutation.mutationId, response.record)
+            if (mutation.kind == TodoRecordKind.TASK && mutation.valueJson == null) {
+                freedTaskSlot = true
+            }
             flushedCount += 1
         }
 

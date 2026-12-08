@@ -310,6 +310,7 @@ struct ListsOverviewView: View {
                         task: task,
                         listTitle: task.value.listId.flatMap { listTitlesById[$0] },
                         showListChip: true,
+                        deferredError: snapshot.deferredTaskErrors[task.id],
                         celebrationTrigger: searchCelebrationTriggers[task.id, default: 0],
                         onToggleComplete: { onToggleComplete(task) },
                         onToggleImportant: { onToggleImportant(task) },
