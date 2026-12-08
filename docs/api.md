@@ -105,16 +105,18 @@ pnpm docs:openapi
 | HTTP 状态 | `error` 常见取值 | 客户端处理建议 |
 |---|---|---|
 | `401` | `unauthorized`、`invalid_token` | 刷新访问令牌后重试一次；若仍失败则重新登录 |
+| `402` | `task_limit_exceeded`、`quota_exceeded`、`membership_required` | 保留本地草稿（如 `task_limit_exceeded` 可删旧任务释放名额，或提示用户升级会员） |
 | `403` | `forbidden`、`insufficient_scope`、`account_disabled` | 检查权限范围、准入白名单或账号状态；停止自动重发 |
 | `404` | `unknown_provider` | 指定的外部集成渠道未注册 |
 | `409` | `version_conflict`、`mutation_reused`、`list_not_found`、`list_not_empty` | `version_conflict` 附带服务端当前 `record`；合并后用新 `mutationId` 与最新版本提交 |
-| `400` / `413` | `invalid_*`、`missing_secret`、`payload_too_large` | 修正客户端载荷或集成配置字段格式，或拆分导入批次 |
+| `400` / `413` | `invalid_*`、`missing_secret`、`payload_too_large`、`attachment_too_large` | 修正客户端载荷或集成配置字段格式，或拆分导入批次 / 压缩图片 |
+| `429` | `rate_limited` | 遵守 `Retry-After` 等待冷却结束（如普通用户 Dot. 手动推送冷却） |
 | 网络中断 / `503` | `auth_unavailable`、`status_unavailable`、`service_unavailable`、`export_conflict`、`integration_storage_not_ready`、`integration_encryption_unconfigured` | 核心同步保留离线队列与原 `mutationId`，退避后原样重放（若带 `Retry-After` 优先遵守）；集成类 `503` 提示服务端完成表迁移或配置 `INTEGRATION_ENCRYPTION_KEY` |
 
 ---
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序在业务库执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`）。
-- **SQLite / D1 Schema**：[apps/server/migrations/0001_init.sql](../apps/server/migrations/0001_init.sql) 与 [apps/server/migrations/0002_integrations.sql](../apps/server/migrations/0002_integrations.sql)（Node 本地 SQLite 启动时自动按序应用）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。

@@ -55,7 +55,7 @@ export interface ValidatedMutationInput {
   preserveGroupWhenOmitted: boolean
 }
 
-export type TodoImportStatus = 'ready' | 'created' | 'existing' | 'conflict' | 'deleted' | 'missing_list'
+export type TodoImportStatus = 'ready' | 'created' | 'existing' | 'conflict' | 'deleted' | 'missing_list' | 'limit_exceeded'
 
 export interface TodoImportItemResult {
   id: string
@@ -79,6 +79,7 @@ export interface ValidatedImportRecord {
 export type MutationApplyResult
   = | { status: 'ok', record: TodoRecord }
     | { status: 'conflict', error: 'version_conflict' | 'mutation_reused' | 'list_not_found' | 'list_not_empty', record?: TodoRecord | null }
+    | { status: 'limit_exceeded', limit: number }
 
 export interface TodoExportSnapshot {
   format: 'yunlefun/todo-backup'

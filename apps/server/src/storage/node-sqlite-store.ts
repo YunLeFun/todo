@@ -9,6 +9,7 @@ import type {
   StoredAttachmentRecord,
   TodoAttachmentStore,
 } from '../attachments/types.js'
+import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type {
   AuthSessionRecord,
@@ -20,6 +21,7 @@ import type {
   StoredMicrosoftConnection,
   StoredMicrosoftOAuthState,
   StoredUser,
+  TodoMutationStoreOptions,
   TodoStore,
 } from '../todo/store.js'
 import type {
@@ -152,6 +154,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
       uid: string,
       mutation: ValidatedMutationInput,
       nowIso: string = new Date().toISOString(),
+      options?: TodoMutationStoreOptions,
     ): Promise<MutationApplyResult> {
       return runImmediate(db, () => {
         const existingMut = db.prepare(
@@ -216,6 +219,21 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           ).get(uid, mutation.id) as { busy?: number } | undefined
           if (hasLiveTasks?.busy)
             return { status: 'conflict', error: 'list_not_empty' }
+        }
+
+        const maxTasks = options?.maxTasks ?? null
+        if (
+          maxTasks !== null
+          && mutation.version === 0
+          && mutation.kind === 'task'
+          && mutation.value !== null
+        ) {
+          const liveRow = db.prepare(
+            `SELECT COUNT(*) AS cnt FROM todo_records
+             WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL`,
+          ).get(uid) as { cnt?: number } | undefined
+          if (Number(liveRow?.cnt ?? 0) >= maxTasks)
+            return { status: 'limit_exceeded', limit: maxTasks }
         }
 
         const effectiveValueJson = buildEffectiveValueJson(mutation, existingRow)
@@ -299,11 +317,30 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
       })
     },
 
+    async getUsageSummary(uid: string): Promise<TodoUsageSummary> {
+      return withSqliteGuard(() => {
+        const row = db.prepare(
+          `SELECT
+             COALESCE(SUM(CASE WHEN kind = 'task' AND COALESCE(json_extract(value_json, '$.status'), '') != 'completed' THEN 1 ELSE 0 END), 0) AS active_tasks,
+             COALESCE(SUM(CASE WHEN kind = 'task' THEN 1 ELSE 0 END), 0) AS total_live_tasks,
+             COALESCE(SUM(CASE WHEN kind = 'list' THEN 1 ELSE 0 END), 0) AS total_live_lists
+           FROM todo_records
+           WHERE uid = ? AND deleted_at IS NULL`,
+        ).get(uid) as { active_tasks?: number, total_live_tasks?: number, total_live_lists?: number } | undefined
+        return {
+          activeTasks: Number(row?.active_tasks ?? 0),
+          totalLiveTasks: Number(row?.total_live_tasks ?? 0),
+          totalLiveLists: Number(row?.total_live_lists ?? 0),
+        }
+      })
+    },
+
     async importBatch(
       uid: string,
       items: ValidatedImportRecord[],
       applyChanges: boolean,
       nowIso: string = new Date().toISOString(),
+      options?: TodoMutationStoreOptions,
     ): Promise<TodoImportResult> {
       const ordered = [...items].sort((a, b) => {
         if (a.kind === b.kind)
@@ -313,9 +350,20 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           : 1
       })
 
+      const maxTasks = options?.maxTasks ?? null
+
       const execute = (): TodoImportResult => {
         if (applyChanges) {
           db.prepare(`INSERT OR IGNORE INTO todo_user_seq (uid, last_seq) VALUES (?, 0)`).run(uid)
+        }
+
+        let liveTaskCount = 0
+        if (maxTasks !== null) {
+          const liveRow = db.prepare(
+            `SELECT COUNT(*) AS cnt FROM todo_records
+             WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL`,
+          ).get(uid) as { cnt?: number } | undefined
+          liveTaskCount = Number(liveRow?.cnt ?? 0)
         }
 
         const results: TodoImportItemResult[] = []
@@ -359,6 +407,13 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           ) {
             status = 'missing_list'
           }
+          else if (
+            maxTasks !== null
+            && item.kind === 'task'
+            && liveTaskCount >= maxTasks
+          ) {
+            status = 'limit_exceeded'
+          }
           else if (applyChanges) {
             const seqRow = db.prepare(
               `UPDATE todo_user_seq SET last_seq = last_seq + 1 WHERE uid = ? RETURNING last_seq`,
@@ -384,11 +439,15 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
                VALUES (?, ?, ?, ?, ?, ?, ?)`,
             ).run(uid, item.mutationId, item.id, item.kind, item.requestHash, JSON.stringify(finalRecord), nowIso)
 
+            if (item.kind === 'task')
+              liveTaskCount += 1
             status = 'created'
           }
           else {
             if (item.kind === 'list')
               readyBatchListIds.add(item.id)
+            if (item.kind === 'task')
+              liveTaskCount += 1
             status = 'ready'
           }
 

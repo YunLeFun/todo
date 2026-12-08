@@ -2,6 +2,10 @@ import {
   DEFAULT_ATTACHMENT_MEMBER_QUOTA_BYTES,
   DEFAULT_ATTACHMENT_USER_QUOTA_BYTES,
 } from './attachments/types.js'
+import {
+  DEFAULT_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS,
+  DEFAULT_FREE_MAX_TASKS,
+} from './entitlements/types.js'
 
 export type AuthMode = 'external' | 'self-hosted'
 
@@ -80,11 +84,18 @@ export interface ServerConfig {
   attachmentQuotaUrl: string
   attachmentQuotaSecret: string
   attachmentsEnabled: boolean
+
+  // Membership & entitlements policy
+  enforceMembership: boolean
+  freeMaxTasks: number
+  dotFreeManualPushCooldownSeconds: number
+  membershipUrl: string
 }
 
 const DEFAULT_PUBLIC_ORIGIN = 'http://localhost:8787'
 const OFFICIAL_EXTERNAL_ISSUER = 'https://auth.yunle.fun/api/auth'
 const OFFICIAL_TODO_RESOURCE = 'https://todo-api.yunle.fun'
+const OFFICIAL_MEMBERSHIP_URL = 'https://www.yunle.fun/pricing'
 export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
   'augma-todo-macos',
   'life-todo-ios',
@@ -143,6 +154,18 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
     return fallback
   const parsed = Number.parseInt(raw.trim(), 10)
   if (!Number.isFinite(parsed) || parsed <= 0)
+    return fallback
+  return parsed
+}
+
+function parseNonNegativeInt(raw: string | undefined, fallback: number): number {
+  if (!raw || !raw.trim())
+    return fallback
+  const trimmed = raw.trim()
+  if (!/^\d+$/.test(trimmed))
+    return fallback
+  const parsed = Number.parseInt(trimmed, 10)
+  if (!Number.isSafeInteger(parsed) || parsed < 0)
     return fallback
   return parsed
 }
@@ -287,6 +310,29 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     throw new Error('TODO_ATTACHMENT_QUOTA_URL and TODO_ATTACHMENT_QUOTA_SECRET must be configured together')
   const attachmentsEnabled = Boolean(attachmentCosBucket && attachmentCosSecretId && attachmentCosSecretKey)
 
+  const externalAccountStatusUrl = (env.EXTERNAL_ACCOUNT_STATUS_URL || env.AUTH_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim()
+  const externalAccountStatusSecret = (env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.AUTH_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim()
+  const hasMembershipSource = Boolean(externalAccountStatusUrl && externalAccountStatusSecret)
+    || Boolean(attachmentQuotaUrl && attachmentQuotaSecret)
+  const enforceMembership = parseBool(
+    env.TODO_ENFORCE_MEMBERSHIP,
+    authMode === 'external' && hasMembershipSource,
+  )
+  const freeMaxTasks = parseNonNegativeInt(
+    env.TODO_FREE_MAX_TASKS ?? env.TODO_FREE_MAX_ACTIVE_TASKS,
+    DEFAULT_FREE_MAX_TASKS,
+  )
+  const dotFreeManualPushCooldownSeconds = parseNonNegativeInt(
+    env.TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS,
+    DEFAULT_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS,
+  )
+  const rawMembershipUrl = env.TODO_MEMBERSHIP_URL ?? env.MEMBERSHIP_URL
+  const membershipUrl = rawMembershipUrl !== undefined
+    ? rawMembershipUrl.trim()
+    : (authMode === 'external' && externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
+        ? OFFICIAL_MEMBERSHIP_URL
+        : '')
+
   if (authMode === 'self-hosted') {
     if (databaseUrl)
       throw new Error('DATABASE_URL / TODO_SYNC_DATABASE_URL (PostgreSQL) currently requires AUTH_MODE=external; use SQLite or D1 for self-hosted auth mode')
@@ -352,13 +398,13 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     })(),
     externalRequireAzpMatch: parseBool(env.EXTERNAL_REQUIRE_AZP_MATCH, true),
     externalAllowUserinfoAud: parseBool(env.EXTERNAL_ALLOW_USERINFO_AUD, true),
-    externalAccountStatusUrl: (env.EXTERNAL_ACCOUNT_STATUS_URL || env.AUTH_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim(),
-    externalAccountStatusSecret: (env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.AUTH_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim(),
+    externalAccountStatusUrl,
+    externalAccountStatusSecret,
     externalRequireStatusCheck: parseBool(
       env.EXTERNAL_REQUIRE_STATUS_CHECK,
       externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
-      || Boolean((env.EXTERNAL_ACCOUNT_STATUS_URL || env.AUTH_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim())
-      || Boolean((env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.AUTH_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim()),
+      || Boolean(externalAccountStatusUrl)
+      || Boolean(externalAccountStatusSecret),
     ),
     allowedSubjects: parseCsvList(env.ALLOWED_SUBJECTS || env.TODO_SYNC_ALLOWED_UIDS),
     requireSubjectAllowlist: parseBool(env.REQUIRE_SUBJECT_ALLOWLIST, true),
@@ -394,5 +440,9 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     attachmentQuotaUrl,
     attachmentQuotaSecret,
     attachmentsEnabled,
+    enforceMembership,
+    freeMaxTasks,
+    dotFreeManualPushCooldownSeconds,
+    membershipUrl,
   }
 }

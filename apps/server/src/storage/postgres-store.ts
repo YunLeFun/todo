@@ -9,11 +9,13 @@ import type {
   StoredAttachmentRecord,
   TodoAttachmentStore,
 } from '../attachments/types.js'
+import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type {
   MicrosoftIntegrationStore,
   StoredMicrosoftConnection,
   StoredMicrosoftOAuthState,
+  TodoMutationStoreOptions,
   TodoStore,
 } from '../todo/store.js'
 import type {
@@ -88,6 +90,7 @@ const VALID_IMPORT_STATUSES = new Set([
   'conflict',
   'deleted',
   'missing_list',
+  'limit_exceeded',
 ])
 
 const MAX_INT64_CURSOR = 9_223_372_036_854_775_807n
@@ -201,7 +204,10 @@ export function createPostgresTodoStore(
     uid: string,
     operation: T,
     args: TodoOperations[T],
-    webListGroupMode?: 'remove' | 'preserve',
+    txOptions?: {
+      webListGroupMode?: 'remove' | 'preserve'
+      maxTasks?: number | null
+    },
   ): Promise<Record<string, unknown>> {
     if (!pool)
       throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
@@ -212,8 +218,13 @@ export function createPostgresTodoStore(
       try {
         await client.query('begin')
         await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [uid])
-        if (webListGroupMode)
-          await client.query('select set_config(\'yunlefun.web_list_group_mode\', $1, true)', [webListGroupMode])
+        if (txOptions?.webListGroupMode)
+          await client.query('select set_config(\'yunlefun.web_list_group_mode\', $1, true)', [txOptions.webListGroupMode])
+        if (txOptions?.maxTasks !== undefined && txOptions.maxTasks !== null) {
+          await client.query('select set_config(\'yunlefun.max_tasks\', $1, true)', [
+            String(txOptions.maxTasks),
+          ])
+        }
         const result = await client.query<{ result: unknown }>(OPERATION_SQL[operation], args)
         value = result.rows[0]?.result
         await client.query('commit')
@@ -262,7 +273,12 @@ export function createPostgresTodoStore(
       }
     },
 
-    async applyMutation(uid: string, mutation: ValidatedMutationInput): Promise<MutationApplyResult> {
+    async applyMutation(
+      uid: string,
+      mutation: ValidatedMutationInput,
+      _nowIso?: string,
+      options?: TodoMutationStoreOptions,
+    ): Promise<MutationApplyResult> {
       const result = await runForUser(
         uid,
         'todo_sync_apply',
@@ -275,8 +291,21 @@ export function createPostgresTodoStore(
             ? mutation.rawValue
             : mutation.value,
         ],
-        mutation.webListGroupMode,
+        {
+          webListGroupMode: mutation.webListGroupMode,
+          maxTasks: options?.maxTasks,
+        },
       )
+
+      if (result.error === 'task_limit_exceeded') {
+        const limit = typeof result.limit === 'number' && Number.isFinite(result.limit)
+          ? result.limit
+          : (options?.maxTasks ?? 1000)
+        return {
+          status: 'limit_exceeded',
+          limit,
+        }
+      }
 
       if (typeof result.error === 'string' && CONFLICT_ERRORS.has(result.error)) {
         return {
@@ -308,7 +337,13 @@ export function createPostgresTodoStore(
       return result.records
     },
 
-    async importBatch(uid: string, items: ValidatedImportRecord[], applyChanges: boolean): Promise<TodoImportResult> {
+    async importBatch(
+      uid: string,
+      items: ValidatedImportRecord[],
+      applyChanges: boolean,
+      _nowIso?: string,
+      options?: TodoMutationStoreOptions,
+    ): Promise<TodoImportResult> {
       const batchJson = JSON.stringify(
         items.map(({ id, mutationId, kind, value, rawValue }) => ({
           id,
@@ -317,7 +352,12 @@ export function createPostgresTodoStore(
           value: rawValue ?? value,
         })),
       )
-      const result = await runForUser(uid, 'todo_sync_import', [batchJson, applyChanges])
+      const result = await runForUser(
+        uid,
+        'todo_sync_import',
+        [batchJson, applyChanges],
+        { maxTasks: options?.maxTasks },
+      )
       if (!Array.isArray(result.items) || result.items.length !== items.length)
         throw new StoreUnavailableError('PostgreSQL 待办导入返回了异常结构')
 
@@ -342,6 +382,30 @@ export function createPostgresTodoStore(
       return {
         items: result.items as TodoImportResult['items'],
       }
+    },
+
+    async getUsageSummary(uid: string): Promise<TodoUsageSummary> {
+      return await runIntegrationTx(uid, async (client) => {
+        const res = await client.query<{
+          active_tasks: string
+          total_live_tasks: string
+          total_live_lists: string
+        }>(
+          `select
+             coalesce(sum(case when kind = 'task' and coalesce(value->>'status', '') <> 'completed' then 1 else 0 end), 0)::text as active_tasks,
+             coalesce(sum(case when kind = 'task' then 1 else 0 end), 0)::text as total_live_tasks,
+             coalesce(sum(case when kind = 'list' then 1 else 0 end), 0)::text as total_live_lists
+           from todo_sync.records
+           where owner_uid = $1 and deleted_at is null`,
+          [uid],
+        )
+        const row = res.rows[0]
+        return {
+          activeTasks: Number(row?.active_tasks ?? 0),
+          totalLiveTasks: Number(row?.total_live_tasks ?? 0),
+          totalLiveLists: Number(row?.total_live_lists ?? 0),
+        }
+      })
     },
 
     async checkOrBindIssuer(issuerKey: string, allowSwitch: boolean): Promise<boolean> {

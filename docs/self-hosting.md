@@ -173,7 +173,7 @@ pnpm ios:build
 
 线上生产拓扑位于广州主机的 `/etc/yunlefun/auth/compose.yaml`：
 - `issuer` 与 `resource`（即待办 API 容器）通过 `network_mode: service:issuer` 共享网络命名空间，使待办服务可通过本机回环调用内部账号状态接口 `AUTH_STATUS_URL=http://127.0.0.1:3001/internal/account-status`（配置来自 `sync.env`）。
-- Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 中的统一 `Host(\`todo-api.yunle.fun\`)` 路由（`priority: 130`，TLS `letsencrypt`）将所有请求（含 `/v1/todos/*` 的 `OPTIONS` 预检与 `at+jwt` Bearer 请求，以及 `/docs`、`/docs/`、`/openapi.json`、`/health`、`/healthz` 的匿名 `GET`）转发至 `http://yunlefun-auth-issuer-1:9000`（同一网络命名空间下的 `resource` 容器）；若使用旧版仅匹配 `PathPrefix(\`/v1/todos/\`)` 的 Compose Label 规则，需补充上述发现/文档路径规则或改用统一 Host 路由。
+- Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 中的统一 `Host(\`todo-api.yunle.fun\`)` 路由（`priority: 130`，TLS `letsencrypt`）将请求转发至 `http://yunlefun-auth:9000`（同网络命名空间下的 `resource` 容器）；若启用了内部存储聚合接口 `GET /internal/storage/usage`（供主站服务使用 `TODO_ATTACHMENT_QUOTA_SECRET` Bearer 鉴权调用），建议同步在 Traefik / 网关层拦截来自公网的 `/internal/*` 路径作为纵深防御。
 
 构建独立部署产物（生产镜像统一命名为 `yunlefun/todo:<tag>`，生成的 `Dockerfile` 会在构建阶段执行 `RUN node dist/entry-node.js --check` 以校验运行时依赖与启动链路，避免缺包镜像上线）：
 
@@ -191,7 +191,16 @@ pnpm server:artifact
 > 2. **初始化隔离私有 COS 桶**：运行 `COS_SECRET_ID=... COS_SECRET_KEY=... node scripts/configure-todo-cos.mjs --bucket yunlefun-todo-prod-1325586649 --region ap-guangzhou --cors-origin https://todo.yunle.fun`（自动创建私有读写桶、开启 `AES256` 加密、配置 Web 直传 CORS、以及 `staging/` 前缀 1 天自动清理生命周期）。
 > 3. **配置最小权限运行密钥与配额**：`TODO_COS_BUCKET`、`TODO_COS_REGION`、`TODO_COS_SECRET_ID`、`TODO_COS_SECRET_KEY`（建议 CAM 子账号仅授予目标桶 `todo/*` 与 `staging/*` 的 `GetObject` / `HeadObject` / `PutObject` / `DeleteObject` 权限，禁止运行时修改 ACL 或桶策略）；可选配置 `TODO_COS_PUBLIC_HOST`、`TODO_ATTACHMENT_USER_QUOTA_BYTES`（默认 `104857600` = 100 MiB）、`TODO_ATTACHMENT_MEMBER_QUOTA_BYTES`（默认 `1073741824` = 1 GiB），或成对配置外部账本 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET`。
 
-若部署全新的 PostgreSQL 数据库实例，请先预先创建应用角色 `todo_sync_api`（例如 `CREATE ROLE todo_sync_api LOGIN PASSWORD '...';`，因为首条迁移文件会向 `todo_sync_api` 授予 Schema 与函数执行权限），再按文件名顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/docs` 交互文档与 `/openapi.json`）。
+> **会员权益分级与普通用户 1,000 条防滥用上限**：
+> 1. **PostgreSQL 迁移（需以 schema owner `todo_sync_owner` 执行，勿用运行时的 `todo_sync_api` 角色）**：对已有 `yunlefun_todo` 生产库增量执行 `apps/server/migrations/postgres/20261208170000_todo_entitlements_limit.sql`（创建部分索引 `idx_todo_sync_records_live_tasks` 并升级 `todo_sync_apply` / `todo_sync_import` 函数）：
+>    ```bash
+>    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
+>    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
+>      pnpm server:migrate:pg -- --only 20261208170000_todo_entitlements_limit.sql
+>    ```
+> 2. **环境变量**：当配置了 `AUTH_STATUS_URL` + `AUTH_STATUS_SECRET` 或 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET` 时，`TODO_ENFORCE_MEMBERSHIP` 默认开启；默认限制与引导参数为 `TODO_FREE_MAX_TASKS=1000`、`TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS=60`、`TODO_MEMBERSHIP_URL=https://www.yunle.fun/pricing`。详见 [membership.md](./membership.md)。
+
+若部署全新的 PostgreSQL 数据库实例，请先预先创建应用角色 `todo_sync_api`（例如 `CREATE ROLE todo_sync_api LOGIN PASSWORD '...';`，因为首条迁移文件会向 `todo_sync_api` 授予 Schema 与函数执行权限），再按文件名顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)（或运行 `pnpm server:migrate:pg -- --track`）；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/docs` 交互文档与 `/openapi.json`）。
 
 切换验收清单：
 1. 首次启动前核对目标 `yunlefun_todos` 库的 `todo_sync_api` 权限及预绑定的 `!issuer-binding!` 标记为 `external:https://auth.yunle.fun/api/auth`（镜像内置 `EXPECTED_AUTH_ISSUER` 会在首启时强制校验）。

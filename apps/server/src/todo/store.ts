@@ -1,3 +1,4 @@
+import type { TodoUsageSummary } from '../entitlements/types.js'
 import type {
   MutationApplyResult,
   SyncPage,
@@ -6,6 +7,10 @@ import type {
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from './types.js'
+
+export interface TodoMutationStoreOptions {
+  maxTasks?: number | null
+}
 
 export class ExportSnapshotConflictError extends Error {
   constructor(message = '导出期间数据发生并发变更，请稍后重试') {
@@ -31,14 +36,21 @@ export class StoreUnavailableError extends Error {
 export interface TodoStore {
   readonly dialect?: 'postgres' | 'sqlite' | 'd1'
   syncPage: (uid: string, cursor: string, limit: number) => Promise<SyncPage>
-  applyMutation: (uid: string, mutation: ValidatedMutationInput, nowIso?: string) => Promise<MutationApplyResult>
+  applyMutation: (
+    uid: string,
+    mutation: ValidatedMutationInput,
+    nowIso?: string,
+    options?: TodoMutationStoreOptions,
+  ) => Promise<MutationApplyResult>
   exportLiveRecords: (uid: string) => Promise<TodoRecord[]>
   importBatch: (
     uid: string,
     items: ValidatedImportRecord[],
     applyChanges: boolean,
     nowIso?: string,
+    options?: TodoMutationStoreOptions,
   ) => Promise<TodoImportResult>
+  getUsageSummary?: (uid: string) => Promise<TodoUsageSummary>
   checkOrBindIssuer?: (issuerKey: string, allowSwitch: boolean) => Promise<boolean>
 }
 

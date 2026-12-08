@@ -165,6 +165,7 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
       if (
         normalizedReqPath.startsWith('/api/')
         || normalizedReqPath.startsWith('/v1/')
+        || normalizedReqPath.startsWith('/internal/')
         || normalizedReqPath === '/health'
         || normalizedReqPath === '/healthz'
         || normalizedReqPath === '/openapi.json'

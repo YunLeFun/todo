@@ -1,5 +1,6 @@
 import type { Context } from 'hono'
 import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
+import type { EntitlementResolver } from '../entitlements/types.js'
 import type { TodoEventHub } from './events.js'
 import type { TodoStore } from './store.js'
 import { Hono } from 'hono'
@@ -21,6 +22,7 @@ export interface CreateTodoRoutesOptions {
   webClientIds?: string[]
   eventHub?: TodoEventHub
   sseHeartbeatMs?: number
+  entitlementResolver?: EntitlementResolver
   onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
   onTaskDeleted?: (uid: string, taskId: string, waitUntil?: (promise: Promise<unknown>) => void) => Promise<void> | void
 }
@@ -51,7 +53,7 @@ function extractBearerToken(headerValue: string | undefined): string | null {
   return match ? match[1] : null
 }
 
-function sendJsonError(c: Context, status: 400 | 401 | 403 | 409 | 413 | 503, error: string, extra?: Record<string, unknown>) {
+function sendJsonError(c: Context, status: 400 | 401 | 402 | 403 | 409 | 413 | 503, error: string, extra?: Record<string, unknown>) {
   c.header('Cache-Control', 'private, no-store')
   return c.json({
     statusCode: status,
@@ -169,7 +171,25 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     }
 
     try {
-      const result = await options.store.applyMutation(principalOrResp.uid, mutation)
+      let maxTasks: number | null | undefined
+      if (
+        options.entitlementResolver
+        && mutation.version === 0
+        && mutation.kind === 'task'
+        && mutation.value !== null
+      ) {
+        const entitlements = await options.entitlementResolver.resolve(principalOrResp.uid, principalOrResp.clientId)
+        maxTasks = entitlements.limits.maxTasks
+      }
+
+      const result = await options.store.applyMutation(
+        principalOrResp.uid,
+        mutation,
+        undefined,
+        maxTasks !== undefined
+          ? { maxTasks }
+          : undefined,
+      )
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
 
@@ -191,6 +211,13 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
           // Never fail a todo mutation because of integration scheduling
         }
         return c.json({ record: result.record }, 200)
+      }
+
+      if (result.status === 'limit_exceeded') {
+        return sendJsonError(c, 402, 'task_limit_exceeded', {
+          message: `普通用户待办条数已达 ${result.limit} 条上限（含已完成），请删除旧待办或升级云乐坊会员后继续`,
+          limit: result.limit,
+        })
       }
 
       if (result.error === 'version_conflict')
@@ -245,7 +272,24 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
     }
 
     try {
-      const result = await options.store.importBatch(principalOrResp.uid, items, applyChanges)
+      let maxTasks: number | null | undefined
+      if (
+        options.entitlementResolver
+        && items.some(item => item.kind === 'task')
+      ) {
+        const entitlements = await options.entitlementResolver.resolve(principalOrResp.uid, principalOrResp.clientId)
+        maxTasks = entitlements.limits.maxTasks
+      }
+
+      const result = await options.store.importBatch(
+        principalOrResp.uid,
+        items,
+        applyChanges,
+        undefined,
+        maxTasks !== undefined
+          ? { maxTasks }
+          : undefined,
+      )
       if (applyChanges && result.items.some(item => item.status === 'created')) {
         options.eventHub?.publish(principalOrResp.uid, 'import')
         try {

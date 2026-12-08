@@ -1,6 +1,7 @@
 import type { Context } from 'hono'
 import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
 import type { ServerConfig } from '../config.js'
+import type { EntitlementResolver, MembershipCheckStatus } from '../entitlements/types.js'
 import type {
   MicrosoftIntegrationStore,
   StoredMicrosoftConnection,
@@ -34,13 +35,27 @@ export interface CreateMicrosoftTodoRoutesOptions {
   store: TodoStore & Partial<MicrosoftIntegrationStore>
   authVerifier: AuthVerifier
   attachmentImporter?: MicrosoftAttachmentImporter
+  entitlementResolver?: EntitlementResolver
+  onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
   fetchImpl?: typeof fetch
   sleep?: (ms: number) => Promise<void>
   now?: () => number
   callbackSyncTimeoutMs?: number
 }
 
-type CallbackHttpStatus = 200 | 400 | 502 | 503
+function tryGetWaitUntil(c: Context): ((promise: Promise<unknown>) => void) | undefined {
+  try {
+    const execCtx = c.executionCtx
+    if (execCtx && typeof execCtx.waitUntil === 'function')
+      return promise => execCtx.waitUntil(promise)
+  }
+  catch {
+    // Node/Vitest runtime has no Cloudflare ExecutionContext
+  }
+  return undefined
+}
+
+type CallbackHttpStatus = 200 | 400 | 402 | 502 | 503
 type CallbackPageSpec = Omit<YunleStatusCardPageOptions, 'primaryAction'>
 
 type CallbackOutcome
@@ -70,7 +85,7 @@ function extractBearerToken(headerValue: string | undefined): string | null {
 
 function sendJsonError(
   c: Context,
-  status: 400 | 401 | 403 | 409 | 413 | 429 | 501 | 502 | 503,
+  status: 400 | 401 | 402 | 403 | 409 | 413 | 429 | 501 | 502 | 503,
   error: string,
   message: string,
 ) {
@@ -289,7 +304,15 @@ function hasMicrosoftStore(
   )
 }
 
-function formatStatusResponse(enabled: boolean, conn: StoredMicrosoftConnection | null) {
+function formatStatusResponse(
+  enabled: boolean,
+  conn: StoredMicrosoftConnection | null,
+  entitlement?: {
+    managedSyncAllowed: boolean
+    membershipRequired: boolean
+    membershipStatus: MembershipCheckStatus
+  },
+) {
   return {
     enabled,
     connected: Boolean(enabled && conn?.encryptedRefreshToken),
@@ -297,6 +320,13 @@ function formatStatusResponse(enabled: boolean, conn: StoredMicrosoftConnection 
     connectedAt: conn?.connectedAt ?? null,
     lastSyncedAt: conn?.lastSyncedAt ?? null,
     lastSyncSummary: conn?.lastSyncSummary ?? null,
+    ...(entitlement
+      ? {
+          managedSyncAllowed: entitlement.managedSyncAllowed,
+          membershipRequired: entitlement.membershipRequired,
+          membershipStatus: entitlement.membershipStatus,
+        }
+      : {}),
   }
 }
 
@@ -371,6 +401,37 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     return parsed as Record<string, unknown>
   }
 
+  async function requireManagedSyncEntitlement(
+    uid: string,
+    clientId: string,
+    alwaysBypassCache = false,
+  ): Promise<{ ok: true } | { ok: false, status: 402 | 503, error: string, message: string }> {
+    if (!options.entitlementResolver)
+      return { ok: true }
+    let resolved = await options.entitlementResolver.resolve(uid, clientId, {
+      bypassCache: alwaysBypassCache,
+    })
+    if (!alwaysBypassCache && resolved.membershipStatus === 'inactive')
+      resolved = await options.entitlementResolver.resolve(uid, clientId, { bypassCache: true })
+    if (resolved.membershipStatus === 'unavailable') {
+      return {
+        ok: false,
+        status: 503,
+        error: 'entitlements_unavailable',
+        message: '会员状态服务暂不可用，请稍后重试',
+      }
+    }
+    if (!resolved.features.microsoftManagedSync) {
+      return {
+        ok: false,
+        status: 402,
+        error: 'membership_required',
+        message: '微软 To Do 服务端托管同步为云乐坊会员权益；普通用户可在网页端免费使用手动预览导入',
+      }
+    }
+    return { ok: true }
+  }
+
   app.get('/status', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:read')
     if (principalOrResp instanceof Response)
@@ -379,12 +440,23 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     c.header('Yunle-Todo-Subject', principalOrResp.uid)
     c.header('Cache-Control', 'private, no-store')
 
-    if (!config.msTodoEnabled || !hasMicrosoftStore(store))
-      return c.json(formatStatusResponse(false, null), 200)
-
     try {
+      if (!config.msTodoEnabled || !hasMicrosoftStore(store))
+        return c.json(formatStatusResponse(false, null), 200)
+
+      const resolvedEntitlement = options.entitlementResolver
+        ? await options.entitlementResolver.resolve(principalOrResp.uid, principalOrResp.clientId)
+        : null
+      const entitlementMeta = resolvedEntitlement && resolvedEntitlement.membershipStatus !== 'not_applicable'
+        ? {
+            managedSyncAllowed: resolvedEntitlement.features.microsoftManagedSync,
+            membershipRequired: resolvedEntitlement.membershipStatus === 'inactive',
+            membershipStatus: resolvedEntitlement.membershipStatus,
+          }
+        : undefined
+
       const conn = await store.getMicrosoftConnection(principalOrResp.uid)
-      return c.json(formatStatusResponse(true, conn), 200)
+      return c.json(formatStatusResponse(true, conn, entitlementMeta), 200)
     }
     catch (error) {
       const handled = handleRouteError(c, error)
@@ -402,6 +474,10 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     if (!config.msTodoEnabled || !hasMicrosoftStore(store)) {
       return sendJsonError(c, 501, 'microsoft_integration_unavailable', '服务端尚未配置微软 To Do 同步集成')
     }
+
+    const entitlementCheck = await requireManagedSyncEntitlement(principalOrResp.uid, principalOrResp.clientId)
+    if (!entitlementCheck.ok)
+      return sendJsonError(c, entitlementCheck.status, entitlementCheck.error, entitlementCheck.message)
 
     const bodyOrResp = await readOptionalJsonBody(c)
     if (bodyOrResp instanceof Response)
@@ -608,6 +684,34 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
       }
 
       try {
+        const callbackEntitlement = await requireManagedSyncEntitlement(oauthState.uid, 'todo-web', true)
+        if (!callbackEntitlement.ok) {
+          if (oauthState.returnTo) {
+            return {
+              cacheable: true,
+              outcome: redirectOutcome(oauthState.returnTo, {
+                ms_sync: callbackEntitlement.status === 402
+                  ? 'membership_required'
+                  : 'unavailable',
+              }),
+            }
+          }
+          return {
+            cacheable: true,
+            outcome: pageOutcome(callbackEntitlement.status, {
+              title: callbackEntitlement.status === 402
+                ? '需要云乐坊会员'
+                : '会员状态校验失败',
+              detail: callbackEntitlement.message,
+              tone: 'warning',
+              statusLabel: callbackEntitlement.status === 402
+                ? '会员权益受限'
+                : '服务暂不可用',
+              icon: 'alert',
+            }),
+          }
+        }
+
         const tokenRes = await exchangeMicrosoftServerCode(
           config,
           { code, codeVerifier: oauthState.codeVerifier },
@@ -643,6 +747,7 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         let syncSummary: StoredMicrosoftSyncSummary | null = null
         let syncFailed = false
         let syncTimedOut = false
+        const waitUntil = tryGetWaitUntil(c)
         if (oauthState.autoSync) {
           const syncPromise = runServerMicrosoftSync({
             uid: oauthState.uid,
@@ -671,6 +776,8 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
 
           if (raceOutcome.status === 'ok') {
             syncSummary = raceOutcome.summary
+            if (syncSummary.newTasks > 0 || syncSummary.newLists > 0)
+              options.onTodosChanged?.(oauthState.uid, waitUntil)
           }
           else if (raceOutcome.status === 'error') {
             syncFailed = true
@@ -678,23 +785,23 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
           else {
             syncTimedOut = true
             const backgroundSync = syncPromise.then(
-              summary => setCachedOutcome(buildSuccessOutcome(oauthState, {
-                syncSummary: summary,
-                syncFailed: false,
-                syncTimedOut: false,
-              })),
+              (summary) => {
+                if (summary.newTasks > 0 || summary.newLists > 0)
+                  options.onTodosChanged?.(oauthState.uid, waitUntil)
+                setCachedOutcome(buildSuccessOutcome(oauthState, {
+                  syncSummary: summary,
+                  syncFailed: false,
+                  syncTimedOut: false,
+                }))
+              },
               () => setCachedOutcome(buildSuccessOutcome(oauthState, {
                 syncSummary: null,
                 syncFailed: true,
                 syncTimedOut: false,
               })),
             )
-            try {
-              c.executionCtx.waitUntil(backgroundSync)
-            }
-            catch {
-              // Node/Vitest runtime has no Cloudflare ExecutionContext
-            }
+            if (waitUntil)
+              waitUntil(backgroundSync)
           }
         }
 
@@ -760,6 +867,10 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
       return sendJsonError(c, 501, 'microsoft_integration_unavailable', '服务端尚未配置微软 To Do 同步集成')
     }
 
+    const entitlementCheck = await requireManagedSyncEntitlement(principalOrResp.uid, principalOrResp.clientId)
+    if (!entitlementCheck.ok)
+      return sendJsonError(c, entitlementCheck.status, entitlementCheck.error, entitlementCheck.message)
+
     const bodyOrResp = await readOptionalJsonBody(c)
     if (bodyOrResp instanceof Response)
       return bodyOrResp
@@ -784,6 +895,8 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         sleep: options.sleep,
         now: options.now,
       })
+      if (summary.newTasks > 0 || summary.newLists > 0)
+        options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
       return c.json(summary, 200)

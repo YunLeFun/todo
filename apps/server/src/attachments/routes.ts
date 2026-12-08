@@ -5,7 +5,7 @@ import type { AttachmentQuotaResolver } from './quota.js'
 import type { TodoAttachmentStore } from './types.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
-import { generateToken, sha256Hex } from '../crypto.js'
+import { constantTimeEqualString, generateToken, sha256Hex } from '../crypto.js'
 import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
@@ -609,6 +609,54 @@ export function createAttachmentRoutes(options: CreateAttachmentRoutesOptions): 
       const handled = handleError(c, error)
       if (handled)
         return handled
+      throw error
+    }
+  })
+
+  return app
+}
+
+export interface CreateInternalStorageRoutesOptions {
+  store: Partial<TodoAttachmentStore>
+  secret: string
+  cosClient?: CosAttachmentClient
+  now?: () => number
+}
+
+/**
+ * Create `/internal/storage` routes authenticated by shared secret so YunLeFun main site can query Todo storage usage.
+ */
+export function createInternalStorageRoutes(options: CreateInternalStorageRoutesOptions): Hono {
+  const app = new Hono()
+  const nowFn = options.now ?? (() => Date.now())
+
+  app.get('/usage', async (c) => {
+    const token = extractBearerToken(c.req.header('Authorization'))
+    if (!token || !options.secret || !constantTimeEqualString(token, options.secret))
+      return sendJsonError(c, 401, 'unauthorized', '内部存储统计接口未授权')
+
+    const uid = c.req.query('uid')?.trim() || ''
+    if (!uid)
+      return sendJsonError(c, 400, 'invalid_uid', '缺少 uid 参数')
+
+    if (typeof options.store.getAttachmentUsage !== 'function')
+      return sendJsonError(c, 501, 'attachments_unavailable', '当前存储后端未启用云盘附件统计')
+
+    try {
+      const nowIso = new Date(nowFn()).toISOString()
+      if (options.cosClient && isAttachmentStore(options.store))
+        await flushPendingCosDeletes(options.store, options.cosClient, uid, nowIso)
+      const usage = await options.store.getAttachmentUsage(uid, nowIso)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        uid,
+        usedBytes: usage.usedBytes,
+        reservedBytes: usage.reservedBytes,
+      }, 200)
+    }
+    catch (error) {
+      if (error instanceof StoreUnavailableError || isStorageTableMissingError(error))
+        return sendJsonError(c, 503, 'service_unavailable', '待办附件存储服务暂不可用')
       throw error
     }
   })

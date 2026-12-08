@@ -5,16 +5,19 @@ import type { TodoAttachmentStore } from './attachments/types.js'
 import type { AccountStatusDecision } from './auth/external-verifier.js'
 import type { AuthVerifier } from './auth/types.js'
 import type { ServerConfig } from './config.js'
+import type { EntitlementResolver, MembershipCheckStatus } from './entitlements/types.js'
 import type { IntegrationProvider, IntegrationStore } from './integrations/types.js'
 import type { AuthStore, MicrosoftIntegrationStore, TodoStore } from './todo/store.js'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { createCosAttachmentClient } from './attachments/cos-client.js'
-import { createAttachmentQuotaResolver } from './attachments/quota.js'
-import { createAttachmentRoutes } from './attachments/routes.js'
+import { AttachmentQuotaUnavailableError, createAttachmentQuotaResolver } from './attachments/quota.js'
+import { createAttachmentRoutes, createInternalStorageRoutes } from './attachments/routes.js'
 import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './auth/external-verifier.js'
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
+import { createEntitlementResolver } from './entitlements/resolver.js'
+import { createEntitlementRoutes } from './entitlements/routes.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
 import { createIntegrationDispatcher } from './integrations/dispatcher.js'
 import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.js'
@@ -30,6 +33,7 @@ export interface CreateServerAppOptions {
   checkAccountStatus?: (uid: string, clientId: string) => Promise<AccountStatusDecision>
   cosClient?: CosAttachmentClient
   quotaResolver?: AttachmentQuotaResolver
+  entitlementResolver?: EntitlementResolver
   fetchImpl?: typeof fetch
   now?: () => number
   serveRuntimeConfig?: boolean
@@ -176,6 +180,9 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
         resource: config.todoResource,
         clientId: 'todo-web',
         appSubtitle: new URL(config.publicOrigin).host,
+        ...(config.membershipUrl
+          ? { membershipUrl: config.membershipUrl }
+          : {}),
       })
     })
   }
@@ -189,7 +196,8 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   app.use('/api/auth/oauth2/token', corsMiddleware)
   app.use('/api/auth/oauth2/userinfo', corsMiddleware)
 
-  const membershipCache = new Map<string, { active: boolean, updatedAt: number }>()
+  const rawStatusMembership = new Map<string, boolean | undefined>()
+  let entitlementResolverRef: EntitlementResolver | undefined
   let httpStatusChecker: ((uid: string, clientId: string) => Promise<AccountStatusDecision>) | undefined
 
   if (config.authMode === 'external' && config.externalAccountStatusUrl && config.externalAccountStatusSecret) {
@@ -198,20 +206,13 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       secret: config.externalAccountStatusSecret,
       fetchImpl: options.fetchImpl,
       onStatusResolved: (uid, _clientId, membershipActive) => {
-        const nowMs = options.now
-          ? options.now()
-          : Date.now()
-        if (typeof membershipActive === 'boolean') {
-          if (membershipCache.size >= 1024) {
-            const oldestKey = membershipCache.keys().next().value
-            if (oldestKey)
-              membershipCache.delete(oldestKey)
-          }
-          membershipCache.set(uid, { active: membershipActive, updatedAt: nowMs })
+        if (!rawStatusMembership.has(uid) && rawStatusMembership.size >= 1024) {
+          const oldestKey = rawStatusMembership.keys().next().value
+          if (oldestKey)
+            rawStatusMembership.delete(oldestKey)
         }
-        else {
-          membershipCache.delete(uid)
-        }
+        rawStatusMembership.set(uid, membershipActive)
+        entitlementResolverRef?.recordMembershipHint(uid, membershipActive)
       },
     })
   }
@@ -265,25 +266,6 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     app.route('/api/auth', authRoutes)
   }
 
-  const resolvedIntegrationStore = options.integrationStore
-    ?? (isIntegrationStore(store)
-      ? store
-      : undefined)
-  const integrationDispatcher = resolvedIntegrationStore
-    ? createIntegrationDispatcher({
-        store,
-        integrationStore: resolvedIntegrationStore,
-        providers: options.integrationProviders,
-        encryptionKey: config.integrationEncryptionKey,
-        dotApiBaseUrl: options.dotApiBaseUrl,
-        fetchImpl: options.integrationFetch,
-        now: options.now
-          ? () => new Date(options.now!())
-          : undefined,
-        debounceMs: options.integrationDebounceMs,
-      })
-    : undefined
-
   const eventHub = createTodoEventHub()
   const resolvedCosClient = options.cosClient ?? (
     config.attachmentsEnabled
@@ -300,26 +282,89 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       : undefined
   )
 
-  const resolvedQuotaResolver: AttachmentQuotaResolver = options.quotaResolver ?? createAttachmentQuotaResolver({
+  let resolvedQuotaResolver: AttachmentQuotaResolver
+  const resolvedEntitlementResolver: EntitlementResolver = options.entitlementResolver ?? createEntitlementResolver({
+    enforceMembership: config.enforceMembership,
+    freeMaxTasks: config.freeMaxTasks,
+    dotFreeManualPushCooldownSeconds: config.dotFreeManualPushCooldownSeconds,
+    now: options.now,
+    resolveMembershipStatus: async (uid, clientId): Promise<MembershipCheckStatus> => {
+      if (httpStatusChecker) {
+        const decision = await httpStatusChecker(uid, clientId)
+        if (decision === 'unavailable')
+          return 'unavailable'
+        const active = rawStatusMembership.get(uid)
+        if (typeof active === 'boolean') {
+          return active
+            ? 'active'
+            : 'inactive'
+        }
+        if (config.attachmentQuotaUrl && config.attachmentQuotaSecret) {
+          try {
+            const quota = await resolvedQuotaResolver(uid, clientId)
+            return quota.membershipActive
+              ? 'active'
+              : 'inactive'
+          }
+          catch {
+            return 'unavailable'
+          }
+        }
+        return 'inactive'
+      }
+
+      if (config.attachmentQuotaUrl && config.attachmentQuotaSecret) {
+        try {
+          const quota = await resolvedQuotaResolver(uid, clientId)
+          return quota.membershipActive
+            ? 'active'
+            : 'inactive'
+        }
+        catch {
+          return 'unavailable'
+        }
+      }
+
+      return 'unavailable'
+    },
+  })
+  entitlementResolverRef = resolvedEntitlementResolver
+
+  resolvedQuotaResolver = options.quotaResolver ?? createAttachmentQuotaResolver({
     userQuotaBytes: config.attachmentUserQuotaBytes,
     memberQuotaBytes: config.attachmentMemberQuotaBytes,
     quotaUrl: config.attachmentQuotaUrl || undefined,
     quotaSecret: config.attachmentQuotaSecret || undefined,
     resolveMembershipActive: httpStatusChecker
       ? async (uid, clientId) => {
-        const nowMs = options.now
-          ? options.now()
-          : Date.now()
-        const cached = membershipCache.get(uid)
-        if (cached && nowMs - cached.updatedAt < 10 * 60 * 1000)
-          return cached.active
-        membershipCache.delete(uid)
-        await httpStatusChecker!(uid, clientId)
-        return membershipCache.get(uid)?.active ?? false
+        const entitlements = await resolvedEntitlementResolver.resolve(uid, clientId)
+        if (entitlements.membershipStatus === 'unavailable')
+          throw new AttachmentQuotaUnavailableError()
+        return entitlements.membershipActive
       }
       : undefined,
     fetchImpl: options.fetchImpl,
   })
+
+  const resolvedIntegrationStore = options.integrationStore
+    ?? (isIntegrationStore(store)
+      ? store
+      : undefined)
+  const integrationDispatcher = resolvedIntegrationStore
+    ? createIntegrationDispatcher({
+        store,
+        integrationStore: resolvedIntegrationStore,
+        providers: options.integrationProviders,
+        encryptionKey: config.integrationEncryptionKey,
+        entitlementResolver: resolvedEntitlementResolver,
+        dotApiBaseUrl: options.dotApiBaseUrl,
+        fetchImpl: options.integrationFetch,
+        now: options.now
+          ? () => new Date(options.now!())
+          : undefined,
+        debounceMs: options.integrationDebounceMs,
+      })
+    : undefined
 
   const attachmentStore = isAttachmentStore(store)
     ? store
@@ -330,6 +375,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     webClientIds: config.webClientIds,
     eventHub,
     sseHeartbeatMs: options.sseHeartbeatMs,
+    entitlementResolver: resolvedEntitlementResolver,
     onTodosChanged: integrationDispatcher
       ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
       : undefined,
@@ -358,6 +404,17 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   })
   app.route('/v1/todos', todoRoutes)
 
+  const entitlementRoutes = createEntitlementRoutes({
+    store,
+    authVerifier,
+    entitlementResolver: resolvedEntitlementResolver,
+    quotaResolver: resolvedQuotaResolver,
+    attachmentStore,
+    attachmentsEnabled: Boolean(resolvedCosClient && attachmentStore),
+    now: options.now,
+  })
+  app.route('/v1/todos', entitlementRoutes)
+
   const attachmentRoutes = createAttachmentRoutes({
     store,
     authVerifier,
@@ -366,6 +423,16 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     now: options.now,
   })
   app.route('/v1/todos', attachmentRoutes)
+
+  if (config.attachmentQuotaSecret) {
+    const internalStorageRoutes = createInternalStorageRoutes({
+      store,
+      secret: config.attachmentQuotaSecret,
+      cosClient: resolvedCosClient,
+      now: options.now,
+    })
+    app.route('/internal/storage', internalStorageRoutes)
+  }
 
   // Mount Microsoft To Do routes before `/v1/integrations/:provider` so `DELETE /v1/integrations/microsoft-todo` is not matched as a provider param.
   const microsoftTodoRoutes = createMicrosoftTodoRoutes({
@@ -379,6 +446,10 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
           quotaResolver: resolvedQuotaResolver,
         }
       : undefined,
+    entitlementResolver: resolvedEntitlementResolver,
+    onTodosChanged: integrationDispatcher
+      ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
+      : undefined,
     fetchImpl: options.fetchImpl,
     now: options.now,
     callbackSyncTimeoutMs: options.callbackSyncTimeoutMs,
@@ -389,6 +460,8 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     const integrationRoutes = createIntegrationRoutes({
       dispatcher: integrationDispatcher,
       authVerifier,
+      entitlementResolver: resolvedEntitlementResolver,
+      now: options.now,
     })
     app.route('/v1/integrations', integrationRoutes)
   }

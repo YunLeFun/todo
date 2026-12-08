@@ -66,6 +66,7 @@ pnpm ios:build              # iOS Simulator 构建
 - [在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 · 云待办接入指南 (`docs.yunle.fun/apps/todo`)](https://docs.yunle.fun/apps/todo)
 - [在线交互式 API 文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs) · [线上实时 OpenAPI 3.1 规范 (`todo-api.yunle.fun/openapi.json`)](https://todo-api.yunle.fun/openapi.json)
 - [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 静态规范 (openapi.json)](docs/openapi.json)
+- [会员与普通用户权益设计规范](docs/membership.md)
 - [自建部署指南（Docker / Cloudflare Workers + D1 / 三端覆写 / 官方生产配置）](docs/self-hosting.md)
 
 ## 微软 To Do 一键同步与导入配置（服务端 + Web / Augma）

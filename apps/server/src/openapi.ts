@@ -275,6 +275,15 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
               },
             },
+            402: {
+              description: '普通用户待办条数已达上限（含已完成，`task_limit_exceeded`）',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
             409: {
               description: '业务或并发冲突（`version_conflict` / `mutation_reused` / `list_not_found` / `list_not_empty`）',
               headers: subjectHeaderRef,
@@ -366,7 +375,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
           responses: {
             200: {
-              description: '逐条返回实际导入结果（`created` / `existing` / `conflict` / `deleted` / `missing_list`）',
+              description: '逐条返回实际导入结果（`created` / `existing` / `conflict` / `deleted` / `missing_list` / `limit_exceeded`）',
               headers: subjectHeaderRef,
               content: {
                 'application/json': {
@@ -822,6 +831,43 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/todos/entitlements': {
+        get: {
+          tags: ['Sync'],
+          summary: '查询当前用户的会员等级、功能权益、待办用量与共享云盘配额',
+          operationId: 'getTodoEntitlements',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:read'],
+            },
+          ],
+          parameters: [
+            {
+              name: 'refresh',
+              in: 'query',
+              required: false,
+              description: '传入 `1` 或 `true` 强制绕过短期会员状态缓存实时刷新',
+              schema: {
+                type: 'string',
+                enum: ['1', 'true'],
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: '统一权益与用量快照',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/TodoEntitlementsResponse' },
                 },
               },
             },
@@ -1517,6 +1563,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 'conflict',
                 'deleted',
                 'missing_list',
+                'limit_exceeded',
               ],
             },
           },
@@ -1726,6 +1773,106 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           required: ['authorizeUrl'],
           properties: {
             authorizeUrl: { type: 'string', format: 'uri' },
+          },
+        },
+        TodoEntitlementsResponse: {
+          type: 'object',
+          required: [
+            'tier',
+            'membershipActive',
+            'membershipStatus',
+            'limits',
+            'features',
+            'usage',
+            'attachments',
+          ],
+          properties: {
+            tier: {
+              type: 'string',
+              enum: ['self_hosted', 'member', 'free'],
+            },
+            membershipActive: { type: 'boolean' },
+            membershipStatus: {
+              type: 'string',
+              enum: [
+                'not_applicable',
+                'active',
+                'inactive',
+                'unavailable',
+              ],
+            },
+            limits: {
+              type: 'object',
+              required: ['maxTasks'],
+              properties: {
+                maxTasks: {
+                  type: ['integer', 'null'],
+                  minimum: 1,
+                },
+              },
+            },
+            features: {
+              type: 'object',
+              required: [
+                'microsoftManagedSync',
+                'microsoftAttachmentImport',
+                'dotAutoPush',
+                'dotManualPush',
+                'dotManualPushCooldownSeconds',
+              ],
+              properties: {
+                microsoftManagedSync: { type: 'boolean' },
+                microsoftAttachmentImport: { type: 'boolean' },
+                dotAutoPush: { type: 'boolean' },
+                dotManualPush: { type: 'boolean' },
+                dotManualPushCooldownSeconds: { type: 'integer', minimum: 0 },
+              },
+            },
+            usage: {
+              type: 'object',
+              required: ['activeTasks', 'totalLiveTasks', 'totalLiveLists'],
+              properties: {
+                activeTasks: { type: 'integer', minimum: 0 },
+                totalLiveTasks: { type: 'integer', minimum: 0 },
+                totalLiveLists: { type: 'integer', minimum: 0 },
+              },
+            },
+            attachments: {
+              type: 'object',
+              required: [
+                'enabled',
+                'maxUploadBytes',
+                'maxPerTask',
+                'quota',
+              ],
+              properties: {
+                enabled: { type: 'boolean' },
+                maxUploadBytes: { type: 'integer', minimum: 1 },
+                maxPerTask: { type: 'integer', minimum: 1 },
+                quotaUnavailable: { type: 'boolean' },
+                quota: {
+                  type: ['object', 'null'],
+                  required: [
+                    'quotaBytes',
+                    'usedBytes',
+                    'todoUsedBytes',
+                    'externalUsedBytes',
+                    'reservedBytes',
+                    'availableBytes',
+                    'isOverQuota',
+                  ],
+                  properties: {
+                    quotaBytes: { type: 'integer', minimum: 0 },
+                    usedBytes: { type: 'integer', minimum: 0 },
+                    todoUsedBytes: { type: 'integer', minimum: 0 },
+                    externalUsedBytes: { type: 'integer', minimum: 0 },
+                    reservedBytes: { type: 'integer', minimum: 0 },
+                    availableBytes: { type: 'integer', minimum: 0 },
+                    isOverQuota: { type: 'boolean' },
+                  },
+                },
+              },
+            },
           },
         },
         AttachmentQuotaResponse: {

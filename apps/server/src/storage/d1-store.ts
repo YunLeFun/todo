@@ -8,6 +8,7 @@ import type {
   StoredAttachmentRecord,
   TodoAttachmentStore,
 } from '../attachments/types.js'
+import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
 import type {
   AuthSessionRecord,
@@ -19,6 +20,7 @@ import type {
   StoredMicrosoftConnection,
   StoredMicrosoftOAuthState,
   StoredUser,
+  TodoMutationStoreOptions,
   TodoStore,
 } from '../todo/store.js'
 import type {
@@ -130,6 +132,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
       uid: string,
       mutation: ValidatedMutationInput,
       nowIso: string = new Date().toISOString(),
+      options?: TodoMutationStoreOptions,
     ): Promise<MutationApplyResult> {
       return withD1Guard(async () => {
         const existingMut = await db
@@ -196,8 +199,39 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           )
           .bind(uid)
 
+        const maxTasks = options?.maxTasks ?? null
+        const isLimitedNewTask = Boolean(
+          maxTasks !== null
+          && mutation.version === 0
+          && rawValueJson !== null
+          && mutation.kind === 'task',
+        )
+
         let writeStmt: S
         if (mutation.version === 0 && rawValueJson !== null) {
+          const liveLimitSql = isLimitedNewTask
+            ? ` AND (SELECT COUNT(*) FROM todo_records t WHERE t.uid = ? AND t.kind = 'task' AND t.deleted_at IS NULL) < ?`
+            : ''
+          const baseBindings: unknown[] = [
+            uid,
+            mutation.id,
+            mutation.kind,
+            rawValueJson,
+            mutation.listId,
+            nowIso,
+            uid,
+            attemptId,
+            uid,
+            mutation.mutationId,
+            uid,
+            mutation.id,
+            mutation.listId,
+            uid,
+            mutation.listId,
+          ]
+          if (isLimitedNewTask)
+            baseBindings.push(uid, maxTasks)
+
           writeStmt = db
             .prepare(
               `INSERT INTO todo_records (
@@ -209,25 +243,9 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                AND (? IS NULL OR EXISTS (
                  SELECT 1 FROM todo_records l
                  WHERE l.uid = ? AND l.id = ? AND l.kind = 'list' AND l.deleted_at IS NULL
-               ))`,
+               ))${liveLimitSql}`,
             )
-            .bind(
-              uid,
-              mutation.id,
-              mutation.kind,
-              rawValueJson,
-              mutation.listId,
-              nowIso,
-              uid,
-              attemptId,
-              uid,
-              mutation.mutationId,
-              uid,
-              mutation.id,
-              mutation.listId,
-              uid,
-              mutation.listId,
-            )
+            .bind(...baseBindings)
         }
         else if (rawValueJson !== null) {
         // Compute preserved group or server-owned task attachments atomically inside SQLite's conditional UPDATE.
@@ -372,6 +390,16 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           readMutStmt,
           readRecordStmt,
           checkListOrEmptyStmt,
+          ...(isLimitedNewTask
+            ? [
+                db
+                  .prepare(
+                    `SELECT COUNT(*) AS cnt FROM todo_records
+                     WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL`,
+                  )
+                  .bind(uid),
+              ]
+            : []),
         ]
         let batchResults: Awaited<ReturnType<typeof db.batch>>
         if (rawValueJson === null && mutation.kind === 'task') {
@@ -424,6 +452,11 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             return { status: 'conflict', error: 'version_conflict', record: currentRecord }
           if (mutation.listId !== null && flag === 0)
             return { status: 'conflict', error: 'list_not_found' }
+          if (isLimitedNewTask && maxTasks !== null) {
+            const liveCount = Number((batchResults[6]?.results?.[0] as { cnt?: number } | undefined)?.cnt ?? 0)
+            if (liveCount >= maxTasks)
+              return { status: 'limit_exceeded', limit: maxTasks }
+          }
           return { status: 'conflict', error: 'version_conflict', record: null }
         }
 
@@ -498,11 +531,33 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
       })
     },
 
+    async getUsageSummary(uid: string): Promise<TodoUsageSummary> {
+      return withD1Guard(async () => {
+        const row = await db
+          .prepare(
+            `SELECT
+               COALESCE(SUM(CASE WHEN kind = 'task' AND COALESCE(json_extract(value_json, '$.status'), '') != 'completed' THEN 1 ELSE 0 END), 0) AS active_tasks,
+               COALESCE(SUM(CASE WHEN kind = 'task' THEN 1 ELSE 0 END), 0) AS total_live_tasks,
+               COALESCE(SUM(CASE WHEN kind = 'list' THEN 1 ELSE 0 END), 0) AS total_live_lists
+             FROM todo_records
+             WHERE uid = ? AND deleted_at IS NULL`,
+          )
+          .bind(uid)
+          .first<{ active_tasks?: number, total_live_tasks?: number, total_live_lists?: number }>()
+        return {
+          activeTasks: Number(row?.active_tasks ?? 0),
+          totalLiveTasks: Number(row?.total_live_tasks ?? 0),
+          totalLiveLists: Number(row?.total_live_lists ?? 0),
+        }
+      })
+    },
+
     async importBatch(
       uid: string,
       items: ValidatedImportRecord[],
       applyChanges: boolean,
       nowIso: string = new Date().toISOString(),
+      options?: TodoMutationStoreOptions,
     ): Promise<TodoImportResult> {
       return withD1Guard(async () => {
         const ordered = [...items].sort((a, b) => {
@@ -512,6 +567,8 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             ? -1
             : 1
         })
+        const maxTasks = options?.maxTasks ?? null
+        const hasTask = ordered.some(item => item.kind === 'task')
 
         async function loadBatchState(targetItems: ValidatedImportRecord[]) {
           const recordIds = [
@@ -595,6 +652,18 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         }
 
         const initialState = await loadBatchState(ordered)
+        let liveTaskCount = 0
+        if (maxTasks !== null && hasTask) {
+          const liveRow = await db
+            .prepare(
+              `SELECT COUNT(*) AS cnt FROM todo_records
+               WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL`,
+            )
+            .bind(uid)
+            .first<{ cnt?: number }>()
+          liveTaskCount = Number(liveRow?.cnt ?? 0)
+        }
+
         const results: TodoImportItemResult[] = []
         const toInsert: Array<{ resultIdx: number, item: ValidatedImportRecord }> = []
         const readyOrPlannedListIds = new Set<string>()
@@ -602,6 +671,8 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         for (const item of ordered) {
           const settled = evaluateItemStatus(item, initialState)
           let status: TodoImportItemResult['status']
+
+          const isTask = item.kind === 'task'
 
           if (settled) {
             status = settled
@@ -613,23 +684,37 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             if (!hasLiveParent && !createdInSameBatch) {
               status = 'missing_list'
             }
+            else if (maxTasks !== null && isTask && liveTaskCount >= maxTasks) {
+              status = 'limit_exceeded'
+            }
             else if (applyChanges) {
+              if (isTask)
+                liveTaskCount += 1
               toInsert.push({ resultIdx: results.length, item })
               status = 'created'
             }
             else {
+              if (isTask)
+                liveTaskCount += 1
               status = 'ready'
             }
+          }
+          else if (maxTasks !== null && isTask && liveTaskCount >= maxTasks) {
+            status = 'limit_exceeded'
           }
           else if (applyChanges) {
             if (item.kind === 'list')
               readyOrPlannedListIds.add(item.id)
+            if (isTask)
+              liveTaskCount += 1
             toInsert.push({ resultIdx: results.length, item })
             status = 'created'
           }
           else {
             if (item.kind === 'list')
               readyOrPlannedListIds.add(item.id)
+            if (isTask)
+              liveTaskCount += 1
             status = 'ready'
           }
 
@@ -664,6 +749,30 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
               .bind(uid),
           )
           plannedMeta.push({ stmtIdx: writeStmts.length, resultIdx, item })
+          const isLimitedItem = Boolean(maxTasks !== null && item.kind === 'task')
+          const itemLimitSql = isLimitedItem
+            ? ` AND (SELECT COUNT(*) FROM todo_records t WHERE t.uid = ? AND t.kind = 'task' AND t.deleted_at IS NULL) < ?`
+            : ''
+          const insertBindings: unknown[] = [
+            uid,
+            item.id,
+            item.kind,
+            valueJson,
+            item.listId,
+            nowIso,
+            uid,
+            attemptId,
+            uid,
+            item.id,
+            uid,
+            item.mutationId,
+            item.listId,
+            uid,
+            item.listId,
+          ]
+          if (isLimitedItem)
+            insertBindings.push(uid, maxTasks)
+
           writeStmts.push(
             db
               .prepare(
@@ -671,26 +780,10 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                  SELECT ?, ?, ?, 1, ?, ?, ?, NULL, (SELECT last_seq FROM todo_user_seq WHERE uid = ?), ?
                  WHERE NOT EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ?)
                    AND NOT EXISTS (SELECT 1 FROM todo_mutations WHERE uid = ? AND mutation_id = ?)
-                   AND (? IS NULL OR EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ? AND kind = 'list' AND deleted_at IS NULL))
+                   AND (? IS NULL OR EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ? AND kind = 'list' AND deleted_at IS NULL))${itemLimitSql}
                  RETURNING id`,
               )
-              .bind(
-                uid,
-                item.id,
-                item.kind,
-                valueJson,
-                item.listId,
-                nowIso,
-                uid,
-                attemptId,
-                uid,
-                item.id,
-                uid,
-                item.mutationId,
-                item.listId,
-                uid,
-                item.listId,
-              ),
+              .bind(...insertBindings),
           )
           writeStmts.push(
             db
@@ -721,6 +814,17 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         const collided = plannedMeta.filter(meta => (writeRes[meta.stmtIdx]?.results?.length ?? 0) === 0)
         if (collided.length) {
           const postState = await loadBatchState(collided.map(c => c.item))
+          let postLiveCount = 0
+          if (maxTasks !== null) {
+            const liveRow = await db
+              .prepare(
+                `SELECT COUNT(*) AS cnt FROM todo_records
+                 WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL`,
+              )
+              .bind(uid)
+              .first<{ cnt?: number }>()
+            postLiveCount = Number(liveRow?.cnt ?? 0)
+          }
           for (const entry of collided) {
             const settled = evaluateItemStatus(entry.item, postState)
             if (settled) {
@@ -729,12 +833,18 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             else if (entry.item.listId) {
               const parent = postState.existingRecords.get(entry.item.listId)
               const hasLiveParent = Boolean(parent && parent.kind === 'list' && parent.deleted_at === null)
-              results[entry.resultIdx] = {
-                id: entry.item.id,
-                status: hasLiveParent
-                  ? 'conflict'
-                  : 'missing_list',
+              if (!hasLiveParent) {
+                results[entry.resultIdx] = { id: entry.item.id, status: 'missing_list' }
               }
+              else if (maxTasks !== null && entry.item.kind === 'task' && postLiveCount >= maxTasks) {
+                results[entry.resultIdx] = { id: entry.item.id, status: 'limit_exceeded' }
+              }
+              else {
+                results[entry.resultIdx] = { id: entry.item.id, status: 'conflict' }
+              }
+            }
+            else if (maxTasks !== null && entry.item.kind === 'task' && postLiveCount >= maxTasks) {
+              results[entry.resultIdx] = { id: entry.item.id, status: 'limit_exceeded' }
             }
             else {
               results[entry.resultIdx] = { id: entry.item.id, status: 'conflict' }

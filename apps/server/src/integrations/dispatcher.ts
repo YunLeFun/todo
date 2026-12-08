@@ -1,3 +1,4 @@
+import type { EntitlementResolver } from '../entitlements/types.js'
 import type { TodoStore } from '../todo/store.js'
 import type {
   IntegrationProvider,
@@ -19,6 +20,7 @@ export interface CreateIntegrationDispatcherOptions {
   integrationStore?: IntegrationStore
   providers?: Array<IntegrationProvider<any>>
   encryptionKey: string
+  entitlementResolver?: EntitlementResolver
   dotApiBaseUrl?: string
   defaultLink?: string
   fetchImpl?: typeof fetch
@@ -49,6 +51,7 @@ export interface IntegrationListPayload {
 export interface IntegrationDispatcher {
   isEncryptionConfigured: () => boolean
   listForUser: (uid: string) => Promise<IntegrationListPayload>
+  getLastPushedAtForUser: (uid: string, providerId: string) => Promise<string | null>
   upsertForUser: (uid: string, providerId: string, input: UpsertIntegrationInput) => Promise<SanitizedIntegrationView>
   deleteForUser: (uid: string, providerId: string) => Promise<void>
   pushNowForUser: (
@@ -154,6 +157,12 @@ export function createIntegrationDispatcher(options: CreateIntegrationDispatcher
     if (!options.integrationStore || !options.encryptionKey)
       return
     try {
+      if (options.entitlementResolver) {
+        const entitlements = await options.entitlementResolver.resolve(uid, 'todo-server')
+        if (!entitlements.features.dotAutoPush)
+          return
+      }
+
       const rows = await options.integrationStore.listUserIntegrations(uid)
       const activeRows = rows.filter((row) => {
         const provider = providerMap.get(row.provider)
@@ -236,6 +245,14 @@ export function createIntegrationDispatcher(options: CreateIntegrationDispatcher
           .filter(row => providerMap.has(row.provider))
           .map(sanitizeStoredIntegration),
       }
+    },
+
+    async getLastPushedAtForUser(uid: string, providerId: string): Promise<string | null> {
+      if (!options.integrationStore)
+        return null
+      getProviderOrThrow(providerId)
+      const row = await options.integrationStore.getUserIntegration(uid, providerId)
+      return row?.lastPushedAt ?? null
     },
 
     async upsertForUser(uid: string, providerId: string, input: UpsertIntegrationInput): Promise<SanitizedIntegrationView> {

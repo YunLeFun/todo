@@ -17,7 +17,7 @@ export {
   type CreateAttachmentQuotaResolverOptions,
   type ResolvedUserQuota,
 } from './attachments/quota.js'
-export { createAttachmentRoutes, type CreateAttachmentRoutesOptions } from './attachments/routes.js'
+export { createAttachmentRoutes, type CreateAttachmentRoutesOptions, createInternalStorageRoutes, type CreateInternalStorageRoutesOptions } from './attachments/routes.js'
 export {
   type AttachmentQuotaSnapshot,
   type AttachmentUsageSummary,
@@ -47,6 +47,22 @@ export { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 export { createSelfHostedAuthVerifier, type SelfHostedAuthVerifierOptions } from './auth/self-hosted-verifier.js'
 export { type AuthPrincipal, AuthVerificationError, type AuthVerifier } from './auth/types.js'
 export { type AuthMode, DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS, type OAuthClientRegistration, resolveServerConfig, type ServerConfig } from './config.js'
+export {
+  createEntitlementResolver,
+  type CreateEntitlementResolverOptions,
+} from './entitlements/resolver.js'
+export { createEntitlementRoutes, type CreateEntitlementRoutesOptions } from './entitlements/routes.js'
+export {
+  DEFAULT_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS,
+  DEFAULT_FREE_MAX_TASKS,
+  type EntitlementResolveOptions,
+  type EntitlementResolver,
+  type EntitlementTier,
+  type MembershipCheckStatus,
+  type ResolvedUserEntitlements,
+  type TodoEntitlementsSnapshot,
+  type TodoUsageSummary,
+} from './entitlements/types.js'
 export {
   createIntegrationDispatcher,
   type CreateIntegrationDispatcherOptions,

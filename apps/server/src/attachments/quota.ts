@@ -99,7 +99,13 @@ export function createAttachmentQuotaResolver(
   if (options.resolveMembershipActive) {
     const checkMembership = options.resolveMembershipActive
     return async (uid, clientId) => {
-      const membershipActive = await checkMembership(uid, clientId).catch(() => false)
+      let membershipActive: boolean
+      try {
+        membershipActive = await checkMembership(uid, clientId)
+      }
+      catch {
+        throw new AttachmentQuotaUnavailableError()
+      }
       return {
         quotaBytes: membershipActive ? memberQuotaBytes : userQuotaBytes,
         externalUsedBytes: 0,
