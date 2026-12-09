@@ -1,6 +1,8 @@
 import BackgroundTasks
 import Foundation
 import XCTest
+import class YunleAuth.InMemorySharedAccountHintStorage
+import struct YunleAuth.YunleSharedAccountHint
 @testable import YunleTodo
 
 nonisolated final class TodoAppContainerTests: XCTestCase {
@@ -141,5 +143,43 @@ nonisolated final class TodoAppContainerTests: XCTestCase {
                 .cancel(TodoConfig.backgroundSyncTaskIdentifier),
             ]
         )
+    }
+
+    @MainActor
+    func testSharedAccountHintPreservesForeignHintWhenGuestAndSyncsSignedInLifecycle() throws {
+        let hintStore = InMemorySharedAccountHintStorage()
+        let foreignHint = YunleSharedAccountHint(
+            uid: "u-life",
+            displayName: "云生用户",
+            avatarURL: "https://cdn.yunle.fun/life.png",
+            sourceApp: "life",
+            updatedAtMs: 50
+        )
+        hintStore.writeHint(foreignHint)
+
+        let guestContainer = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            sharedHintStore: hintStore,
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true
+        )
+        XCTAssertEqual(guestContainer.sharedHint, foreignHint)
+        XCTAssertEqual(hintStore.readHint(), foreignHint)
+
+        let authStorage = try makeAuthenticatedStorage()
+        let authContainer = TodoAppContainer(
+            authStorage: authStorage,
+            sharedHintStore: hintStore,
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true
+        )
+        XCTAssertEqual(authContainer.sharedHint?.uid, "uid-test-1")
+        XCTAssertEqual(authContainer.sharedHint?.displayName, "测试用户")
+        XCTAssertEqual(authContainer.sharedHint?.sourceApp, "todo")
+        XCTAssertEqual(hintStore.readHint()?.uid, "uid-test-1")
+
+        authContainer.signOut()
+        XCTAssertNil(authContainer.sharedHint)
+        XCTAssertNil(hintStore.readHint())
     }
 }

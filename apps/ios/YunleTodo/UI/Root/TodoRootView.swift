@@ -159,6 +159,8 @@ struct TodoRootView: View {
         )) {
             AccountSyncSheet(
                 authSnapshot: authSnapshot,
+                sharedHint: container.sharedHint,
+                onReloadSharedHint: { container.reloadSharedHint() },
                 snapshot: snapshot,
                 syncState: syncState,
                 guestMigratableCount: repo.localGuestMigratableCount(),

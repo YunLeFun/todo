@@ -1,8 +1,12 @@
 import SwiftUI
+import YunleAccountUI
 import YunleAuth
+import YunleSupportUI
 
 struct AccountSyncSheet: View {
     let authSnapshot: AuthSnapshot
+    var sharedHint: YunleSharedAccountHint? = nil
+    var onReloadSharedHint: (() -> Void)? = nil
     let snapshot: TodoUiSnapshot
     let syncState: SyncUiState
     let guestMigratableCount: Int
@@ -219,6 +223,15 @@ struct AccountSyncSheet: View {
                         }
                     }
                 }
+
+                SupportAppsSection(currentProductID: "todo") { url in
+                    openURL(url)
+                }
+
+                SupportSocialSection(
+                    openWebsite: { url in openURL(url) },
+                    copyOfficialAccount: { UIPasteboard.general.string = $0 }
+                )
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(.compact)
@@ -252,38 +265,82 @@ struct AccountSyncSheet: View {
         Section {
             switch authSnapshot.status {
             case .guest:
-                Button {
-                    Task { await onStartLogin(false) }
-                } label: {
-                    HStack(spacing: 14) {
-                        AccountAvatarView(
-                            authSnapshot: authSnapshot,
-                            tint: TodoColors.accent,
-                            fallbackIcon: "person.crop.circle.fill",
-                            size: 54
-                        )
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("登录云乐坊账号")
-                                .font(.headline)
-                                .foregroundStyle(TodoColors.accent)
-                            Text("开启 Web、Android 与 iOS 多端增量同步")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
+                Group {
+                    if let hint = sharedHint {
+                        Button {
+                            Task { await onStartLogin(false) }
+                        } label: {
+                            HStack(spacing: 14) {
+                                YunleAccountAvatar(
+                                    url: YunleAccountAvatar.validatedAvatarURL(hint.avatarURL),
+                                    size: 54,
+                                    isAuthenticated: false
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("继续使用「\(hint.displayName)」")
+                                        .font(.headline)
+                                        .foregroundStyle(TodoColors.accent)
+                                    Text("已在本机其他云乐坊应用中登录")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if authSnapshot.busy {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "chevron.right")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
                         }
-                        Spacer()
-                        if authSnapshot.busy {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "chevron.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary)
+                        .disabled(authSnapshot.busy)
+
+                        Button("使用其他账号登录") {
+                            Task { await onStartLogin(true) }
                         }
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .disabled(authSnapshot.busy)
+                    } else {
+                        Button {
+                            Task { await onStartLogin(false) }
+                        } label: {
+                            HStack(spacing: 14) {
+                                AccountAvatarView(
+                                    authSnapshot: authSnapshot,
+                                    tint: TodoColors.accent,
+                                    fallbackIcon: "person.crop.circle.fill",
+                                    size: 54
+                                )
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text("登录云乐坊账号")
+                                        .font(.headline)
+                                        .foregroundStyle(TodoColors.accent)
+                                    Text("开启 Web、Android 与 iOS 多端增量同步")
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if authSnapshot.busy {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                } else {
+                                    Image(systemName: "chevron.right")
+                                        .font(.footnote.weight(.semibold))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .disabled(authSnapshot.busy)
                     }
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
                 }
-                .disabled(authSnapshot.busy)
+                .onAppear { onReloadSharedHint?() }
 
             case .authenticated:
                 NavigationLink {
@@ -591,39 +648,17 @@ struct AccountAvatarView: View {
     let fallbackIcon: String
     var size: CGFloat = 38
 
-    private static func isLoopbackHost(_ host: String) -> Bool {
-        let lower = host.lowercased()
-        return lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]" || lower.hasSuffix(".localhost")
+    private static var allowsLoopbackAvatar: Bool {
+        guard let host = URL(string: TodoConfig.authOrigin)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.hasSuffix(".localhost")
     }
 
-    private var validAvatarURL: URL? {
-        guard authSnapshot.status != .guest,
-              let raw = authSnapshot.avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              raw.count <= 512,
-              let components = URLComponents(string: raw),
-              components.user == nil,
-              components.password == nil,
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host?.lowercased(),
-              !host.isEmpty
-        else {
-            return nil
-        }
-        if scheme == "https" {
-            return components.url
-        }
-        if scheme == "http",
-           let authHost = URL(string: TodoConfig.authOrigin)?.host,
-           Self.isLoopbackHost(authHost),
-           Self.isLoopbackHost(host)
-        {
-            return components.url
-        }
-        return nil
+    static func validatedAvatarURL(for authSnapshot: AuthSnapshot) -> URL? {
+        guard authSnapshot.status != .guest else { return nil }
+        return YunleAccountAvatar.validatedAvatarURL(authSnapshot.avatarUrl, allowLoopbackHTTP: allowsLoopbackAvatar)
     }
 
-    private var avatarInitial: String? {
+    static func avatarInitial(for authSnapshot: AuthSnapshot) -> String? {
         guard authSnapshot.status != .guest,
               let name = authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
               let first = name.first
@@ -634,45 +669,17 @@ struct AccountAvatarView: View {
     }
 
     var body: some View {
-        ZStack {
-            Circle()
-                .fill(tint.opacity(0.14))
-                .frame(width: size, height: size)
-
-            if let url = validAvatarURL {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .scaledToFill()
-                    default:
-                        fallbackContent
-                    }
-                }
-                .frame(width: size, height: size)
-                .clipShape(Circle())
-            } else {
-                fallbackContent
-            }
-        }
+        YunleAccountAvatar(
+            url: Self.validatedAvatarURL(for: authSnapshot),
+            size: size,
+            isAuthenticated: authSnapshot.status != .guest,
+            fallbackSymbol: fallbackIcon,
+            fallbackText: Self.avatarInitial(for: authSnapshot),
+            fallbackColor: tint
+        )
         .overlay(
             Circle()
                 .strokeBorder(.separator.opacity(0.5), lineWidth: 0.5)
         )
-        .frame(width: size, height: size)
-    }
-
-    @ViewBuilder
-    private var fallbackContent: some View {
-        if let initial = avatarInitial {
-            Text(initial)
-                .font(.system(size: size * 0.42, weight: .semibold))
-                .foregroundStyle(tint)
-        } else {
-            Image(systemName: fallbackIcon)
-                .font(.system(size: size * 0.44, weight: .medium))
-                .foregroundStyle(tint)
-        }
     }
 }

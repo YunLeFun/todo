@@ -14,6 +14,7 @@ import WidgetKit
 final class TodoAppContainer {
     private let backgroundSyncScheduler: BackgroundSyncScheduling
     private let enableBackgroundSync: Bool
+    private let sharedHintStore: any YunleSharedAccountHintStorage
 
     private(set) var localStore: SqliteTodoLocalStore?
     private(set) var authManager: TodoAuthManager
@@ -25,6 +26,7 @@ final class TodoAppContainer {
 
     private(set) var storageUnavailableError: String?
     private(set) var authSnapshot: AuthSnapshot
+    private(set) var sharedHint: YunleSharedAccountHint?
     private(set) var entitlements: TodoEntitlementsSnapshot?
     private(set) var isLoadingEntitlements: Bool = false
     var pendingDeepLinkTaskId: String?
@@ -40,16 +42,20 @@ final class TodoAppContainer {
 
     init(
         authStorage: AuthSessionStorage? = nil,
+        sharedHintStore: (any YunleSharedAccountHintStorage)? = nil,
         backgroundSyncScheduler: BackgroundSyncScheduling? = nil,
         isXCTest: Bool = TodoConfig.isRunningUnderXCTest
     ) {
         let resolvedAuthStorage: AuthSessionStorage = authStorage ?? (isXCTest ? InMemoryAuthStorage() : KeychainAuthStorage())
+        let resolvedSharedHintStore: any YunleSharedAccountHintStorage = sharedHintStore ?? ((authStorage == nil && !isXCTest) ? KeychainSharedAccountHintStore() : InMemorySharedAccountHintStorage())
         let resolvedBackgroundScheduler: BackgroundSyncScheduling = backgroundSyncScheduler ?? SystemBackgroundSyncScheduler.shared
+        self.sharedHintStore = resolvedSharedHintStore
         self.backgroundSyncScheduler = resolvedBackgroundScheduler
         self.enableBackgroundSync = (backgroundSyncScheduler != nil) || !isXCTest
         let authManager = TodoAuthManager(storage: resolvedAuthStorage)
         self.authManager = authManager
         self.authSnapshot = authManager.snapshot
+        self.sharedHint = resolvedSharedHintStore.readHint()
 
         let initResult = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
         self.localStore = initResult.store
@@ -144,12 +150,14 @@ final class TodoAppContainer {
         }
 
         applyAuthSnapshotToRepository(authManager.snapshot)
+        syncSharedHint(for: authManager.snapshot)
 
         self.authObserverId = authManager.observeSnapshot { [weak self] snapshot in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.authSnapshot = snapshot
                 self.applyAuthSnapshotToRepository(snapshot)
+                self.syncSharedHint(for: snapshot)
             }
         }
 
@@ -420,8 +428,38 @@ final class TodoAppContainer {
         }
     }
 
+    func reloadSharedHint() {
+        guard authSnapshot.status != .authenticated else { return }
+        sharedHint = sharedHintStore.readHint()
+    }
+
+    private func syncSharedHint(for snapshot: AuthSnapshot) {
+        if snapshot.status == .authenticated,
+           let uid = snapshot.uid?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !uid.isEmpty
+        {
+            let trimmedName = snapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = (trimmedName?.isEmpty == false) ? trimmedName! : "云乐坊用户"
+            let hint = YunleSharedAccountHint(
+                uid: uid,
+                displayName: resolvedName,
+                avatarURL: snapshot.avatarUrl,
+                sourceApp: "todo"
+            )
+            sharedHintStore.writeHint(hint)
+            sharedHint = hint
+        } else if snapshot.status == .guest {
+            reloadSharedHint()
+        }
+    }
+
     func signOut() {
+        let currentUID = authSnapshot.uid
         guard authManager.signOut() else { return }
+        if let existing = sharedHintStore.readHint(), currentUID == nil || existing.uid == currentUID {
+            sharedHintStore.writeHint(nil)
+            sharedHint = nil
+        }
         syncTask?.cancel()
         notificationScheduler.invalidatePendingPasses()
         if enableBackgroundSync {

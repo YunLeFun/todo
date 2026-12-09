@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 import YunleAccountUI
 import YunleAuth
+import YunleSupportUI
 
 struct AccountDetailView: View {
     let authSnapshot: AuthSnapshot
@@ -24,23 +25,17 @@ struct AccountDetailView: View {
     var body: some View {
         List {
             Section {
-                VStack(spacing: 8) {
-                    AccountAvatarView(
-                        authSnapshot: authSnapshot,
-                        tint: statusColor,
-                        fallbackIcon: statusIcon,
-                        size: 76
-                    )
-
-                    Text(displayName)
-                        .font(.title2.weight(.semibold))
-                        .multilineTextAlignment(.center)
-
-                    Text(statusSubtitle)
-                        .font(.subheadline)
-                        .foregroundStyle(authSnapshot.status == .reauthRequired ? TodoColors.overdueRed : .secondary)
-                        .multilineTextAlignment(.center)
-
+                YunleAccountHeaderView(
+                    displayName: displayName,
+                    subtitle: statusSubtitle,
+                    subtitleColor: authSnapshot.status == .reauthRequired ? TodoColors.overdueRed : .secondary,
+                    avatarURL: AccountAvatarView.validatedAvatarURL(for: authSnapshot),
+                    avatarSize: 76,
+                    isBusy: authSnapshot.busy,
+                    fallbackSymbol: statusIcon,
+                    fallbackText: AccountAvatarView.avatarInitial(for: authSnapshot),
+                    fallbackColor: statusColor
+                ) {
                     if let uid = authSnapshot.uid, !uid.isEmpty {
                         Button {
                             copyUid(uid)
@@ -60,8 +55,6 @@ struct AccountDetailView: View {
                         .accessibilityLabel("复制用户 UID")
                     }
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
             }
             .listRowBackground(Color.clear)
             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 4, trailing: 16))
