@@ -43,6 +43,7 @@ export interface TodoApiClientOptions {
   apiOrigin: string
   tokenManager: Pick<TokenManager, 'getAccessToken'>
   fetchImpl?: typeof fetch
+  retryDelaysMs?: number[]
 }
 
 export interface TodoApiClient {
@@ -56,27 +57,64 @@ export interface TodoApiClient {
   deleteAttachment: (taskId: string, attachmentId: string, expectedUid?: string, expectedSessionId?: string) => Promise<MutationSuccessResponse>
 }
 
+const DEFAULT_RETRY_DELAYS_MS = [300, 800]
+
+function isRetriableNetworkError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'AbortError')
+    return false
+  if (error instanceof Error && error.name === 'AbortError')
+    return false
+  return true
+}
+
+function waitRetryDelay(delayMs: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, delayMs))
+}
+
 /**
  * Create an HTTP client for `/v1/todos` with UID/session-bound tokens, 401 refresh-and-retry, and subject verification.
  */
 export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClient {
   const fetchImpl = options.fetchImpl ?? fetch
+  const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RETRY_DELAYS_MS
+
+  async function fetchWithRetry(
+    url: string,
+    init: RequestInit,
+    retryable: boolean,
+  ): Promise<Response> {
+    let attempt = 0
+    while (true) {
+      try {
+        return await fetchImpl(url, init)
+      }
+      catch (error) {
+        if (!retryable || attempt >= retryDelaysMs.length || !isRetriableNetworkError(error))
+          throw error
+        const delayMs = retryDelaysMs[attempt] ?? 0
+        attempt += 1
+        if (delayMs > 0)
+          await waitRetryDelay(delayMs)
+      }
+    }
+  }
 
   async function requestWithAuth(
     path: string,
     init: RequestInit,
     expectedUid?: string,
     expectedSessionId?: string,
+    retryable = true,
   ): Promise<Response> {
     const token = await options.tokenManager.getAccessToken({ expectedUid, expectedSessionId })
-    let response = await fetchImpl(`${options.apiOrigin}${path}`, {
+    let response = await fetchWithRetry(`${options.apiOrigin}${path}`, {
       ...init,
       credentials: 'omit',
       headers: {
         ...init.headers,
         Authorization: `Bearer ${token}`,
       },
-    })
+    }, retryable)
 
     if (response.status === 401) {
       const refreshed = await options.tokenManager.getAccessToken({
@@ -84,14 +122,14 @@ export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClien
         expectedUid,
         expectedSessionId,
       })
-      response = await fetchImpl(`${options.apiOrigin}${path}`, {
+      response = await fetchWithRetry(`${options.apiOrigin}${path}`, {
         ...init,
         credentials: 'omit',
         headers: {
           ...init.headers,
           Authorization: `Bearer ${refreshed}`,
         },
-      })
+      }, retryable)
     }
 
     return response
@@ -184,6 +222,7 @@ export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClien
         },
         expectedUid,
         expectedSessionId,
+        false,
       )
       if (!response.ok)
         throw await parseError(response)

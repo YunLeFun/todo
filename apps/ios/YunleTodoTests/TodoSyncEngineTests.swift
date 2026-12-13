@@ -616,6 +616,122 @@ nonisolated final class TodoSyncEngineTests: XCTestCase {
         XCTAssertEqual(try store.tryListMutations(uid: "u-cap").count, 1)
         XCTAssertNotNil(store.getRecord(uid: "u-cap", id: thirdId))
     }
+
+    func testHttpClientRetriesTransientNetworkLossOnSyncAndMutationWithConnectionReset() async throws {
+        let syncCounter = AttemptCounter()
+        let mutationCounter = AttemptCounter()
+        let resetCounter = AttemptCounter()
+
+        let api = URLSessionTodoApiClient(
+            tokenProvider: { _, _, _ in "test-token" },
+            transport: { request in
+                XCTAssertFalse(request.assumesHTTP3Capable)
+                let path = request.url?.path ?? ""
+                if path.hasSuffix("/sync") {
+                    let count = await syncCounter.increment()
+                    if count == 1 {
+                        throw URLError(.networkConnectionLost)
+                    }
+                    let resp = HTTPURLResponse(
+                        url: request.url!,
+                        statusCode: 200,
+                        httpVersion: nil,
+                        headerFields: ["Yunle-Todo-Subject": "u-retry-ok"]
+                    )!
+                    return (Data(#"{"records":[],"cursor":"1","hasMore":false}"#.utf8), resp)
+                }
+                let count = await mutationCounter.increment()
+                if count == 1 {
+                    throw URLError(.networkConnectionLost)
+                }
+                let resp = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let payload = #"{"record":{"id":"t1","kind":"task","version":1,"value":{"title":"恢复同步","status":"notStarted"},"updatedAt":"2026-12-01T10:00:00Z","deletedAt":null}}"#
+                return (Data(payload.utf8), resp)
+            },
+            retryDelaysNanoseconds: [1_000_000],
+            onResetConnections: {
+                await resetCounter.increment()
+            }
+        )
+
+        let syncPage = try await api.sync(cursor: "0", limit: 100, expectedUid: "u-retry-ok")
+        XCTAssertEqual(syncPage.cursor, "1")
+        let syncAttempts = await syncCounter.value()
+        XCTAssertEqual(syncAttempts, 2)
+
+        let mutationResult = try await api.applyMutation(
+            QueuedMutation(
+                uid: "u-retry-ok",
+                mutationId: "m-retry-1",
+                id: "t1",
+                kind: .task,
+                version: 0,
+                valueJson: TodoJson.buildNewTaskJson(title: "恢复同步"),
+                createdAt: 1,
+                removeGroup: false
+            ),
+            expectedUid: "u-retry-ok"
+        )
+        XCTAssertEqual(mutationResult.record.version, 1)
+        let mutationAttempts = await mutationCounter.value()
+        let resetCalls = await resetCounter.value()
+        XCTAssertEqual(mutationAttempts, 2)
+        XCTAssertEqual(resetCalls, 2)
+    }
+
+    func testHttpClientDoesNotRetryCancellationAndExhaustsPersistentNetworkLoss() async {
+        let cancelCounter = AttemptCounter()
+        let cancelClient = URLSessionTodoApiClient(
+            tokenProvider: { _, _, _ in "test-token" },
+            transport: { _ in
+                await cancelCounter.increment()
+                throw URLError(.cancelled)
+            },
+            retryDelaysNanoseconds: [1_000_000, 1_000_000]
+        )
+
+        do {
+            _ = try await cancelClient.sync(cursor: "0", limit: 100, expectedUid: "u1")
+            XCTFail("Expected URLError.cancelled")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .cancelled)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        let cancelAttempts = await cancelCounter.value()
+        XCTAssertEqual(cancelAttempts, 1)
+
+        let lossCounter = AttemptCounter()
+        let lossClient = URLSessionTodoApiClient(
+            tokenProvider: { _, _, _ in "test-token" },
+            transport: { _ in
+                await lossCounter.increment()
+                throw URLError(.networkConnectionLost)
+            },
+            retryDelaysNanoseconds: [1_000_000, 1_000_000]
+        )
+
+        do {
+            _ = try await lossClient.sync(cursor: "0", limit: 100, expectedUid: "u1")
+            XCTFail("Expected URLError.networkConnectionLost")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .networkConnectionLost)
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+        let lossAttempts = await lossCounter.value()
+        XCTAssertEqual(lossAttempts, 3)
+    }
+}
+
+private actor AttemptCounter {
+    private var count = 0
+    @discardableResult
+    func increment() -> Int {
+        count += 1
+        return count
+    }
+    func value() -> Int { count }
 }
 
 private actor CapMockState {

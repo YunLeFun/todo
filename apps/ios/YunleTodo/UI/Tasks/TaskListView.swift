@@ -103,6 +103,11 @@ struct TaskListView: View {
                         authSnapshot: authSnapshot,
                         syncState: syncState,
                         onOpenAccount: onOpenAccountSheet,
+                        onRetry: {
+                            Task {
+                                await onSyncNow()
+                            }
+                        },
                         onDismiss: onDismissSyncNotices
                     )
                     .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
@@ -691,6 +696,7 @@ private struct SyncBannerView: View {
     let authSnapshot: AuthSnapshot
     let syncState: SyncUiState
     let onOpenAccount: () -> Void
+    let onRetry: () -> Void
     let onDismiss: () -> Void
 
     var body: some View {
@@ -714,6 +720,11 @@ private struct SyncBannerView: View {
                     Text(error)
                         .font(.caption)
                     Spacer()
+                    Button("重试", action: onRetry)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .font(.caption.weight(.semibold))
+                        .disabled(syncState.isSyncing)
                     Button("关闭", action: onDismiss)
                         .buttonStyle(.bordered)
                         .controlSize(.small)

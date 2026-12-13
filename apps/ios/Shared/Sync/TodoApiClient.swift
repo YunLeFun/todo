@@ -62,16 +62,30 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
     private let normalizedApiOrigin: String
     private let tokenProvider: TokenProvider
     private let transport: HttpTransport
+    private let retryDelaysNanoseconds: [UInt64]
+    private let resetConnections: @Sendable () async -> Void
 
     init(
         apiOrigin: String = TodoConfig.apiOrigin,
         tokenProvider: @escaping TokenProvider,
-        transport: HttpTransport? = nil
+        transport: HttpTransport? = nil,
+        retryDelaysNanoseconds: [UInt64] = TransientNetworkRetry.defaultDelaysNanoseconds,
+        onResetConnections: (@Sendable () async -> Void)? = nil
     ) {
         self.normalizedApiOrigin = apiOrigin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.tokenProvider = tokenProvider
         self.transport = transport ?? { request in
             try await SharedHttpSession.ephemeral.data(for: request)
+        }
+        self.retryDelaysNanoseconds = retryDelaysNanoseconds
+        if let onResetConnections {
+            self.resetConnections = onResetConnections
+        } else if transport == nil {
+            self.resetConnections = {
+                await SharedHttpSession.resetConnections()
+            }
+        } else {
+            self.resetConnections = {}
         }
     }
 
@@ -276,13 +290,21 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         var request = URLRequest(url: url)
         request.httpMethod = method
         request.timeoutInterval = 20
+        request.assumesHTTP3Capable = false
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let jsonBody {
             request.httpBody = jsonBody
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
-        let (data, response) = try await transport(request)
+        let finalRequest = request
+        let currentTransport = transport
+        let (data, response) = try await TransientNetworkRetry.run(
+            delaysNanoseconds: retryDelaysNanoseconds,
+            onResetConnections: resetConnections
+        ) {
+            try await currentTransport(finalRequest)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw TodoApiError(status: 502, code: "invalid_response", message: "网络响应格式无效")
         }

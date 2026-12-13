@@ -9,12 +9,52 @@ import YunleAuth
 import WidgetKit
 #endif
 
+nonisolated struct NetworkPathSignature: Equatable, Sendable {
+    let isSatisfied: Bool
+    let interfaceSignature: [String]
+    let isExpensive: Bool
+    let isConstrained: Bool
+
+    init(
+        isSatisfied: Bool,
+        interfaceSignature: [String],
+        isExpensive: Bool = false,
+        isConstrained: Bool = false
+    ) {
+        self.isSatisfied = isSatisfied
+        self.interfaceSignature = interfaceSignature
+        self.isExpensive = isExpensive
+        self.isConstrained = isConstrained
+    }
+
+    init(path: NWPath) {
+        self.isSatisfied = (path.status == .satisfied)
+        self.interfaceSignature = path.availableInterfaces
+            .map { "\(Self.interfaceTypeLabel($0.type)):\($0.name)" }
+            .sorted()
+        self.isExpensive = path.isExpensive
+        self.isConstrained = path.isConstrained
+    }
+
+    private static func interfaceTypeLabel(_ type: NWInterface.InterfaceType) -> String {
+        switch type {
+        case .wifi: "wifi"
+        case .cellular: "cellular"
+        case .wiredEthernet: "wired"
+        case .loopback: "loopback"
+        case .other: "other"
+        @unknown default: "unknown"
+        }
+    }
+}
+
 @MainActor
 @Observable
 final class TodoAppContainer {
     private let backgroundSyncScheduler: BackgroundSyncScheduling
     private let enableBackgroundSync: Bool
     private let sharedHintStore: any YunleSharedAccountHintStorage
+    private let onNetworkRouteChanged: @Sendable () async -> Void
 
     private(set) var localStore: SqliteTodoLocalStore?
     private(set) var authManager: TodoAuthManager
@@ -39,11 +79,13 @@ final class TodoAppContainer {
     private var lastAppliedAuthKey: (status: AuthStatus, uid: String?, sessionId: String?)?
     private var pathMonitor: NWPathMonitor?
     private var wasOffline = false
+    private var lastNetworkPath: NetworkPathSignature?
 
     init(
         authStorage: AuthSessionStorage? = nil,
         sharedHintStore: (any YunleSharedAccountHintStorage)? = nil,
         backgroundSyncScheduler: BackgroundSyncScheduling? = nil,
+        onNetworkRouteChanged: (@Sendable () async -> Void)? = nil,
         isXCTest: Bool = TodoConfig.isRunningUnderXCTest
     ) {
         let resolvedAuthStorage: AuthSessionStorage = authStorage ?? (isXCTest ? InMemoryAuthStorage() : KeychainAuthStorage())
@@ -52,6 +94,15 @@ final class TodoAppContainer {
         self.sharedHintStore = resolvedSharedHintStore
         self.backgroundSyncScheduler = resolvedBackgroundScheduler
         self.enableBackgroundSync = (backgroundSyncScheduler != nil) || !isXCTest
+        if let onNetworkRouteChanged {
+            self.onNetworkRouteChanged = onNetworkRouteChanged
+        } else if isXCTest {
+            self.onNetworkRouteChanged = { @Sendable in }
+        } else {
+            self.onNetworkRouteChanged = { @Sendable in
+                await SharedHttpSession.resetConnections()
+            }
+        }
         let authManager = TodoAuthManager(storage: resolvedAuthStorage)
         self.authManager = authManager
         self.authSnapshot = authManager.snapshot
@@ -554,23 +605,43 @@ final class TodoAppContainer {
         return result
     }
 
+    func handleNetworkPathChange(_ signature: NetworkPathSignature) {
+        guard let previous = lastNetworkPath else {
+            lastNetworkPath = signature
+            wasOffline = !signature.isSatisfied
+            return
+        }
+        guard signature.isSatisfied else {
+            wasOffline = true
+            lastNetworkPath = signature
+            return
+        }
+
+        let recoveredFromOffline = wasOffline
+        let routeChanged = (previous != signature)
+        wasOffline = false
+        lastNetworkPath = signature
+        guard recoveredFromOffline || routeChanged else { return }
+
+        let resetHook = onNetworkRouteChanged
+        Task {
+            await resetHook()
+        }
+
+        if storageUnavailableError == nil,
+           authSnapshot.status == .authenticated,
+           recoveredFromOffline || repository.snapshot.pendingMutationCount > 0 || repository.syncState.lastError != nil
+        {
+            scheduleSync(debounced: true)
+        }
+    }
+
     private func startNetworkMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
-            let isSatisfied = (path.status == .satisfied)
+            let signature = NetworkPathSignature(path: path)
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                if isSatisfied {
-                    if self.wasOffline,
-                       self.authSnapshot.status == .authenticated,
-                       self.repository.snapshot.pendingMutationCount > 0
-                    {
-                        self.scheduleSync(debounced: false)
-                    }
-                    self.wasOffline = false
-                } else {
-                    self.wasOffline = true
-                }
+                self?.handleNetworkPathChange(signature)
             }
         }
         monitor.start(queue: DispatchQueue(label: "fun.yunle.todo.network-monitor"))

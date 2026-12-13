@@ -11,7 +11,9 @@ import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoEntitlementsUsage
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoRecord
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.IOException
@@ -58,6 +60,7 @@ class HttpTodoApiClient(
     private val apiOrigin: String = TodoConfig.API_ORIGIN,
     private val tokenProvider: suspend (forceRefresh: Boolean, expectedUid: String?, expectedSessionId: String?) -> String?,
     private val connectionFactory: (URL) -> HttpURLConnection = { it.openConnection() as HttpURLConnection },
+    private val retryDelaysMs: List<Long> = listOf(300L, 800L),
 ) : TodoApiClient {
 
     override suspend fun sync(
@@ -180,12 +183,37 @@ class HttpTodoApiClient(
     ): HttpResponse {
         val token = tokenProvider(false, expectedUid, expectedSessionId)
             ?: throw TodoApiException(401, "unauthenticated", "尚未登录云乐坊账号")
-        val first = execute(path, method, token, jsonBody)
+        val first = executeWithRetry(path, method, token, jsonBody)
         if (first.status == 401) {
             val refreshed = tokenProvider(true, expectedUid, expectedSessionId) ?: return first
-            return execute(path, method, refreshed, jsonBody)
+            return executeWithRetry(path, method, refreshed, jsonBody)
         }
         return first
+    }
+
+    private suspend fun executeWithRetry(
+        path: String,
+        method: String,
+        token: String,
+        jsonBody: String?,
+    ): HttpResponse {
+        var attempt = 0
+        while (true) {
+            try {
+                return execute(path, method, token, jsonBody)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: IOException) {
+                if (attempt >= retryDelaysMs.size) {
+                    throw e
+                }
+                val delayMs = retryDelaysMs[attempt]
+                attempt += 1
+                if (delayMs > 0L) {
+                    delay(delayMs)
+                }
+            }
+        }
     }
 
     private fun execute(

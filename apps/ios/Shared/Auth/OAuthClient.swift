@@ -10,6 +10,64 @@ typealias HttpTransport = YunleAuth.AuthHttpTransport
 
 nonisolated enum SharedHttpSession {
     static let ephemeral: URLSession = YunleAuth.SharedAuthHttpSession.ephemeral
+
+    static func resetConnections() async {
+        await ephemeral.reset()
+    }
+}
+
+nonisolated enum TransientNetworkRetry {
+    static let defaultDelaysNanoseconds: [UInt64] = [300_000_000, 800_000_000]
+
+    private static let retriableUrlErrorCodes: Set<URLError.Code> = [
+        .networkConnectionLost,
+        .timedOut,
+        .cannotConnectToHost,
+        .cannotFindHost,
+        .dnsLookupFailed,
+        .secureConnectionFailed,
+        .notConnectedToInternet,
+    ]
+
+    static func isRetriable(_ error: Error) -> Bool {
+        if error is CancellationError {
+            return false
+        }
+        if let urlError = error as? URLError {
+            return retriableUrlErrorCodes.contains(urlError.code)
+        }
+        let nsError = error as NSError
+        guard nsError.domain == NSURLErrorDomain else {
+            return false
+        }
+        let code = URLError.Code(rawValue: nsError.code)
+        return retriableUrlErrorCodes.contains(code)
+    }
+
+    static func run<T: Sendable>(
+        delaysNanoseconds: [UInt64] = defaultDelaysNanoseconds,
+        onResetConnections: (@Sendable () async -> Void)? = nil,
+        operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            do {
+                return try await operation()
+            } catch {
+                guard attempt < delaysNanoseconds.count, isRetriable(error) else {
+                    throw error
+                }
+                try Task.checkCancellation()
+                await onResetConnections?()
+                let delay = delaysNanoseconds[attempt]
+                attempt += 1
+                if delay > 0 {
+                    try await Task.sleep(nanoseconds: delay)
+                }
+            }
+        }
+    }
 }
 
 nonisolated final class OAuthClient: Sendable {
@@ -21,6 +79,8 @@ nonisolated final class OAuthClient: Sendable {
     let callbackScheme: String
     let callbackPath: String
     private let transport: HttpTransport
+    private let retryDelaysNanoseconds: [UInt64]
+    private let resetConnections: @Sendable () async -> Void
     private let sdkConfig: YunleAuthConfig
     private let sdkHttpClient: OAuthHttpClient
 
@@ -44,7 +104,9 @@ nonisolated final class OAuthClient: Sendable {
         scopes: String = TodoConfig.todoScopes,
         callbackScheme: String = TodoConfig.callbackScheme,
         callbackPath: String = TodoConfig.callbackPath,
-        transport: HttpTransport? = nil
+        transport: HttpTransport? = nil,
+        retryDelaysNanoseconds: [UInt64] = TransientNetworkRetry.defaultDelaysNanoseconds,
+        onResetConnections: (@Sendable () async -> Void)? = nil
     ) {
         self.authOrigin = authOrigin
         self.apiOrigin = apiOrigin
@@ -58,6 +120,16 @@ nonisolated final class OAuthClient: Sendable {
             try await SharedHttpSession.ephemeral.data(for: request)
         }
         self.transport = resolvedTransport
+        self.retryDelaysNanoseconds = retryDelaysNanoseconds
+        if let onResetConnections {
+            self.resetConnections = onResetConnections
+        } else if transport == nil {
+            self.resetConnections = {
+                await SharedHttpSession.resetConnections()
+            }
+        } else {
+            self.resetConnections = {}
+        }
 
         let trimmedAuth = authOrigin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let allowLocalhost = Self.isLoopbackOrigin(trimmedAuth)
@@ -161,10 +233,18 @@ nonisolated final class OAuthClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         request.timeoutInterval = 20
+        request.assumesHTTP3Capable = false
         request.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        let (_, response) = try await transport(request)
+        let finalRequest = request
+        let currentTransport = transport
+        let (_, response) = try await TransientNetworkRetry.run(
+            delaysNanoseconds: retryDelaysNanoseconds,
+            onResetConnections: resetConnections
+        ) {
+            try await currentTransport(finalRequest)
+        }
         guard let http = response as? HTTPURLResponse else {
             throw OAuthTokenError(status: 502, code: "invalid_response", message: "同步服务响应格式无效")
         }

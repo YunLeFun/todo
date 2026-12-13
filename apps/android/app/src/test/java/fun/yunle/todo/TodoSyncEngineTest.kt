@@ -597,4 +597,70 @@ class TodoSyncEngineTest {
         assertEquals(listOf(thirdId), store.listMutations("uid-cap").map { it.id })
         assertNotNull(store.getRecord("uid-cap", thirdId))
     }
+
+    @Test
+    fun httpClientRetriesTransientIoExceptionOnSyncAndMutation() = runTest {
+        var syncAttempts = 0
+        var mutationAttempts = 0
+        val mockClient = HttpTodoApiClient(
+            apiOrigin = "https://todo-api.yunle.fun",
+            tokenProvider = { _, _, _ -> "test-token" },
+            connectionFactory = { url ->
+                val out = java.io.ByteArrayOutputStream()
+                object : HttpURLConnection(url) {
+                    override fun connect() = Unit
+                    override fun disconnect() = Unit
+                    override fun usingProxy(): Boolean = false
+                    override fun getOutputStream(): java.io.OutputStream = out
+                    override fun getResponseCode(): Int {
+                        if (url.path.endsWith("/sync")) {
+                            syncAttempts += 1
+                            if (syncAttempts == 1) {
+                                throw java.io.IOException("connection lost")
+                            }
+                            return 200
+                        }
+                        mutationAttempts += 1
+                        if (mutationAttempts == 1) {
+                            throw java.io.IOException("connection lost")
+                        }
+                        return 200
+                    }
+
+                    override fun getInputStream(): InputStream {
+                        val payload = if (url.path.endsWith("/sync")) {
+                            """{"records":[],"cursor":"1","hasMore":false}"""
+                        } else {
+                            """{"record":{"id":"t1","kind":"task","version":1,"value":{"title":"恢复同步","status":"notStarted"},"updatedAt":"2026-12-01T10:00:00Z","deletedAt":null}}"""
+                        }
+                        return ByteArrayInputStream(payload.toByteArray())
+                    }
+
+                    override fun getHeaderField(name: String?): String? =
+                        if (name.equals("Yunle-Todo-Subject", ignoreCase = true)) "u-retry" else null
+                }
+            },
+            retryDelaysMs = listOf(1L),
+        )
+
+        val page = mockClient.sync(cursor = "0", limit = 100, expectedUid = "u-retry")
+        assertEquals("1", page.cursor)
+        assertEquals(2, syncAttempts)
+
+        val mutated = mockClient.applyMutation(
+            QueuedMutation(
+                uid = "u-retry",
+                mutationId = "m-retry-1",
+                id = "t1",
+                kind = TodoRecordKind.TASK,
+                version = 0,
+                valueJson = TodoJson.buildNewTaskJson("恢复同步"),
+                createdAt = 1L,
+                removeGroup = false,
+            ),
+            expectedUid = "u-retry",
+        )
+        assertEquals(1, mutated.record.version)
+        assertEquals(2, mutationAttempts)
+    }
 }

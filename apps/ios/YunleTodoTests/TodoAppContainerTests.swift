@@ -182,4 +182,58 @@ nonisolated final class TodoAppContainerTests: XCTestCase {
         XCTAssertNil(authContainer.sharedHint)
         XCTAssertNil(hintStore.readHint())
     }
+
+    @MainActor
+    func testNetworkPathChangeResetsConnectionsOnVpnSwitchAndOfflineRecovery() async throws {
+        let resetRecorder = RouteResetRecorder()
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            onNetworkRouteChanged: {
+                await resetRecorder.increment()
+            },
+            isXCTest: true
+        )
+
+        // Initial baseline path should not trigger connection reset.
+        container.handleNetworkPathChange(
+            NetworkPathSignature(isSatisfied: true, interfaceSignature: ["wifi:en0"])
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        var count = await resetRecorder.value()
+        XCTAssertEqual(count, 0)
+
+        // Switching VPN (stays satisfied, adds utun4) triggers connection reset.
+        container.handleNetworkPathChange(
+            NetworkPathSignature(isSatisfied: true, interfaceSignature: ["other:utun4", "wifi:en0"])
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        count = await resetRecorder.value()
+        XCTAssertEqual(count, 1)
+
+        // Identical path update should not re-trigger.
+        container.handleNetworkPathChange(
+            NetworkPathSignature(isSatisfied: true, interfaceSignature: ["other:utun4", "wifi:en0"])
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        count = await resetRecorder.value()
+        XCTAssertEqual(count, 1)
+
+        // Offline -> online recovery triggers connection reset.
+        container.handleNetworkPathChange(
+            NetworkPathSignature(isSatisfied: false, interfaceSignature: [])
+        )
+        container.handleNetworkPathChange(
+            NetworkPathSignature(isSatisfied: true, interfaceSignature: ["other:utun4", "wifi:en0"])
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        count = await resetRecorder.value()
+        XCTAssertEqual(count, 2)
+    }
+}
+
+private actor RouteResetRecorder {
+    private var count = 0
+    func increment() { count += 1 }
+    func value() -> Int { count }
 }
