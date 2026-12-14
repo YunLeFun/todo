@@ -14,10 +14,10 @@ public static class Program
     {
         ComWrappersSupport.InitializeComWrappers();
 
-        // Phase 0 hook: Windows 11 Widget COM activation launches the packaged executable
+        // Windows 11 Widget COM activation launches the packaged executable
         // with -RegisterProcessAsComServer when hosted headless in a Single-Project MSIX.
         if (args.Any(arg => string.Equals(arg, "-RegisterProcessAsComServer", StringComparison.OrdinalIgnoreCase)))
-            return 0;
+            return Widgets.ComWidgetHost.Run();
 
         var activatedArgs = AppInstance.GetCurrent().GetActivatedEventArgs();
         var mainInstance = AppInstance.FindOrRegisterForKey(MainInstanceKey);

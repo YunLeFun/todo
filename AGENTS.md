@@ -1,13 +1,13 @@
 # 仓库协作规范（AGENTS.md）
 
-## 默认四端同步开发与验证
+## 默认五端同步开发与验证
 
-- 除非用户明确限定只在单一端改动（或属于平台专属能力，例如 iOS/Android 桌面小组件、系统通知/Intent、Web/macOS 键盘快捷键等），否则**所有新功能、交互改进以及认证/同步/数据行为变更默认在四端同步实现**：
+- 除非用户明确限定只在单一端改动（或属于平台专属能力，例如 iOS/Android/Windows 桌面小组件、系统通知/Intent、Web/macOS/Windows 键盘快捷键或托盘行为等），否则**所有新功能、交互改进以及认证/同步/数据行为变更默认在五端同步实现**：
   - **Web**：`apps/web`（Vue 3 + UnoCSS + Reka UI）
   - **Android**：`apps/android`（Jetpack Compose + Material 3）
   - **iOS**：`apps/ios`（SwiftUI，与 `apps/macos` 共享 `apps/ios/Shared` 与核心服务）
   - **macOS**：`apps/macos`（原生三栏 SwiftUI + App Sandbox / Mac App Store 架构）
-- **Windows 分阶段演进（`apps/windows`）**：`apps/windows`（.NET 10 LTS + WinUI 3 Single-Project MSIX，复用 `YunLeFun/ylf` 的 `Yunle.Auth`）目前处于 Phase 0 骨架与核心层建设阶段；待 Phase 1 MVP 闭环完成后，再正式纳入默认五端功能同步要求。涉及服务端、认证客户端注册或协议文档调整时，仍须在同一轮同步更新。
+  - **Windows**：`apps/windows`（.NET 10 LTS + WinUI 3 Single-Project MSIX，`YunleTodo.Core` + `YunleTodo.App`，复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`）
 - 如涉及接口、数据结构或同步协议变更，应在同一轮一并更新 `apps/server` 及 `docs/` 对应文档。
 - 各端应保持**产品语义、文案、状态流转与边界保护**（切换账号、退出登录、重新授权、离线幂等去重）一致，同时尊重各自原生 UI 习惯。
 
@@ -36,5 +36,6 @@
 - **macOS**：
   - `pnpm macos:build`
   - `pnpm macos:test`
-- **Windows**（改动 `apps/windows` 时；当前为 Phase 0 阶段）：
-  - `pnpm windows:test`（本机需安装 .NET 10 SDK；或确认 `.github/workflows/ci-windows.yml` 通过）
+- **Windows**：
+  - `pnpm windows:test`（本机需安装 .NET 10 SDK）
+  - 并通过 `.github/workflows/ci-windows.yml` 验证 `ubuntu-latest` Core 单测及 `windows-latest` x64 / ARM64 WinUI 3 构建

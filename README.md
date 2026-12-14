@@ -8,7 +8,7 @@
 - `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持个人待办、**共享项目清单（邀请链接加入与协作成员管理）**、我的一天与推荐、轻量标签与筛选、自定义重复任务、图片附件、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
 - `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 轻量标签 / 自定义重复任务 / 图片附件 / 我的一天 + JSON 备份导出 + SQLite3 离线存储），现已原生支持**共享项目清单**
 - `apps/macos`：原生独立 macOS 客户端（Swift 6 + SwiftUI 三栏与右侧 Inspector + App Sandbox / Hardened Runtime，直接共享 `apps/ios/Shared` 核心与 SQLite3 离线存储），支持未登录本机离线使用、登录后自动提示合并去重、**共享项目清单**、轻量标签、自定义重复任务、图片附件、快捷键、本地提醒通知、JSON 备份导出/导入与 `YunleApple` 统一账号/注销流程
-- `apps/windows`：原生 Windows 客户端骨架（.NET 10 LTS + WinUI 3 Single-Project MSIX，Phase 0 建设中）：核心业务分层为平台无关的 `YunleTodo.Core`（可在 macOS / Linux / Windows 本地跑 `dotnet test`）与薄原生壳 `YunleTodo.App`，并复用 `YunLeFun/ylf` 提供的 `Yunle.Auth` / `Yunle.Auth.WinUI`（DPAPI 本机存储 + OAuth2 PKCE + `todo-windows`）
+- `apps/windows`：原生 Windows 客户端（.NET 10 LTS + WinUI 3 Single-Project MSIX，支持 x64 / ARM64）：核心业务分层为平台无关的 `YunleTodo.Core`（可在 macOS / Linux / Windows 运行 `dotnet test`）与原生桌面壳 `YunleTodo.App`，支持个人待办离线 WAL SQLite 同步、**共享项目清单**、COS 图片附件、**我的一天与智能建议**、轻量标签、自定义重复任务、`yunlefun/todo-backup` v1 导出/导入、本地 Toast 提醒（完成/推迟 15 分钟）、Win11 Adaptive Card 桌面小组件、系统托盘 + `Ctrl+Alt+T` 全局快捷键 + 可选开机自启动，并复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`（DPAPI 本机存储、OAuth2 PKCE `todo-windows` 与 RFC 9470 Step-Up 账号注销）
 - `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**，提供个人同步 (`/v1/todos/*`)、共享项目清单 (`/v1/shared-lists/*`) 与外部集成调度层（如 Dot. Text API 墨水屏推送，凭据经 AES-256-GCM 加密存储）
 
 ## 本地开发
@@ -65,15 +65,15 @@ pnpm macos:test     # 运行 YunleTodoMacTests 单元测试
 
 > 注：macOS 端使用独立 OAuth Client ID `todo-macos`（默认回调 `fun.yunle.todo.macos:/oauth/callback`），同时注册 `fun.yunle.todo://` 业务深链；默认开启 App Sandbox（`apps/macos/Config/YunleTodoMac.entitlements`），个人签名或自建覆盖可写入被 git 忽略的 `apps/macos/Config/Local.xcconfig`。
 
-### Windows 客户端（Phase 0 建设中）
+### Windows 客户端
 
-基于 **.NET 10 LTS + WinUI 3（Windows App SDK Single-Project MSIX）**，采用「平台无关 Core + 薄原生壳」分层：
+基于 **.NET 10 LTS + WinUI 3（Windows App SDK Single-Project MSIX，支持 x64 / ARM64）**，完整对齐离线优先 WAL SQLite 增量同步、共享项目清单、COS 图片附件、我的一天与建议、标签与清单分组、JSON 备份导出/导入、本地 Toast 提醒、Win11 桌面小组件、系统托盘、`Ctrl+Alt+T` 全局快捷键、可选开机自启动及 RFC 9470 Step-Up 账号注销（详见 [`apps/windows/README.md`](apps/windows/README.md)）：
 
 ```bash
 pnpm windows:test # 在 macOS / Linux / Windows 运行 YunleTodo.Core.Tests 单元测试（需 .NET 10 SDK）
 ```
 
-> 注：Windows 端使用独立 OAuth Client ID `todo-windows`（默认回调 `fun.yunle.todo.windows:/oauth/callback`）与业务深链 `fun.yunle.todo://`，并复用同级仓库 `YunLeFun/ylf/packages/windows-auth` 中的 `Yunle.Auth` / `Yunle.Auth.WinUI`（本机用户态 DPAPI 存储，避免 `PasswordVault` 跨机漫游）。WinUI 3 XAML UI 构建与 x64 / ARM64 打包由 GitHub Actions `windows-latest` 与本地 Windows 虚拟机验证。
+> 注：Windows 端使用独立 OAuth Client ID `todo-windows`（默认回调 `fun.yunle.todo.windows:/oauth/callback`）与业务深链 `fun.yunle.todo://`，并复用同级仓库 `YunLeFun/ylf/packages/windows-auth` 中的 `Yunle.Auth` / `Yunle.Auth.WinUI`（本机用户态 DPAPI 存储）。WinUI 3 XAML UI 构建、x64 / ARM64 MSIX 打包与 Core 测试由 `.github/workflows/ci-windows.yml` 及 `.github/workflows/release-windows.yml` 自动验证。
 
 ## 质量校验与文档生成
 

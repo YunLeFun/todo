@@ -228,6 +228,9 @@ public sealed record TodoCloudAttachment
     [JsonPropertyName("height")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? Height { get; init; }
+
+    [JsonIgnore]
+    public string DisplayLabel => $"{Name} ({Math.Max(1, Size / 1024)} KB)";
 }
 
 public sealed record TodoTaskValue

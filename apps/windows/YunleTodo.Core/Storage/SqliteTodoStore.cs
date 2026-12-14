@@ -388,6 +388,42 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         }
     }
 
+    public async Task<bool> UpsertAuthoritativeRecordAsync(
+        SyncRecord serverRecord,
+        CancellationToken cancellationToken = default)
+    {
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            var normalizedId = serverRecord.Id.ToLowerInvariant();
+            var pendingIds = await LoadPendingRecordIdsAsync(conn, tx, cancellationToken).ConfigureAwait(false);
+            if (pendingIds.Contains(normalizedId))
+            {
+                await tx.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                return false;
+            }
+
+            var valueJson = serverRecord.Value is { } v && v.ValueKind != System.Text.Json.JsonValueKind.Null
+                ? v.GetRawText()
+                : null;
+            await UpsertRecordAsync(
+                conn,
+                tx,
+                new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt),
+                cancellationToken).ConfigureAwait(false);
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
     public async Task ConfirmMutationAsync(
         string mutationId,
         SyncRecord serverRecord,

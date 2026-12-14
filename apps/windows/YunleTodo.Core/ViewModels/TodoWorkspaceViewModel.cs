@@ -18,6 +18,7 @@ public enum TodoSmartFilter
     All,
     Inbox,
     CustomList,
+    Category,
 }
 
 public sealed class TodoWorkspaceViewModel : ObservableObject
@@ -28,12 +29,17 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
     private string? _selectedListId;
+    private string? _selectedCategoryFilter;
     private TodoTaskItem? _selectedTask;
     private string _draftTitle = "";
     private string _draftNote = "";
     private DateTimeOffset? _draftDueDate;
     private TodoRecurrencePreset _draftRecurrencePreset = TodoRecurrencePreset.None;
     private string? _draftListId;
+    private string _draftCategoriesText = "";
+    private bool _draftReminderEnabled;
+    private DateTimeOffset? _draftReminderDate;
+    private TimeSpan _draftReminderTime = new(9, 0, 0);
 
     private AuthSessionStatus _authStatus = AuthSessionStatus.Guest;
     private string _accountDisplayName = "离线访客";
@@ -57,6 +63,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public ObservableCollection<TodoTaskItem> ActiveTasks { get; } = [];
     public ObservableCollection<TodoTaskItem> CompletedTasks { get; } = [];
     public ObservableCollection<TodoChecklistItem> SelectedChecklistItems { get; } = [];
+    public ObservableCollection<TodoCloudAttachment> SelectedAttachments { get; } = [];
+    public ObservableCollection<string> Categories { get; } = [];
     public ObservableCollection<SyncNotice> Notices { get; } = [];
 
     public TodoSmartFilter CurrentFilter
@@ -69,6 +77,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         get => _selectedListId;
         private set => SetProperty(ref _selectedListId, value);
+    }
+
+    public string? SelectedCategoryFilter
+    {
+        get => _selectedCategoryFilter;
+        private set => SetProperty(ref _selectedCategoryFilter, value);
     }
 
     public TodoTaskItem? SelectedTask
@@ -122,6 +136,30 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         get => _draftListId;
         set => SetProperty(ref _draftListId, value);
+    }
+
+    public string DraftCategoriesText
+    {
+        get => _draftCategoriesText;
+        set => SetProperty(ref _draftCategoriesText, value);
+    }
+
+    public bool DraftReminderEnabled
+    {
+        get => _draftReminderEnabled;
+        set => SetProperty(ref _draftReminderEnabled, value);
+    }
+
+    public DateTimeOffset? DraftReminderDate
+    {
+        get => _draftReminderDate;
+        set => SetProperty(ref _draftReminderDate, value);
+    }
+
+    public TimeSpan DraftReminderTime
+    {
+        get => _draftReminderTime;
+        set => SetProperty(ref _draftReminderTime, value);
     }
 
     public AuthSessionStatus AuthStatus
@@ -290,6 +328,24 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         }
 
         _allTasks = [.. snapshot.Tasks];
+
+        Categories.Clear();
+        foreach (var cat in _allTasks
+            .SelectMany(t => t.Categories)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
+        {
+            Categories.Add(cat);
+        }
+
+        if (CurrentFilter == TodoSmartFilter.Category
+            && !string.IsNullOrWhiteSpace(SelectedCategoryFilter)
+            && !Categories.Any(c => string.Equals(c, SelectedCategoryFilter, StringComparison.OrdinalIgnoreCase)))
+        {
+            CurrentFilter = TodoSmartFilter.MyDay;
+            SelectedCategoryFilter = null;
+        }
+
         ApplyCurrentFilter();
 
         if (SelectedTask is not null)
@@ -301,11 +357,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public void SelectSmartFilter(TodoSmartFilter filter)
     {
-        if (filter == TodoSmartFilter.CustomList)
+        if (filter is TodoSmartFilter.CustomList or TodoSmartFilter.Category)
             return;
 
         CurrentFilter = filter;
         SelectedListId = null;
+        SelectedCategoryFilter = null;
         ApplyCurrentFilter();
     }
 
@@ -313,13 +370,28 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         CurrentFilter = TodoSmartFilter.CustomList;
         SelectedListId = listId;
+        SelectedCategoryFilter = null;
         ApplyCurrentFilter();
     }
+
+    public void SelectCategoryFilter(string category)
+    {
+        if (string.IsNullOrWhiteSpace(category))
+            return;
+        CurrentFilter = TodoSmartFilter.Category;
+        SelectedListId = null;
+        SelectedCategoryFilter = category.Trim().TrimStart('#');
+        ApplyCurrentFilter();
+    }
+
+    public IReadOnlyList<TodoTaskItem> GetMyDaySuggestions() =>
+        TodoRepository.ComputeMyDaySuggestions(_allTasks, _todayProvider());
 
     public void SelectTask(TodoTaskItem? task)
     {
         SelectedTask = task;
         SelectedChecklistItems.Clear();
+        SelectedAttachments.Clear();
 
         if (task is null)
         {
@@ -328,6 +400,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             DraftDueDate = null;
             DraftRecurrencePreset = TodoRecurrencePreset.None;
             DraftListId = null;
+            DraftCategoriesText = "";
+            DraftReminderEnabled = false;
+            DraftReminderDate = null;
+            DraftReminderTime = new TimeSpan(9, 0, 0);
             return;
         }
 
@@ -338,9 +414,25 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             : null;
         DraftRecurrencePreset = TodoRecurrenceEngine.DetectPreset(task.Recurrence);
         DraftListId = task.ListId;
+        DraftCategoriesText = string.Join(", ", task.Categories);
+        DraftReminderEnabled = task.IsReminderOn && task.ReminderDateTime is not null;
+        if (task.ReminderDateTime is { } rem
+            && DateTimeOffset.TryParse(rem.DateTime, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedRem))
+        {
+            var local = parsedRem.ToLocalTime();
+            DraftReminderDate = new DateTimeOffset(local.Date);
+            DraftReminderTime = local.TimeOfDay;
+        }
+        else
+        {
+            DraftReminderDate = DraftDueDate;
+            DraftReminderTime = new TimeSpan(9, 0, 0);
+        }
 
         foreach (var step in task.ChecklistItems)
             SelectedChecklistItems.Add(step);
+        foreach (var att in task.Attachments)
+            SelectedAttachments.Add(att);
     }
 
     public async Task<string?> QuickAddTaskAsync(string rawTitle, CancellationToken cancellationToken = default)
@@ -356,6 +448,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         DateOnly? dueDate = CurrentFilter == TodoSmartFilter.Planned ? today : null;
 
         var createdId = await _repository.CreateTaskAsync(trimmed, listId, important, dueDate, addToMyDay, today, cancellationToken);
+        if (CurrentFilter == TodoSmartFilter.Category && !string.IsNullOrWhiteSpace(SelectedCategoryFilter))
+        {
+            await _repository.UpdateTaskDetailsAsync(
+                createdId,
+                categories: [SelectedCategoryFilter],
+                today: today,
+                cancellationToken: cancellationToken);
+        }
         await ReloadSnapshotAsync(cancellationToken);
         return createdId;
     }
@@ -390,6 +490,22 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         var clearDue = !DraftDueDate.HasValue;
         var moveToInbox = string.IsNullOrWhiteSpace(DraftListId);
 
+        var parsedCategories = DraftCategoriesText
+            .Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries);
+
+        TodoDateTime? nextReminder = null;
+        if (DraftReminderEnabled)
+        {
+            var datePart = (DraftReminderDate ?? DraftDueDate ?? new DateTimeOffset(DateTime.Now.Date)).Date;
+            var localDt = DateTime.SpecifyKind(datePart.Add(DraftReminderTime), DateTimeKind.Local);
+            var utc = new DateTimeOffset(localDt).ToUniversalTime();
+            nextReminder = new TodoDateTime
+            {
+                DateTime = utc.ToString("O"),
+                TimeZone = "UTC",
+            };
+        }
+
         await _repository.UpdateTaskDetailsAsync(
             SelectedTask.Id,
             title: DraftTitle,
@@ -400,11 +516,60 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             moveToListId: moveToInbox ? null : DraftListId,
             moveToInbox: moveToInbox,
             checklistItems: SelectedChecklistItems.ToList(),
+            categories: parsedCategories,
+            reminderDateTime: nextReminder,
+            isReminderOn: DraftReminderEnabled,
+            clearReminder: !DraftReminderEnabled,
             today: _todayProvider(),
             cancellationToken: cancellationToken);
 
         await ReloadSnapshotAsync(cancellationToken);
     }
+
+    public async Task AddTaskToMyDayAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        var existing = _allTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+        var todayKey = TodoJson.FormatDateKey(_todayProvider());
+        if (existing is not null && !string.Equals(existing.MyDayDate, todayKey, StringComparison.Ordinal))
+        {
+            await _repository.ToggleTaskMyDayAsync(taskId, _todayProvider(), cancellationToken);
+            await ReloadSnapshotAsync(cancellationToken);
+        }
+    }
+
+    public async Task SnoozeTaskReminderAsync(string taskId, TimeSpan duration, CancellationToken cancellationToken = default)
+    {
+        await _repository.SnoozeTaskReminderAsync(taskId, DateTimeOffset.UtcNow.Add(duration), cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task SetListGroupAsync(string listId, string? groupId, string? groupTitle, CancellationToken cancellationToken = default)
+    {
+        await _repository.SetListGroupAsync(listId, groupId, groupTitle, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ApplyAttachmentServerRecordAsync(SyncRecord serverRecord, CancellationToken cancellationToken = default)
+    {
+        await _repository.ApplyServerRecordAsync(serverRecord, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public Task<string> ExportBackupJsonAsync(CancellationToken cancellationToken = default) =>
+        _repository.ExportBackupJsonAsync(cancellationToken);
+
+    public async Task<TodoBackupImportOutcome> ImportBackupJsonAsync(string rawJson, CancellationToken cancellationToken = default)
+    {
+        var outcome = await _repository.ImportBackupJsonAsync(rawJson, cancellationToken);
+        StatusBannerMessage = $"已导入 {outcome.ListsImported} 个清单、{outcome.TasksImported} 条待办（跳过重复 {outcome.SkippedDuplicate} 条，无效 {outcome.SkippedInvalidOrDeleted} 条）。";
+        await ReloadSnapshotAsync(cancellationToken);
+        return outcome;
+    }
+
+    public IReadOnlyList<TodoTaskItem> GetActiveReminderTasks() =>
+        _allTasks.Where(t => !t.IsCompleted && t.IsReminderOn && t.ReminderDateTime is not null).ToList();
+
+    public IReadOnlyList<TodoTaskItem> GetAllTasksSnapshot() => _allTasks;
 
     public async Task AddChecklistStepAsync(string stepTitle, CancellationToken cancellationToken = default)
     {
@@ -590,6 +755,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             TodoSmartFilter.Planned => _allTasks.Where(t => t.DueDate.HasValue),
             TodoSmartFilter.Inbox => _allTasks.Where(t => string.IsNullOrWhiteSpace(t.ListId)),
             TodoSmartFilter.CustomList => _allTasks.Where(t => string.Equals(t.ListId, SelectedListId, StringComparison.OrdinalIgnoreCase)),
+            TodoSmartFilter.Category => _allTasks.Where(t => !string.IsNullOrWhiteSpace(SelectedCategoryFilter) && t.Categories.Any(c => string.Equals(c, SelectedCategoryFilter, StringComparison.OrdinalIgnoreCase))),
             _ => _allTasks,
         };
 
@@ -600,6 +766,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             TodoSmartFilter.Planned => "计划内",
             TodoSmartFilter.Inbox => "任务",
             TodoSmartFilter.CustomList => CustomLists.FirstOrDefault(l => string.Equals(l.Id, SelectedListId, StringComparison.OrdinalIgnoreCase))?.Title ?? "清单",
+            TodoSmartFilter.Category => $"#{SelectedCategoryFilter}",
             _ => "全部待办",
         };
 

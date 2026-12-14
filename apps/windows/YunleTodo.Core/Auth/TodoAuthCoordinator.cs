@@ -13,6 +13,8 @@ public sealed class TodoAuthCoordinator : IDisposable
 {
     public const string SubjectHeaderName = "Yunle-Todo-Subject";
 
+    private readonly HttpClient _httpClient;
+
     public TodoDeploymentConfig Deployment { get; }
     public YunleAuthClient AuthClient { get; }
 
@@ -23,15 +25,18 @@ public sealed class TodoAuthCoordinator : IDisposable
         Func<long>? nowMs = null)
     {
         Deployment = deployment;
-        var resolvedHttp = httpClient ?? new HttpClient();
+        _httpClient = httpClient ?? new HttpClient();
         AuthClient = new YunleAuthClient(
             deployment.ToYunleAuthConfig(),
             storage,
-            resolvedHttp,
+            _httpClient,
             subjectValidator: (accessToken, userInfoSubject, ct) =>
-                ProbeAuthoritativeSubjectAsync(resolvedHttp, deployment, accessToken, userInfoSubject, ct),
+                ProbeAuthoritativeSubjectAsync(_httpClient, deployment, accessToken, userInfoSubject, ct),
             nowMs: nowMs);
     }
+
+    public YunleAccountClient CreateAccountClient() =>
+        new(Deployment.ToYunleAuthConfig(), Deployment.PlatformApiOrigin, _httpClient);
 
     public TodoPartitionKey GetActivePartition()
     {

@@ -1,0 +1,171 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using Microsoft.Windows.Widgets.Providers;
+using Windows.System;
+using Yunle.Auth.WinUI;
+using YunleTodo.Core.Config;
+using YunleTodo.Core.Repository;
+using YunleTodo.Core.Storage;
+using YunleTodo.Core.Widgets;
+
+namespace YunleTodo.App.Widgets;
+
+/// <summary>
+/// Out-of-process Windows 11 Adaptive Card widget provider for YunTodo.
+/// Reads active partition identity passively from storage (never refreshes OAuth tokens)
+/// and mutates local personal SQLite + outbox when toggling completion.
+/// </summary>
+[Guid("7F3A1D4B-9C2E-4A81-B6F0-2E91C4A58D10")]
+public sealed class TodoWidgetProvider : IWidgetProvider
+{
+    public const string ProviderClsid = "7F3A1D4B-9C2E-4A81-B6F0-2E91C4A58D10";
+    private static readonly ConcurrentDictionary<string, byte> ActiveWidgets = new(StringComparer.Ordinal);
+    private static readonly ManualResetEventSlim NoWidgetsEvent = new(initialState: false);
+
+    public static void WaitUntilDisposedOrIdle()
+    {
+        NoWidgetsEvent.Wait();
+    }
+
+    public static void TryPushRefreshAllWidgets()
+    {
+        try
+        {
+            var widgetIds = WidgetManager.GetDefault().GetWidgetIds();
+            if (widgetIds is null)
+                return;
+
+            foreach (var id in widgetIds)
+                UpdateWidgetSync(id);
+        }
+        catch
+        {
+            // Ignore when Windows Widgets Host is unavailable or running unpackaged.
+        }
+    }
+
+    public void CreateWidget(WidgetContext widgetContext)
+    {
+        ActiveWidgets.TryAdd(widgetContext.Id, 0);
+        NoWidgetsEvent.Reset();
+        UpdateWidgetSync(widgetContext.Id);
+    }
+
+    public void DeleteWidget(string widgetId, string customState)
+    {
+        ActiveWidgets.TryRemove(widgetId, out _);
+        if (ActiveWidgets.IsEmpty)
+            NoWidgetsEvent.Set();
+    }
+
+    public void Activate(WidgetContext widgetContext)
+    {
+        ActiveWidgets.TryAdd(widgetContext.Id, 0);
+        NoWidgetsEvent.Reset();
+        UpdateWidgetSync(widgetContext.Id);
+    }
+
+    public void Deactivate(string widgetContextId)
+    {
+    }
+
+    public void OnWidgetContextChanged(WidgetContextChangedArgs contextChangedArgs)
+    {
+        UpdateWidgetSync(contextChangedArgs.WidgetContext.Id);
+    }
+
+    public void OnActionInvoked(WidgetActionInvokedArgs actionInvokedArgs)
+    {
+        var verb = actionInvokedArgs.Verb;
+        var widgetId = actionInvokedArgs.WidgetContext.Id;
+
+        if (string.Equals(verb, "completeTask", StringComparison.OrdinalIgnoreCase))
+        {
+            var taskId = TryExtractTaskId(actionInvokedArgs.Data);
+            if (!string.IsNullOrWhiteSpace(taskId))
+            {
+                CompleteTaskInActivePartitionAsync(taskId).GetAwaiter().GetResult();
+                UpdateWidgetSync(widgetId);
+            }
+            return;
+        }
+
+        if (string.Equals(verb, "openApp", StringComparison.OrdinalIgnoreCase))
+        {
+            _ = Launcher.LaunchUriAsync(new Uri($"{TodoDeploymentConfig.BusinessDeepLinkScheme}://widget"));
+        }
+    }
+
+    private static async Task CompleteTaskInActivePartitionAsync(string taskId)
+    {
+        var (partition, _) = await ResolvePassivePartitionAsync().ConfigureAwait(false);
+        await using var repo = new TodoRepository();
+        await repo.InitializeAsync(partition).ConfigureAwait(false);
+        await repo.ToggleTaskCompletedAsync(taskId, DateOnly.FromDateTime(DateTime.Now)).ConfigureAwait(false);
+    }
+
+    private static void UpdateWidgetSync(string widgetId)
+    {
+        try
+        {
+            var (templateJson, dataJson) = BuildCardJsonAsync().GetAwaiter().GetResult();
+            var options = new WidgetUpdateRequestOptions(widgetId)
+            {
+                Template = templateJson,
+                Data = dataJson,
+            };
+            WidgetManager.GetDefault().UpdateWidget(options);
+        }
+        catch
+        {
+            // Keep COM server resilient against transient host disconnects.
+        }
+    }
+
+    private static async Task<(string TemplateJson, string DataJson)> BuildCardJsonAsync()
+    {
+        var (partition, accountLabel) = await ResolvePassivePartitionAsync().ConfigureAwait(false);
+        await using var repo = new TodoRepository();
+        await repo.InitializeAsync(partition).ConfigureAwait(false);
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var snapshot = await repo.LoadSnapshotAsync(today).ConfigureAwait(false);
+        var payload = TodoWidgetCardBuilder.CreatePayload(snapshot, today, accountLabel);
+
+        return (TodoWidgetCardBuilder.BuildAdaptiveCardTemplateJson(), TodoWidgetCardBuilder.BuildDataJson(payload));
+    }
+
+    private static async Task<(TodoPartitionKey Partition, string AccountLabel)> ResolvePassivePartitionAsync()
+    {
+        var deploymentStore = new DeploymentConfigStore();
+        var deployment = await deploymentStore.LoadAsync().ConfigureAwait(false);
+        var authStorage = new DpapiAuthSessionStorage();
+        var persisted = await authStorage.LoadSessionAsync(deployment.StorageNamespace).ConfigureAwait(false);
+
+        if (persisted is null || string.IsNullOrWhiteSpace(persisted.Subject) || persisted.RequiresReauth)
+            return (TodoPartitionKey.Guest(deployment.DeploymentKey), "离线访客");
+
+        var label = string.IsNullOrWhiteSpace(persisted.Profile.DisplayName)
+            ? persisted.Subject
+            : persisted.Profile.DisplayName;
+        return (new TodoPartitionKey(deployment.DeploymentKey, persisted.Subject), label);
+    }
+
+    private static string? TryExtractTaskId(string? rawDataJson)
+    {
+        if (string.IsNullOrWhiteSpace(rawDataJson))
+            return null;
+
+        try
+        {
+            using var doc = JsonDocument.Parse(rawDataJson);
+            if (doc.RootElement.TryGetProperty("taskId", out var prop) && prop.ValueKind == JsonValueKind.String)
+                return prop.GetString();
+        }
+        catch
+        {
+            // Ignore malformed Adaptive Card payload.
+        }
+        return null;
+    }
+}
