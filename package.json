@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "private": true,
   "packageManager": "pnpm@10.34.9",
-  "description": "云待办 · 离线优先跨端待办工作台（Web + 原生 Android + 原生 iOS）",
+  "description": "云待办 · 离线优先跨端待办工作台（Web + 原生 Android + 原生 iOS + 原生 macOS + 原生 Windows）",
   "engines": {
     "node": ">=24.15.0"
   },
@@ -32,7 +32,12 @@
     "android:install": "apps/android/gradlew -p apps/android :app:installDebug",
     "ios:generate": "xcodegen generate --spec apps/ios/project.yml --project apps/ios",
     "ios:build": "bash apps/ios/scripts/ios-sim.sh build",
-    "ios:test": "bash apps/ios/scripts/ios-sim.sh test"
+    "ios:test": "bash apps/ios/scripts/ios-sim.sh test",
+    "macos:generate": "xcodegen generate --spec apps/macos/project.yml --project apps/macos",
+    "macos:build": "bash apps/macos/scripts/macos-app.sh build",
+    "macos:test": "bash apps/macos/scripts/macos-app.sh test",
+    "macos:install": "bash apps/macos/scripts/macos-app.sh install",
+    "windows:test": "dotnet test apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",

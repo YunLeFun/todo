@@ -2,7 +2,7 @@
 
 > 相关入口：[在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 (`docs.yunle.fun/apps/todo`)](https://docs.yunle.fun/apps/todo) · [API 协议与 OpenAPI 接入指南](./api.md) · [在线交互文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs)
 
-`@yunlefun/todo` 的全部客户端（Web、Android、iOS）均支持通过构建/运行时参数指向自建后端；`apps/server` 提供了一个轻量、无外部数据库依赖的可复用 TypeScript 后端，支持两种部署形态：
+`@yunlefun/todo` 的全部客户端（Web、Android、iOS、macOS）均支持通过构建/运行时参数指向自建后端；`apps/server` 提供了一个轻量、无外部数据库依赖的可复用 TypeScript 后端，支持两种部署形态：
 
 1. **Docker All-in-One（单容器 `Node 24 + node:sqlite` + 静态 Web）**：一条命令即可运行完整 Web + 同步 + OAuth2 PKCE 认证服务，数据持久化在单个 SQLite 文件 `/data/todo.sqlite`。
 2. **Cloudflare Workers + D1**：无服务器边缘部署（Worker + D1 SQLite），适合零运维低成本个人/家庭托管，前端可托管于 Cloudflare Pages / EdgeOne / Vercel。
@@ -108,7 +108,7 @@ pnpm web:build
 ```
 
 `apps/web/vite.config.ts` 在构建时会自动：
-- 将 `apps/web/dist/edgeone.json` 中的 CSP `connect-src` 更新为你的自建域名（仓库根目录 `edgeone.json` 已包含 `/auth/callback`、`/import/microsoft/callback` 与共享清单邀请入口 `/join` 的 SPA Rewrite；若托管至其它静态平台请同样将 `/join` 重写至 `/index.html`）；
+- 将 `apps/web/dist/edgeone.json` 中的 CSP `connect-src` 更新为你的自建域名（仓库根目录 `edgeone.json` 已包含 `/*` 到 `/index.html` 的 SPA Fallback Rewrite；若托管至其它静态平台请同样将 `/auth/callback`、`/import/microsoft/callback`、`/join` 及其带查询参数的请求重写至 `/index.html`）；
 - 更新 `index.html` 的 `dns-prefetch`；
 - 按配置的 `resource` 与 `authOrigin` 发起 OAuth2 PKCE 与同步请求。
 
@@ -165,6 +165,15 @@ pnpm ios:build
 
 主应用、Widget 扩展与 Share 扩展会自动共用覆写后的 URL Scheme 与端点配置。
 
+### macOS
+
+与 iOS 相同，可在被 git 忽略的 `apps/macos/Config/Local.xcconfig` 中覆写 `DEVELOPMENT_TEAM`、`APP_BUNDLE_IDENTIFIER`、`TODO_AUTH_ORIGIN`、`TODO_API_ORIGIN`、`TODO_CALLBACK_SCHEME` 等配置，并确保自建服务端环境变量 `MACOS_REDIRECT_URI` 与构建时 `TODO_REDIRECT_URI`（默认 `fun.yunle.todo.macos:/oauth/callback`）一致：
+
+```bash
+pnpm macos:generate
+pnpm macos:build
+```
+
 ---
 
 ## 官方生产部署（`todo-api.yunle.fun` / Hono + PostgreSQL）
@@ -208,6 +217,9 @@ pnpm server:artifact
 >    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
 >    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
 >      pnpm server:migrate:pg -- --only 20261214000000_shared_lists.sql
+>    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
+>    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
+>      pnpm server:migrate:pg -- --only 20261214010000_shared_task_categories.sql
 >    ```
 >    可直接在 Docker Compose 的 `.env` 中覆盖防滥用上限变量（`docker-compose.yml` 已透传至容器）：`TODO_SHARED_MAX_OWNED_LISTS`（默认 `20`）、`TODO_SHARED_MAX_JOINED_LISTS`（`50`）、`TODO_SHARED_MAX_MEMBERS_PER_LIST`（`20`）、`TODO_SHARED_MAX_TASKS_PER_LIST`（`300`）、`TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`（`5`）。使用方式见 [shared-lists.md](./shared-lists.md)。
 

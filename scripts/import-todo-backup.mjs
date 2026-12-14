@@ -15,6 +15,61 @@ const statuses = new Set([
   'deferred',
 ])
 
+function stripUnsafeCharacters(str) {
+  let out = ''
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i)
+    if (code === 0)
+      continue
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = i + 1 < str.length
+        ? str.charCodeAt(i + 1)
+        : 0
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        out += str[i] + str[i + 1]
+        i += 1
+      }
+      continue
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF)
+      continue
+    out += str[i]
+  }
+  return out
+}
+
+function normalizeImportedCategories(raw, maxItems = 20, maxCodePoints = 64) {
+  if (!Array.isArray(raw))
+    return []
+  const result = []
+  const seen = new Set()
+  for (const item of raw) {
+    if (typeof item !== 'string')
+      continue
+    const clean = stripUnsafeCharacters(item)
+      .normalize('NFC')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/^[\s#＃]+/, '')
+      .trim()
+    if (!clean)
+      continue
+    const points = [...clean]
+    const truncated = points.length > maxCodePoints
+      ? points.slice(0, maxCodePoints).join('').trimEnd()
+      : clean
+    if (!truncated)
+      continue
+    const key = truncated.toLowerCase()
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    result.push(truncated)
+    if (result.length >= maxItems)
+      break
+  }
+  return result
+}
+
 function stableId(input) {
   const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex').slice(0, 32)
   return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-a${hash.slice(17, 20)}-${hash.slice(20)}`
@@ -93,6 +148,25 @@ function importMicrosoft(backup) {
       if (typeof task?.id !== 'string' || !task.id)
         throw new Error('Backup has an invalid Microsoft task')
       attachmentsInSource += task.attachments?.length ?? 0
+      const normalizedCategories = normalizeImportedCategories(task.categories)
+      const taskValue = {
+        title: task.title,
+        status: task.status,
+        listId,
+        body: task.body,
+        dueDateTime: task.dueDateTime,
+        completedDateTime: task.completedDateTime,
+        startDateTime: task.startDateTime,
+        importance: task.importance,
+        ...(normalizedCategories.length
+          ? { categories: normalizedCategories }
+          : {}),
+        recurrence: task.recurrence,
+        isReminderOn: task.isReminderOn,
+        reminderDateTime: task.reminderDateTime,
+        checklistItems: task.checklistItems,
+        linkedResources: task.linkedResources,
+      }
       records.push({
         id: stableId([
           microsoftFormat,
@@ -101,22 +175,7 @@ function importMicrosoft(backup) {
           task.id,
         ]),
         kind: 'task',
-        value: {
-          title: task.title,
-          status: task.status,
-          listId,
-          body: task.body,
-          dueDateTime: task.dueDateTime,
-          completedDateTime: task.completedDateTime,
-          startDateTime: task.startDateTime,
-          importance: task.importance,
-          categories: task.categories,
-          recurrence: task.recurrence,
-          isReminderOn: task.isReminderOn,
-          reminderDateTime: task.reminderDateTime,
-          checklistItems: task.checklistItems,
-          linkedResources: task.linkedResources,
-        },
+        value: taskValue,
       })
     }
   }

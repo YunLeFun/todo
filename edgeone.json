@@ -6,15 +6,7 @@
   "outputDirectory": "apps/web/dist",
   "rewrites": [
     {
-      "source": "/auth/callback",
-      "destination": "/index.html"
-    },
-    {
-      "source": "/import/microsoft/callback",
-      "destination": "/index.html"
-    },
-    {
-      "source": "/join",
+      "source": "/*",
       "destination": "/index.html"
     }
   ],
@@ -85,7 +77,7 @@
       ]
     },
     {
-      "source": "/join",
+      "source": "/join*",
       "headers": [
         {
           "key": "Cache-Control",

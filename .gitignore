@@ -26,3 +26,11 @@ apps/ios/*.xcodeproj
 apps/ios/build
 apps/ios/.build
 apps/ios/Config/Local.xcconfig
+apps/macos/*.xcodeproj
+apps/macos/build
+apps/macos/.build
+apps/macos/Config/Local.xcconfig
+apps/windows/**/bin
+apps/windows/**/obj
+apps/windows/.vs
+apps/windows/**/AppPackages

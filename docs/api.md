@@ -52,7 +52,7 @@ pnpm docs:openapi
 4. **用户信息（昵称 / 头像）**：
    - 当令牌包含 `profile` Scope 时，请求 `GET ${authOrigin}/api/auth/oauth2/userinfo` 可读取主体信息：官方 `auth.yunle.fun` 返回 `sub`、`name` / `nickname`、`preferred_username` 与 `picture`；自建模式仅在包含 `profile` Scope 时返回 `name` 与 `preferred_username`（不含 `picture`）。
    - **按需失效版本号 Cookie（`ylf_profile_v`）**：主站或自建账号中心（`/api/auth/account`）在修改显示名称/头像后写入非 `HttpOnly` 的版本 Cookie（`Path=/; SameSite=Lax`，官方写入 `.yunle.fun`，值可为时间戳或任意满足 `/^[\w.-]{1,64}$/` 的不透明版本串）。若为独立双域名自建部署（`authOrigin` 与 `webOrigin` 不共享父域），该 Cookie 不会跨域名传递，Web 端将自动回退至 15 分钟 TTL 与手动刷新。
-   - **客户端零冗余刷新策略**：Web 端将 `ylf_profile_v` 与本地已同步版本号做字符串等值比对（免疫客户端/服务端时钟偏移）——版本号变化时立即拉取 `/oauth2/userinfo`，一致时稳态 TTL 自动放宽至 6 小时；未提供该 Cookie 时回退 15 分钟 TTL。三端（Web / iOS / Android）均复用账号面板现有刷新按钮及手动同步作为即时强刷入口。
+   - **客户端零冗余刷新策略**：Web 端将 `ylf_profile_v` 与本地已同步版本号做字符串等值比对（免疫客户端/服务端时钟偏移）——版本号变化时立即拉取 `/oauth2/userinfo`，一致时稳态 TTL 自动放宽至 6 小时；未提供该 Cookie 时回退 15 分钟 TTL。四端（Web / iOS / macOS / Android）均复用账号面板现有刷新按钮及手动同步作为即时强刷入口。
 
 ---
 
@@ -62,9 +62,9 @@ pnpm docs:openapi
 
 - **官方环境（`https://auth.yunle.fun` + `https://todo-api.yunle.fun`）**：
   - 官方待办服务严格遵循**单一入口域名 `https://todo-api.yunle.fun`**（不使用 `api.yunle.fun` 转发或双域名调用），对应 JWT 的单一受众 `resource`。
-  - 当前内置放行的第一方客户端 ID 为：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`（服务端由 `EXTERNAL_ALLOWED_CLIENT_IDS` 控制；上游认证中心 `auth.yunle.fun` 已为预登记的第一方客户端提供授权同意流程，但尚未开放第三方动态客户端注册与自主上架）。
+  - 当前内置放行的第一方客户端 ID 为：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`（服务端由 `EXTERNAL_ALLOWED_CLIENT_IDS` 控制；上游认证中心 `auth.yunle.fun` 已为预登记的第一方客户端提供授权同意流程，但尚未开放第三方动态客户端注册与自主上架）。
 - **自建实例（`AUTH_MODE=self-hosted`）**：
-  - 默认内置客户端为 `todo-web`、`todo-android`、`todo-ios`。
+  - 默认内置客户端为 `todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`。
 - **后续开放第三方接入的可选扩展方式**：
   - 若面向个人自动化脚本 / CLI / MCP 工具，建议后续为已登录用户增加可撤销、分 Scope（`todos:read` / `todos:write`）的 **Personal Access Token（PAT）**；
   - 若面向多用户第三方 App，需在认证侧增加第三方 OAuth2 客户端登记、Consent 授权确认页及授权撤销界面。
@@ -84,7 +84,7 @@ pnpm docs:openapi
 - 请求体：`{ mutationId, id, kind, version, value, removeGroup? }`
   - `mutationId`、`id` 为 UUID；新建时 `version: 0`，更新或删除（`value: null`）传当前已知 `version`。
   - **清单记录（`kind: "list"`）**：仅允许 `title` 与可选 `group: { id, name }`；传统 Web 端重命名未传 `group` 时服务端保留原分组，显式移出分组须传顶层 `removeGroup: true`（原生端直接提交省略 `group` 的完整对象）。
-  - **任务记录（`kind: "task"`）**：必填 `title` 与 `status`（`notStarted` | `inProgress` | `completed` | `waitingOnOthers` | `deferred`），可选 `listId`（省略或 `null` 表示收件箱）。
+  - **任务记录（`kind: "task"`）**：必填 `title` 与 `status`（`notStarted` | `inProgress` | `completed` | `waitingOnOthers` | `deferred`），可选 `listId`（省略或 `null` 表示收件箱）与 `categories`（标签字符串数组，服务端无损透传并校验非法空字符/孤立代理项）。
 - 断网重放规则：客户端须持久化待发送队列并**原样重发同一个 `mutationId` 和请求载荷**。同一 `mutationId` + 相同请求返回原始回执（`200`）；复用同一 `mutationId` 提交不同内容返回 `409 mutation_reused`。
 
 ### 4.3 批量迁移与全量备份
@@ -107,9 +107,9 @@ pnpm docs:openapi
 - 与个人待办 `/v1/todos/*` 完全隔离，不影响现有个人游标、JSON 导出备份、微软 To Do 同步及旧版原生客户端。
 - **`GET /v1/shared-lists`** & **`POST /v1/shared-lists`** & **`PATCH/DELETE /v1/shared-lists/{listId}`**：管理当前用户参与的共享清单权威清单（含 `membershipInstanceId` 与 `listRevision`）。
 - **`GET /v1/shared-lists/{listId}/snapshot`**：支持 `If-None-Match` / `ETag` 与 `?knownRevision=` 协商；未变更返回 `304 Not Modified`，非成员或已解散清单统一返回 `403 not_a_member`。
-- **`POST /v1/shared-lists/{listId}/mutations`**：绑定 `membershipInstanceId`、单任务 `expectedVersion` 乐观锁与 `mutationId` 幂等键，并由服务端校验严格字段白名单及防误删权限（`editor` 仅可删除自己提出的待办）。
+- **`POST /v1/shared-lists/{listId}/mutations`**：绑定 `membershipInstanceId`、单任务 `expectedVersion` 乐观锁与 `mutationId` 幂等键，并由服务端校验严格字段白名单（支持 `categories` 标签数组：最多 10 个、单个不超过 32 字符；更新时省略 `categories` 保留现有标签以兼容旧客户端，显式传 `[]` 清空）及防误删权限（`editor` 仅可删除自己提出的待办）。
 - **`POST /v1/shared-lists/{listId}/invites`** / **`POST /v1/shared-invites/preview`** / **`POST /v1/shared-invites/join`**：邀请口令仅通过 URL Fragment（`/join#token=<token>`）与 `POST` JSON 请求体传递（不写入 URL Path 或 Query，避免经由 HTTP 请求头或网关/CDN 访问日志泄露），并在 `GET /v1/todos/events` 中通过无载荷的 `shared_lists_changed` SSE 帧尽力加速前景刷新。
-- **部署顺序**：升级包含共享清单的后端前须先执行数据库迁移（SQLite/D1 `0005_shared_lists.sql` 或 PostgreSQL `20261214000000_shared_lists.sql`）；未执行迁移时相关接口返回 `503 shared_storage_not_ready`，不影响个人待办主链路。
+- **部署顺序**：升级包含共享清单与任务标签的后端前须先执行数据库迁移（SQLite/D1 `0005_shared_lists.sql` 或 PostgreSQL `20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`）；**开启客户端共享标签写入前应先完成服务端升级与迁移**，未执行共享清单迁移时相关接口返回 `503 shared_storage_not_ready`，不影响个人待办主链路。
 
 ### 4.6 错误码约定
 
@@ -128,6 +128,6 @@ pnpm docs:openapi
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
 - **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。
