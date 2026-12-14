@@ -475,7 +475,11 @@ public sealed class SharedListsTests : IAsyncLifetime
         var patched = await client.UpdateSharedListGroupTagsAsync("list-1", ["需求", "#前端", "需求"], "uid-shared-editor");
         Assert.Equal(["需求", "前端"], patched.GroupTags);
         Assert.NotNull(capturedPatchBody);
-        Assert.Contains("\"groupTags\":[\"需求\",\"前端\"]", capturedPatchBody);
+        using (var patchDoc = JsonDocument.Parse(capturedPatchBody!))
+        {
+            var tagsArray = patchDoc.RootElement.GetProperty("groupTags").EnumerateArray().Select(e => e.GetString() ?? "").ToArray();
+            Assert.Equal(["需求", "前端"], tagsArray);
+        }
 
         var renamed = await client.RenameSharedListTagAsync("list-1", "需求", "产品需求", "uid-shared-editor");
         Assert.Equal("需求", renamed.FromTag);
@@ -483,7 +487,10 @@ public sealed class SharedListsTests : IAsyncLifetime
         Assert.Equal(3, renamed.UpdatedTaskCount);
         Assert.Equal(["产品需求", "前端"], renamed.List.GroupTags);
         Assert.NotNull(capturedRenameBody);
-        Assert.Contains("\"fromTag\":\"需求\"", capturedRenameBody);
-        Assert.Contains("\"toTag\":\"产品需求\"", capturedRenameBody);
+        using (var renameDoc = JsonDocument.Parse(capturedRenameBody!))
+        {
+            Assert.Equal("需求", renameDoc.RootElement.GetProperty("fromTag").GetString());
+            Assert.Equal("产品需求", renameDoc.RootElement.GetProperty("toTag").GetString());
+        }
     }
 }
