@@ -383,7 +383,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="p-3.5 border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] space-y-2.5 dark:shadow-none">
+  <div class="p-3.5 border border-border/60 rounded-ylf bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] space-y-2.5 dark:shadow-none">
     <div class="flex gap-2 items-center justify-between">
       <div class="flex gap-2 min-w-0 items-center">
         <span class="i-lucide-image text-fg-subtle shrink-0 size-4" />

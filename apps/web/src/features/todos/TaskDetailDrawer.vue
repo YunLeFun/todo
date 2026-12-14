@@ -814,7 +814,7 @@ async function handleDeleteTask() {
 
     <div class="p-3.5 flex-1 overflow-y-auto space-y-3">
       <!-- Card 1: Title + Star + Notes -->
-      <div class="p-3.5 border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
+      <div class="p-3.5 border border-border/60 rounded-ylf bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
         <div class="flex gap-2 items-start">
           <button
             type="button"
@@ -907,14 +907,14 @@ async function handleDeleteTask() {
           rows="3"
           aria-label="备注"
           placeholder="补充任务背景、链接或备忘…"
-          class="text-sm text-fg leading-relaxed px-1.5 py-1 outline-none rounded-[6px] bg-transparent w-[calc(100%+0.75rem)] resize-none transition-colors placeholder:text-fg-subtle -mx-1.5 -my-1 focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
+          class="text-sm text-fg leading-relaxed px-1.5 py-1 outline-none rounded-ylf-xs bg-transparent w-[calc(100%+0.75rem)] resize-none transition-colors placeholder:text-fg-subtle -mx-1.5 -my-1 focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
           @input="noteDirty = true"
           @blur="commitNote"
         />
       </div>
 
       <!-- Card 2: Subtasks -->
-      <div class="p-3.5 border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
+      <div class="p-3.5 border border-border/60 rounded-ylf bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
         <div class="mb-2 flex items-center justify-between">
           <span class="text-xs text-fg-muted font-medium">子步骤</span>
           <span v-if="checklistProgress" class="text-[11px] text-fg-subtle tabular-nums">
@@ -976,13 +976,13 @@ async function handleDeleteTask() {
               v-model="newStepTitle"
               type="text"
               placeholder="添加下一步…"
-              class="text-[13.5px] text-fg px-1.5 py-1 outline-none rounded-[6px] bg-transparent flex-1 min-w-0 transition-colors placeholder:text-fg-subtle focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
+              class="text-[13.5px] text-fg px-1.5 py-1 outline-none rounded-ylf-xs bg-transparent flex-1 min-w-0 transition-colors placeholder:text-fg-subtle focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
             >
           </div>
           <button
             v-if="newStepTitle.trim()"
             type="submit"
-            class="text-xs text-fg-onAccent font-medium px-2.5 py-1 rounded-[7px] bg-brand shrink-0 cursor-pointer transition hover:bg-brand-hover"
+            class="text-xs text-fg-onAccent font-medium px-2.5 py-1 rounded-ylf-xs bg-brand shrink-0 cursor-pointer transition hover:bg-brand-hover"
           >
             添加
           </button>
@@ -990,7 +990,7 @@ async function handleDeleteTask() {
       </div>
 
       <!-- Card 2.5: Tags / Categories -->
-      <div class="p-3.5 border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
+      <div class="p-3.5 border border-border/60 rounded-ylf bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
         <div class="mb-2 flex items-center justify-between">
           <span class="text-xs text-fg-muted font-medium">标签</span>
           <span class="text-[11px] text-fg-subtle tabular-nums">
@@ -1027,7 +1027,7 @@ async function handleDeleteTask() {
               maxlength="64"
               :disabled="taskCategories.length >= MAX_TASK_CATEGORIES"
               :placeholder="taskCategories.length >= MAX_TASK_CATEGORIES ? `已达 ${MAX_TASK_CATEGORIES} 个标签上限` : '添加标签（如 工作、红色类别）…'"
-              class="text-[13px] text-fg px-1.5 py-1 outline-none rounded-[6px] bg-transparent flex-1 min-w-0 transition-colors placeholder:text-fg-subtle focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
+              class="text-[13px] text-fg px-1.5 py-1 outline-none rounded-ylf-xs bg-transparent flex-1 min-w-0 transition-colors placeholder:text-fg-subtle focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
               @keydown.enter="handleCategoryEnter"
               @blur="flushCategoryOnBlur"
             >
@@ -1035,7 +1035,7 @@ async function handleDeleteTask() {
           <button
             v-if="newCategoryInput.trim() && taskCategories.length < MAX_TASK_CATEGORIES"
             type="submit"
-            class="text-xs text-fg-onAccent font-medium px-2.5 py-1 rounded-[7px] bg-brand shrink-0 cursor-pointer transition hover:bg-brand-hover"
+            class="text-xs text-fg-onAccent font-medium px-2.5 py-1 rounded-ylf-xs bg-brand shrink-0 cursor-pointer transition hover:bg-brand-hover"
           >
             添加
           </button>
@@ -1058,7 +1058,7 @@ async function handleDeleteTask() {
       </div>
 
       <!-- Card 3: Apple Inset Grouped Properties -->
-      <div class="border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] overflow-hidden divide-border/60 divide-y dark:shadow-none">
+      <div class="border border-border/60 rounded-ylf bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] overflow-hidden divide-border/60 divide-y dark:shadow-none">
         <!-- Row 1: Add to My Day Switch -->
         <div class="px-3.5 py-2.5 flex gap-3 items-center justify-between">
           <span class="text-[13px] text-fg flex gap-2.5 items-center">
@@ -1220,11 +1220,11 @@ async function handleDeleteTask() {
             </div>
           </div>
 
-          <div class="p-0.5 rounded-[8px] bg-[var(--todo-segment-bg)] gap-0.5 grid grid-cols-3">
+          <div class="p-0.5 rounded-ylf-sm bg-[var(--todo-segment-bg)] gap-0.5 grid grid-cols-3">
             <button
               type="button"
               :aria-pressed="dueDateDraft === todayStr"
-              class="text-xs rounded-[6px] h-[26px] cursor-pointer transition"
+              class="text-xs rounded-ylf-xs h-[26px] cursor-pointer transition"
               :class="dueDateDraft === todayStr
                 ? 'bg-[var(--todo-segment-active)] text-fg font-medium shadow-[0_1px_2px_rgba(0,0,0,0.08)] dark:shadow-none'
                 : 'text-fg-muted [@media(hover:hover)]:hover:text-fg'"
@@ -1235,7 +1235,7 @@ async function handleDeleteTask() {
             <button
               type="button"
               :aria-pressed="dueDateDraft === tomorrowStr"
-              class="text-xs rounded-[6px] h-[26px] cursor-pointer transition"
+              class="text-xs rounded-ylf-xs h-[26px] cursor-pointer transition"
               :class="dueDateDraft === tomorrowStr
                 ? 'bg-[var(--todo-segment-active)] text-fg font-medium shadow-[0_1px_2px_rgba(0,0,0,0.08)] dark:shadow-none'
                 : 'text-fg-muted [@media(hover:hover)]:hover:text-fg'"
@@ -1246,7 +1246,7 @@ async function handleDeleteTask() {
             <button
               type="button"
               :aria-pressed="dueDateDraft === nextMondayStr"
-              class="text-xs rounded-[6px] h-[26px] cursor-pointer transition"
+              class="text-xs rounded-ylf-xs h-[26px] cursor-pointer transition"
               :class="dueDateDraft === nextMondayStr
                 ? 'bg-[var(--todo-segment-active)] text-fg font-medium shadow-[0_1px_2px_rgba(0,0,0,0.08)] dark:shadow-none'
                 : 'text-fg-muted [@media(hover:hover)]:hover:text-fg'"
@@ -1311,21 +1311,21 @@ async function handleDeleteTask() {
           <div class="gap-1.5 grid grid-cols-3">
             <button
               type="button"
-              class="text-xs text-fg-muted rounded-[7px] bg-[var(--todo-well-bg)] h-[26px] cursor-pointer transition [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/8 dark:[@media(hover:hover)]:hover:bg-white/10"
+              class="text-xs text-fg-muted rounded-ylf-xs bg-[var(--todo-well-bg)] h-[26px] cursor-pointer transition [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/8 dark:[@media(hover:hover)]:hover:bg-white/10"
               @click="applyReminderPreset('1h')"
             >
               1 小时后
             </button>
             <button
               type="button"
-              class="text-xs text-fg-muted rounded-[7px] bg-[var(--todo-well-bg)] h-[26px] cursor-pointer transition [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/8 dark:[@media(hover:hover)]:hover:bg-white/10"
+              class="text-xs text-fg-muted rounded-ylf-xs bg-[var(--todo-well-bg)] h-[26px] cursor-pointer transition [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/8 dark:[@media(hover:hover)]:hover:bg-white/10"
               @click="applyReminderPreset('tonight')"
             >
               {{ tonightPresetLabel }}
             </button>
             <button
               type="button"
-              class="text-xs text-fg-muted rounded-[7px] bg-[var(--todo-well-bg)] h-[26px] cursor-pointer transition [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/8 dark:[@media(hover:hover)]:hover:bg-white/10"
+              class="text-xs text-fg-muted rounded-ylf-xs bg-[var(--todo-well-bg)] h-[26px] cursor-pointer transition [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/8 dark:[@media(hover:hover)]:hover:bg-white/10"
               @click="applyReminderPreset('tomorrowMorning')"
             >
               明早 09:00
@@ -1373,7 +1373,7 @@ async function handleDeleteTask() {
               <button
                 type="button"
                 aria-label="自定义重复规则"
-                class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-[6px] bg-brand-soft/75 shrink-0 cursor-pointer transition hover:bg-brand-soft"
+                class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-ylf-xs bg-brand-soft/75 shrink-0 cursor-pointer transition hover:bg-brand-soft"
                 @click="showCustomRecurrenceEditor ? (showCustomRecurrenceEditor = false) : openCustomRecurrenceEditor()"
               >
                 {{ showCustomRecurrenceEditor ? '收起' : '自定义' }}
@@ -1383,7 +1383,7 @@ async function handleDeleteTask() {
 
           <div
             v-if="showCustomRecurrenceEditor"
-            class="p-2.5 border border-border/70 rounded-[10px] bg-[var(--todo-well-bg)] space-y-2.5"
+            class="p-2.5 border border-border/70 rounded-ylf-sm bg-[var(--todo-well-bg)] space-y-2.5"
           >
             <div class="flex flex-wrap gap-2 items-center">
               <span class="text-xs text-fg-muted">每</span>
@@ -1393,7 +1393,7 @@ async function handleDeleteTask() {
                 min="1"
                 max="99"
                 aria-label="重复间隔"
-                class="text-xs text-fg px-2 py-1 text-center border border-border rounded-[6px] bg-surface w-14 tabular-nums"
+                class="text-xs text-fg px-2 py-1 text-center border border-border rounded-ylf-xs bg-surface w-14 tabular-nums"
               >
               <div class="flex flex-wrap gap-1">
                 <button
@@ -1405,7 +1405,7 @@ async function handleDeleteTask() {
                   ] as const"
                   :key="unitOpt.value"
                   type="button"
-                  class="text-xs px-2.5 py-1 rounded-[6px] cursor-pointer transition"
+                  class="text-xs px-2.5 py-1 rounded-ylf-xs cursor-pointer transition"
                   :class="customRecurrenceUnit === unitOpt.value
                     ? 'bg-brand text-fg-onAccent font-medium'
                     : 'bg-surface text-fg-muted hover:text-fg'"
@@ -1422,7 +1422,7 @@ async function handleDeleteTask() {
                 v-for="dayOpt in CUSTOM_WEEKDAY_CHOICES"
                 :key="dayOpt.key"
                 type="button"
-                class="text-xs rounded-[6px] h-7 w-7 cursor-pointer transition"
+                class="text-xs rounded-ylf-xs h-7 w-7 cursor-pointer transition"
                 :class="customRecurrenceDays.includes(dayOpt.key)
                   ? 'bg-brand text-fg-onAccent font-medium'
                   : 'bg-surface text-fg-muted hover:text-fg'"
@@ -1443,7 +1443,7 @@ async function handleDeleteTask() {
                   ] as const"
                   :key="endOpt.value"
                   type="button"
-                  class="text-xs px-2 py-1 rounded-[6px] cursor-pointer transition"
+                  class="text-xs px-2 py-1 rounded-ylf-xs cursor-pointer transition"
                   :class="customRecurrenceEndMode === endOpt.value
                     ? 'bg-brand text-fg-onAccent font-medium'
                     : 'bg-surface text-fg-muted hover:text-fg'"
@@ -1458,7 +1458,7 @@ async function handleDeleteTask() {
                   v-model="customRecurrenceEndDate"
                   type="date"
                   aria-label="重复结束日期"
-                  class="text-xs text-fg px-2 py-1 border border-border rounded-[6px] bg-surface"
+                  class="text-xs text-fg px-2 py-1 border border-border rounded-ylf-xs bg-surface"
                 >
               </div>
               <div v-else-if="customRecurrenceEndMode === 'numbered'" class="flex gap-1.5 items-center">
@@ -1469,7 +1469,7 @@ async function handleDeleteTask() {
                   min="1"
                   max="999"
                   aria-label="重复总次数"
-                  class="text-xs text-fg px-2 py-1 text-center border border-border rounded-[6px] bg-surface w-18 tabular-nums"
+                  class="text-xs text-fg px-2 py-1 text-center border border-border rounded-ylf-xs bg-surface w-18 tabular-nums"
                 >
                 <span class="text-xs text-fg-muted">次</span>
               </div>
@@ -1478,14 +1478,14 @@ async function handleDeleteTask() {
             <div class="flex gap-2 justify-end">
               <button
                 type="button"
-                class="text-xs text-fg-muted px-2.5 py-1 rounded-[6px] bg-surface cursor-pointer hover:text-fg"
+                class="text-xs text-fg-muted px-2.5 py-1 rounded-ylf-xs bg-surface cursor-pointer hover:text-fg"
                 @click="showCustomRecurrenceEditor = false"
               >
                 取消
               </button>
               <button
                 type="button"
-                class="text-xs text-fg-onAccent font-medium px-3 py-1 rounded-[6px] bg-brand cursor-pointer hover:bg-brand-hover"
+                class="text-xs text-fg-onAccent font-medium px-3 py-1 rounded-ylf-xs bg-brand cursor-pointer hover:bg-brand-hover"
                 @click="commitCustomRecurrence"
               >
                 应用规则
@@ -1529,7 +1529,7 @@ async function handleDeleteTask() {
       <!-- Card 4: Linked Resources -->
       <div
         v-if="safeLinkedResources.length"
-        class="border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] overflow-hidden divide-border/60 divide-y dark:shadow-none"
+        class="border border-border/60 rounded-ylf bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] overflow-hidden divide-border/60 divide-y dark:shadow-none"
       >
         <div v-for="link in safeLinkedResources" :key="link.key">
           <a

@@ -10,12 +10,13 @@ import {
 } from 'unocss'
 
 /**
- * Bridge `@yunlefun/ui`'s Wind3-oriented preset to UnoCSS Wind4:
- * - Maps `theme.borderRadius` -> `theme.radius` and `theme.fontFamily` -> `theme.font`.
- * - Lifts static `shadow-*` rules into Wind4's native `theme.shadow` so `shadow-*` and `ring-*` compose cleanly.
- * - Generates `z-*` rules dynamically from `theme.zIndex`.
+ * Bridge `@yunlefun/ui` `< 0.5.0` (Wind3-oriented preset) to UnoCSS Wind4.
+ * When `@yunlefun/ui` exposes `theme.radius` natively, pass the preset through untouched.
  */
 function adaptYunlefunForWind4(preset: YunlefunPreset): Preset {
+  if ('radius' in preset.theme)
+    return preset as unknown as Preset
+
   const shadowTheme: Record<string, string> = {}
   const keptRules: Rule[] = []
 

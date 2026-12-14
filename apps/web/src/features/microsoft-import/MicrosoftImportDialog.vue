@@ -200,7 +200,7 @@ async function copyCallbackUrl() {
             <div class="text-xs text-fg flex gap-2 items-start">
               <span class="i-lucide-shield-check text-accent-green-text mt-0.5 shrink-0 size-4" />
               <span>
-                仅申请短时只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">Tasks.Read</code>），不申请 <code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded bg-surface">offline_access</code>，也不保存刷新令牌；搬家完成后立即销毁临时令牌，绝不回写或删除微软原数据。
+                仅申请短时只读权限（<code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded-ylf-2xs bg-surface">Tasks.Read</code>），不申请 <code class="text-[11px] font-mono px-1 py-0.5 border border-border rounded-ylf-2xs bg-surface">offline_access</code>，也不保存刷新令牌；搬家完成后立即销毁临时令牌，绝不回写或删除微软原数据。
               </span>
             </div>
             <div class="text-xs text-fg flex gap-2 items-start">
@@ -250,7 +250,7 @@ async function copyCallbackUrl() {
               尚未配置微软应用客户端 ID（VITE_MS_TODO_CLIENT_ID）
             </p>
             <p class="text-xs text-fg-muted leading-relaxed">
-              请在 Microsoft Entra 管理中心注册 SPA 应用、添加 Microsoft Graph 委派权限 <code class="text-[11px] font-mono px-1 rounded bg-surface">Tasks.Read</code>，并配置如下回调地址：
+              请在 Microsoft Entra 管理中心注册 SPA 应用、添加 Microsoft Graph 委派权限 <code class="text-[11px] font-mono px-1 rounded-ylf-2xs bg-surface">Tasks.Read</code>，并配置如下回调地址：
             </p>
             <div class="flex gap-1.5 items-center">
               <code class="text-[11px] text-fg font-mono px-2.5 py-1.5 border border-border rounded-ylf-xs bg-surface flex-1 truncate">

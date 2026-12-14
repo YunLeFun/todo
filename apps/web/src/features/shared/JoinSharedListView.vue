@@ -282,7 +282,7 @@ function formatExpiryDetail(iso: string): string {
         <img
           src="/todo-app-icon.svg"
           alt="云待办"
-          class="rounded-[13px] h-12 w-12 shadow-sm"
+          class="rounded-ylf h-12 w-12 shadow-sm"
         >
         <div class="space-y-0.5">
           <h1 class="text-base text-fg tracking-tight font-semibold">
@@ -295,7 +295,7 @@ function formatExpiryDetail(iso: string): string {
       </header>
 
       <!-- Main Card -->
-      <section class="p-6 border border-border rounded-ylf-xl bg-surface shadow-panel sm:p-7">
+      <section class="p-6 border border-border rounded-ylf-lg bg-surface shadow-panel sm:p-7">
         <!-- State 1: Missing or Cleared Token (Manual Paste Fallback) -->
         <template v-if="!hasToken && !preview && !errorMessage">
           <div class="space-y-4">
@@ -344,7 +344,7 @@ function formatExpiryDetail(iso: string): string {
         <!-- State 2: Unauthenticated -->
         <template v-else-if="!isAuthenticated">
           <div class="space-y-4">
-            <div class="rounded-ylf-md p-4 border border-border/80 bg-bg-soft/70 space-y-3">
+            <div class="p-4 border border-border/80 rounded-ylf bg-bg-soft/70 space-y-3">
               <div class="text-sm text-fg font-semibold">
                 你收到了一份共享清单邀请
               </div>
@@ -389,12 +389,12 @@ function formatExpiryDetail(iso: string): string {
         <template v-else>
           <!-- Loading Skeleton -->
           <div v-if="loadingPreview" class="space-y-4">
-            <div class="p-4 border border-border/70 rounded-ylf-lg bg-bg-soft/60 animate-pulse space-y-3">
+            <div class="p-4 border border-border/70 rounded-ylf bg-bg-soft/60 animate-pulse space-y-3">
               <div class="flex gap-3 items-center">
                 <div class="rounded-full bg-fg/10 shrink-0 h-8 w-8" />
                 <div class="flex-1 space-y-2">
-                  <div class="rounded bg-fg/10 h-3 w-28" />
-                  <div class="rounded bg-fg/12 h-4 w-44" />
+                  <div class="rounded-ylf-2xs bg-fg/10 h-3 w-28" />
+                  <div class="rounded-ylf-2xs bg-fg/12 h-4 w-44" />
                 </div>
               </div>
               <div class="flex gap-2">
@@ -410,7 +410,7 @@ function formatExpiryDetail(iso: string): string {
 
           <!-- Error State -->
           <div v-else-if="errorMessage" class="space-y-4">
-            <div class="rounded-ylf-md text-sm text-danger-text px-3.5 py-3 border border-danger/25 bg-danger-soft flex gap-2.5 items-start">
+            <div class="text-sm text-danger-text px-3.5 py-3 border border-danger/25 rounded-ylf-sm bg-danger-soft flex gap-2.5 items-start">
               <span class="i-lucide-alert-circle mt-0.5 shrink-0 size-4" />
               <span class="leading-relaxed">{{ errorMessage }}</span>
             </div>
@@ -444,7 +444,7 @@ function formatExpiryDetail(iso: string): string {
 
           <!-- Invite Preview -->
           <div v-else-if="preview" class="space-y-4">
-            <div class="p-4 border border-border/80 rounded-ylf-lg bg-bg-soft/65 space-y-3.5">
+            <div class="p-4 border border-border/80 rounded-ylf bg-bg-soft/65 space-y-3.5">
               <div class="flex gap-3 items-start">
                 <MemberAvatar
                   :name="preview.ownerDisplayName || '协作者'"
@@ -462,11 +462,11 @@ function formatExpiryDetail(iso: string): string {
               </div>
 
               <div class="flex flex-wrap gap-2">
-                <span class="text-[11px] text-fg-muted px-2.5 py-1 border border-border/70 rounded-full bg-surface inline-flex gap-1.5 items-center">
+                <span class="text-[11px] text-fg-muted px-2.5 py-1 border border-border/70 rounded-ylf-pill bg-surface inline-flex gap-1.5 items-center">
                   <span class="i-lucide-users text-brand size-3" />
                   <span>成员 {{ preview.memberCount }}/{{ preview.maxMembers }} 人</span>
                 </span>
-                <span class="text-[11px] text-fg-muted px-2.5 py-1 border border-border/70 rounded-full bg-surface inline-flex gap-1.5 items-center">
+                <span class="text-[11px] text-fg-muted px-2.5 py-1 border border-border/70 rounded-ylf-pill bg-surface inline-flex gap-1.5 items-center">
                   <span class="i-lucide-clock text-brand size-3" />
                   <span>{{ formatExpiryDetail(preview.expiresAt) }}</span>
                 </span>

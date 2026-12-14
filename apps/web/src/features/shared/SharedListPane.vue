@@ -364,7 +364,7 @@ async function handleManualRefresh() {
         </div>
 
         <form
-          class="px-3 py-2 border border-transparent rounded-[10px] bg-[var(--todo-well-bg)] flex gap-2.5 transition-colors items-center focus-within:border-brand/35 focus-within:bg-[var(--todo-well-hover)]"
+          class="px-3 py-2 border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] flex gap-2.5 transition-colors items-center focus-within:border-brand/35 focus-within:bg-[var(--todo-well-hover)]"
           @submit.prevent="handleCreateTask"
         >
           <span class="i-lucide-plus text-brand shrink-0 size-4" />
@@ -388,7 +388,7 @@ async function handleManualRefresh() {
             v-if="newTaskTitle.trim()"
             type="submit"
             :disabled="!isOnline || adding"
-            class="text-xs text-fg-onAccent font-medium px-3 rounded-[7px] bg-brand shrink-0 h-7 cursor-pointer transition hover:bg-brand-hover disabled:opacity-55"
+            class="text-xs text-fg-onAccent font-medium px-3 rounded-ylf-xs bg-brand shrink-0 h-7 cursor-pointer transition hover:bg-brand-hover disabled:opacity-55"
           >
             {{ adding ? '提交中…' : '添加' }}
           </button>

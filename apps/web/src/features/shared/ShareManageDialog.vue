@@ -298,7 +298,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
 
         <div class="mt-4 space-y-5">
           <!-- Hero Collaboration Header -->
-          <div class="rounded-ylf-md p-3.5 border border-border/80 bg-bg-soft/45 space-y-3">
+          <div class="p-3.5 border border-border/80 rounded-ylf bg-bg-soft/45 space-y-3">
             <div class="flex gap-3 items-center">
               <div class="flex shrink-0 items-center -space-x-2">
                 <MemberAvatar
@@ -367,7 +367,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
           </div>
 
           <!-- Invite Collaborators -->
-          <section v-if="isOwner" class="rounded-ylf-md p-3.5 border border-border bg-bg-soft/40 space-y-3">
+          <section v-if="isOwner" class="p-3.5 border border-border rounded-ylf bg-bg-soft/40 space-y-3">
             <div class="flex gap-2 items-center justify-between">
               <div>
                 <h3 class="text-xs text-fg font-semibold">
@@ -513,7 +513,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
             <h3 class="text-xs text-fg font-semibold">
               当前成员（{{ activeMembers.length }}）
             </h3>
-            <ul class="rounded-ylf-md border border-border overflow-hidden divide-border/70 divide-y">
+            <ul class="border border-border rounded-ylf overflow-hidden divide-border/70 divide-y">
               <li
                 v-for="member in activeMembers"
                 :key="member.uid"

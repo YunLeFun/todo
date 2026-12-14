@@ -291,7 +291,7 @@ function handleTestPush() {
     >
       <span class="i-lucide-alert-triangle mt-0.5 shrink-0 size-4" />
       <span>
-        当前服务端尚未配置 <code class="text-[11px] font-mono px-1 rounded bg-surface">INTEGRATION_ENCRYPTION_KEY</code>，暂不能持久化保存 API Key；你仍可填写密钥后直接点击「测试推送」。
+        当前服务端尚未配置 <code class="text-[11px] font-mono px-1 rounded-ylf-2xs bg-surface">INTEGRATION_ENCRYPTION_KEY</code>，暂不能持久化保存 API Key；你仍可填写密钥后直接点击「测试推送」。
       </span>
     </div>
 

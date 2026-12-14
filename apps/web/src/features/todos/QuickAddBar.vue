@@ -244,7 +244,7 @@ defineExpose({ focus })
 <template>
   <form
     ref="formRef"
-    class="px-3 py-2 border border-transparent rounded-[10px] bg-[var(--todo-well-bg)] transition-colors focus-within:border-brand/35 focus-within:bg-[var(--todo-well-hover)]"
+    class="px-3 py-2 border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] transition-colors focus-within:border-brand/35 focus-within:bg-[var(--todo-well-hover)]"
     @focusin="handleFocusIn"
     @focusout="handleFocusOut"
     @submit.prevent="submit"
@@ -286,7 +286,7 @@ defineExpose({ focus })
         v-if="title.trim()"
         type="submit"
         :disabled="disabled || submitting"
-        class="text-xs text-fg-onAccent font-medium px-3 rounded-[7px] bg-brand shrink-0 h-7 cursor-pointer transition disabled:opacity-55 disabled:cursor-not-allowed [@media(hover:hover)]:hover:bg-brand-hover"
+        class="text-xs text-fg-onAccent font-medium px-3 rounded-ylf-xs bg-brand shrink-0 h-7 cursor-pointer transition disabled:opacity-55 disabled:cursor-not-allowed [@media(hover:hover)]:hover:bg-brand-hover"
       >
         添加
       </button>

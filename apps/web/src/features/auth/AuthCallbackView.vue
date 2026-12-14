@@ -43,7 +43,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <main class="text-fg px-4 bg-bg grid place-items-center min-h-svh">
+  <main class="text-fg px-4 py-8 bg-bg-soft grid place-items-center min-h-svh">
     <section class="p-7 border border-border rounded-ylf-lg bg-surface max-w-420px w-full shadow-panel">
       <div class="mb-4 flex gap-3 items-center">
         <span class="text-brand rounded-ylf bg-brand-soft grid h-10 w-10 place-items-center">

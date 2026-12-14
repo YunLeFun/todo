@@ -858,7 +858,7 @@ onMounted(async () => {
 </script>
 
 <template>
-  <main class="text-fg px-4 py-8 bg-bg grid place-items-center min-h-svh">
+  <main class="text-fg px-4 py-8 bg-bg-soft grid place-items-center min-h-svh">
     <section class="p-6 border border-border rounded-ylf-lg bg-surface max-w-620px w-full shadow-panel sm:p-7">
       <div class="mb-5 flex gap-3 items-center">
         <span class="text-brand rounded-ylf bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
@@ -982,7 +982,7 @@ onMounted(async () => {
                 <input
                   v-model="includeCompleted"
                   type="checkbox"
-                  class="accent-brand rounded h-4 w-4 cursor-pointer"
+                  class="accent-brand rounded-ylf-2xs h-4 w-4 cursor-pointer"
                 >
                 <span>包含已完成待办</span>
                 <span v-if="!includeCompleted && plan.filteredCompletedCount > 0" class="text-fg-muted">
@@ -997,7 +997,7 @@ onMounted(async () => {
                 <input
                   v-model="transferAttachments"
                   type="checkbox"
-                  class="accent-brand rounded h-4 w-4 cursor-pointer"
+                  class="accent-brand rounded-ylf-2xs h-4 w-4 cursor-pointer"
                 >
                 <span>同步转存图片附件（{{ plan.attachmentTargets.length }} 条任务）</span>
               </label>
@@ -1021,7 +1021,7 @@ onMounted(async () => {
               <input
                 type="checkbox"
                 :checked="selectedListIds.has(item.msListId)"
-                class="accent-brand rounded shrink-0 h-4 w-4 cursor-pointer"
+                class="accent-brand rounded-ylf-2xs shrink-0 h-4 w-4 cursor-pointer"
                 @change="toggleListSelection(item.msListId)"
               >
               <div class="flex-1 min-w-0">

@@ -103,7 +103,7 @@ const completerName = computed(() => {
     :data-shared-task-id="task.id"
     role="button"
     tabindex="0"
-    class="group px-3 py-2.5 border rounded-[10px] flex gap-2.5 cursor-pointer transition-colors items-start focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
+    class="group px-3 py-2.5 border rounded-ylf-sm flex gap-2.5 cursor-pointer transition-colors items-start focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
     :class="selected
       ? 'border-brand/45 bg-brand-soft/45'
       : 'border-border/75 bg-surface [@media(hover:hover)]:hover:border-border-strong [@media(hover:hover)]:hover:bg-bg-soft/75'"
@@ -138,7 +138,7 @@ const completerName = computed(() => {
       <div class="text-[11px] text-fg-muted mt-1 flex flex-wrap gap-x-2.5 gap-y-1 items-center">
         <span
           v-if="secondaryStatusLabel"
-          class="text-[10px] text-brand font-medium px-1.5 py-0.5 rounded bg-brand-soft"
+          class="text-[10px] text-brand font-medium px-1.5 py-0.5 rounded-ylf-2xs bg-brand-soft"
         >
           {{ secondaryStatusLabel }}
         </span>

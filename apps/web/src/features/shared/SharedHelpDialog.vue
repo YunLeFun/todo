@@ -84,7 +84,7 @@ async function handleSignIn() {
               </li>
               <li class="flex gap-2 items-start">
                 <span class="text-[11px] text-fg-onAccent font-semibold rounded-full bg-brand shrink-0 grid h-5 w-5 place-items-center">2</span>
-                <span><strong class="text-fg">生成并分享邀请链接</strong>：进入清单后点击右上角「分享与成员」生成 <code class="text-[11px] px-1 py-0.5 rounded bg-fg/6">/join#token=...</code> 链接（默认 7 天内最多 20 人加入，四端均支持按需调整有效期与 1–50 次可用上限）。</span>
+                <span><strong class="text-fg">生成并分享邀请链接</strong>：进入清单后点击右上角「分享与成员」生成 <code class="text-[11px] px-1 py-0.5 rounded-ylf-2xs bg-fg/6">/join#token=...</code> 链接（默认 7 天内最多 20 人加入，四端均支持按需调整有效期与 1–50 次可用上限）。</span>
               </li>
               <li class="flex gap-2 items-start">
                 <span class="text-[11px] text-fg-onAccent font-semibold rounded-full bg-brand shrink-0 grid h-5 w-5 place-items-center">3</span>
