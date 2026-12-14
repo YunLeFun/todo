@@ -15,6 +15,7 @@ import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
 import `fun`.yunle.todo.data.model.TodoStatus
 import org.json.JSONArray
 import org.json.JSONObject
+import java.math.BigDecimal
 import java.time.Instant
 import java.time.LocalDate
 import java.util.UUID
@@ -42,6 +43,7 @@ interface TodoLocalStore {
     fun getRecord(uid: String, id: String): TodoRecord?
     fun putRecords(uid: String, records: List<TodoRecord>)
     fun putPulledRecordsSkippingPending(uid: String, records: List<TodoRecord>): PulledApplyResult
+    fun applyAuthoritativeAttachmentRecord(uid: String, serverRecord: TodoRecord)
 
     fun listMutations(uid: String): List<QueuedMutation>
     fun putMutation(mutation: QueuedMutation)
@@ -84,7 +86,8 @@ interface TodoLocalStore {
         deleteRecordId: String? = null,
         resetCursor: Boolean = false,
         cancelDependents: Boolean = false,
-    )
+        expectedVersion: Int? = null,
+    ): Boolean
 
     fun getMeta(uid: String): PartitionMeta
     fun putMeta(meta: PartitionMeta)
@@ -166,6 +169,162 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         return PulledApplyResult(appliedCount = applied, skippedCount = skipped)
     }
 
+    override fun applyAuthoritativeAttachmentRecord(uid: String, serverRecord: TodoRecord) {
+        val normalizedId = serverRecord.id.lowercase()
+        val db = dbHelper.writableDatabase
+        db.beginTransaction()
+        try {
+            val pending = mutableListOf<QueuedMutation>()
+            db.query(
+                TABLE_MUTATIONS,
+                MUTATION_COLUMNS,
+                "uid = ? AND id = ?",
+                arrayOf(uid, normalizedId),
+                null,
+                null,
+                "seq ASC, created_at ASC",
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    pending.add(cursor.toQueuedMutation())
+                }
+            }
+
+            if (pending.isEmpty()) {
+                val existing = readRecord(db, uid, normalizedId)
+                if (existing != null && serverRecord.version < existing.version) {
+                    db.setTransactionSuccessful()
+                    return
+                }
+                upsertRecord(db, uid, serverRecord)
+                db.setTransactionSuccessful()
+                return
+            }
+
+            val serverAttachments: JSONArray? = serverRecord.valueJson
+                ?.let { raw -> runCatching { JSONObject(raw).optJSONArray("attachments") }.getOrNull() }
+                ?.takeIf { it.length() > 0 }
+
+            fun spliceAttachments(rawJson: String): String {
+                val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return rawJson
+                if (serverAttachments != null) {
+                    obj.put("attachments", serverAttachments)
+                } else {
+                    obj.remove("attachments")
+                }
+                return obj.toString()
+            }
+
+            fun jsonValuesEqual(a: Any?, b: Any?): Boolean {
+                val aNull = a == null || a == JSONObject.NULL
+                val bNull = b == null || b == JSONObject.NULL
+                if (aNull || bNull) return aNull && bNull
+                return when {
+                    a is JSONObject && b is JSONObject -> {
+                        if (a.length() != b.length()) return false
+                        val keys = a.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            if (!b.has(key) || !jsonValuesEqual(a.opt(key), b.opt(key))) {
+                                return false
+                            }
+                        }
+                        true
+                    }
+                    a is JSONArray && b is JSONArray -> {
+                        if (a.length() != b.length()) return false
+                        for (i in 0 until a.length()) {
+                            if (!jsonValuesEqual(a.opt(i), b.opt(i))) return false
+                        }
+                        true
+                    }
+                    a is Number && b is Number -> runCatching {
+                        BigDecimal(a.toString()).compareTo(BigDecimal(b.toString())) == 0
+                    }.getOrElse { a == b }
+                    else -> a == b
+                }
+            }
+
+            fun parseObjectWithoutAttachments(rawJson: String): JSONObject? {
+                val parsed = runCatching { JSONObject(rawJson) }.getOrNull() ?: return null
+                parsed.remove("attachments")
+                return parsed
+            }
+
+            val serverObjWithoutAttachments = if (serverRecord.deletedAt == null) {
+                serverRecord.valueJson?.let { parseObjectWithoutAttachments(it) }
+            } else {
+                null
+            }
+
+            val canSafelyRebase = serverObjWithoutAttachments != null &&
+                pending.all { mut ->
+                    val baseObj = mut.baseValueJson?.let { parseObjectWithoutAttachments(it) }
+                    mut.version > 0 &&
+                        mut.version + 1 == serverRecord.version &&
+                        mut.attempts == 0 &&
+                        mut.valueJson != null &&
+                        baseObj != null &&
+                        jsonValuesEqual(baseObj, serverObjWithoutAttachments)
+                }
+
+            if (canSafelyRebase) {
+                for (mut in pending) {
+                    val mutValueJson = mut.valueJson ?: continue
+                    val newMutationId = UUID.randomUUID().toString()
+                    val nextValueJson = spliceAttachments(mutValueJson)
+                    val values = ContentValues().apply {
+                        put("mutation_id", newMutationId)
+                        put("version", serverRecord.version)
+                        put("value_json", nextValueJson)
+                        if (serverRecord.valueJson != null) {
+                            put("base_value_json", serverRecord.valueJson)
+                        } else {
+                            putNull("base_value_json")
+                        }
+                    }
+                    db.update(
+                        TABLE_MUTATIONS,
+                        values,
+                        "uid = ? AND mutation_id = ?",
+                        arrayOf(uid, mut.mutationId),
+                    )
+                    val depValues = ContentValues().apply {
+                        put("depends_on_mutation_id", newMutationId)
+                    }
+                    db.update(
+                        TABLE_MUTATIONS,
+                        depValues,
+                        "uid = ? AND depends_on_mutation_id = ?",
+                        arrayOf(uid, mut.mutationId),
+                    )
+                }
+            }
+
+            val existing = readRecord(db, uid, normalizedId)
+            if (existing != null) {
+                val nextValueJson = if (existing.deletedAt == null) {
+                    existing.valueJson?.let { spliceAttachments(it) }
+                } else {
+                    existing.valueJson
+                }
+                upsertRecord(
+                    db,
+                    uid,
+                    existing.copy(
+                        version = if (canSafelyRebase) maxOf(existing.version, serverRecord.version) else existing.version,
+                        valueJson = nextValueJson,
+                        updatedAt = maxOf(existing.updatedAt, serverRecord.updatedAt),
+                    ),
+                )
+            } else if (canSafelyRebase) {
+                upsertRecord(db, uid, serverRecord)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     override fun listMutations(uid: String): List<QueuedMutation> {
         val db = dbHelper.readableDatabase
         val list = mutableListOf<QueuedMutation>()
@@ -242,6 +401,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             val effectiveVersion = maxOf(persisted?.version ?: 0, maxQueuedVersion)
 
             if (!localOnly) {
+                val baseValueJson = resolveBaseValueJson(db, uid, normalizedId, persisted?.valueJson)
                 val mutation = QueuedMutation(
                     uid = uid,
                     mutationId = mutationIdOverride ?: UUID.randomUUID().toString(),
@@ -253,6 +413,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                     attempts = 0,
                     removeGroup = draft.removeGroup,
                     dependsOnMutationId = dependsOnMutationId,
+                    baseValueJson = baseValueJson,
                 )
                 val nextSeq = allocateNextSequence(db, uid)
                 insertOrReplaceMutation(db, mutation, nextSeq)
@@ -306,6 +467,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             val parentMutationId = UUID.randomUUID().toString()
 
             if (!localOnly) {
+                val baseValueJson = resolveBaseValueJson(db, uid, normalizedId, persisted?.valueJson)
                 val parentMutation = QueuedMutation(
                     uid = uid,
                     mutationId = parentMutationId,
@@ -316,6 +478,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                     createdAt = createdAt,
                     attempts = 0,
                     removeGroup = draft.removeGroup,
+                    baseValueJson = baseValueJson,
                 )
                 val nextSeq = allocateNextSequence(db, uid)
                 insertOrReplaceMutation(db, parentMutation, nextSeq)
@@ -500,6 +663,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 }
                 val taskEffectiveVersion = maxOf(task.version, maxQueuedTaskVersion)
                 if (!localOnly) {
+                    val baseValueJson = resolveBaseValueJson(db, uid, task.id.lowercase(), raw)
                     val taskMutation = QueuedMutation(
                         uid = uid,
                         mutationId = UUID.randomUUID().toString(),
@@ -509,6 +673,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                         valueJson = updatedTaskJson,
                         createdAt = createdAt + seqOffset,
                         attempts = 0,
+                        baseValueJson = baseValueJson,
                     )
                     val nextSeq = allocateNextSequence(db, uid)
                     insertOrReplaceMutation(db, taskMutation, nextSeq)
@@ -592,6 +757,11 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             if (followupsCount > 0) {
                 val rebaseValues = ContentValues().apply {
                     put("version", serverRecord.version)
+                    if (serverRecord.valueJson != null) {
+                        put("base_value_json", serverRecord.valueJson)
+                    } else {
+                        putNull("base_value_json")
+                    }
                 }
                 db.update(
                     TABLE_MUTATIONS,
@@ -621,10 +791,31 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         deleteRecordId: String?,
         resetCursor: Boolean,
         cancelDependents: Boolean,
-    ) {
+        expectedVersion: Int?,
+    ): Boolean {
         val db = dbHelper.writableDatabase
         db.beginTransaction()
         try {
+            if (expectedVersion != null) {
+                var shouldAbort = false
+                db.query(
+                    TABLE_MUTATIONS,
+                    arrayOf("version"),
+                    "uid = ? AND mutation_id = ?",
+                    arrayOf(uid, mutationId),
+                    null,
+                    null,
+                    null,
+                ).use { cursor ->
+                    if (!cursor.moveToFirst() || cursor.getInt(0) > expectedVersion) {
+                        shouldAbort = true
+                    }
+                }
+                if (shouldAbort) {
+                    db.setTransactionSuccessful()
+                    return false
+                }
+            }
             db.delete(
                 TABLE_MUTATIONS,
                 "uid = ? AND mutation_id = ?",
@@ -717,6 +908,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 upsertMeta(db, existing.copy(cursor = "0"))
             }
             db.setTransactionSuccessful()
+            return true
         } finally {
             db.endTransaction()
         }
@@ -743,6 +935,23 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             put("exportedAt", Instant.now().toString())
             put("records", arr)
         }.toString(2)
+    }
+
+    private fun resolveBaseValueJson(
+        db: SQLiteDatabase,
+        uid: String,
+        normalizedId: String,
+        fallback: String?,
+    ): String? {
+        db.rawQuery(
+            "SELECT base_value_json FROM $TABLE_MUTATIONS WHERE uid = ? AND id = ? ORDER BY seq ASC, created_at ASC LIMIT 1",
+            arrayOf(uid, normalizedId),
+        ).use { cursor ->
+            if (cursor.moveToFirst()) {
+                return if (cursor.isNull(0)) null else cursor.getString(0)
+            }
+        }
+        return fallback
     }
 
     private fun readRecord(db: SQLiteDatabase, uid: String, id: String): TodoRecord? {
@@ -796,6 +1005,11 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 put("depends_on_mutation_id", mutation.dependsOnMutationId)
             } else {
                 putNull("depends_on_mutation_id")
+            }
+            if (mutation.baseValueJson != null) {
+                put("base_value_json", mutation.baseValueJson)
+            } else {
+                putNull("base_value_json")
             }
         }
         db.insertWithOnConflict(TABLE_MUTATIONS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -865,6 +1079,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         lastError = if (isNull(8)) null else getString(8),
         removeGroup = getInt(9) != 0,
         dependsOnMutationId = if (isNull(10)) null else getString(10),
+        baseValueJson = if (isNull(11)) null else getString(11),
     )
 
     companion object {
@@ -885,6 +1100,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             "last_error",
             "remove_group",
             "depends_on_mutation_id",
+            "base_value_json",
         )
         private val META_COLUMNS = arrayOf("uid", "cursor", "last_synced_at")
     }

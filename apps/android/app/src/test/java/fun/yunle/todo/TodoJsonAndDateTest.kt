@@ -4,6 +4,7 @@ import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.model.OptionalPatch
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
@@ -185,5 +186,46 @@ class TodoJsonAndDateTest {
             """{"title":"关闭提醒","status":"notStarted","isReminderOn":false,"reminderDateTime":{"dateTime":"2026-12-05T09:00:00","timeZone":"Asia/Shanghai"}}""",
         )
         assertFalse(explicitFalse.isReminderOn)
+    }
+
+    @Test
+    fun categoryHelperNormalizesSearchColorsAndPreservesLegacyRead() {
+        assertEquals(
+            listOf("Work", "Café"),
+            TodoCategoryHelper.normalize(listOf(" ＃ #Work ", "Work", "Cafe\u0301", "Caf\u00e9", "#  ")),
+        )
+        // Truncate before deduping so two distinct 33-char strings sharing 32-char prefix deduplicate.
+        val p32 = "a".repeat(32)
+        assertEquals(listOf(p32), TodoCategoryHelper.normalize(listOf("${p32}1", "${p32}2")))
+
+        // Search strips leading '#' only when matching tags, and '#'-only returns false.
+        assertFalse(TodoCategoryHelper.matchesSearch(listOf("Work"), "#"))
+        assertFalse(TodoCategoryHelper.matchesSearch(listOf("Work"), "  ＃ "))
+        assertTrue(TodoCategoryHelper.matchesSearch(listOf("Work"), "#wor"))
+
+        // Color aliases & deterministic palette index
+        assertEquals(0, TodoCategoryHelper.colorIndex("红色类别"))
+        assertEquals(0, TodoCategoryHelper.colorIndex("Red category"))
+        assertEquals(4, TodoCategoryHelper.colorIndex("blue"))
+        assertEquals(TodoCategoryHelper.accentColorHex("工作"), TodoCategoryHelper.accentColorHex("#工作"))
+
+        // Lossless read preserves legacy >32 chars, while mergeNewCategory preserves existing and enforces 10/32 on new additions.
+        val legacyLong = "旧".repeat(40)
+        val parsedLegacy = TodoJson.parseTaskValue(
+            """{"title":"旧任务","status":"notStarted","categories":["$legacyLong","Work"]}""",
+        )
+        assertEquals(listOf(legacyLong, "Work"), parsedLegacy.categories)
+
+        val tooLongAdd = TodoCategoryHelper.mergeNewCategory(parsedLegacy.categories, "新".repeat(33))
+        assertNotNullOrError(tooLongAdd.error)
+        assertEquals(parsedLegacy.categories, tooLongAdd.next)
+
+        val validAdd = TodoCategoryHelper.mergeNewCategory(parsedLegacy.categories, " #P0 ")
+        assertNull(validAdd.error)
+        assertEquals(listOf(legacyLong, "Work", "P0"), validAdd.next)
+    }
+
+    private fun assertNotNullOrError(value: String?) {
+        assertTrue(value != null && value.isNotBlank())
     }
 }

@@ -1,6 +1,7 @@
 package `fun`.yunle.todo.data.shared
 
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
 import `fun`.yunle.todo.data.model.TodoImportance
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
@@ -8,8 +9,11 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
+import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.util.UUID
+import kotlin.math.ceil
 
 enum class SharedListRole(val wireValue: String) {
     OWNER("owner"),
@@ -97,6 +101,7 @@ data class SharedTaskValue(
     val checklistItems: List<SharedChecklistItem>? = null,
     val linkedResources: List<SharedLinkedResource>? = null,
     val assigneeUid: String? = null,
+    val categories: List<String>? = null,
 ) {
     val isCompleted: Boolean
         get() = status == "completed"
@@ -197,6 +202,7 @@ data class SharedCopyProjectionResult(
     val droppedInvalidLinkCount: Int,
     val truncatedLinkCount: Int = 0,
     val truncatedChecklistCount: Int,
+    val categoriesTrimmedCount: Int = 0,
 ) {
     val downgradeSummaryLines: List<String>
         get() = buildList {
@@ -220,6 +226,9 @@ data class SharedCopyProjectionResult(
             }
             if (truncatedChecklistCount > 0) {
                 add("${truncatedChecklistCount} 项任务的超长或超出 ${SharedCopyProjection.MAX_CHECKLIST_ITEMS} 条上限的子步骤已裁剪")
+            }
+            if (categoriesTrimmedCount > 0) {
+                add("${categoriesTrimmedCount} 条待办的超限标签已按共享规范裁剪或略过")
             }
             if (skippedTitles.isNotEmpty()) {
                 add("${skippedTitles.size} 项任务超过 32 KB 单条体积限制，未纳入复制")
@@ -366,6 +375,7 @@ object SharedCopyProjection {
         var droppedInvalidLinkCount = 0
         var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
+        var categoriesTrimmedCount = 0
 
         for (task in batch) {
             val v = task.value
@@ -449,6 +459,14 @@ object SharedCopyProjection {
                 )
             }
 
+            val rawCategories = TodoCategoryHelper.readTaskCategories(v.categories)
+            val projectedCategories = TodoCategoryHelper.normalize(
+                raw = rawCategories,
+                maxItems = TodoCategoryHelper.MAX_COUNT,
+                maxCodePoints = TodoCategoryHelper.MAX_LENGTH,
+            )
+            var taskCategoriesTrimmed = rawCategories != projectedCategories
+
             var candidate = SharedTaskValue(
                 title = safeTitle,
                 status = status,
@@ -458,6 +476,7 @@ object SharedCopyProjection {
                 checklistItems = checklist.takeIf { it.isNotEmpty() },
                 linkedResources = validLinks.takeIf { it.isNotEmpty() },
                 assigneeUid = null,
+                categories = projectedCategories.takeIf { it.isNotEmpty() },
             )
 
             val initialChecklist = candidate.checklistItems
@@ -471,6 +490,14 @@ object SharedCopyProjection {
             }
             if (checklistWasTrimmed) {
                 truncatedChecklistCount += 1
+            }
+
+            if (!candidate.categories.isNullOrEmpty() && exceedsPayloadLimit(candidate)) {
+                candidate = candidate.copy(categories = null)
+                taskCategoriesTrimmed = true
+            }
+            if (taskCategoriesTrimmed) {
+                categoriesTrimmedCount += 1
             }
 
             if (exceedsPayloadLimit(candidate)) {
@@ -497,6 +524,7 @@ object SharedCopyProjection {
             droppedInvalidLinkCount = droppedInvalidLinkCount,
             truncatedLinkCount = truncatedLinkCount,
             truncatedChecklistCount = truncatedChecklistCount,
+            categoriesTrimmedCount = categoriesTrimmedCount,
         )
     }
 
@@ -670,6 +698,19 @@ object SharedListJson {
             null
         }
 
+        val catArr = obj.optJSONArray("categories")
+        val categories = if (catArr != null) {
+            val rawCats = buildList<String>(catArr.length()) {
+                for (i in 0 until catArr.length()) {
+                    val item = catArr.opt(i)
+                    if (item is String) add(item)
+                }
+            }
+            TodoCategoryHelper.readTaskCategories(rawCats).takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
         return SharedTaskValue(
             title = obj.optString("title", ""),
             status = obj.optString("status", "notStarted"),
@@ -679,6 +720,7 @@ object SharedListJson {
             checklistItems = checklist,
             linkedResources = links,
             assigneeUid = optNullableString(obj, "assigneeUid"),
+            categories = categories,
         )
     }
 
@@ -738,6 +780,9 @@ object SharedListJson {
                 )
             }
             put("assigneeUid", value.assigneeUid ?: JSONObject.NULL)
+            value.categories?.let { cats ->
+                put("categories", JSONArray(cats))
+            }
         }
     }
 
@@ -803,5 +848,96 @@ object SharedListJson {
             alreadyMember = obj.optBoolean("alreadyMember", false),
             expiresAt = obj.getString("expiresAt"),
         )
+    }
+}
+
+object SharedPresentationFormatter {
+    fun parseIsoInstant(iso: String): Instant? {
+        val trimmed = iso.trim()
+        if (trimmed.isEmpty()) return null
+        return runCatching { Instant.parse(trimmed) }.getOrNull()
+            ?: runCatching { OffsetDateTime.parse(trimmed).toInstant() }.getOrNull()
+    }
+
+    fun formatExpiryShort(
+        iso: String,
+        now: Instant = Instant.now(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val instant = parseIsoInstant(iso) ?: return iso
+        val nowZoned = now.atZone(zoneId)
+        val target = instant.atZone(zoneId)
+        return if (target.year == nowZoned.year) {
+            String.format("%d月%d日 %02d:%02d", target.monthValue, target.dayOfMonth, target.hour, target.minute)
+        } else {
+            String.format("%d年%d月%d日 %02d:%02d", target.year, target.monthValue, target.dayOfMonth, target.hour, target.minute)
+        }
+    }
+
+    fun formatExpiryDetail(
+        iso: String,
+        now: Instant = Instant.now(),
+        zoneId: ZoneId = ZoneId.systemDefault(),
+    ): String {
+        val instant = parseIsoInstant(iso) ?: return iso
+        val seconds = instant.epochSecond - now.epochSecond
+        if (seconds <= 0L) {
+            return "已过期"
+        }
+        if (seconds < 3600L) {
+            return "即将过期（不足 1 小时）"
+        }
+        val shortDate = formatExpiryShort(iso, now = now, zoneId = zoneId)
+        if (seconds < 86400L) {
+            val hours = maxOf(1L, ceil(seconds / 3600.0).toLong())
+            return "剩余 $hours 小时 · $shortDate 到期"
+        }
+        val days = maxOf(1L, ceil(seconds / 86400.0).toLong())
+        return "剩余 $days 天 · $shortDate 到期"
+    }
+
+    fun compactInviteUrl(url: String): String {
+        var stripped = url.trim()
+        if (stripped.startsWith("https://")) {
+            stripped = stripped.removePrefix("https://")
+        } else if (stripped.startsWith("http://")) {
+            stripped = stripped.removePrefix("http://")
+        }
+        val marker = "#token="
+        val idx = stripped.indexOf(marker)
+        if (idx < 0) return stripped
+        val prefixPart = stripped.substring(0, idx + marker.length)
+        val tokenPart = stripped.substring(idx + marker.length)
+        if (tokenPart.length <= 10) return stripped
+        return "${prefixPart}${tokenPart.take(4)}…${tokenPart.takeLast(4)}"
+    }
+
+    fun avatarInitial(displayName: String?, uid: String): String {
+        val trimmedName = displayName?.trim().orEmpty()
+        if (trimmedName.isNotEmpty()) {
+            val firstCp = trimmedName.codePointAt(0)
+            return String(Character.toChars(firstCp)).uppercase()
+        }
+        val trimmedUid = uid.trim()
+        if (trimmedUid.isNotEmpty()) {
+            val firstCp = trimmedUid.codePointAt(0)
+            return String(Character.toChars(firstCp)).uppercase()
+        }
+        return "协"
+    }
+
+    fun avatarToneIndex(uid: String, displayName: String?): Int {
+        val trimmedUid = uid.trim()
+        val trimmedName = displayName?.trim().orEmpty()
+        val seed = when {
+            trimmedUid.isNotEmpty() -> trimmedUid
+            trimmedName.isNotEmpty() -> trimmedName
+            else -> "default"
+        }
+        var hash = 0u
+        for (i in 0 until seed.length) {
+            hash = hash * 31u + seed[i].code.toUInt()
+        }
+        return (hash % 6u).toInt()
     }
 }

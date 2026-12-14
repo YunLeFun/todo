@@ -31,6 +31,8 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -135,6 +137,8 @@ import `fun`.yunle.todo.data.GuestMigrationOutcome
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.data.sync.TodoAttachmentManager
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
 import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
@@ -187,6 +191,7 @@ fun TodoHomeScreen(
     repository: TodoRepository,
     authManager: TodoAuthManager,
     sharedListsRepository: SharedListsRepository? = null,
+    attachmentManager: TodoAttachmentManager? = null,
     pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>? = null,
     initialTaskId: String? = null,
     onConsumedInitialTask: () -> Unit = {},
@@ -241,6 +246,7 @@ fun TodoHomeScreen(
     val sortMode = remember(sortModeKey) { TodoSortMode.fromKey(sortModeKey) }
 
     var showCompleted by rememberSaveable { mutableStateOf(false) }
+    var selectedCategory by rememberSaveable { mutableStateOf<String?>(null) }
     var editingTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var showCreateListDialog by rememberSaveable { mutableStateOf(false) }
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -344,10 +350,17 @@ fun TodoHomeScreen(
         }
     }
 
+    LaunchedEffect(filterKey, snapshot.activeUid) {
+        selectedCategory = null
+    }
+
     val todayKey = TodoDateUtils.todayKey(today)
     val todaySubtitle = remember(today) { TodoDateUtils.formatHeaderDate(today) }
     val trimmedQuery = searchQuery.trim()
     val isSearching = trimmedQuery.isNotEmpty()
+    val availableCategories = remember(snapshot.tasks) {
+        TodoCategoryHelper.availableCategories(snapshot.tasks)
+    }
 
     val activeCustomList = remember(activeFilter, snapshot.lists) {
         (activeFilter as? TodoFilter.CustomList)?.let { filter ->
@@ -355,7 +368,7 @@ fun TodoHomeScreen(
         }
     }
 
-    val filteredTasks = remember(snapshot.tasks, snapshot.lists, activeFilter, today, trimmedQuery) {
+    val baseFilteredTasks = remember(snapshot.tasks, snapshot.lists, activeFilter, today, trimmedQuery) {
         if (trimmedQuery.isNotEmpty()) {
             snapshot.tasks.filter { task ->
                 matchesSearch(task, snapshot.listTitleById(task.value.listId), trimmedQuery)
@@ -370,6 +383,23 @@ fun TodoHomeScreen(
                     TodoFilter.All -> true
                     is TodoFilter.CustomList -> task.value.listId == activeFilter.listId
                     is TodoFilter.SharedList -> false
+                }
+            }
+        }
+    }
+
+    val currentViewCategories = remember(baseFilteredTasks) {
+        TodoCategoryHelper.categoryCountsFromLists(baseFilteredTasks.map { it.value.categories })
+    }
+
+    val filteredTasks = remember(baseFilteredTasks, selectedCategory) {
+        val categoryKey = selectedCategory?.let { TodoCategoryHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
+        if (categoryKey == null) {
+            baseFilteredTasks
+        } else {
+            baseFilteredTasks.filter { task ->
+                TodoCategoryHelper.readTaskCategories(task.value.categories).any {
+                    TodoCategoryHelper.tagKey(it) == categoryKey
                 }
             }
         }
@@ -574,6 +604,9 @@ fun TodoHomeScreen(
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
                         sortMode = sortMode,
+                        availableCategories = currentViewCategories,
+                        selectedCategory = selectedCategory,
+                        onSelectCategory = { selectedCategory = it },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -601,16 +634,20 @@ fun TodoHomeScreen(
                         onToggleImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
                         onReorderTasks = { fromIndex, toIndex ->
-                            repository.reorderTasks(activeTasks, fromIndex, toIndex)
+                            if (selectedCategory == null && !isSearching) {
+                                repository.reorderTasks(activeTasks, fromIndex, toIndex)
+                            }
                         },
                         onCreateTask = { title, inMyDay, dueToday, important ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
+                            val activeTag = selectedCategory?.let { TodoCategoryHelper.readTaskCategories(listOf(it)) }.orEmpty()
                             repository.createTask(
                                 title = title,
                                 listId = listId,
                                 important = important,
                                 dueDateKey = if (dueToday) todayKey else null,
                                 myDayDate = if (inMyDay) todayKey else null,
+                                categories = activeTag,
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
@@ -697,6 +734,9 @@ fun TodoHomeScreen(
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
                         sortMode = sortMode,
+                        availableCategories = currentViewCategories,
+                        selectedCategory = selectedCategory,
+                        onSelectCategory = { selectedCategory = it },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -724,16 +764,20 @@ fun TodoHomeScreen(
                         onToggleImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
                         onReorderTasks = { fromIndex, toIndex ->
-                            repository.reorderTasks(activeTasks, fromIndex, toIndex)
+                            if (selectedCategory == null && !isSearching) {
+                                repository.reorderTasks(activeTasks, fromIndex, toIndex)
+                            }
                         },
                         onCreateTask = { title, inMyDay, dueToday, important ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
+                            val activeTag = selectedCategory?.let { TodoCategoryHelper.readTaskCategories(listOf(it)) }.orEmpty()
                             repository.createTask(
                                 title = title,
                                 listId = listId,
                                 important = important,
                                 dueDateKey = if (dueToday) todayKey else null,
                                 myDayDate = if (inMyDay) todayKey else null,
+                                categories = activeTag,
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
@@ -744,11 +788,18 @@ fun TodoHomeScreen(
 
         val editingTask = editingTaskId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
         if (editingTask != null) {
+            val activeAuthUid = authSnapshot.uid
+            val activeAuthSessionId = authSnapshot.sessionId
+            val canUploadAttachments = attachmentManager != null &&
+                authSnapshot.status == AuthStatus.AUTHENTICATED &&
+                !activeAuthUid.isNullOrBlank() &&
+                snapshot.activeUid == activeAuthUid
             TaskDetailSheet(
                 task = editingTask,
                 lists = snapshot.lists,
+                availableCategories = availableCategories,
                 onDismiss = { editingTaskId = null },
-                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, noteText, checklistItems ->
+                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, categories, noteText, checklistItems ->
                     val saved = repository.updateTask(
                         taskId = editingTask.id,
                         title = title,
@@ -760,6 +811,7 @@ fun TodoHomeScreen(
                         isReminderOn = isReminderOn,
                         recurrence = recurrence,
                         myDayDate = myDayDate,
+                        categories = categories,
                         noteText = noteText,
                         checklistItems = checklistItems,
                     )
@@ -773,6 +825,115 @@ fun TodoHomeScreen(
                 onDelete = {
                     repository.deleteTask(editingTask.id)
                     editingTaskId = null
+                },
+                attachmentManager = attachmentManager,
+                canUploadAttachments = canUploadAttachments,
+                onUploadAttachment = if (canUploadAttachments && activeAuthUid != null) {
+                    { bytes, filename ->
+                        val capturedUid = activeAuthUid
+                        val capturedSessionId = activeAuthSessionId
+                        fun isSessionStillValid(): Boolean {
+                            val currentAuth = authManager.snapshot.value
+                            return currentAuth.status == AuthStatus.AUTHENTICATED &&
+                                currentAuth.uid == capturedUid &&
+                                currentAuth.sessionId == capturedSessionId &&
+                                repository.snapshot.value.activeUid == capturedUid
+                        }
+
+                        if (!isSessionStillValid()) {
+                            "账号会话已切换，已取消上传图片"
+                        } else {
+                            var currentTask = repository.snapshot.value.tasks.firstOrNull { it.id == editingTask.id }
+                            if (currentTask == null) {
+                                "待办已被删除，无法上传图片"
+                            } else {
+                                var preSyncError: String? = null
+                                if (currentTask.version <= 0) {
+                                    val syncResult = repository.syncNow()
+                                    if (!isSessionStillValid()) {
+                                        preSyncError = "账号会话已切换，已取消上传图片"
+                                    } else if (syncResult.isFailure) {
+                                        preSyncError = "请先同步待办后再上传图片：${syncResult.exceptionOrNull()?.message ?: "同步失败"}"
+                                    } else {
+                                        currentTask = repository.snapshot.value.tasks.firstOrNull { it.id == editingTask.id }
+                                    }
+                                }
+                                if (preSyncError != null) {
+                                    preSyncError
+                                } else if (currentTask == null || currentTask.version <= 0) {
+                                    "请先等待待办同步到云端后再上传图片"
+                                } else {
+                                    val record = attachmentManager.uploadImage(
+                                        bytes = bytes,
+                                        filename = filename,
+                                        taskId = currentTask.id,
+                                        expectedUid = capturedUid,
+                                        expectedSessionId = capturedSessionId,
+                                    )
+                                    if (record != null) {
+                                        if (isSessionStillValid() &&
+                                            repository.applyAuthoritativeServerRecord(
+                                                uid = capturedUid,
+                                                record = record,
+                                                expectedSessionId = capturedSessionId,
+                                            )
+                                        ) {
+                                            repository.refreshEntitlements(force = true)
+                                            null
+                                        } else {
+                                            "账号会话已切换，已取消应用附件变更"
+                                        }
+                                    } else {
+                                        attachmentManager.uiState.value.lastError ?: "上传图片失败"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    null
+                },
+                onDeleteAttachment = if (canUploadAttachments && activeAuthUid != null) {
+                    { attachmentId ->
+                        val capturedUid = activeAuthUid
+                        val capturedSessionId = activeAuthSessionId
+                        fun isSessionStillValid(): Boolean {
+                            val currentAuth = authManager.snapshot.value
+                            return currentAuth.status == AuthStatus.AUTHENTICATED &&
+                                currentAuth.uid == capturedUid &&
+                                currentAuth.sessionId == capturedSessionId &&
+                                repository.snapshot.value.activeUid == capturedUid
+                        }
+
+                        if (!isSessionStillValid()) {
+                            "账号会话已切换，已取消删除图片附件"
+                        } else {
+                            val record = attachmentManager.deleteAttachment(
+                                taskId = editingTask.id,
+                                attachmentId = attachmentId,
+                                expectedUid = capturedUid,
+                                expectedSessionId = capturedSessionId,
+                            )
+                            if (record != null) {
+                                if (isSessionStillValid() &&
+                                    repository.applyAuthoritativeServerRecord(
+                                        uid = capturedUid,
+                                        record = record,
+                                        expectedSessionId = capturedSessionId,
+                                    )
+                                ) {
+                                    repository.refreshEntitlements(force = true)
+                                    null
+                                } else {
+                                    "账号会话已切换，已取消应用附件变更"
+                                }
+                            } else {
+                                attachmentManager.uiState.value.lastError ?: "删除图片附件失败"
+                            }
+                        }
+                    }
+                } else {
+                    null
                 },
             )
         }
@@ -892,6 +1053,12 @@ fun TodoHomeScreen(
                 onImportBackupJson = { rawJson, expectedUid, expectedSessionId ->
                     repository.importBackupJson(rawJson, expectedUid, expectedSessionId)
                 },
+                onCheckLegacyMicrosoft = {
+                    repository.fetchLegacyMicrosoftConnected()
+                },
+                onDisconnectLegacyMicrosoft = { expectedUid, expectedSessionId ->
+                    repository.disconnectLegacyMicrosoft(expectedUid, expectedSessionId)
+                },
                 onSignOut = {
                     onSignOut()
                     showSyncSheet = false
@@ -1003,6 +1170,9 @@ private fun TaskListPane(
     isSearchOpen: Boolean,
     searchQuery: String,
     sortMode: TodoSortMode,
+    availableCategories: List<Pair<String, Int>> = emptyList(),
+    selectedCategory: String? = null,
+    onSelectCategory: (String?) -> Unit = {},
     showCompleted: Boolean,
     reauthRequired: Boolean,
     today: LocalDate,
@@ -1034,6 +1204,7 @@ private fun TaskListPane(
         bottomBar = {
             DockedQuickAddBar(
                 activeFilter = activeFilter,
+                selectedCategory = selectedCategory,
                 onSubmit = onCreateTask,
             )
         },
@@ -1203,7 +1374,7 @@ private fun TaskListPane(
                 OutlinedTextField(
                     value = searchQuery,
                     onValueChange = onSearchQueryChange,
-                    placeholder = { Text("搜索待办标题、备注、步骤或清单…") },
+                    placeholder = { Text("搜索待办标题、备注、标签、步骤或清单…") },
                     singleLine = true,
                     leadingIcon = {
                         Icon(
@@ -1233,6 +1404,53 @@ private fun TaskListPane(
                 )
             }
 
+            val selectedCategoryKey = selectedCategory?.let { TodoCategoryHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
+            if (availableCategories.isNotEmpty() || selectedCategoryKey != null) {
+                val chipsToRender = remember(availableCategories, selectedCategory, selectedCategoryKey) {
+                    if (
+                        selectedCategory != null &&
+                        selectedCategoryKey != null &&
+                        availableCategories.none { TodoCategoryHelper.tagKey(it.first) == selectedCategoryKey }
+                    ) {
+                        listOf(selectedCategory to 0) + availableCategories
+                    } else {
+                        availableCategories
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    FilterChip(
+                        selected = selectedCategoryKey == null,
+                        onClick = { onSelectCategory(null) },
+                        label = { Text("全部") },
+                    )
+                    chipsToRender.forEach { (tag, count) ->
+                        val isSelected = selectedCategoryKey != null && TodoCategoryHelper.tagKey(tag) == selectedCategoryKey
+                        val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = { onSelectCategory(if (isSelected) null else tag) },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                            },
+                            label = { Text("#$tag $count") },
+                        )
+                    }
+                }
+            }
+
             if (activeTasks.isEmpty() && completedTasks.isEmpty()) {
                 Box(
                     modifier = Modifier
@@ -1246,6 +1464,7 @@ private fun TaskListPane(
                     ) {
                         Text(
                             text = when {
+                                selectedCategory != null -> "标签「#$selectedCategory」下暂无待办"
                                 isSearching -> "没有匹配的待办"
                                 activeFilter is TodoFilter.Today -> "我的一天还没有安排"
                                 activeFilter is TodoFilter.Important -> "暂无标星的重要待办"
@@ -1257,14 +1476,19 @@ private fun TaskListPane(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text(
-                            text = if (isSearching) {
-                                "换个关键词试试，或清空搜索查看当前清单"
-                            } else {
-                                "在下方输入框直接记一条，回车即存"
+                            text = when {
+                                selectedCategory != null -> "点击下方清除筛选，或添加带该标签的待办"
+                                isSearching -> "换个关键词试试，或清空搜索查看当前清单"
+                                else -> "在下方输入框直接记一条，回车即存"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                         )
+                        if (selectedCategory != null) {
+                            TextButton(onClick = { onSelectCategory(null) }) {
+                                Text("清除标签筛选")
+                            }
+                        }
                     }
                 }
             } else {
@@ -1307,6 +1531,11 @@ private fun TaskListPane(
                                     deferredError = deferredTaskErrors[task.id],
                                     onToggleComplete = { onToggleComplete(task) },
                                     onToggleImportant = { onToggleImportant(task) },
+                                    onClickCategory = { tag ->
+                                        val same = selectedCategory != null &&
+                                            TodoCategoryHelper.tagKey(selectedCategory) == TodoCategoryHelper.tagKey(tag)
+                                        onSelectCategory(if (same) null else tag)
+                                    },
                                     onClick = { onClickTask(task.id) },
                                 )
                             }
@@ -1315,6 +1544,7 @@ private fun TaskListPane(
                         val showReorderControls = sortMode == TodoSortMode.MANUAL &&
                             activeFilter !is TodoFilter.Planned &&
                             !isSearching &&
+                            selectedCategory == null &&
                             activeTasks.size > 1
                         itemsIndexed(activeTasks, key = { _, task -> task.id }) { index, task ->
                             TaskRowCard(
@@ -1328,6 +1558,11 @@ private fun TaskListPane(
                                 deferredError = deferredTaskErrors[task.id],
                                 onToggleComplete = { onToggleComplete(task) },
                                 onToggleImportant = { onToggleImportant(task) },
+                                onClickCategory = { tag ->
+                                    val same = selectedCategory != null &&
+                                        TodoCategoryHelper.tagKey(selectedCategory) == TodoCategoryHelper.tagKey(tag)
+                                    onSelectCategory(if (same) null else tag)
+                                },
                                 onClick = { onClickTask(task.id) },
                                 showReorderControls = showReorderControls,
                                 canMoveUp = index > 0,
@@ -1374,6 +1609,11 @@ private fun TaskListPane(
                                     deferredError = deferredTaskErrors[task.id],
                                     onToggleComplete = { onToggleComplete(task) },
                                     onToggleImportant = { onToggleImportant(task) },
+                                    onClickCategory = { tag ->
+                                        val same = selectedCategory != null &&
+                                            TodoCategoryHelper.tagKey(selectedCategory) == TodoCategoryHelper.tagKey(tag)
+                                        onSelectCategory(if (same) null else tag)
+                                    },
                                     onClick = { onClickTask(task.id) },
                                 )
                             }
@@ -1394,6 +1634,7 @@ internal fun matchesSearch(task: TodoTaskItem, listTitle: String?, query: String
     if (!listTitle.isNullOrBlank() && listTitle.contains(query, ignoreCase = true)) return true
     val note = TodoJson.extractPlainTextNote(task.value.body)
     if (note.isNotEmpty() && note.contains(query, ignoreCase = true)) return true
+    if (TodoCategoryHelper.matchesSearch(task.value.categories, query)) return true
     return task.value.checklistItems.any { it.displayName.contains(query, ignoreCase = true) }
 }
 
@@ -1427,6 +1668,7 @@ private fun sortActiveTasks(
     TodoSortMode.UPDATED -> tasks.sortedByDescending { it.updatedAt }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun TaskRowCard(
     task: TodoTaskItem,
@@ -1435,6 +1677,7 @@ internal fun TaskRowCard(
     onToggleComplete: () -> Unit,
     onToggleImportant: () -> Unit,
     onClick: () -> Unit,
+    onClickCategory: ((String) -> Unit)? = null,
     showReorderControls: Boolean = false,
     canMoveUp: Boolean = false,
     canMoveDown: Boolean = false,
@@ -1452,6 +1695,8 @@ internal fun TaskRowCard(
     val checklistTotal = task.value.checklistTotal
     val checklistDone = task.value.checklistDone
     val safeLinkCount = remember(task.id, task.version) { task.value.safeLinkedResources.size }
+    val attachmentCount = task.value.attachments.size
+    val taskCategories = remember(task.id, task.version) { TodoCategoryHelper.readTaskCategories(task.value.categories) }
     val reminderLabel = remember(task.value.isReminderOn, task.value.reminderDateTime, today) {
         if (task.value.isReminderOn) {
             TodoDateUtils.formatReminderDisplay(task.value.reminderDateTime)
@@ -1521,12 +1766,14 @@ internal fun TaskRowCard(
                     !listTitle.isNullOrBlank() ||
                     hasNote ||
                     checklistTotal > 0 ||
+                    attachmentCount > 0 ||
                     safeLinkCount > 0 ||
+                    taskCategories.isNotEmpty() ||
                     !deferredError.isNullOrBlank()
                 ) {
-                    Row(
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         if (dueDisplay != null) {
                             val dueColor = when {
@@ -1611,6 +1858,24 @@ internal fun TaskRowCard(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                             )
                         }
+                        if (attachmentCount > 0) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_image),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(12.dp),
+                                )
+                                Text(
+                                    text = "$attachmentCount",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                                )
+                            }
+                        }
                         if (safeLinkCount > 0) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1642,6 +1907,47 @@ internal fun TaskRowCard(
                                     modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
                                 )
                             }
+                        }
+                        taskCategories.take(3).forEach { tag ->
+                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                                modifier = if (onClickCategory != null) {
+                                    Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .clickable { onClickCategory(tag) }
+                                } else {
+                                    Modifier
+                                },
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor),
+                                    )
+                                    Text(
+                                        text = "#$tag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                        if (taskCategories.size > 3) {
+                            Text(
+                                text = "+${taskCategories.size - 3}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
                         }
                     }
                 }
@@ -1710,6 +2016,7 @@ internal fun TaskRowCard(
 @Composable
 private fun DockedQuickAddBar(
     activeFilter: TodoFilter,
+    selectedCategory: String? = null,
     onSubmit: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean) -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
@@ -1790,6 +2097,23 @@ private fun DockedQuickAddBar(
                             )
                         },
                     )
+                    if (selectedCategory != null) {
+                        val dotColor = Color(TodoCategoryHelper.accentColorHex(selectedCategory))
+                        FilterChip(
+                            selected = true,
+                            onClick = {},
+                            enabled = false,
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                            },
+                            label = { Text("将附带 #$selectedCategory") },
+                        )
+                    }
                 }
             }
 
@@ -2212,20 +2536,35 @@ private fun SyncInfoSheet(
     onMigrateLocal: () -> Unit,
     onExportBackupJson: (expectedUid: String, expectedSessionId: String?) -> String,
     onImportBackupJson: (rawJson: String, expectedUid: String, expectedSessionId: String?) -> BackupImportOutcome,
+    onCheckLegacyMicrosoft: suspend () -> Boolean = { false },
+    onDisconnectLegacyMicrosoft: suspend (expectedUid: String, expectedSessionId: String?) -> Result<Unit> = { _, _ -> Result.success(Unit) },
     onSignOut: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
-    LaunchedEffect(authSnapshot.status, activeUid) {
-        if (authSnapshot.status == AuthStatus.AUTHENTICATED && entitlements == null) {
-            onRefreshEntitlements(false)
+    var legacyMsConnected by remember { mutableStateOf(false) }
+    var isDisconnectingLegacyMs by remember { mutableStateOf(false) }
+    var pendingDisconnectLegacyMsTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
+    var legacyMsFeedback by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(authSnapshot.status, activeUid, authSnapshot.sessionId) {
+        pendingDisconnectLegacyMsTarget = null
+        if (authSnapshot.status == AuthStatus.AUTHENTICATED) {
+            if (entitlements == null) {
+                onRefreshEntitlements(false)
+            }
+            legacyMsFeedback = null
+            legacyMsConnected = onCheckLegacyMicrosoft()
+        } else {
+            legacyMsConnected = false
+            legacyMsFeedback = null
         }
     }
     var backupFeedback by remember { mutableStateOf<String?>(null) }
     var pendingExportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var pendingImportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var widgetPinFeedback by remember { mutableStateOf<String?>(null) }
+    var showAbout by rememberSaveable { mutableStateOf(false) }
     var hasNotificationPermission by remember {
         mutableStateOf(checkNotificationPermission(context))
     }
@@ -2314,6 +2653,14 @@ private fun SyncInfoSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
+        if (showAbout) {
+            AboutSheetContent(
+                onBack = { showAbout = false },
+                onDismiss = onDismiss,
+            )
+            return@ModalBottomSheet
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -2803,78 +3150,177 @@ private fun SyncInfoSheet(
                 }
             }
 
+            val hasQuickLinks = TodoConfig.WEB_ORIGIN.isNotEmpty() ||
+                (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty())
+            if (hasQuickLinks) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (TodoConfig.WEB_ORIGIN.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            Uri.parse("${TodoConfig.WEB_ORIGIN}/?action=microsoft-import"),
+                                        ),
+                                    )
+                                }
+                            },
+                        ) {
+                            Text("从微软 To Do 搬家（网页版）")
+                        }
+                        if (authSnapshot.status == AuthStatus.AUTHENTICATED && legacyMsConnected) {
+                            TextButton(
+                                enabled = !isDisconnectingLegacyMs,
+                                onClick = {
+                                    pendingDisconnectLegacyMsTarget = activeUid to authSnapshot.sessionId
+                                },
+                            ) {
+                                Text(
+                                    text = if (isDisconnectingLegacyMs) "断开中…" else "断开旧版微软 To Do 授权",
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
+                                }
+                            },
+                        ) {
+                            Text("Dot. 墨水屏集成（网页版）")
+                        }
+                    }
+                    if (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty()) {
+                        TextButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.ACCOUNT_MANAGEMENT_URL)))
+                                }
+                            },
+                        ) {
+                            Text("账号管理与注销")
+                        }
+                    }
+                }
+                legacyMsFeedback?.let { msg ->
+                    Text(
+                        text = msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            pendingDisconnectLegacyMsTarget?.let { disconnectTarget ->
+                AlertDialog(
+                    onDismissRequest = { if (!isDisconnectingLegacyMs) pendingDisconnectLegacyMsTarget = null },
+                    title = { Text("断开旧版微软 To Do 授权？") },
+                    text = { Text("将清理云端保存的历史微软刷新凭证（已导入的待办不受影响）。后续可通过网页版发起单向搬家。") },
+                    confirmButton = {
+                        TextButton(
+                            enabled = !isDisconnectingLegacyMs,
+                            onClick = {
+                                isDisconnectingLegacyMs = true
+                                legacyMsFeedback = null
+                                scope.launch {
+                                    val res = onDisconnectLegacyMicrosoft(disconnectTarget.first, disconnectTarget.second)
+                                    isDisconnectingLegacyMs = false
+                                    pendingDisconnectLegacyMsTarget = null
+                                    res.fold(
+                                        onSuccess = {
+                                            if (activeUid == disconnectTarget.first && authSnapshot.sessionId == disconnectTarget.second) {
+                                                legacyMsConnected = false
+                                                legacyMsFeedback = "已断开旧版微软 To Do 云端授权"
+                                            }
+                                        },
+                                        onFailure = { err ->
+                                            if (activeUid == disconnectTarget.first && authSnapshot.sessionId == disconnectTarget.second) {
+                                                legacyMsFeedback = "断开失败：${err.message ?: "请稍后重试"}"
+                                            }
+                                        },
+                                    )
+                                }
+                            },
+                        ) {
+                            Text("确认断开", color = MaterialTheme.colorScheme.error)
+                        }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            enabled = !isDisconnectingLegacyMs,
+                            onClick = { pendingDisconnectLegacyMsTarget = null },
+                        ) {
+                            Text("取消")
+                        }
+                    },
+                )
+            }
+
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                verticalAlignment = Alignment.CenterVertically,
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+                onClick = { showAbout = true },
             ) {
-                if (TodoConfig.WEB_ORIGIN.isNotEmpty()) {
-                    TextButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
-                            }
-                        },
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_info),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
                     ) {
-                        Text("访问网页版")
+                        Text(
+                            text = "关于",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        )
+                        Text(
+                            text = "云乐坊作品 · 社交媒体 · 隐私政策",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    TextButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
-                            }
-                        },
-                    ) {
-                        Text("微软 To Do 导入（网页版）")
-                    }
-                    TextButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
-                            }
-                        },
-                    ) {
-                        Text("Dot. 墨水屏集成（网页版）")
-                    }
-                }
-                if (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty()) {
-                    TextButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.ACCOUNT_MANAGEMENT_URL)))
-                            }
-                        },
-                    ) {
-                        Text("账号管理与注销")
-                    }
-                }
-                if (TodoConfig.PRIVACY_POLICY_URL.isNotEmpty()) {
-                    TextButton(
-                        onClick = {
-                            runCatching {
-                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.PRIVACY_POLICY_URL)))
-                            }
-                        },
-                    ) {
-                        Text("隐私政策")
-                    }
+                    Text(
+                        text = "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_right),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "云待办 v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 TextButton(onClick = onDismiss) {
                     Text("关闭")
                 }

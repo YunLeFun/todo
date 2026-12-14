@@ -207,6 +207,9 @@ class TodoSyncEngine(
                 break
             }
 
+            val inFlightMutation = mutation.copy(attempts = mutation.attempts + 1)
+            localStore.putMutation(inFlightMutation)
+
             val response = try {
                 apiClient.applyMutation(mutation, uid, expectedSessionId)
             } catch (e: Exception) {
@@ -216,8 +219,7 @@ class TodoSyncEngine(
 
                 if (isRetriable(e)) {
                     localStore.putMutation(
-                        mutation.copy(
-                            attempts = mutation.attempts + 1,
+                        inFlightMutation.copy(
                             lastError = e.message ?: "网络不可用",
                         ),
                     )
@@ -232,7 +234,7 @@ class TodoSyncEngine(
                     val msg = e.message.ifBlank {
                         "普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。"
                     }
-                    localStore.putMutation(mutation.copy(lastError = msg))
+                    localStore.putMutation(inFlightMutation.copy(lastError = msg))
                     deferredRecordIds.add(mutation.id)
                     if (!emittedLimitNotice) {
                         emittedLimitNotice = true
@@ -255,20 +257,23 @@ class TodoSyncEngine(
                         val serverCompleted = e.conflictRecord?.valueJson?.let { raw ->
                             runCatching { TodoJson.parseTaskValue(raw).isCompleted }.getOrDefault(false)
                         } ?: false
-                        localStore.resolveDroppedMutation(
+                        val dropped = localStore.resolveDroppedMutation(
                             uid = uid,
                             mutationId = mutation.mutationId,
                             upsertRecord = e.conflictRecord,
                             deleteRecordId = if (e.conflictRecord == null) mutation.id else null,
                             cancelDependents = !(mutationCompleted && serverCompleted),
+                            expectedVersion = mutation.version,
                         )
-                        notices.add(
-                            SyncNotice(
-                                id = UUID.randomUUID().toString(),
-                                kind = SyncNotice.Kind.CONFLICT,
-                                message = "检测到多端并发修改冲突，已按云端最新版本合并。",
-                            ),
-                        )
+                        if (dropped) {
+                            notices.add(
+                                SyncNotice(
+                                    id = UUID.randomUUID().toString(),
+                                    kind = SyncNotice.Kind.CONFLICT,
+                                    message = "检测到多端并发修改冲突，已按云端最新版本合并。",
+                                ),
+                            )
+                        }
                     } else {
                         localStore.resolveDroppedMutation(
                             uid = uid,

@@ -8,6 +8,7 @@ import `fun`.yunle.todo.data.local.TodoLocalStore
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
@@ -168,6 +169,37 @@ class TodoRepository(
         }
     }
 
+    suspend fun fetchLegacyMicrosoftConnected(): Boolean {
+        val client = apiClient ?: return false
+        val uid: String
+        val sessionId: String?
+        synchronized(lock) {
+            uid = activeUid
+            sessionId = activeSessionId
+        }
+        if (uid == TodoConfig.LOCAL_UID) return false
+        return runCatching {
+            client.fetchLegacyMicrosoftConnected(expectedUid = uid, expectedSessionId = sessionId)
+        }.getOrDefault(false)
+    }
+
+    suspend fun disconnectLegacyMicrosoft(
+        expectedUid: String,
+        expectedSessionId: String?,
+    ): Result<Unit> {
+        val client = apiClient
+            ?: return Result.failure(IllegalStateException("同步接口未就绪"))
+        val stillSame = synchronized(lock) {
+            activeUid == expectedUid && activeSessionId == expectedSessionId
+        }
+        if (!stillSame || expectedUid == TodoConfig.LOCAL_UID) {
+            return Result.failure(IllegalStateException("账号会话已切换，已取消断开微软授权"))
+        }
+        return runCatching {
+            client.disconnectLegacyMicrosoft(expectedUid = expectedUid, expectedSessionId = expectedSessionId)
+        }
+    }
+
     fun refreshSnapshot(notifyWidgets: Boolean = false) {
         synchronized(lock) {
             _snapshot.value = buildSnapshot(activeUid)
@@ -175,6 +207,24 @@ class TodoRepository(
         if (notifyWidgets) {
             onDataChanged()
         }
+    }
+
+    fun applyAuthoritativeServerRecord(
+        uid: String,
+        record: TodoRecord,
+        expectedSessionId: String? = null,
+    ): Boolean {
+        val applied = synchronized(lock) {
+            if (activeUid != uid) return false
+            if (expectedSessionId != null && activeSessionId != expectedSessionId) return false
+            localStore.applyAuthoritativeAttachmentRecord(uid, record)
+            _snapshot.value = buildSnapshot(uid)
+            true
+        }
+        if (applied) {
+            onDataChanged()
+        }
+        return applied
     }
 
     fun clearSyncNotices() {
@@ -400,6 +450,7 @@ class TodoRepository(
         isReminderOn: Boolean = false,
         recurrence: TodoRecurrence? = null,
         myDayDate: String? = null,
+        categories: List<String> = emptyList(),
         noteText: String? = null,
     ): TodoTaskItem? {
         val trimmed = title.trim()
@@ -413,6 +464,7 @@ class TodoRepository(
             isReminderOn = isReminderOn,
             recurrence = recurrence,
             myDayDate = myDayDate,
+            categories = categories,
             noteText = noteText,
         )
         if (!TodoJson.fitsMutationPayloadLimit(valueJson)) return null
@@ -734,6 +786,7 @@ class TodoRepository(
         isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        categories: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
         sortOrder: OptionalPatch<Double?> = OptionalPatch.Unchanged,
@@ -759,6 +812,7 @@ class TodoRepository(
                     isReminderOn = isReminderOn,
                     recurrence = recurrence,
                     myDayDate = myDayDate,
+                    categories = categories,
                     noteText = noteText,
                     checklistItems = checklistItems,
                     sortOrder = sortOrder,
@@ -1250,6 +1304,25 @@ class TodoRepository(
                         } else {
                             valueObj.put("status", TodoStatus.NOT_STARTED.wireValue)
                         }
+                        if (valueObj.has("categories") && !valueObj.isNull("categories")) {
+                            val rawCats = valueObj.optJSONArray("categories")
+                            if (rawCats == null) {
+                                invalidCount += 1
+                                continue
+                            }
+                            var invalidCat = false
+                            for (idx in 0 until rawCats.length()) {
+                                val el = rawCats.opt(idx)
+                                if (el !is String || el.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(el)) {
+                                    invalidCat = true
+                                    break
+                                }
+                            }
+                            if (invalidCat) {
+                                invalidCount += 1
+                                continue
+                            }
+                        }
                         val valueJson = valueObj.toString()
                         if (!TodoJson.fitsMutationPayloadLimit(valueJson)) {
                             invalidCount += 1
@@ -1448,12 +1521,14 @@ class TodoRepository(
             listId: String? = null,
             important: Boolean = false,
             dueDateKey: String? = null,
+            categories: List<String> = emptyList(),
         ): Boolean {
             val payload = TodoJson.buildNewTaskJson(
                 title = title.trim(),
                 listId = listId,
                 importance = if (important) TodoImportance.HIGH else TodoImportance.NORMAL,
                 dueDateKey = dueDateKey,
+                categories = categories,
                 noteText = noteText,
             )
             return !TodoJson.fitsMutationPayloadLimit(payload)

@@ -11,7 +11,10 @@ import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.QueuedMutation
 import `fun`.yunle.todo.data.model.SyncPageResponse
 import `fun`.yunle.todo.data.model.TodoDateTime
+import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
+import `fun`.yunle.todo.data.model.TodoRecord
+import `fun`.yunle.todo.data.model.TodoRecordKind
 import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
 import `fun`.yunle.todo.data.model.TodoRecurrencePreset
 import `fun`.yunle.todo.data.model.TodoStatus
@@ -19,6 +22,7 @@ import `fun`.yunle.todo.data.sync.TodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -396,5 +400,146 @@ class TodoRepositoryTest {
         assertEquals(versionsBefore[1], repo.getTask(t1.id)!!.version)
         assertEquals(versionsBefore[2], repo.getTask(t2.id)!!.version)
         assertTrue(repo.getTask(t3.id)!!.version > versionsBefore[0])
+    }
+
+    @Test
+    fun createTaskCategoriesRecurringInheritanceAndBackupCategoryValidation() {
+        val repo = createRepository()
+        val today = java.time.LocalDate.of(2026, 12, 10)
+        val created = repo.createTask(
+            title = "带标签周报",
+            dueDateKey = "2026-12-10",
+            recurrence = TodoRecurrenceEngine.buildRecurrence(
+                preset = TodoRecurrencePreset.WEEKLY,
+                baseDateKey = "2026-12-10",
+                today = today,
+            ),
+            categories = listOf("工作", "P0"),
+        )!!
+        assertEquals(listOf("工作", "P0"), created.value.categories)
+
+        val completion = repo.toggleTaskCompletedWithResult(created.id, today = today)!!
+        val next = completion.spawnedSuccessor!!
+        assertEquals(listOf("工作", "P0"), next.value.categories)
+
+        // Malformed categories in backup (non-string element, NUL byte, unpaired surrogate) reject atomically.
+        val badNonString = """{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-bad","kind":"task","value":{"title":"坏标签","categories":[123]}}]}"""
+        assertTrue(runCatching { repo.importBackupJson(badNonString) }.exceptionOrNull() is BackupImportException)
+        assertNull(repo.getTask("t-cat-bad"))
+
+        val badNul = """{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-nul","kind":"task","value":{"title":"空字符","categories":["bad\u0000tag"]}}]}"""
+        assertTrue(runCatching { repo.importBackupJson(badNul) }.exceptionOrNull() is BackupImportException)
+        assertNull(repo.getTask("t-cat-nul"))
+
+        val badSurrogate = """{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-sur","kind":"task","value":{"title":"孤立代理","categories":["hi\ud800"]}}]}"""
+        assertTrue(runCatching { repo.importBackupJson(badSurrogate) }.exceptionOrNull() is BackupImportException)
+        assertNull(repo.getTask("t-cat-sur"))
+    }
+
+    @Test
+    fun applyAuthoritativeServerRecordPreservesPendingEditsMergesAttachmentsAndRebasesVersion() {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val noopApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
+                SyncPageResponse(emptyList(), cursor, false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
+                error("not used")
+        }
+        val repo = TodoRepository(localStore = store, syncEngine = TodoSyncEngine(store, noopApi))
+        val uid = "uid-att-rebase"
+        repo.setActiveSession(uid = uid, sessionId = "sess-1")
+        val taskId = "11111111-1111-4111-8111-111111111111"
+        store.putRecords(
+            uid,
+            listOf(
+                TodoRecord(
+                    id = taskId,
+                    kind = TodoRecordKind.TASK,
+                    version = 1,
+                    valueJson = """{"title":"原始标题","status":"notStarted","importance":"normal"}""",
+                    updatedAt = "2026-12-14T00:00:00Z",
+                ),
+            ),
+        )
+        repo.refreshSnapshot()
+
+        // User edits title locally while offline / before push
+        repo.updateTask(taskId = taskId, title = "用户本地新标题")
+        val pendingBefore = store.listMutations(uid)
+        assertEquals(1, pendingBefore.size)
+        assertEquals(1, pendingBefore[0].version)
+
+        // Meanwhile attachment upload commits on server returning version=2 with stale title
+        val serverAttRecord = TodoRecord(
+            id = taskId,
+            kind = TodoRecordKind.TASK,
+            version = 2,
+            valueJson = """{"title":"原始标题","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"}]}""",
+            updatedAt = "2026-12-14T00:01:00Z",
+        )
+        assertTrue(repo.applyAuthoritativeServerRecord(uid, serverAttRecord))
+
+        val merged = repo.getTask(taskId)!!
+        assertEquals(2, merged.version)
+        assertEquals("用户本地新标题", merged.value.title)
+        assertEquals(listOf("att_1"), merged.value.attachments.map { it.id })
+
+        val pendingAfter = store.listMutations(uid)
+        assertEquals(1, pendingAfter.size)
+        assertNotEquals(pendingBefore[0].mutationId, pendingAfter[0].mutationId)
+        assertEquals(2, pendingAfter[0].version)
+        assertEquals(serverAttRecord.valueJson, pendingAfter[0].baseValueJson)
+        val mutParsed = TodoJson.parseTaskValue(pendingAfter[0].valueJson!!)
+        assertEquals("用户本地新标题", mutParsed.title)
+        assertEquals(listOf("att_1"), mutParsed.attachments.map { it.id })
+
+        // 1) When another device modified a non-attachment field before attachment commit (even if version == +1),
+        // queued_mutations MUST stay completely immutable (same mutationId, version, valueJson, baseValueJson).
+        val remoteConflictAtNextVersion = TodoRecord(
+            id = taskId,
+            kind = TodoRecordKind.TASK,
+            version = 3,
+            valueJson = """{"title":"另一台设备同版本修改","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"},{"id":"att_2","name":"pic2.png","contentType":"image/png","size":456,"sha256":"def"}]}""",
+            updatedAt = "2026-12-14T00:02:00Z",
+        )
+        assertTrue(repo.applyAuthoritativeServerRecord(uid, remoteConflictAtNextVersion))
+        assertEquals(pendingAfter, store.listMutations(uid))
+        val localAfterConflict = repo.getTask(taskId)!!
+        assertEquals(2, localAfterConflict.version)
+        assertEquals("用户本地新标题", localAfterConflict.value.title)
+        assertEquals(listOf("att_1", "att_2"), localAfterConflict.value.attachments.map { it.id })
+
+        // 2) When another device modified the task before attachment commit (serverRecord.version > pending.version + 1),
+        // version must NOT be promoted so the pending edit still triggers 409 conflict checks instead of overwriting remote edits.
+        val skippedVerRecord = TodoRecord(
+            id = taskId,
+            kind = TodoRecordKind.TASK,
+            version = 5,
+            valueJson = """{"title":"另一台设备的更新","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"},{"id":"att_2","name":"pic2.png","contentType":"image/png","size":456,"sha256":"def"}]}""",
+            updatedAt = "2026-12-14T00:05:00Z",
+        )
+        assertTrue(repo.applyAuthoritativeServerRecord(uid, skippedVerRecord))
+        assertEquals(pendingAfter, store.listMutations(uid))
+        val localAfterSkip = repo.getTask(taskId)!!
+        assertEquals(2, localAfterSkip.version)
+        assertEquals("用户本地新标题", localAfterSkip.value.title)
+        assertEquals(listOf("att_1", "att_2"), localAfterSkip.value.attachments.map { it.id })
+
+        // 3) Already-attempted pending mutation (attempts > 0) must stay completely immutable even on attachment-only +1
+        val attemptedMut = pendingAfter[0].copy(attempts = 1)
+        store.putMutation(attemptedMut)
+        val nextAttachmentOnlyRecord = TodoRecord(
+            id = taskId,
+            kind = TodoRecordKind.TASK,
+            version = 3,
+            valueJson = """{"title":"原始标题","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"},{"id":"att_3","name":"pic3.png","contentType":"image/png","size":789,"sha256":"ghi"}]}""",
+            updatedAt = "2026-12-14T00:06:00Z",
+        )
+        assertTrue(repo.applyAuthoritativeServerRecord(uid, nextAttachmentOnlyRecord))
+        assertEquals(listOf(attemptedMut), store.listMutations(uid))
+        val localAfterAttempted = repo.getTask(taskId)!!
+        assertEquals(2, localAfterAttempted.version)
+        assertEquals(listOf("att_1", "att_3"), localAfterAttempted.value.attachments.map { it.id })
     }
 }

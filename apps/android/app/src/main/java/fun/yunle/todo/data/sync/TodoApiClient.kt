@@ -54,6 +54,16 @@ interface TodoApiClient {
     ): TodoEntitlementsSnapshot {
         throw UnsupportedOperationException("getEntitlements not implemented")
     }
+
+    suspend fun fetchLegacyMicrosoftConnected(
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+    ): Boolean = false
+
+    suspend fun disconnectLegacyMicrosoft(
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+    ) {}
 }
 
 class HttpTodoApiClient(
@@ -172,6 +182,37 @@ class HttpTodoApiClient(
                 },
             ),
         )
+    }
+
+    override suspend fun fetchLegacyMicrosoftConnected(
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val response = requestWithAuth("/v1/integrations/microsoft-todo/status", "GET", null, expectedUid, expectedSessionId)
+        if (response.status !in 200..299) {
+            throw parseApiError(response.status, response.body)
+        }
+        val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedUid != null && subject != expectedUid) {
+            throw SubjectMismatchException(expectedUid, subject)
+        }
+        JSONObject(response.body).optBoolean("connected", false)
+    }
+
+    override suspend fun disconnectLegacyMicrosoft(
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ) {
+        withContext(Dispatchers.IO) {
+            val response = requestWithAuth("/v1/integrations/microsoft-todo", "DELETE", null, expectedUid, expectedSessionId)
+            if (response.status !in 200..299) {
+                throw parseApiError(response.status, response.body)
+            }
+            val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
+            if (expectedUid != null && subject != expectedUid) {
+                throw SubjectMismatchException(expectedUid, subject)
+            }
+        }
     }
 
     private suspend fun requestWithAuth(

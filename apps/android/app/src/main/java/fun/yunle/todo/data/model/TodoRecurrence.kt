@@ -9,6 +9,19 @@ import java.time.LocalDate
 import java.time.ZonedDateTime
 import java.time.temporal.ChronoUnit
 
+enum class TodoCustomRecurrenceUnit(val label: String) {
+    DAILY("天"),
+    WEEKLY("周"),
+    MONTHLY("月"),
+    YEARLY("年"),
+}
+
+enum class TodoCustomRecurrenceEndMode(val label: String) {
+    NO_END("永不"),
+    END_DATE("指定日期"),
+    NUMBERED("固定次数"),
+}
+
 data class NextOccurrenceResult(
     val dueDateKey: String,
     val nextRecurrence: TodoRecurrence,
@@ -117,6 +130,196 @@ object TodoRecurrenceEngine {
             put("pattern", patternObj)
             put("range", rangeObj)
         }
+        return TodoRecurrence(
+            pattern = pattern,
+            range = range,
+            rawJson = rawObj.toString(),
+        )
+    }
+
+    private val VALID_WEEK_INDEXES = setOf(
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "last",
+    )
+
+    private val MONDAY_FIRST_WEEKDAY_ORDER = listOf(
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    )
+
+    fun buildCustomRecurrence(
+        unit: TodoCustomRecurrenceUnit,
+        interval: Int,
+        daysOfWeek: List<String> = emptyList(),
+        endMode: TodoCustomRecurrenceEndMode = TodoCustomRecurrenceEndMode.NO_END,
+        endDateKey: String? = null,
+        numberOfOccurrences: Int? = null,
+        baseDateKey: String? = null,
+        existing: TodoRecurrence? = null,
+        today: LocalDate = LocalDate.now(),
+    ): TodoRecurrence {
+        val anchorDate = baseDateKey?.let { runCatching { LocalDate.parse(it) }.getOrNull() } ?: today
+        val anchorKey = anchorDate.toString()
+        val anchorWeekday = WEEKDAY_NAME_BY_DAY[anchorDate.dayOfWeek] ?: "monday"
+        val dom = anchorDate.dayOfMonth
+        val month = anchorDate.monthValue
+        val clampedInterval = interval.coerceIn(1, 99)
+
+        val rawObj = existing?.let { runCatching { JSONObject(it.rawJson) }.getOrNull() } ?: JSONObject()
+        val patternObj = rawObj.optJSONObject("pattern") ?: JSONObject()
+        val prevType = patternObj.optString("type", "")
+        val prevDayOfMonth = patternObj.optInt("dayOfMonth", -1).takeIf { it in 1..31 }
+        val prevMonth = patternObj.optInt("month", -1).takeIf { it in 1..12 }
+        val prevDaysArr = patternObj.optJSONArray("daysOfWeek")
+        val prevDaysOfWeek = buildList {
+            if (prevDaysArr != null) {
+                for (i in 0 until prevDaysArr.length()) {
+                    val day = prevDaysArr.optString(i, "").trim().lowercase()
+                    if (WEEKDAY_MAP.containsKey(day)) add(day)
+                }
+            }
+        }
+        val prevIndex = patternObj.optString("index", "").trim().lowercase()
+            .takeIf { it in VALID_WEEK_INDEXES }
+        val prevFirstDayOfWeek = patternObj.optString("firstDayOfWeek", "").trim().lowercase()
+            .takeIf { WEEKDAY_MAP.containsKey(it) }
+
+        patternObj.remove("daysOfWeek")
+        patternObj.remove("dayOfMonth")
+        patternObj.remove("month")
+        patternObj.remove("index")
+
+        val pattern: TodoRecurrencePattern = when (unit) {
+            TodoCustomRecurrenceUnit.DAILY -> {
+                patternObj.put("type", "daily")
+                patternObj.put("interval", clampedInterval)
+                patternObj.remove("firstDayOfWeek")
+                TodoRecurrencePattern(type = "daily", interval = clampedInterval)
+            }
+            TodoCustomRecurrenceUnit.WEEKLY -> {
+                val validDays = daysOfWeek
+                    .map { it.trim().lowercase() }
+                    .filter { WEEKDAY_MAP.containsKey(it) }
+                    .toSet()
+                val orderedDays = MONDAY_FIRST_WEEKDAY_ORDER.filter { it in validDays }
+                val resolvedDays = orderedDays.ifEmpty { listOf(anchorWeekday) }
+                val resolvedFirstDay: String? = prevFirstDayOfWeek ?: if (prevType == "weekly") null else "monday"
+                patternObj.put("type", "weekly")
+                patternObj.put("interval", clampedInterval)
+                patternObj.put("daysOfWeek", JSONArray(resolvedDays))
+                if (resolvedFirstDay != null) {
+                    patternObj.put("firstDayOfWeek", resolvedFirstDay)
+                } else {
+                    patternObj.remove("firstDayOfWeek")
+                }
+                TodoRecurrencePattern(
+                    type = "weekly",
+                    interval = clampedInterval,
+                    daysOfWeek = resolvedDays,
+                    firstDayOfWeek = resolvedFirstDay,
+                )
+            }
+            TodoCustomRecurrenceUnit.MONTHLY -> {
+                if (prevType == "relativeMonthly" && prevIndex != null && prevDaysOfWeek.isNotEmpty()) {
+                    patternObj.put("type", "relativeMonthly")
+                    patternObj.put("interval", clampedInterval)
+                    patternObj.put("daysOfWeek", JSONArray(prevDaysOfWeek))
+                    patternObj.put("index", prevIndex)
+                    patternObj.remove("firstDayOfWeek")
+                    TodoRecurrencePattern(
+                        type = "relativeMonthly",
+                        interval = clampedInterval,
+                        daysOfWeek = prevDaysOfWeek,
+                        index = prevIndex,
+                    )
+                } else {
+                    val resolvedDom = (if (prevType == "absoluteMonthly") prevDayOfMonth else null) ?: dom
+                    patternObj.put("type", "absoluteMonthly")
+                    patternObj.put("interval", clampedInterval)
+                    patternObj.put("dayOfMonth", resolvedDom)
+                    patternObj.remove("firstDayOfWeek")
+                    TodoRecurrencePattern(
+                        type = "absoluteMonthly",
+                        interval = clampedInterval,
+                        dayOfMonth = resolvedDom,
+                    )
+                }
+            }
+            TodoCustomRecurrenceUnit.YEARLY -> {
+                if (prevType == "relativeYearly" && prevIndex != null && prevMonth != null && prevDaysOfWeek.isNotEmpty()) {
+                    patternObj.put("type", "relativeYearly")
+                    patternObj.put("interval", clampedInterval)
+                    patternObj.put("daysOfWeek", JSONArray(prevDaysOfWeek))
+                    patternObj.put("index", prevIndex)
+                    patternObj.put("month", prevMonth)
+                    patternObj.remove("firstDayOfWeek")
+                    TodoRecurrencePattern(
+                        type = "relativeYearly",
+                        interval = clampedInterval,
+                        daysOfWeek = prevDaysOfWeek,
+                        month = prevMonth,
+                        index = prevIndex,
+                    )
+                } else {
+                    val resolvedDom = (if (prevType == "absoluteYearly") prevDayOfMonth else null) ?: dom
+                    val resolvedMonth = (if (prevType == "absoluteYearly") prevMonth else null) ?: month
+                    patternObj.put("type", "absoluteYearly")
+                    patternObj.put("interval", clampedInterval)
+                    patternObj.put("dayOfMonth", resolvedDom)
+                    patternObj.put("month", resolvedMonth)
+                    patternObj.remove("firstDayOfWeek")
+                    TodoRecurrencePattern(
+                        type = "absoluteYearly",
+                        interval = clampedInterval,
+                        dayOfMonth = resolvedDom,
+                        month = resolvedMonth,
+                    )
+                }
+            }
+        }
+
+        val rangeObj = rawObj.optJSONObject("range") ?: JSONObject()
+        rangeObj.remove("endDate")
+        rangeObj.remove("numberOfOccurrences")
+        val existingStart = rangeObj.optString("startDate", "").trim()
+            .takeIf { it.isNotEmpty() && runCatching { LocalDate.parse(it) }.isSuccess }
+        val startDate = existingStart ?: anchorKey
+        rangeObj.put("startDate", startDate)
+
+        val parsedEnd = if (endMode == TodoCustomRecurrenceEndMode.END_DATE) {
+            endDateKey?.trim()?.takeIf { it.isNotEmpty() && runCatching { LocalDate.parse(it) }.isSuccess }
+        } else {
+            null
+        }
+
+        val range: TodoRecurrenceRange = when {
+            endMode == TodoCustomRecurrenceEndMode.END_DATE && parsedEnd != null -> {
+                rangeObj.put("type", "endDate")
+                rangeObj.put("endDate", parsedEnd)
+                TodoRecurrenceRange(type = "endDate", startDate = startDate, endDate = parsedEnd)
+            }
+            endMode == TodoCustomRecurrenceEndMode.NUMBERED -> {
+                val count = (numberOfOccurrences ?: 1).coerceIn(1, 999)
+                rangeObj.put("type", "numbered")
+                rangeObj.put("numberOfOccurrences", count)
+                TodoRecurrenceRange(type = "numbered", startDate = startDate, numberOfOccurrences = count)
+            }
+            else -> {
+                rangeObj.put("type", "noEnd")
+                TodoRecurrenceRange(type = "noEnd", startDate = startDate)
+            }
+        }
+
+        rawObj.put("pattern", patternObj)
+        rawObj.put("range", rangeObj)
         return TodoRecurrence(
             pattern = pattern,
             range = range,
@@ -324,11 +527,14 @@ object TodoRecurrenceEngine {
         range: TodoRecurrenceRange,
     ): TodoRecurrence {
         val rawObj = runCatching { JSONObject(recurrence.rawJson) }.getOrElse { JSONObject() }
-        val rangeObj = JSONObject().apply {
-            put("type", range.type)
-            range.startDate?.let { put("startDate", it) }
-            range.endDate?.let { put("endDate", it) }
-            range.numberOfOccurrences?.let { put("numberOfOccurrences", it) }
+        val rangeObj = rawObj.optJSONObject("range") ?: JSONObject()
+        rangeObj.put("type", range.type)
+        if (range.startDate != null) rangeObj.put("startDate", range.startDate) else rangeObj.remove("startDate")
+        if (range.endDate != null) rangeObj.put("endDate", range.endDate) else rangeObj.remove("endDate")
+        if (range.numberOfOccurrences != null) {
+            rangeObj.put("numberOfOccurrences", range.numberOfOccurrences)
+        } else {
+            rangeObj.remove("numberOfOccurrences")
         }
         rawObj.put("range", rangeObj)
         return TodoRecurrence(

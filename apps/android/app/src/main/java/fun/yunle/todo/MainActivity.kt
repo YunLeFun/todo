@@ -34,6 +34,7 @@ class MainActivity : ComponentActivity() {
                     repository = app.repository,
                     authManager = app.authManager,
                     sharedListsRepository = app.sharedListsRepository,
+                    attachmentManager = app.attachmentManager,
                     pendingGuestMigrationPrompt = app.pendingGuestMigrationPrompt,
                     initialTaskId = requestedTaskId,
                     onConsumedInitialTask = { requestedTaskId = null },

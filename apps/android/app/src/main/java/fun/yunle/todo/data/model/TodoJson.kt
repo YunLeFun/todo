@@ -101,7 +101,16 @@ object TodoJson {
         }
         val checklistItems = parseChecklistItems(obj.optJSONArray("checklistItems"))
         val linkedResources = parseLinkedResources(obj.optJSONArray("linkedResources"))
+        val attachments = parseAttachments(obj.optJSONArray("attachments"))
         val sortOrder = (obj.opt("sortOrder") as? Number)?.toDouble()?.takeIf { it.isFinite() }
+        val categories = obj.optJSONArray("categories")?.let { arr ->
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val str = arr.optString(i, "").takeIf { !arr.isNull(i) }
+                    if (str != null) add(str)
+                }
+            }
+        }.orEmpty()
         return TodoTaskValue(
             title = obj.optString("title", ""),
             status = TodoStatus.fromWire(obj.optString("status", "")),
@@ -114,8 +123,10 @@ object TodoJson {
             isReminderOn = isReminderOn,
             recurrence = parseRecurrence(obj.optJSONObject("recurrence")),
             myDayDate = obj.optString("myDayDate", "").trim().takeIf { it.isNotEmpty() },
+            categories = categories,
             checklistItems = checklistItems,
             linkedResources = linkedResources,
+            attachments = attachments,
             sortOrder = sortOrder,
             rawJson = rawJson,
         )
@@ -162,6 +173,7 @@ object TodoJson {
         isReminderOn: Boolean = false,
         recurrence: TodoRecurrence? = null,
         myDayDate: String? = null,
+        categories: List<String> = emptyList(),
         noteText: String? = null,
     ): String {
         val obj = JSONObject()
@@ -189,6 +201,10 @@ object TodoJson {
         if (trimmedMyDay.isNotEmpty()) {
             obj.put("myDayDate", trimmedMyDay)
         }
+        val normalizedCategories = TodoCategoryHelper.readTaskCategories(categories)
+        if (normalizedCategories.isNotEmpty()) {
+            obj.put("categories", JSONArray(normalizedCategories))
+        }
         val trimmedNote = noteText?.trim().orEmpty()
         if (trimmedNote.isNotEmpty()) {
             obj.put("body", encodeTextBody(trimmedNote))
@@ -210,6 +226,7 @@ object TodoJson {
         isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
+        categories: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
         sortOrder: OptionalPatch<Double?> = OptionalPatch.Unchanged,
@@ -311,6 +328,18 @@ object TodoJson {
                     obj.remove("myDayDate")
                 } else {
                     obj.put("myDayDate", value)
+                }
+            }
+            OptionalPatch.Unchanged -> Unit
+        }
+
+        when (categories) {
+            is OptionalPatch.Set -> {
+                val normalized = TodoCategoryHelper.readTaskCategories(categories.value)
+                if (normalized.isEmpty()) {
+                    obj.remove("categories")
+                } else {
+                    obj.put("categories", JSONArray(normalized))
                 }
             }
             OptionalPatch.Unchanged -> Unit
@@ -503,33 +532,51 @@ object TodoJson {
         put("timeZone", dt.timeZone?.takeIf { it.isNotBlank() } ?: "UTC")
     }
 
+    fun parseAttachments(arr: JSONArray?): List<TodoCloudAttachment> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        return buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id", "").trim().takeIf { it.isNotEmpty() } ?: continue
+                val name = obj.optString("name", "").trim().takeIf { it.isNotEmpty() } ?: continue
+                val contentType = obj.optString("contentType", "").trim().takeIf { it.isNotEmpty() } ?: continue
+                val sha256 = obj.optString("sha256", "").trim().takeIf { it.isNotEmpty() } ?: continue
+                val size = (obj.opt("size") as? Number)?.toLong() ?: continue
+                add(
+                    TodoCloudAttachment(
+                        id = id,
+                        name = name,
+                        contentType = contentType,
+                        size = size,
+                        sha256 = sha256,
+                        width = (obj.opt("width") as? Number)?.toInt(),
+                        height = (obj.opt("height") as? Number)?.toInt(),
+                        createdAt = obj.optString("createdAt", "").trim().takeIf { it.isNotEmpty() },
+                    ),
+                )
+            }
+        }
+    }
+
     private fun parseRecurrence(obj: JSONObject?): TodoRecurrence? {
         if (obj == null) return null
         val patternObj = obj.optJSONObject("pattern") ?: return null
         val type = patternObj.optString("type", "").trim()
         if (type.isEmpty()) return null
-        val interval = patternObj.optInt("interval", 1).coerceIn(1, 10_000)
+        val interval = ((patternObj.opt("interval") as? Number)?.toInt() ?: 1).coerceIn(1, 10_000)
         val daysArr = patternObj.optJSONArray("daysOfWeek")
         val daysOfWeek = if (daysArr != null) {
             buildList(daysArr.length()) {
                 for (i in 0 until daysArr.length()) {
-                    val day = daysArr.optString(i, "").trim()
-                    if (day.isNotEmpty()) add(day)
+                    val day = (daysArr.opt(i) as? String)?.trim()
+                    if (!day.isNullOrEmpty()) add(day)
                 }
             }
         } else {
             emptyList()
         }
-        val dayOfMonth = if (patternObj.has("dayOfMonth") && !patternObj.isNull("dayOfMonth")) {
-            patternObj.optInt("dayOfMonth")
-        } else {
-            null
-        }
-        val month = if (patternObj.has("month") && !patternObj.isNull("month")) {
-            patternObj.optInt("month")
-        } else {
-            null
-        }
+        val dayOfMonth = (patternObj.opt("dayOfMonth") as? Number)?.toInt()
+        val month = (patternObj.opt("month") as? Number)?.toInt()
         val index = patternObj.optString("index", "").trim().takeIf { it.isNotEmpty() }
         val firstDayOfWeek = patternObj.optString("firstDayOfWeek", "").trim().takeIf { it.isNotEmpty() }
 
@@ -541,11 +588,7 @@ object TodoJson {
                     type = rangeType,
                     startDate = rangeObj.optString("startDate", "").trim().takeIf { it.isNotEmpty() },
                     endDate = rangeObj.optString("endDate", "").trim().takeIf { it.isNotEmpty() },
-                    numberOfOccurrences = if (rangeObj.has("numberOfOccurrences") && !rangeObj.isNull("numberOfOccurrences")) {
-                        rangeObj.optInt("numberOfOccurrences")
-                    } else {
-                        null
-                    },
+                    numberOfOccurrences = (rangeObj.opt("numberOfOccurrences") as? Number)?.toInt(),
                 )
             } else {
                 null

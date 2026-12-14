@@ -255,7 +255,7 @@ internal fun ListsOverviewPane(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("搜索待办标题、备注、步骤或清单…") },
+                placeholder = { Text("搜索待办标题、备注、标签、步骤或清单…") },
                 singleLine = true,
                 leadingIcon = {
                     Icon(

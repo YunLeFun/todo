@@ -4,14 +4,28 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -20,14 +34,21 @@ import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -39,19 +60,29 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedInvitePreview
 import `fun`.yunle.todo.data.shared.SharedInviteTokenParser
+import `fun`.yunle.todo.data.shared.SharedListMember
 import `fun`.yunle.todo.data.shared.SharedListRole
 import `fun`.yunle.todo.data.shared.SharedListSnapshot
 import `fun`.yunle.todo.data.shared.SharedListsRepository
 import `fun`.yunle.todo.data.shared.SharedListsUiState
+import `fun`.yunle.todo.data.shared.SharedPresentationFormatter
 import `fun`.yunle.todo.data.shared.SharedProjectedTask
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
@@ -66,6 +97,7 @@ private class AndroidCreateRetryPlan(
     var nextTaskIndex: Int,
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun CreateSharedListDialog(
     sharedState: SharedListsUiState,
@@ -138,190 +170,245 @@ fun CreateSharedListDialog(
         SharedCopyProjection.projectPersonalTasks(sourceTasks)
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!inputsLocked) onDismiss() },
-        title = { Text(if (selectedSourceListId.isEmpty()) "新建共享清单" else "复制为共享清单") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 420.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                OutlinedTextField(
-                    value = title,
-                    onValueChange = {
-                        title = it
-                        if (!inputsLocked && retryPlan?.listCreated != true) {
-                            retryPlan = null
-                            pendingCreateId = UUID.randomUUID().toString().lowercase()
-                        }
-                    },
-                    label = { Text("共享清单名称") },
-                    singleLine = true,
-                    enabled = !inputsLocked,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+    val createSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-                if (personalLists.isNotEmpty() || missingSourceWarning) {
-                    if (missingSourceWarning) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(
-                                text = "来源清单已不存在，请重新选择或改为创建空白共享清单。",
-                                color = MaterialTheme.colorScheme.tertiary,
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            TextButton(
-                                enabled = !inputsLocked,
-                                onClick = {
-                                    selectedSourceListId = ""
-                                    missingSourceWarning = false
-                                    retryPlan = null
-                                    pendingCreateId = UUID.randomUUID().toString().lowercase()
-                                },
-                            ) {
-                                Text("改为创建空白共享清单")
-                            }
-                        }
+    ModalBottomSheet(
+        onDismissRequest = { if (!inputsLocked) onDismiss() },
+        sheetState = createSheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_add),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
                     }
-                    if (personalLists.isNotEmpty()) {
-                        Box {
-                            val selectedTitle = personalLists.firstOrNull { it.id == selectedSourceListId }?.value?.title
-                                ?: "创建空白共享清单"
-                            OutlinedButton(
-                                onClick = { showSourceMenu = true },
-                                enabled = !inputsLocked,
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
-                                Text("复制来源：$selectedTitle")
-                            }
-                            DropdownMenu(expanded = showSourceMenu, onDismissRequest = { showSourceMenu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("创建空白共享清单") },
+                    Column {
+                        Text(
+                            text = if (selectedSourceListId.isEmpty()) "新建共享清单" else "复制为共享清单",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Text(
+                            text = "独立协作空间，原个人清单保持不变",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                TextButton(onClick = onDismiss, enabled = !isSubmitting) {
+                    Text("取消")
+                }
+            }
+
+            OutlinedTextField(
+                value = title,
+                onValueChange = {
+                    title = it
+                    if (!inputsLocked && retryPlan?.listCreated != true) {
+                        retryPlan = null
+                        pendingCreateId = UUID.randomUUID().toString().lowercase()
+                    }
+                },
+                label = { Text("共享清单名称") },
+                placeholder = { Text("例如：旅行筹备、装修采购、项目冲刺") },
+                singleLine = true,
+                enabled = !inputsLocked,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            if (personalLists.isNotEmpty() || missingSourceWarning) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "从个人清单复制（可选）",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (missingSourceWarning) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = "来源清单已不存在，请重新选择或改为创建空白共享清单。",
+                                    color = MaterialTheme.colorScheme.tertiary,
+                                    style = MaterialTheme.typography.bodySmall,
+                                )
+                                TextButton(
+                                    enabled = !inputsLocked,
                                     onClick = {
                                         selectedSourceListId = ""
                                         missingSourceWarning = false
                                         retryPlan = null
                                         pendingCreateId = UUID.randomUUID().toString().lowercase()
-                                        if (title == lastAutoPrefilledTitle) {
-                                            title = ""
-                                            lastAutoPrefilledTitle = ""
-                                        }
-                                        showSourceMenu = false
                                     },
-                                )
-                                personalLists.forEach { list ->
+                                ) {
+                                    Text("改为创建空白共享清单")
+                                }
+                            }
+                        }
+                        if (personalLists.isNotEmpty()) {
+                            Box {
+                                val selectedTitle = personalLists.firstOrNull { it.id == selectedSourceListId }?.value?.title
+                                    ?: "创建空白共享清单"
+                                OutlinedButton(
+                                    onClick = { showSourceMenu = true },
+                                    enabled = !inputsLocked,
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text("复制来源：$selectedTitle")
+                                }
+                                DropdownMenu(expanded = showSourceMenu, onDismissRequest = { showSourceMenu = false }) {
                                     DropdownMenuItem(
-                                        text = { Text(list.value.title) },
+                                        text = { Text("创建空白共享清单") },
                                         onClick = {
-                                            selectedSourceListId = list.id
+                                            selectedSourceListId = ""
                                             missingSourceWarning = false
                                             retryPlan = null
                                             pendingCreateId = UUID.randomUUID().toString().lowercase()
-                                            if (title.isBlank() || title == lastAutoPrefilledTitle) {
-                                                val prefilled = SharedCopyProjection.buildSharedCopyTitle(list.value.title)
-                                                title = prefilled
-                                                lastAutoPrefilledTitle = prefilled
+                                            if (title == lastAutoPrefilledTitle) {
+                                                title = ""
+                                                lastAutoPrefilledTitle = ""
                                             }
                                             showSourceMenu = false
                                         },
                                     )
-                                }
-                            }
-                        }
-                    }
-
-                    Text(
-                        text = "原个人清单会保留，两份清单各自更新。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
-                    if (selectedSourceListId.isNotEmpty()) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Checkbox(
-                                checked = includeCompleted,
-                                onCheckedChange = {
-                                    includeCompleted = it
-                                    retryPlan = null
-                                    pendingCreateId = UUID.randomUUID().toString().lowercase()
-                                },
-                                enabled = !inputsLocked,
-                            )
-                            Text("包含已完成待办", style = MaterialTheme.typography.bodyMedium)
-                        }
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("预计带入 ${projection.included.size} 项待办", style = MaterialTheme.typography.labelLarge)
-                                projection.downgradeSummaryLines.forEach { line ->
-                                    Text("• $line", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                        }
-                    }
-                }
-
-                val activeRetry = retryPlan
-                if (activeRetry != null && activeRetry.listCreated && activeRetry.nextTaskIndex < activeRetry.tasks.size) {
-                    Surface(
-                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
-                        shape = MaterialTheme.shapes.small,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "已复制 ${activeRetry.nextTaskIndex}/${activeRetry.tasks.size} 项，剩余 ${activeRetry.tasks.size - activeRetry.nextTaskIndex} 项待重试",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSecondaryContainer,
-                            )
-                            OutlinedButton(
-                                enabled = !isSubmitting,
-                                onClick = {
-                                    scope.launch {
-                                        val liveBefore = repository.state.value
-                                        if (!dialogActive || liveBefore.activeUid != activeRetry.uid || liveBefore.activeSessionId != activeRetry.sessionId) {
-                                            errorMessage = "当前登录账号已变更，无法打开原账号清单"
-                                            return@launch
-                                        }
-                                        isSubmitting = true
-                                        try {
-                                            repository.refreshSnapshot(activeRetry.listId, force = true)
-                                            val liveAfter = repository.state.value
-                                            if (dialogActive && liveAfter.activeUid == activeRetry.uid && liveAfter.activeSessionId == activeRetry.sessionId) {
-                                                onCreated(activeRetry.listId, false, true)
-                                            }
-                                        } catch (e: Exception) {
-                                            errorMessage = e.message ?: "刷新清单失败"
-                                        } finally {
-                                            isSubmitting = false
-                                        }
+                                    personalLists.forEach { list ->
+                                        DropdownMenuItem(
+                                            text = { Text(list.value.title) },
+                                            onClick = {
+                                                selectedSourceListId = list.id
+                                                missingSourceWarning = false
+                                                retryPlan = null
+                                                pendingCreateId = UUID.randomUUID().toString().lowercase()
+                                                if (title.isBlank() || title == lastAutoPrefilledTitle) {
+                                                    val prefilled = SharedCopyProjection.buildSharedCopyTitle(list.value.title)
+                                                    title = prefilled
+                                                    lastAutoPrefilledTitle = prefilled
+                                                }
+                                                showSourceMenu = false
+                                            },
+                                        )
                                     }
-                                },
+                                }
+                            }
+                        }
+
+                        if (selectedSourceListId.isNotEmpty()) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text("打开已创建的清单")
+                                Checkbox(
+                                    checked = includeCompleted,
+                                    onCheckedChange = {
+                                        includeCompleted = it
+                                        retryPlan = null
+                                        pendingCreateId = UUID.randomUUID().toString().lowercase()
+                                    },
+                                    enabled = !inputsLocked,
+                                )
+                                Text("包含已完成待办", style = MaterialTheme.typography.bodyMedium)
+                            }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surface,
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Text("预计带入 ${projection.included.size} 项待办", style = MaterialTheme.typography.labelLarge)
+                                    projection.downgradeSummaryLines.forEach { line ->
+                                        Text("• $line", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
                             }
                         }
                     }
-                }
-
-                errorMessage?.let { msg ->
-                    Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
             }
-        },
-        confirmButton = {
+
+            val activeRetry = retryPlan
+            if (activeRetry != null && activeRetry.listCreated && activeRetry.nextTaskIndex < activeRetry.tasks.size) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "已复制 ${activeRetry.nextTaskIndex}/${activeRetry.tasks.size} 项，剩余 ${activeRetry.tasks.size - activeRetry.nextTaskIndex} 项待重试",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                        OutlinedButton(
+                            enabled = !isSubmitting,
+                            onClick = {
+                                scope.launch {
+                                    val liveBefore = repository.state.value
+                                    if (!dialogActive || liveBefore.activeUid != activeRetry.uid || liveBefore.activeSessionId != activeRetry.sessionId) {
+                                        errorMessage = "当前登录账号已变更，无法打开原账号清单"
+                                        return@launch
+                                    }
+                                    isSubmitting = true
+                                    try {
+                                        repository.refreshSnapshot(activeRetry.listId, force = true)
+                                        val liveAfter = repository.state.value
+                                        if (dialogActive && liveAfter.activeUid == activeRetry.uid && liveAfter.activeSessionId == activeRetry.sessionId) {
+                                            onCreated(activeRetry.listId, false, true)
+                                        }
+                                    } catch (e: Exception) {
+                                        errorMessage = e.message ?: "刷新清单失败"
+                                    } finally {
+                                        isSubmitting = false
+                                    }
+                                }
+                            },
+                        ) {
+                            Text("打开已创建的清单")
+                        }
+                    }
+                }
+            }
+
+            errorMessage?.let { msg ->
+                Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+
             Button(
                 enabled = !isSubmitting &&
                     (!missingSourceWarning || retryPlan?.listCreated == true) &&
                     (title.trim().isNotEmpty() || retryPlan?.listCreated == true),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
                 onClick = {
                     val liveInitial = repository.state.value
                     val uid = liveInitial.activeUid ?: return@Button
@@ -422,17 +509,63 @@ fun CreateSharedListDialog(
                         isSubmitting -> "创建中…"
                         retryPlan?.listCreated == true -> "重试未完成复制"
                         selectedSourceListId.isNotEmpty() -> "复制并创建"
-                        else -> "创建"
+                        else -> "创建共享清单"
                     },
                 )
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !isSubmitting) { Text("取消") }
-        },
-    )
+        }
+    }
 }
 
+private val AndroidMemberPalette = listOf(
+    Color(0xFF2563EB),
+    Color(0xFF16A34A),
+    Color(0xFFF59E0B),
+    Color(0xFF0284C7),
+    Color(0xFF7C3AED),
+    Color(0xFFE11D48),
+)
+
+@Composable
+internal fun AndroidMemberAvatar(
+    displayName: String?,
+    uid: String,
+    size: Dp,
+    borderColor: Color? = null,
+    modifier: Modifier = Modifier,
+) {
+    val idx = SharedPresentationFormatter.avatarToneIndex(uid, displayName)
+    val toneColor = AndroidMemberPalette[idx]
+    val initial = SharedPresentationFormatter.avatarInitial(displayName, uid)
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(toneColor.copy(alpha = 0.16f))
+            .then(
+                if (borderColor != null) {
+                    Modifier.border(2.dp, borderColor, CircleShape)
+                } else {
+                    Modifier.border(1.dp, toneColor.copy(alpha = 0.28f), CircleShape)
+                },
+            ),
+    ) {
+        Text(
+            text = initial,
+            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+            color = toneColor,
+        )
+    }
+}
+
+private fun resolveAndroidMemberDisplayName(member: SharedListMember): String {
+    val clean = member.displayName?.trim()
+    return if (!clean.isNullOrEmpty()) clean else member.uid.take(8)
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ShareManageDialog(
     listId: String,
@@ -443,19 +576,64 @@ fun ShareManageDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val currentSnapshot = sharedState.snapshotsByListId[listId] ?: snapshot
     val isOwner = currentSnapshot.list.role == SharedListRole.OWNER
     val activeMembers = currentSnapshot.members.filter { it.active }
     val invites = sharedState.invitesByListId[listId].orEmpty()
 
     var renameText by remember(listId) { mutableStateOf(currentSnapshot.list.title) }
+    var isEditingTitle by remember(listId) { mutableStateOf(false) }
     var expiresInHours by remember { mutableIntStateOf(24 * 7) }
     var maxUses by remember { mutableIntStateOf(20) }
+    var showRuleOptions by remember { mutableStateOf(false) }
     var generatedShareUrl by remember { mutableStateOf<String?>(null) }
+    var lastCreatedRuleLabel by remember { mutableStateOf("7 天有效 · 限 20 人") }
     var copiedNotice by remember { mutableStateOf(false) }
     var isBusy by remember { mutableStateOf(false) }
+    var isCreatingInvite by remember { mutableStateOf(false) }
     var confirmDissolveOrLeave by remember { mutableStateOf(false) }
+    var memberPendingRemoval by remember { mutableStateOf<SharedListMember?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+
+    val expiryShortLabel = when (expiresInHours) {
+        24 -> "24 小时"
+        24 * 30 -> "30 天"
+        else -> "7 天"
+    }
+    val currentRuleLabel = "${expiryShortLabel}有效 · 限 $maxUses 人"
+
+    fun createNewInvite() {
+        if (isBusy || isCreatingInvite) return
+        scope.launch {
+            isCreatingInvite = true
+            errorMessage = null
+            val capturedRule = currentRuleLabel
+            try {
+                val created = repository.createInvite(listId, expiresInHours, maxUses)
+                generatedShareUrl = SharedInviteTokenParser.buildInviteShareUrl(created.token)
+                lastCreatedRuleLabel = capturedRule
+                copiedNotice = false
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "生成邀请失败"
+            } finally {
+                isCreatingInvite = false
+            }
+        }
+    }
+
+    fun copyUrl(url: String) {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        clipboard.setPrimaryClip(ClipData.newPlainText("共享清单邀请链接", url))
+        copiedNotice = true
+    }
+
+    LaunchedEffect(copiedNotice) {
+        if (copiedNotice) {
+            delay(2500)
+            copiedNotice = false
+        }
+    }
 
     LaunchedEffect(listId, isOwner) {
         if (isOwner) {
@@ -463,202 +641,607 @@ fun ShareManageDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!isBusy) onDismiss() },
-        title = { Text("成员与共享管理") },
-        text = {
+    ModalBottomSheet(
+        onDismissRequest = { if (!isBusy && !isCreatingInvite) onDismiss() },
+        sheetState = sheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "成员与共享",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                )
+                TextButton(
+                    onClick = onDismiss,
+                    enabled = !isBusy && !isCreatingInvite,
+                ) {
+                    Text("完成", fontWeight = FontWeight.SemiBold)
+                }
+            }
+
+            // Hero Header: overlapping avatar cluster + list title + role pill
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
+                    .padding(vertical = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (isOwner) {
-                    OutlinedTextField(
-                        value = renameText,
-                        onValueChange = { renameText = it },
-                        label = { Text("共享清单名称") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Button(
-                        enabled = !isBusy && renameText.trim().isNotEmpty(),
-                        onClick = {
-                            scope.launch {
-                                isBusy = true
-                                errorMessage = null
-                                try {
-                                    repository.renameSharedList(listId, renameText.trim())
-                                } catch (e: Exception) {
-                                    errorMessage = e.message ?: "重命名失败"
-                                } finally {
-                                    isBusy = false
-                                }
-                            }
-                        },
-                    ) {
-                        Text("保存名称")
-                    }
+                val visibleMembers = activeMembers.take(4)
+                val extraCount = (activeMembers.size - visibleMembers.size).coerceAtLeast(0)
+                val bgRingColor = MaterialTheme.colorScheme.surface
 
-                    HorizontalDivider()
-                    Text("生成邀请链接", style = MaterialTheme.typography.titleSmall)
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(24 to "24小时", 24 * 7 to "7天", 24 * 30 to "30天").forEach { (hrs, label) ->
-                            FilterChip(
-                                selected = expiresInHours == hrs,
-                                onClick = { expiresInHours = hrs },
-                                label = { Text(label) },
-                            )
-                        }
+                Row(
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    visibleMembers.forEachIndexed { idx, member ->
+                        AndroidMemberAvatar(
+                            displayName = resolveAndroidMemberDisplayName(member),
+                            uid = member.uid,
+                            size = 46.dp,
+                            borderColor = bgRingColor,
+                            modifier = if (idx > 0) Modifier.offset(x = (-10 * idx).dp) else Modifier,
+                        )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(1 to "1次", 5 to "5次", 20 to "20次", 50 to "50次").forEach { (uses, label) ->
-                            FilterChip(
-                                selected = maxUses == uses,
-                                onClick = { maxUses = uses },
-                                label = { Text(label) },
-                            )
-                        }
-                    }
-
-                    Button(
-                        enabled = !isBusy,
-                        onClick = {
-                            scope.launch {
-                                isBusy = true
-                                errorMessage = null
-                                try {
-                                    val created = repository.createInvite(listId, expiresInHours, maxUses)
-                                    generatedShareUrl = SharedInviteTokenParser.buildInviteShareUrl(created.token)
-                                    copiedNotice = false
-                                } catch (e: Exception) {
-                                    errorMessage = e.message ?: "生成邀请失败"
-                                } finally {
-                                    isBusy = false
-                                }
-                            }
-                        },
-                    ) {
-                        Text("生成新邀请链接")
-                    }
-
-                    generatedShareUrl?.let { url ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.fillMaxWidth(),
+                    if (extraCount > 0) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .offset(x = (-10 * visibleMembers.size).dp)
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .border(2.dp, bgRingColor, CircleShape),
                         ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Text(url, style = MaterialTheme.typography.bodySmall)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    OutlinedButton(onClick = {
-                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        clipboard.setPrimaryClip(ClipData.newPlainText("共享清单邀请链接", url))
-                                        copiedNotice = true
-                                    }) {
-                                        Text(if (copiedNotice) "已复制" else "复制链接")
-                                    }
-                                    Button(onClick = {
-                                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, "邀请你加入共享清单「${currentSnapshot.list.title}」：$url")
-                                        }
-                                        context.startActivity(Intent.createChooser(sendIntent, "分享邀请链接"))
-                                    }) {
-                                        Text("分享")
-                                    }
-                                }
-                            }
+                            Text(
+                                text = "+$extraCount",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    } else if (isOwner && activeMembers.size == 1) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .offset(x = (-10).dp)
+                                .size(46.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .border(2.dp, bgRingColor, CircleShape)
+                                .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f), CircleShape)
+                                .clickable(enabled = !isBusy && !isCreatingInvite) { createNewInvite() },
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_add),
+                                contentDescription = "生成邀请链接",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
                         }
                     }
+                }
 
-                    Text("有效邀请 (${invites.size})", style = MaterialTheme.typography.titleSmall)
-                    if (listId in sharedState.loadingInviteIds && invites.isEmpty()) {
-                        CircularProgressIndicator()
-                    } else if (invites.isEmpty()) {
-                        Text("暂无有效邀请链接", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    } else {
-                        invites.forEach { invite ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                if (isOwner && isEditingTitle) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        OutlinedTextField(
+                            value = renameText,
+                            onValueChange = { renameText = it },
+                            label = { Text("共享清单名称") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    renameText = currentSnapshot.list.title
+                                    isEditingTitle = false
+                                },
+                                enabled = !isBusy,
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text("已用 ${invite.useCount}/${invite.maxUses} 次", style = MaterialTheme.typography.bodyMedium)
-                                    Text("过期：${invite.expiresAt}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                TextButton(onClick = {
+                                Text("取消")
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Button(
+                                enabled = !isBusy && renameText.trim().isNotEmpty(),
+                                onClick = {
                                     scope.launch {
                                         isBusy = true
+                                        errorMessage = null
                                         try {
-                                            repository.revokeInvite(listId, invite.id)
+                                            repository.renameSharedList(listId, renameText.trim())
+                                            isEditingTitle = false
                                         } catch (e: Exception) {
-                                            errorMessage = e.message
+                                            errorMessage = e.message ?: "重命名失败"
                                         } finally {
                                             isBusy = false
                                         }
                                     }
-                                }) {
-                                    Text("撤销", color = MaterialTheme.colorScheme.error)
-                                }
+                                },
+                            ) {
+                                Text("保存名称")
                             }
                         }
                     }
-                    HorizontalDivider()
-                }
-
-                Text("成员 (${activeMembers.size})", style = MaterialTheme.typography.titleSmall)
-                activeMembers.forEach { member ->
-                    val label = member.displayName?.takeIf { it.isNotBlank() } ?: member.uid.take(8)
-                    val displayLabel = if (member.uid == sharedState.activeUid) "$label（我）" else label
+                } else {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.Center,
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(displayLabel, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                            Text(if (member.role == SharedListRole.OWNER) "拥有者" else "协作者", style = MaterialTheme.typography.labelSmall)
-                        }
-                        if (isOwner && member.role != SharedListRole.OWNER && member.uid != sharedState.activeUid) {
-                            TextButton(onClick = {
-                                scope.launch {
-                                    isBusy = true
-                                    try {
-                                        repository.removeMember(listId, member.uid)
-                                    } catch (e: Exception) {
-                                        errorMessage = e.message
-                                    } finally {
-                                        isBusy = false
-                                    }
-                                }
-                            }) {
-                                Text("移除", color = MaterialTheme.colorScheme.error)
+                        Text(
+                            text = currentSnapshot.list.title,
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (isOwner) {
+                            IconButton(
+                                onClick = {
+                                    renameText = currentSnapshot.list.title
+                                    isEditingTitle = true
+                                },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_edit),
+                                    contentDescription = "重命名共享清单",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
                             }
                         }
                     }
                 }
 
-                errorMessage?.let { msg ->
-                    Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                        shape = CircleShape,
+                    ) {
+                        Text(
+                            text = if (isOwner) "拥有者" else "协作者",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                        )
+                    }
+                    Text(
+                        text = "${activeMembers.size} 位成员",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
 
-                OutlinedButton(
-                    onClick = { confirmDissolveOrLeave = true },
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    modifier = Modifier.fillMaxWidth(),
-                    enabled = !isBusy,
-                ) {
-                    Text(if (isOwner) "解散共享清单" else "退出共享清单")
+                if (isOwner && activeMembers.size == 1) {
+                    Text(
+                        text = "生成链接发给伙伴，即可一起记录与推进待办",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("完成") }
-        },
-    )
+
+            if (isOwner) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            text = "邀请协作者",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+
+                        Button(
+                            enabled = !isBusy && !isCreatingInvite,
+                            onClick = { createNewInvite() },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(12.dp),
+                        ) {
+                            if (isCreatingInvite) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                )
+                            } else {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_link),
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isCreatingInvite) "正在生成邀请链接…" else "生成新邀请链接")
+                        }
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { showRuleOptions = !showRuleOptions }
+                                .padding(horizontal = 4.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "链接规则：$currentRuleLabel",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            Text(
+                                text = if (showRuleOptions) "收起" else "调整",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+
+                        AnimatedVisibility(visible = showRuleOptions) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "有效期",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    listOf(24 to "24 小时", 24 * 7 to "7 天", 24 * 30 to "30 天").forEach { (hrs, label) ->
+                                        FilterChip(
+                                            selected = expiresInHours == hrs,
+                                            onClick = { expiresInHours = hrs },
+                                            label = { Text(label) },
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "可用人数",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    listOf(1 to "1 次", 5 to "5 次", 20 to "20 次", 50 to "50 次").forEach { (uses, label) ->
+                                        FilterChip(
+                                            selected = maxUses == uses,
+                                            onClick = { maxUses = uses },
+                                            label = { Text(label) },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        generatedShareUrl?.let { url ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.22f)),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "邀请链接已就绪",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                            shape = CircleShape,
+                                        ) {
+                                            Text(
+                                                text = lastCreatedRuleLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                                            )
+                                        }
+                                    }
+
+                                    Surface(
+                                        color = MaterialTheme.colorScheme.surface,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { copyUrl(url) },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_link),
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(14.dp),
+                                            )
+                                            Text(
+                                                text = SharedPresentationFormatter.compactInviteUrl(url),
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.MiddleEllipsis,
+                                            )
+                                        }
+                                    }
+
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        FilledTonalButton(
+                                            onClick = { copyUrl(url) },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(if (copiedNotice) R.drawable.ic_check else R.drawable.ic_copy),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(if (copiedNotice) "已复制" else "复制链接")
+                                        }
+                                        Button(
+                                            onClick = {
+                                                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "text/plain"
+                                                    putExtra(Intent.EXTRA_TEXT, "邀请你加入共享清单「${currentSnapshot.list.title}」：$url")
+                                                }
+                                                context.startActivity(Intent.createChooser(sendIntent, "分享邀请链接"))
+                                            },
+                                            modifier = Modifier.weight(1f),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_share),
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("分享")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (listId in sharedState.loadingInviteIds || invites.isNotEmpty()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = "有效邀请链接 (${invites.size})",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            if (listId in sharedState.loadingInviteIds && invites.isEmpty()) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    Text("正在同步有效邀请…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            } else {
+                                invites.forEachIndexed { idx, invite ->
+                                    if (idx > 0) {
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            Text("已用 ${invite.useCount}/${invite.maxUses} 次", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
+                                            LinearProgressIndicator(
+                                                progress = {
+                                                    val maxVal = invite.maxUses.coerceAtLeast(1)
+                                                    (invite.useCount.toFloat() / maxVal.toFloat()).coerceIn(0f, 1f)
+                                                },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(4.dp)
+                                                    .clip(CircleShape),
+                                            )
+                                            Text(
+                                                text = SharedPresentationFormatter.formatExpiryDetail(invite.expiresAt),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                        TextButton(
+                                            enabled = !isBusy,
+                                            onClick = {
+                                                scope.launch {
+                                                    isBusy = true
+                                                    try {
+                                                        repository.revokeInvite(listId, invite.id)
+                                                    } catch (e: Exception) {
+                                                        errorMessage = e.message
+                                                    } finally {
+                                                        isBusy = false
+                                                    }
+                                                }
+                                            },
+                                        ) {
+                                            Text("撤销", color = MaterialTheme.colorScheme.error)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "成员 (${activeMembers.size})",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    activeMembers.forEachIndexed { idx, member ->
+                        if (idx > 0) {
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        }
+                        val label = resolveAndroidMemberDisplayName(member)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            AndroidMemberAvatar(
+                                displayName = label,
+                                uid = member.uid,
+                                size = 36.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = label,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    if (member.uid == sharedState.activeUid) {
+                                        Surface(
+                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                            shape = CircleShape,
+                                        ) {
+                                            Text(
+                                                text = "我",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = if (member.role == SharedListRole.OWNER) "拥有者 · 可管理成员与邀请" else "协作者 · 可共同增改与完成待办",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (isOwner && member.role != SharedListRole.OWNER && member.uid != sharedState.activeUid) {
+                                TextButton(
+                                    enabled = !isBusy,
+                                    onClick = { memberPendingRemoval = member },
+                                ) {
+                                    Text("移除", color = MaterialTheme.colorScheme.error)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            errorMessage?.let { msg ->
+                Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+
+            OutlinedButton(
+                onClick = { confirmDissolveOrLeave = true },
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.35f)),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+                enabled = !isBusy && !isCreatingInvite,
+            ) {
+                Text(if (isOwner) "解散共享清单" else "退出共享清单")
+            }
+        }
+    }
+
+    memberPendingRemoval?.let { target ->
+        val targetLabel = resolveAndroidMemberDisplayName(target)
+        AlertDialog(
+            onDismissRequest = { memberPendingRemoval = null },
+            title = { Text("移除成员「$targetLabel」？") },
+            text = { Text("移除后对方将立即失去「${currentSnapshot.list.title}」的访问权限。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val uid = target.uid
+                    memberPendingRemoval = null
+                    scope.launch {
+                        isBusy = true
+                        try {
+                            repository.removeMember(listId, uid)
+                        } catch (e: Exception) {
+                            errorMessage = e.message
+                        } finally {
+                            isBusy = false
+                        }
+                    }
+                }) {
+                    Text("确认移除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { memberPendingRemoval = null }) { Text("取消") }
+            },
+        )
+    }
 
     if (confirmDissolveOrLeave) {
         AlertDialog(
@@ -702,6 +1285,7 @@ fun ShareManageDialog(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun JoinSharedListDialog(
     repository: SharedListsRepository,
@@ -793,89 +1377,204 @@ fun JoinSharedListDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = { if (!isJoining) onDismiss() },
-        title = { Text("加入共享清单") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = rawInput,
-                    onValueChange = {
-                        rawInput = it
-                        invalidatePreview()
-                        errorMessage = null
-                    },
-                    label = { Text("粘贴邀请链接 (/join#token=...) 或口令") },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+    val context = LocalContext.current
+    val joinSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-                OutlinedButton(
-                    onClick = { loadPreview() },
-                    enabled = extractedToken != null && !isLoadingPreview && !isJoining,
-                    modifier = Modifier.fillMaxWidth(),
+    ModalBottomSheet(
+        onDismissRequest = { if (!isJoining) onDismiss() },
+        sheetState = joinSheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text(if (isLoadingPreview) "核验中…" else "核验邀请详情")
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_link),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Column {
+                        Text(
+                            text = "加入共享清单",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Text(
+                            text = "粘贴邀请链接或口令，核验后即可协作",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                TextButton(onClick = onDismiss, enabled = !isJoining) {
+                    Text("关闭")
+                }
+            }
+
+            OutlinedTextField(
+                value = rawInput,
+                onValueChange = {
+                    rawInput = it
+                    invalidatePreview()
+                    errorMessage = null
+                },
+                label = { Text("邀请链接 (/join#token=...) 或口令") },
+                maxLines = 3,
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    enabled = !isLoadingPreview && !isJoining,
+                    onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val pasted = clipboard.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim()
+                        if (!pasted.isNullOrEmpty()) {
+                            rawInput = pasted
+                            invalidatePreview()
+                            errorMessage = null
+                        }
+                    },
+                ) {
+                    Text("从剪贴板粘贴")
                 }
 
-                if (previewMatchesCurrent) {
-                    preview?.let { info ->
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant,
-                            shape = MaterialTheme.shapes.small,
-                            modifier = Modifier.fillMaxWidth(),
+                FilledTonalButton(
+                    onClick = { loadPreview() },
+                    enabled = extractedToken != null && !isLoadingPreview && !isJoining,
+                ) {
+                    if (isLoadingPreview) {
+                        CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp)
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+                    Text(if (isLoadingPreview) "核验中…" else "核验邀请详情")
+                }
+            }
+
+            val info = if (previewMatchesCurrent) preview else null
+            val token = extractedToken
+            if (info != null && token != null) {
+                val boundUid = previewForUid
+                val boundSessionId = previewForSessionId
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
                         ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("共享清单：${info.listTitle}", fontWeight = FontWeight.SemiBold)
-                                info.ownerDisplayName?.let { Text("创建者：$it", style = MaterialTheme.typography.bodySmall) }
-                                Text("成员：${info.memberCount}/${info.maxMembers}", style = MaterialTheme.typography.bodySmall)
-                                Text("有效期至：${info.expiresAt}", style = MaterialTheme.typography.labelSmall)
+                            AndroidMemberAvatar(
+                                displayName = info.ownerDisplayName ?: "协作者",
+                                uid = info.listId,
+                                size = 40.dp,
+                            )
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                info.ownerDisplayName?.takeIf { it.isNotBlank() }?.let { owner ->
+                                    Text(
+                                        text = "$owner 邀请你加入",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Text(
+                                    text = info.listTitle,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
+                        }
+
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                shape = CircleShape,
+                            ) {
+                                Text(
+                                    text = "成员 ${info.memberCount}/${info.maxMembers}",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                            Text(
+                                text = SharedPresentationFormatter.formatExpiryDetail(info.expiresAt),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+
+                        Button(
+                            enabled = !isJoining,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                scope.launch {
+                                    isJoining = true
+                                    errorMessage = null
+                                    try {
+                                        val res = repository.joinInvite(
+                                            token = token,
+                                            expectedUid = boundUid,
+                                            expectedSessionId = boundSessionId,
+                                        )
+                                        onJoined(res.list.id)
+                                    } catch (e: Exception) {
+                                        errorMessage = e.message ?: "加入失败"
+                                    } finally {
+                                        isJoining = false
+                                    }
+                                }
+                            },
+                        ) {
+                            Text(if (isJoining) "加入中…" else if (info.alreadyMember) "进入共享清单" else "确认加入共享清单")
                         }
                     }
                 }
+            }
 
-                errorMessage?.let { msg ->
-                    Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                }
+            errorMessage?.let { msg ->
+                Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
-        },
-        confirmButton = {
-            val token = extractedToken
-            val info = preview
-            if (previewMatchesCurrent && info != null && token != null) {
-                val boundUid = previewForUid
-                val boundSessionId = previewForSessionId
-                Button(
-                    enabled = !isJoining,
-                    onClick = {
-                        scope.launch {
-                            isJoining = true
-                            errorMessage = null
-                            try {
-                                val res = repository.joinInvite(
-                                    token = token,
-                                    expectedUid = boundUid,
-                                    expectedSessionId = boundSessionId,
-                                )
-                                onJoined(res.list.id)
-                            } catch (e: Exception) {
-                                errorMessage = e.message ?: "加入失败"
-                            } finally {
-                                isJoining = false
-                            }
-                        }
-                    },
-                ) {
-                    Text(if (isJoining) "加入中…" else if (info.alreadyMember) "进入清单" else "确认加入")
-                }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !isJoining) { Text("关闭") }
-        },
-    )
+        }
+    }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SharedHelpDialog(
     isAuthenticated: Boolean,
@@ -884,82 +1583,144 @@ fun SharedHelpDialog(
     onOpenCreate: () -> Unit,
     onOpenJoin: () -> Unit,
 ) {
-    AlertDialog(
+    val helpSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
         onDismissRequest = onDismiss,
-        title = { Text("共享项目清单使用指南") },
-        text = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 460.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+        sheetState = helpSheetState,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "不用学 GitHub Issue，发一个链接就能和朋友、同事或客户共同记录和推进项目待办。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-
-                Surface(
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = MaterialTheme.shapes.small,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text("三步开始协作", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
-                        Text("1. 创建或复制清单：在总览页「共享项目清单」新建空白清单，或从个人清单带降级预览复制基础待办。", style = MaterialTheme.typography.bodySmall)
-                        Text("2. 生成并分享邀请链接：进入清单点击右上角管理按钮，生成 /join#token=... 链接并复制或通过系统分享发出。", style = MaterialTheme.typography.bodySmall)
-                        Text("3. 伙伴加入一起推进：协作者点击「通过链接加入」粘贴链接或口令，核验后即可互相指派与勾选完成。", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("权限分工", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "拥有者与协作者均可增改待办、指派成员与完成任务；删除待办仅限清单拥有者或该待办创建者；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。",
-                        style = MaterialTheme.typography.bodySmall,
+                        text = "共享项目清单使用指南",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        text = "不用学 GitHub Issue，发个链接就能一起推进待办",
+                        style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
-
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("隐私与数据隔离", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
-                    Text(
-                        text = "共享待办仅包含标题、状态、重要度、纯文本备注、截止日期、子步骤与 HTTP(S) 链接；不读取个人「我的一天」、重复规则、本地闹钟提醒、小组件、COS 附件或 JSON 备份。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                TextButton(onClick = onDismiss) {
+                    Text("关闭")
                 }
             }
-        },
-        confirmButton = {
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("三步开始协作", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                    HelpStepRow("1", "创建或复制清单", "在总览页「共享项目清单」新建空白清单，或从个人清单带降级预览复制基础待办。")
+                    HelpStepRow("2", "生成并分享邀请链接", "进入清单点击右上角分享图标，生成 /join#token=... 链接并复制或通过系统分享发出。")
+                    HelpStepRow("3", "伙伴加入一起推进", "协作者点击「通过链接加入」粘贴链接或口令，核验后即可互相指派与勾选完成。")
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("权限分工", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "拥有者与协作者均可增改待办、指派成员与完成任务；删除待办仅限清单拥有者或该待办创建者；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("隐私与数据隔离", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = "共享待办仅包含标题、状态、重要度、纯文本备注、截止日期、子步骤与 HTTP(S) 链接；不读取个人「我的一天」、重复规则、本地闹钟提醒、小组件、COS 附件或 JSON 备份。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
             if (isAuthenticated) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        onDismiss()
-                        onOpenJoin()
-                    }) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    FilledTonalButton(
+                        onClick = {
+                            onDismiss()
+                            onOpenJoin()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
                         Text("链接加入")
                     }
-                    Button(onClick = {
-                        onDismiss()
-                        onOpenCreate()
-                    }) {
-                        Text("新建共享")
+                    Button(
+                        onClick = {
+                            onDismiss()
+                            onOpenCreate()
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("新建共享清单")
                     }
                 }
             } else {
-                Button(onClick = {
-                    onDismiss()
-                    onOpenSignIn()
-                }) {
+                Button(
+                    onClick = {
+                        onDismiss()
+                        onOpenSignIn()
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
                     Text("去登录开启")
                 }
             }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
-        },
-    )
+        }
+    }
+}
+
+@Composable
+private fun HelpStepRow(number: String, title: String, detail: String) {
+    Row(
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primary),
+        ) {
+            Text(
+                text = number,
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = MaterialTheme.colorScheme.onPrimary,
+            )
+        }
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
 }

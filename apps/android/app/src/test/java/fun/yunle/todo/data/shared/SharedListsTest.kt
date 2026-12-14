@@ -382,6 +382,58 @@ class SharedListsTest {
         assertEquals(SharedCopyProjection.MAX_LINK_DISPLAY_NAME_CODE_POINTS, firstLabel.codePointCount(0, firstLabel.length))
     }
 
+    @Test
+    fun sharedListJsonEncodesPreservedOmittedVsExplicitClearAndProjectionDropsOverLimitCategories() {
+        val preserved = SharedTaskValue(title = "保留标签", status = "notStarted", categories = null)
+        val preservedJson = SharedListJson.encodeTaskValue(preserved)
+        assertFalse(preservedJson.has("categories"))
+
+        val cleared = SharedTaskValue(title = "清空标签", status = "notStarted", categories = emptyList())
+        val clearedJson = SharedListJson.encodeTaskValue(cleared)
+        assertTrue(clearedJson.has("categories"))
+        assertEquals(0, clearedJson.getJSONArray("categories").length())
+
+        val tagged = SharedTaskValue(title = "带标签", status = "notStarted", categories = listOf("工作", "P0"))
+        val taggedJson = SharedListJson.encodeTaskValue(tagged)
+        assertEquals(listOf("工作", "P0"), SharedListJson.parseTaskValue(taggedJson).categories)
+
+        // Personal -> Shared projection normalizes to 10/32 and drops categories as 32 KiB fallback before skipping.
+        val manyCats = (0 until 12).map { "Tag$it" }
+        val normalTask = TodoTaskItem(
+            id = "t-cats",
+            version = 1,
+            value = TodoTaskValue(
+                title = "超多标签任务",
+                status = TodoStatus.NOT_STARTED,
+                categories = manyCats,
+                rawJson = "{}",
+            ),
+            updatedAt = "2026-12-14T00:00:00Z",
+        )
+        val bodyJustNearLimit = "x".repeat(32580)
+        val nearLimitTask = TodoTaskItem(
+            id = "t-near-limit",
+            version = 1,
+            value = TodoTaskValue(
+                title = "临界体积任务",
+                status = TodoStatus.NOT_STARTED,
+                body = TodoBody(content = bodyJustNearLimit, contentType = "text"),
+                categories = listOf("超长一点的标签名".repeat(2), "第二个标签名很长", "第三个标签名也很长", "第四个标签", "第五个标签", "第六个标签", "第七个标签", "第八个标签", "第九个标签", "第十个标签"),
+                rawJson = "{}",
+            ),
+            updatedAt = "2026-12-14T00:00:00Z",
+        )
+
+        val projected = SharedCopyProjection.projectPersonalTasks(listOf(normalTask, nearLimitTask))
+        assertEquals(2, projected.included.size)
+        assertTrue(projected.skippedTitles.isEmpty())
+        assertEquals(10, projected.included[0].value.categories?.size)
+        // Near-limit task recovers by dropping categories when categories push serialized jsonb > 32768 bytes.
+        assertEquals(2, projected.categoriesTrimmedCount)
+        assertNull(projected.included[1].value.categories)
+        assertTrue(projected.downgradeSummaryLines.any { it.contains("标签") })
+    }
+
     private class FakeHttpURLConnection(
         url: URL,
         private val code: Int,

@@ -358,4 +358,46 @@ class TodoLocalStoreTest {
         assertTrue(store.listMutations(uid).isEmpty())
         assertNull(store.getRecord(uid, "t-child"))
     }
+
+    @Test
+    fun resolveDroppedMutationSkipsWhenVersionRebasedInQueue() {
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val uid = "u-rebase-drop"
+        val valueJson = TodoJson.buildNewTaskJson("附件并发")
+        val mut = QueuedMutation(
+            uid = uid,
+            mutationId = "mut-rebase",
+            id = "task-rebase",
+            kind = TodoRecordKind.TASK,
+            version = 2,
+            valueJson = valueJson,
+            createdAt = 100L,
+        )
+        val rec = TodoRecord(
+            id = "task-rebase",
+            kind = TodoRecordKind.TASK,
+            version = 2,
+            valueJson = valueJson,
+            updatedAt = "2026-12-01T08:05:00Z",
+        )
+        store.enqueueMutationAndRecord(uid, mut, rec)
+
+        val conflictRec = TodoRecord(
+            id = "task-rebase",
+            kind = TodoRecordKind.TASK,
+            version = 1,
+            valueJson = TodoJson.buildNewTaskJson("旧版冲突"),
+            updatedAt = "2026-12-01T08:01:00Z",
+        )
+        val dropped = store.resolveDroppedMutation(
+            uid = uid,
+            mutationId = "mut-rebase",
+            upsertRecord = conflictRec,
+            cancelDependents = true,
+            expectedVersion = 1,
+        )
+        assertEquals(false, dropped)
+        assertEquals(listOf(2), store.listMutations(uid).map { it.version })
+        assertEquals(2, store.getRecord(uid, "task-rebase")?.version)
+    }
 }

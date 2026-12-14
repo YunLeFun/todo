@@ -15,10 +15,13 @@ import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
 import `fun`.yunle.todo.data.shared.HttpSharedListApiClient
 import `fun`.yunle.todo.data.shared.SharedListsRepository
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
+import `fun`.yunle.todo.data.sync.HttpTodoAttachmentApi
+import `fun`.yunle.todo.data.sync.TodoAttachmentManager
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import `fun`.yunle.todo.data.sync.TodoSyncScheduler
 import `fun`.yunle.todo.notifications.TodoReminderScheduler
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
+import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -119,11 +122,33 @@ class TodoApplication : Application() {
         sharedRepo
     }
 
+    val attachmentManager: TodoAttachmentManager by lazy {
+        val attachmentApi = HttpTodoAttachmentApi(
+            tokenProvider = { forceRefresh, expectedUid, expectedSessionId ->
+                authManager.getAccessToken(
+                    forceRefresh = forceRefresh,
+                    expectedUid = expectedUid,
+                    expectedSessionId = expectedSessionId,
+                )
+            },
+        )
+        val manager = TodoAttachmentManager(
+            api = attachmentApi,
+            cacheRootDir = File(cacheDir, "todo_attachments"),
+        )
+        val initialAuth = authManager.snapshot.value
+        if (initialAuth.status == AuthStatus.AUTHENTICATED && !initialAuth.uid.isNullOrBlank()) {
+            manager.setSession(initialAuth.uid, initialAuth.sessionId)
+        }
+        manager
+    }
+
     private val sessionCoordinator: TodoSessionCoordinator by lazy {
         TodoSessionCoordinator(
             authManager = authManager,
             repository = repository,
             sharedListsRepository = sharedListsRepository,
+            attachmentManager = attachmentManager,
             onCancelPendingSync = {
                 debouncedSyncJob?.cancel()
                 TodoSyncScheduler.cancel(this)
@@ -202,6 +227,7 @@ internal class TodoSessionCoordinator(
     private val authManager: TodoAuthManager,
     private val repository: TodoRepository,
     private val sharedListsRepository: SharedListsRepository? = null,
+    private val attachmentManager: TodoAttachmentManager? = null,
     private val onCancelPendingSync: () -> Unit = {},
 ) {
     private val sessionLock = Any()
@@ -222,6 +248,7 @@ internal class TodoSessionCoordinator(
             ) {
                 repository.setActiveSession(uid, snapshot.sessionId)
                 sharedListsRepository?.setSession(uid, snapshot.sessionId, activeSnapshot.displayName)
+                attachmentManager?.setSession(uid, snapshot.sessionId)
                 if (previousStatus == AuthStatus.GUEST) {
                     val counts = repository.localGuestMigratableCounts()
                     _pendingGuestMigrationPrompt.value = if (counts.totalCount > 0) {
@@ -274,9 +301,11 @@ internal class TodoSessionCoordinator(
             val uid = snapshot.uid
             if (snapshot.status == AuthStatus.AUTHENTICATED && !uid.isNullOrBlank()) {
                 sharedListsRepository?.setSession(uid, snapshot.sessionId, snapshot.displayName)
+                attachmentManager?.setSession(uid, snapshot.sessionId)
                 Triple(uid, snapshot.sessionId, snapshot.displayName)
             } else {
                 sharedListsRepository?.reset()
+                attachmentManager?.reset()
                 null
             }
         }
@@ -289,6 +318,7 @@ internal class TodoSessionCoordinator(
             authManager.signOut()
             repository.setActiveSession(TodoConfig.LOCAL_UID, null)
             sharedListsRepository?.reset()
+            attachmentManager?.reset()
         }
     }
 }

@@ -52,7 +52,8 @@ class TodoDatabaseHelper(
                 attempts INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT,
                 remove_group INTEGER NOT NULL DEFAULT 0,
-                depends_on_mutation_id TEXT
+                depends_on_mutation_id TEXT,
+                base_value_json TEXT
             )
             """.trimIndent(),
         )
@@ -116,9 +117,12 @@ class TodoDatabaseHelper(
         if (oldVersion < 4) {
             db.execSQL("ALTER TABLE queued_mutations ADD COLUMN depends_on_mutation_id TEXT")
         }
+        if (oldVersion < 5) {
+            db.execSQL("ALTER TABLE queued_mutations ADD COLUMN base_value_json TEXT")
+        }
     }
 
     companion object {
-        private const val DB_VERSION = 4
+        private const val DB_VERSION = 5
     }
 }

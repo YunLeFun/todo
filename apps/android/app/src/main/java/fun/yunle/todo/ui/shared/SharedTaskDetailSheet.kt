@@ -2,15 +2,23 @@ package `fun`.yunle.todo.ui.shared
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -41,11 +49,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
 import `fun`.yunle.todo.data.shared.SharedChecklistItem
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedLinkedResource
@@ -72,9 +84,12 @@ private data class SharedTaskDraftValues(
     val noteText: String,
     val checklistItems: List<SharedChecklistItem>,
     val linkedResources: List<SharedLinkedResource>,
+    val categories: List<String>,
+    val newCategoryText: String,
+    val categoriesDirty: Boolean,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SharedTaskDetailSheet(
     listId: String,
@@ -82,6 +97,7 @@ fun SharedTaskDetailSheet(
     snapshot: SharedListSnapshot,
     sharedState: SharedListsUiState,
     repository: SharedListsRepository,
+    availableCategories: List<String> = emptyList(),
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -101,10 +117,15 @@ fun SharedTaskDetailSheet(
     var noteText by remember(task.id) { mutableStateOf(initialVal?.body?.content.orEmpty()) }
     var checklistItems by remember(task.id) { mutableStateOf(initialVal?.checklistItems.orEmpty()) }
     var linkedResources by remember(task.id) { mutableStateOf(initialVal?.linkedResources.orEmpty()) }
+    var categories by remember(task.id) {
+        mutableStateOf(TodoCategoryHelper.readTaskCategories(initialVal?.categories.orEmpty()))
+    }
+    var categoriesDirty by remember(task.id) { mutableStateOf(false) }
 
     var draftBaseVersion by remember(task.id) { mutableIntStateOf(task.version) }
     var isDirty by remember(task.id) { mutableStateOf(false) }
 
+    var newCategoryText by remember(task.id) { mutableStateOf("") }
     var newChecklistTitle by remember { mutableStateOf("") }
     var newLinkUrl by remember { mutableStateOf("") }
     var newLinkLabel by remember { mutableStateOf("") }
@@ -122,6 +143,9 @@ fun SharedTaskDetailSheet(
         noteText = noteText,
         checklistItems = checklistItems,
         linkedResources = linkedResources,
+        categories = categories,
+        newCategoryText = newCategoryText,
+        categoriesDirty = categoriesDirty,
     )
 
     fun syncFromServerTask(server: SharedTaskRecord) {
@@ -138,6 +162,9 @@ fun SharedTaskDetailSheet(
         noteText = v?.body?.content.orEmpty()
         checklistItems = v?.checklistItems.orEmpty()
         linkedResources = v?.linkedResources.orEmpty()
+        categories = TodoCategoryHelper.readTaskCategories(v?.categories.orEmpty())
+        categoriesDirty = false
+        newCategoryText = ""
         draftBaseVersion = server.version
         isDirty = false
     }
@@ -169,6 +196,25 @@ fun SharedTaskDetailSheet(
         }
 
         val submittedSnapshot = currentDraft()
+        val pendingCategoryRaw = newCategoryText.trim()
+        val effectiveCategories: List<String>
+        val effectiveCategoriesDirty: Boolean
+        if (pendingCategoryRaw.isNotEmpty()) {
+            if (pendingCategoryRaw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(pendingCategoryRaw)) {
+                errorMessage = "标签包含无效字符"
+                return
+            }
+            val merged = TodoCategoryHelper.mergeNewCategory(categories, pendingCategoryRaw)
+            if (merged.error != null) {
+                errorMessage = merged.error
+                return
+            }
+            effectiveCategories = merged.next
+            effectiveCategoriesDirty = categoriesDirty || effectiveCategories != categories
+        } else {
+            effectiveCategories = categories
+            effectiveCategoriesDirty = categoriesDirty
+        }
         val cleanedNote = noteText.trim()
         val cleanedChecklist = checklistItems.mapNotNull { item ->
             val name = item.displayName.trim()
@@ -210,6 +256,11 @@ fun SharedTaskDetailSheet(
             checklistItems = cleanedChecklist.takeIf { it.isNotEmpty() },
             linkedResources = cleanedLinks.takeIf { it.isNotEmpty() },
             assigneeUid = assigneeUid.takeIf { it.isNotBlank() },
+            categories = when {
+                effectiveCategories.isNotEmpty() -> effectiveCategories
+                effectiveCategoriesDirty -> emptyList()
+                else -> null
+            },
         )
 
         if (SharedCopyProjection.exceedsPayloadLimit(value)) {
@@ -368,6 +419,131 @@ fun SharedTaskDetailSheet(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "标签 (${categories.size}/${TodoCategoryHelper.MAX_COUNT})",
+                    style = MaterialTheme.typography.titleSmall,
+                )
+                if (categories.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        categories.forEach { tag ->
+                            val key = TodoCategoryHelper.tagKey(tag)
+                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    categories = categories.filter { TodoCategoryHelper.tagKey(it) != key }
+                                    categoriesDirty = true
+                                    isDirty = true
+                                },
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor),
+                                    )
+                                },
+                                label = { Text("#$tag ×") },
+                            )
+                        }
+                    }
+                }
+                val addSharedCategory: (String, Boolean) -> Unit = { raw, fromSuggestion ->
+                    if (raw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(raw)) {
+                        errorMessage = "标签包含无效字符"
+                    } else {
+                        val merged = TodoCategoryHelper.mergeNewCategory(categories, raw)
+                        if (merged.error != null) {
+                            errorMessage = merged.error
+                        } else {
+                            if (merged.next != categories) {
+                                categories = merged.next
+                                categoriesDirty = true
+                                isDirty = true
+                            }
+                            if (!fromSuggestion) {
+                                newCategoryText = ""
+                            }
+                            errorMessage = null
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newCategoryText,
+                        onValueChange = { newCategoryText = it },
+                        enabled = categories.size < TodoCategoryHelper.MAX_COUNT,
+                        label = {
+                            Text(
+                                if (categories.size >= TodoCategoryHelper.MAX_COUNT) {
+                                    "已达 ${TodoCategoryHelper.MAX_COUNT} 个标签上限"
+                                } else {
+                                    "添加标签（如 工作 / 红色类别）"
+                                },
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (newCategoryText.isNotBlank()) addSharedCategory(newCategoryText, false)
+                            },
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (newCategoryText.isNotBlank() && categories.size < TodoCategoryHelper.MAX_COUNT) {
+                        TextButton(onClick = { addSharedCategory(newCategoryText, false) }) {
+                            Text("添加")
+                        }
+                    }
+                }
+                val existingCategoryKeys = categories.map { TodoCategoryHelper.tagKey(it) }.toSet()
+                val categorySuggestions = remember(availableCategories, categories) {
+                    val seen = HashSet<String>(existingCategoryKeys)
+                    val combined = ArrayList<String>()
+                    for (tag in availableCategories + TodoCategoryHelper.PRESETS) {
+                        val cleaned = TodoCategoryHelper.normalizeSingle(tag, TodoCategoryHelper.MAX_LENGTH)
+                        if (cleaned.isEmpty()) continue
+                        val key = TodoCategoryHelper.canonicalKey(cleaned)
+                        if (!seen.add(key)) continue
+                        combined.add(cleaned)
+                        if (combined.size >= 10) break
+                    }
+                    combined
+                }
+                if (categorySuggestions.isNotEmpty() && categories.size < TodoCategoryHelper.MAX_COUNT) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        categorySuggestions.forEach { tag ->
+                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                            FilterChip(
+                                selected = false,
+                                onClick = { addSharedCategory(tag, true) },
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor),
+                                    )
+                                },
+                                label = { Text("+ $tag") },
+                            )
+                        }
+                    }
+                }
+            }
 
             HorizontalDivider()
 

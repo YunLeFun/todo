@@ -3,16 +3,26 @@ package `fun`.yunle.todo.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -22,6 +32,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -29,6 +40,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,26 +61,37 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.OptionalPatch
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
 import `fun`.yunle.todo.data.model.TodoChecklistItem
+import `fun`.yunle.todo.data.model.TodoCloudAttachment
+import `fun`.yunle.todo.data.model.TodoCustomRecurrenceEndMode
+import `fun`.yunle.todo.data.model.TodoCustomRecurrenceUnit
 import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListItem
@@ -76,12 +99,20 @@ import `fun`.yunle.todo.data.model.TodoRecurrence
 import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
 import `fun`.yunle.todo.data.model.TodoRecurrencePreset
 import `fun`.yunle.todo.data.model.TodoTaskItem
+import `fun`.yunle.todo.data.sync.TodoAttachmentImageInspector
+import `fun`.yunle.todo.data.sync.TodoAttachmentManager
+import `fun`.yunle.todo.data.sync.TodoAttachmentUiState
 import `fun`.yunle.todo.ui.theme.ImportantAmber
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
 import java.net.URI
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.Locale
 import java.util.UUID
 
 internal data class TaskDetailDraft(
@@ -94,9 +125,11 @@ internal data class TaskDetailDraft(
     val isReminderOn: Boolean,
     val recurrence: TodoRecurrence?,
     val myDayDate: String?,
+    val categories: List<String> = emptyList(),
     val noteText: String,
     val checklistItems: List<TodoChecklistItem>,
     val newStepText: String = "",
+    val newCategoryText: String = "",
     val titleDirty: Boolean = false,
     val completedDirty: Boolean = false,
     val importantDirty: Boolean = false,
@@ -105,6 +138,7 @@ internal data class TaskDetailDraft(
     val reminderDirty: Boolean = false,
     val recurrenceDirty: Boolean = false,
     val myDayDirty: Boolean = false,
+    val categoriesDirty: Boolean = false,
     val noteDirty: Boolean = false,
     val checklistDirty: Boolean = false,
 ) {
@@ -119,6 +153,7 @@ internal data class TaskDetailDraft(
             isReminderOn = task.value.isReminderOn,
             recurrence = task.value.recurrence,
             myDayDate = task.value.myDayDate,
+            categories = TodoCategoryHelper.readTaskCategories(task.value.categories),
             noteText = TodoJson.extractPlainTextNote(task.value.body),
             checklistItems = task.value.checklistItems,
         )
@@ -134,6 +169,7 @@ internal data class TaskDetailDraft(
         isReminderOn = if (reminderDirty) isReminderOn else task.value.isReminderOn,
         recurrence = if (recurrenceDirty) recurrence else task.value.recurrence,
         myDayDate = if (myDayDirty) myDayDate else task.value.myDayDate,
+        categories = if (categoriesDirty) categories else TodoCategoryHelper.readTaskCategories(task.value.categories),
         noteText = if (noteDirty) noteText else TodoJson.extractPlainTextNote(task.value.body),
         checklistItems = if (checklistDirty) checklistItems else task.value.checklistItems,
     )
@@ -161,11 +197,12 @@ internal object TaskDetailDraftStore {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun TaskDetailSheet(
     task: TodoTaskItem,
     lists: List<TodoListItem>,
+    availableCategories: List<String> = emptyList(),
     onDismiss: () -> Unit,
     onSave: (
         title: String?,
@@ -177,21 +214,101 @@ fun TaskDetailSheet(
         isReminderOn: OptionalPatch<Boolean>,
         recurrence: OptionalPatch<TodoRecurrence?>,
         myDayDate: OptionalPatch<String?>,
+        categories: OptionalPatch<List<String>>,
         noteText: OptionalPatch<String?>,
         checklistItems: OptionalPatch<List<TodoChecklistItem>>,
     ) -> String?,
     onDelete: () -> Unit,
+    attachmentManager: TodoAttachmentManager? = null,
+    canUploadAttachments: Boolean = false,
+    onUploadAttachment: (suspend (bytes: ByteArray, filename: String) -> String?)? = null,
+    onDeleteAttachment: (suspend (attachmentId: String) -> String?)? = null,
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val draftKey = rememberSaveable(task.id) { UUID.randomUUID().toString() }
     var draft by remember(draftKey) { mutableStateOf(TaskDetailDraftStore.getOrCreate(draftKey, task)) }
     var saveError by remember(draftKey) { mutableStateOf<String?>(null) }
+    var attachmentError by remember(draftKey) { mutableStateOf<String?>(null) }
+    var isPickingAttachment by remember(draftKey) { mutableStateOf(false) }
+    var previewAttachment by remember { mutableStateOf<TodoCloudAttachment?>(null) }
+    var pendingDeleteAttachment by remember { mutableStateOf<TodoCloudAttachment?>(null) }
     var showDatePicker by remember { mutableStateOf(false) }
     var showReminderDatePicker by remember { mutableStateOf(false) }
     var pendingReminderDateKey by remember { mutableStateOf<String?>(null) }
     var showReminderTimePicker by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showCustomRecurrenceEditor by remember { mutableStateOf(false) }
+    var customRecurrenceUnit by remember { mutableStateOf(TodoCustomRecurrenceUnit.WEEKLY) }
+    var customRecurrenceInterval by remember { mutableStateOf(1) }
+    var customRecurrenceDays by remember { mutableStateOf(setOf("monday")) }
+    var customRecurrenceEndMode by remember { mutableStateOf(TodoCustomRecurrenceEndMode.NO_END) }
+    var customRecurrenceEndDateKey by remember { mutableStateOf(LocalDate.now().plusDays(30).toString()) }
+    var customRecurrenceCount by remember { mutableStateOf(5) }
+    var showCustomEndDatePicker by remember { mutableStateOf(false) }
+
+    val attachmentUiState by (attachmentManager?.uiState?.collectAsState()
+        ?: remember { mutableStateOf(TodoAttachmentUiState()) })
+    val normalizedTaskId = remember(task.id) { task.id.lowercase(Locale.US) }
+    val isUploadingAttachment = isPickingAttachment || normalizedTaskId in attachmentUiState.uploadingTaskIds
+    val attachments = task.value.attachments
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val uploadHandler = onUploadAttachment ?: return@rememberLauncherForActivityResult
+        attachmentManager?.clearError()
+        attachmentError = null
+        coroutineScope.launch {
+            isPickingAttachment = true
+            try {
+                val payload = withContext(Dispatchers.IO) {
+                    val resolver = context.contentResolver
+                    val displayName = resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) cursor.getString(idx) else null
+                        } else {
+                            null
+                        }
+                    }?.trim()?.takeIf { it.isNotEmpty() } ?: "image.jpg"
+                    val declaredSize = resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            val idx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                            if (idx >= 0 && !cursor.isNull(idx)) cursor.getLong(idx) else null
+                        } else {
+                            null
+                        }
+                    }
+                    if (declaredSize != null && declaredSize > TodoAttachmentImageInspector.MAX_UPLOAD_BYTES) {
+                        return@withContext Pair<ByteArray?, String>(null, "图片大小不能超过 10 MiB")
+                    }
+                    val bytes = resolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: return@withContext Pair<ByteArray?, String>(null, "无法读取所选图片")
+                    Pair(bytes, displayName)
+                }
+                val bytes = payload.first
+                if (bytes == null) {
+                    attachmentError = payload.second
+                    return@launch
+                }
+                if (bytes.isEmpty() || bytes.size.toLong() > TodoAttachmentImageInspector.MAX_UPLOAD_BYTES) {
+                    attachmentError = "图片大小需在 1 B ~ 10 MiB 之间"
+                    return@launch
+                }
+                val err = uploadHandler(bytes, payload.second)
+                if (!err.isNullOrBlank()) {
+                    attachmentError = err
+                }
+            } catch (e: Exception) {
+                attachmentError = e.message ?: "上传图片失败"
+            } finally {
+                isPickingAttachment = false
+            }
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -235,6 +352,8 @@ fun TaskDetailSheet(
     val isReminderOn = draft.isReminderOn
     val recurrence = draft.recurrence
     val myDayDate = draft.myDayDate
+    val categories = draft.categories
+    val newCategoryText = draft.newCategoryText
     val noteText = draft.noteText
     val checklistItems = draft.checklistItems
     val newStepText = draft.newStepText
@@ -772,6 +891,7 @@ fun TaskDetailSheet(
                         FilterChip(
                             selected = isSelected,
                             onClick = {
+                                showCustomRecurrenceEditor = false
                                 val nextRecurrence = TodoRecurrenceEngine.buildRecurrence(
                                     preset = preset,
                                     baseDateKey = selectedDueDate,
@@ -791,6 +911,221 @@ fun TaskDetailSheet(
                             },
                             label = { Text(preset.label) },
                         )
+                    }
+                    FilterChip(
+                        selected = showCustomRecurrenceEditor || isCustomRule,
+                        onClick = {
+                            if (showCustomRecurrenceEditor) {
+                                showCustomRecurrenceEditor = false
+                            } else {
+                                val pType = recurrence?.pattern?.type?.lowercase().orEmpty()
+                                customRecurrenceUnit = when (pType) {
+                                    "daily" -> TodoCustomRecurrenceUnit.DAILY
+                                    "absolutemonthly", "relativemonthly" -> TodoCustomRecurrenceUnit.MONTHLY
+                                    "absoluteyearly", "relativeyearly" -> TodoCustomRecurrenceUnit.YEARLY
+                                    else -> TodoCustomRecurrenceUnit.WEEKLY
+                                }
+                                customRecurrenceInterval = (recurrence?.pattern?.interval ?: 1).coerceIn(1, 99)
+                                val existingDays = recurrence?.pattern?.daysOfWeek
+                                    ?.map { it.trim().lowercase() }
+                                    ?.filter { it.isNotEmpty() }
+                                    ?.toSet()
+                                    .orEmpty()
+                                customRecurrenceDays = existingDays.ifEmpty {
+                                    val anchorDate = selectedDueDate?.let { runCatching { LocalDate.parse(it) }.getOrNull() }
+                                        ?: LocalDate.now()
+                                    val dayName = when (anchorDate.dayOfWeek) {
+                                        java.time.DayOfWeek.SUNDAY -> "sunday"
+                                        java.time.DayOfWeek.MONDAY -> "monday"
+                                        java.time.DayOfWeek.TUESDAY -> "tuesday"
+                                        java.time.DayOfWeek.WEDNESDAY -> "wednesday"
+                                        java.time.DayOfWeek.THURSDAY -> "thursday"
+                                        java.time.DayOfWeek.FRIDAY -> "friday"
+                                        java.time.DayOfWeek.SATURDAY -> "saturday"
+                                    }
+                                    setOf(dayName)
+                                }
+                                val rType = recurrence?.range?.type?.lowercase().orEmpty()
+                                when {
+                                    rType == "enddate" && !recurrence?.range?.endDate.isNullOrBlank() -> {
+                                        customRecurrenceEndMode = TodoCustomRecurrenceEndMode.END_DATE
+                                        customRecurrenceEndDateKey = recurrence?.range?.endDate.orEmpty()
+                                    }
+                                    rType == "numbered" && recurrence?.range?.numberOfOccurrences != null -> {
+                                        customRecurrenceEndMode = TodoCustomRecurrenceEndMode.NUMBERED
+                                        customRecurrenceCount = (recurrence?.range?.numberOfOccurrences ?: 5).coerceIn(1, 999)
+                                    }
+                                    else -> {
+                                        customRecurrenceEndMode = TodoCustomRecurrenceEndMode.NO_END
+                                        customRecurrenceEndDateKey = LocalDate.now().plusDays(30).toString()
+                                        customRecurrenceCount = 5
+                                    }
+                                }
+                                showCustomRecurrenceEditor = true
+                            }
+                        },
+                        label = { Text(if (showCustomRecurrenceEditor) "收起自定义" else "自定义…") },
+                    )
+                }
+
+                if (showCustomRecurrenceEditor) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = "每 $customRecurrenceInterval ${customRecurrenceUnit.label}",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    TextButton(
+                                        enabled = customRecurrenceInterval > 1,
+                                        onClick = { customRecurrenceInterval = (customRecurrenceInterval - 1).coerceAtLeast(1) },
+                                    ) { Text("-1") }
+                                    TextButton(
+                                        enabled = customRecurrenceInterval < 99,
+                                        onClick = { customRecurrenceInterval = (customRecurrenceInterval + 1).coerceAtMost(99) },
+                                    ) { Text("+1") }
+                                }
+                            }
+
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TodoCustomRecurrenceUnit.entries.forEach { unitOpt ->
+                                    FilterChip(
+                                        selected = customRecurrenceUnit == unitOpt,
+                                        onClick = { customRecurrenceUnit = unitOpt },
+                                        label = { Text(unitOpt.label) },
+                                    )
+                                }
+                            }
+
+                            if (customRecurrenceUnit == TodoCustomRecurrenceUnit.WEEKLY) {
+                                val weekdays = listOf(
+                                    "monday" to "一",
+                                    "tuesday" to "二",
+                                    "wednesday" to "三",
+                                    "thursday" to "四",
+                                    "friday" to "五",
+                                    "saturday" to "六",
+                                    "sunday" to "日",
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    weekdays.forEach { (key, label) ->
+                                        val checked = key in customRecurrenceDays
+                                        FilterChip(
+                                            selected = checked,
+                                            onClick = {
+                                                customRecurrenceDays = if (checked) {
+                                                    if (customRecurrenceDays.size > 1) customRecurrenceDays - key else customRecurrenceDays
+                                                } else {
+                                                    customRecurrenceDays + key
+                                                }
+                                            },
+                                            label = { Text(label) },
+                                        )
+                                    }
+                                }
+                            }
+
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                TodoCustomRecurrenceEndMode.entries.forEach { modeOpt ->
+                                    FilterChip(
+                                        selected = customRecurrenceEndMode == modeOpt,
+                                        onClick = { customRecurrenceEndMode = modeOpt },
+                                        label = { Text(modeOpt.label) },
+                                    )
+                                }
+                            }
+
+                            if (customRecurrenceEndMode == TodoCustomRecurrenceEndMode.END_DATE) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "结束日期：$customRecurrenceEndDateKey",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    TextButton(onClick = { showCustomEndDatePicker = true }) {
+                                        Text("选择日期")
+                                    }
+                                }
+                            } else if (customRecurrenceEndMode == TodoCustomRecurrenceEndMode.NUMBERED) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "共 $customRecurrenceCount 次",
+                                        style = MaterialTheme.typography.bodySmall,
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                        TextButton(
+                                            enabled = customRecurrenceCount > 1,
+                                            onClick = { customRecurrenceCount = (customRecurrenceCount - 1).coerceAtLeast(1) },
+                                        ) { Text("-1") }
+                                        TextButton(
+                                            enabled = customRecurrenceCount < 999,
+                                            onClick = { customRecurrenceCount = (customRecurrenceCount + 1).coerceAtMost(999) },
+                                        ) { Text("+1") }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.End,
+                            ) {
+                                TextButton(onClick = { showCustomRecurrenceEditor = false }) {
+                                    Text("取消")
+                                }
+                                Button(
+                                    onClick = {
+                                        val effectiveDue = selectedDueDate ?: todayKey
+                                        val built = TodoRecurrenceEngine.buildCustomRecurrence(
+                                            unit = customRecurrenceUnit,
+                                            interval = customRecurrenceInterval,
+                                            daysOfWeek = customRecurrenceDays.toList(),
+                                            endMode = customRecurrenceEndMode,
+                                            endDateKey = customRecurrenceEndDateKey,
+                                            numberOfOccurrences = customRecurrenceCount,
+                                            baseDateKey = effectiveDue,
+                                            existing = recurrence,
+                                        )
+                                        updateDraft {
+                                            it.copy(
+                                                recurrence = built,
+                                                selectedDueDate = it.selectedDueDate ?: effectiveDue,
+                                                dueDateDirty = it.dueDateDirty || it.selectedDueDate == null,
+                                                recurrenceDirty = true,
+                                            )
+                                        }
+                                        showCustomRecurrenceEditor = false
+                                    },
+                                ) {
+                                    Text("应用规则")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -822,6 +1157,141 @@ fun TaskDetailSheet(
                 }
             }
 
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "标签 (${categories.size}/${TodoCategoryHelper.MAX_COUNT})",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                if (categories.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        categories.forEach { tag ->
+                            val key = TodoCategoryHelper.tagKey(tag)
+                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                            FilterChip(
+                                selected = true,
+                                onClick = {
+                                    val next = categories.filter { TodoCategoryHelper.tagKey(it) != key }
+                                    updateDraft { it.copy(categories = next, categoriesDirty = true) }
+                                },
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor),
+                                    )
+                                },
+                                label = { Text("#$tag ×") },
+                            )
+                        }
+                    }
+                }
+
+                val addDraftCategory: (String, Boolean) -> Unit = { raw, fromSuggestion ->
+                    if (raw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(raw)) {
+                        saveError = "标签包含无效字符"
+                    } else {
+                        val merged = TodoCategoryHelper.mergeNewCategory(categories, raw)
+                        if (merged.error != null) {
+                            saveError = merged.error
+                        } else {
+                            updateDraft {
+                                it.copy(
+                                    categories = merged.next,
+                                    newCategoryText = if (fromSuggestion) it.newCategoryText else "",
+                                    categoriesDirty = it.categoriesDirty || merged.next != categories,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        value = newCategoryText,
+                        onValueChange = { raw ->
+                            updateDraft { it.copy(newCategoryText = raw) }
+                        },
+                        enabled = categories.size < TodoCategoryHelper.MAX_COUNT,
+                        label = {
+                            Text(
+                                if (categories.size >= TodoCategoryHelper.MAX_COUNT) {
+                                    "已达 ${TodoCategoryHelper.MAX_COUNT} 个标签上限"
+                                } else {
+                                    "添加标签（如 工作 / 红色类别）"
+                                },
+                            )
+                        },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(
+                            onDone = {
+                                if (newCategoryText.isNotBlank()) addDraftCategory(newCategoryText, false)
+                            },
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (newCategoryText.isNotBlank() && categories.size < TodoCategoryHelper.MAX_COUNT) {
+                        TextButton(onClick = { addDraftCategory(newCategoryText, false) }) {
+                            Text("添加")
+                        }
+                    }
+                }
+
+                val existingCategoryKeys = categories.map { TodoCategoryHelper.tagKey(it) }.toSet()
+                val categorySuggestions = remember(availableCategories, categories) {
+                    val seen = HashSet<String>(existingCategoryKeys)
+                    val combined = ArrayList<String>()
+                    for (tag in availableCategories + TodoCategoryHelper.PRESETS) {
+                        val cleaned = TodoCategoryHelper.normalizeSingle(tag, TodoCategoryHelper.MAX_LENGTH)
+                        if (cleaned.isEmpty()) continue
+                        val key = TodoCategoryHelper.canonicalKey(cleaned)
+                        if (!seen.add(key)) continue
+                        combined.add(cleaned)
+                        if (combined.size >= 10) break
+                    }
+                    combined
+                }
+                if (categorySuggestions.isNotEmpty() && categories.size < TodoCategoryHelper.MAX_COUNT) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        categorySuggestions.forEach { tag ->
+                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                            FilterChip(
+                                selected = false,
+                                onClick = { addDraftCategory(tag, true) },
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor),
+                                    )
+                                },
+                                label = { Text("+ $tag") },
+                            )
+                        }
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = noteText,
                 onValueChange = { nextNote ->
@@ -832,6 +1302,153 @@ fun TaskDetailSheet(
                 maxLines = 6,
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            if (attachments.isNotEmpty() || (attachmentManager != null && canUploadAttachments)) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "图片附件 (${attachments.size}/10)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (onUploadAttachment != null && canUploadAttachments) {
+                            TextButton(
+                                enabled = !isUploadingAttachment && attachments.size < 10,
+                                onClick = {
+                                    imagePickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                            ) {
+                                Text(
+                                    when {
+                                        isUploadingAttachment -> "上传中..."
+                                        attachments.size >= 10 -> "已达上限"
+                                        else -> "添加图片"
+                                    },
+                                )
+                            }
+                        }
+                    }
+
+                    if (isUploadingAttachment) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+
+                    val displayedAttachmentError = attachmentError ?: attachmentUiState.lastError
+                    if (!displayedAttachmentError.isNullOrBlank()) {
+                        Text(
+                            text = displayedAttachmentError,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+
+                    if (attachments.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            attachments.forEach { attachment ->
+                                val cachedPath = attachmentUiState.cachedPathsById[attachment.id]
+                                val isLoadingThumb = attachment.id in attachmentUiState.loadingAttachmentIds
+                                val isDeletingThumb = attachment.id in attachmentUiState.deletingAttachmentIds
+                                LaunchedEffect(attachment.id, cachedPath, attachmentManager) {
+                                    if (cachedPath == null && attachmentManager != null) {
+                                        attachmentManager.loadImageFile(attachment)
+                                    }
+                                }
+                                val thumbBitmap = remember(cachedPath) {
+                                    cachedPath?.let { path -> decodeSampledImageBitmap(File(path), maxSidePx = 280) }
+                                }
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                    modifier = Modifier
+                                        .size(84.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable(enabled = !isDeletingThumb) {
+                                            previewAttachment = attachment
+                                        },
+                                ) {
+                                    Box(modifier = Modifier.fillMaxWidth()) {
+                                        if (thumbBitmap != null) {
+                                            Image(
+                                                bitmap = thumbBitmap,
+                                                contentDescription = attachment.name,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(84.dp),
+                                            )
+                                        } else {
+                                            Column(
+                                                modifier = Modifier
+                                                    .align(Alignment.Center)
+                                                    .padding(6.dp),
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                            ) {
+                                                if (isLoadingThumb) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(18.dp),
+                                                        strokeWidth = 2.dp,
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.ic_image),
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
+                                                Text(
+                                                    text = attachment.name,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                            }
+                                        }
+
+                                        if (onDeleteAttachment != null && canUploadAttachments) {
+                                            Surface(
+                                                shape = RoundedCornerShape(999.dp),
+                                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
+                                                modifier = Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(4.dp)
+                                                    .size(22.dp)
+                                                    .clip(RoundedCornerShape(999.dp))
+                                                    .clickable(enabled = !isDeletingThumb) {
+                                                        pendingDeleteAttachment = attachment
+                                                    },
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.ic_close),
+                                                        contentDescription = "删除图片附件",
+                                                        tint = MaterialTheme.colorScheme.error,
+                                                        modifier = Modifier.size(13.dp),
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             if (safeLinks.isNotEmpty()) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -977,6 +1594,31 @@ fun TaskDetailSheet(
                         } else {
                             OptionalPatch.Unchanged
                         }
+                        val serverCategories = TodoCategoryHelper.readTaskCategories(task.value.categories)
+                        val pendingCategoryRaw = newCategoryText.trim()
+                        val effectiveCategories: List<String>
+                        val categoriesDirtyOrPending: Boolean
+                        if (pendingCategoryRaw.isNotEmpty()) {
+                            if (pendingCategoryRaw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(pendingCategoryRaw)) {
+                                saveError = "标签包含无效字符"
+                                return@Button
+                            }
+                            val mergeResult = TodoCategoryHelper.mergeNewCategory(categories, pendingCategoryRaw)
+                            if (mergeResult.error != null) {
+                                saveError = mergeResult.error
+                                return@Button
+                            }
+                            effectiveCategories = mergeResult.next
+                            categoriesDirtyOrPending = draft.categoriesDirty || effectiveCategories != categories
+                        } else {
+                            effectiveCategories = categories
+                            categoriesDirtyOrPending = draft.categoriesDirty
+                        }
+                        val categoriesPatch = if (categoriesDirtyOrPending && effectiveCategories != serverCategories) {
+                            OptionalPatch.Set(effectiveCategories)
+                        } else {
+                            OptionalPatch.Unchanged
+                        }
                         val serverNote = TodoJson.extractPlainTextNote(task.value.body)
                         val notePatch = if (draft.noteDirty && noteText != serverNote) {
                             OptionalPatch.Set(noteText)
@@ -999,6 +1641,7 @@ fun TaskDetailSheet(
                             reminderOnPatch is OptionalPatch.Unchanged &&
                             recurrencePatch is OptionalPatch.Unchanged &&
                             myDayPatch is OptionalPatch.Unchanged &&
+                            categoriesPatch is OptionalPatch.Unchanged &&
                             notePatch is OptionalPatch.Unchanged &&
                             checklistPatch is OptionalPatch.Unchanged
                         ) {
@@ -1014,16 +1657,20 @@ fun TaskDetailSheet(
                                 reminderOnPatch,
                                 recurrencePatch,
                                 myDayPatch,
+                                categoriesPatch,
                                 notePatch,
                                 checklistPatch,
                             )
                             if (error != null) {
-                                if (trimmedStep.isNotEmpty()) {
+                                if (trimmedStep.isNotEmpty() || pendingCategoryRaw.isNotEmpty()) {
                                     updateDraft(clearError = false) {
                                         it.copy(
-                                            checklistItems = effectiveChecklist,
-                                            newStepText = "",
-                                            checklistDirty = true,
+                                            checklistItems = if (trimmedStep.isNotEmpty()) effectiveChecklist else it.checklistItems,
+                                            newStepText = if (trimmedStep.isNotEmpty()) "" else it.newStepText,
+                                            checklistDirty = it.checklistDirty || trimmedStep.isNotEmpty(),
+                                            categories = if (pendingCategoryRaw.isNotEmpty()) effectiveCategories else it.categories,
+                                            newCategoryText = if (pendingCategoryRaw.isNotEmpty()) "" else it.newCategoryText,
+                                            categoriesDirty = it.categoriesDirty || effectiveCategories != it.categories,
                                         )
                                     }
                                 }
@@ -1069,6 +1716,34 @@ fun TaskDetailSheet(
             },
         ) {
             DatePicker(state = datePickerState)
+        }
+    }
+
+    if (showCustomEndDatePicker) {
+        val endDatePickerState = rememberDatePickerState(
+            initialSelectedDateMillis = TodoDateUtils.dateKeyToUtcMidnightMillis(customRecurrenceEndDateKey),
+        )
+        DatePickerDialog(
+            onDismissRequest = { showCustomEndDatePicker = false },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        endDatePickerState.selectedDateMillis?.let(TodoDateUtils::epochMillisToDateKey)?.let { key ->
+                            customRecurrenceEndDateKey = key
+                        }
+                        showCustomEndDatePicker = false
+                    },
+                ) {
+                    Text("确定")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showCustomEndDatePicker = false }) {
+                    Text("取消")
+                }
+            },
+        ) {
+            DatePicker(state = endDatePickerState)
         }
     }
 
@@ -1174,4 +1849,174 @@ fun TaskDetailSheet(
             },
         )
     }
+
+    val targetDeleteAttachment = pendingDeleteAttachment
+    if (targetDeleteAttachment != null && onDeleteAttachment != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDeleteAttachment = null },
+            title = { Text("删除图片附件？") },
+            text = {
+                Text("将永久删除“${targetDeleteAttachment.name}”（${TodoAttachmentImageInspector.formatFileSize(targetDeleteAttachment.size)}）。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDeleteAttachment = null
+                        attachmentError = null
+                        coroutineScope.launch {
+                            val err = onDeleteAttachment(targetDeleteAttachment.id)
+                            if (!err.isNullOrBlank()) {
+                                attachmentError = err
+                            }
+                        }
+                    },
+                ) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteAttachment = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+
+    val currentPreview = previewAttachment
+    if (currentPreview != null) {
+        val cachedPreviewPath = attachmentUiState.cachedPathsById[currentPreview.id]
+        LaunchedEffect(currentPreview.id, cachedPreviewPath, attachmentManager) {
+            if (cachedPreviewPath == null && attachmentManager != null) {
+                attachmentManager.loadImageFile(currentPreview)
+            }
+        }
+        val previewBitmap = remember(cachedPreviewPath) {
+            cachedPreviewPath?.let { path -> decodeSampledImageBitmap(File(path), maxSidePx = 2048) }
+        }
+        Dialog(
+            onDismissRequest = { previewAttachment = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            Surface(
+                color = Color.Black.copy(alpha = 0.94f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 24.dp),
+                shape = RoundedCornerShape(16.dp),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = currentPreview.name,
+                                style = MaterialTheme.typography.titleSmall,
+                                color = Color.White,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = TodoAttachmentImageInspector.formatFileSize(currentPreview.size),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.72f),
+                            )
+                        }
+                        if (onDeleteAttachment != null && canUploadAttachments) {
+                            TextButton(
+                                onClick = {
+                                    previewAttachment = null
+                                    pendingDeleteAttachment = currentPreview
+                                },
+                            ) {
+                                Text("删除", color = MaterialTheme.colorScheme.error)
+                            }
+                        }
+                        TextButton(onClick = { previewAttachment = null }) {
+                            Text("关闭", color = Color.White)
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(420.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (previewBitmap != null) {
+                            Image(
+                                bitmap = previewBitmap,
+                                contentDescription = currentPreview.name,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        } else {
+                            CircularProgressIndicator(color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun decodeSampledImageBitmap(file: File, maxSidePx: Int): ImageBitmap? {
+    if (!file.exists()) return null
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    val srcWidth = bounds.outWidth
+    val srcHeight = bounds.outHeight
+    if (srcWidth <= 0 || srcHeight <= 0) return null
+
+    var inSampleSize = 1
+    while (srcWidth / inSampleSize > maxSidePx || srcHeight / inSampleSize > maxSidePx) {
+        inSampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply { this.inSampleSize = inSampleSize }
+    val rawBitmap = BitmapFactory.decodeFile(file.absolutePath, decodeOpts) ?: return null
+
+    val orientation = runCatching {
+        ExifInterface(file.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
+    }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.postRotate(90f)
+            matrix.preScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.postRotate(270f)
+            matrix.preScale(-1f, 1f)
+        }
+    }
+    val oriented = if (!matrix.isIdentity) {
+        android.graphics.Bitmap.createBitmap(
+            rawBitmap,
+            0,
+            0,
+            rawBitmap.width,
+            rawBitmap.height,
+            matrix,
+            true,
+        ).also {
+            if (it !== rawBitmap) rawBitmap.recycle()
+        }
+    } else {
+        rawBitmap
+    }
+    return oriented.asImageBitmap()
 }

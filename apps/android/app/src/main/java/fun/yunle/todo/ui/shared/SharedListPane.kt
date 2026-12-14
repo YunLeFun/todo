@@ -1,10 +1,15 @@
 package `fun`.yunle.todo.ui.shared
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,17 +18,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -45,6 +55,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
@@ -54,6 +66,9 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
+import `fun`.yunle.todo.data.DueTone
+import `fun`.yunle.todo.data.TodoDateUtils
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedListMember
 import `fun`.yunle.todo.data.shared.SharedListRole
@@ -68,13 +83,14 @@ import java.util.UUID
 private data class PendingSharedQuickAdd(
     val listId: String,
     val title: String,
+    val categories: List<String> = emptyList(),
     val taskId: String,
     val mutationId: String,
     val uid: String,
     val sessionId: String?,
 )
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SharedListPane(
     listId: String,
@@ -98,11 +114,13 @@ fun SharedListPane(
     var isSubmittingQuickAdd by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
     var pendingQuickAdd by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<PendingSharedQuickAdd?>(null) }
     var showCompleted by remember(listId) { mutableStateOf(true) }
+    var selectedCategory by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<String?>(null) }
     var editingTaskId by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<String?>(null) }
     var showManageDialog by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
 
     LaunchedEffect(listId) {
         pendingQuickAdd = null
+        selectedCategory = null
         repository.refreshSnapshot(listId)
     }
 
@@ -118,11 +136,26 @@ fun SharedListPane(
     val allTasks = remember(snapshot?.tasks) {
         snapshot?.tasks.orEmpty().filter { it.deletedAt == null && it.value != null }
     }
-    val activeTasks = remember(allTasks) {
-        allTasks.filter { it.value?.isCompleted == false }
+    val currentListCategories = remember(allTasks) {
+        TodoCategoryHelper.categoryCountsFromLists(allTasks.map { it.value?.categories.orEmpty() })
     }
-    val completedTasks = remember(allTasks) {
-        allTasks.filter { it.value?.isCompleted == true }
+    val selectedCategoryKey = selectedCategory?.let { TodoCategoryHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
+    val filteredTasks = remember(allTasks, selectedCategoryKey) {
+        if (selectedCategoryKey == null) {
+            allTasks
+        } else {
+            allTasks.filter { task ->
+                TodoCategoryHelper.readTaskCategories(task.value?.categories.orEmpty()).any {
+                    TodoCategoryHelper.tagKey(it) == selectedCategoryKey
+                }
+            }
+        }
+    }
+    val activeTasks = remember(filteredTasks) {
+        filteredTasks.filter { it.value?.isCompleted == false }
+    }
+    val completedTasks = remember(filteredTasks) {
+        filteredTasks.filter { it.value?.isCompleted == true }
     }
 
     fun submitQuickAdd() {
@@ -138,6 +171,9 @@ fun SharedListPane(
         } ?: PendingSharedQuickAdd(
             listId = listId,
             title = trimmed,
+            categories = selectedCategory?.let {
+                TodoCategoryHelper.normalize(listOf(it), TodoCategoryHelper.MAX_COUNT, TodoCategoryHelper.MAX_LENGTH)
+            }.orEmpty(),
             taskId = UUID.randomUUID().toString().lowercase(),
             mutationId = UUID.randomUUID().toString().lowercase(),
             uid = uid,
@@ -148,6 +184,7 @@ fun SharedListPane(
             title = trimmed.take(500),
             status = "notStarted",
             importance = "normal",
+            categories = candidate.categories.takeIf { it.isNotEmpty() },
         )
         if (SharedCopyProjection.exceedsPayloadLimit(value)) {
             scope.launch { snackbarHostState.showSnackbar("待办内容超过 32 KB 上限") }
@@ -218,7 +255,7 @@ fun SharedListPane(
                         }
                     }
                     IconButton(onClick = { showManageDialog = true }) {
-                        Icon(painterResource(R.drawable.ic_tune), contentDescription = "成员与共享")
+                        Icon(painterResource(R.drawable.ic_share), contentDescription = "成员与共享")
                     }
                 },
             )
@@ -232,31 +269,56 @@ fun SharedListPane(
                         .navigationBarsPadding()
                         .imePadding(),
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        OutlinedTextField(
-                            value = quickAddTitle,
-                            onValueChange = { quickAddTitle = it },
-                            placeholder = { Text("添加共享待办…") },
-                            singleLine = true,
-                            enabled = !isSubmittingQuickAdd,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                            keyboardActions = KeyboardActions(onDone = { submitQuickAdd() }),
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(
-                            onClick = { submitQuickAdd() },
-                            enabled = quickAddTitle.trim().isNotEmpty() && !isSubmittingQuickAdd,
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (selectedCategory != null) {
+                            val dotColor = Color(TodoCategoryHelper.accentColorHex(selectedCategory!!))
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp)
+                                    .padding(top = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                                Text(
+                                    text = "新建待办将自动附带 #$selectedCategory",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (isSubmittingQuickAdd) {
-                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(painterResource(R.drawable.ic_add), contentDescription = "添加")
+                            OutlinedTextField(
+                                value = quickAddTitle,
+                                onValueChange = { quickAddTitle = it },
+                                placeholder = { Text("添加共享待办…") },
+                                singleLine = true,
+                                enabled = !isSubmittingQuickAdd,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                keyboardActions = KeyboardActions(onDone = { submitQuickAdd() }),
+                                modifier = Modifier.weight(1f),
+                            )
+                            IconButton(
+                                onClick = { submitQuickAdd() },
+                                enabled = quickAddTitle.trim().isNotEmpty() && !isSubmittingQuickAdd,
+                            ) {
+                                if (isSubmittingQuickAdd) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(painterResource(R.drawable.ic_add), contentDescription = "添加")
+                                }
                             }
                         }
                     }
@@ -343,24 +405,114 @@ fun SharedListPane(
                     }
 
                     item(key = "shared_notice_card") {
+                        val activeMembers = snapshot.members.filter { it.active }
+                        val visibleMembers = activeMembers.take(4)
+                        val extraCount = (activeMembers.size - visibleMembers.size).coerceAtLeast(0)
+                        val ringColor = MaterialTheme.colorScheme.surfaceVariant
+
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
                             ) {
-                                Text(
-                                    text = "共享待办仅保存基础协作字段，不同步至本地提醒与备份",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.weight(1f),
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    visibleMembers.forEachIndexed { idx, member ->
+                                        val memberLabel = member.displayName?.takeIf { it.isNotBlank() } ?: member.uid.take(8)
+                                        AndroidMemberAvatar(
+                                            displayName = memberLabel,
+                                            uid = member.uid,
+                                            size = 28.dp,
+                                            borderColor = ringColor,
+                                            modifier = if (idx > 0) Modifier.offset(x = (-8 * idx).dp) else Modifier,
+                                        )
+                                    }
+                                    if (extraCount > 0) {
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .offset(x = (-8 * visibleMembers.size).dp)
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .border(1.5.dp, ringColor, CircleShape),
+                                        ) {
+                                            Text(
+                                                text = "+$extraCount",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (snapshot.list.role == SharedListRole.OWNER) "拥有者 · ${activeMembers.size} 位成员" else "协作者 · ${activeMembers.size} 位成员",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                    Text(
+                                        text = if (activeMembers.size == 1) "分享链接邀请伙伴一起推进待办" else "成员共享待办进展与完成状态",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                FilledTonalButton(
+                                    onClick = { showManageDialog = true },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Text("管理与分享", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+
+                    if (currentListCategories.isNotEmpty() || selectedCategoryKey != null) {
+                        item(key = "shared_category_filter") {
+                            val chipsToRender = remember(currentListCategories, selectedCategory, selectedCategoryKey) {
+                                if (
+                                    selectedCategory != null &&
+                                    selectedCategoryKey != null &&
+                                    currentListCategories.none { TodoCategoryHelper.tagKey(it.first) == selectedCategoryKey }
+                                ) {
+                                    listOf(selectedCategory!! to 0) + currentListCategories
+                                } else {
+                                    currentListCategories
+                                }
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                FilterChip(
+                                    selected = selectedCategoryKey == null,
+                                    onClick = { selectedCategory = null },
+                                    label = { Text("全部") },
                                 )
-                                TextButton(onClick = { showManageDialog = true }) {
-                                    Text("邀请成员")
+                                chipsToRender.forEach { (tag, count) ->
+                                    val isSelected = selectedCategoryKey != null && TodoCategoryHelper.tagKey(tag) == selectedCategoryKey
+                                    val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = { selectedCategory = if (isSelected) null else tag },
+                                        leadingIcon = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(dotColor),
+                                            )
+                                        },
+                                        label = { Text("#$tag $count") },
+                                    )
                                 }
                             }
                         }
@@ -375,26 +527,47 @@ fun SharedListPane(
                                     .fillMaxWidth()
                                     .padding(vertical = 12.dp),
                             ) {
-                                Column(
-                                    modifier = Modifier.padding(18.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    Text(
-                                        text = "共享清单已就绪",
-                                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    )
-                                    Text(
-                                        text = "① 在下方输入第一条项目待办 · ② 点击上方「邀请成员」复制链接发给伙伴 · ③ 对方加入即可共同勾选完成。",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedButton(onClick = { showManageDialog = true }) {
-                                            Text("生成邀请链接")
+                                if (selectedCategory != null) {
+                                    Column(
+                                        modifier = Modifier.padding(18.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "标签「#$selectedCategory」下暂无待办",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                        Text(
+                                            text = "清除标签筛选，或在下方直接新建带该标签的共享待办",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        OutlinedButton(onClick = { selectedCategory = null }) {
+                                            Text("清除标签筛选")
                                         }
-                                        TextButton(onClick = onOpenSharedHelp) {
-                                            Text("查看指南")
+                                    }
+                                } else {
+                                    Column(
+                                        modifier = Modifier.padding(18.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            text = "共享清单已就绪",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                        Text(
+                                            text = "① 在下方输入第一条项目待办 · ② 点击上方「邀请成员」复制链接发给伙伴 · ③ 对方加入即可共同勾选完成。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            OutlinedButton(onClick = { showManageDialog = true }) {
+                                                Text("生成邀请链接")
+                                            }
+                                            TextButton(onClick = onOpenSharedHelp) {
+                                                Text("查看指南")
+                                            }
                                         }
                                     }
                                 }
@@ -438,6 +611,11 @@ fun SharedListPane(
                                             snackbarHostState.showSnackbar(e.message ?: "更新失败")
                                         }
                                     }
+                                },
+                                onClickCategory = { tag ->
+                                    val same = selectedCategory != null &&
+                                        TodoCategoryHelper.tagKey(selectedCategory!!) == TodoCategoryHelper.tagKey(tag)
+                                    selectedCategory = if (same) null else tag
                                 },
                                 onClick = { editingTaskId = task.id },
                             )
@@ -506,6 +684,11 @@ fun SharedListPane(
                                                 }
                                             }
                                         },
+                                        onClickCategory = { tag ->
+                                            val same = selectedCategory != null &&
+                                                TodoCategoryHelper.tagKey(selectedCategory!!) == TodoCategoryHelper.tagKey(tag)
+                                            selectedCategory = if (same) null else tag
+                                        },
                                         onClick = { editingTaskId = task.id },
                                     )
                                 }
@@ -527,6 +710,7 @@ fun SharedListPane(
             snapshot = snapshot,
             sharedState = sharedState,
             repository = repository,
+            availableCategories = currentListCategories.map { it.first },
             onDismiss = { editingTaskId = null },
         )
     }
@@ -542,6 +726,7 @@ fun SharedListPane(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SharedTaskCard(
     task: SharedTaskRecord,
@@ -549,15 +734,21 @@ private fun SharedTaskCard(
     onToggleComplete: () -> Unit,
     onToggleImportant: () -> Unit,
     onClick: () -> Unit,
+    onClickCategory: ((String) -> Unit)? = null,
 ) {
     val value = task.value ?: return
     val completed = value.isCompleted
     val important = value.isImportant
     val checklistTotal = value.checklistItems?.size ?: 0
     val checklistDone = value.checklistItems?.count { it.isChecked } ?: 0
-    val assigneeName = value.assigneeUid?.let { uid ->
+    val taskCategories = remember(task.id, task.version) {
+        TodoCategoryHelper.readTaskCategories(value.categories.orEmpty())
+    }
+    val assigneeUid = value.assigneeUid
+    val assigneeName = assigneeUid?.let { uid ->
         membersByUid[uid]?.displayName?.takeIf { it.isNotBlank() } ?: uid.take(8)
     }
+    val dueDisplay = TodoDateUtils.formatDueDisplay(value.dueDateKey)
     val actorUid = if (completed) (task.completedByUid ?: task.updatedByUid) else task.updatedByUid
     val actorName = membersByUid[actorUid]?.displayName?.takeIf { it.isNotBlank() } ?: actorUid.take(8)
 
@@ -602,29 +793,50 @@ private fun SharedTaskCard(
                     overflow = TextOverflow.Ellipsis,
                 )
 
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
-                    if (assigneeName != null) {
-                        Text(
-                            text = "指派: $assigneeName",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                    if (assigneeUid != null && assigneeName != null) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
+                            shape = CircleShape,
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(start = 2.dp, end = 7.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                AndroidMemberAvatar(
+                                    displayName = assigneeName,
+                                    uid = assigneeUid,
+                                    size = 16.dp,
+                                )
+                                Text(
+                                    text = assigneeName,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
                     }
-                    value.dueDateKey?.let { due ->
+                    dueDisplay?.let { due ->
+                        val dueColor = when (due.tone) {
+                            DueTone.OVERDUE -> MaterialTheme.colorScheme.error
+                            DueTone.TODAY -> MaterialTheme.colorScheme.primary
+                            DueTone.TOMORROW, DueTone.UPCOMING -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_calendar),
                                 contentDescription = null,
                                 modifier = Modifier.size(12.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                tint = dueColor,
                             )
                             Text(
-                                text = due,
+                                text = due.label,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = dueColor,
                             )
                         }
                     }
@@ -649,6 +861,47 @@ private fun SharedTaskCard(
                             contentDescription = "有备注",
                             modifier = Modifier.size(12.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    taskCategories.take(3).forEach { tag ->
+                        val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
+                            modifier = if (onClickCategory != null) {
+                                Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { onClickCategory(tag) }
+                            } else {
+                                Modifier
+                            },
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                                Text(
+                                    text = "#$tag",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                    if (taskCategories.size > 3) {
+                        Text(
+                            text = "+${taskCategories.size - 3}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Text(

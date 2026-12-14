@@ -2,7 +2,9 @@ package `fun`.yunle.todo.data.model
 
 import `fun`.yunle.todo.data.TodoDateUtils
 import java.net.URI
+import java.text.Normalizer
 import java.time.LocalDate
+import java.util.Locale
 
 enum class TodoStatus(val wireValue: String) {
     NOT_STARTED("notStarted"),
@@ -73,44 +75,106 @@ data class TodoRecurrence(
     val displayLabel: String
         get() {
             val interval = maxOf(1, pattern.interval)
-            val normalizedDays = pattern.daysOfWeek.map { it.lowercase() }.toSet()
-            return when (pattern.type.lowercase()) {
+            val rawDays = pattern.daysOfWeek.map { it.lowercase() }
+            val normalizedDays = rawDays.toSet()
+            val orderedShort = ORDERED_WEEKDAYS
+                .filter { normalizedDays.contains(it.first) }
+                .joinToString("、") { it.second }
+
+            val base = when (pattern.type.lowercase()) {
                 "daily" -> if (interval == 1) "每天" else "每 $interval 天"
                 "weekly" -> {
                     if (interval == 1 && normalizedDays == WEEKDAYS_SET) {
                         "工作日"
+                    } else if (orderedShort.isNotEmpty() && (normalizedDays.size > 1 || interval > 1)) {
+                        if (interval == 1) "每周$orderedShort" else "每 $interval 周的周$orderedShort"
                     } else if (interval == 1) {
                         "每周"
                     } else {
                         "每 $interval 周"
                     }
                 }
-                "absolutemonthly", "relativemonthly" -> if (interval == 1) "每月" else "每 $interval 个月"
-                "absoluteyearly", "relativeyearly" -> if (interval == 1) "每年" else "每 $interval 年"
+                "absolutemonthly" -> if (interval == 1) "每月" else "每 $interval 个月"
+                "relativemonthly" -> {
+                    val prefix = if (interval == 1) "每月" else "每 $interval 个月"
+                    val firstShort = rawDays.firstOrNull()?.let { WEEKDAY_SHORT_MAP[it] }
+                    if (firstShort != null) {
+                        "$prefix${formatRelativeIndex(pattern.index)}周$firstShort"
+                    } else {
+                        prefix
+                    }
+                }
+                "absoluteyearly" -> if (interval == 1) "每年" else "每 $interval 年"
+                "relativeyearly" -> {
+                    val prefix = if (interval == 1) "每年" else "每 $interval 年"
+                    val monthPart = pattern.month?.takeIf { it in 1..12 }?.let { " $it 月" } ?: ""
+                    val firstShort = rawDays.firstOrNull()?.let { WEEKDAY_SHORT_MAP[it] }
+                    if (firstShort != null) {
+                        "$prefix$monthPart${formatRelativeIndex(pattern.index)}周$firstShort"
+                    } else {
+                        prefix
+                    }
+                }
                 else -> "重复"
+            }
+
+            return when (range?.type?.lowercase()) {
+                "enddate" -> {
+                    val end = range?.endDate?.takeIf { it.isNotBlank() }
+                    if (end != null) "$base · 至 $end" else base
+                }
+                "numbered" -> {
+                    val count = range?.numberOfOccurrences
+                    if (count != null) "$base · 共 $count 次" else base
+                }
+                else -> base
             }
         }
 
     val preset: TodoRecurrencePreset
         get() {
+            if (range != null && !range.type.equals("noEnd", ignoreCase = true)) {
+                return TodoRecurrencePreset.NONE
+            }
             val interval = maxOf(1, pattern.interval)
             if (interval != 1) return TodoRecurrencePreset.NONE
             val normalizedDays = pattern.daysOfWeek.map { it.lowercase() }.toSet()
             return when (pattern.type.lowercase()) {
                 "daily" -> TodoRecurrencePreset.DAILY
-                "weekly" -> if (normalizedDays == WEEKDAYS_SET) {
-                    TodoRecurrencePreset.WEEKDAYS
-                } else {
-                    TodoRecurrencePreset.WEEKLY
+                "weekly" -> when {
+                    normalizedDays == WEEKDAYS_SET -> TodoRecurrencePreset.WEEKDAYS
+                    normalizedDays.size <= 1 -> TodoRecurrencePreset.WEEKLY
+                    else -> TodoRecurrencePreset.NONE
                 }
-                "absolutemonthly", "relativemonthly" -> TodoRecurrencePreset.MONTHLY
-                "absoluteyearly", "relativeyearly" -> TodoRecurrencePreset.YEARLY
+                "absolutemonthly" -> TodoRecurrencePreset.MONTHLY
+                "absoluteyearly" -> TodoRecurrencePreset.YEARLY
                 else -> TodoRecurrencePreset.NONE
             }
         }
 
+    val isCustom: Boolean
+        get() = preset == TodoRecurrencePreset.NONE
+
     companion object {
         private val WEEKDAYS_SET = setOf("monday", "tuesday", "wednesday", "thursday", "friday")
+        private val ORDERED_WEEKDAYS = listOf(
+            "monday" to "一",
+            "tuesday" to "二",
+            "wednesday" to "三",
+            "thursday" to "四",
+            "friday" to "五",
+            "saturday" to "六",
+            "sunday" to "日",
+        )
+        private val WEEKDAY_SHORT_MAP = ORDERED_WEEKDAYS.toMap()
+
+        private fun formatRelativeIndex(index: String?): String = when (index?.lowercase()) {
+            "second" -> "第 2 个"
+            "third" -> "第 3 个"
+            "fourth" -> "第 4 个"
+            "last" -> "最后一个"
+            else -> "第 1 个"
+        }
     }
 }
 
@@ -160,6 +224,248 @@ data class TodoListValue(
     val rawJson: String,
 )
 
+data class TodoCloudAttachment(
+    val id: String,
+    val name: String,
+    val contentType: String,
+    val size: Long,
+    val sha256: String,
+    val width: Int? = null,
+    val height: Int? = null,
+    val createdAt: String? = null,
+)
+
+object TodoCategoryHelper {
+    const val MAX_COUNT = 10
+    const val MAX_LENGTH = 32
+    const val MAX_IMPORT_COUNT = 20
+    const val MAX_IMPORT_LENGTH = 64
+
+    val PRESETS: List<String> = listOf(
+        "红色类别",
+        "橙色类别",
+        "黄色类别",
+        "绿色类别",
+        "蓝色类别",
+        "紫色类别",
+    )
+
+    data class MergeResult(
+        val next: List<String>,
+        val error: String? = null,
+    )
+
+    private val LEADING_HASH_WHITESPACE_REGEX = Regex("^[\\s#＃]+")
+    private val CONTROL_SPACE_REGEX = Regex("[\\r\\n\\t]+")
+
+    private val PRESET_COLOR_ALIASES: Map<String, Int> = mapOf(
+        "红色类别" to 0,
+        "red category" to 0,
+        "red" to 0,
+        "红色" to 0,
+        "橙色类别" to 1,
+        "orange category" to 1,
+        "orange" to 1,
+        "橙色" to 1,
+        "黄色类别" to 2,
+        "yellow category" to 2,
+        "yellow" to 2,
+        "黄色" to 2,
+        "绿色类别" to 3,
+        "green category" to 3,
+        "green" to 3,
+        "绿色" to 3,
+        "蓝色类别" to 4,
+        "blue category" to 4,
+        "blue" to 4,
+        "蓝色" to 4,
+        "紫色类别" to 5,
+        "purple category" to 5,
+        "purple" to 5,
+        "紫色" to 5,
+    )
+
+    private val PALETTE_HEX: LongArray = longArrayOf(
+        0xFFE11D48L,
+        0xFFEA580CL,
+        0xFFCA8A04L,
+        0xFF16A34AL,
+        0xFF2563EBL,
+        0xFF7C3AEDL,
+    )
+
+    fun hasUnpairedSurrogate(str: String): Boolean {
+        var i = 0
+        while (i < str.length) {
+            val ch = str[i]
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < str.length && Character.isLowSurrogate(str[i + 1])) {
+                    i += 2
+                    continue
+                }
+                return true
+            }
+            if (Character.isLowSurrogate(ch)) return true
+            i += 1
+        }
+        return false
+    }
+
+    fun stripUnsafeCharacters(str: String): String {
+        val sb = StringBuilder(str.length)
+        var i = 0
+        while (i < str.length) {
+            val ch = str[i]
+            if (ch == '\u0000') {
+                i += 1
+                continue
+            }
+            if (Character.isHighSurrogate(ch)) {
+                if (i + 1 < str.length && Character.isLowSurrogate(str[i + 1])) {
+                    sb.append(ch).append(str[i + 1])
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            if (Character.isLowSurrogate(ch)) {
+                i += 1
+                continue
+            }
+            sb.append(ch)
+            i += 1
+        }
+        return sb.toString()
+    }
+
+    private fun truncateByCodePoints(str: String, maxCodePoints: Int): String {
+        val total = str.codePointCount(0, str.length)
+        if (total <= maxCodePoints) return str
+        val endOffset = str.offsetByCodePoints(0, maxCodePoints)
+        return str.substring(0, endOffset).trimEnd()
+    }
+
+    fun normalizeSingle(raw: String, maxCodePoints: Int? = null): String {
+        val safe = stripUnsafeCharacters(raw)
+        val nfc = Normalizer.normalize(safe, Normalizer.Form.NFC)
+        val cleaned = nfc
+            .replace(CONTROL_SPACE_REGEX, " ")
+            .replace(LEADING_HASH_WHITESPACE_REGEX, "")
+            .trim()
+        if (cleaned.isEmpty()) return ""
+        return if (maxCodePoints != null) truncateByCodePoints(cleaned, maxCodePoints) else cleaned
+    }
+
+    /**
+     * Losslessly read stored/imported categories without truncating legacy lengths.
+     */
+    fun readTaskCategories(raw: List<String>): List<String> {
+        val result = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (item in raw) {
+            val safe = stripUnsafeCharacters(item)
+            val cleaned = Normalizer.normalize(safe, Normalizer.Form.NFC)
+                .replace(CONTROL_SPACE_REGEX, " ")
+                .trim()
+            if (cleaned.isEmpty()) continue
+            val key = cleaned.lowercase(Locale.ROOT)
+            if (!seen.add(key)) continue
+            result.add(cleaned)
+        }
+        return result
+    }
+
+    fun normalize(
+        raw: List<String>,
+        maxItems: Int = MAX_COUNT,
+        maxCodePoints: Int? = MAX_LENGTH,
+    ): List<String> {
+        val result = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (item in raw) {
+            val cleaned = normalizeSingle(item, maxCodePoints = maxCodePoints)
+            if (cleaned.isEmpty()) continue
+            val key = cleaned.lowercase(Locale.ROOT)
+            if (!seen.add(key)) continue
+            result.add(cleaned)
+            if (result.size >= maxItems) break
+        }
+        return result
+    }
+
+    /**
+     * Exact lowercase key for stored/legacy tags without stripping leading '#'.
+     */
+    fun tagKey(raw: String): String {
+        val safe = stripUnsafeCharacters(raw)
+        return Normalizer.normalize(safe, Normalizer.Form.NFC)
+            .replace(CONTROL_SPACE_REGEX, " ")
+            .trim()
+            .lowercase(Locale.ROOT)
+    }
+
+    fun mergeNewCategory(existing: List<String>, rawInput: String): MergeResult {
+        val cleaned = normalizeSingle(rawInput, maxCodePoints = null)
+        if (cleaned.isEmpty()) return MergeResult(existing)
+        if (cleaned.codePointCount(0, cleaned.length) > MAX_LENGTH) {
+            return MergeResult(existing, "单个标签不能超过 $MAX_LENGTH 个字符")
+        }
+        val key = cleaned.lowercase(Locale.ROOT)
+        if (existing.any { tagKey(it) == key }) {
+            return MergeResult(existing)
+        }
+        if (existing.size >= MAX_COUNT) {
+            return MergeResult(existing, "每条待办最多添加 $MAX_COUNT 个标签")
+        }
+        return MergeResult(existing + cleaned)
+    }
+
+    fun canonicalKey(raw: String): String = normalizeSingle(raw, maxCodePoints = null).lowercase(Locale.ROOT)
+
+    fun matchesSearch(categories: List<String>, query: String): Boolean {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return false
+        val needle = Normalizer.normalize(stripUnsafeCharacters(trimmed), Normalizer.Form.NFC)
+            .replace(LEADING_HASH_WHITESPACE_REGEX, "")
+            .trim()
+            .lowercase(Locale.ROOT)
+        if (needle.isEmpty()) return false
+        return readTaskCategories(categories).any { it.lowercase(Locale.ROOT).contains(needle) }
+    }
+
+    fun categoryCountsFromLists(categoryLists: Iterable<List<String>>): List<Pair<String, Int>> {
+        val counts = LinkedHashMap<String, Pair<String, Int>>()
+        for (list in categoryLists) {
+            for (tag in readTaskCategories(list)) {
+                val key = tag.lowercase(Locale.ROOT)
+                val prev = counts[key]
+                counts[key] = if (prev == null) tag to 1 else prev.first to (prev.second + 1)
+            }
+        }
+        return counts.values.sortedWith(
+            compareByDescending<Pair<String, Int>> { it.second }
+                .thenBy { it.first.lowercase(Locale.ROOT) },
+        )
+    }
+
+    fun availableCategories(tasks: List<TodoTaskItem>): List<String> =
+        categoryCountsFromLists(tasks.map { it.value.categories }).map { it.first }
+
+    fun colorIndex(name: String): Int {
+        val key = canonicalKey(name).ifEmpty { tagKey(name) }
+        PRESET_COLOR_ALIASES[key]?.let { return it }
+        var hash = 0
+        for (i in key.indices) {
+            hash = hash * 31 + key[i].code
+        }
+        val unsigned = hash.toLong() and 0xffffffffL
+        return (unsigned % PALETTE_HEX.size).toInt()
+    }
+
+    fun accentColorHex(name: String): Long = PALETTE_HEX[colorIndex(name)]
+}
+
 data class TodoTaskValue(
     val title: String,
     val status: TodoStatus = TodoStatus.NOT_STARTED,
@@ -172,8 +478,10 @@ data class TodoTaskValue(
     val isReminderOn: Boolean = false,
     val recurrence: TodoRecurrence? = null,
     val myDayDate: String? = null,
+    val categories: List<String> = emptyList(),
     val checklistItems: List<TodoChecklistItem> = emptyList(),
     val linkedResources: List<TodoLinkedResource> = emptyList(),
+    val attachments: List<TodoCloudAttachment> = emptyList(),
     val sortOrder: Double? = null,
     val rawJson: String,
 ) {
@@ -218,6 +526,7 @@ data class QueuedMutation(
     val lastError: String? = null,
     val removeGroup: Boolean = false,
     val dependsOnMutationId: String? = null,
+    val baseValueJson: String? = null,
 )
 
 data class PartitionMeta(

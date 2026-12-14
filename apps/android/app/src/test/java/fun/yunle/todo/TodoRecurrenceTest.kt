@@ -1,7 +1,12 @@
 package `fun`.yunle.todo
 
 import `fun`.yunle.todo.data.TodoDateUtils
+import `fun`.yunle.todo.data.model.OptionalPatch
+import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoCustomRecurrenceEndMode
+import `fun`.yunle.todo.data.model.TodoCustomRecurrenceUnit
 import `fun`.yunle.todo.data.model.TodoDateTime
+import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoRecurrence
 import `fun`.yunle.todo.data.model.TodoRecurrenceEngine
 import `fun`.yunle.todo.data.model.TodoRecurrencePattern
@@ -53,7 +58,8 @@ class TodoRecurrenceTest {
             range = TodoRecurrenceRange(type = "endDate", startDate = "2026-12-01", endDate = "2026-12-05"),
             rawJson = """{"pattern":{"type":"daily","interval":2},"range":{"type":"endDate","startDate":"2026-12-01","endDate":"2026-12-05"}}""",
         )
-        assertEquals("每 2 天", endDateRec.displayLabel)
+        assertEquals("每 2 天 · 至 2026-12-05", endDateRec.displayLabel)
+        assertTrue(endDateRec.isCustom)
         assertEquals(TodoRecurrencePreset.NONE, endDateRec.preset)
         assertEquals("2026-12-05", TodoRecurrenceEngine.nextOccurrence("2026-12-03", endDateRec)?.dueDateKey)
         assertNull(TodoRecurrenceEngine.nextOccurrence("2026-12-05", endDateRec))
@@ -61,9 +67,13 @@ class TodoRecurrenceTest {
         val numberedRec = TodoRecurrence(
             pattern = TodoRecurrencePattern(type = "daily", interval = 1),
             range = TodoRecurrenceRange(type = "numbered", startDate = "2026-12-01", numberOfOccurrences = 3),
-            rawJson = """{"pattern":{"type":"daily","interval":1},"range":{"type":"numbered","startDate":"2026-12-01","numberOfOccurrences":3}}""",
+            rawJson = """{"pattern":{"type":"daily","interval":1},"range":{"type":"numbered","startDate":"2026-12-01","numberOfOccurrences":3,"recurrenceTimeZone":"Asia/Shanghai"}}""",
         )
-        assertEquals("2026-12-03", TodoRecurrenceEngine.nextOccurrence("2026-12-02", numberedRec)?.dueDateKey)
+        assertTrue(numberedRec.isCustom)
+        assertEquals("每天 · 共 3 次", numberedRec.displayLabel)
+        val nextNumbered = TodoRecurrenceEngine.nextOccurrence("2026-12-02", numberedRec)
+        assertEquals("2026-12-03", nextNumbered?.dueDateKey)
+        assertTrue(nextNumbered?.nextRecurrence?.rawJson?.contains("Asia/Shanghai") == true)
         assertNull(TodoRecurrenceEngine.nextOccurrence("2026-12-03", numberedRec))
 
         val relativeMonthly = TodoRecurrence(
@@ -75,6 +85,9 @@ class TodoRecurrenceTest {
             ),
             rawJson = """{"pattern":{"type":"relativeMonthly","interval":1,"daysOfWeek":["monday"],"index":"last"}}""",
         )
+        assertTrue(relativeMonthly.isCustom)
+        assertEquals(TodoRecurrencePreset.NONE, relativeMonthly.preset)
+        assertEquals("每月最后一个周一", relativeMonthly.displayLabel)
         assertEquals("2026-12-28", TodoRecurrenceEngine.nextOccurrence("2026-11-30", relativeMonthly)?.dueDateKey)
 
         val relativeYearly = TodoRecurrence(
@@ -87,7 +100,21 @@ class TodoRecurrenceTest {
             ),
             rawJson = """{"pattern":{"type":"relativeYearly","interval":1,"daysOfWeek":["thursday"],"month":11,"index":"fourth"}}""",
         )
+        assertTrue(relativeYearly.isCustom)
+        assertEquals("每年 11 月第 4 个周四", relativeYearly.displayLabel)
         assertEquals("2027-11-25", TodoRecurrenceEngine.nextOccurrence("2026-11-26", relativeYearly)?.dueDateKey)
+
+        val multiDayWeekly = TodoRecurrence(
+            pattern = TodoRecurrencePattern(
+                type = "weekly",
+                interval = 1,
+                daysOfWeek = listOf("monday", "wednesday", "friday"),
+            ),
+            rawJson = """{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday","wednesday","friday"]}}""",
+        )
+        assertTrue(multiDayWeekly.isCustom)
+        assertEquals(TodoRecurrencePreset.NONE, multiDayWeekly.preset)
+        assertEquals("每周一、三、五", multiDayWeekly.displayLabel)
     }
 
     @Test
@@ -134,6 +161,161 @@ class TodoRecurrenceTest {
         assertEquals(
             LocalDate.of(2026, 12, 5),
             TodoDateUtils.nextReminderEveningPreset(at20).toLocalDate(),
+        )
+    }
+
+    @Test
+    fun categoriesNormalizationJsonRoundTripAndCustomRecurrenceBuilder() {
+        val longTag = "a".repeat(40)
+        val normalized = TodoCategoryHelper.normalize(listOf("  工作 ", "", "Work", "work", longTag, "采购"))
+        assertEquals(listOf("工作", "Work", "a".repeat(32), "采购"), normalized)
+
+        val tooMany = (1..25).map { "tag-$it" }
+        assertEquals(TodoCategoryHelper.MAX_COUNT, TodoCategoryHelper.normalize(tooMany).size)
+
+        val rawJson = """{"title":"标签测试","status":"notStarted","customExtra":7,"categories":[" Work ","work","买菜"]}"""
+        val parsed = TodoJson.parseTaskValue(rawJson)
+        assertEquals(listOf(" Work ", "work", "买菜"), parsed.categories)
+        assertEquals(listOf("Work", "买菜"), TodoCategoryHelper.readTaskCategories(parsed.categories))
+
+        val updated = TodoJson.updateTaskJson(
+            existingRawJson = rawJson,
+            categories = OptionalPatch.Set(listOf("  ", "生活", "LIFE")),
+        )
+        assertEquals(listOf("生活", "LIFE"), TodoJson.parseTaskValue(updated).categories)
+        assertTrue(updated.contains("customExtra"))
+
+        val cleared = TodoJson.updateTaskJson(
+            existingRawJson = updated,
+            categories = OptionalPatch.Set(emptyList()),
+        )
+        assertEquals(emptyList<String>(), TodoJson.parseTaskValue(cleared).categories)
+        assertTrue(!cleared.contains("\"categories\""))
+        assertTrue(cleared.contains("customExtra"))
+
+        val prev = TodoRecurrence(
+            pattern = TodoRecurrencePattern(type = "relativeMonthly", interval = 1, daysOfWeek = listOf("monday"), index = "second"),
+            range = TodoRecurrenceRange(type = "numbered", startDate = "2026-12-01", numberOfOccurrences = 5),
+            rawJson = """{"rootExtra":1,"pattern":{"type":"relativeMonthly","interval":1,"daysOfWeek":["monday"],"index":"second","patternExtra":"keep"},"range":{"type":"numbered","startDate":"2026-12-01","numberOfOccurrences":5,"rangeExtra":"tz"}}""",
+        )
+        val weeklyCustom = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit = TodoCustomRecurrenceUnit.WEEKLY,
+            interval = 2,
+            daysOfWeek = listOf("friday", "monday"),
+            endMode = TodoCustomRecurrenceEndMode.END_DATE,
+            endDateKey = "2027-01-31",
+            baseDateKey = "2026-12-01",
+            existing = prev,
+        )
+        assertEquals("weekly", weeklyCustom.pattern.type)
+        assertEquals(2, weeklyCustom.pattern.interval)
+        assertEquals(listOf("monday", "friday"), weeklyCustom.pattern.daysOfWeek)
+        assertTrue(weeklyCustom.isCustom)
+        assertEquals("每 2 周的周一、五 · 至 2027-01-31", weeklyCustom.displayLabel)
+        val weeklyObj = org.json.JSONObject(weeklyCustom.rawJson)
+        assertEquals(1, weeklyObj.getInt("rootExtra"))
+        val weeklyPattern = weeklyObj.getJSONObject("pattern")
+        assertEquals("keep", weeklyPattern.getString("patternExtra"))
+        assertTrue(!weeklyPattern.has("index"))
+        val weeklyRange = weeklyObj.getJSONObject("range")
+        assertEquals("tz", weeklyRange.getString("rangeExtra"))
+        assertTrue(!weeklyRange.has("numberOfOccurrences"))
+        assertEquals("2027-01-31", weeklyRange.getString("endDate"))
+
+        val monthlyCustom = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit = TodoCustomRecurrenceUnit.MONTHLY,
+            interval = 150,
+            endMode = TodoCustomRecurrenceEndMode.NUMBERED,
+            numberOfOccurrences = 1200,
+            baseDateKey = "2026-12-15",
+            existing = weeklyCustom,
+        )
+        assertEquals(99, monthlyCustom.pattern.interval)
+        assertEquals(15, monthlyCustom.pattern.dayOfMonth)
+        assertEquals(emptyList<String>(), monthlyCustom.pattern.daysOfWeek)
+        assertEquals("numbered", monthlyCustom.range?.type)
+        assertEquals(999, monthlyCustom.range?.numberOfOccurrences)
+        assertEquals("每 99 个月 · 共 999 次", monthlyCustom.displayLabel)
+
+        // Editing a 31st-of-month recurrence on Feb 28 preserves dayOfMonth=31
+        val monthly31 = TodoRecurrence(
+            pattern = TodoRecurrencePattern(type = "absoluteMonthly", interval = 1, dayOfMonth = 31),
+            range = TodoRecurrenceRange(type = "noEnd", startDate = "2026-01-31"),
+            rawJson = """{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":31},"range":{"type":"noEnd","startDate":"2026-01-31"}}""",
+        )
+        val editedFeb28 = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit = TodoCustomRecurrenceUnit.MONTHLY,
+            interval = 2,
+            endMode = TodoCustomRecurrenceEndMode.NO_END,
+            baseDateKey = "2026-02-28",
+            existing = monthly31,
+        )
+        assertEquals("absoluteMonthly", editedFeb28.pattern.type)
+        assertEquals(31, editedFeb28.pattern.dayOfMonth)
+        assertEquals(2, editedFeb28.pattern.interval)
+
+        // Editing end condition on a relativeMonthly recurrence preserves relativeMonthly pattern
+        val relEdited = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit = TodoCustomRecurrenceUnit.MONTHLY,
+            interval = 1,
+            endMode = TodoCustomRecurrenceEndMode.END_DATE,
+            endDateKey = "2027-06-30",
+            baseDateKey = "2026-12-01",
+            existing = prev,
+        )
+        assertEquals("relativeMonthly", relEdited.pattern.type)
+        assertEquals("second", relEdited.pattern.index)
+        assertEquals(listOf("monday"), relEdited.pattern.daysOfWeek)
+        assertEquals("2027-06-30", relEdited.range?.endDate)
+
+        // Editing end condition on a Sunday-anchored weekly recurrence preserves firstDayOfWeek: "sunday"
+        val sundayWeekly = TodoRecurrence(
+            pattern = TodoRecurrencePattern(
+                type = "weekly",
+                interval = 2,
+                daysOfWeek = listOf("sunday", "monday"),
+                firstDayOfWeek = "sunday",
+            ),
+            range = TodoRecurrenceRange(type = "noEnd", startDate = "2026-12-01"),
+            rawJson = """{"pattern":{"type":"weekly","interval":2,"daysOfWeek":["sunday","monday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd","startDate":"2026-12-01"}}""",
+        )
+        val sundayEdited = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit = TodoCustomRecurrenceUnit.WEEKLY,
+            interval = 2,
+            daysOfWeek = listOf("sunday", "monday"),
+            endMode = TodoCustomRecurrenceEndMode.END_DATE,
+            endDateKey = "2027-02-01",
+            baseDateKey = "2026-12-06",
+            existing = sundayWeekly,
+        )
+        assertEquals("sunday", sundayEdited.pattern.firstDayOfWeek)
+        assertEquals(listOf("monday", "sunday"), sundayEdited.pattern.daysOfWeek)
+
+        // Editing end condition when existing weekly recurrence omits firstDayOfWeek preserves absence & Sunday-week semantics
+        val noFirstDayWeekly = TodoRecurrence(
+            pattern = TodoRecurrencePattern(
+                type = "weekly",
+                interval = 2,
+                daysOfWeek = listOf("monday"),
+                firstDayOfWeek = null,
+            ),
+            range = TodoRecurrenceRange(type = "noEnd", startDate = "2026-12-01"),
+            rawJson = """{"pattern":{"type":"weekly","interval":2,"daysOfWeek":["monday"]},"range":{"type":"noEnd","startDate":"2026-12-01"}}""",
+        )
+        val noFirstDayEdited = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit = TodoCustomRecurrenceUnit.WEEKLY,
+            interval = 2,
+            daysOfWeek = listOf("monday"),
+            endMode = TodoCustomRecurrenceEndMode.END_DATE,
+            endDateKey = "2027-02-01",
+            baseDateKey = "2026-12-13",
+            existing = noFirstDayWeekly,
+        )
+        assertNull(noFirstDayEdited.pattern.firstDayOfWeek)
+        assertTrue(!org.json.JSONObject(noFirstDayEdited.rawJson).getJSONObject("pattern").has("firstDayOfWeek"))
+        assertEquals(
+            "2026-12-14",
+            TodoRecurrenceEngine.nextOccurrence("2026-12-13", noFirstDayEdited)?.dueDateKey,
         )
     }
 }
