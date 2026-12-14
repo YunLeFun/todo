@@ -2,7 +2,16 @@ import type { TodoRecord } from '../types'
 import { describe, expect, it, vi } from 'vitest'
 import { OAuthTokenError } from '@/features/auth'
 import { createTodoApiClient, SubjectMismatchError } from '../api-client'
-import { buildUpdatedTaskValue, extractPlainTextNote } from '../notes'
+import {
+  buildUpdatedTaskValue,
+  extractPlainTextNote,
+  getCategoryColorStyle,
+  matchesCategorySearch,
+  mergeNewCategory,
+  normalizeCategories,
+  normalizeCategoryName,
+  PRESET_CATEGORIES,
+} from '../index'
 import { createMemoryStorage } from '../storage'
 import { createSyncEngine } from '../sync-engine'
 
@@ -1011,5 +1020,58 @@ describe('notes & syncEngine', () => {
     expect(blockedRun.notices[0]?.kind).toBe('error')
     expect(await storage.listMutations('uid-cap')).toHaveLength(1)
     expect((await storage.getRecord?.('uid-cap', thirdTaskId))?.value).toMatchObject({ title: '保留在本地的草稿' })
+  })
+
+  it('normalizes categories idempotently, preserves legacy tags on merge, and guards # search', () => {
+    expect(normalizeCategoryName('  ＃ #Work\t')).toBe('Work')
+    expect(normalizeCategoryName(normalizeCategoryName('  ＃ #Work\t'))).toBe('Work')
+
+    // NFC vs NFD deduplication and truncation before dedupe
+    const normalized = normalizeCategories([
+      'Cafe\u0301',
+      'café',
+      '  #重点工作  ',
+      'a'.repeat(40),
+      'a'.repeat(35),
+    ], {
+      maxItems: 10,
+      maxCodePoints: 32,
+    })
+    expect(normalized).toEqual([
+      'Café',
+      '重点工作',
+      'a'.repeat(32),
+    ])
+
+    // Existing legacy >32-char tags stay intact when adding a valid new tag
+    const legacy = ['这是一个超过三十二个字符的微软历史导入标签名称需要保留原样不被截断']
+    const added = mergeNewCategory(legacy, '#紧急')
+    expect(added.error).toBeNull()
+    expect(added.next).toEqual([...legacy, '紧急'])
+
+    // New tag >32 chars or >10 items rejected with message
+    expect(mergeNewCategory([], 'x'.repeat(33)).error).toContain('32')
+    expect(mergeNewCategory(Array.from({ length: 10 }, (_, i) => `t${i}`), 't10').error).toContain('10')
+
+    // Search guard: "#" alone must NOT match every tagged task
+    expect(matchesCategorySearch(['工作'], '#')).toBe(false)
+    expect(matchesCategorySearch(['工作'], '＃')).toBe(false)
+    expect(matchesCategorySearch(['工作'], '#工')).toBe(true)
+
+    // All 6 presets resolve to distinct static color styles
+    const colorIndices = new Set(PRESET_CATEGORIES.map(name => getCategoryColorStyle(name).index))
+    expect(colorIndices.size).toBe(6)
+    expect(getCategoryColorStyle('Red category').index).toBe(getCategoryColorStyle('红色类别').index)
+
+    // buildUpdatedTaskValue supports explicit null clear and non-empty preservation
+    const cleared = buildUpdatedTaskValue(
+      {
+        title: 'T',
+        status: 'notStarted',
+        categories: ['工作'],
+      },
+      { categories: null },
+    )
+    expect('categories' in cleared).toBe(false)
   })
 })

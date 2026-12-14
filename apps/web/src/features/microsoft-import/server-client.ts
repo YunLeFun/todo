@@ -1,3 +1,4 @@
+import type { MicrosoftAttachmentTransferReport, MsAttachmentTarget } from './types'
 import type { AuthConfig } from '@/features/auth/types'
 
 export interface ServerMsSyncSummary {
@@ -7,6 +8,13 @@ export interface ServerMsSyncSummary {
   skippedDuplicates: number
   filteredCompleted: number
   oversizedTasks: number
+  importedAttachments?: number
+  skippedAttachments?: number
+}
+
+export interface MicrosoftAttachmentTransferRequest {
+  msAccessToken: string
+  items: MsAttachmentTarget[]
 }
 
 export interface ServerMsStatusResponse {
@@ -44,13 +52,16 @@ async function requestServerMsJson<T>(
   config: Pick<AuthConfig, 'apiOrigin'>,
   path: string,
   accessToken: string,
-  init: { method?: string, body?: unknown } = {},
+  init: { method?: string, body?: unknown, signal?: AbortSignal } = {},
   fetchImpl: typeof fetch = fetch,
 ): Promise<T> {
   const url = `${config.apiOrigin.replace(/\/+$/, '')}/v1/integrations/microsoft-todo${path}`
   const response = await fetchImpl(url, {
     method: init.method ?? 'GET',
     credentials: 'omit',
+    ...(init.signal
+      ? { signal: init.signal }
+      : {}),
     headers: {
       Authorization: `Bearer ${accessToken}`,
       Accept: 'application/json',
@@ -153,6 +164,26 @@ export function disconnectServerMs(
     '',
     accessToken,
     { method: 'DELETE' },
+    fetchImpl,
+  )
+}
+
+export function transferMicrosoftAttachments(
+  config: Pick<AuthConfig, 'apiOrigin'>,
+  accessToken: string,
+  body: MicrosoftAttachmentTransferRequest,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<MicrosoftAttachmentTransferReport> {
+  return requestServerMsJson<MicrosoftAttachmentTransferReport>(
+    config,
+    '/transfer-attachments',
+    accessToken,
+    {
+      method: 'POST',
+      body,
+      signal,
+    },
     fetchImpl,
   )
 }

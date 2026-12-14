@@ -7,17 +7,14 @@ import type {
 } from './types'
 import type { MicrosoftImportConfig } from '@/config/env'
 import { getDeploymentStorageSuffix, getTodoConfig } from '@/config/env'
-import { isMicrosoftReauthError, refreshMicrosoftAccessToken } from './oauth'
 
 const MS_CONNECTION_PREFIX = 'yunlefun.todo.ms-sync.connection.v1'
 const MS_FLASH_TOAST_PREFIX = 'yunlefun.todo.ms-sync.flash.v1'
-const MS_LOCK_PREFIX = 'yunlefun-todo-ms-refresh'
 const ACCESS_TOKEN_SKEW_MS = 60_000
 const FLASH_TOAST_TTL_MS = 2 * 60 * 1000
 const DEFAULT_EXPIRES_IN_SECONDS = 3600
 
 interface StoredMsConnectionState {
-  refreshToken?: string
   connectedAt: number | null
   lastSyncedAt: number | null
   lastSyncSummary: MsLastSyncSummary | null
@@ -30,7 +27,6 @@ interface MemoryMsAccessToken {
 }
 
 const memoryTokens = new Map<string, MemoryMsAccessToken>()
-const inProcessRefreshQueues = new Map<string, Promise<void>>()
 
 function getDeploymentSuffix(): string {
   return getDeploymentStorageSuffix(getTodoConfig())
@@ -46,10 +42,6 @@ export function getMsConnectionStorageKey(uid: string): string {
 
 export function getMsFlashToastStorageKey(): string {
   return `${MS_FLASH_TOAST_PREFIX}${getDeploymentSuffix()}`
-}
-
-function getMsLockName(uid: string): string {
-  return `${MS_LOCK_PREFIX}${getDeploymentSuffix()}:${uid}`
 }
 
 function getDefaultLocalStorage(): Storage | undefined {
@@ -88,6 +80,12 @@ function sanitizeLastSyncSummary(raw: unknown): MsLastSyncSummary | null {
     filteredCompleted: candidate.filteredCompleted,
     oversizedTasks: candidate.oversizedTasks,
     cloudSynced: candidate.cloudSynced,
+    ...(typeof candidate.importedAttachments === 'number' && Number.isFinite(candidate.importedAttachments)
+      ? { importedAttachments: candidate.importedAttachments }
+      : {}),
+    ...(typeof candidate.skippedAttachments === 'number' && Number.isFinite(candidate.skippedAttachments)
+      ? { skippedAttachments: candidate.skippedAttachments }
+      : {}),
   }
 }
 
@@ -105,15 +103,10 @@ function readStoredState(uid: string, storage: Storage | undefined = getDefaultL
     const raw = storage.getItem(getMsConnectionStorageKey(uid))
     if (!raw)
       return empty
-    const parsed = JSON.parse(raw) as Partial<StoredMsConnectionState>
+    const parsed = JSON.parse(raw) as Record<string, unknown>
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
       return empty
-    return {
-      ...(typeof parsed.refreshToken === 'string' && parsed.refreshToken.trim()
-        ? {
-            refreshToken: parsed.refreshToken.trim(),
-          }
-        : {}),
+    const cleaned: StoredMsConnectionState = {
       connectedAt: typeof parsed.connectedAt === 'number' && Number.isFinite(parsed.connectedAt)
         ? parsed.connectedAt
         : null,
@@ -125,6 +118,10 @@ function readStoredState(uid: string, storage: Storage | undefined = getDefaultL
         ? parsed.includeCompleted
         : false,
     }
+    // Actively scrub legacy refreshToken entries from localStorage so no persistent Microsoft credentials remain.
+    if (Object.hasOwn(parsed, 'refreshToken'))
+      writeStoredState(uid, cleaned, storage)
+    return cleaned
   }
   catch {
     return empty
@@ -139,7 +136,13 @@ function writeStoredState(
   if (!storage || !uid)
     return
   try {
-    storage.setItem(getMsConnectionStorageKey(uid), JSON.stringify(state))
+    const cleanState: StoredMsConnectionState = {
+      connectedAt: state.connectedAt,
+      lastSyncedAt: state.lastSyncedAt,
+      lastSyncSummary: state.lastSyncSummary,
+      includeCompleted: state.includeCompleted,
+    }
+    storage.setItem(getMsConnectionStorageKey(uid), JSON.stringify(cleanState))
   }
   catch {
     // Ignore storage quota or private browsing errors.
@@ -147,7 +150,7 @@ function writeStoredState(
 }
 
 /**
- * Read non-secret Microsoft To Do connection metadata for the given YunLeFun partition UID.
+ * Read non-secret Microsoft To Do migration metadata for the given YunLeFun partition UID.
  */
 export function getMsConnectionMetadata(
   uid: string,
@@ -159,10 +162,9 @@ export function getMsConnectionMetadata(
     ? memoryTokens.get(getMemoryTokenKey(uid))
     : undefined
   const hasMemoryToken = Boolean(mem && mem.expiresAt > now + 5_000)
-  const hasRefreshToken = Boolean(stored.refreshToken)
   return {
-    connected: hasRefreshToken || hasMemoryToken,
-    hasRefreshToken,
+    connected: hasMemoryToken,
+    hasRefreshToken: false,
     connectedAt: stored.connectedAt,
     lastSyncedAt: stored.lastSyncedAt,
     lastSyncSummary: stored.lastSyncSummary,
@@ -177,7 +179,7 @@ export interface SaveMsTokensOptions {
 }
 
 /**
- * Cache short-lived access token strictly in memory and persist refresh token + connection timestamp.
+ * Cache short-lived access token strictly in memory (never persisting refresh tokens to localStorage).
  */
 export function saveMsTokens(
   uid: string,
@@ -198,50 +200,14 @@ export function saveMsTokens(
   })
 
   const current = readStoredState(uid, storage)
-  const nextRefresh = typeof tokenRes.refresh_token === 'string' && tokenRes.refresh_token.trim()
-    ? tokenRes.refresh_token.trim()
-    : (options.preserveRefreshTokenIfOmitted ? current.refreshToken : undefined)
-
   writeStoredState(
     uid,
     {
       ...current,
-      ...(nextRefresh
-        ? { refreshToken: nextRefresh }
-        : { refreshToken: undefined }),
       connectedAt: current.connectedAt ?? now,
     },
     storage,
   )
-}
-
-async function withRefreshLock<T>(
-  uid: string,
-  locks: Pick<LockManager, 'request'> | null | undefined,
-  fn: () => Promise<T>,
-): Promise<T> {
-  const lockName = getMsLockName(uid)
-  const runInProcess = (): Promise<T> => {
-    const prev = inProcessRefreshQueues.get(lockName) ?? Promise.resolve()
-    const current = prev.then(fn, fn)
-    const settled = current.then(() => undefined, () => undefined)
-    inProcessRefreshQueues.set(lockName, settled)
-    return current.finally(() => {
-      if (inProcessRefreshQueues.get(lockName) === settled)
-        inProcessRefreshQueues.delete(lockName)
-    })
-  }
-
-  const resolvedLocks = locks === undefined
-    ? (typeof navigator !== 'undefined' && navigator.locks
-        ? navigator.locks
-        : null)
-    : locks
-
-  if (resolvedLocks) {
-    return resolvedLocks.request(lockName, () => runInProcess())
-  }
-  return runInProcess()
 }
 
 export interface GetValidMsAccessTokenOptions {
@@ -253,66 +219,22 @@ export interface GetValidMsAccessTokenOptions {
 }
 
 /**
- * Return a valid in-memory Microsoft Graph access token, refreshing via the stored refresh token
- * when missing, expired, or `forceRefresh` is requested. Returns `null` if not connected.
+ * Return an active in-memory Microsoft Graph access token if still valid; returns `null` when absent or expired.
  */
 export async function getValidMsAccessToken(
   config: MicrosoftImportConfig,
   uid: string,
   options: GetValidMsAccessTokenOptions = {},
 ): Promise<string | null> {
-  if (!uid || !config.clientId)
+  if (!uid || !config.clientId || options.forceRefresh)
     return null
 
-  const storage = options.storage ?? getDefaultLocalStorage()
-  const fetchImpl = options.fetchImpl ?? fetch
   const nowFn = options.now ?? (() => Date.now())
   const key = getMemoryTokenKey(uid)
-
-  if (!options.forceRefresh) {
-    const cached = memoryTokens.get(key)
-    if (cached && cached.expiresAt > nowFn() + ACCESS_TOKEN_SKEW_MS)
-      return cached.token
-  }
-
-  return withRefreshLock(uid, options.locks, async () => {
-    if (!options.forceRefresh) {
-      const cached = memoryTokens.get(key)
-      if (cached && cached.expiresAt > nowFn() + ACCESS_TOKEN_SKEW_MS)
-        return cached.token
-    }
-
-    const stored = readStoredState(uid, storage)
-    if (!stored.refreshToken)
-      return null
-
-    try {
-      const refreshed = await refreshMicrosoftAccessToken(config, stored.refreshToken, fetchImpl)
-      saveMsTokens(uid, refreshed, {
-        storage,
-        now: nowFn(),
-        preserveRefreshTokenIfOmitted: true,
-      })
-      return refreshed.access_token
-    }
-    catch (error) {
-      if (isMicrosoftReauthError(error)) {
-        memoryTokens.delete(key)
-        const latest = readStoredState(uid, storage)
-        writeStoredState(
-          uid,
-          {
-            connectedAt: latest.connectedAt,
-            lastSyncedAt: latest.lastSyncedAt,
-            lastSyncSummary: latest.lastSyncSummary,
-            includeCompleted: latest.includeCompleted,
-          },
-          storage,
-        )
-      }
-      throw error
-    }
-  })
+  const cached = memoryTokens.get(key)
+  if (cached && cached.expiresAt > nowFn() + ACCESS_TOKEN_SKEW_MS)
+    return cached.token
+  return null
 }
 
 /**
@@ -379,10 +301,61 @@ export function clearMsConnection(
 }
 
 /**
- * Clear all cached in-memory Microsoft access tokens (primarily for test isolation).
+ * Clear cached in-memory Microsoft access tokens (either for a single partition UID or all partitions).
  */
-export function clearMsMemoryTokens(): void {
+export function clearMsMemoryTokens(uid?: string): void {
+  if (uid) {
+    memoryTokens.delete(getMemoryTokenKey(uid))
+    return
+  }
   memoryTokens.clear()
+}
+
+/**
+ * Remove legacy plaintext `refreshToken` fields from all persisted Microsoft sync records on startup.
+ */
+export function scrubLegacyMsRefreshTokens(storage: Storage | undefined = getDefaultLocalStorage()): void {
+  if (!storage)
+    return
+  try {
+    const matchingKeys: string[] = []
+    for (let i = 0; i < storage.length; i += 1) {
+      const key = storage.key(i)
+      if (key && key.startsWith(MS_CONNECTION_PREFIX))
+        matchingKeys.push(key)
+    }
+    for (const key of matchingKeys) {
+      const raw = storage.getItem(key)
+      if (!raw)
+        continue
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(raw)
+      }
+      catch {
+        continue
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Object.hasOwn(parsed, 'refreshToken'))
+        continue
+      const record = parsed as Record<string, unknown>
+      const cleaned: StoredMsConnectionState = {
+        connectedAt: typeof record.connectedAt === 'number' && Number.isFinite(record.connectedAt)
+          ? record.connectedAt
+          : null,
+        lastSyncedAt: typeof record.lastSyncedAt === 'number' && Number.isFinite(record.lastSyncedAt)
+          ? record.lastSyncedAt
+          : null,
+        lastSyncSummary: sanitizeLastSyncSummary(record.lastSyncSummary),
+        includeCompleted: typeof record.includeCompleted === 'boolean'
+          ? record.includeCompleted
+          : false,
+      }
+      storage.setItem(key, JSON.stringify(cleaned))
+    }
+  }
+  catch {
+    // Ignore storage enumeration errors.
+  }
 }
 
 /**

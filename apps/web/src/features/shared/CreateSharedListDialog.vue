@@ -508,6 +508,9 @@ async function handleSubmit() {
                   <li v-if="copyPreview.omittedSummary.invalidLinksDropped > 0">
                     {{ copyPreview.omittedSummary.invalidLinksDropped }} 条非 http/https 或超限链接不会复制
                   </li>
+                  <li v-if="copyPreview.omittedSummary.categoriesTrimmed > 0">
+                    {{ copyPreview.omittedSummary.categoriesTrimmed }} 条待办的超限标签已按共享规范裁剪或略过
+                  </li>
                   <li v-if="copyPreview.omittedSummary.oversizedTrimmed > 0">
                     {{ copyPreview.omittedSummary.oversizedTrimmed }} 条待办备注过长，已自动截断至 32 KiB 限制内
                   </li>

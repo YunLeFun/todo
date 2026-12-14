@@ -1,19 +1,14 @@
 <script setup lang="ts">
+import type { SidebarOverflowMenuItem } from './SidebarOverflowMenu.vue'
 import type { SmartViewKey, TodoListGroupView, TodoListItem } from './store'
 import { useDark, useToggle } from '@vueuse/core'
-import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-} from 'reka-ui'
 import { computed, defineAsyncComponent, ref } from 'vue'
 import { getAppSubtitle } from '@/config/env'
 import { useAuth } from '@/features/auth'
 import { useSharedListsStore } from '@/features/shared/store'
 import AccountMenu from './AccountMenu.vue'
 import SidebarListItem from './SidebarListItem.vue'
+import SidebarOverflowMenu from './SidebarOverflowMenu.vue'
 import { useTodoStore } from './store'
 import { SMART_VIEW_LIST } from './view-theme'
 
@@ -23,6 +18,7 @@ const emit = defineEmits<{
   openMicrosoftImport: []
   openIntegrations: []
   openDownloads: []
+  openAbout: []
   openCreateSharedList: [sourceListId?: string]
   openSharedHelp: []
 }>()
@@ -180,6 +176,26 @@ async function confirmUngroup() {
     return
   await store.ungroupLists(pendingUngroup.value.id)
   pendingUngroup.value = null
+}
+
+const groupOverflowItems: SidebarOverflowMenuItem[] = [
+  { id: 'createList', label: '在此分组新建清单', icon: 'i-lucide-plus' },
+  { id: 'rename', label: '重命名分组', icon: 'i-lucide-pencil' },
+  {
+    id: 'ungroup',
+    label: '解散分组',
+    icon: 'i-lucide-folder-x',
+    danger: true,
+  },
+]
+
+function handleGroupOverflowSelect(group: TodoListGroupView, actionId: string) {
+  if (actionId === 'createList')
+    openCreateList(group.id)
+  else if (actionId === 'rename')
+    openRenameGroup(group)
+  else if (actionId === 'ungroup')
+    pendingUngroup.value = group
 }
 
 function onListDragStart(event: DragEvent, listId: string) {
@@ -390,47 +406,12 @@ async function onUngroupedDrop(event: DragEvent) {
                     </button>
                   </div>
 
-                  <DropdownMenuRoot>
-                    <DropdownMenuTrigger as-child>
-                      <button
-                        type="button"
-                        aria-label="分组更多操作"
-                        class="text-fg-muted rounded-ylf-2xs h-7 w-7 hidden cursor-pointer transition place-items-center active:bg-fg/8 [@media(hover:none)]:grid"
-                        @click.stop
-                      >
-                        <span class="i-lucide-more-horizontal size-4" />
-                      </button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuPortal>
-                      <DropdownMenuContent
-                        align="end"
-                        :side-offset="4"
-                        class="p-1 border border-border rounded-ylf bg-surface min-w-140px shadow-panel z-ylf-popover"
-                      >
-                        <DropdownMenuItem
-                          class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
-                          @select="openCreateList(group.id)"
-                        >
-                          <span class="i-lucide-plus size-3.5" />
-                          <span>在此分组新建清单</span>
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
-                          @select="openRenameGroup(group)"
-                        >
-                          <span class="i-lucide-pencil size-3.5" />
-                          <span>重命名分组</span>
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          class="text-xs text-danger-text px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:bg-danger-soft"
-                          @select="pendingUngroup = group"
-                        >
-                          <span class="i-lucide-folder-x size-3.5" />
-                          <span>解散分组</span>
-                        </DropdownMenuItem>
-                      </DropdownMenuContent>
-                    </DropdownMenuPortal>
-                  </DropdownMenuRoot>
+                  <SidebarOverflowMenu
+                    menu-label="分组更多操作"
+                    min-width-class="min-w-140px"
+                    :items="groupOverflowItems"
+                    @select="action => handleGroupOverflowSelect(group, action)"
+                  />
                 </div>
               </div>
 
@@ -581,6 +562,7 @@ async function onUngroupedDrop(event: DragEvent) {
         @open-microsoft-import="emit('openMicrosoftImport')"
         @open-integrations="emit('openIntegrations')"
         @open-downloads="emit('openDownloads')"
+        @open-about="emit('openAbout')"
       />
     </div>
 

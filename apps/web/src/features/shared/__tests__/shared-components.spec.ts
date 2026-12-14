@@ -1034,4 +1034,172 @@ describe('shared project list UI components', () => {
     expect(openManageCount).toBe(1)
     expect(dismissCount).toBe(1)
   })
+
+  it('supports shared task category filtering, frozen quick-add retry payload, and explicit [] clear in SharedTaskDetailDrawer', async () => {
+    const listId = 'aaaaaaaa-7777-4777-8777-777777777777'
+    const taskId = 'bbbbbbbb-7777-4777-8777-777777777777'
+    const m1 = 'cccccccc-7777-4777-8777-777777777777'
+    let failFirstQuickAdd = true
+
+    const snapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: '共享标签看板',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId: m1,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [
+        {
+          uid: 'owner-uid',
+          displayName: 'Owner',
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-14T00:00:00.000Z',
+        },
+      ],
+      tasks: [
+        {
+          id: taskId,
+          version: 1,
+          value: {
+            title: '现有共享任务',
+            status: 'notStarted',
+            categories: ['阻塞'],
+          },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+      ],
+    }
+
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>(async (_listId, req) => {
+      if (req.expectedVersion === 0 && failFirstQuickAdd) {
+        failFirstQuickAdd = false
+        throw new Error('network lost')
+      }
+      const nextVal = req.value
+        ? { ...req.value }
+        : null
+      if (nextVal && Array.isArray(nextVal.categories) && nextVal.categories.length === 0)
+        delete nextVal.categories
+      return {
+        task: {
+          id: req.taskId,
+          version: req.expectedVersion + 1,
+          value: nextVal,
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:01:00.000Z',
+          deletedAt: null,
+        },
+        listRevision: String(req.expectedVersion + 2),
+      }
+    })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([
+        {
+          ...snapshot.list,
+          activeTaskCount: 1,
+          completedTaskCount: 0,
+          memberCount: 1,
+          membersPreview: [
+            { uid: 'owner-uid', displayName: 'Owner', role: 'owner' },
+          ],
+        },
+      ]),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({ status: 'ok' as const, snapshot }),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn().mockResolvedValue([]),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const authState = {
+      status: 'authenticated' as const,
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+      profile: null,
+      profileScopeGranted: true,
+    }
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-shared-tags',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    todoStore.activeNav = { type: 'shared', listId }
+    sharedStore.selectedTaskId = taskId
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const Host = {
+      components: { SharedListPane, SharedTaskDetailDrawer },
+      template: '<div><SharedListPane /><SharedTaskDetailDrawer /></div>',
+    }
+    const app = createApp(Host)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // Click tag pill on SharedTaskItem to activate filter
+    const row = el.querySelector(`[data-shared-task-id="${taskId}"]`)!
+    const tagBtn = [
+      ...row.querySelectorAll('button'),
+    ].find(b => b.textContent?.trim() === '阻塞')!
+    tagBtn.click()
+    await flushUi()
+    expect(sharedStore.selectedCategory).toBe('阻塞')
+
+    // Quick-add fails once, user clears filter, then retries -> retry MUST still send frozen ['阻塞'] and same taskId/mutationId!
+    const quickInput = el.querySelector<HTMLInputElement>('input[placeholder*="输入项目待办"]')!
+    quickInput.value = '重试冻结标签任务'
+    quickInput.dispatchEvent(new Event('input'))
+    quickInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+
+    sharedStore.selectedCategory = null
+    await flushUi()
+    quickInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[0]![1].taskId).toBe(mutateTask.mock.calls[1]![1].taskId)
+    expect(mutateTask.mock.calls[0]![1].mutationId).toBe(mutateTask.mock.calls[1]![1].mutationId)
+    expect(mutateTask.mock.calls[1]![1].value?.categories).toEqual(['阻塞'])
+
+    // Remove the only tag in SharedTaskDetailDrawer -> sends explicit categories: []
+    const removeBtn = el.querySelector<HTMLButtonElement>('button[aria-label="移除标签 阻塞"]')!
+    removeBtn.click()
+    await flushUi()
+    const lastPayload = mutateTask.mock.calls.at(-1)![1].value!
+    expect(Object.hasOwn(lastPayload, 'categories')).toBe(true)
+    expect(lastPayload.categories).toEqual([])
+  })
 })

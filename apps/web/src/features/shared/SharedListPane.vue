@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useOnline } from '@vueuse/core'
 import { computed, shallowRef, watch } from 'vue'
+import { getCategoryColorStyle, normalizeCategories, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
 import MemberAvatar from './MemberAvatar.vue'
@@ -31,7 +32,9 @@ const showCompleted = shallowRef(true)
 const mutatingIds = shallowRef<Set<string>>(new Set())
 let pendingCreateDraft: {
   listId: string
+  membershipInstanceId: string
   title: string
+  categories: string[]
   taskId: string
   mutationId: string
   uid: string
@@ -58,6 +61,28 @@ watch(
 const listHeader = computed(() => sharedStore.activeSnapshot?.list ?? sharedStore.activeListSummary)
 const activeMembers = computed(() => (sharedStore.activeSnapshot?.members ?? []).filter(m => m.active))
 const isLoading = computed(() => Boolean(sharedStore.loadingListId && sharedStore.loadingListId === sharedStore.activeSharedListId && !sharedStore.activeSnapshot))
+const hasActiveFilterOrSearch = computed(() => Boolean(sharedStore.searchQuery.trim() || sharedStore.selectedCategory))
+const hasActiveTagOutsideList = computed(() => {
+  if (!sharedStore.selectedCategory)
+    return false
+  const currentKey = tagLookupKey(sharedStore.selectedCategory)
+  return !sharedStore.currentListCategories.some(item => tagLookupKey(item.label) === currentKey)
+})
+
+function toggleCategoryFilter(category: string) {
+  const nextKey = tagLookupKey(category)
+  const currentKey = sharedStore.selectedCategory
+    ? tagLookupKey(sharedStore.selectedCategory)
+    : ''
+  sharedStore.selectedCategory = currentKey === nextKey
+    ? null
+    : category
+}
+
+function clearAllFilters() {
+  sharedStore.searchQuery = ''
+  sharedStore.selectedCategory = null
+}
 
 function setTaskBusy(taskId: string, busy: boolean) {
   const next = new Set(mutatingIds.value)
@@ -71,25 +96,32 @@ function setTaskBusy(taskId: string, busy: boolean) {
 async function handleCreateTask() {
   const listId = sharedStore.activeSharedListId
   const sessionScope = sharedStore.currentSessionScope()
+  const membershipInstanceId = listHeader.value?.membershipInstanceId ?? ''
   const title = newTaskTitle.value.trim()
   if (!listId || !sessionScope || !title || adding.value)
     return
-  const draft = (
+  const matchingPending = (
     pendingCreateDraft
     && pendingCreateDraft.listId === listId
+    && pendingCreateDraft.membershipInstanceId === membershipInstanceId
     && pendingCreateDraft.title === title
     && pendingCreateDraft.uid === sessionScope.uid
     && pendingCreateDraft.sessionId === sessionScope.sessionId
   )
     ? pendingCreateDraft
-    : {
-        listId,
-        title,
-        taskId: crypto.randomUUID(),
-        mutationId: crypto.randomUUID(),
-        uid: sessionScope.uid,
-        sessionId: sessionScope.sessionId,
-      }
+    : null
+  const draft = matchingPending ?? {
+    listId,
+    membershipInstanceId,
+    title,
+    categories: sharedStore.selectedCategory
+      ? normalizeCategories([sharedStore.selectedCategory])
+      : [],
+    taskId: crypto.randomUUID(),
+    mutationId: crypto.randomUUID(),
+    uid: sessionScope.uid,
+    sessionId: sessionScope.sessionId,
+  }
   pendingCreateDraft = draft
   adding.value = true
   try {
@@ -99,8 +131,11 @@ async function handleCreateTask() {
       sessionScope,
       expectedVersion: 0,
       value: {
-        title,
+        title: draft.title,
         status: 'notStarted',
+        ...(draft.categories.length > 0
+          ? { categories: draft.categories }
+          : {}),
       },
     })
     if (created) {
@@ -284,7 +319,7 @@ async function handleManualRefresh() {
           <input
             v-model="sharedStore.searchQuery"
             type="search"
-            placeholder="搜索共享待办、备注或子步骤…"
+            placeholder="搜索共享待办、备注、标签或子步骤…"
             class="text-xs text-fg py-1.5 pl-8 pr-3 outline-none border border-border/75 rounded-ylf-sm bg-[var(--todo-well-bg)] w-full transition focus:border-brand focus:bg-surface"
           >
         </div>
@@ -341,6 +376,14 @@ async function handleManualRefresh() {
             placeholder="输入项目待办，按 Enter 立即共享给所有成员…"
             class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle disabled:opacity-55"
           >
+          <span
+            v-if="sharedStore.selectedCategory"
+            class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex shrink-0 gap-1 max-w-110px items-center"
+            :class="getCategoryColorStyle(sharedStore.selectedCategory).pill"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(sharedStore.selectedCategory).dot" aria-hidden="true" />
+            <span class="truncate">{{ sharedStore.selectedCategory }}</span>
+          </span>
           <button
             v-if="newTaskTitle.trim()"
             type="submit"
@@ -351,13 +394,71 @@ async function handleManualRefresh() {
           </button>
         </form>
 
+        <div
+          v-if="sharedStore.currentListCategories.length > 0 || sharedStore.selectedCategory"
+          role="region"
+          aria-label="共享清单标签筛选"
+          class="flex flex-wrap gap-1.5 items-center"
+        >
+          <button
+            type="button"
+            class="text-xs px-2.5 py-1 border rounded-ylf-pill cursor-pointer transition"
+            :class="!sharedStore.selectedCategory
+              ? 'border-brand/40 bg-brand-soft text-brand font-medium'
+              : 'border-border/70 bg-surface text-fg-muted hover:text-fg hover:bg-fg/4'"
+            @click="sharedStore.selectedCategory = null"
+          >
+            全部
+          </button>
+          <button
+            v-if="hasActiveTagOutsideList && sharedStore.selectedCategory"
+            type="button"
+            class="text-xs px-2.5 py-1 border rounded-ylf-pill inline-flex gap-1.5 max-w-180px cursor-pointer transition items-center"
+            :class="getCategoryColorStyle(sharedStore.selectedCategory).activePill"
+            @click="sharedStore.selectedCategory = null"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(sharedStore.selectedCategory).dot" aria-hidden="true" />
+            <span class="truncate">{{ sharedStore.selectedCategory }}</span>
+            <span class="i-lucide-x shrink-0 size-3" />
+          </button>
+          <button
+            v-for="item in sharedStore.currentListCategories"
+            :key="item.label"
+            type="button"
+            class="text-xs px-2.5 py-1 border rounded-ylf-pill inline-flex gap-1.5 max-w-180px cursor-pointer transition items-center"
+            :class="sharedStore.selectedCategory && tagLookupKey(sharedStore.selectedCategory) === tagLookupKey(item.label)
+              ? getCategoryColorStyle(item.label).activePill
+              : 'border-border/70 bg-surface text-fg-muted hover:text-fg hover:bg-fg/4'"
+            @click="toggleCategoryFilter(item.label)"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(item.label).dot" aria-hidden="true" />
+            <span class="truncate">{{ item.label }}</span>
+            <span class="text-[11px] opacity-70 shrink-0 tabular-nums">{{ item.count }}</span>
+          </button>
+        </div>
+
         <div v-if="isLoading" class="text-xs text-fg-muted py-10 text-center">
           正在加载共享项目待办…
         </div>
 
         <template v-else>
           <div v-if="sharedStore.activeTasks.length === 0 && sharedStore.completedTasks.length === 0" class="py-10">
-            <div class="mx-auto p-5 text-center border border-border/75 rounded-ylf bg-surface/70 max-w-520px space-y-3">
+            <div v-if="hasActiveFilterOrSearch" class="mx-auto p-5 text-center border border-border/75 rounded-ylf bg-surface/70 max-w-520px space-y-3">
+              <p class="text-sm text-fg font-medium">
+                没有匹配的共享待办
+              </p>
+              <p class="text-xs text-fg-muted leading-relaxed">
+                试试调整搜索关键词或清除当前标签筛选。
+              </p>
+              <button
+                type="button"
+                class="text-xs text-brand font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
+                @click="clearAllFilters"
+              >
+                {{ sharedStore.selectedCategory && !sharedStore.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
+              </button>
+            </div>
+            <div v-else class="mx-auto p-5 text-center border border-border/75 rounded-ylf bg-surface/70 max-w-520px space-y-3">
               <p class="text-sm text-fg font-medium">
                 共享项目清单已就绪，开始一起推进待办
               </p>
@@ -397,6 +498,7 @@ async function handleManualRefresh() {
               @select="sharedStore.selectedTaskId = $event"
               @toggle-complete="handleToggleComplete"
               @toggle-important="handleToggleImportant"
+              @select-category="toggleCategoryFilter"
             />
           </div>
 
@@ -422,6 +524,7 @@ async function handleManualRefresh() {
                 @select="sharedStore.selectedTaskId = $event"
                 @toggle-complete="handleToggleComplete"
                 @toggle-important="handleToggleImportant"
+                @select-category="toggleCategoryFilter"
               />
             </div>
           </div>

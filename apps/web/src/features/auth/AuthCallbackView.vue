@@ -1,10 +1,19 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
+import { getTodoConfig } from '@/config/env'
+import { readPendingInvite } from '@/features/shared/pending-invite'
 import { PhoneVerificationRequiredError, UpgradeAuthAbortedError, useAuth } from './use-auth'
 
 const router = useRouter()
 const { completeCallback, startLogin } = useAuth()
+
+async function handleRetryLogin() {
+  const pendingInvite = readPendingInvite(getTodoConfig())
+  await startLogin(pendingInvite
+    ? { returnTo: '/join' }
+    : undefined)
+}
 
 const errorMessage = ref<string | null>(null)
 const isUpgradeAborted = ref(false)
@@ -74,7 +83,7 @@ onMounted(async () => {
           :class="phoneBindingUrl
             ? 'border border-border bg-surface text-fg hover:bg-bg-soft'
             : 'flex-1 bg-brand text-fg-onAccent hover:bg-brand-hover'"
-          @click="startLogin()"
+          @click="handleRetryLogin"
         >
           <span class="i-lucide-refresh-cw size-4.5" />
           重新授权

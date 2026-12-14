@@ -19,7 +19,7 @@ import type {
   TodoTaskValue,
 } from '@/features/sync'
 import { defineStore } from 'pinia'
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentStorageSuffix, getTodoConfig } from '@/config/env'
 import { ReauthRequiredError, sharedTokenManager } from '@/features/auth'
 import {
@@ -33,11 +33,16 @@ import {
   deterministicLegacyAndroidMigrationId,
   deterministicMigrationId,
   deterministicNextTaskId,
+  extractCategoryCounts,
   extractDueDateInput,
   extractPlainTextNote,
   fitsMutationPayloadLimit,
+  hasUnpairedSurrogate,
   isReminderActive,
+  matchesCategorySearch,
+  readTaskCategories,
   shiftReminderDateTime,
+  tagLookupKey,
   TodoApiError,
 } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
@@ -121,6 +126,7 @@ export interface ImportCommitResult {
 export interface ImportRecordsOptions {
   expectedUid?: string
   expectedSessionId?: string | null
+  signal?: AbortSignal
   onProgress?: (done: number, total: number) => void
 }
 
@@ -243,6 +249,17 @@ export const useTodoStore = defineStore('todo', () => {
   const nowMs = ref(Date.now())
   const selectedTaskId = ref<string | null>(null)
   const searchQuery = ref('')
+  const selectedCategory = ref<string | null>(null)
+
+  watch(
+    [
+      () => JSON.stringify(activeNav.value),
+      activeUid,
+    ],
+    () => {
+      selectedCategory.value = null
+    },
+  )
   const notices = ref<SyncNotice[]>([])
   const lastSyncNotices = shallowRef<SyncNotice[]>([])
   const lastSyncOutcomes = shallowRef<Map<string, 'confirmed' | 'rejected' | 'conflict'>>(new Map())
@@ -414,7 +431,11 @@ export const useTodoStore = defineStore('todo', () => {
     return lists.value.filter(list => !list.group || !knownGroupIds.has(list.group.id))
   })
 
-  const filteredTasks = computed(() => {
+  const availableCategories = computed(() => {
+    return extractCategoryCounts(tasks.value.map(task => task.value)).map(entry => entry.label)
+  })
+
+  const currentViewTasksBeforeCategory = computed(() => {
     const query = searchQuery.value.trim().toLowerCase()
     const nav = activeNav.value
 
@@ -429,7 +450,8 @@ export const useTodoStore = defineStore('todo', () => {
           && task.value.checklistItems.some(
             item => typeof item?.displayName === 'string' && item.displayName.toLowerCase().includes(query),
           )
-        if (!titleMatch && !listName.includes(query) && !bodyMatch && !checklistMatch)
+        const categoryMatch = matchesCategorySearch(task.value.categories, query)
+        if (!titleMatch && !listName.includes(query) && !bodyMatch && !checklistMatch && !categoryMatch)
           return false
       }
 
@@ -454,6 +476,22 @@ export const useTodoStore = defineStore('todo', () => {
         default:
           return true
       }
+    })
+  })
+
+  const currentViewCategories = computed(() => {
+    return extractCategoryCounts(currentViewTasksBeforeCategory.value.map(task => task.value))
+  })
+
+  const filteredTasks = computed(() => {
+    const categoryKey = selectedCategory.value
+      ? tagLookupKey(selectedCategory.value)
+      : ''
+    if (!categoryKey)
+      return currentViewTasksBeforeCategory.value
+    return currentViewTasksBeforeCategory.value.filter((task) => {
+      const taskTags = readTaskCategories(task.value.categories)
+      return taskTags.some(tag => tagLookupKey(tag) === categoryKey)
     })
   })
 
@@ -841,6 +879,7 @@ export const useTodoStore = defineStore('todo', () => {
     guestMigratableCount.value = 0
     lastSyncedAt.value = null
     selectedTaskId.value = null
+    selectedCategory.value = null
     notices.value = []
     lastSyncNotices.value = []
     lastSyncOutcomes.value = new Map()
@@ -1357,10 +1396,15 @@ export const useTodoStore = defineStore('todo', () => {
     reminderDateTime?: TodoDateTime | null
     isReminderOn?: boolean
     recurrence?: TodoRecurrence | null
+    categories?: string[]
   }): Promise<boolean> {
     const title = input.title.trim()
     if (!title)
       return false
+
+    const normalizedCategories = input.categories
+      ? readTaskCategories(input.categories)
+      : []
 
     const liveToday = getLiveTodayKey()
     const listId = input.listId !== undefined
@@ -1405,6 +1449,11 @@ export const useTodoStore = defineStore('todo', () => {
       ...(input.recurrence
         ? {
             recurrence: JSON.parse(JSON.stringify(input.recurrence)) as TodoRecurrence,
+          }
+        : {}),
+      ...(normalizedCategories.length > 0
+        ? {
+            categories: normalizedCategories,
           }
         : {}),
     }
@@ -2411,6 +2460,14 @@ export const useTodoStore = defineStore('todo', () => {
           return false
       }
     }
+    if (val.categories !== undefined && val.categories !== null) {
+      if (
+        !Array.isArray(val.categories)
+        || val.categories.some(item => typeof item !== 'string' || item.includes('\0') || hasUnpairedSurrogate(item))
+      ) {
+        return false
+      }
+    }
     return true
   }
 
@@ -2483,6 +2540,8 @@ export const useTodoStore = defineStore('todo', () => {
         const cloned = JSON.parse(JSON.stringify(taskVal)) as TodoTaskValue
         if (!cloned.status)
           cloned.status = 'notStarted'
+        if (cloned.categories === null)
+          delete cloned.categories
         if (!fitsMutationPayloadLimit(cloned)) {
           invalidCount += 1
           continue
@@ -2554,7 +2613,8 @@ export const useTodoStore = defineStore('todo', () => {
     const localOnly = targetUid === GUEST_PARTITION
 
     if (
-      (resolvedOptions.expectedUid && resolvedOptions.expectedUid !== targetUid)
+      resolvedOptions.signal?.aborted
+      || (resolvedOptions.expectedUid && resolvedOptions.expectedUid !== targetUid)
       || (
         targetUid !== GUEST_PARTITION
         && resolvedOptions.expectedSessionId !== undefined
@@ -2578,6 +2638,8 @@ export const useTodoStore = defineStore('todo', () => {
     let aborted = false
 
     function hasContextChanged(): boolean {
+      if (resolvedOptions.signal?.aborted)
+        return true
       if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
         return true
       if (resolvedOptions.expectedUid && activeUid.value !== resolvedOptions.expectedUid)
@@ -2720,6 +2782,9 @@ export const useTodoStore = defineStore('todo', () => {
     nowMs,
     selectedTaskId,
     searchQuery,
+    selectedCategory,
+    availableCategories,
+    currentViewCategories,
     notices,
     lastSyncNotices,
     lastSyncOutcomes,

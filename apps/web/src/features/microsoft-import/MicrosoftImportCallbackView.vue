@@ -1,16 +1,24 @@
 <script setup lang="ts">
 import type { BuiltMicrosoftImportPlan } from './mapper'
-import type { MsFetchedWorkspace, MsImportFetchProgress, MsImportFlowMode } from './types'
+import type {
+  MicrosoftAttachmentSkippedItem,
+  MicrosoftAttachmentSkipReason,
+  MsAttachmentTarget,
+  MsFetchedWorkspace,
+  MsImportFetchProgress,
+  MsImportFlowMode,
+} from './types'
 import type { ImportCommitResult, SyncOutcome } from '@/features/todos/store'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
-import { getMicrosoftImportConfig } from '@/config/env'
-import { useAuth } from '@/features/auth'
+import { getMicrosoftImportConfig, getTodoConfig } from '@/config/env'
+import { sharedTokenManager, useAuth, useEntitlements } from '@/features/auth'
 import { GUEST_PARTITION, useTodoStore } from '@/features/todos/store'
-import { fetchMicrosoftTodoWorkspace } from './graph-client'
+import { fetchMicrosoftTaskAttachmentsMeta, fetchMicrosoftTodoWorkspace } from './graph-client'
 import {
   buildMicrosoftImportPlan,
   loadPersistedListMapping,
+  SAFE_RECORD_VALUE_BYTES,
   savePersistedListMapping,
 } from './mapper'
 import {
@@ -19,7 +27,9 @@ import {
   MS_IMPORT_CALLBACK_PATH,
   startMicrosoftImportAuth,
 } from './oauth'
+import { transferMicrosoftAttachments } from './server-client'
 import {
+  clearMsMemoryTokens,
   getMsConnectionMetadata,
   recordMsSyncResult,
   saveMsFlashToast,
@@ -29,9 +39,63 @@ import { executeIncrementalSyncWithToken, notifyMsConnectionChanged } from './us
 
 type WizardPhase = 'loading' | 'preview' | 'importing' | 'done' | 'error'
 
+const TRANSFER_BATCH_SIZE = 50
+const IMAGE_EXTENSIONS = new Set([
+  'png',
+  'jpg',
+  'jpeg',
+  'webp',
+  'heic',
+  'gif',
+])
+const IMAGE_CONTENT_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/webp',
+  'image/heic',
+  'image/gif',
+])
+
+const SKIP_REASON_LABELS: Record<MicrosoftAttachmentSkipReason, string> = {
+  non_image: '非图片文件（仅支持图片附件）',
+  too_large: '单文件超过 10 MiB 上限',
+  quota_exceeded: '共享云盘空间不足',
+  max_per_task: '单任务超出 20 张图片上限',
+  invalid_image: '图片损坏或尺寸超出限制',
+  download_failed: '从微软下载或上传失败',
+  permission_denied: '微软授权已过期或无权限读取',
+  already_exists: '云端已存在或曾手动删除',
+  membership_required: '当前账号未开通云端图片转存',
+  attachments_unavailable: '当前服务端未启用图片附件存储',
+  local_only: '待办仅暂存本地（未同步云端，暂未转存附件）',
+}
+
+interface MigrationReportPayload {
+  format: 'yunlefun/microsoft-todo-migration-report'
+  version: 1
+  exportedAt: string
+  targetUid: string
+  summary: {
+    newLists: number
+    newTasks: number
+    cloudConfirmed: number
+    localOnly: number
+    rejected: number
+    skippedDuplicates: number
+    filteredCompleted: number
+    oversizedTasks: number
+    importedAttachments: number
+    skippedAttachments: number
+  }
+  oversizedTaskTitles: string[]
+  skippedAttachments: MicrosoftAttachmentSkippedItem[]
+}
+
 const router = useRouter()
 const store = useTodoStore()
 const { uid, sessionId, displayName, isAuthenticated, needsReauth } = useAuth()
+const { entitlements, refreshEntitlements } = useEntitlements()
 const config = getMicrosoftImportConfig()
 
 const phase = ref<WizardPhase>('loading')
@@ -47,9 +111,11 @@ const fetchProgress = ref<MsImportFetchProgress>({
 })
 
 const expectedTargetUid = ref<string | null>(null)
+const expectedSessionId = ref<string | null>(null)
 const workspace = shallowRef<MsFetchedWorkspace | null>(null)
 const selectedListIds = ref<Set<string>>(new Set())
-const includeCompleted = ref(true)
+const includeCompleted = ref(false)
+const transferAttachments = ref(true)
 const plan = shallowRef<BuiltMicrosoftImportPlan | null>(null)
 const planToken = ref(0)
 const confirming = ref(false)
@@ -58,37 +124,63 @@ const importProgress = ref({ done: 0, total: 0 })
 const commitResult = ref<ImportCommitResult | null>(null)
 const syncOutcome = ref<SyncOutcome | null>(null)
 const syncingCloud = ref(false)
+const transferringAttachments = ref(false)
 const rejectedCount = ref(0)
+const cloudConfirmedCount = ref(0)
+const localOnlyCount = ref(0)
 const syncErrorMessages = ref<string[]>([])
+const importedAttachmentsCount = ref(0)
+const skippedAttachments = ref<MicrosoftAttachmentSkippedItem[]>([])
+const latestReport = shallowRef<MigrationReportPayload | null>(null)
 
-let fetchController: AbortController | null = null
+let operationController: AbortController | null = new AbortController()
+let ephemeralMsAccessToken: string | null = null
+let isUnmounted = false
+
+function abortOperationController() {
+  operationController?.abort()
+  operationController = null
+}
+
+function wipeEphemeralToken(targetUid?: string | null) {
+  ephemeralMsAccessToken = null
+  clearMsMemoryTokens((targetUid ?? expectedTargetUid.value) || undefined)
+}
 
 function getCurrentPartitionUid(): string {
   return uid.value || GUEST_PARTITION
 }
 
-function isTargetAccountMatched(targetUid: string | null): boolean {
-  if (!targetUid)
+function isTargetAccountMatched(targetUid: string | null, targetSessionId: string | null = expectedSessionId.value): boolean {
+  if (!targetUid || getCurrentPartitionUid() !== targetUid)
     return false
-  return getCurrentPartitionUid() === targetUid
+  if (targetUid !== GUEST_PARTITION && sessionId.value !== targetSessionId)
+    return false
+  return true
 }
 
-watch(uid, () => {
+function isFlowActive(targetUid: string | null, targetSessionId: string | null = expectedSessionId.value): boolean {
+  return !isUnmounted && isTargetAccountMatched(targetUid, targetSessionId)
+}
+
+watch([uid, sessionId], () => {
   const targetUid = expectedTargetUid.value
   if (!targetUid)
     return
   if (phase.value === 'loading' || phase.value === 'preview' || phase.value === 'importing') {
-    if (!isTargetAccountMatched(targetUid)) {
-      fetchController?.abort()
-      errorMessage.value = '检测到云乐坊账号登录状态已变更，为避免串号已中止本次导入，请重新发起。'
+    if (!isTargetAccountMatched(targetUid, expectedSessionId.value)) {
+      abortOperationController()
+      wipeEphemeralToken(targetUid)
+      errorMessage.value = '检测到云乐坊账号登录状态已变更，为避免串号已中止本次搬家，请重新发起。'
       phase.value = 'error'
     }
   }
 })
 
 onBeforeUnmount(() => {
-  fetchController?.abort()
-  fetchController = null
+  isUnmounted = true
+  abortOperationController()
+  wipeEphemeralToken()
 })
 
 const loadingProgressText = computed(() => {
@@ -119,6 +211,121 @@ const destinationSummary = computed(() => {
     return `云乐坊账号 ${label}（授权已过期，将先入本地队列）`
   return `云乐坊账号 ${label}`
 })
+
+const recordLimitKbLabel = `${(SAFE_RECORD_VALUE_BYTES / 1000).toFixed(0)} KB（${SAFE_RECORD_VALUE_BYTES.toLocaleString()} 字节）`
+
+const quotaPrecheck = computed(() => {
+  const target = expectedTargetUid.value
+  const currentPlan = plan.value
+  const ent = entitlements.value
+  if (!target || target === GUEST_PARTITION || !currentPlan || !ent || ent.limits.maxTasks === null)
+    return null
+  const maxTasks = ent.limits.maxTasks
+  const usedTasks = Math.max(ent.usage.totalLiveTasks, store.tasks.length)
+  const remaining = Math.max(0, maxTasks - usedTasks)
+  const overflow = Math.max(0, currentPlan.newTasksCount - remaining)
+  return {
+    maxTasks,
+    usedTasks,
+    remaining,
+    newTasks: currentPlan.newTasksCount,
+    overflow,
+  }
+})
+
+const canTransferAttachmentsToCloud = computed(() => {
+  const target = expectedTargetUid.value
+  if (!target || target === GUEST_PARTITION || !isAuthenticated.value || needsReauth.value)
+    return false
+  return Boolean(entitlements.value?.attachments.enabled && entitlements.value?.features.microsoftAttachmentImport)
+})
+
+const visibleSkippedAttachments = computed(() =>
+  skippedAttachments.value.filter(item => item.reason !== 'already_exists'),
+)
+
+function isLikelyImageAttachment(name: string | undefined, contentType: string | undefined): boolean {
+  const mime = (contentType || '').split(';')[0]?.trim().toLowerCase() || ''
+  if (IMAGE_CONTENT_TYPES.has(mime))
+    return true
+  const match = /\.([a-z0-9]+)$/i.exec((name || '').trim())
+  return Boolean(match && IMAGE_EXTENSIONS.has(match[1].toLowerCase()))
+}
+
+async function inspectSkippedAttachmentTargets(
+  msAccessToken: string,
+  targets: MsAttachmentTarget[],
+  defaultImageReason: MicrosoftAttachmentSkipReason,
+  signal?: AbortSignal,
+): Promise<MicrosoftAttachmentSkippedItem[]> {
+  if (!targets.length || signal?.aborted)
+    return []
+  const items: MicrosoftAttachmentSkippedItem[] = []
+  let cursor = 0
+  const concurrency = Math.min(4, targets.length)
+  await Promise.all(
+    Array.from({ length: concurrency }, async () => {
+      while (cursor < targets.length) {
+        if (signal?.aborted)
+          return
+        const target = targets[cursor++]
+        try {
+          const rawAttachments = await fetchMicrosoftTaskAttachmentsMeta(
+            msAccessToken,
+            target.msListId,
+            target.msTaskId,
+            {
+              graphOrigin: config.graphOrigin,
+              ...(signal
+                ? { signal }
+                : {}),
+            },
+          )
+          rawAttachments.forEach((att, idx) => {
+            const name = (att.name || '').trim() || `attachment-${idx + 1}`
+            const contentType = typeof att.contentType === 'string' && att.contentType.trim()
+              ? att.contentType.trim()
+              : undefined
+            const size = typeof att.size === 'number' && Number.isFinite(att.size)
+              ? att.size
+              : undefined
+            const isFile = !att['@odata.type'] || att['@odata.type'] === '#microsoft.graph.taskFileAttachment'
+            const reason: MicrosoftAttachmentSkipReason = !isFile || !isLikelyImageAttachment(name, contentType)
+              ? 'non_image'
+              : defaultImageReason
+            items.push({
+              taskId: target.targetTaskId,
+              ...(target.taskTitle
+                ? { taskTitle: target.taskTitle }
+                : {}),
+              attachmentName: name,
+              ...(contentType
+                ? { contentType }
+                : {}),
+              ...(size !== undefined
+                ? { size }
+                : {}),
+              reason,
+            })
+          })
+        }
+        catch {
+          items.push({
+            taskId: target.targetTaskId,
+            ...(target.taskTitle
+              ? { taskTitle: target.taskTitle }
+              : {}),
+            attachmentName: '(任务附件)',
+            reason: defaultImageReason === 'local_only'
+              ? 'local_only'
+              : 'download_failed',
+          })
+        }
+      }
+    }),
+  )
+  return items
+}
 
 async function recomputePlan() {
   const currentWorkspace = workspace.value
@@ -159,81 +366,290 @@ function toggleSelectAllLists() {
     selectedListIds.value = new Set(currentWorkspace.lists.map(item => item.list.id))
 }
 
+function handleDownloadReport() {
+  if (!latestReport.value || typeof window === 'undefined')
+    return
+  const jsonText = JSON.stringify(latestReport.value, null, 2)
+  const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  const stamp = new Date().toISOString().slice(0, 10)
+  link.href = url
+  link.download = `yunle-todo-microsoft-migration-report-${stamp}.json`
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 async function handleConfirmImport() {
   const currentWorkspace = workspace.value
   const targetUid = expectedTargetUid.value
+  const targetSessionId = expectedSessionId.value
   if (confirming.value || !currentWorkspace || !targetUid || phase.value !== 'preview')
     return
 
-  if (!isTargetAccountMatched(targetUid) || store.activeUid !== targetUid) {
-    errorMessage.value = '当前云乐坊账号与发起导入时的目标账号不一致，已中止导入。'
+  if (!isFlowActive(targetUid, targetSessionId) || store.activeUid !== targetUid) {
+    wipeEphemeralToken(targetUid)
+    errorMessage.value = '当前云乐坊账号与发起搬家时的目标账号不一致，已中止搬家。'
     phase.value = 'error'
     return
   }
 
   confirming.value = true
+  if (!operationController || operationController.signal.aborted)
+    operationController = new AbortController()
+  const importSignal = operationController.signal
   try {
     const latestPlan = await buildMicrosoftImportPlan(currentWorkspace, store.getAllRecords(), {
       selectedListIds: selectedListIds.value,
       includeCompleted: includeCompleted.value,
       listIdMapping: loadPersistedListMapping(targetUid),
     })
+    if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
+      return
     plan.value = latestPlan
-    if (!latestPlan.items.length)
+    if (!latestPlan.items.length && !latestPlan.attachmentTargets.length)
       return
 
     phase.value = 'importing'
     importProgress.value = { done: 0, total: latestPlan.items.length }
     rejectedCount.value = 0
+    cloudConfirmedCount.value = 0
+    localOnlyCount.value = 0
     syncOutcome.value = null
     syncErrorMessages.value = []
+    importedAttachmentsCount.value = 0
+    skippedAttachments.value = []
+    latestReport.value = null
 
-    const result = await store.importRecords(latestPlan.items, {
-      expectedUid: targetUid,
-      onProgress: (done, total) => {
-        importProgress.value = { done, total }
-      },
-    })
+    let result: ImportCommitResult = {
+      importedLists: 0,
+      importedTasks: 0,
+      importedIds: [],
+      skipped: 0,
+      aborted: false,
+    }
+    if (latestPlan.items.length > 0) {
+      result = await store.importRecords(latestPlan.items, {
+        expectedUid: targetUid,
+        expectedSessionId: targetUid === GUEST_PARTITION
+          ? undefined
+          : targetSessionId,
+        signal: importSignal,
+        onProgress: (done, total) => {
+          importProgress.value = { done, total }
+        },
+      })
+    }
+    if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
+      return
     commitResult.value = result
 
     if (result.importedLists > 0 || result.importedTasks > 0)
       savePersistedListMapping(targetUid, latestPlan.resolvedListMappings)
 
     if (result.aborted) {
+      wipeEphemeralToken(targetUid)
       const savedTotal = result.importedLists + result.importedTasks
       if (result.error) {
         errorMessage.value = savedTotal > 0
-          ? `${result.error}（此前已有 ${savedTotal} 条记录写入目标分区，重新发起将继续导入剩余记录）`
+          ? `${result.error}（此前已有 ${savedTotal} 条记录写入目标分区，重新发起将继续搬家剩余记录）`
           : result.error
       }
       else {
         errorMessage.value = savedTotal > 0
-          ? `导入过程中检测到账号切换，已中止。此前已有 ${savedTotal} 条记录写入目标分区，未写入的数据可重新发起继续导入。`
-          : '导入过程中检测到账号切换，已中止本次导入。'
+          ? `搬家过程中检测到账号切换，已中止。此前已有 ${savedTotal} 条记录写入目标分区，未写入的数据可重新发起继续。`
+          : '搬家过程中检测到账号切换，已中止本次搬家。'
       }
       phase.value = 'error'
       return
     }
 
-    phase.value = 'done'
-
     if (result.syncPromise) {
       syncingCloud.value = true
       try {
         const outcome = await result.syncPromise
+        if (!isFlowActive(targetUid, targetSessionId))
+          return
         syncOutcome.value = outcome
-        const currentIds = new Set(store.getAllRecords().filter(r => r.deletedAt === null).map(r => r.id))
-        const outcomeRejected = result.importedIds.filter((id) => {
+        const recordById = new Map(store.getAllRecords().filter(r => r.deletedAt === null).map(r => [
+          r.id.toLowerCase(),
+          r,
+        ]))
+        let rejected = 0
+        let confirmed = 0
+        let localOnly = 0
+        for (const id of result.importedIds) {
+          const lowerId = id.toLowerCase()
           const status = store.lastSyncOutcomes.get(id)
-          return status === 'rejected' || status === 'conflict' || !currentIds.has(id)
-        }).length
-        rejectedCount.value = outcomeRejected
+          const rec = recordById.get(lowerId)
+          if (status === 'rejected' || status === 'conflict' || !rec) {
+            rejected += 1
+          }
+          else if (rec.version > 0 && !store.deferredTaskErrors.has(id)) {
+            confirmed += 1
+          }
+          else {
+            localOnly += 1
+          }
+        }
+        rejectedCount.value = rejected
+        cloudConfirmedCount.value = confirmed
+        localOnlyCount.value = localOnly
         syncErrorMessages.value = store.lastSyncNotices.map(item => item.message)
       }
       finally {
         syncingCloud.value = false
       }
     }
+    else {
+      localOnlyCount.value = result.importedIds.length
+    }
+
+    // Handle Microsoft To Do attachments using the ephemeral access token before wiping it.
+    if (latestPlan.attachmentTargets.length > 0 && ephemeralMsAccessToken && isFlowActive(targetUid, targetSessionId)) {
+      transferringAttachments.value = true
+      try {
+        const liveTaskById = new Map(
+          store.tasks.map(t => [
+            t.id.toLowerCase(),
+            t,
+          ]),
+        )
+        const cloudTargets: MsAttachmentTarget[] = []
+        const localTargets: MsAttachmentTarget[] = []
+        for (const target of latestPlan.attachmentTargets) {
+          const liveTask = liveTaskById.get(target.targetTaskId.toLowerCase())
+          if (!liveTask)
+            continue
+          if (
+            targetUid !== GUEST_PARTITION
+            && liveTask.version > 0
+            && !store.deferredTaskErrors.has(liveTask.id)
+          ) {
+            cloudTargets.push(target)
+          }
+          else {
+            localTargets.push(target)
+          }
+        }
+
+        const aggregatedSkipped: MicrosoftAttachmentSkippedItem[] = []
+        let totalImportedAtt = 0
+
+        if (cloudTargets.length > 0) {
+          if (canTransferAttachmentsToCloud.value && transferAttachments.value) {
+            const accessToken = await sharedTokenManager.getAccessToken({
+              expectedUid: targetUid,
+              expectedSessionId: targetSessionId ?? undefined,
+            })
+            if (!isFlowActive(targetUid, targetSessionId))
+              return
+            const todoConfig = getTodoConfig()
+            for (let i = 0; i < cloudTargets.length; i += TRANSFER_BATCH_SIZE) {
+              if (!isFlowActive(targetUid, targetSessionId))
+                return
+              const chunk = cloudTargets.slice(i, i + TRANSFER_BATCH_SIZE)
+              try {
+                const report = await transferMicrosoftAttachments(
+                  todoConfig,
+                  accessToken,
+                  {
+                    msAccessToken: ephemeralMsAccessToken,
+                    items: chunk,
+                  },
+                  fetch,
+                  operationController?.signal,
+                )
+                if (!isFlowActive(targetUid, targetSessionId))
+                  return
+                totalImportedAtt += report.importedCount
+                aggregatedSkipped.push(...report.skippedItems)
+              }
+              catch {
+                for (const failed of chunk) {
+                  aggregatedSkipped.push({
+                    taskId: failed.targetTaskId,
+                    ...(failed.taskTitle
+                      ? { taskTitle: failed.taskTitle }
+                      : {}),
+                    attachmentName: '(任务附件)',
+                    reason: 'download_failed',
+                  })
+                }
+              }
+            }
+            if (totalImportedAtt > 0 && isFlowActive(targetUid, targetSessionId)) {
+              await store.syncNow()
+              if (!isFlowActive(targetUid, targetSessionId))
+                return
+              void refreshEntitlements({ force: true })
+            }
+          }
+          else {
+            const reason: MicrosoftAttachmentSkipReason = !transferAttachments.value && canTransferAttachmentsToCloud.value
+              ? 'local_only'
+              : !entitlements.value?.attachments.enabled
+                  ? 'attachments_unavailable'
+                  : 'membership_required'
+            const inspected = await inspectSkippedAttachmentTargets(
+              ephemeralMsAccessToken,
+              cloudTargets,
+              reason,
+              operationController?.signal,
+            )
+            if (!isFlowActive(targetUid, targetSessionId))
+              return
+            aggregatedSkipped.push(...inspected)
+          }
+        }
+
+        if (localTargets.length > 0 && isFlowActive(targetUid, targetSessionId)) {
+          const inspectedLocal = await inspectSkippedAttachmentTargets(
+            ephemeralMsAccessToken,
+            localTargets,
+            'local_only',
+            operationController?.signal,
+          )
+          if (!isFlowActive(targetUid, targetSessionId))
+            return
+          aggregatedSkipped.push(...inspectedLocal)
+        }
+
+        importedAttachmentsCount.value = totalImportedAtt
+        skippedAttachments.value = aggregatedSkipped
+      }
+      finally {
+        transferringAttachments.value = false
+      }
+    }
+
+    if (!isFlowActive(targetUid, targetSessionId))
+      return
+
+    const nonDuplicateSkippedAttachments = visibleSkippedAttachments.value.length
+    const finalReport: MigrationReportPayload = {
+      format: 'yunlefun/microsoft-todo-migration-report',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      targetUid,
+      summary: {
+        newLists: result.importedLists,
+        newTasks: result.importedTasks,
+        cloudConfirmed: cloudConfirmedCount.value,
+        localOnly: localOnlyCount.value,
+        rejected: rejectedCount.value,
+        skippedDuplicates: latestPlan.skippedTasksCount + result.skipped,
+        filteredCompleted: latestPlan.filteredCompletedCount,
+        oversizedTasks: latestPlan.oversizedTasksCount,
+        importedAttachments: importedAttachmentsCount.value,
+        skippedAttachments: nonDuplicateSkippedAttachments,
+      },
+      oversizedTaskTitles: latestPlan.oversizedTaskTitles,
+      skippedAttachments: visibleSkippedAttachments.value,
+    }
+    latestReport.value = finalReport
 
     recordMsSyncResult(targetUid, {
       syncedAt: Date.now(),
@@ -242,26 +658,41 @@ async function handleConfirmImport() {
       skippedDuplicates: latestPlan.skippedTasksCount + result.skipped,
       filteredCompleted: latestPlan.filteredCompletedCount,
       oversizedTasks: latestPlan.oversizedTasksCount,
-      cloudSynced: targetUid === GUEST_PARTITION || (syncOutcome.value === 'synced' && rejectedCount.value === 0),
+      cloudSynced: targetUid === GUEST_PARTITION || (syncOutcome.value === 'synced' && rejectedCount.value === 0 && localOnlyCount.value === 0),
+      ...(importedAttachmentsCount.value > 0
+        ? { importedAttachments: importedAttachmentsCount.value }
+        : {}),
+      ...(nonDuplicateSkippedAttachments > 0
+        ? { skippedAttachments: nonDuplicateSkippedAttachments }
+        : {}),
     })
     notifyMsConnectionChanged()
+    wipeEphemeralToken(targetUid)
+    phase.value = 'done'
   }
   catch (error) {
+    if (!isFlowActive(targetUid, targetSessionId))
+      return
     errorMessage.value = error instanceof Error
       ? error.message
       : '写入本地待办失败，请稍后重试（已写入部分已保留，可重新发起继续）。'
     phase.value = 'error'
   }
   finally {
+    wipeEphemeralToken(targetUid)
     confirming.value = false
   }
 }
 
 async function handleRetryAuth() {
   try {
-    await startMicrosoftImportAuth(config, getCurrentPartitionUid(), {
+    const partitionUid = getCurrentPartitionUid()
+    await startMicrosoftImportAuth(config, partitionUid, {
       mode: flowMode.value,
       includeCompleted: includeCompleted.value,
+      targetSessionId: partitionUid === GUEST_PARTITION
+        ? null
+        : sessionId.value,
     })
   }
   catch (error) {
@@ -287,61 +718,81 @@ onMounted(async () => {
     const code = params.get('code') || ''
     const state = params.get('state') || ''
     if (!code || !state)
-      throw new Error('微软回调缺少授权码或状态校验参数，请重新发起导入。')
+      throw new Error('微软回调缺少授权码或状态校验参数，请重新发起搬家。')
 
     if (!config.clientId)
       throw new Error('尚未配置微软应用客户端 ID（VITE_MS_TODO_CLIENT_ID）。')
 
     const pendingFlow = consumePendingMsImportFlow(state)
     if (!pendingFlow)
-      throw new Error('微软导入授权会话已过期或与当前页面不匹配，请重新发起导入。')
+      throw new Error('微软搬家授权会话已过期或与当前页面不匹配，请重新发起。')
 
     const resolvedMode: MsImportFlowMode = pendingFlow.mode ?? 'preview'
     flowMode.value = resolvedMode
-    includeCompleted.value = pendingFlow.includeCompleted ?? (resolvedMode === 'preview')
+    includeCompleted.value = pendingFlow.includeCompleted ?? false
 
-    if (!isTargetAccountMatched(pendingFlow.targetUid)) {
-      throw new Error('当前云乐坊账号与发起授权时不一致，已取消导入以防止数据写入错误账号。')
+    const pinnedSessionId = pendingFlow.targetUid === GUEST_PARTITION
+      ? null
+      : sessionId.value
+    if (
+      pendingFlow.targetUid !== GUEST_PARTITION
+      && pendingFlow.targetSessionId !== undefined
+      && pendingFlow.targetSessionId !== pinnedSessionId
+    ) {
+      throw new Error('当前云乐坊会话与发起授权时不一致，已取消搬家以防止串号。')
+    }
+    if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId)) {
+      throw new Error('当前云乐坊账号与发起授权时不一致，已取消搬家以防止数据写入错误账号。')
     }
     expectedTargetUid.value = pendingFlow.targetUid
+    expectedSessionId.value = pinnedSessionId
 
     const preparePartition = (async () => {
       await store.switchPartition(pendingFlow.targetUid)
+      if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId))
+        throw new Error('检测到云乐坊账号状态已变更，已中止本次搬家。')
       if (pendingFlow.targetUid !== GUEST_PARTITION) {
-        if (!isAuthenticated.value || uid.value !== pendingFlow.targetUid) {
-          throw new Error('云乐坊账号登录授权已过期或不可用，请先完成云乐坊账号登录后再导入，以避免与云端历史记录重复。')
+        if (!isAuthenticated.value || uid.value !== pendingFlow.targetUid || sessionId.value !== pinnedSessionId) {
+          throw new Error('云乐坊账号登录授权已过期或不可用，请先完成云乐坊账号登录后再搬家，以避免与云端历史记录重复。')
         }
         if (!navigator.onLine) {
           throw new Error('当前处于离线状态，无法拉取云端最新数据以完成去重校验，请恢复网络后重试。')
         }
-        const initialSync = await store.syncNow()
+        const [initialSync] = await Promise.all([
+          store.syncNow(),
+          refreshEntitlements({ force: true }),
+        ])
+        if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId))
+          throw new Error('检测到云乐坊账号状态已变更，已中止本次搬家。')
         if (initialSync !== 'synced') {
           throw new Error('无法同步云乐坊云端最新数据以完成去重校验，为避免重复导入已暂停，请稍后重试。')
         }
       }
     })()
 
-    loadingStep.value = '正在向微软换取授权凭证…'
+    loadingStep.value = '正在向微软换取短时只读凭证…'
     const tokenRes = await exchangeMicrosoftCode(config, {
       code,
       redirectUri: pendingFlow.redirectUri,
       codeVerifier: pendingFlow.codeVerifier,
     })
 
-    if (!isTargetAccountMatched(pendingFlow.targetUid))
-      throw new Error('检测到云乐坊账号状态已变更，已中止本次导入。')
+    if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId))
+      return
 
+    ephemeralMsAccessToken = tokenRes.access_token
     saveMsTokens(pendingFlow.targetUid, tokenRes)
     notifyMsConnectionChanged()
 
-    fetchController = new AbortController()
+    if (!operationController || operationController.signal.aborted)
+      operationController = new AbortController()
 
     if (resolvedMode === 'quick-sync') {
       loadingStep.value = '正在同步云乐坊数据以完成增量去重…'
       await preparePartition
 
-      if (!isTargetAccountMatched(pendingFlow.targetUid) || store.activeUid !== pendingFlow.targetUid)
-        throw new Error('检测到云乐坊账号状态已变更，已中止本次同步。')
+      if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId) || store.activeUid !== pendingFlow.targetUid)
+        throw new Error('检测到云乐坊账号状态已变更，已中止本次导入。')
 
       const syncIncludeCompleted = pendingFlow.includeCompleted
         ?? getMsConnectionMetadata(pendingFlow.targetUid).includeCompleted
@@ -349,16 +800,19 @@ onMounted(async () => {
         targetUid: pendingFlow.targetUid,
         expectedSessionId: pendingFlow.targetUid === GUEST_PARTITION
           ? undefined
-          : sessionId.value,
+          : pinnedSessionId,
         includeCompleted: syncIncludeCompleted,
         skipInitialCloudSync: true,
         graphOrigin: config.graphOrigin,
-        signal: fetchController.signal,
+        signal: operationController.signal,
         onProgress: (text) => {
           loadingStep.value = text
         },
       })
 
+      wipeEphemeralToken(pendingFlow.targetUid)
+      if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId))
+        return
       saveMsFlashToast({
         ...executed.toast,
         createdAt: Date.now(),
@@ -371,7 +825,7 @@ onMounted(async () => {
     loadingStep.value = '正在读取微软 To Do 清单与任务…'
     const fetched = await fetchMicrosoftTodoWorkspace(tokenRes.access_token, {
       graphOrigin: config.graphOrigin,
-      signal: fetchController.signal,
+      signal: operationController.signal,
       onProgress: (progress) => {
         fetchProgress.value = progress
       },
@@ -379,15 +833,20 @@ onMounted(async () => {
 
     await preparePartition
 
-    if (!isTargetAccountMatched(pendingFlow.targetUid) || store.activeUid !== pendingFlow.targetUid)
-      throw new Error('检测到云乐坊账号状态已变更，已中止本次导入。')
+    if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId) || store.activeUid !== pendingFlow.targetUid)
+      throw new Error('检测到云乐坊账号状态已变更，已中止本次搬家。')
 
     workspace.value = fetched
     selectedListIds.value = new Set(fetched.lists.map(bundle => bundle.list.id))
     await recomputePlan()
+    if (!isFlowActive(pendingFlow.targetUid, pinnedSessionId))
+      return
     phase.value = 'preview'
   }
   catch (error) {
+    wipeEphemeralToken()
+    if (isUnmounted)
+      return
     if (error instanceof Error && error.name === 'AbortError' && errorMessage.value)
       return
     errorMessage.value = error instanceof Error
@@ -395,18 +854,15 @@ onMounted(async () => {
       : '读取微软 To Do 数据失败，请稍后重试。'
     phase.value = 'error'
   }
-  finally {
-    fetchController = null
-  }
 })
 </script>
 
 <template>
   <main class="text-fg px-4 py-8 bg-bg grid place-items-center min-h-svh">
-    <section class="p-6 border border-border rounded-ylf-lg bg-surface max-w-600px w-full shadow-panel sm:p-7">
+    <section class="p-6 border border-border rounded-ylf-lg bg-surface max-w-620px w-full shadow-panel sm:p-7">
       <div class="mb-5 flex gap-3 items-center">
         <span class="text-brand rounded-ylf bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
-          <span v-if="phase === 'loading' || phase === 'importing'" class="i-lucide-loader-2 size-5 animate-spin" />
+          <span v-if="phase === 'loading' || phase === 'importing' || transferringAttachments" class="i-lucide-loader-2 size-5 animate-spin" />
           <span v-else-if="phase === 'error'" class="i-lucide-alert-circle text-danger size-5" />
           <span v-else-if="phase === 'done'" class="i-lucide-check text-accent-green-text size-5" />
           <span v-else class="i-lucide-cloud-download size-5" />
@@ -418,16 +874,16 @@ onMounted(async () => {
               正在读取微软 To Do…
             </template>
             <template v-else-if="phase === 'preview'">
-              确认导入微软 To Do 数据
+              确认从微软 To Do 搬家
             </template>
             <template v-else-if="phase === 'importing'">
               正在写入待办…
             </template>
             <template v-else-if="phase === 'done'">
-              微软 To Do 迁移已处理
+              微软 To Do 搬家已完成
             </template>
             <template v-else>
-              未能完成微软 To Do 导入
+              未能完成微软 To Do 搬家
             </template>
           </h1>
           <p class="text-xs text-fg-muted mt-0.5">
@@ -441,10 +897,10 @@ onMounted(async () => {
               正在写入本地数据库（{{ importProgress.done }}/{{ importProgress.total }}），请勿关闭页面
             </template>
             <template v-else-if="phase === 'done'">
-              目标空间：{{ destinationSummary }}
+              目标空间：{{ destinationSummary }} · 临时授权令牌已销毁
             </template>
             <template v-else>
-              你可以重新发起微软授权或直接返回待办工作台
+              你可以重新发起短时授权或直接返回待办工作台
             </template>
           </p>
         </div>
@@ -490,18 +946,62 @@ onMounted(async () => {
             </div>
           </div>
 
-          <div class="flex items-center justify-between">
-            <label class="text-xs text-fg flex gap-2 cursor-pointer select-none items-center">
-              <input
-                v-model="includeCompleted"
-                type="checkbox"
-                class="accent-brand rounded h-4 w-4 cursor-pointer"
-              >
-              <span>包含已完成待办</span>
-              <span v-if="!includeCompleted && plan.filteredCompletedCount > 0" class="text-fg-muted">
-                （已过滤 {{ plan.filteredCompletedCount }} 条）
+          <div
+            v-if="quotaPrecheck"
+            class="text-xs p-3 border rounded-ylf-sm space-y-1"
+            :class="quotaPrecheck.overflow > 0
+              ? 'border-warning/40 bg-warning-soft/65 text-fg'
+              : 'border-border bg-bg/60 text-fg-muted'"
+          >
+            <div class="flex flex-wrap gap-2 items-center justify-between tabular-nums">
+              <span class="text-fg font-medium">
+                云端免费容量：已用 {{ quotaPrecheck.usedTasks }} / {{ quotaPrecheck.maxTasks }} 条（含已完成）
               </span>
-            </label>
+              <span>
+                剩余可用 <strong class="text-fg">{{ quotaPrecheck.remaining }}</strong> 条 · 本次拟迁入 <strong class="text-brand">{{ quotaPrecheck.newTasks }}</strong> 条
+              </span>
+            </div>
+            <p v-if="quotaPrecheck.overflow > 0" class="text-[11px] text-warning-text leading-relaxed">
+              预计超出云端上限 <strong>{{ quotaPrecheck.overflow }}</strong> 条：超额部分将「仅暂存本机浏览器」而暂不同步云端（不丢数据，删减旧待办或升级账号后会自动续传）。建议保持「包含已完成待办」不勾选，或取消勾选部分历史清单。
+            </p>
+          </div>
+
+          <div class="text-[11px] text-fg-muted leading-relaxed p-3 border border-border rounded-ylf-sm bg-bg/50 space-y-1">
+            <p>
+              <strong class="text-fg font-medium">搬家边界与去重说明：</strong>
+              已包含清单、待办、子步骤、截止日期、提醒、重复规则、纯文本备注、标签与参考链接；微软接口不提供「我的一天」状态、清单分组、共享成员/指派及非图片文档。同任务 ID 自动跳过，保留你在云待办已修改或删除的记录，微软侧后续变动不回溯覆盖。
+            </p>
+            <p v-if="plan.attachmentTargets.length > 0" class="text-fg">
+              检测到 <strong>{{ plan.attachmentTargets.length }}</strong> 条任务带有微软附件：{{ canTransferAttachmentsToCloud ? '确认搬家后将自动转存图片至云端，非图片文件将记录在迁移报告中。' : '当前账号环境不会自动转存图片，完成后将为你生成未迁入附件明细报告。' }}
+            </p>
+          </div>
+
+          <div class="flex flex-wrap gap-3 items-center justify-between">
+            <div class="flex flex-wrap gap-x-5 gap-y-2 items-center">
+              <label class="text-xs text-fg flex gap-2 cursor-pointer select-none items-center">
+                <input
+                  v-model="includeCompleted"
+                  type="checkbox"
+                  class="accent-brand rounded h-4 w-4 cursor-pointer"
+                >
+                <span>包含已完成待办</span>
+                <span v-if="!includeCompleted && plan.filteredCompletedCount > 0" class="text-fg-muted">
+                  （默认跳过，已过滤 {{ plan.filteredCompletedCount }} 条）
+                </span>
+              </label>
+
+              <label
+                v-if="canTransferAttachmentsToCloud && plan.attachmentTargets.length > 0"
+                class="text-xs text-fg flex gap-2 cursor-pointer select-none items-center"
+              >
+                <input
+                  v-model="transferAttachments"
+                  type="checkbox"
+                  class="accent-brand rounded h-4 w-4 cursor-pointer"
+                >
+                <span>同步转存图片附件（{{ plan.attachmentTargets.length }} 条任务）</span>
+              </label>
+            </div>
 
             <button
               type="button"
@@ -512,7 +1012,7 @@ onMounted(async () => {
             </button>
           </div>
 
-          <div class="border border-border rounded-ylf bg-bg/50 max-h-280px overflow-y-auto divide-border divide-y">
+          <div class="border border-border rounded-ylf bg-bg/50 max-h-260px overflow-y-auto divide-border divide-y">
             <label
               v-for="item in plan.listSummaries"
               :key="item.msListId"
@@ -569,7 +1069,7 @@ onMounted(async () => {
           >
             <p class="font-medium flex gap-1.5 items-center">
               <span class="i-lucide-alert-triangle shrink-0 size-4" />
-              <span>有 {{ plan.oversizedTasksCount }} 条待办元数据体积超过云端单条 64KB 限制，已自动排除：</span>
+              <span>有 {{ plan.oversizedTasksCount }} 条待办元数据体积超过云端单条 {{ recordLimitKbLabel }} 限制，已自动排除：</span>
             </p>
             <p class="text-fg-muted truncate">
               {{ plan.oversizedTaskTitles.slice(0, 3).join('、') }}{{ plan.oversizedTaskTitles.length > 3 ? ' 等' : '' }}
@@ -581,27 +1081,37 @@ onMounted(async () => {
               type="button"
               :disabled="confirming"
               class="text-sm text-fg-muted font-medium px-4 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-45"
-              @click="router.replace('/')"
+              @click="wipeEphemeralToken(); router.replace('/')"
             >
               取消并返回
             </button>
             <button
               type="button"
-              :disabled="!plan.items.length || confirming"
+              :disabled="(!plan.items.length && !plan.attachmentTargets.length) || confirming"
               class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
               @click="handleConfirmImport"
             >
               <span class="i-lucide-check size-4.5" />
-              <span>{{ plan.items.length ? `确认导入 ${plan.items.length} 条记录` : '没有需要导入的新记录' }}</span>
+              <span>
+                {{
+                  plan.items.length
+                    ? `确认搬家 ${plan.items.length} 条记录`
+                    : plan.attachmentTargets.length
+                      ? '补录图片附件'
+                      : '没有需要搬家的新记录'
+                }}
+              </span>
             </button>
           </div>
         </div>
       </template>
 
       <template v-else-if="phase === 'importing'">
-        <div class="p-4 border border-border rounded-ylf bg-bg/60 space-y-2">
+        <div class="p-4 border border-border rounded-ylf bg-bg/60 space-y-2.5">
           <div class="text-xs text-fg-muted flex items-center justify-between tabular-nums">
-            <span>正在写入本地待办…</span>
+            <span v-if="syncingCloud || store.syncing">正在上传待办到云乐坊云端（待发送 {{ store.pendingCount }} 条）…</span>
+            <span v-else-if="transferringAttachments">正在转存微软图片附件至云端并生成迁移报告…</span>
+            <span v-else>正在写入本地待办…</span>
             <span>{{ importProgress.done }} / {{ importProgress.total }}（{{ importProgressPercent }}%）</span>
           </div>
           <div class="rounded-ylf-pill bg-bg-soft h-2 w-full overflow-hidden">
@@ -617,11 +1127,15 @@ onMounted(async () => {
         <div class="space-y-4">
           <div class="text-sm p-4 border border-border rounded-ylf bg-bg/60 space-y-2.5">
             <p class="text-fg">
-              本地已保存 <strong class="font-semibold">{{ commitResult.importedLists }}</strong> 个清单与
-              <strong class="text-brand font-semibold">{{ commitResult.importedTasks }}</strong> 条待办。
+              本次共处理 <strong class="font-semibold">{{ commitResult.importedLists }}</strong> 个新清单与
+              <strong class="text-brand font-semibold">{{ commitResult.importedTasks }}</strong> 条新待办
+              <template v-if="importedAttachmentsCount > 0">
+                ，并转存 <strong class="text-accent-green-text font-semibold">{{ importedAttachmentsCount }}</strong> 张图片附件
+              </template>
+              。
             </p>
-            <p v-if="commitResult.skipped > 0" class="text-xs text-fg-muted">
-              另有 {{ commitResult.skipped }} 条已存在的记录被自动跳过。
+            <p v-if="commitResult.skipped > 0 || (plan && plan.skippedTasksCount > 0)" class="text-xs text-fg-muted">
+              另有 {{ (plan?.skippedTasksCount ?? 0) + commitResult.skipped }} 条已存在或曾删除的记录已自动去重跳过。
             </p>
 
             <template v-if="expectedTargetUid && expectedTargetUid !== GUEST_PARTITION">
@@ -630,42 +1144,88 @@ onMounted(async () => {
                 <span>正在上传到云乐坊云端（待发送 {{ store.pendingCount }} 条）…</span>
               </p>
 
-              <div
-                v-else-if="rejectedCount > 0 || syncOutcome === 'error' || syncOutcome === 'conflict'"
-                class="text-xs text-danger-text p-3 border border-danger/25 rounded-ylf-sm bg-danger-soft space-y-1"
-              >
-                <p class="font-medium flex gap-1.5 items-center">
-                  <span class="i-lucide-alert-triangle shrink-0 size-4" />
-                  <span v-if="rejectedCount > 0">
-                    其中 {{ rejectedCount }} 条记录未通过云端校验并已被移除（本地保留 {{ Math.max(0, commitResult.importedIds.length - rejectedCount) }} 条）。
-                  </span>
-                  <span v-else>
-                    部分更改在同步到云端时遇到问题，本地待发送 {{ store.pendingCount }} 条。
-                  </span>
+              <p v-else-if="transferringAttachments" class="text-xs text-fg-muted flex gap-1.5 items-center">
+                <span class="i-lucide-image text-brand shrink-0 size-4 animate-pulse" />
+                <span>正在转存微软图片附件至云端并生成迁移报告…</span>
+              </p>
+
+              <div v-else class="text-xs space-y-1.5">
+                <p v-if="cloudConfirmedCount > 0" class="text-accent-green-text flex gap-1.5 items-center">
+                  <span class="i-lucide-cloud shrink-0 size-4" />
+                  <span>云端已确认同步：<strong>{{ cloudConfirmedCount }}</strong> 条记录。</span>
                 </p>
-                <p v-for="(msg, idx) in syncErrorMessages" :key="idx" class="opacity-90">
-                  · {{ msg }}
+
+                <p v-if="localOnlyCount > 0" class="text-warning-text flex gap-1.5 items-center">
+                  <span class="i-lucide-hard-drive shrink-0 size-4" />
+                  <span>仅暂存本机浏览器：<strong>{{ localOnlyCount }}</strong> 条记录（超额或离线暂缓，恢复名额或网络后自动上传）。</span>
+                </p>
+
+                <div
+                  v-if="rejectedCount > 0 || syncOutcome === 'error' || syncOutcome === 'conflict'"
+                  class="text-danger-text p-3 border border-danger/25 rounded-ylf-sm bg-danger-soft space-y-1"
+                >
+                  <p class="font-medium flex gap-1.5 items-center">
+                    <span class="i-lucide-alert-triangle shrink-0 size-4" />
+                    <span v-if="rejectedCount > 0">
+                      其中 {{ rejectedCount }} 条记录未通过云端校验并已被移除。
+                    </span>
+                    <span v-else>
+                      部分更改在同步到云端时遇到问题，本地待发送 {{ store.pendingCount }} 条。
+                    </span>
+                  </p>
+                  <p v-for="(msg, idx) in syncErrorMessages" :key="idx" class="opacity-90">
+                    · {{ msg }}
+                  </p>
+                </div>
+
+                <p v-else-if="syncOutcome === 'reauth_required' || needsReauth" class="text-warning-text flex gap-1.5 items-center">
+                  <span class="i-lucide-key-round shrink-0 size-4" />
+                  <span>云乐坊登录授权已过期，待上传 {{ store.pendingCount }} 条更改已保存在本地，重新登录后自动同步。</span>
                 </p>
               </div>
-
-              <p v-else-if="syncOutcome === 'reauth_required' || needsReauth" class="text-xs text-warning-text flex gap-1.5 items-center">
-                <span class="i-lucide-key-round shrink-0 size-4" />
-                <span>云乐坊登录授权已过期，待上传 {{ store.pendingCount }} 条更改已保存在本地，重新登录后自动同步。</span>
-              </p>
-
-              <p v-else-if="syncOutcome === 'offline' || store.pendingCount > 0" class="text-xs text-fg-muted flex gap-1.5 items-center">
-                <span class="i-lucide-clock text-warning-text shrink-0 size-4" />
-                <span>当前待上传 {{ store.pendingCount }} 条变更，恢复连接后将在工作台自动同步。</span>
-              </p>
-
-              <p v-else-if="syncOutcome === 'synced'" class="text-xs text-accent-green-text flex gap-1.5 items-center">
-                <span class="i-lucide-cloud shrink-0 size-4" />
-                <span>云端已确认同步完成（共确认 {{ commitResult.importedIds.length }} 条记录）。</span>
-              </p>
             </template>
           </div>
 
-          <div class="flex justify-end">
+          <div
+            v-if="visibleSkippedAttachments.length > 0"
+            class="p-3.5 border border-warning/35 rounded-ylf bg-warning-soft/50 space-y-2"
+          >
+            <div class="flex gap-2 items-center justify-between">
+              <p class="text-xs text-warning-text font-semibold flex gap-1.5 items-center">
+                <span class="i-lucide-file-warning shrink-0 size-4" />
+                <span>未自动迁入的微软附件明细（{{ visibleSkippedAttachments.length }} 项）</span>
+              </p>
+            </div>
+            <ul class="text-[11px] text-fg-muted max-h-160px overflow-y-auto space-y-1">
+              <li
+                v-for="(item, idx) in visibleSkippedAttachments.slice(0, 30)"
+                :key="`${item.taskId}-${idx}`"
+                class="flex gap-2 items-baseline justify-between"
+              >
+                <span class="truncate">
+                  <strong class="text-fg font-medium">{{ item.attachmentName }}</strong>
+                  <template v-if="item.taskTitle">（{{ item.taskTitle }}）</template>
+                </span>
+                <span class="text-warning-text shrink-0">{{ SKIP_REASON_LABELS[item.reason] }}</span>
+              </li>
+              <li v-if="visibleSkippedAttachments.length > 30" class="text-fg-subtle">
+                … 其余 {{ visibleSkippedAttachments.length - 30 }} 项请下载完整迁移报告查看
+              </li>
+            </ul>
+          </div>
+
+          <div class="flex flex-wrap gap-2.5 items-center justify-between">
+            <button
+              v-if="latestReport"
+              type="button"
+              class="text-xs text-fg font-medium px-3.5 py-2 border border-border rounded-ylf-sm bg-surface inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-bg-soft"
+              @click="handleDownloadReport"
+            >
+              <span class="i-lucide-download size-4" />
+              <span>下载迁移报告 (JSON)</span>
+            </button>
+            <span v-else />
+
             <button
               type="button"
               class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover"
@@ -691,7 +1251,7 @@ onMounted(async () => {
             @click="handleRetryAuth"
           >
             <span class="i-lucide-refresh-cw size-4.5" />
-            重新授权导入
+            重新授权搬家
           </button>
           <button
             type="button"

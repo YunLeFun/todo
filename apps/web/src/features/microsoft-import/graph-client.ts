@@ -5,6 +5,7 @@ import type {
   MsTodoLinkedResource,
   MsTodoListBundle,
   MsTodoTask,
+  MsTodoTaskAttachment,
   MsTodoTaskList,
 } from './types'
 import { MICROSOFT_GRAPH_ORIGIN } from '@/config/env'
@@ -484,4 +485,26 @@ export async function fetchMicrosoftTodoWorkspace(
     lists: bundles,
     fetchedAt: Date.now(),
   }
+}
+
+/**
+ * Fetch attachment metadata for a single Microsoft To Do task (read-only) for migration reporting.
+ */
+export async function fetchMicrosoftTaskAttachmentsMeta(
+  accessToken: string,
+  msListId: string,
+  msTaskId: string,
+  options: {
+    graphOrigin?: string
+    fetchImpl?: typeof fetch
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>
+    signal?: AbortSignal
+  } = {},
+): Promise<MsTodoTaskAttachment[]> {
+  const graphOrigin = (options.graphOrigin || MICROSOFT_GRAPH_ORIGIN).replace(/\/+$/, '')
+  const expectedOrigin = new URL(graphOrigin).origin
+  const fetchImpl = options.fetchImpl ?? fetch
+  const sleep = options.sleep ?? defaultSleep
+  const url = `${graphOrigin}/v1.0/me/todo/lists/${encodeURIComponent(msListId)}/tasks/${encodeURIComponent(msTaskId)}/attachments`
+  return fetchAllPages<MsTodoTaskAttachment>(url, accessToken, expectedOrigin, fetchImpl, sleep, options.signal)
 }

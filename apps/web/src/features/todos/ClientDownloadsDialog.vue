@@ -8,27 +8,82 @@ import {
   DialogRoot,
   DialogTitle,
 } from 'reka-ui'
-import { computed } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { getTodoClientDownloadsConfig } from '@/config/env'
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt: () => Promise<void>
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
+}
 
 const open = defineModel<boolean>('open', { required: true })
 
 const downloadsConfig = computed(() => getTodoClientDownloadsConfig())
 
-const platformHint = computed<'ios' | 'android' | 'desktop'>(() => {
+const platformHint = computed<'ios' | 'macos' | 'android' | 'windows' | 'desktop'>(() => {
   if (typeof navigator === 'undefined')
     return 'desktop'
   const ua = navigator.userAgent || ''
   if (/iphone|ipad|ipod/i.test(ua))
     return 'ios'
+  if (/macintosh|mac os x/i.test(ua))
+    return 'macos'
   if (/android/i.test(ua))
     return 'android'
+  if (/windows/i.test(ua))
+    return 'windows'
   return 'desktop'
 })
 
 const hasAnyIosLink = computed(() =>
   Boolean(downloadsConfig.value.iosAppStoreUrl || downloadsConfig.value.iosTestFlightUrl),
 )
+
+const hasAnyMacosLink = computed(() =>
+  Boolean(downloadsConfig.value.macosAppStoreUrl || downloadsConfig.value.macosDmgUrl),
+)
+
+const deferredInstallPrompt = ref<BeforeInstallPromptEvent | null>(null)
+const pwaInstalledHint = ref(false)
+
+function handleBeforeInstallPrompt(event: Event) {
+  event.preventDefault()
+  deferredInstallPrompt.value = event as BeforeInstallPromptEvent
+}
+
+function handleAppInstalled() {
+  deferredInstallPrompt.value = null
+  pwaInstalledHint.value = true
+}
+
+onMounted(() => {
+  if (typeof window === 'undefined')
+    return
+  window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt)
+  window.addEventListener('appinstalled', handleAppInstalled)
+})
+
+onBeforeUnmount(() => {
+  if (typeof window === 'undefined')
+    return
+  window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt)
+  window.removeEventListener('appinstalled', handleAppInstalled)
+})
+
+async function triggerPwaInstall() {
+  const promptEvent = deferredInstallPrompt.value
+  if (!promptEvent)
+    return
+  await promptEvent.prompt()
+  try {
+    const choice = await promptEvent.userChoice
+    if (choice.outcome === 'accepted')
+      pwaInstalledHint.value = true
+  }
+  finally {
+    deferredInstallPrompt.value = null
+  }
+}
 </script>
 
 <template>
@@ -36,7 +91,7 @@ const hasAnyIosLink = computed(() =>
     <DialogPortal>
       <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
       <DialogContent
-        class="p-6 border border-border rounded-ylf-lg bg-surface max-w-520px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        class="p-6 border border-border rounded-ylf-lg bg-surface max-h-[85vh] max-w-540px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed overflow-y-auto z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
       >
         <div class="flex gap-3 items-start justify-between">
           <div>
@@ -122,6 +177,121 @@ const hasAnyIosLink = computed(() =>
             <p v-else class="text-xs text-fg-subtle">
               App Store / TestFlight 即将开放
             </p>
+          </div>
+
+          <div
+            data-platform="macos"
+            class="p-4 border rounded-ylf bg-bg/60 space-y-3"
+            :class="platformHint === 'macos' ? 'border-brand/50 bg-brand-soft/25' : 'border-border/80'"
+          >
+            <div class="flex gap-3 items-start">
+              <span
+                class="text-fg rounded-ylf-sm bg-fg/6 flex shrink-0 size-9 ring-1 ring-border items-center justify-center"
+                aria-hidden="true"
+              >
+                <span class="i-lucide-laptop size-4.5" />
+              </span>
+              <div class="flex-1 min-w-0">
+                <div class="flex gap-2 items-center">
+                  <h3 class="text-sm text-fg font-semibold">
+                    macOS 原生桌面端
+                  </h3>
+                  <span
+                    v-if="platformHint === 'macos'"
+                    class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-ylf-pill bg-brand-soft"
+                  >
+                    当前设备推荐
+                  </span>
+                </div>
+                <p class="text-xs text-fg-muted mt-1">
+                  SwiftUI 三栏原生客户端 · 快捷键导航 · 本地系统通知 · 快速新建
+                </p>
+              </div>
+            </div>
+
+            <div v-if="hasAnyMacosLink" class="flex flex-wrap gap-2">
+              <a
+                v-if="downloadsConfig.macosAppStoreUrl"
+                :href="downloadsConfig.macosAppStoreUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-xs text-white font-medium px-3 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:opacity-92"
+              >
+                <span class="i-lucide-download size-3.5" />
+                <span>Mac App Store</span>
+                <span class="i-lucide-external-link opacity-80 size-3" />
+              </a>
+              <a
+                v-if="downloadsConfig.macosDmgUrl"
+                :href="downloadsConfig.macosDmgUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-xs font-medium px-3 py-2 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center"
+                :class="downloadsConfig.macosAppStoreUrl
+                  ? 'border border-border bg-surface text-fg hover:bg-bg-soft'
+                  : 'bg-brand text-white hover:opacity-92'"
+              >
+                <span class="i-lucide-hard-drive-download size-3.5" />
+                <span>下载 DMG 安装包</span>
+                <span class="i-lucide-external-link opacity-80 size-3" />
+              </a>
+            </div>
+            <p v-else class="text-xs text-fg-subtle">
+              Mac App Store / DMG 安装包可在 Releases 获取或从源码构建（亦可通过下方浏览器 PWA 安装至程序坞）
+            </p>
+          </div>
+
+          <div
+            data-platform="desktop-pwa"
+            class="p-4 border rounded-ylf bg-bg/60 space-y-3"
+            :class="platformHint === 'windows' || platformHint === 'desktop' ? 'border-brand/50 bg-brand-soft/25' : 'border-border/80'"
+          >
+            <div class="flex gap-3 items-start">
+              <span
+                class="text-brand rounded-ylf-sm bg-brand-soft flex shrink-0 size-9 ring-1 ring-brand/25 items-center justify-center"
+                aria-hidden="true"
+              >
+                <span class="i-lucide-monitor-down size-4.5" />
+              </span>
+              <div class="flex-1 min-w-0">
+                <div class="flex gap-2 items-center">
+                  <h3 class="text-sm text-fg font-semibold">
+                    Windows / 桌面端 PWA
+                  </h3>
+                  <span
+                    v-if="platformHint === 'windows' || platformHint === 'desktop'"
+                    class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-ylf-pill bg-brand-soft"
+                  >
+                    当前设备推荐
+                  </span>
+                </div>
+                <p class="text-xs text-fg-muted mt-1">
+                  Edge / Chrome 一键安装为独立桌面窗口 · 支持离线缓存与快捷键
+                </p>
+              </div>
+            </div>
+
+            <div class="space-y-1.5">
+              <div v-if="deferredInstallPrompt" class="flex flex-wrap gap-2 items-center">
+                <button
+                  type="button"
+                  class="text-xs text-white font-medium px-3 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:opacity-92"
+                  @click="triggerPwaInstall"
+                >
+                  <span class="i-lucide-download size-3.5" />
+                  <span>安装为桌面应用（PWA）</span>
+                </button>
+              </div>
+              <p v-else-if="pwaInstalledHint" class="text-xs text-accent-green-text font-medium">
+                已触发桌面端 PWA 安装，请在桌面或应用列表打开云待办。
+              </p>
+              <p v-else class="text-xs text-fg-muted leading-relaxed">
+                使用 Edge 或 Chrome 打开本页，点击地址栏右侧「安装应用」图标，或打开浏览器菜单选择「应用 → 将此站点安装为应用」。
+              </p>
+              <p class="text-[11px] text-fg-subtle">
+                提示：PWA 本地通知仅在浏览器或独立应用窗口进程保持运行时触发；若需息屏/关窗后准时提醒，建议搭配手机或 macOS 客户端。
+              </p>
+            </div>
           </div>
 
           <div

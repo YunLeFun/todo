@@ -3,7 +3,6 @@ import { onClickOutside, useOnline } from '@vueuse/core'
 import { computed, nextTick, ref, watch } from 'vue'
 import { getTodoClientDownloadsConfig } from '@/config/env'
 import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
-import { useMicrosoftSync } from '@/features/microsoft-import'
 import { formatRelativeTimestamp } from './date-utils'
 import { GUEST_PARTITION, useTodoStore } from './store'
 import { useToast } from './use-toast'
@@ -12,6 +11,7 @@ const emit = defineEmits<{
   openMicrosoftImport: []
   openIntegrations: []
   openDownloads: []
+  openAbout: []
 }>()
 
 const downloadsConfig = computed(() => getTodoClientDownloadsConfig())
@@ -38,7 +38,6 @@ const {
   signOutGlobal,
 } = useAuth()
 const { showToast } = useToast()
-const msSync = useMicrosoftSync()
 const isOnline = useOnline()
 const { entitlements, loading: entitlementsLoading, refreshEntitlements } = useEntitlements()
 const accountRefreshing = computed(() => entitlementsLoading.value || refreshingProfile.value)
@@ -497,13 +496,7 @@ async function handleUpgradeProfileScope() {
           @click="closeMenu(); emit('openMicrosoftImport')"
         >
           <span class="i-lucide-cloud-download shrink-0 size-4.5" />
-          <span class="flex-1 truncate">微软 To Do 同步与导入</span>
-          <span
-            v-if="msSync.isConnected.value"
-            class="text-[10px] text-brand px-1.5 py-0.5 rounded-ylf-pill bg-brand-soft shrink-0"
-          >
-            已连接
-          </span>
+          <span class="flex-1 truncate">从微软 To Do 搬家</span>
         </button>
 
         <button
@@ -567,7 +560,7 @@ async function handleUpgradeProfileScope() {
           @click="closeMenu(); emit('openDownloads')"
         >
           <span class="i-lucide-smartphone shrink-0 size-4.5" />
-          <span>下载客户端（iOS / Android）</span>
+          <span>下载客户端（iOS / macOS / Android / 桌面端）</span>
         </button>
 
         <a
@@ -594,6 +587,16 @@ async function handleUpgradeProfileScope() {
           <span class="i-lucide-file-code-2 shrink-0 size-4.5" />
           <span>API 交互文档</span>
         </a>
+
+        <button
+          type="button"
+          role="menuitem"
+          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+          @click="closeMenu(); emit('openAbout')"
+        >
+          <span class="i-lucide-info shrink-0 size-4.5" />
+          <span>关于云待办</span>
+        </button>
 
         <template v-if="isAuthenticated || needsReauth">
           <div class="my-1 bg-border h-px" role="separator" />

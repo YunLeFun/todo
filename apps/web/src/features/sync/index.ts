@@ -1,4 +1,5 @@
 export * from './api-client'
+export * from './categories'
 export * from './notes'
 export * from './realtime-events'
 export * from './recurrence'

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { SharedMemberView, SharedTaskRecord } from './types'
 import { computed } from 'vue'
-import { extractDueDateInput } from '@/features/sync'
+import { extractDueDateInput, getCategoryColorStyle, readTaskCategories } from '@/features/sync'
 import { formatDueDateMeta } from '@/features/todos/date-utils'
 import { STATUS_LABELS } from '@/features/todos/store'
 import MemberAvatar from './MemberAvatar.vue'
@@ -22,9 +22,13 @@ const emit = defineEmits<{
   select: [taskId: string]
   toggleComplete: [taskId: string]
   toggleImportant: [taskId: string]
+  selectCategory: [category: string]
 }>()
 
 const value = computed(() => props.task.value)
+const categories = computed(() => readTaskCategories(value.value?.categories))
+const visibleCategories = computed(() => categories.value.slice(0, 3))
+const overflowCategoryCount = computed(() => Math.max(0, categories.value.length - 3))
 const isCompleted = computed(() => value.value?.status === 'completed')
 const isImportant = computed(() => value.value?.importance === 'high')
 
@@ -164,6 +168,29 @@ const completerName = computed(() => {
           <template v-if="isCompleted && completerName">
             · {{ completerName }} 完成
           </template>
+        </span>
+      </div>
+
+      <div
+        v-if="visibleCategories.length > 0"
+        class="mt-1.5 flex flex-wrap gap-1.5 items-center"
+      >
+        <button
+          v-for="tag in visibleCategories"
+          :key="tag"
+          type="button"
+          class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex shrink-0 gap-1.5 max-w-120px cursor-pointer transition items-center hover:opacity-85"
+          :class="getCategoryColorStyle(tag).pill"
+          @click.stop="emit('selectCategory', tag)"
+        >
+          <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+          <span class="truncate">{{ tag }}</span>
+        </button>
+        <span
+          v-if="overflowCategoryCount > 0"
+          class="text-[11px] text-fg-subtle shrink-0 tabular-nums"
+        >
+          +{{ overflowCategoryCount }}
         </span>
       </div>
     </div>

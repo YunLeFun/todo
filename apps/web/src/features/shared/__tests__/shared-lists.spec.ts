@@ -219,6 +219,54 @@ describe('projectPersonalTasksForSharedCopy', () => {
     expect(result.projectedTasks).toHaveLength(1)
     expect(result.omittedSummary.oversizedSkipped).toBe(0)
   })
+
+  it('projects, normalizes, deduplicates after truncation, and drops categories as last-resort 32 KiB fallback', () => {
+    const repeatedLongA = `${'甲'.repeat(32)}一`
+    const repeatedLongB = `${'甲'.repeat(32)}二`
+    const tasks: TodoTaskItem[] = [
+      {
+        id: 'cats-proj',
+        version: 1,
+        updatedAt: '2026-12-14T00:00:00Z',
+        value: {
+          title: '带多标签任务',
+          status: 'notStarted',
+          categories: [
+            '＃ #Work',
+            'work',
+            repeatedLongA,
+            repeatedLongB,
+            ...Array.from({ length: 12 }, (_, i) => `tag-${i}`),
+          ],
+        },
+      },
+      {
+        id: 'cats-fallback',
+        version: 1,
+        updatedAt: '2026-12-14T00:00:00Z',
+        value: {
+          title: '极限载荷待办',
+          status: 'notStarted',
+          categories: Array.from({ length: 10 }, (_, i) => `fallback-${i}-${'x'.repeat(20)}`),
+          checklistItems: Array.from({ length: 100 }, (_, i) => ({
+            id: `s-${String(i).padStart(3, '0')}`,
+            displayName: 'B'.repeat(268),
+            isChecked: false,
+          })),
+        },
+      },
+    ]
+
+    const res = projectPersonalTasksForSharedCopy(tasks)
+    expect(res.projectedTasks).toHaveLength(2)
+    expect(res.omittedSummary.categoriesTrimmed).toBeGreaterThanOrEqual(1)
+    expect(res.projectedTasks[0]!.categories).toHaveLength(10)
+    expect(res.projectedTasks[0]!.categories![0]).toBe('Work')
+    expect(res.projectedTasks[0]!.categories![1]).toBe('甲'.repeat(32))
+    // repeatedLongB collided with repeatedLongA after 32-char truncation, so tag-0 was kept instead of duplicate
+    expect(res.projectedTasks[0]!.categories![2]).toBe('tag-0')
+    expect(res.projectedTasks[1]!.categories).toBeUndefined()
+  })
 })
 
 describe('useSharedListsStore', () => {

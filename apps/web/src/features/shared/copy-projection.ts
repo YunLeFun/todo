@@ -1,6 +1,12 @@
 import type { SharedTaskChecklistItem, SharedTaskLinkedResource, SharedTaskValue } from './types'
 import type { TodoTaskItem } from '@/features/todos/store'
-import { extractPlainTextNote } from '@/features/sync'
+import {
+  extractPlainTextNote,
+  MAX_TASK_CATEGORIES,
+  MAX_TASK_CATEGORY_LENGTH,
+  normalizeCategories,
+  readTaskCategories,
+} from '@/features/sync'
 
 export interface CopyProjectionResult {
   projectedTasks: SharedTaskValue[]
@@ -13,6 +19,7 @@ export interface CopyProjectionResult {
     remindersStripped: number
     myDayStripped: number
     invalidLinksDropped: number
+    categoriesTrimmed: number
     oversizedTrimmed: number
     oversizedSkipped: number
   }
@@ -90,17 +97,69 @@ function measureServerTaskBytes(value: SharedTaskValue): number {
   return Math.max(compact, measurePgJsonbTextBytes(value))
 }
 
-function fitSharedTaskWithinByteLimit(value: SharedTaskValue): { fitted: SharedTaskValue, trimmed: boolean } | null {
+function fitSharedTaskWithinByteLimit(
+  value: SharedTaskValue,
+): { fitted: SharedTaskValue, trimmed: boolean, categoriesDropped: boolean } | null {
   if (measureServerTaskBytes(value) <= MAX_SHARED_TASK_VALUE_BYTES)
-    return { fitted: value, trimmed: false }
+    return { fitted: value, trimmed: false, categoriesDropped: false }
 
-  if (!value.body?.content)
-    return null
+  const tryDropCategories = (candidate: SharedTaskValue): SharedTaskValue | null => {
+    if (!candidate.categories?.length)
+      return null
+    const withoutCats: SharedTaskValue = { ...candidate }
+    delete withoutCats.categories
+    return measureServerTaskBytes(withoutCats) <= MAX_SHARED_TASK_VALUE_BYTES
+      ? withoutCats
+      : null
+  }
+
+  if (!value.body?.content) {
+    const fallback = tryDropCategories(value)
+    return fallback
+      ? { fitted: fallback, trimmed: false, categoriesDropped: true }
+      : null
+  }
 
   const withoutBody: SharedTaskValue = { ...value }
   delete withoutBody.body
-  if (measureServerTaskBytes(withoutBody) > MAX_SHARED_TASK_VALUE_BYTES)
-    return null
+  if (measureServerTaskBytes(withoutBody) > MAX_SHARED_TASK_VALUE_BYTES) {
+    const withoutBodyAndCats = tryDropCategories(withoutBody)
+    if (!withoutBodyAndCats)
+      return null
+    // Binary search body budget on top of withoutCats
+    const valueNoCats: SharedTaskValue = { ...value }
+    delete valueNoCats.categories
+    const chars = Array.from(value.body.content)
+    let low = 0
+    let high = chars.length
+    let best = ''
+    while (low <= high) {
+      const mid = (low + high) >> 1
+      const candidateContent = mid === 0
+        ? ''
+        : `${chars.slice(0, mid).join('')}…`
+      const candidate: SharedTaskValue = candidateContent.trim()
+        ? {
+            ...valueNoCats,
+            body: { content: candidateContent, contentType: 'text' },
+          }
+        : withoutBodyAndCats
+      if (measureServerTaskBytes(candidate) <= MAX_SHARED_TASK_VALUE_BYTES) {
+        best = candidateContent
+        low = mid + 1
+      }
+      else {
+        high = mid - 1
+      }
+    }
+    const fitted: SharedTaskValue = best.trim()
+      ? {
+          ...valueNoCats,
+          body: { content: best, contentType: 'text' },
+        }
+      : withoutBodyAndCats
+    return { fitted, trimmed: true, categoriesDropped: true }
+  }
 
   const chars = Array.from(value.body.content)
   let low = 0
@@ -132,7 +191,7 @@ function fitSharedTaskWithinByteLimit(value: SharedTaskValue): { fitted: SharedT
         body: { content: best, contentType: 'text' },
       }
     : withoutBody
-  return { fitted, trimmed: true }
+  return { fitted, trimmed: true, categoriesDropped: false }
 }
 
 function isValidHttpUrl(raw: string): boolean {
@@ -178,6 +237,7 @@ export function projectPersonalTasksForSharedCopy(
     remindersStripped: 0,
     myDayStripped: 0,
     invalidLinksDropped: 0,
+    categoriesTrimmed: 0,
     oversizedTrimmed: 0,
     oversizedSkipped: 0,
   }
@@ -273,6 +333,23 @@ export function projectPersonalTasksForSharedCopy(
         projected.linkedResources = links
     }
 
+    let taskCategoriesTrimmed = false
+    const rawCats = readTaskCategories(src.categories)
+    if (rawCats.length > 0) {
+      const projectedCats = normalizeCategories(rawCats, {
+        maxItems: MAX_TASK_CATEGORIES,
+        maxCodePoints: MAX_TASK_CATEGORY_LENGTH,
+      })
+      if (
+        projectedCats.length !== rawCats.length
+        || rawCats.some((item, idx) => item !== projectedCats[idx])
+      ) {
+        taskCategoriesTrimmed = true
+      }
+      if (projectedCats.length > 0)
+        projected.categories = projectedCats
+    }
+
     if (Array.isArray(src.attachments) && src.attachments.length > 0)
       omittedSummary.attachmentsStripped += 1
     if (src.recurrence)
@@ -287,6 +364,8 @@ export function projectPersonalTasksForSharedCopy(
       omittedSummary.oversizedSkipped += 1
       continue
     }
+    if (taskCategoriesTrimmed || fit.categoriesDropped)
+      omittedSummary.categoriesTrimmed += 1
     if (fit.trimmed)
       omittedSummary.oversizedTrimmed += 1
 

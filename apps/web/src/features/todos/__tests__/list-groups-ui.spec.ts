@@ -552,4 +552,119 @@ describe('list group UI components', () => {
       })
     }
   })
+
+  it('supports personal category pills, progressive filter recovery, QuickAddBar tag attachment, and IME-guarded TaskDetailDrawer editing', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const activeStore = useTodoStore()
+    activeStore.configureDeps({
+      storage,
+      groupStorage: createMemoryGroupStorage(),
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+      isOnline: () => false,
+    })
+
+    await activeStore.switchPartition(null)
+    await activeStore.createTask({
+      title: '带标签待办',
+      categories: ['工作'],
+    })
+    await activeStore.createTask({ title: '普通待办' })
+    const taggedTask = activeStore.tasks.find(t => t.value.title === '带标签待办')!
+
+    const container = document.body.appendChild(document.createElement('div'))
+    activeStore.selectedTaskId = taggedTask.id
+
+    const Host2 = defineComponent({
+      components: { TaskListPane, TaskDetailDrawer },
+      setup() {
+        return { store: activeStore }
+      },
+      template: `
+        <div>
+          <TaskListPane />
+          <TaskDetailDrawer :task="store.selectedTask" />
+        </div>
+      `,
+    })
+    const app2 = createApp(Host2)
+    app2.use(pinia)
+    app2.mount(container)
+    await nextTick()
+
+    try {
+      // Filter bar visible with "工作"
+      const filterRegion = container.querySelector('[aria-label="标签筛选"]')!
+      expect(filterRegion).not.toBeNull()
+      expect(filterRegion.textContent).toContain('工作')
+
+      // Click pill on TaskItem to filter
+      const row = container.querySelector(`[data-task-id="${taggedTask.id}"]`)!
+      const tagBtn = [
+        ...row.querySelectorAll('button'),
+      ].find(b => b.textContent?.trim() === '工作')!
+      tagBtn.click()
+      await nextTick()
+      expect(activeStore.selectedCategory).toBe('工作')
+      expect(activeStore.activeTasks).toHaveLength(1)
+
+      // QuickAddBar creates task with active selectedCategory
+      const quickInput = container.querySelector<HTMLInputElement>('input[placeholder*="添加待办"]')!
+      quickInput.value = '筛选下新建待办'
+      quickInput.dispatchEvent(new Event('input'))
+      quickInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      const created = activeStore.tasks.find(t => t.value.title === '筛选下新建待办')!
+      expect(created.value.categories).toEqual(['工作'])
+
+      // Removing the tag from both tasks leaves 0 matches, yet clear button recovers cleanly
+      await activeStore.updateTask(taggedTask.id, { categories: [] })
+      await activeStore.updateTask(created.id, { categories: [] })
+      await nextTick()
+      expect(container.textContent).toContain('清除标签筛选')
+      const clearBtn = [
+        ...container.querySelectorAll('button'),
+      ].find(b => b.textContent?.includes('清除标签筛选'))!
+      clearBtn.click()
+      await nextTick()
+      expect(activeStore.selectedCategory).toBeNull()
+
+      // TaskDetailDrawer: IME composition Enter must NOT submit; normal Enter adds tag
+      activeStore.selectedTaskId = taggedTask.id
+      await nextTick()
+      const tagInput = container.querySelector<HTMLInputElement>('input[placeholder*="添加标签"]')!
+      tagInput.value = 'gongzuo'
+      tagInput.dispatchEvent(new Event('input'))
+      tagInput.dispatchEvent(new KeyboardEvent('keydown', {
+        key: 'Enter',
+        isComposing: true,
+        bubbles: true,
+        cancelable: true,
+      }))
+      await nextTick()
+      expect(activeStore.tasks.find(t => t.id === taggedTask.id)?.value.categories ?? []).toEqual([])
+
+      tagInput.value = '#紧急'
+      tagInput.dispatchEvent(new Event('input'))
+      tagInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(activeStore.tasks.find(t => t.id === taggedTask.id)?.value.categories).toEqual(['紧急'])
+    }
+    finally {
+      app2.unmount()
+      container.remove()
+    }
+  })
 })

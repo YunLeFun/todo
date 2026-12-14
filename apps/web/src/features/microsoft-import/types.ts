@@ -41,8 +41,45 @@ export interface MsTodoTask {
   'checklistItems@odata.nextLink'?: string
   'linkedResources'?: MsTodoLinkedResource[]
   'linkedResources@odata.nextLink'?: string
+  'hasAttachments'?: boolean
   'createdDateTime'?: string
   'lastModifiedDateTime'?: string
+}
+
+export interface MsTodoTaskAttachment {
+  '@odata.type'?: string
+  'id'?: string
+  'name'?: string
+  'contentType'?: string
+  'size'?: number
+}
+
+export type MicrosoftAttachmentSkipReason
+  = | 'non_image'
+    | 'too_large'
+    | 'quota_exceeded'
+    | 'max_per_task'
+    | 'invalid_image'
+    | 'download_failed'
+    | 'permission_denied'
+    | 'already_exists'
+    | 'membership_required'
+    | 'attachments_unavailable'
+    | 'local_only'
+
+export interface MicrosoftAttachmentSkippedItem {
+  taskId: string
+  taskTitle?: string
+  attachmentName: string
+  contentType?: string
+  size?: number
+  reason: MicrosoftAttachmentSkipReason
+}
+
+export interface MicrosoftAttachmentTransferReport {
+  importedCount: number
+  skippedCount: number
+  skippedItems: MicrosoftAttachmentSkippedItem[]
 }
 
 export interface MsTodoTaskList {
@@ -70,6 +107,7 @@ export interface MsImportPendingFlow {
   codeVerifier: string
   redirectUri: string
   targetUid: string
+  targetSessionId?: string | null
   createdAt: number
   mode?: MsImportFlowMode
   includeCompleted?: boolean
@@ -95,6 +133,8 @@ export interface MsLastSyncSummary {
   filteredCompleted: number
   oversizedTasks: number
   cloudSynced: boolean
+  importedAttachments?: number
+  skippedAttachments?: number
 }
 
 export interface MsConnectionMetadata {
@@ -139,6 +179,13 @@ export type MsImportRecordInput
   = | { id: string, kind: 'list', value: TodoListValue }
     | { id: string, kind: 'task', value: TodoTaskValue }
 
+export interface MsAttachmentTarget {
+  targetTaskId: string
+  msListId: string
+  msTaskId: string
+  taskTitle?: string
+}
+
 export interface MsImportPlan {
   items: MsImportRecordInput[]
   newListsCount: number
@@ -148,4 +195,5 @@ export interface MsImportPlan {
   oversizedTasksCount: number
   oversizedTaskTitles: string[]
   listSummaries: MsImportListSummary[]
+  attachmentTargets: MsAttachmentTarget[]
 }

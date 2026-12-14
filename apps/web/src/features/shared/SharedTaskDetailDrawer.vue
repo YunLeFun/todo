@@ -3,13 +3,24 @@ import type { SharedTaskChecklistItem, SharedTaskLinkedResource, SharedTaskRecor
 import type { TodoStatus } from '@/features/sync'
 import { computed, shallowRef, watch } from 'vue'
 import { useAuth } from '@/features/auth'
-import { extractDueDateInput, TODO_STATUSES } from '@/features/sync'
+import {
+  categoriesEqual,
+  extractDueDateInput,
+  getCategoryColorStyle,
+  MAX_TASK_CATEGORIES,
+  mergeNewCategory,
+  PRESET_CATEGORIES,
+  readTaskCategories,
+  TODO_STATUSES,
+} from '@/features/sync'
 import { STATUS_LABELS } from '@/features/todos/store'
+import { useToast } from '@/features/todos/use-toast'
 import MemberAvatar from './MemberAvatar.vue'
 import { useSharedListsStore } from './store'
 
 const sharedStore = useSharedListsStore()
 const { uid } = useAuth()
+const { showToast } = useToast()
 
 const task = computed(() => sharedStore.selectedTask)
 const listId = computed(() => sharedStore.activeSharedListId)
@@ -19,16 +30,21 @@ const activeMembers = computed(() => (sharedStore.activeSnapshot?.members ?? [])
 const titleDraft = shallowRef('')
 const noteDraft = shallowRef('')
 const dueDateDraft = shallowRef('')
+const categoriesDraft = shallowRef<string[]>([])
 const editingTaskId = shallowRef<string | null>(null)
 const draftBaseVersion = shallowRef<number | null>(null)
 const titleDirty = shallowRef(false)
 const noteDirty = shallowRef(false)
 const dueDateDirty = shallowRef(false)
+const categoriesDirty = shallowRef(false)
 const newStepTitle = shallowRef('')
+const newCategoryInput = shallowRef('')
 const newLinkUrl = shallowRef('')
 const newLinkTitle = shallowRef('')
 const saving = shallowRef(false)
 const deleting = shallowRef(false)
+let saveQueue: Promise<unknown> = Promise.resolve()
+let inFlightSaves = 0
 
 watch(
   task,
@@ -39,6 +55,9 @@ watch(
       titleDirty.value = false
       noteDirty.value = false
       dueDateDirty.value = false
+      categoriesDirty.value = false
+      categoriesDraft.value = []
+      newCategoryInput.value = ''
       return
     }
     if (next.id !== editingTaskId.value) {
@@ -47,9 +66,12 @@ watch(
       titleDirty.value = false
       noteDirty.value = false
       dueDateDirty.value = false
+      categoriesDirty.value = false
       titleDraft.value = next.value.title
       noteDraft.value = next.value.body?.content ?? ''
       dueDateDraft.value = extractDueDateInput(next.value) ?? ''
+      categoriesDraft.value = readTaskCategories(next.value.categories)
+      newCategoryInput.value = ''
       return
     }
     if (!titleDirty.value)
@@ -58,21 +80,25 @@ watch(
       noteDraft.value = next.value.body?.content ?? ''
     if (!dueDateDirty.value)
       dueDateDraft.value = extractDueDateInput(next.value) ?? ''
-    if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value)
+    if (!categoriesDirty.value)
+      categoriesDraft.value = readTaskCategories(next.value.categories)
+    if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value && !categoriesDirty.value)
       draftBaseVersion.value = next.version
   },
   { immediate: true },
 )
 
-function markFieldDirty(field: 'title' | 'note' | 'dueDate') {
-  if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value && task.value)
+function markFieldDirty(field: 'title' | 'note' | 'dueDate' | 'categories') {
+  if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value && !categoriesDirty.value && task.value)
     draftBaseVersion.value = task.value.version
   if (field === 'title')
     titleDirty.value = true
   else if (field === 'note')
     noteDirty.value = true
-  else
+  else if (field === 'dueDate')
     dueDateDirty.value = true
+  else
+    categoriesDirty.value = true
 }
 
 const activeConflict = computed(() => {
@@ -108,11 +134,9 @@ const completerName = computed(() => (
     : null
 ))
 
-function buildCleanValue(overrides: Partial<SharedTaskValue> = {}): SharedTaskValue | null {
-  if (!task.value?.value)
-    return null
+function buildCleanValueFrom(base: SharedTaskValue, overrides: Partial<SharedTaskValue> = {}): SharedTaskValue {
   const merged: SharedTaskValue = {
-    ...task.value.value,
+    ...base,
     ...overrides,
   }
   if (!merged.body?.content?.trim())
@@ -127,23 +151,61 @@ function buildCleanValue(overrides: Partial<SharedTaskValue> = {}): SharedTaskVa
     delete merged.linkedResources
   if (!merged.assigneeUid)
     delete merged.assigneeUid
+
+  const hasExplicitCategoriesOverride = Object.hasOwn(overrides, 'categories')
+  if (hasExplicitCategoriesOverride) {
+    if (overrides.categories === undefined)
+      delete merged.categories
+    else
+      merged.categories = readTaskCategories(overrides.categories)
+  }
+  else if (categoriesDirty.value) {
+    merged.categories = readTaskCategories(categoriesDraft.value)
+  }
+  else if (merged.categories?.length) {
+    merged.categories = readTaskCategories(merged.categories)
+  }
+  else {
+    delete merged.categories
+  }
   return merged
 }
 
-async function saveMutation(value: SharedTaskValue | null, versionOverride?: number): Promise<SharedTaskRecord | null> {
-  if (!listId.value || !task.value || saving.value)
+async function saveMutation(
+  buildOrValue: SharedTaskValue | null | ((latest: SharedTaskRecord) => SharedTaskValue | null),
+  versionOverride?: number,
+): Promise<SharedTaskRecord | null> {
+  const targetListId = listId.value
+  const targetTaskId = task.value?.id
+  if (!targetListId || !targetTaskId)
     return null
-  saving.value = true
-  try {
-    return await sharedStore.mutateTask(listId.value, {
-      taskId: task.value.id,
-      expectedVersion: versionOverride ?? task.value.version,
-      value,
-    })
+  const run = async (): Promise<SharedTaskRecord | null> => {
+    const latest = sharedStore.activeSnapshot?.tasks.find(t => t.id === targetTaskId && !t.deletedAt)
+    if (!latest?.value)
+      return null
+    const value = typeof buildOrValue === 'function'
+      ? buildOrValue(latest)
+      : buildOrValue
+    if (!value)
+      return null
+    const expectedVersion = versionOverride ?? latest.version
+    inFlightSaves += 1
+    saving.value = true
+    try {
+      return await sharedStore.mutateTask(targetListId, {
+        taskId: targetTaskId,
+        expectedVersion,
+        value,
+      })
+    }
+    finally {
+      inFlightSaves -= 1
+      saving.value = inFlightSaves > 0
+    }
   }
-  finally {
-    saving.value = false
-  }
+  const queued = saveQueue.then(run, run)
+  saveQueue = queued.catch(() => null)
+  return queued
 }
 
 async function handleSaveTitle() {
@@ -160,16 +222,16 @@ async function handleSaveTitle() {
     }
     return
   }
-  const next = buildCleanValue({ title: trimmed })
-  if (next) {
-    const saved = await saveMutation(next, draftBaseVersion.value ?? task.value.version)
-    if (saved?.value) {
-      if (titleDraft.value === submittedRawTitle) {
-        titleDirty.value = false
-        titleDraft.value = saved.value.title
-      }
-      draftBaseVersion.value = saved.version
+  const saved = await saveMutation(
+    latest => buildCleanValueFrom(latest.value!, { title: trimmed }),
+    draftBaseVersion.value ?? task.value.version,
+  )
+  if (saved?.value) {
+    if (titleDraft.value === submittedRawTitle) {
+      titleDirty.value = false
+      titleDraft.value = saved.value.title
     }
+    draftBaseVersion.value = saved.version
   }
 }
 
@@ -186,50 +248,44 @@ async function handleSaveNote() {
     }
     return
   }
-  const next = buildCleanValue({
-    body: submittedNote.trim()
-      ? { content: submittedNote, contentType: 'text' }
-      : undefined,
-  })
-  if (next) {
-    const saved = await saveMutation(next, draftBaseVersion.value ?? task.value.version)
-    if (saved?.value) {
-      if (noteDraft.value === submittedNote) {
-        noteDirty.value = false
-        noteDraft.value = saved.value.body?.content ?? ''
-      }
-      draftBaseVersion.value = saved.version
+  const saved = await saveMutation(
+    latest => buildCleanValueFrom(latest.value!, {
+      body: submittedNote.trim()
+        ? { content: submittedNote, contentType: 'text' }
+        : undefined,
+    }),
+    draftBaseVersion.value ?? task.value.version,
+  )
+  if (saved?.value) {
+    if (noteDraft.value === submittedNote) {
+      noteDirty.value = false
+      noteDraft.value = saved.value.body?.content ?? ''
     }
+    draftBaseVersion.value = saved.version
   }
 }
 
 async function handleStatusChange(nextStatus: TodoStatus) {
   if (!task.value?.value || task.value.value.status === nextStatus)
     return
-  const next = buildCleanValue({ status: nextStatus })
-  if (next)
-    await saveMutation(next)
+  await saveMutation(latest => buildCleanValueFrom(latest.value!, { status: nextStatus }))
 }
 
 async function handleAssigneeChange(nextUid: string) {
   const normalized = nextUid || null
   if (!task.value?.value || (task.value.value.assigneeUid ?? null) === normalized)
     return
-  const next = buildCleanValue({ assigneeUid: normalized })
-  if (next)
-    await saveMutation(next)
+  await saveMutation(latest => buildCleanValueFrom(latest.value!, { assigneeUid: normalized }))
 }
 
 async function handleToggleImportant() {
   if (!task.value?.value)
     return
-  const next = buildCleanValue({
-    importance: task.value.value.importance === 'high'
+  await saveMutation(latest => buildCleanValueFrom(latest.value!, {
+    importance: latest.value!.importance === 'high'
       ? 'normal'
       : 'high',
-  })
-  if (next)
-    await saveMutation(next)
+  }))
 }
 
 async function handleDueDateChange(rawDate: string) {
@@ -237,20 +293,20 @@ async function handleDueDateChange(rawDate: string) {
   dueDateDraft.value = rawDate
   if (!task.value?.value)
     return
-  const next = buildCleanValue({
-    dueDateTime: rawDate
-      ? { dateTime: `${rawDate}T00:00:00.000Z` }
-      : undefined,
-  })
-  if (next) {
-    const saved = await saveMutation(next, draftBaseVersion.value ?? task.value.version)
-    if (saved?.value) {
-      if (dueDateDraft.value === rawDate) {
-        dueDateDirty.value = false
-        dueDateDraft.value = extractDueDateInput(saved.value) ?? ''
-      }
-      draftBaseVersion.value = saved.version
+  const saved = await saveMutation(
+    latest => buildCleanValueFrom(latest.value!, {
+      dueDateTime: rawDate
+        ? { dateTime: `${rawDate}T00:00:00.000Z` }
+        : undefined,
+    }),
+    draftBaseVersion.value ?? task.value.version,
+  )
+  if (saved?.value) {
+    if (dueDateDraft.value === rawDate) {
+      dueDateDirty.value = false
+      dueDateDraft.value = extractDueDateInput(saved.value) ?? ''
     }
+    draftBaseVersion.value = saved.version
   }
 }
 
@@ -258,43 +314,43 @@ async function handleAddStep() {
   const displayName = newStepTitle.value.trim()
   if (!displayName || !task.value?.value)
     return
-  const current = task.value.value.checklistItems ?? []
-  const nextItems: SharedTaskChecklistItem[] = [
-    ...current,
-    {
-      id: crypto.randomUUID(),
-      displayName,
-      isChecked: false,
-    },
-  ]
-  const next = buildCleanValue({ checklistItems: nextItems })
-  if (next) {
-    const saved = await saveMutation(next)
-    if (saved)
-      newStepTitle.value = ''
-  }
+  const stepId = crypto.randomUUID()
+  const saved = await saveMutation((latest) => {
+    const current = latest.value!.checklistItems ?? []
+    const nextItems: SharedTaskChecklistItem[] = [
+      ...current,
+      {
+        id: stepId,
+        displayName,
+        isChecked: false,
+      },
+    ]
+    return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
+  })
+  if (saved)
+    newStepTitle.value = ''
 }
 
 async function handleToggleStep(stepId: string) {
   if (!task.value?.value?.checklistItems)
     return
-  const nextItems = task.value.value.checklistItems.map(item => (
-    item.id === stepId
-      ? { ...item, isChecked: !item.isChecked }
-      : item
-  ))
-  const next = buildCleanValue({ checklistItems: nextItems })
-  if (next)
-    await saveMutation(next)
+  await saveMutation((latest) => {
+    const nextItems = (latest.value!.checklistItems ?? []).map(item => (
+      item.id === stepId
+        ? { ...item, isChecked: !item.isChecked }
+        : item
+    ))
+    return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
+  })
 }
 
 async function handleRemoveStep(stepId: string) {
   if (!task.value?.value?.checklistItems)
     return
-  const nextItems = task.value.value.checklistItems.filter(item => item.id !== stepId)
-  const next = buildCleanValue({ checklistItems: nextItems })
-  if (next)
-    await saveMutation(next)
+  await saveMutation((latest) => {
+    const nextItems = (latest.value!.checklistItems ?? []).filter(item => item.id !== stepId)
+    return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
+  })
 }
 
 async function handleAddLink() {
@@ -311,36 +367,133 @@ async function handleAddLink() {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
     return
 
-  const current = task.value.value.linkedResources ?? []
-  const nextLinks: SharedTaskLinkedResource[] = [
-    ...current,
-    {
-      id: crypto.randomUUID(),
-      webUrl: parsed.toString(),
-      ...(newLinkTitle.value.trim()
-        ? {
-            displayName: newLinkTitle.value.trim(),
-          }
-        : {}),
-    },
-  ]
-  const next = buildCleanValue({ linkedResources: nextLinks })
-  if (next) {
-    const saved = await saveMutation(next)
-    if (saved) {
-      newLinkUrl.value = ''
-      newLinkTitle.value = ''
-    }
+  const linkId = crypto.randomUUID()
+  const displayName = newLinkTitle.value.trim()
+  const saved = await saveMutation((latest) => {
+    const current = latest.value!.linkedResources ?? []
+    const nextLinks: SharedTaskLinkedResource[] = [
+      ...current,
+      {
+        id: linkId,
+        webUrl: parsed.toString(),
+        ...(displayName
+          ? { displayName }
+          : {}),
+      },
+    ]
+    return buildCleanValueFrom(latest.value!, { linkedResources: nextLinks })
+  })
+  if (saved) {
+    newLinkUrl.value = ''
+    newLinkTitle.value = ''
   }
 }
 
-async function handleRemoveLink(idx: number) {
+const suggestedCategories = computed(() => {
+  const existingKeys = new Set(categoriesDraft.value.map(c => c.toLowerCase()))
+  const merged: string[] = []
+  const seen = new Set<string>()
+  const pool = [
+    ...sharedStore.currentListCategories.map(c => c.label),
+    ...PRESET_CATEGORIES,
+  ]
+  for (const cat of pool) {
+    const key = cat.toLowerCase()
+    if (existingKeys.has(key) || seen.has(key))
+      continue
+    seen.add(key)
+    merged.push(cat)
+  }
+  return merged.slice(0, 10)
+})
+
+async function commitSharedCategories(nextCategories: string[], baseVersion: number) {
+  const saved = await saveMutation((latest) => {
+    const base = {
+      ...latest.value!,
+      categories: nextCategories,
+    }
+    if (!base.body?.content?.trim())
+      delete base.body
+    if (!base.dueDateTime?.dateTime)
+      delete base.dueDateTime
+    if (!base.checklistItems?.length)
+      delete base.checklistItems
+    if (!base.linkedResources?.length)
+      delete base.linkedResources
+    if (!base.assigneeUid)
+      delete base.assigneeUid
+    return base
+  }, baseVersion)
+  if (saved?.value) {
+    if (categoriesEqual(categoriesDraft.value, nextCategories)) {
+      categoriesDirty.value = false
+      categoriesDraft.value = readTaskCategories(saved.value.categories)
+    }
+    draftBaseVersion.value = saved.version
+  }
+}
+
+async function handleAddCategory(rawTag?: string) {
+  if (!task.value?.value)
+    return
+  const rawCandidate = rawTag ?? newCategoryInput.value
+  if (!rawCandidate.trim())
+    return
+  const merged = mergeNewCategory(categoriesDraft.value, rawCandidate)
+  if (merged.error) {
+    showToast({ message: merged.error, tone: 'warning' })
+    return
+  }
+  if (rawTag === undefined)
+    newCategoryInput.value = ''
+  if (categoriesEqual(merged.next, categoriesDraft.value))
+    return
+  markFieldDirty('categories')
+  const baseVersion = draftBaseVersion.value ?? task.value.version
+  categoriesDraft.value = merged.next
+  await commitSharedCategories(merged.next, baseVersion)
+}
+
+function handleCategoryEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229)
+    return
+  event.preventDefault()
+  void handleAddCategory()
+}
+
+async function handleRemoveCategory(tagToRemove: string) {
+  if (!task.value?.value)
+    return
+  const key = tagToRemove.toLowerCase()
+  const next = categoriesDraft.value.filter(tag => tag.toLowerCase() !== key)
+  markFieldDirty('categories')
+  const baseVersion = draftBaseVersion.value ?? task.value.version
+  categoriesDraft.value = next
+  await commitSharedCategories(next, baseVersion)
+}
+
+async function handleRemoveLink(targetLink: SharedTaskLinkedResource) {
   if (!task.value?.value?.linkedResources)
     return
-  const nextLinks = task.value.value.linkedResources.filter((_, i) => i !== idx)
-  const next = buildCleanValue({ linkedResources: nextLinks })
-  if (next)
-    await saveMutation(next)
+  await saveMutation((latest) => {
+    const current = latest.value!.linkedResources ?? []
+    let nextLinks: SharedTaskLinkedResource[]
+    if (targetLink.id) {
+      nextLinks = current.filter(item => item.id !== targetLink.id)
+    }
+    else {
+      let removed = false
+      nextLinks = current.filter((item) => {
+        if (!removed && item.webUrl === targetLink.webUrl && (item.displayName ?? '') === (targetLink.displayName ?? '')) {
+          removed = true
+          return false
+        }
+        return true
+      })
+    }
+    return buildCleanValueFrom(latest.value!, { linkedResources: nextLinks })
+  })
 }
 
 async function handleDeleteTask() {
@@ -367,11 +520,13 @@ async function handleUseLatestFromConflict() {
   titleDirty.value = false
   noteDirty.value = false
   dueDateDirty.value = false
+  categoriesDirty.value = false
   if (c?.serverTask?.value) {
     draftBaseVersion.value = c.serverTask.version
     titleDraft.value = c.serverTask.value.title
     noteDraft.value = c.serverTask.value.body?.content ?? ''
     dueDateDraft.value = extractDueDateInput(c.serverTask.value) ?? ''
+    categoriesDraft.value = readTaskCategories(c.serverTask.value.categories)
   }
   if (listId.value)
     await sharedStore.refreshSnapshot(listId.value, { force: true }).catch(() => null)
@@ -387,10 +542,12 @@ async function handleOverwriteFromConflict() {
     titleDirty.value = false
     noteDirty.value = false
     dueDateDirty.value = false
+    categoriesDirty.value = false
     draftBaseVersion.value = saved.version
     titleDraft.value = saved.value.title
     noteDraft.value = saved.value.body?.content ?? ''
     dueDateDraft.value = extractDueDateInput(saved.value) ?? ''
+    categoriesDraft.value = readTaskCategories(saved.value.categories)
   }
 }
 </script>
@@ -504,6 +661,69 @@ async function handleOverwriteFromConflict() {
       </div>
 
       <section class="p-3 border border-border/75 rounded-ylf-sm bg-surface space-y-2.5">
+        <div class="flex items-center justify-between">
+          <span class="text-xs text-fg-muted font-medium">标签</span>
+          <span class="text-[11px] text-fg-subtle tabular-nums">
+            {{ categoriesDraft.length }}/{{ MAX_TASK_CATEGORIES }}
+          </span>
+        </div>
+
+        <div v-if="categoriesDraft.length" class="flex flex-wrap gap-1.5">
+          <span
+            v-for="tag in categoriesDraft"
+            :key="tag"
+            class="text-xs px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1.5 max-w-full items-center"
+            :class="getCategoryColorStyle(tag).pill"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span class="truncate">{{ tag }}</span>
+            <button
+              type="button"
+              :aria-label="`移除标签 ${tag}`"
+              class="rounded-ylf-pill opacity-75 shrink-0 grid h-4 w-4 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft/80 hover:opacity-100"
+              @click="handleRemoveCategory(tag)"
+            >
+              <span class="i-lucide-x size-3" />
+            </button>
+          </span>
+        </div>
+
+        <form class="flex gap-1.5" @submit.prevent="handleAddCategory()">
+          <input
+            v-model="newCategoryInput"
+            type="text"
+            maxlength="64"
+            :disabled="categoriesDraft.length >= MAX_TASK_CATEGORIES"
+            :placeholder="categoriesDraft.length >= MAX_TASK_CATEGORIES ? `已达 ${MAX_TASK_CATEGORIES} 个标签上限` : '添加标签（如 工作、红色类别）…'"
+            class="text-xs text-fg px-2.5 py-1.5 outline-none border border-border rounded-ylf-xs bg-[var(--todo-well-bg)] flex-1 min-w-0 focus:border-brand focus:bg-surface disabled:opacity-55"
+            @keydown.enter="handleCategoryEnter"
+          >
+          <button
+            type="submit"
+            :disabled="!newCategoryInput.trim() || categoriesDraft.length >= MAX_TASK_CATEGORIES"
+            class="text-xs text-brand font-medium px-2.5 rounded-ylf-xs bg-brand-soft cursor-pointer disabled:opacity-45"
+          >
+            添加
+          </button>
+        </form>
+
+        <div v-if="suggestedCategories.length && categoriesDraft.length < MAX_TASK_CATEGORIES" class="pt-1 flex flex-wrap gap-1.5 items-center">
+          <span class="text-[11px] text-fg-subtle">推荐：</span>
+          <button
+            v-for="tag in suggestedCategories"
+            :key="tag"
+            type="button"
+            class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1 cursor-pointer transition items-center hover:opacity-85"
+            :class="getCategoryColorStyle(tag).pill"
+            @click="handleAddCategory(tag)"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span>+ {{ tag }}</span>
+          </button>
+        </div>
+      </section>
+
+      <section class="p-3 border border-border/75 rounded-ylf-sm bg-surface space-y-2.5">
         <span class="text-xs text-fg-muted font-medium block">子步骤</span>
         <ul v-if="task.value.checklistItems?.length" class="space-y-1.5">
           <li
@@ -581,7 +801,7 @@ async function handleOverwriteFromConflict() {
               type="button"
               aria-label="移除链接"
               class="text-fg-subtle p-1 cursor-pointer hover:text-danger-text"
-              @click="handleRemoveLink(idx)"
+              @click="handleRemoveLink(link)"
             >
               <span class="i-lucide-x size-3" />
             </button>

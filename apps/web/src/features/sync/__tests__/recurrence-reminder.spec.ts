@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  buildCustomRecurrence,
   buildRecurrence,
   buildUpdatedTaskValue,
   computeNextOccurrence,
@@ -40,7 +41,7 @@ describe('recurrence & reminder parity with iOS', () => {
       },
     }
     expect(getRecurrencePreset(customWeekly)).toBe('custom')
-    expect(getRecurrenceLabel(customWeekly)).toBe('每 2 周')
+    expect(getRecurrenceLabel(customWeekly)).toBe('每 2 周的周一、四')
     // 2026-12-01 is Tuesday -> next in same week is Thursday 2026-12-03
     expect(computeNextOccurrence('2026-12-01', customWeekly, '2026-12-01')?.dueDateKey).toBe('2026-12-03')
     // 2026-12-03 is Thursday -> jumps 2 weeks to Monday 2026-12-14
@@ -72,6 +73,40 @@ describe('recurrence & reminder parity with iOS', () => {
     const yearly = buildRecurrence('yearly', '2026-12-02', '2026-12-02')!
     expect(getRecurrencePreset(yearly)).toBe('yearly')
     expect(computeNextOccurrence('2026-12-02', yearly, '2026-12-02')?.dueDateKey).toBe('2027-12-02')
+
+    // Multi-day weekly with interval=1, relativeMonthly, relativeYearly, endDate, and numbered are all custom
+    expect(getRecurrencePreset({
+      pattern: {
+        type: 'weekly',
+        interval: 1,
+        daysOfWeek: ['monday', 'wednesday', 'friday'],
+      },
+    })).toBe('custom')
+    expect(getRecurrenceLabel({
+      pattern: {
+        type: 'weekly',
+        interval: 1,
+        daysOfWeek: ['monday', 'wednesday', 'friday'],
+      },
+    })).toBe('每周一、三、五')
+    expect(getRecurrencePreset(lastFriday)).toBe('custom')
+    expect(getRecurrenceLabel(lastFriday)).toBe('每月最后一个周五')
+    expect(getRecurrencePreset({
+      pattern: { type: 'daily', interval: 1 },
+      range: { type: 'endDate', endDate: '2026-12-31' },
+    })).toBe('custom')
+    expect(getRecurrenceLabel({
+      pattern: { type: 'daily', interval: 1 },
+      range: { type: 'endDate', endDate: '2026-12-31' },
+    })).toBe('每天 · 至 2026-12-31')
+    expect(getRecurrencePreset({
+      pattern: { type: 'daily', interval: 1 },
+      range: { type: 'numbered', numberOfOccurrences: 5 },
+    })).toBe('custom')
+    expect(getRecurrenceLabel({
+      pattern: { type: 'daily', interval: 1 },
+      range: { type: 'numbered', numberOfOccurrences: 5 },
+    })).toBe('每天 · 共 5 次')
   })
 
   it('respects endDate and numbered recurrence ranges', () => {
@@ -259,5 +294,163 @@ describe('recurrence & reminder parity with iOS', () => {
     expect(cleared.reminderDateTime).toBeUndefined()
     expect(cleared.recurrence).toBeUndefined()
     expect(cleared.linkedResources).toEqual(existing.linkedResources)
+  })
+
+  it('builds custom recurrences preserving unknown fields and clearing stale variant keys', () => {
+    const prev = {
+      customRoot: 'keep',
+      pattern: {
+        type: 'relativeMonthly',
+        interval: 1,
+        daysOfWeek: ['monday'],
+        index: 'second',
+        customPattern: 7,
+      },
+      range: {
+        type: 'numbered',
+        startDate: '2026-12-01',
+        numberOfOccurrences: 5,
+        customRange: 'tz',
+      },
+    }
+    const weeklyMulti = buildCustomRecurrence({
+      unit: 'weekly',
+      interval: 2,
+      daysOfWeek: ['friday', 'monday'],
+      endMode: 'endDate',
+      endDate: '2027-01-31',
+      existing: prev,
+    }, '2026-12-01', '2026-12-01')
+
+    expect(weeklyMulti.customRoot).toBe('keep')
+    expect(weeklyMulti.pattern).toEqual({
+      customPattern: 7,
+      type: 'weekly',
+      interval: 2,
+      daysOfWeek: ['monday', 'friday'],
+      firstDayOfWeek: 'monday',
+    })
+    expect(weeklyMulti.range).toEqual({
+      customRange: 'tz',
+      type: 'endDate',
+      startDate: '2026-12-01',
+      endDate: '2027-01-31',
+    })
+    expect(getRecurrencePreset(weeklyMulti)).toBe('custom')
+    expect(getRecurrenceLabel(weeklyMulti)).toBe('每 2 周的周一、五 · 至 2027-01-31')
+
+    const numbered = buildCustomRecurrence({
+      unit: 'monthly',
+      interval: 150,
+      endMode: 'numbered',
+      numberOfOccurrences: 1200,
+      existing: weeklyMulti,
+    }, '2026-12-15', '2026-12-01')
+    expect(numbered.pattern.interval).toBe(99)
+    expect(numbered.pattern.dayOfMonth).toBe(15)
+    expect(numbered.pattern.daysOfWeek).toBeUndefined()
+    expect(numbered.range).toEqual({
+      customRange: 'tz',
+      type: 'numbered',
+      startDate: '2026-12-01',
+      numberOfOccurrences: 999,
+    })
+    expect(getRecurrenceLabel(numbered)).toBe('每 99 个月 · 共 999 次')
+
+    // Editing a 31st-of-month recurrence on Feb 28 preserves dayOfMonth=31
+    const monthly31 = {
+      pattern: {
+        type: 'absoluteMonthly' as const,
+        interval: 1,
+        dayOfMonth: 31,
+      },
+      range: {
+        type: 'noEnd' as const,
+        startDate: '2026-01-31',
+      },
+    }
+    const editedFeb28 = buildCustomRecurrence({
+      unit: 'monthly',
+      interval: 2,
+      endMode: 'noEnd',
+      existing: monthly31,
+    }, '2026-02-28', '2026-02-28')
+    expect(editedFeb28.pattern).toEqual({
+      type: 'absoluteMonthly',
+      interval: 2,
+      dayOfMonth: 31,
+    })
+
+    // Editing end condition on a relativeMonthly recurrence preserves relativeMonthly pattern
+    const relativeEdited = buildCustomRecurrence({
+      unit: 'monthly',
+      interval: 1,
+      endMode: 'endDate',
+      endDate: '2027-06-30',
+      existing: prev,
+    }, '2026-12-01', '2026-12-01')
+    expect(relativeEdited.pattern).toEqual({
+      customPattern: 7,
+      type: 'relativeMonthly',
+      interval: 1,
+      daysOfWeek: ['monday'],
+      index: 'second',
+    })
+
+    // Editing end condition on a Sunday-anchored weekly recurrence preserves firstDayOfWeek: 'sunday'
+    const sundayWeekly = {
+      pattern: {
+        type: 'weekly' as const,
+        interval: 2,
+        daysOfWeek: ['sunday', 'monday'],
+        firstDayOfWeek: 'sunday',
+      },
+      range: {
+        type: 'noEnd' as const,
+        startDate: '2026-12-01',
+      },
+    }
+    const sundayEdited = buildCustomRecurrence({
+      unit: 'weekly',
+      interval: 2,
+      daysOfWeek: ['sunday', 'monday'],
+      endMode: 'endDate',
+      endDate: '2027-02-01',
+      existing: sundayWeekly,
+    }, '2026-12-06', '2026-12-01')
+    expect(sundayEdited.pattern).toEqual({
+      type: 'weekly',
+      interval: 2,
+      daysOfWeek: ['monday', 'sunday'],
+      firstDayOfWeek: 'sunday',
+    })
+
+    // End-only edit when existing weekly recurrence omits firstDayOfWeek preserves absence & Sunday-week semantics
+    const noFirstDayWeekly = {
+      pattern: {
+        type: 'weekly' as const,
+        interval: 2,
+        daysOfWeek: ['monday'],
+      },
+      range: {
+        type: 'noEnd' as const,
+        startDate: '2026-12-01',
+      },
+    }
+    const noFirstDayEdited = buildCustomRecurrence({
+      unit: 'weekly',
+      interval: 2,
+      daysOfWeek: ['monday'],
+      endMode: 'endDate',
+      endDate: '2027-02-01',
+      existing: noFirstDayWeekly,
+    }, '2026-12-13', '2026-12-01')
+    expect(noFirstDayEdited.pattern).toEqual({
+      type: 'weekly',
+      interval: 2,
+      daysOfWeek: ['monday'],
+    })
+    expect('firstDayOfWeek' in noFirstDayEdited.pattern).toBe(false)
+    expect(computeNextOccurrence('2026-12-13', noFirstDayEdited, '2026-12-13')?.dueDateKey).toBe('2026-12-14')
   })
 })

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createLocalGroupStorage } from '@/features/todos/group-storage'
+import edgeoneConfig from '../../../../../edgeone.json'
 import {
   DEFAULT_AUTH_ORIGIN,
   DEFAULT_DOCS_URL,
@@ -90,6 +91,8 @@ describe('todo env & runtime config', () => {
       githubReleasesUrl: DEFAULT_GITHUB_RELEASES_URL,
       iosAppStoreUrl: null,
       iosTestFlightUrl: DEFAULT_IOS_TESTFLIGHT_URL,
+      macosAppStoreUrl: null,
+      macosDmgUrl: null,
       androidApkUrl: null,
       membershipUrl: DEFAULT_MEMBERSHIP_URL,
     })
@@ -97,6 +100,8 @@ describe('todo env & runtime config', () => {
     setRuntimeConfigOverride({
       iosAppStoreUrl: 'https://apps.apple.com/app/id1234567890',
       iosTestFlightUrl: 'https://testflight.apple.com/join/demo',
+      macosAppStoreUrl: 'https://apps.apple.com/app/id2345678901',
+      macosDmgUrl: 'https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.dmg',
       androidApkUrl: 'https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.apk',
       landingUrl: 'javascript:alert(1)',
       docsUrl: 'data:text/html,hi',
@@ -105,6 +110,8 @@ describe('todo env & runtime config', () => {
     const overridden = getTodoClientDownloadsConfig()
     expect(overridden.iosAppStoreUrl).toBe('https://apps.apple.com/app/id1234567890')
     expect(overridden.iosTestFlightUrl).toBe('https://testflight.apple.com/join/demo')
+    expect(overridden.macosAppStoreUrl).toBe('https://apps.apple.com/app/id2345678901')
+    expect(overridden.macosDmgUrl).toBe('https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.dmg')
     expect(overridden.androidApkUrl).toBe('https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.apk')
     expect(overridden.landingUrl).toBe(DEFAULT_LANDING_URL)
     expect(overridden.docsUrl).toBe(DEFAULT_DOCS_URL)
@@ -115,5 +122,21 @@ describe('todo env & runtime config', () => {
       apiOrigin: 'https://todo.home.arpa',
     })
     expect(getTodoClientDownloadsConfig().membershipUrl).toBeNull()
+  })
+
+  it('configures EdgeOne catch-all SPA fallback and privacy headers for callbacks and shared invites', () => {
+    expect(edgeoneConfig.rewrites).toEqual([
+      { source: '/*', destination: '/index.html' },
+    ])
+
+    const expectedPrivacyHeaders = [
+      { key: 'Cache-Control', value: 'no-store' },
+      { key: 'Referrer-Policy', value: 'no-referrer' },
+      { key: 'X-Robots-Tag', value: 'noindex, nofollow, noarchive' },
+    ]
+    for (const source of ['/auth/callback*', '/import/microsoft/callback*', '/join*']) {
+      const rule = edgeoneConfig.headers.find(entry => entry.source === source)
+      expect(rule?.headers).toEqual(expectedPrivacyHeaders)
+    }
   })
 })

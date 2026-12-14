@@ -1,6 +1,7 @@
 import type { TodoListValue, TodoRecord } from '@/features/sync'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { nextTick } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient, deterministicLegacyAndroidMigrationId } from '@/features/sync'
 import { addDaysToKey } from '../date-utils'
 import { createLocalGroupStorage, createMemoryGroupStorage } from '../group-storage'
@@ -1418,5 +1419,94 @@ describe('useTodoStore', () => {
     expect(store.guestMigratableCount).toBe(0)
     expect(store.lists).toHaveLength(1)
     expect(store.tasks).toHaveLength(2)
+  })
+
+  it('filters personal tasks by category, resets filter on navigation, and preserves legacy tags on backup/quick-add', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage: createMemoryGroupStorage(),
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+      isOnline: () => false,
+    })
+
+    await store.switchPartition(null)
+    const legacyLongTag = '微软历史导入超长分类标签名称保持原样超过三十二个字符不会被截断'
+    await store.createTask({
+      title: '长标签任务',
+      categories: [legacyLongTag, '工作'],
+    })
+    await store.createTask({ title: '无标签任务' })
+
+    store.activeNav = { type: 'smart', key: 'all' }
+    await nextTick()
+    expect(store.currentViewCategories.map(c => c.label)).toEqual(['工作', legacyLongTag])
+
+    // Search with "#" alone does not match tagged tasks; "#工" matches
+    store.searchQuery = '#'
+    expect(store.activeTasks).toHaveLength(0)
+    store.searchQuery = '#工'
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['长标签任务'])
+    store.searchQuery = ''
+
+    // Active category filter keeps exact legacy tag on quick-add
+    store.selectedCategory = legacyLongTag
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['长标签任务'])
+    await store.createTask({
+      title: '在筛选下新建',
+      categories: [store.selectedCategory],
+    })
+    expect(store.activeTasks.map(t => t.value.title)).toContain('在筛选下新建')
+
+    // Selecting legacy '#Work' vs 'Work' preserves exact distinction matching counts
+    await store.createTask({
+      title: '带井号任务',
+      categories: ['#Work'],
+    })
+    await store.createTask({
+      title: '普通标签任务',
+      categories: ['Work'],
+    })
+    store.activeNav = { type: 'smart', key: 'all' }
+    await nextTick()
+    store.selectedCategory = '#Work'
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['带井号任务'])
+    store.selectedCategory = 'Work'
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['普通标签任务'])
+    store.selectedCategory = null
+
+    // Changing navigation resets selectedCategory automatically
+    store.activeNav = { type: 'smart', key: 'inbox' }
+    await nextTick()
+    expect(store.selectedCategory).toBeNull()
+
+    // Backup import rejects unpaired surrogate categories
+    await expect(store.importBackupJson(JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 'bad-surrogate-task',
+          kind: 'task',
+          version: 1,
+          value: {
+            title: '坏代理',
+            status: 'notStarted',
+            categories: ['\uD800'],
+          },
+          updatedAt: '2026-12-04T09:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }))).rejects.toThrow('格式无效')
   })
 })

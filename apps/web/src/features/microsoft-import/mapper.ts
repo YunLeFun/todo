@@ -1,4 +1,5 @@
 import type {
+  MsAttachmentTarget,
   MsFetchedWorkspace,
   MsImportListSummary,
   MsImportPlan,
@@ -15,12 +16,18 @@ import type {
   TodoStatus,
   TodoTaskValue,
 } from '@/features/sync'
-import { extractPlainTextNote, TODO_STATUSES } from '@/features/sync'
+import {
+  extractPlainTextNote,
+  MAX_PERSONAL_IMPORT_CATEGORIES,
+  MAX_PERSONAL_IMPORT_CATEGORY_LENGTH,
+  normalizeCategories,
+  TODO_STATUSES,
+} from '@/features/sync'
 
 export const MS_TODO_UUID_NAMESPACE = '9e3f7c2a-5b4d-4a1e-8c6b-2d7f9a1c3e50'
 export const LEGACY_CLI_BACKUP_FORMAT = 'yunlefun/microsoft-todo-backup'
 const LIST_MAP_STORAGE_PREFIX = 'yunlefun.todo.ms-import.list-map.v1:'
-const SAFE_RECORD_VALUE_BYTES = 60_000
+export const SAFE_RECORD_VALUE_BYTES = 60_000
 
 const VALID_STATUSES = new Set<string>(TODO_STATUSES)
 const VALID_IMPORTANCES = new Set<string>(['low', 'normal', 'high'])
@@ -216,13 +223,12 @@ export async function mapMicrosoftTaskToValue(
   if (typeof msTask.isReminderOn === 'boolean')
     value.isReminderOn = msTask.isReminderOn
 
-  if (Array.isArray(msTask.categories) && msTask.categories.length) {
-    const categories = msTask.categories
-      .map(item => item.trim())
-      .filter(Boolean)
-    if (categories.length)
-      value.categories = categories
-  }
+  const categories = normalizeCategories(msTask.categories, {
+    maxItems: MAX_PERSONAL_IMPORT_CATEGORIES,
+    maxCodePoints: MAX_PERSONAL_IMPORT_CATEGORY_LENGTH,
+  })
+  if (categories.length)
+    value.categories = categories
 
   if (msTask.recurrence !== undefined && msTask.recurrence !== null && typeof msTask.recurrence === 'object' && !Array.isArray(msTask.recurrence))
     value.recurrence = msTask.recurrence as Record<string, unknown>
@@ -404,6 +410,7 @@ export async function buildMicrosoftImportPlan(
 
   const listsToCreate: MsImportRecordInput[] = []
   const tasksToCreate: MsImportRecordInput[] = []
+  const attachmentTargets: MsAttachmentTarget[] = []
   const listSummaries: MsImportListSummary[] = []
   const scheduledTaskIds = new Set<string>()
   const resolvedListMappings: Record<string, string> = {}
@@ -506,13 +513,32 @@ export async function buildMicrosoftImportPlan(
         msList.id,
         msTask.id,
       ])
+      const existingPrimary = existingById.get(taskId)
+      const existingLegacy = existingById.get(legacyTaskId)
       if (
-        existingById.has(taskId)
-        || existingById.has(legacyTaskId)
+        existingPrimary
+        || existingLegacy
         || scheduledTaskIds.has(taskId)
       ) {
         listSkippedDuplicates += 1
         skippedTasksCount += 1
+        const existingLive = existingPrimary && existingPrimary.kind === 'task' && existingPrimary.deletedAt === null
+          ? existingPrimary
+          : (existingLegacy && existingLegacy.kind === 'task' && existingLegacy.deletedAt === null
+              ? existingLegacy
+              : null)
+        if (existingLive && msTask.hasAttachments === true) {
+          attachmentTargets.push({
+            targetTaskId: existingLive.id.toLowerCase(),
+            msListId: msList.id,
+            msTaskId: msTask.id,
+            ...(msTask.title?.trim()
+              ? {
+                  taskTitle: msTask.title.trim().slice(0, 120),
+                }
+              : {}),
+          })
+        }
         continue
       }
 
@@ -531,6 +557,18 @@ export async function buildMicrosoftImportPlan(
         kind: 'task',
         value: taskValue,
       })
+      if (msTask.hasAttachments === true) {
+        attachmentTargets.push({
+          targetTaskId: taskId,
+          msListId: msList.id,
+          msTaskId: msTask.id,
+          ...(taskValue.title
+            ? {
+                taskTitle: taskValue.title.slice(0, 120),
+              }
+            : {}),
+        })
+      }
     }
 
     const shouldCreateList = isSelected
@@ -576,6 +614,7 @@ export async function buildMicrosoftImportPlan(
     oversizedTasksCount,
     oversizedTaskTitles,
     listSummaries,
+    attachmentTargets,
     resolvedListMappings,
   }
 }

@@ -1,0 +1,100 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createApp, nextTick } from 'vue'
+import {
+  DEFAULT_GITHUB_REPO_URL,
+  DEFAULT_LANDING_URL,
+  setRuntimeConfigOverride,
+} from '@/config/env'
+import { DEFAULT_PRIVACY_POLICY_URL, OFFICIAL_WECHAT_ACCOUNT } from '../about-catalog'
+import AboutDialog from '../AboutDialog.vue'
+
+function mountAboutDialog() {
+  const container = document.body.appendChild(document.createElement('div'))
+  const app = createApp(AboutDialog, {
+    'open': true,
+    'onUpdate:open': () => {},
+  })
+  app.mount(container)
+  return {
+    cleanup: () => {
+      app.unmount()
+      container.remove()
+    },
+  }
+}
+
+describe('aboutDialog', () => {
+  afterEach(() => {
+    setRuntimeConfigOverride(null)
+    vi.restoreAllMocks()
+  })
+
+  it('renders works (excluding todo), social links, privacy policy, and safe external link attributes', async () => {
+    const { cleanup } = mountAboutDialog()
+    try {
+      await nextTick()
+      const text = document.body.textContent ?? ''
+      expect(text).toContain('关于云待办')
+      expect(text).toContain('云乐坊作品')
+      expect(text).toContain('社交媒体')
+      expect(text).toContain('云乐坊')
+      expect(text).toContain('云食册')
+      expect(text).toContain('云生')
+      expect(text).toContain('微信公众号')
+      expect(text).toContain(OFFICIAL_WECHAT_ACCOUNT)
+
+      const links = [
+        ...document.body.querySelectorAll('a'),
+      ]
+      const hrefs = links.map(link => link.getAttribute('href'))
+      expect(hrefs).toContain(DEFAULT_LANDING_URL)
+      expect(hrefs).toContain(DEFAULT_PRIVACY_POLICY_URL)
+      expect(hrefs).toContain(DEFAULT_GITHUB_REPO_URL)
+      expect(hrefs).toContain('https://apps.yunle.fun')
+      expect(hrefs).toContain('https://cook.yunle.fun')
+      expect(hrefs).toContain('https://life.yunle.fun')
+      expect(hrefs).not.toContain('https://todo.yunle.fun')
+      expect(hrefs).toContain('https://github.com/yunlefun')
+      expect(hrefs).toContain('https://x.com/yunlefun')
+      expect(hrefs).toContain('https://space.bilibili.com/yunlefun')
+      expect(hrefs).toContain('https://www.yunle.fun')
+
+      for (const link of links) {
+        expect(link.getAttribute('target')).toBe('_blank')
+        expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+      }
+    }
+    finally {
+      cleanup()
+    }
+  })
+
+  it('copies official WeChat account name and shows confirmation notice', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    })
+
+    const { cleanup } = mountAboutDialog()
+    try {
+      await nextTick()
+      const buttons = [
+        ...document.body.querySelectorAll('button'),
+      ]
+      const wechatBtn = buttons.find(btn => btn.textContent?.includes('微信公众号'))
+      expect(wechatBtn).toBeDefined()
+
+      wechatBtn!.click()
+      await nextTick()
+      await Promise.resolve()
+      await nextTick()
+
+      expect(writeText).toHaveBeenCalledWith(OFFICIAL_WECHAT_ACCOUNT)
+      expect(document.body.textContent ?? '').toContain(`已复制「${OFFICIAL_WECHAT_ACCOUNT}」，可在微信中搜索关注。`)
+    }
+    finally {
+      cleanup()
+    }
+  })
+})

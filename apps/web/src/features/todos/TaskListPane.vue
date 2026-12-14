@@ -5,9 +5,8 @@ import type { TodoStatus } from '@/features/sync'
 import { refDebounced, useOnline, useScroll } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
-import { useMicrosoftSync } from '@/features/microsoft-import'
-import { isReminderActive, parseReminderDate } from '@/features/sync'
-import { formatHeaderDate, formatRelativeTimestamp } from './date-utils'
+import { getCategoryColorStyle, isReminderActive, parseReminderDate, tagLookupKey } from '@/features/sync'
+import { formatHeaderDate } from './date-utils'
 import { parseListTitle } from './list-title'
 import QuickAddBar from './QuickAddBar.vue'
 import { useTodoStore } from './store'
@@ -21,7 +20,6 @@ withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   openSidebar: []
-  openMicrosoftImport: []
   copyCurrentListToShared: [listId: string]
 }>()
 
@@ -34,28 +32,9 @@ interface Props {
 const COMPLETE_LINGER_MS = 650
 
 const store = useTodoStore()
-const { uid, sessionId, isAuthenticated, needsReauth, startLogin } = useAuth()
-const msSync = useMicrosoftSync()
+const { sessionId, isAuthenticated, needsReauth, startLogin } = useAuth()
 const { showToast, dismissToast } = useToast()
 const isOnline = useOnline()
-
-const msSyncButtonTitle = computed(() => {
-  if (msSync.syncing.value)
-    return msSync.progressText.value || '正在同步微软 To Do 新增待办…'
-  if (msSync.isConnected.value) {
-    const ts = msSync.connection.value.lastSyncedAt
-    return ts
-      ? `一键同步微软 To Do 新增待办（上次：${formatRelativeTimestamp(ts, store.nowMs).label}）`
-      : '一键同步微软 To Do 新增待办'
-  }
-  return '连接并同步微软 To Do 新增待办'
-})
-
-async function handleMicrosoftQuickSync() {
-  const outcome = await msSync.syncNewFromMicrosoft({ allowRedirect: false })
-  if (outcome === 'needs-dialog')
-    emit('openMicrosoftImport')
-}
 
 const scrollContainerRef = ref<HTMLElement | null>(null)
 const { arrivedState } = useScroll(scrollContainerRef)
@@ -236,6 +215,7 @@ const canDragReorder = computed(() => {
   return !isCompletedView.value
     && !isPlannedGrouped.value
     && !store.searchQuery.trim()
+    && !store.selectedCategory
     && store.activeTasks.length > 1
     && lingeringEntries.value.size === 0
 })
@@ -520,6 +500,32 @@ async function focusSearch() {
   }
 }
 
+function toggleCategoryFilter(category: string) {
+  const nextKey = tagLookupKey(category)
+  const currentKey = store.selectedCategory
+    ? tagLookupKey(store.selectedCategory)
+    : ''
+  store.selectedCategory = currentKey === nextKey
+    ? null
+    : category
+}
+
+const hasActiveFilterOrSearch = computed(() => {
+  return Boolean(store.searchQuery.trim() || store.selectedCategory)
+})
+
+const hasActiveTagOutsideList = computed(() => {
+  if (!store.selectedCategory)
+    return false
+  const currentKey = tagLookupKey(store.selectedCategory)
+  return !store.currentViewCategories.some(item => tagLookupKey(item.label) === currentKey)
+})
+
+function clearAllFilters() {
+  clearSearch()
+  store.selectedCategory = null
+}
+
 async function toggleMobileSearch() {
   mobileSearchOpen.value = !mobileSearchOpen.value
   if (mobileSearchOpen.value) {
@@ -607,7 +613,7 @@ defineExpose({
               ref="searchInputRef"
               v-model="rawSearch"
               type="search"
-              placeholder="搜索待办 (/)"
+              placeholder="搜索标题、备注、标签 (/)"
               class="text-xs text-fg pl-8 pr-7 outline-none border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] h-8.5 w-40 transition focus:border-brand/70 focus:bg-surface focus:w-54 dark:focus:bg-surface-raised"
             >
             <button
@@ -655,26 +661,6 @@ defineExpose({
           >
             <span class="i-lucide-users size-3.5" />
             <span class="hidden sm:inline">{{ isAuthenticated ? '复制为共享清单' : needsReauth ? '重新授权后可复制' : '登录后可复制为共享清单' }}</span>
-          </button>
-
-          <button
-            v-if="msSync.isConfigured.value"
-            type="button"
-            data-testid="ms-quick-sync-button"
-            :title="msSyncButtonTitle"
-            :aria-label="msSyncButtonTitle"
-            :disabled="msSync.syncing.value || !isOnline || (needsReauth && Boolean(uid))"
-            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center relative sm:px-2.5 disabled:opacity-45 sm:w-auto disabled:cursor-not-allowed"
-            :class="msSync.isConnected.value
-              ? 'text-brand [@media(hover:hover)]:hover:bg-brand-soft'
-              : 'text-fg-muted [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5'"
-            @click="handleMicrosoftQuickSync"
-          >
-            <span
-              class="size-3.5"
-              :class="msSync.syncing.value ? 'i-lucide-loader-2 animate-spin' : 'i-lucide-cloud-download'"
-            />
-            <span class="hidden sm:inline">{{ msSync.syncing.value ? '同步微软中…' : '同步微软' }}</span>
           </button>
 
           <button
@@ -745,7 +731,7 @@ defineExpose({
           ref="mobileSearchInputRef"
           v-model="rawSearch"
           type="search"
-          placeholder="搜索待办关键词…"
+          placeholder="搜索待办、备注或标签…"
           class="text-sm text-fg px-3 py-2 pr-8 outline-none border border-transparent rounded-ylf-sm bg-fg/5 w-full transition focus:border-brand focus:bg-surface"
         >
         <button
@@ -810,6 +796,49 @@ defineExpose({
         </div>
 
         <div
+          v-if="store.currentViewCategories.length > 0 || store.selectedCategory"
+          role="region"
+          aria-label="标签筛选"
+          class="pb-0.5 flex flex-wrap gap-1.5 items-center"
+        >
+          <button
+            type="button"
+            class="text-xs px-2.5 py-1 border rounded-ylf-pill cursor-pointer transition"
+            :class="!store.selectedCategory
+              ? 'border-brand/40 bg-brand-soft text-brand font-medium'
+              : 'border-border/70 bg-surface text-fg-muted hover:text-fg hover:bg-fg/4'"
+            @click="store.selectedCategory = null"
+          >
+            全部
+          </button>
+          <button
+            v-if="hasActiveTagOutsideList && store.selectedCategory"
+            type="button"
+            class="text-xs px-2.5 py-1 border rounded-ylf-pill inline-flex gap-1.5 max-w-180px cursor-pointer transition items-center"
+            :class="getCategoryColorStyle(store.selectedCategory).activePill"
+            @click="store.selectedCategory = null"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(store.selectedCategory).dot" aria-hidden="true" />
+            <span class="truncate">{{ store.selectedCategory }}</span>
+            <span class="i-lucide-x shrink-0 size-3" />
+          </button>
+          <button
+            v-for="item in store.currentViewCategories"
+            :key="item.label"
+            type="button"
+            class="text-xs px-2.5 py-1 border rounded-ylf-pill inline-flex gap-1.5 max-w-180px cursor-pointer transition items-center"
+            :class="store.selectedCategory && tagLookupKey(store.selectedCategory) === tagLookupKey(item.label)
+              ? getCategoryColorStyle(item.label).activePill
+              : 'border-border/70 bg-surface text-fg-muted hover:text-fg hover:bg-fg/4'"
+            @click="toggleCategoryFilter(item.label)"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(item.label).dot" aria-hidden="true" />
+            <span class="truncate">{{ item.label }}</span>
+            <span class="text-[11px] opacity-70 shrink-0 tabular-nums">{{ item.count }}</span>
+          </button>
+        </div>
+
+        <div
           v-if="store.loading"
           aria-hidden="true"
           class="todo-task-list"
@@ -847,18 +876,18 @@ defineExpose({
           <div v-if="!displayedCompletedTasks.length" class="px-6 py-14 text-center">
             <span class="i-lucide-check-circle-2 text-accent-green-text/75 mx-auto mb-2 size-7 block" />
             <p class="text-sm text-fg font-medium">
-              {{ store.searchQuery ? '没有匹配的已完成记录' : activeTheme.emptyTitle }}
+              {{ hasActiveFilterOrSearch ? '没有匹配的已完成记录' : activeTheme.emptyTitle }}
             </p>
             <p class="text-xs text-fg-muted mt-1">
-              {{ store.searchQuery ? '试试调整搜索关键词' : activeTheme.emptyDescription }}
+              {{ hasActiveFilterOrSearch ? '试试调整搜索关键词或清除标签筛选' : activeTheme.emptyDescription }}
             </p>
             <button
-              v-if="store.searchQuery"
+              v-if="hasActiveFilterOrSearch"
               type="button"
               class="text-xs text-brand font-medium mt-3 px-3 py-1.5 rounded-ylf-sm bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
-              @click="clearSearch"
+              @click="clearAllFilters"
             >
-              清空搜索
+              {{ store.selectedCategory && !store.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
             </button>
           </div>
 
@@ -899,6 +928,7 @@ defineExpose({
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
+              @select-category="toggleCategoryFilter"
               @drag-start="handleTaskDragStart"
               @drag-over="handleTaskDragOver"
               @drop-task="handleTaskDrop"
@@ -936,6 +966,7 @@ defineExpose({
                   @select="id => store.selectedTaskId = id"
                   @toggle-complete="toggleCompleteWithUndo"
                   @toggle-important="store.toggleTaskImportant"
+                  @select-category="toggleCategoryFilter"
                 />
               </div>
             </section>
@@ -981,6 +1012,7 @@ defineExpose({
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
+              @select-category="toggleCategoryFilter"
               @drag-start="handleTaskDragStart"
               @drag-over="handleTaskDragOver"
               @drop-task="handleTaskDrop"
@@ -997,19 +1029,19 @@ defineExpose({
               <path d="M22 24.5L28 30.5L42 17.5" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" />
             </svg>
             <p class="text-sm text-fg font-medium">
-              {{ store.searchQuery ? '没有匹配的待办事项' : activeTheme.emptyTitle }}
+              {{ hasActiveFilterOrSearch ? '没有匹配的待办事项' : activeTheme.emptyTitle }}
             </p>
             <p class="text-xs text-fg-muted mx-auto mt-1 max-w-360px">
-              {{ store.searchQuery ? '试试清空搜索关键词或切换其他清单' : activeTheme.emptyDescription }}
+              {{ hasActiveFilterOrSearch ? '试试清除标签筛选、清空搜索关键词或切换其他清单' : activeTheme.emptyDescription }}
             </p>
             <div class="mt-4">
               <button
-                v-if="store.searchQuery"
+                v-if="hasActiveFilterOrSearch"
                 type="button"
                 class="text-xs text-brand font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
-                @click="clearSearch"
+                @click="clearAllFilters"
               >
-                清空搜索
+                {{ store.selectedCategory && !store.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
               </button>
               <button
                 v-else
@@ -1071,6 +1103,7 @@ defineExpose({
                 @select="id => store.selectedTaskId = id"
                 @toggle-complete="toggleCompleteWithUndo"
                 @toggle-important="store.toggleTaskImportant"
+                @select-category="toggleCategoryFilter"
               />
             </div>
           </div>

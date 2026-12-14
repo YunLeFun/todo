@@ -50,6 +50,14 @@ const WEEKDAY_SET = new Set([
   'friday',
 ])
 
+const VALID_WEEK_INDEXES = new Set([
+  'first',
+  'second',
+  'third',
+  'fourth',
+  'last',
+])
+
 function pad2(value: number): string {
   return String(value).padStart(2, '0')
 }
@@ -331,9 +339,43 @@ export function parseRecurrence(raw: unknown): TodoRecurrence | null {
   }
 }
 
+const ORDERED_WEEKDAY_SHORT: ReadonlyArray<[string, string]> = [
+  ['monday', '一'],
+  ['tuesday', '二'],
+  ['wednesday', '三'],
+  ['thursday', '四'],
+  ['friday', '五'],
+  ['saturday', '六'],
+  ['sunday', '日'],
+]
+
+const WEEKDAY_SHORT_MAP = new Map<string, string>(ORDERED_WEEKDAY_SHORT)
+
+function formatOrderedWeekdaysShort(days: ReadonlySet<string>): string {
+  return ORDERED_WEEKDAY_SHORT
+    .filter(([key]) => days.has(key))
+    .map(([, label]) => label)
+    .join('、')
+}
+
+function formatRelativeIndexLabel(index: string | undefined): string {
+  switch ((index ?? 'first').toLowerCase()) {
+    case 'second':
+      return '第 2 个'
+    case 'third':
+      return '第 3 个'
+    case 'fourth':
+      return '第 4 个'
+    case 'last':
+      return '最后一个'
+    default:
+      return '第 1 个'
+  }
+}
+
 /**
  * Determine which standard preset (`none`/`daily`/`weekdays`/`weekly`/`monthly`/`yearly`)
- * matches a recurrence payload. Returns `null` when a recurrence exists but is custom/non-preset.
+ * matches a recurrence payload. Returns `'custom'` when a recurrence exists but is custom/non-preset.
  */
 export function getRecurrencePreset(raw: unknown): TodoRecurrencePreset | 'custom' {
   if (raw === undefined || raw === null)
@@ -341,6 +383,9 @@ export function getRecurrencePreset(raw: unknown): TodoRecurrencePreset | 'custo
   const parsed = parseRecurrence(raw)
   if (!parsed)
     return 'none'
+
+  if (parsed.range && parsed.range.type.toLowerCase() !== 'noend')
+    return 'custom'
 
   const interval = Math.max(1, Math.trunc(Number(parsed.pattern.interval) || 1))
   if (interval !== 1)
@@ -359,10 +404,8 @@ export function getRecurrencePreset(raw: unknown): TodoRecurrencePreset | 'custo
         return 'weekly'
       return 'custom'
     case 'absolutemonthly':
-    case 'relativemonthly':
       return 'monthly'
     case 'absoluteyearly':
-    case 'relativeyearly':
       return 'yearly'
     default:
       return 'custom'
@@ -378,32 +421,80 @@ export function getRecurrenceLabel(raw: unknown): string | null {
     return null
 
   const interval = Math.max(1, Math.trunc(Number(parsed.pattern.interval) || 1))
-  const days = new Set((parsed.pattern.daysOfWeek ?? []).map(d => d.toLowerCase()))
+  const rawDays = (parsed.pattern.daysOfWeek ?? []).map(d => d.toLowerCase())
+  const days = new Set(rawDays)
+  const orderedWeekdays = formatOrderedWeekdaysShort(days)
 
+  let base: string
   switch (parsed.pattern.type.toLowerCase()) {
     case 'daily':
-      return interval === 1
+      base = interval === 1
         ? '每天'
         : `每 ${interval} 天`
+      break
     case 'weekly':
-      if (interval === 1 && days.size === 5 && [...WEEKDAY_SET].every(d => days.has(d)))
-        return '工作日'
-      return interval === 1
-        ? '每周'
-        : `每 ${interval} 周`
+      if (interval === 1 && days.size === 5 && [...WEEKDAY_SET].every(d => days.has(d))) {
+        base = '工作日'
+      }
+      else if (orderedWeekdays && (days.size > 1 || interval > 1)) {
+        base = interval === 1
+          ? `每周${orderedWeekdays}`
+          : `每 ${interval} 周的周${orderedWeekdays}`
+      }
+      else {
+        base = interval === 1
+          ? '每周'
+          : `每 ${interval} 周`
+      }
+      break
     case 'absolutemonthly':
-    case 'relativemonthly':
-      return interval === 1
+      base = interval === 1
         ? '每月'
         : `每 ${interval} 个月`
+      break
+    case 'relativemonthly': {
+      const prefix = interval === 1
+        ? '每月'
+        : `每 ${interval} 个月`
+      const firstDayShort = rawDays[0]
+        ? WEEKDAY_SHORT_MAP.get(rawDays[0])
+        : undefined
+      base = firstDayShort
+        ? `${prefix}${formatRelativeIndexLabel(parsed.pattern.index)}周${firstDayShort}`
+        : prefix
+      break
+    }
     case 'absoluteyearly':
-    case 'relativeyearly':
-      return interval === 1
+      base = interval === 1
         ? '每年'
         : `每 ${interval} 年`
+      break
+    case 'relativeyearly': {
+      const prefix = interval === 1
+        ? '每年'
+        : `每 ${interval} 年`
+      const monthPrefix = typeof parsed.pattern.month === 'number' && parsed.pattern.month >= 1 && parsed.pattern.month <= 12
+        ? ` ${parsed.pattern.month} 月`
+        : ''
+      const firstDayShort = rawDays[0]
+        ? WEEKDAY_SHORT_MAP.get(rawDays[0])
+        : undefined
+      base = firstDayShort
+        ? `${prefix}${monthPrefix}${formatRelativeIndexLabel(parsed.pattern.index)}周${firstDayShort}`
+        : prefix
+      break
+    }
     default:
-      return '重复'
+      base = '重复'
+      break
   }
+
+  const rangeType = parsed.range?.type?.toLowerCase()
+  if (rangeType === 'enddate' && parsed.range?.endDate)
+    return `${base} · 至 ${parsed.range.endDate}`
+  if (rangeType === 'numbered' && typeof parsed.range?.numberOfOccurrences === 'number')
+    return `${base} · 共 ${parsed.range.numberOfOccurrences} 次`
+  return base
 }
 
 /**
@@ -473,6 +564,228 @@ export function buildRecurrence(
       type: 'noEnd',
       startDate: anchorKey,
     },
+  }
+}
+
+export type CustomRecurrenceUnit = 'daily' | 'weekly' | 'monthly' | 'yearly'
+export type CustomRecurrenceEndMode = 'noEnd' | 'endDate' | 'numbered'
+
+export interface CustomRecurrenceOptions {
+  unit: CustomRecurrenceUnit
+  interval: number
+  daysOfWeek?: string[]
+  endMode?: CustomRecurrenceEndMode
+  endDate?: string | null
+  numberOfOccurrences?: number | null
+  existing?: unknown
+}
+
+const MONDAY_FIRST_WEEKDAY_ORDER = [
+  'monday',
+  'tuesday',
+  'wednesday',
+  'thursday',
+  'friday',
+  'saturday',
+  'sunday',
+] as const
+
+/**
+ * Build a wire-compatible custom `TodoRecurrence` object preserving unknown fields
+ * while clearing mutually exclusive stale pattern/range keys.
+ */
+export function buildCustomRecurrence(
+  options: CustomRecurrenceOptions,
+  baseDateKey: string | null | undefined,
+  todayKey: string,
+): TodoRecurrence {
+  const anchorDate = parseDateKeyUtc(baseDateKey) ?? parseDateKeyUtc(todayKey) ?? new Date()
+  const anchorKey = formatDateKeyUtc(anchorDate)
+  const anchorWeekday = WEEKDAY_NAMES[anchorDate.getUTCDay()] ?? 'monday'
+  const dayOfMonth = anchorDate.getUTCDate()
+  const month = anchorDate.getUTCMonth() + 1
+
+  const rawInterval = Number(options.interval)
+  const interval = Number.isFinite(rawInterval)
+    ? Math.min(99, Math.max(1, Math.trunc(rawInterval)))
+    : 1
+
+  const existingObj = options.existing && typeof options.existing === 'object' && !Array.isArray(options.existing)
+    ? JSON.parse(JSON.stringify(options.existing)) as Record<string, unknown>
+    : {}
+
+  const rawExistingPattern = existingObj.pattern && typeof existingObj.pattern === 'object' && !Array.isArray(existingObj.pattern)
+    ? (existingObj.pattern as Record<string, unknown>)
+    : null
+  const prevType = typeof rawExistingPattern?.type === 'string'
+    ? rawExistingPattern.type
+    : ''
+  const prevDayOfMonth = typeof rawExistingPattern?.dayOfMonth === 'number'
+    && Number.isInteger(rawExistingPattern.dayOfMonth)
+    && rawExistingPattern.dayOfMonth >= 1
+    && rawExistingPattern.dayOfMonth <= 31
+    ? rawExistingPattern.dayOfMonth
+    : null
+  const prevMonth = typeof rawExistingPattern?.month === 'number'
+    && Number.isInteger(rawExistingPattern.month)
+    && rawExistingPattern.month >= 1
+    && rawExistingPattern.month <= 12
+    ? rawExistingPattern.month
+    : null
+  const prevDaysOfWeek = Array.isArray(rawExistingPattern?.daysOfWeek)
+    ? rawExistingPattern.daysOfWeek
+        .map(d => (typeof d === 'string'
+          ? d.trim().toLowerCase()
+          : ''))
+        .filter(d => resolveWeekdayNumber(d) !== undefined)
+    : []
+  const prevIndex = typeof rawExistingPattern?.index === 'string' && VALID_WEEK_INDEXES.has(rawExistingPattern.index)
+    ? rawExistingPattern.index
+    : null
+  const prevFirstDayOfWeek = resolveWeekdayNumber(rawExistingPattern?.firstDayOfWeek) !== undefined
+    ? String(rawExistingPattern?.firstDayOfWeek).trim().toLowerCase()
+    : null
+
+  const existingPattern = rawExistingPattern
+    ? { ...rawExistingPattern }
+    : {}
+  delete existingPattern.daysOfWeek
+  delete existingPattern.dayOfMonth
+  delete existingPattern.month
+  delete existingPattern.index
+  delete existingPattern.firstDayOfWeek
+
+  let pattern: TodoRecurrencePattern
+  switch (options.unit) {
+    case 'daily':
+      pattern = {
+        ...existingPattern,
+        type: 'daily',
+        interval,
+      }
+      break
+    case 'weekly': {
+      const validSet = new Set(
+        (options.daysOfWeek ?? [])
+          .map(d => d.trim().toLowerCase())
+          .filter(d => resolveWeekdayNumber(d) !== undefined),
+      )
+      const orderedDays = MONDAY_FIRST_WEEKDAY_ORDER.filter(d => validSet.has(d))
+      const resolvedFirstDayOfWeek = prevFirstDayOfWeek ?? (prevType === 'weekly'
+        ? undefined
+        : 'monday')
+      pattern = {
+        ...existingPattern,
+        type: 'weekly',
+        interval,
+        daysOfWeek: orderedDays.length > 0
+          ? [...orderedDays]
+          : [anchorWeekday],
+        ...(resolvedFirstDayOfWeek
+          ? { firstDayOfWeek: resolvedFirstDayOfWeek }
+          : {}),
+      }
+      break
+    }
+    case 'monthly':
+      if (prevType === 'relativeMonthly' && prevIndex && prevDaysOfWeek.length > 0) {
+        pattern = {
+          ...existingPattern,
+          type: 'relativeMonthly',
+          interval,
+          daysOfWeek: prevDaysOfWeek,
+          index: prevIndex,
+        }
+      }
+      else {
+        pattern = {
+          ...existingPattern,
+          type: 'absoluteMonthly',
+          interval,
+          dayOfMonth: prevType === 'absoluteMonthly' && prevDayOfMonth !== null
+            ? prevDayOfMonth
+            : dayOfMonth,
+        }
+      }
+      break
+    case 'yearly':
+      if (prevType === 'relativeYearly' && prevIndex && prevMonth !== null && prevDaysOfWeek.length > 0) {
+        pattern = {
+          ...existingPattern,
+          type: 'relativeYearly',
+          interval,
+          daysOfWeek: prevDaysOfWeek,
+          index: prevIndex,
+          month: prevMonth,
+        }
+      }
+      else {
+        pattern = {
+          ...existingPattern,
+          type: 'absoluteYearly',
+          interval,
+          dayOfMonth: prevType === 'absoluteYearly' && prevDayOfMonth !== null
+            ? prevDayOfMonth
+            : dayOfMonth,
+          month: prevType === 'absoluteYearly' && prevMonth !== null
+            ? prevMonth
+            : month,
+        }
+      }
+      break
+  }
+
+  const existingRange = existingObj.range && typeof existingObj.range === 'object' && !Array.isArray(existingObj.range)
+    ? { ...(existingObj.range as Record<string, unknown>) }
+    : {}
+  delete existingRange.endDate
+  delete existingRange.numberOfOccurrences
+
+  const parsedStart = typeof existingRange.startDate === 'string'
+    ? parseDateKeyUtc(existingRange.startDate)
+    : null
+  const startDate = parsedStart
+    ? formatDateKeyUtc(parsedStart)
+    : anchorKey
+
+  const endMode = options.endMode ?? 'noEnd'
+  const parsedEndDate = endMode === 'endDate'
+    ? parseDateKeyUtc(options.endDate)
+    : null
+
+  let range: TodoRecurrenceRange
+  if (endMode === 'endDate' && parsedEndDate) {
+    range = {
+      ...existingRange,
+      type: 'endDate',
+      startDate,
+      endDate: formatDateKeyUtc(parsedEndDate),
+    }
+  }
+  else if (endMode === 'numbered') {
+    const rawCount = Number(options.numberOfOccurrences)
+    const count = Number.isFinite(rawCount)
+      ? Math.min(999, Math.max(1, Math.trunc(rawCount)))
+      : 1
+    range = {
+      ...existingRange,
+      type: 'numbered',
+      startDate,
+      numberOfOccurrences: count,
+    }
+  }
+  else {
+    range = {
+      ...existingRange,
+      type: 'noEnd',
+      startDate,
+    }
+  }
+
+  return {
+    ...existingObj,
+    pattern,
+    range,
   }
 }
 

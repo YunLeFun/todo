@@ -6,7 +6,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { useRouter } from 'vue-router'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { clearPendingGuestMigrationPrompt, consumePendingGuestMigrationPrompt, markPendingGuestMigrationPrompt, sharedTokenManager, useAuth } from '@/features/auth'
-import { consumeMsFlashToast, useMicrosoftSync } from '@/features/microsoft-import'
+import { consumeMsFlashToast, scrubLegacyMsRefreshTokens } from '@/features/microsoft-import/session'
 import { savePendingInvite } from '@/features/shared/pending-invite'
 import { useSharedListsStore } from '@/features/shared/store'
 import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermission } from '@/features/sync'
@@ -20,6 +20,7 @@ import { useToast } from './use-toast'
 const TaskDetailDrawer = defineAsyncComponent(() => import('./TaskDetailDrawer.vue'))
 const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue'))
 const ClientDownloadsDialog = defineAsyncComponent(() => import('./ClientDownloadsDialog.vue'))
+const AboutDialog = defineAsyncComponent(() => import('./AboutDialog.vue'))
 const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
 const IntegrationsDialog = defineAsyncComponent(() => import('@/features/integrations/IntegrationsDialog.vue'))
 const SharedListPane = defineAsyncComponent(() => import('@/features/shared/SharedListPane.vue'))
@@ -42,8 +43,12 @@ const router = useRouter()
 const store = useTodoStore()
 const sharedStore = useSharedListsStore()
 const { status: authStatus, uid, sessionId, displayName, isAuthenticated, needsReauth, refreshProfile, trySilentLogin, startLogin } = useAuth()
-const msSync = useMicrosoftSync()
 const { showToast, dismissToast } = useToast()
+
+async function refreshMicrosoftServerStatus(options?: { force?: boolean }) {
+  const { useMicrosoftSync } = await import('@/features/microsoft-import/use-microsoft-sync')
+  await useMicrosoftSync().refreshServerStatus(options)
+}
 
 const todoConfig = getTodoConfig()
 const deploymentId = getDeploymentId(todoConfig)
@@ -105,6 +110,7 @@ function onDrawerAfterLeave() {
 const mobileSidebarOpen = ref(false)
 const shortcutsOpen = ref(false)
 const downloadsOpen = ref(false)
+const aboutOpen = ref(false)
 const microsoftImportOpen = ref(false)
 const integrationsOpen = ref(false)
 const createSharedRequest = ref<CreateSharedListRequest | null>(null)
@@ -280,7 +286,7 @@ function handleServerMicrosoftCallbackQuery() {
       if (wasSyncing && outcome === 'synced')
         await store.syncNow()
     })()
-    void msSync.refreshServerStatus({ force: true })
+    void refreshMicrosoftServerStatus({ force: true })
     if (tasksCount === 0 && listsCount === 0) {
       showToast({ message: '已连接微软 To Do，暂无新增待办', tone: 'default' })
     }
@@ -294,32 +300,55 @@ function handleServerMicrosoftCallbackQuery() {
     }
   }
   else if (msSyncResult === 'connected') {
-    void msSync.refreshServerStatus({ force: true })
+    void refreshMicrosoftServerStatus({ force: true })
     showToast({ message: '已绑定微软 To Do 账号', tone: 'success' })
   }
   else if (msSyncResult === 'sync_error') {
-    void msSync.refreshServerStatus({ force: true })
+    void refreshMicrosoftServerStatus({ force: true })
     showToast({ message: '已绑定微软账号，但首次同步失败，请稍后点击「同步微软」重试', tone: 'warning' })
   }
   else if (msSyncResult === 'cancelled') {
-    showToast({ message: '已取消微软账号绑定', tone: 'default' })
+    showToast({ message: '已取消微软账号授权', tone: 'default' })
+  }
+  else if (msSyncResult === 'membership_required') {
+    void refreshMicrosoftServerStatus({ force: true })
+    showToast({ message: '旧版云端托管同步仅限会员使用，请改用「从微软 To Do 搬家」向导。', tone: 'warning' })
+  }
+  else if (msSyncResult === 'unavailable') {
+    void refreshMicrosoftServerStatus({ force: true })
+    showToast({ message: '会员状态服务暂不可用，请稍后重试', tone: 'warning' })
   }
   else {
-    showToast({ message: '未能完成微软账号绑定，请稍后重试', tone: 'warning' })
+    showToast({ message: '未能完成微软账号授权，请稍后重试', tone: 'warning' })
   }
 }
 
+function handleActionDeepLinkQuery() {
+  if (typeof window === 'undefined')
+    return
+  const params = new URLSearchParams(window.location.search)
+  if (params.get('action') !== 'microsoft-import')
+    return
+  params.delete('action')
+  const cleanQuery = params.toString()
+  window.history.replaceState({}, '', cleanQuery
+    ? `${window.location.pathname}?${cleanQuery}`
+    : window.location.pathname)
+  microsoftImportOpen.value = true
+}
+
 onMounted(async () => {
+  scrubLegacyMsRefreshTokens()
   stopExternalGroupSync = store.subscribeExternalGroupChanges()
   reminderScheduler.reconcile(store.tasks)
   flushMicrosoftFlashToast(store.activeUid)
   handleServerMicrosoftCallbackQuery()
+  handleActionDeepLinkQuery()
   syncRealtimeState()
   await initialPartitionPromise
   if (isAuthenticated.value) {
     maybeOpenGuestMigrationPrompt()
     void refreshProfile()
-    void msSync.refreshServerStatus()
     void sharedStore.syncProfileIfNeeded(displayName.value)
     await sharedStore.refreshInventory()
     if (sharedStore.pendingSelectListId) {
@@ -377,7 +406,6 @@ watch(() => store.activeNav, (nav) => {
 watch(isAuthenticated, (authed) => {
   if (authed) {
     void refreshProfile()
-    void msSync.refreshServerStatus({ force: true })
     void sharedStore.syncProfileIfNeeded(displayName.value)
     void sharedStore.refreshInventory()
   }
@@ -385,7 +413,6 @@ watch(isAuthenticated, (authed) => {
     sharedStore.clearAll({ clearPendingSelect: true })
     if (store.activeNav.type === 'shared')
       store.activeNav = { type: 'smart', key: 'today' }
-    void msSync.refreshServerStatus()
   }
   syncRealtimeState()
 })
@@ -468,6 +495,7 @@ useEventListener(document, 'visibilitychange', () => {
   syncRealtimeState()
   if (document.visibilityState === 'visible') {
     store.refreshTodayKey()
+    reminderScheduler.reconcile(store.tasks)
     void store.syncNow()
     void refreshProfile()
     if (isAuthenticated.value) {
@@ -641,6 +669,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         @open-microsoft-import="microsoftImportOpen = true"
         @open-integrations="integrationsOpen = true"
         @open-downloads="downloadsOpen = true"
+        @open-about="aboutOpen = true"
         @open-create-shared-list="openCreateSharedList"
         @open-shared-help="sharedHelpOpen = true"
       />
@@ -665,6 +694,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
           @open-microsoft-import="mobileSidebarOpen = false; microsoftImportOpen = true"
           @open-integrations="mobileSidebarOpen = false; integrationsOpen = true"
           @open-downloads="mobileSidebarOpen = false; downloadsOpen = true"
+          @open-about="mobileSidebarOpen = false; aboutOpen = true"
           @open-create-shared-list="sourceId => { mobileSidebarOpen = false; openCreateSharedList(sourceId) }"
           @open-shared-help="mobileSidebarOpen = false; sharedHelpOpen = true"
         />
@@ -685,7 +715,6 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       ref="listPaneRef"
       :keyboard-task-id="keyboardTaskId"
       @open-sidebar="mobileSidebarOpen = true"
-      @open-microsoft-import="microsoftImportOpen = true"
       @copy-current-list-to-shared="openCreateSharedList"
     />
 
@@ -754,6 +783,11 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <ClientDownloadsDialog
       v-if="downloadsOpen"
       v-model:open="downloadsOpen"
+    />
+
+    <AboutDialog
+      v-if="aboutOpen"
+      v-model:open="aboutOpen"
     />
 
     <GuestMigrationDialog

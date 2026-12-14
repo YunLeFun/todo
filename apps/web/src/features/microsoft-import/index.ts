@@ -1,4 +1,5 @@
 export {
+  fetchMicrosoftTaskAttachmentsMeta,
   fetchMicrosoftTodoWorkspace,
   type FetchMicrosoftWorkspaceOptions,
   MicrosoftGraphError,
@@ -14,6 +15,7 @@ export {
   mapMicrosoftTaskToValue,
   MS_TODO_UUID_NAMESPACE,
   normalizeMicrosoftDueDate,
+  SAFE_RECORD_VALUE_BYTES,
   savePersistedListMapping,
   uuidv5,
 } from './mapper'
@@ -32,11 +34,13 @@ export {
 export {
   disconnectServerMs,
   fetchServerMsStatus,
+  type MicrosoftAttachmentTransferRequest,
   type ServerMsConnectRequest,
   type ServerMsStatusResponse,
   ServerMsSyncError,
   type ServerMsSyncSummary,
   startServerMsConnect,
+  transferMicrosoftAttachments,
   triggerServerMsSync,
   updateServerMsPreferences,
 } from './server-client'
@@ -52,8 +56,13 @@ export {
   saveMsFlashToast,
   saveMsSyncPreferences,
   saveMsTokens,
+  scrubLegacyMsRefreshTokens,
 } from './session'
 export type {
+  MicrosoftAttachmentSkippedItem,
+  MicrosoftAttachmentSkipReason,
+  MicrosoftAttachmentTransferReport,
+  MsAttachmentTarget,
   MsConnectionMetadata,
   MsFetchedWorkspace,
   MsFlashToastNotice,
@@ -71,6 +80,7 @@ export type {
   MsTodoLinkedResource,
   MsTodoListBundle,
   MsTodoTask,
+  MsTodoTaskAttachment,
   MsTodoTaskList,
   MsTokenResponse,
 } from './types'

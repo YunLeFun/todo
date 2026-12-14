@@ -10,9 +10,10 @@ import type {
   SharedTaskValue,
 } from './types'
 import { defineStore } from 'pinia'
-import { computed, ref, shallowRef } from 'vue'
+import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { sharedTokenManager } from '@/features/auth'
+import { extractCategoryCounts, matchesCategorySearch, readTaskCategories, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
 import { createSharedApiClient, SharedApiError } from './api-client'
@@ -96,6 +97,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   const loadingListId = ref<string | null>(null)
   const conflictState = shallowRef<SharedMutationConflictState | null>(null)
   const searchQuery = ref('')
+  const selectedCategory = ref<string | null>(null)
   let syncedProfileKey: string | null = null
   let inventoryMutationEpoch = 0
   let inventoryRequestSeq = 0
@@ -138,6 +140,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     snapshotRevisionByListId.value = new Map()
     invitesByListId.value = new Map()
     selectedTaskId.value = null
+    selectedCategory.value = null
     if (options.clearPendingSelect)
       pendingSelectListId.value = null
     loadingInventory.value = false
@@ -173,6 +176,13 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       : null
   ))
 
+  watch(
+    [activeSharedListId, boundScopeKey],
+    () => {
+      selectedCategory.value = null
+    },
+  )
+
   const activeListSummary = computed(() => {
     const id = activeSharedListId.value
     if (!id)
@@ -187,6 +197,36 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return snapshotsByListId.value.get(id) ?? null
   })
 
+  function matchesSharedTaskSearch(task: SharedTaskRecord, q: string): boolean {
+    if (!task.value)
+      return false
+    if (!q)
+      return true
+    const titleHit = task.value.title.toLowerCase().includes(q)
+    const noteHit = (task.value.body?.content ?? '').toLowerCase().includes(q)
+    const stepHit = Boolean(task.value.checklistItems?.some(s => s.displayName.toLowerCase().includes(q)))
+    const categoryHit = matchesCategorySearch(task.value.categories, q)
+    return titleHit || noteHit || stepHit || categoryHit
+  }
+
+  function matchesSelectedSharedCategory(task: SharedTaskRecord): boolean {
+    const categoryKey = selectedCategory.value
+      ? tagLookupKey(selectedCategory.value)
+      : ''
+    if (!categoryKey)
+      return true
+    return readTaskCategories(task.value?.categories).some(tag => tagLookupKey(tag) === categoryKey)
+  }
+
+  const currentListCategories = computed(() => {
+    const snap = activeSnapshot.value
+    if (!snap)
+      return []
+    const q = searchQuery.value.trim().toLowerCase()
+    const matchingTasks = snap.tasks.filter(task => !task.deletedAt && task.value && matchesSharedTaskSearch(task, q))
+    return extractCategoryCounts(matchingTasks.map(task => task.value!))
+  })
+
   const activeTasks = computed(() => {
     const snap = activeSnapshot.value
     if (!snap)
@@ -195,12 +235,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return snap.tasks.filter((task) => {
       if (task.deletedAt || !task.value || task.value.status === 'completed')
         return false
-      if (!q)
-        return true
-      const titleHit = task.value.title.toLowerCase().includes(q)
-      const noteHit = (task.value.body?.content ?? '').toLowerCase().includes(q)
-      const stepHit = Boolean(task.value.checklistItems?.some(s => s.displayName.toLowerCase().includes(q)))
-      return titleHit || noteHit || stepHit
+      return matchesSharedTaskSearch(task, q) && matchesSelectedSharedCategory(task)
     })
   })
 
@@ -212,11 +247,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return snap.tasks.filter((task) => {
       if (task.deletedAt || !task.value || task.value.status !== 'completed')
         return false
-      if (!q)
-        return true
-      const titleHit = task.value.title.toLowerCase().includes(q)
-      const noteHit = (task.value.body?.content ?? '').toLowerCase().includes(q)
-      return titleHit || noteHit
+      return matchesSharedTaskSearch(task, q) && matchesSelectedSharedCategory(task)
     })
   })
 
@@ -938,6 +969,8 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     loadingListId,
     conflictState,
     searchQuery,
+    selectedCategory,
+    currentListCategories,
     activeSharedListId,
     activeListSummary,
     activeSnapshot,

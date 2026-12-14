@@ -340,8 +340,8 @@ export function useAuth() {
     })
   }
 
-  async function switchAccount(): Promise<void> {
-    return beginAuthFlow('login select_account')
+  async function switchAccount(options?: { returnTo?: string }): Promise<void> {
+    return beginAuthFlow('login select_account', options)
   }
 
   async function completeCallback(searchParams: URLSearchParams): Promise<CallbackResult> {

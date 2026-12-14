@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { getCategoryColorStyle } from '@/features/sync'
 import { addDaysToKey, formatCustomDueDateLabel, getNextMondayKey } from './date-utils'
 import { useTodoStore } from './store'
 import { useToast } from './use-toast'
@@ -218,6 +219,11 @@ async function submit() {
       myDayDate: myDay.value
         ? store.todayKey
         : null,
+      ...(store.selectedCategory
+        ? {
+            categories: [store.selectedCategory],
+          }
+        : {}),
     })
     if (!created) {
       showToast({ message: '保存待办失败，已为你保留输入内容', tone: 'warning' })
@@ -257,6 +263,14 @@ defineExpose({ focus })
         placeholder="添加待办，按 Enter 创建"
         class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle disabled:opacity-55 disabled:cursor-not-allowed"
       >
+      <span
+        v-if="store.selectedCategory && !showOptions"
+        class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex shrink-0 gap-1 max-w-110px items-center"
+        :class="getCategoryColorStyle(store.selectedCategory).pill"
+      >
+        <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(store.selectedCategory).dot" aria-hidden="true" />
+        <span class="truncate">{{ store.selectedCategory }}</span>
+      </span>
       <button
         v-if="inlineDefaultToken"
         type="button"
@@ -387,7 +401,7 @@ defineExpose({ focus })
           </div>
 
           <span class="text-[11px] text-fg-subtle hidden truncate sm:inline">
-            存入 {{ destinationLabel }}
+            存入 {{ destinationLabel }}<template v-if="store.selectedCategory"> · #{{ store.selectedCategory }}</template>
           </span>
         </div>
       </div>

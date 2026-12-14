@@ -14,6 +14,10 @@ export const router = createRouter({
       component: () => import('@/features/auth/AuthCallbackView.vue'),
     },
     {
+      path: '/import/microsoft',
+      redirect: '/?action=microsoft-import',
+    },
+    {
       path: '/import/microsoft/callback',
       name: 'microsoft-import-callback',
       component: () => import('@/features/microsoft-import/MicrosoftImportCallbackView.vue'),

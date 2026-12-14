@@ -1,7 +1,7 @@
 import type { BuiltMicrosoftImportPlan } from './mapper'
 import type { ServerMsStatusResponse, ServerMsSyncSummary } from './server-client'
 import type { MsConnectionMetadata, MsLastSyncSummary } from './types'
-import { computed, ref } from 'vue'
+import { computed, getCurrentScope, onScopeDispose, ref } from 'vue'
 import { getMicrosoftImportConfig, getTodoConfig } from '@/config/env'
 import { sharedTokenManager, useAuth } from '@/features/auth'
 import { GUEST_PARTITION, useTodoStore } from '@/features/todos/store'
@@ -24,6 +24,7 @@ import {
 } from './server-client'
 import {
   clearMsConnection,
+  clearMsMemoryTokens,
   getMsConnectionMetadata,
   getValidMsAccessToken,
   recordMsSyncResult,
@@ -162,7 +163,12 @@ export async function executeIncrementalSyncWithToken(
   const store = useTodoStore()
   const { targetUid } = options
   const nowFn = options.now ?? (() => Date.now())
+  const throwIfAborted = (): void => {
+    if (options.signal?.aborted)
+      throw new DOMException('已取消微软 To Do 同步', 'AbortError')
+  }
 
+  throwIfAborted()
   if (store.activeUid !== targetUid)
     throw new Error('检测到云乐坊账号已切换，已中止同步微软 To Do。')
 
@@ -171,6 +177,7 @@ export async function executeIncrementalSyncWithToken(
       throw new Error('当前处于离线状态，无法拉取云端最新数据以完成去重，请恢复网络后重试。')
     options.onProgress?.('正在核对云乐坊云端最新数据…')
     const initialSync = await store.syncNow()
+    throwIfAborted()
     if (initialSync !== 'synced') {
       if (initialSync === 'offline')
         throw new Error('当前处于离线状态，无法拉取云端最新数据以完成去重，请恢复网络后重试。')
@@ -180,6 +187,7 @@ export async function executeIncrementalSyncWithToken(
     }
   }
 
+  throwIfAborted()
   if (store.activeUid !== targetUid)
     throw new Error('检测到云乐坊账号已切换，已中止同步微软 To Do。')
 
@@ -204,6 +212,7 @@ export async function executeIncrementalSyncWithToken(
     },
   })
 
+  throwIfAborted()
   if (store.activeUid !== targetUid)
     throw new Error('检测到云乐坊账号已切换，已中止同步微软 To Do。')
 
@@ -214,6 +223,7 @@ export async function executeIncrementalSyncWithToken(
     listIdMapping: loadPersistedListMapping(targetUid),
     skipEmptyNewLists: true,
   })
+  throwIfAborted()
 
   let importedLists = 0
   let importedTasks = 0
@@ -226,10 +236,13 @@ export async function executeIncrementalSyncWithToken(
     const commitResult = await store.importRecords(plan.items, {
       expectedUid: targetUid,
       expectedSessionId: options.expectedSessionId,
+      signal: options.signal,
       onProgress: (done, total) => {
         options.onProgress?.(`正在写入新增待办（${done}/${total}）…`)
       },
     })
+
+    throwIfAborted()
 
     if (commitResult.importedLists > 0 || commitResult.importedTasks > 0)
       savePersistedListMapping(targetUid, plan.resolvedListMappings)
@@ -306,6 +319,13 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
   const auth = useAuth()
   const { showToast } = useToast()
   const msConfig = getMicrosoftImportConfig()
+  let activeSyncController: AbortController | null = null
+  if (getCurrentScope()) {
+    onScopeDispose(() => {
+      activeSyncController?.abort()
+      activeSyncController = null
+    })
+  }
 
   const authState = computed(() => deps.getAuthState
     ? deps.getAuthState()
@@ -348,16 +368,16 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
       authState.value.isAuthenticated
       && authState.value.uid
       && serverStatusUid.value === authState.value.uid
-      && serverStatus.value?.enabled
       && serverStatus.value?.connected,
     )
   })
 
-  const isConfigured = computed(() => isServerUnified.value || Boolean(msConfig.clientId))
+  const isConfigured = computed(() => Boolean(msConfig.clientId))
 
   const connection = computed<MsConnectionMetadata>(() => {
     void metadataRevision.value
-    if (isServerUnified.value && serverStatus.value) {
+    const localMeta = getMsConnectionMetadata(store.activeUid)
+    if (hasServerConnection.value && serverStatus.value) {
       const s = serverStatus.value
       const connectedAtMs = s.connectedAt
         ? Date.parse(s.connectedAt)
@@ -366,22 +386,24 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
         ? Date.parse(s.lastSyncedAt)
         : Number.NaN
       return {
-        connected: s.connected,
-        hasRefreshToken: s.connected,
-        connectedAt: Number.isNaN(connectedAtMs)
+        connected: s.connected || localMeta.connected,
+        hasRefreshToken: false,
+        connectedAt: localMeta.connectedAt ?? (Number.isNaN(connectedAtMs)
           ? null
-          : connectedAtMs,
-        lastSyncedAt: Number.isNaN(lastSyncedAtMs)
+          : connectedAtMs),
+        lastSyncedAt: localMeta.lastSyncedAt ?? (Number.isNaN(lastSyncedAtMs)
           ? null
-          : lastSyncedAtMs,
-        lastSyncSummary: toMsLastSyncSummary(s.lastSyncSummary, true),
-        includeCompleted: s.includeCompleted,
+          : lastSyncedAtMs),
+        lastSyncSummary: localMeta.lastSyncSummary ?? toMsLastSyncSummary(s.lastSyncSummary, true),
+        includeCompleted: isServerUnified.value
+          ? s.includeCompleted
+          : localMeta.includeCompleted,
       }
     }
-    return getMsConnectionMetadata(store.activeUid)
+    return localMeta
   })
 
-  const isConnected = computed(() => connection.value.connected)
+  const isConnected = computed(() => hasServerConnection.value || connection.value.connected)
 
   async function refreshServerStatus(options: { force?: boolean, fetchImpl?: typeof fetch } = {}): Promise<ServerMsStatusResponse | null> {
     const currentAuth = authState.value
@@ -588,6 +610,10 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
       : undefined
     const allowRedirect = options.allowRedirect ?? false
 
+    const scopeController = new AbortController()
+    activeSyncController?.abort()
+    activeSyncController = scopeController
+
     syncing.value = true
     progressText.value = '正在检查微软授权…'
 
@@ -624,6 +650,7 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
               mode: 'quick-sync',
               includeCompleted,
               prompt: null,
+              targetSessionId: expectedSessionId ?? null,
             })
             return 'redirected'
           }
@@ -639,6 +666,7 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
             mode: 'quick-sync',
             includeCompleted,
             prompt: 'select_account',
+            targetSessionId: expectedSessionId ?? null,
           })
           return 'redirected'
         }
@@ -652,6 +680,7 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
         graphOrigin: msConfig.graphOrigin,
         fetchImpl: options.fetchImpl,
         sleep: options.sleep,
+        signal: scopeController.signal,
         storage: options.storage,
         now: options.now,
         onProgress: (text) => {
@@ -682,6 +711,7 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
                   mode: 'quick-sync',
                   includeCompleted,
                   prompt: null,
+                  targetSessionId: expectedSessionId ?? null,
                 })
                 return 'redirected'
               }
@@ -697,11 +727,14 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
                 mode: 'quick-sync',
                 includeCompleted,
                 prompt: null,
+                targetSessionId: expectedSessionId ?? null,
               })
               return 'redirected'
             }
             return 'needs-dialog'
           }
+          if (scopeController.signal.aborted)
+            throw new DOMException('已取消微软 To Do 同步', 'AbortError')
           executed = await runSync(refreshedToken)
         }
         else {
@@ -713,6 +746,8 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
       return 'synced'
     }
     catch (error) {
+      if ((error instanceof Error && error.name === 'AbortError') || scopeController.signal.aborted)
+        return 'error'
       showToast({
         message: error instanceof Error
           ? error.message
@@ -722,6 +757,8 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
       return 'error'
     }
     finally {
+      if (activeSyncController === scopeController)
+        activeSyncController = null
       syncing.value = false
       progressText.value = ''
     }
@@ -751,14 +788,21 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
       mode: 'quick-sync',
       includeCompleted: connection.value.includeCompleted,
       prompt: 'select_account',
+      targetSessionId: currentAuth.uid === store.activeUid
+        ? currentAuth.sessionId
+        : null,
     })
   }
 
   async function startPreviewImport(): Promise<void> {
+    const currentAuth = authState.value
     await startMicrosoftImportAuth(msConfig, store.activeUid, {
       mode: 'preview',
-      includeCompleted: connection.value.includeCompleted,
+      includeCompleted: false,
       prompt: 'select_account',
+      targetSessionId: currentAuth.uid === store.activeUid
+        ? currentAuth.sessionId
+        : null,
     })
   }
 
@@ -787,12 +831,16 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
       mode: 'quick-sync',
       includeCompleted: connection.value.includeCompleted,
       prompt: 'select_account',
+      targetSessionId: currentAuth.uid === store.activeUid
+        ? currentAuth.sessionId
+        : null,
     })
   }
 
   async function disconnectMicrosoft(fetchImpl?: typeof fetch): Promise<void> {
     const currentAuth = authState.value
-    if ((isServerUnified.value || hasServerConnection.value) && currentAuth.uid) {
+    clearMsMemoryTokens(store.activeUid)
+    if (hasServerConnection.value && currentAuth.uid) {
       try {
         const accessToken = await obtainAccessToken({
           expectedUid: currentAuth.uid,
@@ -806,13 +854,13 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
             connectedAt: null,
           }
         }
-        showToast({ message: '已断开微软 To Do 连接' })
+        showToast({ message: '已断开并清理旧版微软 To Do 云端授权', tone: 'success' })
       }
       catch (error) {
         showToast({
           message: error instanceof Error
             ? error.message
-            : '断开微软 To Do 连接失败',
+            : '断开旧版微软 To Do 云端授权失败',
           tone: 'warning',
         })
       }
@@ -820,7 +868,7 @@ export function useMicrosoftSync(deps: UseMicrosoftSyncDeps = {}) {
     }
     clearMsConnection(store.activeUid)
     notifyMsConnectionChanged()
-    showToast({ message: '已断开微软 To Do 连接' })
+    showToast({ message: '已清理微软 To Do 迁移记录' })
   }
 
   return {

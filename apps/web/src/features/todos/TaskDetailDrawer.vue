@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import type { TodoTaskItem } from './store'
-import type { TodoChecklistItem, TodoRecurrencePreset, TodoStatus } from '@/features/sync'
+import type {
+  CustomRecurrenceEndMode,
+  CustomRecurrenceUnit,
+  TodoChecklistItem,
+  TodoRecurrencePreset,
+  TodoStatus,
+} from '@/features/sync'
 import { useResizeObserver } from '@vueuse/core'
 import {
   AlertDialogAction,
@@ -28,16 +34,23 @@ import {
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import {
+  buildCustomRecurrence,
   buildRecurrence,
+  categoriesEqual,
   encodeLocalReminderDateTime,
   extractDueDateInput,
   extractPlainTextNote,
   formatReminderDisplay,
   formatReminderInputValue,
+  getCategoryColorStyle,
   getNotificationPermission,
   getRecurrenceLabel,
   getRecurrencePreset,
   isReminderActive,
+  MAX_TASK_CATEGORIES,
+  mergeNewCategory,
+  PRESET_CATEGORIES,
+  readTaskCategories,
   requestNotificationPermission,
   TODO_STATUSES,
 } from '@/features/sync'
@@ -70,14 +83,24 @@ const noteDraft = ref('')
 const titleDirty = ref(false)
 const noteDirty = ref(false)
 const newStepTitle = ref('')
+const newCategoryInput = ref('')
 const dueDateDraft = ref('')
 const reminderDraft = ref('')
 const savedIndicator = ref(false)
 const notificationPermission = ref(getNotificationPermission())
+const showCustomRecurrenceEditor = ref(false)
+const customRecurrenceUnit = ref<CustomRecurrenceUnit>('weekly')
+const customRecurrenceInterval = ref(1)
+const customRecurrenceDays = ref<string[]>(['monday'])
+const customRecurrenceEndMode = ref<CustomRecurrenceEndMode>('noEnd')
+const customRecurrenceEndDate = ref('')
+const customRecurrenceCount = ref(5)
 let savedTimer: ReturnType<typeof setTimeout> | null = null
 let activeDraftTaskId: string | null = null
+let activeDraftUid = ''
 let activeOriginalTitle = ''
 let activeOriginalNote = ''
+let activeOriginalCategories: string[] = []
 
 function markSaved() {
   savedIndicator.value = true
@@ -88,10 +111,16 @@ function markSaved() {
   }, 1800)
 }
 
-function flushDirtyDraftsFor(taskId: string | null, originalTitle: string, originalNote: string) {
-  if (!taskId)
+function flushDirtyDraftsFor(
+  taskId: string | null,
+  originalTitle: string,
+  originalNote: string,
+  originalCategories: string[],
+  targetUid: string,
+) {
+  if (!taskId || targetUid !== store.activeUid)
     return
-  const patch: { title?: string, noteText?: string } = {}
+  const patch: { title?: string, noteText?: string, categories?: string[] } = {}
   if (titleDirty.value) {
     titleDirty.value = false
     const trimmed = titleDraft.value.trim()
@@ -103,7 +132,14 @@ function flushDirtyDraftsFor(taskId: string | null, originalTitle: string, origi
     if (noteDraft.value !== originalNote)
       patch.noteText = noteDraft.value
   }
-  if (patch.title !== undefined || patch.noteText !== undefined)
+  const pendingTag = newCategoryInput.value.trim()
+  if (pendingTag) {
+    const merged = mergeNewCategory(originalCategories, pendingTag)
+    newCategoryInput.value = ''
+    if (!merged.error && !categoriesEqual(merged.next, originalCategories))
+      patch.categories = merged.next
+  }
+  if (patch.title !== undefined || patch.noteText !== undefined || patch.categories !== undefined)
     void store.updateTask(taskId, patch)
 }
 
@@ -111,7 +147,13 @@ let resizeRafId: number | null = null
 let lastObservedTitleWidth = 0
 
 onBeforeUnmount(() => {
-  flushDirtyDraftsFor(activeDraftTaskId, activeOriginalTitle, activeOriginalNote)
+  flushDirtyDraftsFor(
+    activeDraftTaskId,
+    activeOriginalTitle,
+    activeOriginalNote,
+    activeOriginalCategories,
+    activeDraftUid,
+  )
   if (savedTimer !== null)
     clearTimeout(savedTimer)
   if (resizeRafId !== null && typeof cancelAnimationFrame === 'function')
@@ -155,22 +197,36 @@ watch(
     const prevId = prev?.[0]
     const current = task.value
     if (prevId && nextId !== prevId) {
-      flushDirtyDraftsFor(prevId, activeOriginalTitle, activeOriginalNote)
+      flushDirtyDraftsFor(
+        prevId,
+        activeOriginalTitle,
+        activeOriginalNote,
+        activeOriginalCategories,
+        activeDraftUid,
+      )
       titleDirty.value = false
       noteDirty.value = false
     }
     if (!current) {
       activeDraftTaskId = null
+      activeDraftUid = ''
+      activeOriginalCategories = []
       return
     }
     activeDraftTaskId = current.id
+    activeDraftUid = store.activeUid
     activeOriginalTitle = current.value.title
     activeOriginalNote = extractPlainTextNote(current.value.body)
+    activeOriginalCategories = readTaskCategories(current.value.categories)
     if (!titleDirty.value)
       titleDraft.value = current.value.title
     if (!noteDirty.value)
       noteDraft.value = activeOriginalNote
     dueDateDraft.value = extractDueDateInput(current.value)
+    if (prevId !== current.id) {
+      showCustomRecurrenceEditor.value = false
+      newCategoryInput.value = ''
+    }
     reminderDraft.value = isReminderActive(current.value)
       ? formatReminderInputValue(current.value.reminderDateTime)
       : ''
@@ -218,11 +274,195 @@ const recurrenceOptions = computed(() => {
     { value: 'monthly', label: '每月' },
     { value: 'yearly', label: '每年' },
   ]
-  if (recurrencePreset.value === 'custom') {
-    base.push({ value: '__custom__', label: `${customRecurrenceLabel.value}（保留规则）` })
-  }
+  base.push({
+    value: '__custom__',
+    label: recurrencePreset.value === 'custom'
+      ? `${customRecurrenceLabel.value}（调整）`
+      : '自定义重复…',
+  })
   return base
 })
+
+const taskCategories = computed(() => readTaskCategories(task.value?.value.categories))
+const suggestedCategories = computed(() => {
+  const existingKeys = new Set(taskCategories.value.map(c => c.toLowerCase()))
+  const merged: string[] = []
+  const seen = new Set<string>()
+  for (const cat of [
+    ...store.availableCategories,
+    ...PRESET_CATEGORIES,
+  ]) {
+    const key = cat.toLowerCase()
+    if (existingKeys.has(key) || seen.has(key))
+      continue
+    seen.add(key)
+    merged.push(cat)
+  }
+  return merged.slice(0, 10)
+})
+
+const CUSTOM_WEEKDAY_CHOICES = [
+  { key: 'monday', label: '一' },
+  { key: 'tuesday', label: '二' },
+  { key: 'wednesday', label: '三' },
+  { key: 'thursday', label: '四' },
+  { key: 'friday', label: '五' },
+  { key: 'saturday', label: '六' },
+  { key: 'sunday', label: '日' },
+] as const
+
+function openCustomRecurrenceEditor() {
+  const currentRec = task.value?.value.recurrence as Record<string, any> | undefined
+  const p = currentRec?.pattern as Record<string, any> | undefined
+  const r = currentRec?.range as Record<string, any> | undefined
+  const pType = typeof p?.type === 'string'
+    ? p.type.toLowerCase()
+    : ''
+  if (pType === 'daily')
+    customRecurrenceUnit.value = 'daily'
+  else if (pType === 'absolutemonthly' || pType === 'relativemonthly')
+    customRecurrenceUnit.value = 'monthly'
+  else if (pType === 'absoluteyearly' || pType === 'relativeyearly')
+    customRecurrenceUnit.value = 'yearly'
+  else
+    customRecurrenceUnit.value = 'weekly'
+
+  const rawInterval = Number(p?.interval)
+  customRecurrenceInterval.value = Number.isFinite(rawInterval)
+    ? Math.min(99, Math.max(1, Math.trunc(rawInterval)))
+    : 1
+
+  const rawDays = Array.isArray(p?.daysOfWeek)
+    ? p.daysOfWeek.map((d: unknown) => String(d).trim().toLowerCase()).filter(Boolean)
+    : []
+  if (rawDays.length > 0) {
+    customRecurrenceDays.value = rawDays
+  }
+  else {
+    const fallbackKey = dueDateDraft.value || store.todayKey
+    const [yy, mm, dd] = fallbackKey.split('-').map(Number)
+    const dayIdx = yy && mm && dd
+      ? new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay()
+      : 1
+    const names = [
+      'sunday',
+      'monday',
+      'tuesday',
+      'wednesday',
+      'thursday',
+      'friday',
+      'saturday',
+    ]
+    customRecurrenceDays.value = [names[dayIdx] ?? 'monday']
+  }
+
+  const rType = typeof r?.type === 'string'
+    ? r.type.toLowerCase()
+    : ''
+  if (rType === 'enddate' && typeof r?.endDate === 'string' && r.endDate) {
+    customRecurrenceEndMode.value = 'endDate'
+    customRecurrenceEndDate.value = r.endDate.slice(0, 10)
+  }
+  else if (rType === 'numbered' && typeof r?.numberOfOccurrences === 'number') {
+    customRecurrenceEndMode.value = 'numbered'
+    customRecurrenceCount.value = Math.min(999, Math.max(1, Math.trunc(r.numberOfOccurrences)))
+  }
+  else {
+    customRecurrenceEndMode.value = 'noEnd'
+    customRecurrenceEndDate.value = addDaysToKey(dueDateDraft.value || store.todayKey, 30)
+    customRecurrenceCount.value = 5
+  }
+
+  showCustomRecurrenceEditor.value = true
+}
+
+function toggleCustomRecurrenceDay(dayKey: string) {
+  if (customRecurrenceDays.value.includes(dayKey)) {
+    if (customRecurrenceDays.value.length <= 1)
+      return
+    customRecurrenceDays.value = customRecurrenceDays.value.filter(d => d !== dayKey)
+  }
+  else {
+    customRecurrenceDays.value = [...customRecurrenceDays.value, dayKey]
+  }
+}
+
+async function commitCustomRecurrence() {
+  if (!task.value)
+    return
+  const effectiveDueDate = dueDateDraft.value || store.todayKey
+  const built = buildCustomRecurrence(
+    {
+      unit: customRecurrenceUnit.value,
+      interval: customRecurrenceInterval.value,
+      daysOfWeek: customRecurrenceUnit.value === 'weekly'
+        ? customRecurrenceDays.value
+        : undefined,
+      endMode: customRecurrenceEndMode.value,
+      endDate: customRecurrenceEndMode.value === 'endDate'
+        ? customRecurrenceEndDate.value
+        : null,
+      numberOfOccurrences: customRecurrenceEndMode.value === 'numbered'
+        ? customRecurrenceCount.value
+        : null,
+      existing: task.value.value.recurrence,
+    },
+    effectiveDueDate,
+    store.todayKey,
+  )
+  const needsDueDate = !dueDateDraft.value
+  if (needsDueDate)
+    dueDateDraft.value = effectiveDueDate
+  if (await store.updateTask(task.value.id, {
+    recurrence: built,
+    ...(needsDueDate
+      ? { dueDate: effectiveDueDate }
+      : {}),
+  })) {
+    showCustomRecurrenceEditor.value = false
+    markSaved()
+  }
+}
+
+async function addCategoryTag(rawTag?: string) {
+  if (!task.value)
+    return
+  const rawCandidate = rawTag ?? newCategoryInput.value
+  if (!rawCandidate.trim())
+    return
+  const merged = mergeNewCategory(taskCategories.value, rawCandidate)
+  if (merged.error) {
+    showToast({ message: merged.error, tone: 'warning' })
+    return
+  }
+  if (rawTag === undefined)
+    newCategoryInput.value = ''
+  if (categoriesEqual(merged.next, taskCategories.value))
+    return
+  if (await store.updateTask(task.value.id, { categories: merged.next }))
+    markSaved()
+}
+
+function handleCategoryEnter(event: KeyboardEvent) {
+  if (event.isComposing || event.keyCode === 229)
+    return
+  event.preventDefault()
+  void addCategoryTag()
+}
+
+function flushCategoryOnBlur() {
+  if (newCategoryInput.value.trim())
+    void addCategoryTag()
+}
+
+async function removeCategoryTag(tagToRemove: string) {
+  if (!task.value)
+    return
+  const key = tagToRemove.toLowerCase()
+  const next = taskCategories.value.filter(tag => tag.toLowerCase() !== key)
+  if (await store.updateTask(task.value.id, { categories: next }))
+    markSaved()
+}
 
 const todayStr = computed(() => store.todayKey)
 const tomorrowStr = computed(() => addDaysToKey(store.todayKey, 1))
@@ -446,8 +686,13 @@ async function applyReminderPreset(preset: '1h' | 'tonight' | 'tomorrowMorning')
 }
 
 async function commitRecurrence(next: string) {
-  if (!task.value || next === '__custom__')
+  if (!task.value)
     return
+  if (next === '__custom__') {
+    openCustomRecurrenceEditor()
+    return
+  }
+  showCustomRecurrenceEditor.value = false
   if (next === 'none') {
     if (await store.updateTask(task.value.id, { recurrence: null }))
       markSaved()
@@ -744,6 +989,74 @@ async function handleDeleteTask() {
         </form>
       </div>
 
+      <!-- Card 2.5: Tags / Categories -->
+      <div class="p-3.5 border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
+        <div class="mb-2 flex items-center justify-between">
+          <span class="text-xs text-fg-muted font-medium">标签</span>
+          <span class="text-[11px] text-fg-subtle tabular-nums">
+            {{ taskCategories.length }}/{{ MAX_TASK_CATEGORIES }}
+          </span>
+        </div>
+
+        <div v-if="taskCategories.length" class="mb-2.5 flex flex-wrap gap-1.5">
+          <span
+            v-for="tag in taskCategories"
+            :key="tag"
+            class="text-xs px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1.5 max-w-full items-center"
+            :class="getCategoryColorStyle(tag).pill"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span class="truncate">{{ tag }}</span>
+            <button
+              type="button"
+              :aria-label="`移除标签 ${tag}`"
+              class="rounded-ylf-pill opacity-75 shrink-0 grid h-4 w-4 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft/80 hover:opacity-100"
+              @click="removeCategoryTag(tag)"
+            >
+              <span class="i-lucide-x size-3" />
+            </button>
+          </span>
+        </div>
+
+        <form class="flex gap-2 items-center" @submit.prevent="addCategoryTag()">
+          <div class="flex flex-1 gap-2 min-w-0 items-center">
+            <span class="i-lucide-tag text-fg-subtle shrink-0 size-3.5" />
+            <input
+              v-model="newCategoryInput"
+              type="text"
+              maxlength="64"
+              :disabled="taskCategories.length >= MAX_TASK_CATEGORIES"
+              :placeholder="taskCategories.length >= MAX_TASK_CATEGORIES ? `已达 ${MAX_TASK_CATEGORIES} 个标签上限` : '添加标签（如 工作、红色类别）…'"
+              class="text-[13px] text-fg px-1.5 py-1 outline-none rounded-[6px] bg-transparent flex-1 min-w-0 transition-colors placeholder:text-fg-subtle focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
+              @keydown.enter="handleCategoryEnter"
+              @blur="flushCategoryOnBlur"
+            >
+          </div>
+          <button
+            v-if="newCategoryInput.trim() && taskCategories.length < MAX_TASK_CATEGORIES"
+            type="submit"
+            class="text-xs text-fg-onAccent font-medium px-2.5 py-1 rounded-[7px] bg-brand shrink-0 cursor-pointer transition hover:bg-brand-hover"
+          >
+            添加
+          </button>
+        </form>
+
+        <div v-if="suggestedCategories.length && taskCategories.length < MAX_TASK_CATEGORIES" class="mt-2.5 pt-2 border-t border-border/50 flex flex-wrap gap-1.5 items-center">
+          <span class="text-[11px] text-fg-subtle">推荐：</span>
+          <button
+            v-for="tag in suggestedCategories"
+            :key="tag"
+            type="button"
+            class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1 cursor-pointer transition items-center hover:opacity-85"
+            :class="getCategoryColorStyle(tag).pill"
+            @click="addCategoryTag(tag)"
+          >
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span>+ {{ tag }}</span>
+          </button>
+        </div>
+      </div>
+
       <!-- Card 3: Apple Inset Grouped Properties -->
       <div class="border border-border/60 rounded-[12px] bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] overflow-hidden divide-border/60 divide-y dark:shadow-none">
         <!-- Row 1: Add to My Day Switch -->
@@ -1024,38 +1337,162 @@ async function handleDeleteTask() {
         </div>
 
         <!-- Row 5: Recurrence -->
-        <label class="px-3.5 py-2.5 flex gap-3 cursor-pointer transition-colors items-center justify-between [@media(hover:hover)]:hover:bg-fg/[2.5%] dark:[@media(hover:hover)]:hover:bg-white/[3%]">
-          <span class="text-[13px] text-fg flex shrink-0 gap-2.5 items-center">
-            <span class="i-lucide-repeat size-4" :class="selectedRecurrenceValue !== 'none' ? 'text-brand' : 'text-fg-subtle'" />
-            <span>重复</span>
-          </span>
-          <SelectRoot :model-value="selectedRecurrenceValue" @update:model-value="commitRecurrence">
-            <SelectTrigger
-              aria-label="重复规则"
-              class="text-[13px] text-fg-muted outline-none flex flex-1 gap-1.5 min-w-0 cursor-pointer items-center justify-end"
-            >
-              <SelectValue class="truncate" />
-              <span class="i-lucide-chevron-down text-fg-subtle shrink-0 size-3.5" />
-            </SelectTrigger>
-            <SelectPortal>
-              <SelectContent class="p-1 border border-border rounded-ylf bg-surface shadow-panel z-ylf-popover">
-                <SelectViewport>
-                  <SelectItem
-                    v-for="option in recurrenceOptions"
-                    :key="option.value"
-                    :value="option.value"
-                    class="text-sm text-fg px-2.5 py-1.5 outline-none rounded-ylf-xs flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
-                  >
-                    <SelectItemText>{{ option.label }}</SelectItemText>
-                    <SelectItemIndicator>
-                      <span class="i-lucide-check size-3.5" />
-                    </SelectItemIndicator>
-                  </SelectItem>
-                </SelectViewport>
-              </SelectContent>
-            </SelectPortal>
-          </SelectRoot>
-        </label>
+        <div class="px-3.5 py-2.5 space-y-2.5">
+          <div class="flex gap-3 items-center justify-between">
+            <span class="text-[13px] text-fg flex shrink-0 gap-2.5 items-center">
+              <span class="i-lucide-repeat size-4" :class="selectedRecurrenceValue !== 'none' ? 'text-brand' : 'text-fg-subtle'" />
+              <span>重复</span>
+            </span>
+            <div class="flex flex-1 gap-1.5 min-w-0 items-center justify-end">
+              <SelectRoot :model-value="selectedRecurrenceValue" @update:model-value="commitRecurrence">
+                <SelectTrigger
+                  aria-label="重复规则"
+                  class="text-[13px] text-fg-muted outline-none flex flex-1 gap-1.5 min-w-0 cursor-pointer items-center justify-end"
+                >
+                  <SelectValue class="truncate" />
+                  <span class="i-lucide-chevron-down text-fg-subtle shrink-0 size-3.5" />
+                </SelectTrigger>
+                <SelectPortal>
+                  <SelectContent class="p-1 border border-border rounded-ylf bg-surface shadow-panel z-ylf-popover">
+                    <SelectViewport>
+                      <SelectItem
+                        v-for="option in recurrenceOptions"
+                        :key="option.value"
+                        :value="option.value"
+                        class="text-sm text-fg px-2.5 py-1.5 outline-none rounded-ylf-xs flex cursor-pointer items-center justify-between data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+                      >
+                        <SelectItemText>{{ option.label }}</SelectItemText>
+                        <SelectItemIndicator>
+                          <span class="i-lucide-check size-3.5" />
+                        </SelectItemIndicator>
+                      </SelectItem>
+                    </SelectViewport>
+                  </SelectContent>
+                </SelectPortal>
+              </SelectRoot>
+              <button
+                type="button"
+                aria-label="自定义重复规则"
+                class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-[6px] bg-brand-soft/75 shrink-0 cursor-pointer transition hover:bg-brand-soft"
+                @click="showCustomRecurrenceEditor ? (showCustomRecurrenceEditor = false) : openCustomRecurrenceEditor()"
+              >
+                {{ showCustomRecurrenceEditor ? '收起' : '自定义' }}
+              </button>
+            </div>
+          </div>
+
+          <div
+            v-if="showCustomRecurrenceEditor"
+            class="p-2.5 border border-border/70 rounded-[10px] bg-[var(--todo-well-bg)] space-y-2.5"
+          >
+            <div class="flex flex-wrap gap-2 items-center">
+              <span class="text-xs text-fg-muted">每</span>
+              <input
+                v-model.number="customRecurrenceInterval"
+                type="number"
+                min="1"
+                max="99"
+                aria-label="重复间隔"
+                class="text-xs text-fg px-2 py-1 text-center border border-border rounded-[6px] bg-surface w-14 tabular-nums"
+              >
+              <div class="flex flex-wrap gap-1">
+                <button
+                  v-for="unitOpt in [
+                    { value: 'daily', label: '天' },
+                    { value: 'weekly', label: '周' },
+                    { value: 'monthly', label: '月' },
+                    { value: 'yearly', label: '年' },
+                  ] as const"
+                  :key="unitOpt.value"
+                  type="button"
+                  class="text-xs px-2.5 py-1 rounded-[6px] cursor-pointer transition"
+                  :class="customRecurrenceUnit === unitOpt.value
+                    ? 'bg-brand text-fg-onAccent font-medium'
+                    : 'bg-surface text-fg-muted hover:text-fg'"
+                  @click="customRecurrenceUnit = unitOpt.value"
+                >
+                  {{ unitOpt.label }}
+                </button>
+              </div>
+            </div>
+
+            <div v-if="customRecurrenceUnit === 'weekly'" class="flex flex-wrap gap-1 items-center">
+              <span class="text-xs text-fg-muted mr-1">周几：</span>
+              <button
+                v-for="dayOpt in CUSTOM_WEEKDAY_CHOICES"
+                :key="dayOpt.key"
+                type="button"
+                class="text-xs rounded-[6px] h-7 w-7 cursor-pointer transition"
+                :class="customRecurrenceDays.includes(dayOpt.key)
+                  ? 'bg-brand text-fg-onAccent font-medium'
+                  : 'bg-surface text-fg-muted hover:text-fg'"
+                @click="toggleCustomRecurrenceDay(dayOpt.key)"
+              >
+                {{ dayOpt.label }}
+              </button>
+            </div>
+
+            <div class="space-y-1.5">
+              <div class="flex flex-wrap gap-1 items-center">
+                <span class="text-xs text-fg-muted mr-1">结束：</span>
+                <button
+                  v-for="endOpt in [
+                    { value: 'noEnd', label: '永不' },
+                    { value: 'endDate', label: '指定日期' },
+                    { value: 'numbered', label: '固定次数' },
+                  ] as const"
+                  :key="endOpt.value"
+                  type="button"
+                  class="text-xs px-2 py-1 rounded-[6px] cursor-pointer transition"
+                  :class="customRecurrenceEndMode === endOpt.value
+                    ? 'bg-brand text-fg-onAccent font-medium'
+                    : 'bg-surface text-fg-muted hover:text-fg'"
+                  @click="customRecurrenceEndMode = endOpt.value"
+                >
+                  {{ endOpt.label }}
+                </button>
+              </div>
+
+              <div v-if="customRecurrenceEndMode === 'endDate'" class="flex gap-2 items-center">
+                <input
+                  v-model="customRecurrenceEndDate"
+                  type="date"
+                  aria-label="重复结束日期"
+                  class="text-xs text-fg px-2 py-1 border border-border rounded-[6px] bg-surface"
+                >
+              </div>
+              <div v-else-if="customRecurrenceEndMode === 'numbered'" class="flex gap-1.5 items-center">
+                <span class="text-xs text-fg-muted">共</span>
+                <input
+                  v-model.number="customRecurrenceCount"
+                  type="number"
+                  min="1"
+                  max="999"
+                  aria-label="重复总次数"
+                  class="text-xs text-fg px-2 py-1 text-center border border-border rounded-[6px] bg-surface w-18 tabular-nums"
+                >
+                <span class="text-xs text-fg-muted">次</span>
+              </div>
+            </div>
+
+            <div class="flex gap-2 justify-end">
+              <button
+                type="button"
+                class="text-xs text-fg-muted px-2.5 py-1 rounded-[6px] bg-surface cursor-pointer hover:text-fg"
+                @click="showCustomRecurrenceEditor = false"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                class="text-xs text-fg-onAccent font-medium px-3 py-1 rounded-[6px] bg-brand cursor-pointer hover:bg-brand-hover"
+                @click="commitCustomRecurrence"
+              >
+                应用规则
+              </button>
+            </div>
+          </div>
+        </div>
 
         <!-- Row 6: Status -->
         <label class="px-3.5 py-2.5 flex gap-3 cursor-pointer transition-colors items-center justify-between [@media(hover:hover)]:hover:bg-fg/[2.5%] dark:[@media(hover:hover)]:hover:bg-white/[3%]">

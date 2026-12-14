@@ -29,6 +29,8 @@ export interface RuntimeTodoConfigOverride {
   githubReleasesUrl?: string
   iosAppStoreUrl?: string
   iosTestFlightUrl?: string
+  macosAppStoreUrl?: string
+  macosDmgUrl?: string
   androidApkUrl?: string
   membershipUrl?: string
 }
@@ -40,6 +42,8 @@ export interface TodoClientDownloadsConfig {
   githubReleasesUrl: string | null
   iosAppStoreUrl: string | null
   iosTestFlightUrl: string | null
+  macosAppStoreUrl: string | null
+  macosDmgUrl: string | null
   androidApkUrl: string | null
   membershipUrl: string | null
 }
@@ -117,6 +121,8 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
   const githubReleasesUrl = normalizeHttpUrl(candidate.githubReleasesUrl)
   const iosAppStoreUrl = normalizeHttpUrl(candidate.iosAppStoreUrl)
   const iosTestFlightUrl = normalizeHttpUrl(candidate.iosTestFlightUrl)
+  const macosAppStoreUrl = normalizeHttpUrl(candidate.macosAppStoreUrl)
+  const macosDmgUrl = normalizeHttpUrl(candidate.macosDmgUrl)
   const androidApkUrl = normalizeHttpUrl(candidate.androidApkUrl)
   const membershipUrl = normalizeHttpUrl(candidate.membershipUrl)
   if (
@@ -131,6 +137,8 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
     && !githubReleasesUrl
     && !iosAppStoreUrl
     && !iosTestFlightUrl
+    && !macosAppStoreUrl
+    && !macosDmgUrl
     && !androidApkUrl
     && !membershipUrl
   ) {
@@ -169,6 +177,12 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
       : {}),
     ...(iosTestFlightUrl
       ? { iosTestFlightUrl }
+      : {}),
+    ...(macosAppStoreUrl
+      ? { macosAppStoreUrl }
+      : {}),
+    ...(macosDmgUrl
+      ? { macosDmgUrl }
       : {}),
     ...(androidApkUrl
       ? { androidApkUrl }
@@ -332,7 +346,7 @@ export function getTodoConfig(): AuthConfig {
 }
 
 export const MICROSOFT_GRAPH_ORIGIN = 'https://graph.microsoft.com'
-export const MICROSOFT_TODO_SCOPES = 'https://graph.microsoft.com/Tasks.Read offline_access'
+export const MICROSOFT_TODO_SCOPES = 'https://graph.microsoft.com/Tasks.Read'
 export const DEFAULT_MS_TODO_CLIENT_ID = 'f0724970-3af8-4449-aea0-c6f982275072'
 export const DEFAULT_MS_TODO_TENANT = 'common'
 
@@ -367,6 +381,8 @@ export function getTodoClientDownloadsConfig(): TodoClientDownloadsConfig {
     githubReleasesUrl: resolveDownloadUrl(activeRuntimeOverride?.githubReleasesUrl, env.VITE_TODO_GITHUB_RELEASES_URL, DEFAULT_GITHUB_RELEASES_URL),
     iosAppStoreUrl: resolveDownloadUrl(activeRuntimeOverride?.iosAppStoreUrl, env.VITE_TODO_IOS_APP_STORE_URL),
     iosTestFlightUrl: resolveDownloadUrl(activeRuntimeOverride?.iosTestFlightUrl, env.VITE_TODO_IOS_TESTFLIGHT_URL, DEFAULT_IOS_TESTFLIGHT_URL),
+    macosAppStoreUrl: resolveDownloadUrl(activeRuntimeOverride?.macosAppStoreUrl, env.VITE_TODO_MACOS_APP_STORE_URL),
+    macosDmgUrl: resolveDownloadUrl(activeRuntimeOverride?.macosDmgUrl, env.VITE_TODO_MACOS_DMG_URL),
     androidApkUrl: resolveDownloadUrl(activeRuntimeOverride?.androidApkUrl, env.VITE_TODO_ANDROID_APK_URL),
     membershipUrl: resolveDownloadUrl(activeRuntimeOverride?.membershipUrl, env.VITE_TODO_MEMBERSHIP_URL, fallbackMembershipUrl),
   }

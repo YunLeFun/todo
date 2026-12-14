@@ -1,7 +1,14 @@
 <script setup lang="ts">
 import type { TodoTaskItem } from './store'
 import { computed } from 'vue'
-import { extractDueDateInput, formatReminderDisplay, getRecurrenceLabel, isReminderActive } from '@/features/sync'
+import {
+  extractDueDateInput,
+  formatReminderDisplay,
+  getCategoryColorStyle,
+  getRecurrenceLabel,
+  isReminderActive,
+  readTaskCategories,
+} from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
 import { parseListTitle } from './list-title'
 import { isTaskInMyDay, STATUS_LABELS } from './store'
@@ -41,6 +48,7 @@ const emit = defineEmits<{
   select: [taskId: string]
   toggleComplete: [taskId: string]
   toggleImportant: [taskId: string]
+  selectCategory: [category: string]
   dragStart: [taskId: string, event: DragEvent]
   dragOver: [taskId: string, event: DragEvent]
   dropTask: [taskId: string, event: DragEvent]
@@ -121,6 +129,10 @@ const attachmentCount = computed(() => {
     ? list.length
     : 0
 })
+
+const categories = computed(() => readTaskCategories(props.task.value.categories))
+const visibleCategories = computed(() => categories.value.slice(0, 3))
+const overflowCategoryCount = computed(() => Math.max(0, categories.value.length - 3))
 
 const parsedListBadge = computed(() => {
   if (!props.showListBadge || !props.listName)
@@ -225,7 +237,7 @@ const parsedListBadge = computed(() => {
       </p>
 
       <div
-        v-if="inMyDay || visibleDueMeta || reminderDisplay || recurrenceLabel || secondaryStatusLabel || checklistProgress || hasNote || parsedListBadge"
+        v-if="inMyDay || visibleDueMeta || reminderDisplay || recurrenceLabel || secondaryStatusLabel || checklistProgress || hasNote || attachmentCount > 0 || parsedListBadge"
         class="todo-meta-strip text-xs text-fg-muted mt-1 flex flex-wrap gap-x-2 gap-y-0.5 items-center"
       >
         <span
@@ -313,6 +325,29 @@ const parsedListBadge = computed(() => {
         >
           <span v-if="parsedListBadge.emoji" class="leading-none shrink-0" aria-hidden="true">{{ parsedListBadge.emoji }}</span>
           <span class="max-w-120px truncate">{{ parsedListBadge.label }}</span>
+        </span>
+      </div>
+
+      <div
+        v-if="visibleCategories.length > 0"
+        class="mt-1.5 flex flex-wrap gap-1.5 items-center"
+      >
+        <button
+          v-for="tag in visibleCategories"
+          :key="tag"
+          type="button"
+          class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex shrink-0 gap-1.5 max-w-120px cursor-pointer transition items-center hover:opacity-85"
+          :class="getCategoryColorStyle(tag).pill"
+          @click.stop="emit('selectCategory', tag)"
+        >
+          <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+          <span class="truncate">{{ tag }}</span>
+        </button>
+        <span
+          v-if="overflowCategoryCount > 0"
+          class="text-[11px] text-fg-subtle shrink-0 tabular-nums"
+        >
+          +{{ overflowCategoryCount }}
         </span>
       </div>
     </div>

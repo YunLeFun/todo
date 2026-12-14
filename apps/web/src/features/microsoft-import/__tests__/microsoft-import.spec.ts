@@ -1,7 +1,7 @@
 import type { MicrosoftImportConfig } from '@/config/env'
 import type { TodoRecord, TodoTaskValue } from '@/features/sync'
 import { createPinia, setActivePinia } from 'pinia'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { getMicrosoftImportConfig, setRuntimeConfigOverride } from '@/config/env'
@@ -33,14 +33,16 @@ import {
   refreshMicrosoftAccessToken,
   resetServerMsStatusCache,
   saveMsFlashToast,
-  saveMsSyncPreferences,
   saveMsTokens,
   savePendingMsImportFlow,
   savePersistedListMapping,
+  scrubLegacyMsRefreshTokens,
   useMicrosoftSync,
   uuidv5,
 } from '../index'
 import MicrosoftImportCallbackView from '../MicrosoftImportCallbackView.vue'
+import * as oauthModule from '../oauth'
+import { executeIncrementalSyncWithToken } from '../use-microsoft-sync'
 
 const TEST_CONFIG: MicrosoftImportConfig = {
   clientId: '11111111-2222-3333-4444-555555555555',
@@ -456,6 +458,29 @@ describe('microsoft-import mapper & deduplication', () => {
     )
     expect(new TextEncoder().encode(JSON.stringify(cappedTask)).length).toBeLessThanOrEqual(60_000)
     expect(cappedTask.body).toMatchObject({ contentType: 'text' })
+
+    const taggedTask = await mapMicrosoftTaskToValue(
+      {
+        id: 't-cats',
+        title: 'Categorized',
+        categories: [
+          '＃ #Work',
+          'work',
+          'Cafe\u0301',
+          'café',
+          'x'.repeat(70),
+          'x'.repeat(68),
+          ...Array.from({ length: 25 }, (_, i) => `cat-${i}`),
+        ],
+      },
+      undefined,
+    )
+    expect(taggedTask.categories).toHaveLength(20)
+    expect(taggedTask.categories?.slice(0, 3)).toEqual([
+      'Work',
+      'Café',
+      'x'.repeat(64),
+    ])
   })
 
   it('deduplicates UUIDv5 and legacy CLI backup IDs, reuses persisted renamed lists, and handles tombstones', async () => {
@@ -787,7 +812,7 @@ describe('store.importRecords, createOnly atomicity, and callback UI guards', ()
     await nextTick()
 
     try {
-      expect(container.textContent).toContain('未能完成微软 To Do 导入')
+      expect(container.textContent).toContain('未能完成微软 To Do 搬家')
       expect(container.textContent).toContain('不一致')
     }
     finally {
@@ -1127,9 +1152,9 @@ describe('microsoft-import one-click incremental sync', () => {
     useToast().dismissToast()
   })
 
-  it('includes offline_access in config scopes, supports prompt=null in authorize URL, and refreshes tokens', async () => {
+  it('uses short-lived read-only scopes without offline_access and supports prompt=null', async () => {
     const cfg = getMicrosoftImportConfig()
-    expect(cfg.scopes).toBe('https://graph.microsoft.com/Tasks.Read offline_access')
+    expect(cfg.scopes).toBe('https://graph.microsoft.com/Tasks.Read')
 
     const silentUrl = new URL(
       buildMicrosoftAuthorizeUrl(TEST_CONFIG, {
@@ -1180,23 +1205,52 @@ describe('microsoft-import one-click incremental sync', () => {
     } satisfies Partial<MicrosoftAuthError>)
   })
 
-  it('manages session tokens, rotation, invalid_grant cleanup, deployment+uid isolation, and flash toasts', async () => {
+  it('caches short-lived access tokens strictly in memory, scrubs legacy refreshToken, and isolates by deployment+uid', async () => {
     const storage = createMemorySessionStorage()
     const sessionStorage = createMemorySessionStorage()
     let now = 1_000_000
 
-    saveMsSyncPreferences('uid-a', { includeCompleted: true }, storage)
+    // Seed legacy stored state containing a persistent refreshToken across default + deployment-scoped keys
+    storage.setItem('yunlefun.todo.ms-sync.connection.v1:uid-a', JSON.stringify({
+      refreshToken: 'legacy-rt-to-scrub',
+      connectedAt: now - 5000,
+      lastSyncedAt: null,
+      lastSyncSummary: null,
+      includeCompleted: true,
+    }))
+    storage.setItem('yunlefun.todo.ms-sync.connection.v1:custom-deploy:uid-c', JSON.stringify({
+      refreshToken: 'legacy-rt-custom-deploy',
+      connectedAt: now - 4000,
+      lastSyncedAt: null,
+      lastSyncSummary: null,
+      includeCompleted: false,
+    }))
+
+    // Workspace startup scrub removes legacy refreshToken across all keys while preserving metadata
+    scrubLegacyMsRefreshTokens(storage)
+    expect(storage.getItem('yunlefun.todo.ms-sync.connection.v1:uid-a')).not.toContain('legacy-rt-to-scrub')
+    expect(storage.getItem('yunlefun.todo.ms-sync.connection.v1:custom-deploy:uid-c')).not.toContain('legacy-rt-custom-deploy')
+
+    // Reading metadata also actively scrubs legacy refreshToken while keeping preferences
+    expect(getMsConnectionMetadata('uid-a', storage, now)).toMatchObject({
+      connected: false,
+      hasRefreshToken: false,
+      includeCompleted: true,
+    })
+    expect(storage.getItem('yunlefun.todo.ms-sync.connection.v1:uid-a')).not.toContain('legacy-rt-to-scrub')
+
     saveMsTokens('uid-a', {
       access_token: 'at-1',
-      refresh_token: 'rt-1',
+      refresh_token: 'rt-should-not-persist',
       expires_in: 3600,
     }, { storage, now })
 
     expect(getMsConnectionMetadata('uid-a', storage, now)).toMatchObject({
       connected: true,
-      hasRefreshToken: true,
+      hasRefreshToken: false,
       includeCompleted: true,
     })
+    expect(storage.getItem('yunlefun.todo.ms-sync.connection.v1:uid-a')).not.toContain('rt-should-not-persist')
     expect(getMsConnectionMetadata('uid-b', storage, now).connected).toBe(false)
 
     // Deployment isolation
@@ -1208,36 +1262,20 @@ describe('microsoft-import one-click incremental sync', () => {
     expect(getMsConnectionMetadata('uid-a', storage, now).connected).toBe(false)
     setRuntimeConfigOverride(null)
 
-    let refreshCalls = 0
     const tokenCached = await getValidMsAccessToken(TEST_CONFIG, 'uid-a', {
       storage,
       now: () => now,
       locks: null,
-      fetchImpl: async () => {
-        refreshCalls += 1
-        return Response.json({ access_token: 'unexpected' })
-      },
     })
     expect(tokenCached).toBe('at-1')
-    expect(refreshCalls).toBe(0)
 
-    // Advance past expiry -> refreshes and rotates refresh_token
+    // Advance past expiry -> returns null (never attempts refresh-token network call)
     now += 3600 * 1000
-    const tokenRotated = await getValidMsAccessToken(TEST_CONFIG, 'uid-a', {
+    expect(await getValidMsAccessToken(TEST_CONFIG, 'uid-a', {
       storage,
       now: () => now,
       locks: null,
-      fetchImpl: async () => {
-        refreshCalls += 1
-        return Response.json({
-          access_token: 'at-2',
-          refresh_token: 'rt-2',
-          expires_in: 3600,
-        })
-      },
-    })
-    expect(tokenRotated).toBe('at-2')
-    expect(refreshCalls).toBe(1)
+    })).toBeNull()
 
     recordMsSyncResult('uid-a', {
       syncedAt: now,
@@ -1249,23 +1287,9 @@ describe('microsoft-import one-click incremental sync', () => {
       cloudSynced: true,
     }, storage)
 
-    // invalid_grant clears refresh token while preserving preferences & lastSyncedAt
-    await expect(
-      getValidMsAccessToken(TEST_CONFIG, 'uid-a', {
-        forceRefresh: true,
-        storage,
-        now: () => now,
-        locks: null,
-        fetchImpl: async () => Response.json({ error: 'invalid_grant' }, { status: 400 }),
-      }),
-    ).rejects.toMatchObject({ code: 'invalid_grant' })
-
-    expect(getMsConnectionMetadata('uid-a', storage, now)).toMatchObject({
-      connected: false,
-      hasRefreshToken: false,
-      includeCompleted: true,
-      lastSyncedAt: now,
-    })
+    clearMsMemoryTokens('uid-a')
+    expect(getMsConnectionMetadata('uid-a', storage, now).connected).toBe(false)
+    expect(getMsConnectionMetadata('uid-a', storage, now).lastSyncedAt).toBe(now)
 
     clearMsConnection('uid-a', storage)
     expect(getMsConnectionMetadata('uid-a', storage, now).lastSyncedAt).toBeNull()
@@ -1503,7 +1527,8 @@ describe('microsoft-import one-click incremental sync', () => {
         await new Promise(resolve => setTimeout(resolve, 15))
 
       expect(router.currentRoute.value.path).toBe('/')
-      expect(getMsConnectionMetadata(GUEST_PARTITION).hasRefreshToken).toBe(true)
+      expect(getMsConnectionMetadata(GUEST_PARTITION).hasRefreshToken).toBe(false)
+      expect(getMsConnectionMetadata(GUEST_PARTITION).connected).toBe(false)
       expect(store.getAllRecords().some(r => r.id === newTaskId && r.deletedAt === null)).toBe(true)
       expect(store.tasks.map(t => t.value.title)).toEqual(['新增微软待办', '已同步任务'])
 
@@ -1603,10 +1628,11 @@ describe('microsoft-import one-click incremental sync', () => {
     await store.switchPartition('uid-ms-sync')
 
     saveMsTokens('uid-ms-sync', {
-      access_token: 'ms-expired',
-      refresh_token: 'ms-rt-1',
-      expires_in: 1,
-    }, { now: Date.now() - 120_000 })
+      access_token: 'ms-at-valid',
+      expires_in: 3600,
+    }, {
+      now: Date.now(),
+    })
 
     const msSync = useMicrosoftSync({
       getAccessToken: async () => 'yunle-at-1',
@@ -1621,14 +1647,6 @@ describe('microsoft-import one-click incremental sync', () => {
 
     const fetchImpl: typeof fetch = async (input) => {
       const url = String(input)
-      if (url.includes('/oauth2/v2.0/token')) {
-        return Response.json({
-          token_type: 'Bearer',
-          access_token: 'ms-at-fresh',
-          refresh_token: 'ms-rt-2',
-          expires_in: 3600,
-        })
-      }
       if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
         return Response.json({
           value: [
@@ -1819,5 +1837,221 @@ describe('microsoft-import one-click incremental sync', () => {
     await msSync.refreshServerStatus({ force: true, fetchImpl: freeServerFetch })
     expect(msSync.isServerUnified.value).toBe(false)
     expect(msSync.serverMembershipRequired.value).toBe(true)
+    expect(msSync.isConfigured.value).toBe(true)
+  })
+
+  it('tracks attachmentTargets on import plan and allows cleaning up legacy server connection even when disabled or free', async () => {
+    const existingLiveId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:t-existing-att')
+    const newTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:t-new-att')
+    const plan = await buildMicrosoftImportPlan(
+      {
+        fetchedAt: Date.now(),
+        lists: [
+          {
+            list: { id: 'l-att', displayName: '带附件清单' },
+            tasks: [
+              {
+                id: 't-existing-att',
+                title: '已有带图任务',
+                status: 'notStarted',
+                hasAttachments: true,
+              },
+              {
+                id: 't-new-att',
+                title: '新增带图任务',
+                status: 'notStarted',
+                hasAttachments: true,
+              },
+              {
+                id: 't-no-att',
+                title: '无图任务',
+                status: 'notStarted',
+                hasAttachments: false,
+              },
+            ],
+          },
+        ],
+      },
+      [
+        {
+          id: existingLiveId,
+          kind: 'task',
+          version: 1,
+          value: { title: '已有带图任务', status: 'notStarted' },
+          updatedAt: '2026-12-01T00:00:00.000Z',
+          deletedAt: null,
+        },
+      ],
+      {
+        selectedListIds: new Set(['l-att']),
+        includeCompleted: false,
+      },
+    )
+
+    expect(plan.attachmentTargets).toEqual([
+      {
+        targetTaskId: existingLiveId,
+        msListId: 'l-att',
+        msTaskId: 't-existing-att',
+        taskTitle: '已有带图任务',
+      },
+      {
+        targetTaskId: newTaskId,
+        msListId: 'l-att',
+        msTaskId: 't-new-att',
+        taskTitle: '新增带图任务',
+      },
+    ])
+
+    let deleted = false
+    const legacyFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url.endsWith('/v1/integrations/microsoft-todo/status')) {
+        return Response.json({
+          enabled: false,
+          connected: !deleted,
+          includeCompleted: false,
+          connectedAt: deleted ? null : '2026-12-01T00:00:00.000Z',
+          lastSyncedAt: null,
+          lastSyncSummary: null,
+          managedSyncAllowed: false,
+          membershipRequired: true,
+          membershipStatus: 'inactive',
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo') && init?.method === 'DELETE') {
+        deleted = true
+        return Response.json({ ok: true })
+      }
+      return Response.json({}, { status: 404 })
+    }
+
+    const msSync = useMicrosoftSync({
+      getAccessToken: async () => 'yunle-at-legacy',
+      getAuthState: () => ({
+        isAuthenticated: true,
+        needsReauth: false,
+        uid: 'uid-legacy-cleanup',
+        sessionId: 'sess-legacy-1',
+      }),
+    })
+    await msSync.refreshServerStatus({ force: true, fetchImpl: legacyFetch })
+    expect(msSync.hasServerConnection.value).toBe(true)
+    await msSync.disconnectMicrosoft(legacyFetch)
+    expect(deleted).toBe(true)
+    expect(msSync.hasServerConnection.value).toBe(false)
+  })
+
+  it('aborts quick-sync before local writes on unmount and pins targetSessionId on 401 without refresh token', async () => {
+    setActivePinia(createPinia())
+    const store = useTodoStore()
+    await store.switchPartition(null)
+
+    const controller = new AbortController()
+    await expect(
+      executeIncrementalSyncWithToken('ms-at-abort', {
+        targetUid: GUEST_PARTITION,
+        includeCompleted: false,
+        signal: controller.signal,
+        fetchImpl: async (input) => {
+          const url = String(input)
+          if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+            controller.abort()
+            return Response.json({
+              value: [
+                { id: 'ms-l-abort', displayName: 'Work' },
+              ],
+            })
+          }
+          return Response.json({ value: [] })
+        },
+      }),
+    ).rejects.toThrow(/Aborted|已取消/)
+    expect(store.tasks).toEqual([])
+    expect(store.lists.filter(l => l.value.title === 'Work')).toEqual([])
+
+    // Also verifies AbortSignal stops store.importRecords mid-loop without queueing syncPromise
+    const importController = new AbortController()
+    const midImportRes = await store.importRecords(
+      [
+        {
+          id: 't-abort-1',
+          kind: 'task',
+          value: { title: '第一条', status: 'notStarted' },
+        },
+        {
+          id: 't-abort-2',
+          kind: 'task',
+          value: { title: '第二条（不应写入）', status: 'notStarted' },
+        },
+      ],
+      {
+        expectedUid: GUEST_PARTITION,
+        signal: importController.signal,
+        onProgress: (done) => {
+          if (done === 1)
+            importController.abort()
+        },
+      },
+    )
+    expect(midImportRes.aborted).toBe(true)
+    expect(midImportRes.syncPromise).toBeUndefined()
+    expect(store.tasks.find(t => t.id === 't-abort-2')).toBeUndefined()
+
+    saveMsTokens(
+      'uid-pin-sync',
+      {
+        access_token: 'expired-at',
+        expires_in: 60,
+      },
+      { storage: sessionStorage },
+    )
+    const authSpy = vi.spyOn(oauthModule, 'startMicrosoftImportAuth').mockResolvedValue()
+    try {
+      let mountedSync!: ReturnType<typeof useMicrosoftSync>
+      const host = document.createElement('div')
+      const app = createApp({
+        setup() {
+          mountedSync = useMicrosoftSync({
+            getAuthState: () => ({
+              isAuthenticated: true,
+              needsReauth: false,
+              uid: 'uid-pin-sync',
+              sessionId: 'sess-pin-1',
+            }),
+          })
+          return () => null
+        },
+      })
+      app.mount(host)
+
+      await store.switchPartition('uid-pin-sync')
+      const outcome = await mountedSync.syncNewFromMicrosoft({
+        allowRedirect: true,
+        storage: sessionStorage,
+        fetchImpl: async (input) => {
+          const url = String(input)
+          if (url.includes('/me/todo/lists')) {
+            return Response.json({
+              error: { code: 'InvalidAuthenticationToken' },
+            }, { status: 401 })
+          }
+          return Response.json({ value: [] })
+        },
+      })
+      expect(outcome).toBe('redirected')
+      expect(authSpy).toHaveBeenCalledWith(
+        expect.any(Object),
+        'uid-pin-sync',
+        expect.objectContaining({
+          mode: 'quick-sync',
+          targetSessionId: 'sess-pin-1',
+        }),
+      )
+      app.unmount()
+    }
+    finally {
+      authSpy.mockRestore()
+    }
   })
 })

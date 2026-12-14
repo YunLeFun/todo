@@ -42,6 +42,7 @@ export interface StartMicrosoftAuthOptions {
   mode?: MsImportFlowMode
   includeCompleted?: boolean
   prompt?: 'select_account' | 'none' | 'consent' | null
+  targetSessionId?: string | null
 }
 
 /**
@@ -166,6 +167,9 @@ export async function startMicrosoftImportAuth(
     codeVerifier,
     redirectUri,
     targetUid,
+    ...(options.targetSessionId !== undefined
+      ? { targetSessionId: options.targetSessionId }
+      : {}),
     createdAt: Date.now(),
     mode: options.mode ?? 'preview',
     ...(options.includeCompleted !== undefined

@@ -1,14 +1,9 @@
 <script setup lang="ts">
+import type { SidebarOverflowMenuItem } from './SidebarOverflowMenu.vue'
 import type { TodoListItem } from './store'
-import {
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuPortal,
-  DropdownMenuRoot,
-  DropdownMenuTrigger,
-} from 'reka-ui'
 import { computed } from 'vue'
 import { parseListTitle } from './list-title'
+import SidebarOverflowMenu from './SidebarOverflowMenu.vue'
 
 interface Props {
   list: TodoListItem
@@ -31,6 +26,25 @@ const emit = defineEmits<{
 }>()
 
 const parsedTitle = computed(() => parseListTitle(props.list.title))
+const overflowItems = computed<SidebarOverflowMenuItem[]>(() => [
+  { id: 'copyToShared', label: props.shareActionLabel, icon: 'i-lucide-users' },
+  { id: 'edit', label: '编辑清单', icon: 'i-lucide-pencil' },
+  {
+    id: 'delete',
+    label: '删除清单',
+    icon: 'i-lucide-trash-2',
+    danger: true,
+  },
+])
+
+function handleOverflowSelect(actionId: string) {
+  if (actionId === 'copyToShared')
+    emit('copyToShared', props.list)
+  else if (actionId === 'edit')
+    emit('edit', props.list)
+  else if (actionId === 'delete')
+    emit('delete', props.list)
+}
 </script>
 
 <template>
@@ -92,47 +106,11 @@ const parsedTitle = computed(() => parseListTitle(props.list.title))
         </button>
       </div>
 
-      <DropdownMenuRoot>
-        <DropdownMenuTrigger as-child>
-          <button
-            type="button"
-            aria-label="清单更多操作"
-            class="text-fg-muted rounded-ylf-2xs h-7 w-7 hidden cursor-pointer transition place-items-center active:bg-fg/8 [@media(hover:none)]:grid"
-            @click.stop
-          >
-            <span class="i-lucide-more-horizontal size-4" />
-          </button>
-        </DropdownMenuTrigger>
-        <DropdownMenuPortal>
-          <DropdownMenuContent
-            align="end"
-            :side-offset="4"
-            class="p-1 border border-border rounded-ylf bg-surface min-w-128px shadow-panel z-ylf-popover"
-          >
-            <DropdownMenuItem
-              class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
-              @select="emit('copyToShared', list)"
-            >
-              <span class="i-lucide-users size-3.5" />
-              <span>{{ shareActionLabel }}</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
-              @select="emit('edit', list)"
-            >
-              <span class="i-lucide-pencil size-3.5" />
-              <span>编辑清单</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem
-              class="text-xs text-danger-text px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:bg-danger-soft"
-              @select="emit('delete', list)"
-            >
-              <span class="i-lucide-trash-2 size-3.5" />
-              <span>删除清单</span>
-            </DropdownMenuItem>
-          </DropdownMenuContent>
-        </DropdownMenuPortal>
-      </DropdownMenuRoot>
+      <SidebarOverflowMenu
+        menu-label="清单更多操作"
+        :items="overflowItems"
+        @select="handleOverflowSelect"
+      />
     </div>
   </li>
 </template>
