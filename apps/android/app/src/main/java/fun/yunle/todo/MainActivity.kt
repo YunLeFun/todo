@@ -12,12 +12,14 @@ import `fun`.yunle.auth.AuthRedirect
 import `fun`.yunle.auth.YunleAuthBrowser
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.shared.SharedInviteTokenParser
 import `fun`.yunle.todo.ui.TodoHomeScreen
 import `fun`.yunle.todo.ui.theme.TodoTheme
 
 class MainActivity : ComponentActivity() {
     private var requestedTaskId by mutableStateOf<String?>(null)
     private var requestedFilterKey by mutableStateOf<String?>(null)
+    private var requestedSharedInviteInput by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,12 +33,22 @@ class MainActivity : ComponentActivity() {
                 TodoHomeScreen(
                     repository = app.repository,
                     authManager = app.authManager,
+                    sharedListsRepository = app.sharedListsRepository,
+                    pendingGuestMigrationPrompt = app.pendingGuestMigrationPrompt,
                     initialTaskId = requestedTaskId,
                     onConsumedInitialTask = { requestedTaskId = null },
                     initialFilterKey = requestedFilterKey,
                     onConsumedInitialFilter = { requestedFilterKey = null },
+                    initialSharedInviteInput = requestedSharedInviteInput,
+                    onConsumedInitialSharedInvite = { requestedSharedInviteInput = null },
                     onStartLogin = { switchAccount ->
                         app.authManager.launchCustomTab(this, switchAccount = switchAccount)
+                    },
+                    onConfirmGuestMigration = {
+                        app.confirmGuestMigrationPrompt()
+                    },
+                    onDismissGuestMigration = {
+                        app.dismissGuestMigrationPrompt()
                     },
                     onSyncNow = {
                         app.triggerBackgroundSync(debounceMs = 0L)
@@ -77,6 +89,13 @@ class MainActivity : ComponentActivity() {
         }
         intent?.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() }?.let { taskId ->
             requestedTaskId = taskId
+        }
+        val uri = intent?.data
+        if (uri != null) {
+            val extractedToken = SharedInviteTokenParser.extractTokenFromUri(uri.toString())
+            if (extractedToken != null) {
+                requestedSharedInviteInput = extractedToken
+            }
         }
     }
 

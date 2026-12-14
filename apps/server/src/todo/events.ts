@@ -1,7 +1,7 @@
 export interface TodoChangeEvent {
-  type: 'todos_changed'
+  type: 'todos_changed' | 'shared_lists_changed'
   uid: string
-  reason: 'mutation' | 'import'
+  reason: 'mutation' | 'import' | 'shared_list_changed'
   timestamp: string
 }
 
@@ -9,7 +9,8 @@ export type TodoEventListener = (event: TodoChangeEvent) => void
 
 export interface TodoEventHub {
   subscribe: (uid: string, listener: TodoEventListener) => () => void
-  publish: (uid: string, reason: TodoChangeEvent['reason']) => void
+  publish: (uid: string, reason: 'mutation' | 'import') => void
+  publishSharedChange: (uids: string[]) => void
 }
 
 /**
@@ -36,16 +37,10 @@ export function createTodoEventHub(): TodoEventHub {
     }
   }
 
-  function publish(uid: string, reason: TodoChangeEvent['reason']): void {
+  function emitToUid(uid: string, event: TodoChangeEvent): void {
     const current = listenersByUid.get(uid)
     if (!current || current.size === 0)
       return
-    const event: TodoChangeEvent = {
-      type: 'todos_changed',
-      uid,
-      reason,
-      timestamp: new Date().toISOString(),
-    }
     for (const listener of [...current]) {
       try {
         listener(event)
@@ -56,8 +51,32 @@ export function createTodoEventHub(): TodoEventHub {
     }
   }
 
+  function publish(uid: string, reason: 'mutation' | 'import'): void {
+    emitToUid(uid, {
+      type: 'todos_changed',
+      uid,
+      reason,
+      timestamp: new Date().toISOString(),
+    })
+  }
+
+  function publishSharedChange(uids: string[]): void {
+    if (!uids.length)
+      return
+    const timestamp = new Date().toISOString()
+    for (const uid of new Set(uids)) {
+      emitToUid(uid, {
+        type: 'shared_lists_changed',
+        uid,
+        reason: 'shared_list_changed',
+        timestamp,
+      })
+    }
+  }
+
   return {
     subscribe,
     publish,
+    publishSharedChange,
   }
 }

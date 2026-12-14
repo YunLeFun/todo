@@ -4,9 +4,9 @@ struct TodoRootView: View {
     @Bindable var container: TodoAppContainer
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
-    @State private var activeFilter: TodoFilter = .today
+    @State private var activeRoute: WorkspaceRoute = .personal(.today)
     @State private var sortMode: TodoSortMode = .default
-    @State private var compactPath: [TodoFilter] = [.today]
+    @State private var compactPath: [WorkspaceRoute] = [.personal(.today)]
     @State private var selectedTaskForDetail: TodoTaskItem?
     @State private var isSuggestionsPresented: Bool = false
     @State private var renamingListId: String?
@@ -14,6 +14,10 @@ struct TodoRootView: View {
     @State private var deletingListId: String?
     @State private var undoPayload: UndoBannerPayload?
     @State private var undoDismissTask: Task<Void, Never>?
+    @State private var isCreateSharedSheetPresented: Bool = false
+    @State private var isJoinSharedSheetPresented: Bool = false
+    @State private var isSharedHelpSheetPresented: Bool = false
+    @State private var joinSharedInitialInput: String = ""
 
     var body: some View {
         let repo = container.repository
@@ -21,38 +25,7 @@ struct TodoRootView: View {
         let syncState = repo.syncState
         let authSnapshot = container.authSnapshot
 
-        Group {
-            if let storageError = container.storageUnavailableError {
-                NavigationStack {
-                    ContentUnavailableView {
-                        Label("本地数据库不可用", systemImage: "externaldrive.badge.exclamationmark")
-                    } description: {
-                        Text(storageError)
-                    } actions: {
-                        Button("重试打开") {
-                            container.retryOpenStorage()
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                    .navigationTitle("云待办")
-                }
-            } else if horizontalSizeClass == .regular {
-                NavigationSplitView {
-                    overviewPane(isSidebar: true)
-                } detail: {
-                    NavigationStack {
-                        taskListPane(filter: activeFilter, showSidebarTrigger: false)
-                    }
-                }
-            } else {
-                NavigationStack(path: $compactPath) {
-                    overviewPane(isSidebar: false)
-                        .navigationDestination(for: TodoFilter.self) { filter in
-                            taskListPane(filter: filter, showSidebarTrigger: false)
-                        }
-                }
-            }
-        }
+        primaryNavigationView(repo: repo, snapshot: snapshot)
         .alert("操作失败", isPresented: Binding(
             get: { repo.lastActionError != nil },
             set: { if !$0 { repo.clearActionError() } }
@@ -60,6 +33,23 @@ struct TodoRootView: View {
             Button("确定", role: .cancel) { repo.clearActionError() }
         } message: {
             Text(repo.lastActionError ?? "")
+        }
+        .alert(
+            "导入本机离线数据？",
+            isPresented: Binding(
+                get: { !container.isAccountSheetPresented && container.pendingGuestMigrationPrompt != nil },
+                set: { if !$0 { container.dismissPendingGuestMigrationPrompt() } }
+            )
+        ) {
+            Button("合并并同步") {
+                TodoFeedbackEngine.shared.playLightTap()
+                _ = container.confirmPendingGuestMigration()
+            }
+            Button("暂不导入", role: .cancel) {
+                container.dismissPendingGuestMigrationPrompt()
+            }
+        } message: {
+            Text(container.pendingGuestMigrationPrompt?.alertMessage ?? "")
         }
         .onChange(of: container.pendingDeepLinkTaskId, initial: true) { _, newTaskId in
             guard let newTaskId else { return }
@@ -72,18 +62,31 @@ struct TodoRootView: View {
             guard let key else { return }
             let validIds = Set(snapshot.lists.map(\.id))
             let target = TodoFilter.from(storageKey: key, validListIds: validIds)
-            selectFilter(target)
+            selectRoute(.personal(target))
             container.requestedFilterKey = nil
+        }
+        .onChange(of: container.pendingSharedInviteInput, initial: true) { _, inviteInput in
+            guard let inviteInput else { return }
+            joinSharedInitialInput = inviteInput
+            isJoinSharedSheetPresented = true
+            container.pendingSharedInviteInput = nil
         }
         .onChange(of: compactPath) { _, path in
             if let last = path.last {
-                activeFilter = last
+                activeRoute = last
             }
         }
         .onChange(of: snapshot.lists) { _, lists in
-            if case let .customList(id) = activeFilter, !lists.contains(where: { $0.id == id }) {
-                activeFilter = .all
-                compactPath = [.all]
+            if case let .personal(.customList(id)) = activeRoute, !lists.contains(where: { $0.id == id }) {
+                selectRoute(.personal(.all))
+            }
+        }
+        .onChange(of: container.sharedListsStore.lists) { _, sharedLists in
+            if case let .shared(listId) = activeRoute,
+               !sharedLists.contains(where: { $0.id == listId }),
+               !container.sharedListsStore.isLoadingInventory
+            {
+                selectRoute(.personal(.today))
             }
         }
         .onChange(of: snapshot.activeUid) { _, _ in
@@ -93,7 +96,54 @@ struct TodoRootView: View {
             isSuggestionsPresented = false
             renamingListId = nil
             deletingListId = nil
+            isCreateSharedSheetPresented = false
+            isJoinSharedSheetPresented = false
             container.isQuickAddPresented = false
+            if case .shared = activeRoute {
+                selectRoute(.personal(.today))
+            }
+        }
+        .sheet(isPresented: $isCreateSharedSheetPresented) {
+            CreateSharedListSheet(
+                store: container.sharedListsStore,
+                personalLists: snapshot.lists,
+                personalTasks: snapshot.tasks,
+                onCreated: { listId in
+                    selectRoute(.shared(listId))
+                }
+            )
+        }
+        .sheet(isPresented: $isJoinSharedSheetPresented) {
+            JoinSharedListSheet(
+                store: container.sharedListsStore,
+                initialInput: joinSharedInitialInput,
+                onJoined: { listId in
+                    selectRoute(.shared(listId))
+                }
+            )
+        }
+        .sheet(isPresented: $isSharedHelpSheetPresented) {
+            SharedHelpSheet(
+                isAuthenticated: container.authSnapshot.status == .authenticated,
+                onOpenSignIn: {
+                    container.isAccountSheetPresented = true
+                },
+                onOpenCreate: {
+                    isCreateSharedSheetPresented = true
+                },
+                onOpenJoin: {
+                    joinSharedInitialInput = ""
+                    isJoinSharedSheetPresented = true
+                }
+            )
+        }
+        .alert("共享清单提醒", isPresented: Binding(
+            get: { container.sharedListsStore.removedListNotice != nil },
+            set: { if !$0 { container.sharedListsStore.clearRemovedListNotice() } }
+        )) {
+            Button("确定", role: .cancel) { container.sharedListsStore.clearRemovedListNotice() }
+        } message: {
+            Text(container.sharedListsStore.removedListNotice ?? "")
         }
         .sheet(item: $selectedTaskForDetail) { task in
             let sheetUid = repo.activeUid
@@ -182,7 +232,14 @@ struct TodoRootView: View {
                     await container.syncNow()
                 },
                 onMigrateLocalData: {
-                    repo.migrateLocalGuestDataToActiveAccount()
+                    container.migrateLocalGuestData()
+                },
+                pendingGuestMigrationPrompt: container.pendingGuestMigrationPrompt,
+                onConfirmGuestMigration: {
+                    container.confirmPendingGuestMigration()
+                },
+                onDismissGuestMigration: {
+                    container.dismissPendingGuestMigrationPrompt()
                 },
                 onExportBackupJson: {
                     repo.exportBackupJson()
@@ -204,7 +261,7 @@ struct TodoRootView: View {
             set: { container.isQuickAddPresented = $0 }
         )) {
             let sheetUid = repo.activeUid
-            let defaultListId: String? = if case let .customList(id) = activeFilter { id } else { nil }
+            let defaultListId: String? = if case let .personal(.customList(id)) = activeRoute { id } else { nil }
             QuickAddSheet(lists: snapshot.lists, defaultListId: defaultListId) { title, listId, important, dueDateKey, myDayDate, noteText in
                 guard repo.activeUid == sheetUid else {
                     return "账号已切换，请重新添加待办"
@@ -251,7 +308,7 @@ struct TodoRootView: View {
             .disabled(renameListText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .confirmationDialog(
-            "删除清单「\(deletingListId.flatMap { snapshot.listTitle(byId: $0) } ?? "")」？",
+            deletingListDialogTitle(snapshot: snapshot),
             isPresented: Binding(
                 get: { deletingListId != nil },
                 set: { if !$0 { deletingListId = nil } }
@@ -339,20 +396,70 @@ struct TodoRootView: View {
         .completionFireworksHost()
     }
 
+    @ViewBuilder
+    private func primaryNavigationView(repo _: TodoRepository, snapshot _: TodoUiSnapshot) -> some View {
+        if let storageError = container.storageUnavailableError {
+            NavigationStack {
+                ContentUnavailableView {
+                    Label("本地数据库不可用", systemImage: "externaldrive.badge.exclamationmark")
+                } description: {
+                    Text(storageError)
+                } actions: {
+                    Button("重试打开") {
+                        container.retryOpenStorage()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .navigationTitle("云待办")
+            }
+        } else if horizontalSizeClass == .regular {
+            NavigationSplitView {
+                overviewPane(isSidebar: true)
+            } detail: {
+                NavigationStack {
+                    detailDestination(route: activeRoute, showSidebarTrigger: false)
+                }
+            }
+        } else {
+            NavigationStack(path: $compactPath) {
+                overviewPane(isSidebar: false)
+                    .navigationDestination(for: WorkspaceRoute.self) { route in
+                        detailDestination(route: route, showSidebarTrigger: false)
+                    }
+            }
+        }
+    }
+
+    private func deletingListDialogTitle(snapshot: TodoUiSnapshot) -> String {
+        let title = deletingListId.flatMap { snapshot.listTitle(byId: $0) } ?? ""
+        return "删除清单「\(title)」？"
+    }
+
     private func overviewPane(isSidebar: Bool) -> some View {
         let repo = container.repository
         return ListsOverviewView(
             snapshot: repo.snapshot,
             syncState: repo.syncState,
             authSnapshot: container.authSnapshot,
-            activeFilter: $activeFilter,
+            sharedStore: container.sharedListsStore,
+            activeRoute: $activeRoute,
             isSidebarMode: isSidebar,
-            onSelectFilter: { filter in
-                selectFilter(filter)
+            onSelectRoute: { route in
+                selectRoute(route)
+            },
+            onOpenCreateSharedList: {
+                isCreateSharedSheetPresented = true
+            },
+            onOpenJoinSharedList: {
+                joinSharedInitialInput = ""
+                isJoinSharedSheetPresented = true
+            },
+            onOpenSharedHelp: {
+                isSharedHelpSheetPresented = true
             },
             onCreateList: { title, group in
                 if let created = repo.createList(title: title, group: group) {
-                    selectFilter(.customList(created.id))
+                    selectRoute(.personal(.customList(created.id)))
                 }
             },
             onRenameList: { listId, newTitle in
@@ -388,6 +495,30 @@ struct TodoRootView: View {
                 selectedTaskForDetail = task
             }
         )
+    }
+
+    @ViewBuilder
+    private func detailDestination(route: WorkspaceRoute, showSidebarTrigger: Bool) -> some View {
+        switch route {
+        case .personal(let filter):
+            taskListPane(filter: filter, showSidebarTrigger: showSidebarTrigger)
+        case .shared(let listId):
+            SharedListView(
+                listId: listId,
+                store: container.sharedListsStore,
+                showSidebarTrigger: showSidebarTrigger,
+                onOpenOverview: {
+                    compactPath = []
+                },
+                onOpenAccountSheet: {
+                    container.isAccountSheetPresented = true
+                },
+                onOpenSharedHelp: {
+                    isSharedHelpSheetPresented = true
+                }
+            )
+            .id(listId)
+        }
     }
 
     private func taskListPane(filter: TodoFilter, showSidebarTrigger: Bool) -> some View {
@@ -533,10 +664,10 @@ struct TodoRootView: View {
         }
     }
 
-    private func selectFilter(_ filter: TodoFilter) {
-        activeFilter = filter
+    private func selectRoute(_ route: WorkspaceRoute) {
+        activeRoute = route
         if horizontalSizeClass != .regular {
-            compactPath = [filter]
+            compactPath = [route]
         }
     }
 }

@@ -230,6 +230,171 @@ nonisolated final class TodoAppContainerTests: XCTestCase {
         count = await resetRecorder.value()
         XCTAssertEqual(count, 2)
     }
+
+    private func makeMockOAuthClient(subjectProvider: @escaping @Sendable () -> String) -> OAuthClient {
+        OAuthClient(transport: { request in
+            let url = request.url!
+            let subject = subjectProvider()
+            if url.path.hasSuffix("/oauth2/token") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"access_token":"acc-1","refresh_token":"ref-1","token_type":"Bearer","expires_in":300}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/v1/todos/sync") {
+                let resp = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Yunle-Todo-Subject": subject]
+                )!
+                return (Data(#"{"records":[],"cursor":"0","hasMore":false}"#.utf8), resp)
+            }
+            if url.path.hasSuffix("/oauth2/userinfo") {
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data(#"{"sub":"\#(subject)","name":"测试用户"}"#.utf8), resp)
+            }
+            throw URLError(.badURL)
+        })
+    }
+
+    private func makeNoopTodoApiClient() -> MockTodoApiClient {
+        MockTodoApiClient(
+            onSync: { cursor, _, _, _ in
+                SyncPageResponse(records: [], cursor: cursor, hasMore: false)
+            },
+            onApply: { mutation, _, _ in
+                MutationSuccessResponse(
+                    record: TodoRecord(
+                        id: mutation.id,
+                        kind: mutation.kind,
+                        version: mutation.version + 1,
+                        valueJson: mutation.valueJson,
+                        updatedAt: "2026-12-14T00:00:00Z"
+                    )
+                )
+            }
+        )
+    }
+
+    @MainActor
+    private func completeMockLogin(container: TodoAppContainer, switchAccount: Bool = false) async throws {
+        let authURL = try XCTUnwrap(container.authManager.beginAuthUrl(switchAccount: switchAccount))
+        let components = try XCTUnwrap(URLComponents(url: authURL, resolvingAgainstBaseURL: false))
+        let state = try XCTUnwrap(components.queryItems?.first(where: { $0.name == "state" })?.value)
+        let callback = URL(string: "fun.yunle.todo:/oauth/callback?code=code-1&state=\(state)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!
+        _ = try await container.authManager.completeCallback(url: callback).get()
+        try await Task.sleep(for: .milliseconds(30))
+    }
+
+    @MainActor
+    func testGuestToAuthenticatedPromptsForMigrationAndDoesNotRePromptAfterConfirm() async throws {
+        let oauthClient = makeMockOAuthClient { "uid-ios-guest-1" }
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            oauthClient: oauthClient,
+            apiClient: makeNoopTodoApiClient(),
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true
+        )
+
+        let guestList = try XCTUnwrap(container.repository.createList(title: "离线清单"))
+        _ = try XCTUnwrap(container.repository.createTask(title: "离线待办", listId: guestList.id))
+        XCTAssertNil(container.pendingGuestMigrationPrompt)
+
+        try await completeMockLogin(container: container)
+
+        let prompt = try XCTUnwrap(container.pendingGuestMigrationPrompt)
+        XCTAssertEqual(prompt.uid, "uid-ios-guest-1")
+        XCTAssertEqual(prompt.sessionId, container.authSnapshot.sessionId)
+        XCTAssertEqual(prompt.listsCount, 1)
+        XCTAssertEqual(prompt.tasksCount, 1)
+
+        let outcome = try XCTUnwrap(container.confirmPendingGuestMigration())
+        XCTAssertEqual(outcome, GuestMigrationOutcome(listsMigrated: 1, tasksMigrated: 1))
+        XCTAssertNil(container.pendingGuestMigrationPrompt)
+        XCTAssertEqual(container.repository.localGuestMigratableCount(), 0)
+        XCTAssertEqual(container.repository.snapshot.lists.map(\.value.title), ["离线清单"])
+        XCTAssertEqual(container.repository.snapshot.tasks.map(\.value.title), ["离线待办"])
+
+        container.signOut()
+        try await Task.sleep(for: .milliseconds(20))
+        try await completeMockLogin(container: container)
+        XCTAssertNil(container.pendingGuestMigrationPrompt)
+    }
+
+    @MainActor
+    func testColdLaunchReauthSwitchAccountAndSignOutBehaviorForGuestMigrationPrompt() async throws {
+        // 1. Authenticated cold launch does not trigger prompt
+        let authStorage = try makeAuthenticatedStorage()
+        let coldContainer = TodoAppContainer(
+            authStorage: authStorage,
+            oauthClient: makeMockOAuthClient { "uid-test-2" },
+            apiClient: makeNoopTodoApiClient(),
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true
+        )
+        XCTAssertNil(coldContainer.pendingGuestMigrationPrompt)
+
+        // 2. Guest -> authenticated prompts; signOut clears prompt
+        let currentSubject = SubjectBox("uid-switch-1")
+        let flowContainer = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            oauthClient: makeMockOAuthClient { currentSubject.get() },
+            apiClient: makeNoopTodoApiClient(),
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true
+        )
+        _ = try XCTUnwrap(flowContainer.repository.createTask(title: "切换不弹窗任务"))
+        try await completeMockLogin(container: flowContainer)
+        XCTAssertNotNil(flowContainer.pendingGuestMigrationPrompt)
+        flowContainer.signOut()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(flowContainer.pendingGuestMigrationPrompt)
+
+        // 3. Account switch (.authenticated -> .authenticated) does not trigger prompt even with unmigrated local data
+        try await completeMockLogin(container: flowContainer)
+        XCTAssertNotNil(flowContainer.pendingGuestMigrationPrompt)
+        flowContainer.dismissPendingGuestMigrationPrompt()
+        XCTAssertGreaterThan(flowContainer.repository.localGuestMigratableCount(), 0)
+
+        currentSubject.set("uid-switch-2")
+        try await completeMockLogin(container: flowContainer, switchAccount: true)
+        XCTAssertEqual(flowContainer.authSnapshot.uid, "uid-switch-2")
+        XCTAssertNil(flowContainer.pendingGuestMigrationPrompt)
+        XCTAssertGreaterThan(flowContainer.repository.localGuestMigratableCount(), 0)
+
+        // 4. Reauth (.reauthRequired -> .authenticated) does not trigger prompt even with unmigrated local data
+        flowContainer.authManager.markReauthRequired(
+            errorMessage: "过期",
+            expectedUid: flowContainer.authSnapshot.uid,
+            expectedSessionId: flowContainer.authSnapshot.sessionId
+        )
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(flowContainer.authSnapshot.status, .reauthRequired)
+        try await completeMockLogin(container: flowContainer)
+        XCTAssertEqual(flowContainer.authSnapshot.status, .authenticated)
+        XCTAssertNil(flowContainer.pendingGuestMigrationPrompt)
+    }
+}
+
+nonisolated private final class SubjectBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: String
+
+    init(_ initial: String) {
+        self.value = initial
+    }
+
+    func get() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: String) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
 }
 
 private actor RouteResetRecorder {

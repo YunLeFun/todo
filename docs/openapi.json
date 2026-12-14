@@ -39,6 +39,10 @@
     {
       "name": "Integrations",
       "description": "外部设备推送（如 Dot. 墨水屏）与第三方待办集成（Microsoft To Do）"
+    },
+    {
+      "name": "SharedLists",
+      "description": "多人协作共享项目清单（独立分区与快照协议）"
     }
   ],
   "paths": {
@@ -233,7 +237,7 @@
           "Sync"
         ],
         "summary": "订阅前台实时变更通知流（Server-Sent Events）",
-        "description": "建立单连接 SSE 流，连接成功时先推送 `connected` 事件；同账号其他在线端提交变更或批量导入后推送 `todos_changed` 事件，提示客户端立即执行一次增量 `/v1/todos/sync`。客户端应在无状态/无事件支持环境下自动退避降级为普通同步。",
+        "description": "建立单连接 SSE 流，连接成功时先推送 `connected` 事件；同账号其他在线端提交变更或批量导入后推送 `todos_changed` 事件，共享清单成员发生变更时推送无载荷的 `shared_lists_changed` 事件，提示客户端按需拉取最新数据。客户端应在无状态/无事件支持环境下自动退避降级为前景聚焦与定时刷新。",
         "operationId": "subscribeTodoEvents",
         "security": [
           {
@@ -247,7 +251,7 @@
         ],
         "responses": {
           "200": {
-            "description": "SSE 实时事件流（`event: connected` / `event: todos_changed` / `: ping` 心跳）",
+            "description": "SSE 实时事件流（`event: connected` / `event: todos_changed` / `event: shared_lists_changed` / `: ping` 心跳）",
             "headers": {
               "Yunle-Todo-Subject": {
                 "$ref": "#/components/headers/YunleTodoSubject"
@@ -2169,6 +2173,1414 @@
           }
         }
       }
+    },
+    "/v1/shared-lists/me/profile": {
+      "put": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "同步当前账号在共享清单中的展示昵称",
+        "operationId": "upsertSharedProfile",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "displayName"
+                ],
+                "properties": {
+                  "displayName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 80
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已保存展示昵称",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "displayName"
+                  ],
+                  "properties": {
+                    "displayName": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists": {
+      "get": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "获取当前账号作为活跃成员参与的全部共享项目清单摘要（权威成员清单）",
+        "operationId": "listSharedLists",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:read"
+            ]
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "共享清单摘要列表",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "lists"
+                  ],
+                  "properties": {
+                    "lists": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SharedListSummary"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "创建一个新的共享项目清单（支持客户端传 id 实现创建幂等重试）",
+        "operationId": "createSharedList",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "title"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "displayName": {
+                    "type": "string",
+                    "maxLength": 80
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "幂等重放返回已创建的共享清单",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedListSummaryEnvelope"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "创建成功",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedListSummaryEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "达到实例级清单上限或清单 ID 冲突",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists/{listId}": {
+      "patch": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "重命名共享清单（仅清单主人）",
+        "operationId": "renameSharedList",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "title"
+                ],
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "重命名成功",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedListSummaryEnvelope"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "解散（软删除）共享清单（仅清单主人）",
+        "operationId": "deleteSharedList",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已解散",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists/{listId}/snapshot": {
+      "get": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "按清单版本号获取共享清单完整快照（支持 If-None-Match / ETag 304 协商）",
+        "operationId": "getSharedListSnapshot",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "knownRevision",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,18}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "共享清单最新快照",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              },
+              "ETag": {
+                "$ref": "#/components/headers/SharedListETag"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedListSnapshot"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "快照版本号未变更",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              },
+              "ETag": {
+                "$ref": "#/components/headers/SharedListETag"
+              }
+            }
+          },
+          "400": {
+            "description": "请求参数格式无效（如 `invalid_revision`）",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists/{listId}/mutations": {
+      "post": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "以成员实例绑定、单任务乐观锁与幂等键提交共享待办变更",
+        "operationId": "mutateSharedTask",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SharedTaskMutationRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "提交成功并返回任务记录与对应 listRevision；相同 mutationId 与载荷重放时返回原保存的任务回执与原提交时的 listRevision",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedTaskMutationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "请求字段、载荷格式或白名单校验失败",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "版本冲突（`version_conflict`）、成员状态变更（`membership_changed`）、幂等键冲突（`mutation_reused`）或上限拦截",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedMutationConflictResponse"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "请求体超出 40 KiB 或任务载荷超出 32 KiB 上限",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists/{listId}/invites": {
+      "get": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "列出当前有效邀请链接元数据（仅清单主人）",
+        "operationId": "listSharedInvites",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:read"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "有效邀请链接列表",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "invites"
+                  ],
+                  "properties": {
+                    "invites": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/SharedInviteMeta"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "生成新的共享清单邀请口令（仅清单主人，明文口令仅返回一次）",
+        "operationId": "createSharedInvite",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "expiresInHours": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 720,
+                    "default": 168
+                  },
+                  "maxUses": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 50,
+                    "default": 20
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "创建成功并返回一次性邀请口令",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "invite",
+                    "token"
+                  ],
+                  "properties": {
+                    "invite": {
+                      "$ref": "#/components/schemas/SharedInviteMeta"
+                    },
+                    "token": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "达到单清单有效邀请数量上限（`invite_limit_reached`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "创建邀请过于频繁",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists/{listId}/invites/{inviteId}": {
+      "delete": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "撤销指定邀请链接（仅清单主人）",
+        "operationId": "revokeSharedInvite",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "inviteId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已撤销",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists/{listId}/members/{targetUid}": {
+      "delete": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "退出共享清单（targetUid=me）或移除协作成员（仅清单主人）",
+        "operationId": "removeSharedMember",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "targetUid",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已退出或移除成员",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "参数无效或清单主人尝试直接退出（`owner_cannot_leave`、`invalid_target_uid`）",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "目标成员不在当前清单中（`member_not_found`）",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-invites/preview": {
+      "post": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "已登录用户预览邀请清单信息（不消耗使用次数，口令通过请求体传入）",
+        "operationId": "previewSharedInvite",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:read"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "token"
+                ],
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "邀请预览信息",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SharedInvitePreview"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "邀请口令无效或清单已解散（`invite_invalid`）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "邀请已撤销、过期或次数耗尽",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "请求过于频繁",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-invites/join": {
+      "post": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "确认加入共享清单（幂等支持已加入成员）",
+        "operationId": "joinSharedInvite",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "token"
+                ],
+                "properties": {
+                  "token": {
+                    "type": "string"
+                  },
+                  "displayName": {
+                    "type": "string",
+                    "maxLength": 80
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "加入成功或已是成员",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "list"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "joined",
+                        "already_member"
+                      ]
+                    },
+                    "list": {
+                      "$ref": "#/components/schemas/SharedListSummary"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "邀请口令无效或清单已解散",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "成员上限或参与清单上限已满",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "邀请已撤销、过期或次数耗尽",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "请求过于频繁",
+            "headers": {
+              "Retry-After": {
+                "$ref": "#/components/headers/RetryAfter"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2215,6 +3627,13 @@
         "schema": {
           "type": "string",
           "example": "1"
+        }
+      },
+      "SharedListETag": {
+        "description": "共享清单快照对应的当前 listRevision 弱/强协商标识（带引号十进制整数）",
+        "schema": {
+          "type": "string",
+          "example": "\"1\""
         }
       }
     },
@@ -3466,6 +4885,575 @@
           "url": {
             "type": "string",
             "format": "uri"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "OkResponse": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true
+          }
+        }
+      },
+      "SharedMemberPreview": {
+        "type": "object",
+        "required": [
+          "uid",
+          "displayName",
+          "role"
+        ],
+        "properties": {
+          "uid": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "owner",
+              "editor"
+            ]
+          }
+        }
+      },
+      "SharedMemberView": {
+        "type": "object",
+        "required": [
+          "uid",
+          "displayName",
+          "role",
+          "active",
+          "joinedAt"
+        ],
+        "properties": {
+          "uid": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "role": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "owner",
+              "editor",
+              null
+            ]
+          },
+          "active": {
+            "type": "boolean"
+          },
+          "joinedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "SharedListSummary": {
+        "type": "object",
+        "required": [
+          "id",
+          "title",
+          "ownerUid",
+          "role",
+          "membershipInstanceId",
+          "listRevision",
+          "activeTaskCount",
+          "completedTaskCount",
+          "memberCount",
+          "membersPreview",
+          "updatedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "title": {
+            "type": "string"
+          },
+          "ownerUid": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "owner",
+              "editor"
+            ]
+          },
+          "membershipInstanceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "listRevision": {
+            "type": "string",
+            "pattern": "^[1-9]\\d{0,18}$"
+          },
+          "activeTaskCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "completedTaskCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "memberCount": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "membersPreview": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedMemberPreview"
+            }
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SharedListSummaryEnvelope": {
+        "type": "object",
+        "required": [
+          "list"
+        ],
+        "properties": {
+          "list": {
+            "$ref": "#/components/schemas/SharedListSummary"
+          }
+        }
+      },
+      "SharedTaskValue": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "title",
+          "status"
+        ],
+        "properties": {
+          "title": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "notStarted",
+              "inProgress",
+              "completed",
+              "waitingOnOthers",
+              "deferred"
+            ]
+          },
+          "importance": {
+            "type": "string",
+            "enum": [
+              "low",
+              "normal",
+              "high"
+            ]
+          },
+          "body": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "content",
+              "contentType"
+            ],
+            "properties": {
+              "content": {
+                "type": "string",
+                "maxLength": 20000
+              },
+              "contentType": {
+                "type": "string",
+                "const": "text"
+              }
+            }
+          },
+          "dueDateTime": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "dateTime"
+            ],
+            "properties": {
+              "dateTime": {
+                "type": "string"
+              },
+              "timeZone": {
+                "type": "string",
+                "maxLength": 100
+              }
+            }
+          },
+          "checklistItems": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "displayName",
+                "isChecked"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "displayName": {
+                  "type": "string",
+                  "maxLength": 512
+                },
+                "isChecked": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "linkedResources": {
+            "type": "array",
+            "maxItems": 20,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "webUrl"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "maxLength": 64
+                },
+                "webUrl": {
+                  "type": "string",
+                  "format": "uri",
+                  "maxLength": 2048
+                },
+                "displayName": {
+                  "type": "string",
+                  "maxLength": 256
+                }
+              }
+            }
+          },
+          "assigneeUid": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 128
+          }
+        }
+      },
+      "SharedTaskRecord": {
+        "type": "object",
+        "required": [
+          "id",
+          "version",
+          "value",
+          "createdByUid",
+          "updatedByUid",
+          "completedByUid",
+          "completedAt",
+          "createdAt",
+          "updatedAt",
+          "deletedAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "value": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SharedTaskValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "createdByUid": {
+            "type": "string"
+          },
+          "updatedByUid": {
+            "type": "string"
+          },
+          "completedByUid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "deletedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          }
+        }
+      },
+      "SharedListSnapshot": {
+        "type": "object",
+        "required": [
+          "list",
+          "members",
+          "tasks"
+        ],
+        "properties": {
+          "list": {
+            "type": "object",
+            "required": [
+              "id",
+              "title",
+              "ownerUid",
+              "role",
+              "membershipInstanceId",
+              "listRevision",
+              "updatedAt"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "title": {
+                "type": "string"
+              },
+              "ownerUid": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string",
+                "enum": [
+                  "owner",
+                  "editor"
+                ]
+              },
+              "membershipInstanceId": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "listRevision": {
+                "type": "string",
+                "pattern": "^[1-9]\\d{0,18}$"
+              },
+              "updatedAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          },
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedMemberView"
+            }
+          },
+          "tasks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SharedTaskRecord"
+            }
+          }
+        }
+      },
+      "SharedTaskMutationRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "mutationId",
+          "taskId",
+          "membershipInstanceId",
+          "expectedVersion",
+          "value"
+        ],
+        "properties": {
+          "mutationId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "taskId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "membershipInstanceId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expectedVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "value": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SharedTaskValue"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "SharedTaskMutationResponse": {
+        "type": "object",
+        "required": [
+          "task",
+          "listRevision"
+        ],
+        "properties": {
+          "task": {
+            "$ref": "#/components/schemas/SharedTaskRecord"
+          },
+          "listRevision": {
+            "type": "string",
+            "pattern": "^[1-9]\\d{0,18}$"
+          }
+        }
+      },
+      "SharedMutationConflictResponse": {
+        "type": "object",
+        "required": [
+          "statusCode",
+          "error"
+        ],
+        "properties": {
+          "statusCode": {
+            "type": "integer",
+            "const": 409
+          },
+          "error": {
+            "type": "string"
+          },
+          "message": {
+            "type": "string"
+          },
+          "task": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SharedTaskRecord"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "listRevision": {
+            "type": "string"
+          }
+        }
+      },
+      "SharedInviteMeta": {
+        "type": "object",
+        "required": [
+          "id",
+          "expiresAt",
+          "maxUses",
+          "useCount",
+          "createdAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "maxUses": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50
+          },
+          "useCount": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "SharedInvitePreview": {
+        "type": "object",
+        "required": [
+          "listId",
+          "listTitle",
+          "ownerDisplayName",
+          "memberCount",
+          "maxMembers",
+          "alreadyMember",
+          "expiresAt"
+        ],
+        "properties": {
+          "listId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "listTitle": {
+            "type": "string"
+          },
+          "ownerDisplayName": {
+            "type": "string"
+          },
+          "memberCount": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxMembers": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "alreadyMember": {
+            "type": "boolean"
           },
           "expiresAt": {
             "type": "string",

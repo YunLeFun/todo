@@ -1,0 +1,519 @@
+import Foundation
+
+nonisolated enum WorkspaceRoute: Hashable, Sendable {
+    case personal(TodoFilter)
+    case shared(String)
+}
+
+nonisolated enum SharedListRole: String, Codable, Hashable, Sendable {
+    case owner
+    case editor
+}
+
+nonisolated struct SharedMemberPreview: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var uid: String
+    var displayName: String?
+    var role: SharedListRole
+
+    var id: String { uid }
+}
+
+nonisolated struct SharedListSummary: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var title: String
+    var ownerUid: String
+    var role: SharedListRole
+    var membershipInstanceId: String
+    var listRevision: String
+    var activeTaskCount: Int
+    var completedTaskCount: Int
+    var memberCount: Int
+    var membersPreview: [SharedMemberPreview]
+    var updatedAt: String
+}
+
+nonisolated struct SharedListMember: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var uid: String
+    var displayName: String?
+    var role: SharedListRole?
+    var active: Bool
+    var joinedAt: String?
+
+    var id: String { uid }
+}
+
+nonisolated struct SharedListHeader: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var title: String
+    var ownerUid: String
+    var role: SharedListRole
+    var membershipInstanceId: String
+    var listRevision: String
+    var updatedAt: String
+}
+
+nonisolated struct SharedTaskBody: Codable, Equatable, Hashable, Sendable {
+    var content: String
+    var contentType: String = "text"
+}
+
+nonisolated struct SharedTaskDueDate: Codable, Equatable, Hashable, Sendable {
+    var dateTime: String
+    var timeZone: String?
+}
+
+nonisolated struct SharedChecklistItem: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var displayName: String
+    var isChecked: Bool
+}
+
+nonisolated struct SharedLinkedResource: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String?
+    var webUrl: String
+    var displayName: String?
+
+    var identity: String {
+        if let id, !id.isEmpty { return id }
+        return "\(webUrl)::\(displayName ?? "")"
+    }
+
+    var safeHttpURL: URL? {
+        SharedInviteTokenParser.safeHttpURL(webUrl)
+    }
+}
+
+extension SharedLinkedResource {
+    var stableListId: String { identity }
+}
+
+nonisolated struct SharedTaskValue: Codable, Equatable, Hashable, Sendable {
+    var title: String
+    var status: String
+    var importance: String?
+    var body: SharedTaskBody?
+    var dueDateTime: SharedTaskDueDate?
+    var checklistItems: [SharedChecklistItem]?
+    var linkedResources: [SharedLinkedResource]?
+    var assigneeUid: String?
+
+    var isCompleted: Bool { status == "completed" }
+    var isImportant: Bool { importance == "high" }
+
+    var dueDateKey: String? {
+        guard let raw = dueDateTime?.dateTime, raw.count >= 10 else { return nil }
+        let prefix = String(raw.prefix(10))
+        let chars = Array(prefix)
+        guard chars.count == 10, chars[4] == "-", chars[7] == "-" else { return nil }
+        return prefix
+    }
+
+    var safeLinkedResources: [SharedLinkedResource] {
+        (linkedResources ?? []).filter { $0.safeHttpURL != nil }
+    }
+}
+
+nonisolated struct SharedTaskRecord: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var version: Int
+    var value: SharedTaskValue?
+    var createdByUid: String
+    var updatedByUid: String
+    var completedByUid: String?
+    var completedAt: String?
+    var createdAt: String
+    var updatedAt: String
+    var deletedAt: String?
+}
+
+nonisolated struct SharedListSnapshot: Codable, Equatable, Sendable {
+    var list: SharedListHeader
+    var members: [SharedListMember]
+    var tasks: [SharedTaskRecord]
+}
+
+nonisolated enum SharedSnapshotFetchResult: Sendable {
+    case notModified(etag: String?)
+    case updated(snapshot: SharedListSnapshot, etag: String?)
+}
+
+nonisolated struct SharedInviteSummary: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var expiresAt: String
+    var maxUses: Int
+    var useCount: Int
+    var createdAt: String
+}
+
+nonisolated struct CreatedSharedInvite: Codable, Equatable, Sendable {
+    var invite: SharedInviteSummary
+    var token: String
+}
+
+nonisolated struct SharedInvitePreview: Codable, Equatable, Sendable {
+    var listId: String
+    var listTitle: String
+    var ownerDisplayName: String?
+    var memberCount: Int
+    var maxMembers: Int
+    var alreadyMember: Bool
+    var expiresAt: String
+}
+
+nonisolated struct JoinSharedInviteResult: Codable, Equatable, Sendable {
+    var status: String
+    var list: SharedListSummary
+}
+
+nonisolated struct SharedMutationOutcome: Codable, Equatable, Sendable {
+    var task: SharedTaskRecord?
+    var listRevision: String
+}
+
+nonisolated struct SharedConflictState: Equatable, Sendable {
+    var listId: String
+    var taskId: String
+    var code: String
+    var message: String
+    var serverTask: SharedTaskRecord?
+}
+
+nonisolated struct SharedProjectedTask: Equatable, Sendable {
+    var taskId: String
+    var mutationId: String
+    var value: SharedTaskValue
+}
+
+nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
+    var included: [SharedProjectedTask]
+    var skippedTitles: [String]
+    var droppedRecurrenceCount: Int
+    var droppedMyDayCount: Int
+    var droppedHtmlBodyCount: Int
+    var droppedInvalidLinkCount: Int
+    var truncatedChecklistCount: Int
+
+    var downgradeSummaryLines: [String] {
+        var lines: [String] = []
+        if droppedRecurrenceCount > 0 {
+            lines.append("\(droppedRecurrenceCount) 项任务的重复规则与本地提醒不会带入共享清单")
+        }
+        if droppedMyDayCount > 0 {
+            lines.append("\(droppedMyDayCount) 项任务的「我的一天」标记不会带入")
+        }
+        if droppedHtmlBodyCount > 0 {
+            lines.append("\(droppedHtmlBodyCount) 项任务的 HTML 备注已转为纯文本")
+        }
+        if droppedInvalidLinkCount > 0 {
+            lines.append("\(droppedInvalidLinkCount) 个非 HTTP(S) 链接或不支持的资源已过滤")
+        }
+        if truncatedChecklistCount > 0 {
+            lines.append("\(truncatedChecklistCount) 项任务的超长子步骤已按体积上限裁剪")
+        }
+        if !skippedTitles.isEmpty {
+            lines.append("\(skippedTitles.count) 项任务超过 32 KB 单条体积限制，未纳入复制")
+        }
+        return lines
+    }
+}
+
+nonisolated enum SharedInviteTokenParser {
+    private static let rawTokenRegex = try? NSRegularExpression(pattern: "^[A-Za-z0-9_-]{16,}$")
+
+    static func extractToken(from rawInput: String) -> String? {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if isRawToken(trimmed) {
+            return trimmed
+        }
+
+        if trimmed.hasPrefix("#") {
+            return extractTokenFromFragment(trimmed)
+        }
+
+        if trimmed.hasPrefix("/join#") || trimmed.hasPrefix("/join/#"),
+           let hashIdx = trimmed.firstIndex(of: "#")
+        {
+            return extractTokenFromFragment(String(trimmed[hashIdx...]))
+        }
+
+        if trimmed.contains("://"), let url = URL(string: trimmed) {
+            return extractToken(fromURL: url, allowedWebOrigin: nil)
+        }
+
+        return nil
+    }
+
+    static func extractToken(fromURL url: URL, allowedWebOrigin: String? = TodoConfig.webOrigin) -> String? {
+        guard let fragment = url.fragment, !fragment.isEmpty else { return nil }
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "http" || scheme == "https" {
+            let path = url.path
+            guard path == "/join" || path == "/join/" else { return nil }
+            if let allowedWebOrigin, let allowedUrl = URL(string: allowedWebOrigin) {
+                guard scheme == allowedUrl.scheme?.lowercased(),
+                      url.host?.lowercased() == allowedUrl.host?.lowercased(),
+                      url.port == allowedUrl.port
+                else {
+                    return nil
+                }
+            }
+        }
+        return extractTokenFromFragment(fragment)
+    }
+
+    static func buildInviteShareURL(token: String, webOrigin: String = TodoConfig.webOrigin) -> String {
+        let base = webOrigin.hasSuffix("/") ? String(webOrigin.dropLast()) : webOrigin
+        return "\(base)/join#token=\(token)"
+    }
+
+    static func safeHttpURL(_ raw: String?) -> URL? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty
+        else {
+            return nil
+        }
+        return components.url
+    }
+
+    private static func extractTokenFromFragment(_ fragment: String) -> String? {
+        let cleaned = fragment.hasPrefix("#") ? String(fragment.dropFirst()) : fragment
+        for pair in cleaned.split(separator: "&") {
+            let parts = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let key = String(parts[0])
+            guard key == "token" else { continue }
+            let val = String(parts[1]).removingPercentEncoding ?? String(parts[1])
+            let trimmed = val.trimmingCharacters(in: .whitespacesAndNewlines)
+            if isRawToken(trimmed) {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    private static func isRawToken(_ value: String) -> Bool {
+        guard let regex = rawTokenRegex else { return false }
+        let range = NSRange(value.startIndex..<value.endIndex, in: value)
+        return regex.firstMatch(in: value, options: [], range: range) != nil
+    }
+}
+
+nonisolated enum SharedCopyProjection {
+    static let maxPayloadBytes = 32 * 1024
+
+    static func projectPersonalTasks(
+        _ tasks: [TodoTaskItem],
+        timeZoneIdentifier: String = TimeZone.current.identifier
+    ) -> SharedCopyProjectionResult {
+        var included: [SharedProjectedTask] = []
+        var skippedTitles: [String] = []
+        var droppedRecurrenceCount = 0
+        var droppedMyDayCount = 0
+        var droppedHtmlBodyCount = 0
+        var droppedInvalidLinkCount = 0
+        var truncatedChecklistCount = 0
+
+        for task in tasks {
+            let v = task.value
+            if v.recurrence != nil || v.isReminderOn || v.reminderDateTime != nil {
+                droppedRecurrenceCount += 1
+            }
+            if v.myDayDate != nil {
+                droppedMyDayCount += 1
+            }
+
+            let rawTitle = sanitizeControlFree(v.title).trimmingCharacters(in: .whitespacesAndNewlines)
+            let safeTitle = rawTitle.isEmpty ? "未命名待办" : String(rawTitle.prefix(500))
+            let status = v.status == .completed ? "completed" : "notStarted"
+            let importance: String = switch v.importance {
+            case .low: "low"
+            case .normal: "normal"
+            case .high: "high"
+            }
+
+            var bodyValue: SharedTaskBody?
+            if let body = v.body {
+                let isHtml = body.contentType.caseInsensitiveCompare("html") == .orderedSame
+                let plain = sanitizeControlFree(extractPlainText(body))
+                if !plain.isEmpty {
+                    if isHtml {
+                        droppedHtmlBodyCount += 1
+                    }
+                    bodyValue = SharedTaskBody(content: plain, contentType: "text")
+                }
+            }
+
+            var dueValue: SharedTaskDueDate?
+            if let dueKey = v.dueDateKey {
+                dueValue = SharedTaskDueDate(dateTime: "\(dueKey)T00:00:00", timeZone: timeZoneIdentifier)
+            }
+
+            var seenChecklistIds = Set<String>()
+            var checklist: [SharedChecklistItem] = []
+            for item in v.checklistItems {
+                let displayName = sanitizeControlFree(item.displayName).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !displayName.isEmpty else { continue }
+                var candidateId = sanitizeControlFree(item.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if candidateId.isEmpty || seenChecklistIds.contains(candidateId) {
+                    candidateId = UUID().uuidString.lowercased()
+                }
+                seenChecklistIds.insert(candidateId)
+                checklist.append(
+                    SharedChecklistItem(
+                        id: candidateId,
+                        displayName: String(displayName.prefix(500)),
+                        isChecked: item.isChecked
+                    )
+                )
+            }
+
+            var validLinks: [SharedLinkedResource] = []
+            for link in v.linkedResources {
+                guard let safeUrl = SharedInviteTokenParser.safeHttpURL(link.webUrl) else {
+                    droppedInvalidLinkCount += 1
+                    continue
+                }
+                let rawName = sanitizeControlFree(link.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                validLinks.append(
+                    SharedLinkedResource(
+                        id: link.id.map { sanitizeControlFree($0) },
+                        webUrl: safeUrl.absoluteString,
+                        displayName: rawName.isEmpty ? nil : String(rawName.prefix(300))
+                    )
+                )
+            }
+
+            var value = SharedTaskValue(
+                title: safeTitle,
+                status: status,
+                importance: importance,
+                body: bodyValue,
+                dueDateTime: dueValue,
+                checklistItems: checklist.isEmpty ? nil : checklist,
+                linkedResources: validLinks.isEmpty ? nil : validLinks,
+                assigneeUid: nil
+            )
+
+            if let initialChecklist = value.checklistItems, !initialChecklist.isEmpty, exceedsPayloadLimit(value) {
+                var trimmedChecklist = initialChecklist
+                while !trimmedChecklist.isEmpty && exceedsPayloadLimit(value) {
+                    trimmedChecklist.removeLast()
+                    value.checklistItems = trimmedChecklist.isEmpty ? nil : trimmedChecklist
+                }
+                truncatedChecklistCount += 1
+            }
+
+            if exceedsPayloadLimit(value) {
+                skippedTitles.append(safeTitle)
+                continue
+            }
+
+            included.append(
+                SharedProjectedTask(
+                    taskId: UUID().uuidString.lowercased(),
+                    mutationId: UUID().uuidString.lowercased(),
+                    value: value
+                )
+            )
+        }
+
+        return SharedCopyProjectionResult(
+            included: included,
+            skippedTitles: skippedTitles,
+            droppedRecurrenceCount: droppedRecurrenceCount,
+            droppedMyDayCount: droppedMyDayCount,
+            droppedHtmlBodyCount: droppedHtmlBodyCount,
+            droppedInvalidLinkCount: droppedInvalidLinkCount,
+            truncatedChecklistCount: truncatedChecklistCount
+        )
+    }
+
+    static func exceedsPayloadLimit(_ value: SharedTaskValue) -> Bool {
+        guard let utf8Bytes = encodedUTF8ByteCount(value) else { return true }
+        if utf8Bytes > maxPayloadBytes { return true }
+        return measurePgJsonbTextBytes(value) > maxPayloadBytes
+    }
+
+    static func encodedUTF8ByteCount(_ value: SharedTaskValue) -> Int? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return data.count
+    }
+
+    /// Mirrors PostgreSQL `jsonb::text` byte measurement so client preflight never disagrees
+    /// with the server `octet_length(p_value::text) <= 32768` check.
+    static func measurePgJsonbTextBytes(_ value: SharedTaskValue) -> Int {
+        guard let data = try? JSONEncoder().encode(value),
+              let jsonObj = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
+        else {
+            return Int.max
+        }
+        return pgJsonbFormattedString(jsonObj).utf8.count
+    }
+
+    private static func pgJsonbFormattedString(_ any: Any) -> String {
+        if any is NSNull {
+            return "null"
+        }
+        if let boolVal = any as? NSNumber, CFGetTypeID(boolVal) == CFBooleanGetTypeID() {
+            return boolVal.boolValue ? "true" : "false"
+        }
+        if let numVal = any as? NSNumber {
+            return numVal.stringValue
+        }
+        if let strVal = any as? String {
+            return encodeJsonString(strVal)
+        }
+        if let arrVal = any as? [Any] {
+            let parts = arrVal.map { pgJsonbFormattedString($0) }
+            return "[\(parts.joined(separator: ", "))]"
+        }
+        if let dictVal = any as? [String: Any] {
+            let sortedKeys = dictVal.keys.sorted { lhs, rhs in
+                let lCount = lhs.utf8.count
+                let rCount = rhs.utf8.count
+                if lCount != rCount { return lCount < rCount }
+                return lhs < rhs
+            }
+            let pairs = sortedKeys.compactMap { key -> String? in
+                guard let val = dictVal[key] else { return nil }
+                return "\(encodeJsonString(key)): \(pgJsonbFormattedString(val))"
+            }
+            return "{\(pairs.joined(separator: ", "))}"
+        }
+        return "null"
+    }
+
+    private static func encodeJsonString(_ value: String) -> String {
+        if let data = try? JSONSerialization.data(withJSONObject: [value]),
+           let serialized = String(data: data, encoding: .utf8),
+           serialized.count >= 2
+        {
+            return String(serialized.dropFirst().dropLast())
+        }
+        return "\"\""
+    }
+
+    private static func sanitizeControlFree(_ text: String) -> String {
+        text.replacingOccurrences(of: "\u{0}", with: "")
+    }
+
+    private static func extractPlainText(_ body: TodoBody) -> String {
+        let trimmed = body.content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if body.contentType.caseInsensitiveCompare("html") != .orderedSame {
+            return trimmed
+        }
+        var text = body.content
+        text = text.replacingOccurrences(of: #"<br\s*/?>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+        text = text.replacingOccurrences(of: #"</(?:p|div|li|h[1-6]|tr|blockquote)>"#, with: "\n", options: [.regularExpression, .caseInsensitive])
+        text = text.replacingOccurrences(of: #"<[^>]+>"#, with: "", options: .regularExpression)
+        text = text.replacingOccurrences(of: "\r\n", with: "\n")
+        text = text.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

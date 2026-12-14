@@ -28,6 +28,7 @@ const {
   isAuthenticated,
   needsReauth,
   needsProfileScopeUpgrade,
+  refreshingProfile,
   canGlobalSignOut,
   startLogin,
   upgradeProfileScope,
@@ -40,6 +41,7 @@ const { showToast } = useToast()
 const msSync = useMicrosoftSync()
 const isOnline = useOnline()
 const { entitlements, loading: entitlementsLoading, refreshEntitlements } = useEntitlements()
+const accountRefreshing = computed(() => entitlementsLoading.value || refreshingProfile.value)
 
 const tierBadge = computed(() => {
   const ent = entitlements.value
@@ -219,10 +221,21 @@ function handleMenuKeydown(event: KeyboardEvent) {
   }
 }
 
+async function handleRefreshAccountStatus() {
+  if (!isAuthenticated.value || !isOnline.value || accountRefreshing.value)
+    return
+  await Promise.all([
+    refreshProfile({ force: true }),
+    refreshEntitlements({ force: true, refreshServer: true }),
+  ])
+}
+
 async function handleSync() {
   closeMenu()
   const originUid = store.activeUid
   const originSessionId = sessionId.value
+  if (isOnline.value)
+    void refreshProfile({ force: true })
   const outcome = await store.syncNow()
   if (store.activeUid !== originUid || sessionId.value !== originSessionId)
     return
@@ -362,10 +375,10 @@ async function handleUpgradeProfileScope() {
         @keydown="handleMenuKeydown"
       >
         <div
-          v-if="(isAuthenticated || needsReauth) && (hasFriendlyName || tierBadge) && uid"
+          v-if="(isAuthenticated || (needsReauth && (hasFriendlyName || tierBadge))) && uid"
           class="px-2.5 py-1.5 space-y-1.5"
         >
-          <div v-if="hasFriendlyName || tierBadge" class="flex gap-2 items-center justify-between">
+          <div v-if="hasFriendlyName || tierBadge || isAuthenticated" class="flex gap-2 items-center justify-between">
             <div class="min-w-0">
               <p v-if="hasFriendlyName" class="text-xs text-fg font-semibold truncate">
                 {{ displayName }}
@@ -374,8 +387,9 @@ async function handleUpgradeProfileScope() {
                 UID: {{ uid }}
               </p>
             </div>
-            <div v-if="tierBadge" class="flex shrink-0 gap-1 items-center">
+            <div v-if="tierBadge || isAuthenticated" class="flex shrink-0 gap-1 items-center">
               <span
+                v-if="tierBadge"
                 class="text-[10px] font-medium px-1.5 py-0.5 rounded-ylf-pill"
                 :class="tierBadge.cls"
               >
@@ -384,12 +398,13 @@ async function handleUpgradeProfileScope() {
               <button
                 v-if="isAuthenticated"
                 type="button"
-                aria-label="刷新会员与配额状态"
-                title="刷新会员与配额状态"
-                class="text-fg-muted rounded-ylf-xs grid h-5 w-5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
-                @click.stop="refreshEntitlements({ force: true, refreshServer: true })"
+                :disabled="accountRefreshing || !isOnline"
+                aria-label="刷新账号资料与会员状态"
+                title="刷新账号资料与会员状态"
+                class="text-fg-muted rounded-ylf-xs grid h-5 w-5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 disabled:opacity-50 disabled:cursor-not-allowed"
+                @click.stop="handleRefreshAccountStatus"
               >
-                <span class="i-lucide-refresh-cw size-3" :class="entitlementsLoading ? 'animate-spin' : ''" />
+                <span class="i-lucide-refresh-cw size-3" :class="accountRefreshing ? 'animate-spin' : ''" />
               </button>
             </div>
           </div>
@@ -432,7 +447,7 @@ async function handleUpgradeProfileScope() {
           </a>
         </div>
         <div
-          v-if="(isAuthenticated || needsReauth) && (hasFriendlyName || tierBadge) && uid"
+          v-if="(isAuthenticated || (needsReauth && (hasFriendlyName || tierBadge))) && uid"
           class="my-1 bg-border h-px"
           role="separator"
         />

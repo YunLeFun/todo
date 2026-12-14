@@ -2,6 +2,7 @@ export interface TodoRealtimeClientOptions {
   apiOrigin: string
   getAccessToken: () => Promise<string | null>
   onTodosChanged: () => void
+  onSharedListsChanged?: () => void
   fetchImpl?: typeof fetch
   debounceMs?: number
   retryDelaysMs?: number[]
@@ -31,6 +32,7 @@ export function createTodoRealtimeClient(options: TodoRealtimeClientOptions): To
   let abortController: AbortController | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let notifyTimer: ReturnType<typeof setTimeout> | null = null
+  let sharedNotifyTimer: ReturnType<typeof setTimeout> | null = null
 
   function clearTimers(): void {
     if (reconnectTimer !== null) {
@@ -41,6 +43,10 @@ export function createTodoRealtimeClient(options: TodoRealtimeClientOptions): To
       clearTimeout(notifyTimer)
       notifyTimer = null
     }
+    if (sharedNotifyTimer !== null) {
+      clearTimeout(sharedNotifyTimer)
+      sharedNotifyTimer = null
+    }
   }
 
   function scheduleNotify(): void {
@@ -50,6 +56,16 @@ export function createTodoRealtimeClient(options: TodoRealtimeClientOptions): To
       notifyTimer = null
       if (active)
         options.onTodosChanged()
+    }, debounceMs)
+  }
+
+  function scheduleSharedNotify(): void {
+    if (!options.onSharedListsChanged || sharedNotifyTimer !== null)
+      return
+    sharedNotifyTimer = setTimeout(() => {
+      sharedNotifyTimer = null
+      if (active)
+        options.onSharedListsChanged?.()
     }, debounceMs)
   }
 
@@ -142,6 +158,9 @@ export function createTodoRealtimeClient(options: TodoRealtimeClientOptions): To
             else if (eventName === 'todos_changed') {
               scheduleNotify()
             }
+            else if (eventName === 'shared_lists_changed') {
+              scheduleSharedNotify()
+            }
           }
         }
       }
@@ -174,7 +193,7 @@ export function createTodoRealtimeClient(options: TodoRealtimeClientOptions): To
   }
 
   function stop(): void {
-    if (!active && !abortController && reconnectTimer === null && notifyTimer === null)
+    if (!active && !abortController && reconnectTimer === null && notifyTimer === null && sharedNotifyTimer === null)
       return
     active = false
     generation += 1

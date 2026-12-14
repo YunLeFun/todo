@@ -237,7 +237,7 @@ export function fitsMutationPayloadLimit(value: unknown): boolean {
 /**
  * Format an API dueDateTime payload into an HTML date input string (`YYYY-MM-DD`).
  */
-export function extractDueDateInput(task: TodoTaskValue): string {
+export function extractDueDateInput(task: Pick<TodoTaskValue, 'dueDateTime'>): string {
   const raw = task.dueDateTime?.dateTime
   if (!raw)
     return ''

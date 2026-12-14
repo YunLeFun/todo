@@ -58,6 +58,22 @@ data class TaskCompletionResult(
     val previousStatus: TodoStatus,
 )
 
+data class GuestMigrationCounts(
+    val listsCount: Int,
+    val tasksCount: Int,
+) {
+    val totalCount: Int
+        get() = listsCount + tasksCount
+}
+
+data class GuestMigrationOutcome(
+    val listsMigrated: Int,
+    val tasksMigrated: Int,
+) {
+    val totalMigrated: Int
+        get() = listsMigrated + tasksMigrated
+}
+
 data class BackupImportOutcome(
     val listsImported: Int,
     val tasksImported: Int,
@@ -270,9 +286,9 @@ class TodoRepository(
         }
     }
 
-    fun localGuestMigratableCount(): Int = synchronized(lock) {
+    fun localGuestMigratableCounts(): GuestMigrationCounts = synchronized(lock) {
         val targetUid = activeUid
-        if (targetUid == TodoConfig.LOCAL_UID) return 0
+        if (targetUid == TodoConfig.LOCAL_UID) return GuestMigrationCounts(0, 0)
         val listCount = loadSnapshotLists(TodoConfig.LOCAL_UID).count { list ->
             val destId = deterministicMigrationId(targetUid, list.id)
             localStore.getRecord(targetUid, destId) == null
@@ -281,8 +297,10 @@ class TodoRepository(
             val destId = deterministicMigrationId(targetUid, task.id)
             localStore.getRecord(targetUid, destId) == null
         }
-        listCount + taskCount
+        GuestMigrationCounts(listsCount = listCount, tasksCount = taskCount)
     }
+
+    fun localGuestMigratableCount(): Int = localGuestMigratableCounts().totalCount
 
     fun localGuestTaskCount(): Int = synchronized(lock) {
         val targetUid = activeUid
@@ -293,14 +311,16 @@ class TodoRepository(
         }
     }
 
-    fun migrateLocalTasksToActiveAccount(): Int {
-        val (migratedTaskCount, didMigrateAny) = synchronized(lock) {
+    fun migrateLocalTasksToActiveAccount(): Int = migrateLocalGuestDataToActiveAccount().tasksMigrated
+
+    fun migrateLocalGuestDataToActiveAccount(): GuestMigrationOutcome {
+        val outcome = synchronized(lock) {
             val targetUid = activeUid
-            if (targetUid == TodoConfig.LOCAL_UID) return 0
+            if (targetUid == TodoConfig.LOCAL_UID) return GuestMigrationOutcome(0, 0)
 
             val localLists = loadSnapshotLists(TodoConfig.LOCAL_UID)
             val localTasks = loadSnapshotTasks(TodoConfig.LOCAL_UID)
-            if (localLists.isEmpty() && localTasks.isEmpty()) return 0
+            if (localLists.isEmpty() && localTasks.isEmpty()) return GuestMigrationOutcome(0, 0)
 
             val liveListIdMap = mutableMapOf<String, String>()
             var migratedLists = 0
@@ -328,7 +348,7 @@ class TodoRepository(
                 }
             }
 
-            var count = 0
+            var migratedTasks = 0
             for (task in localTasks) {
                 val destTaskId = deterministicMigrationId(targetUid, task.id)
                 if (localStore.getRecord(targetUid, destTaskId) != null) {
@@ -352,17 +372,17 @@ class TodoRepository(
                     localOnly = false,
                     mutationIdOverride = deterministicMigrationId("$targetUid:mut", task.id),
                 )
-                count += 1
+                migratedTasks += 1
             }
 
             _snapshot.value = buildSnapshot(targetUid)
-            count to (count > 0 || migratedLists > 0)
+            GuestMigrationOutcome(listsMigrated = migratedLists, tasksMigrated = migratedTasks)
         }
 
-        if (didMigrateAny) {
+        if (outcome.totalMigrated > 0) {
             notifyMutated()
         }
-        return migratedTaskCount
+        return outcome
     }
 
     fun getTask(taskId: String): TodoTaskItem? = synchronized(lock) {

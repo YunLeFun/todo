@@ -405,4 +405,38 @@ describe('tokenManager', () => {
 
     manager.dispose()
   })
+
+  it('persists valid hintVersion on AuthProfile and strips invalid values', () => {
+    const storage = createMemoryWebStorage()
+    const manager = createTokenManager({ config, storage, locks: null })
+
+    manager.setSession('uid-hint', {
+      access_token: 'at-hint-1234567890',
+      refresh_token: 'rt-hint-1234567890',
+      expires_in: 300,
+    }, {
+      name: '云游君',
+      hintVersion: '  v2_1734150000  ',
+      updatedAt: 1_000,
+    })
+
+    expect(manager.getSnapshot().profile?.hintVersion).toBe('v2_1734150000')
+    const sessionId = manager.getSnapshot().sessionId!
+
+    expect(manager.updateProfile('uid-hint', sessionId, {
+      name: '云游君',
+      hintVersion: 'bad value with spaces!',
+      updatedAt: 2_000,
+    })).toBe(true)
+    expect(manager.getSnapshot().profile?.hintVersion).toBeUndefined()
+
+    expect(manager.updateProfile('uid-hint', sessionId, {
+      name: '新昵称',
+      hintVersion: '1734150001.2',
+      updatedAt: 3_000,
+    })).toBe(true)
+    expect(manager.getSnapshot().profile?.hintVersion).toBe('1734150001.2')
+
+    manager.dispose()
+  })
 })

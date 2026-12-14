@@ -399,7 +399,15 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
             if (closed)
               return
             try {
-              controller.enqueue(formatSseFrame('todos_changed', event))
+              if (event.type === 'shared_lists_changed') {
+                controller.enqueue(formatSseFrame('shared_lists_changed', {
+                  type: 'shared_lists_changed',
+                  timestamp: event.timestamp,
+                }))
+              }
+              else {
+                controller.enqueue(formatSseFrame('todos_changed', event))
+              }
             }
             catch {
               teardown(false)

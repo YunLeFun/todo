@@ -1,0 +1,753 @@
+package `fun`.yunle.todo.data.shared
+
+import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.model.TodoImportance
+import `fun`.yunle.todo.data.model.TodoStatus
+import `fun`.yunle.todo.data.model.TodoTaskItem
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+import java.net.URLDecoder
+import java.time.ZoneId
+import java.util.UUID
+
+enum class SharedListRole(val wireValue: String) {
+    OWNER("owner"),
+    EDITOR("editor"),
+    ;
+
+    companion object {
+        fun fromWire(value: String?): SharedListRole =
+            entries.firstOrNull { it.wireValue == value } ?: EDITOR
+    }
+}
+
+data class SharedMemberPreview(
+    val uid: String,
+    val displayName: String? = null,
+    val role: SharedListRole,
+)
+
+data class SharedListSummary(
+    val id: String,
+    val title: String,
+    val ownerUid: String,
+    val role: SharedListRole,
+    val membershipInstanceId: String,
+    val listRevision: String,
+    val activeTaskCount: Int,
+    val completedTaskCount: Int,
+    val memberCount: Int,
+    val membersPreview: List<SharedMemberPreview>,
+    val updatedAt: String,
+)
+
+data class SharedListMember(
+    val uid: String,
+    val displayName: String? = null,
+    val role: SharedListRole? = null,
+    val active: Boolean,
+    val joinedAt: String? = null,
+)
+
+data class SharedListHeader(
+    val id: String,
+    val title: String,
+    val ownerUid: String,
+    val role: SharedListRole,
+    val membershipInstanceId: String,
+    val listRevision: String,
+    val updatedAt: String,
+)
+
+data class SharedTaskBody(
+    val content: String,
+    val contentType: String = "text",
+)
+
+data class SharedTaskDueDate(
+    val dateTime: String,
+    val timeZone: String? = null,
+)
+
+data class SharedChecklistItem(
+    val id: String,
+    val displayName: String,
+    val isChecked: Boolean,
+)
+
+data class SharedLinkedResource(
+    val id: String? = null,
+    val webUrl: String,
+    val displayName: String? = null,
+) {
+    val stableKey: String
+        get() = id?.takeIf { it.isNotBlank() } ?: "$webUrl::${displayName.orEmpty()}"
+
+    val safeHttpUrl: String?
+        get() = safeSharedHttpUrl(webUrl)
+}
+
+data class SharedTaskValue(
+    val title: String,
+    val status: String,
+    val importance: String = "normal",
+    val body: SharedTaskBody? = null,
+    val dueDateTime: SharedTaskDueDate? = null,
+    val checklistItems: List<SharedChecklistItem>? = null,
+    val linkedResources: List<SharedLinkedResource>? = null,
+    val assigneeUid: String? = null,
+) {
+    val isCompleted: Boolean
+        get() = status == "completed"
+
+    val isImportant: Boolean
+        get() = importance == "high"
+
+    val dueDateKey: String?
+        get() {
+            val raw = dueDateTime?.dateTime ?: return null
+            if (raw.length < 10) return null
+            val prefix = raw.substring(0, 10)
+            return if (prefix[4] == '-' && prefix[7] == '-') prefix else null
+        }
+
+    val safeLinkedResources: List<SharedLinkedResource>
+        get() = linkedResources.orEmpty().filter { it.safeHttpUrl != null }
+}
+
+data class SharedTaskRecord(
+    val id: String,
+    val version: Int,
+    val value: SharedTaskValue?,
+    val createdByUid: String,
+    val updatedByUid: String,
+    val completedByUid: String? = null,
+    val completedAt: String? = null,
+    val createdAt: String,
+    val updatedAt: String,
+    val deletedAt: String? = null,
+)
+
+data class SharedListSnapshot(
+    val list: SharedListHeader,
+    val members: List<SharedListMember>,
+    val tasks: List<SharedTaskRecord>,
+)
+
+sealed interface SharedSnapshotFetchResult {
+    data class NotModified(val etag: String?) : SharedSnapshotFetchResult
+    data class Updated(val snapshot: SharedListSnapshot, val etag: String?) : SharedSnapshotFetchResult
+}
+
+data class SharedInviteSummary(
+    val id: String,
+    val expiresAt: String,
+    val maxUses: Int,
+    val useCount: Int,
+    val createdAt: String,
+)
+
+data class CreatedSharedInvite(
+    val invite: SharedInviteSummary,
+    val token: String,
+)
+
+data class SharedInvitePreview(
+    val listId: String,
+    val listTitle: String,
+    val ownerDisplayName: String? = null,
+    val memberCount: Int,
+    val maxMembers: Int,
+    val alreadyMember: Boolean,
+    val expiresAt: String,
+)
+
+data class JoinSharedInviteResult(
+    val status: String,
+    val list: SharedListSummary,
+)
+
+data class SharedMutationOutcome(
+    val task: SharedTaskRecord?,
+    val listRevision: String,
+)
+
+data class SharedConflictState(
+    val listId: String,
+    val taskId: String,
+    val code: String,
+    val message: String,
+    val serverTask: SharedTaskRecord? = null,
+)
+
+data class SharedProjectedTask(
+    val taskId: String,
+    val mutationId: String,
+    val value: SharedTaskValue,
+)
+
+data class SharedCopyProjectionResult(
+    val included: List<SharedProjectedTask>,
+    val skippedTitles: List<String>,
+    val droppedRecurrenceCount: Int,
+    val droppedMyDayCount: Int,
+    val droppedHtmlBodyCount: Int,
+    val droppedInvalidLinkCount: Int,
+    val truncatedChecklistCount: Int,
+) {
+    val downgradeSummaryLines: List<String>
+        get() = buildList {
+            if (droppedRecurrenceCount > 0) {
+                add("${droppedRecurrenceCount} 项任务的重复规则与本地提醒不会带入共享清单")
+            }
+            if (droppedMyDayCount > 0) {
+                add("${droppedMyDayCount} 项任务的「我的一天」标记不会带入")
+            }
+            if (droppedHtmlBodyCount > 0) {
+                add("${droppedHtmlBodyCount} 项任务的 HTML 备注已转为纯文本")
+            }
+            if (droppedInvalidLinkCount > 0) {
+                add("${droppedInvalidLinkCount} 个非 HTTP(S) 链接或不支持的资源已过滤")
+            }
+            if (truncatedChecklistCount > 0) {
+                add("${truncatedChecklistCount} 项任务的超长子步骤已按体积上限裁剪")
+            }
+            if (skippedTitles.isNotEmpty()) {
+                add("${skippedTitles.size} 项任务超过 32 KB 单条体积限制，未纳入复制")
+            }
+        }
+}
+
+object SharedInviteTokenParser {
+    private val rawTokenRegex = Regex("^[A-Za-z0-9_-]{16,}$")
+
+    fun extractToken(rawInput: String): String? {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return null
+
+        if (rawTokenRegex.matches(trimmed)) {
+            return trimmed
+        }
+
+        if (trimmed.startsWith("#")) {
+            return extractTokenFromFragment(trimmed)
+        }
+
+        if (trimmed.startsWith("/join#") || trimmed.startsWith("/join/#")) {
+            val hashIdx = trimmed.indexOf('#')
+            return extractTokenFromFragment(trimmed.substring(hashIdx + 1))
+        }
+
+        if (trimmed.contains("://")) {
+            return extractTokenFromUri(trimmed, allowedWebOrigin = null)
+        }
+
+        return null
+    }
+
+    fun extractTokenFromUri(
+        rawUrl: String,
+        allowedWebOrigin: String? = TodoConfig.WEB_ORIGIN,
+        callbackScheme: String = TodoConfig.CALLBACK_SCHEME,
+    ): String? {
+        val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
+        val fragment = uri.rawFragment?.takeIf { it.isNotEmpty() } ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        when (scheme) {
+            "http", "https" -> {
+                val path = uri.path.orEmpty()
+                if (path != "/join" && path != "/join/") return null
+                if (allowedWebOrigin != null) {
+                    val allowed = runCatching { URI(allowedWebOrigin.trimEnd('/')) }.getOrNull() ?: return null
+                    if (!scheme.equals(allowed.scheme, ignoreCase = true) ||
+                        !uri.host.equals(allowed.host, ignoreCase = true) ||
+                        effectivePort(uri) != effectivePort(allowed)
+                    ) {
+                        return null
+                    }
+                }
+            }
+            callbackScheme.lowercase() -> {
+                if (!uri.host.equals("join", ignoreCase = true)) return null
+            }
+            else -> return null
+        }
+        return extractTokenFromFragment(fragment)
+    }
+
+    private fun effectivePort(uri: URI): Int {
+        if (uri.port != -1) return uri.port
+        return when (uri.scheme?.lowercase()) {
+            "https" -> 443
+            "http" -> 80
+            else -> -1
+        }
+    }
+
+    fun buildInviteShareUrl(token: String, webOrigin: String = TodoConfig.WEB_ORIGIN): String {
+        val base = webOrigin.trimEnd('/')
+        return "$base/join#token=$token"
+    }
+
+    private fun extractTokenFromFragment(fragment: String): String? {
+        val cleaned = fragment.removePrefix("#")
+        for (pair in cleaned.split('&')) {
+            val eq = pair.indexOf('=')
+            if (eq <= 0) continue
+            val key = pair.substring(0, eq)
+            if (key != "token") continue
+            val rawVal = pair.substring(eq + 1)
+            val decoded = runCatching { URLDecoder.decode(rawVal, "UTF-8") }.getOrDefault(rawVal).trim()
+            if (rawTokenRegex.matches(decoded)) {
+                return decoded
+            }
+        }
+        return null
+    }
+}
+
+fun safeSharedHttpUrl(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val uri = runCatching { URI(trimmed) }.getOrNull() ?: return null
+    val scheme = uri.scheme?.lowercase() ?: return null
+    if (scheme != "http" && scheme != "https") return null
+    if (uri.host.isNullOrBlank()) return null
+    return uri.toString()
+}
+
+object SharedCopyProjection {
+    const val MAX_PAYLOAD_BYTES = 32 * 1024
+
+    fun projectPersonalTasks(
+        tasks: List<TodoTaskItem>,
+        timeZoneId: String = ZoneId.systemDefault().id,
+    ): SharedCopyProjectionResult {
+        val included = mutableListOf<SharedProjectedTask>()
+        val skippedTitles = mutableListOf<String>()
+        var droppedRecurrenceCount = 0
+        var droppedMyDayCount = 0
+        var droppedHtmlBodyCount = 0
+        var droppedInvalidLinkCount = 0
+        var truncatedChecklistCount = 0
+
+        for (task in tasks) {
+            val v = task.value
+            if (v.recurrence != null || v.isReminderOn || v.reminderDateTime != null) {
+                droppedRecurrenceCount += 1
+            }
+            if (v.myDayDate != null) {
+                droppedMyDayCount += 1
+            }
+
+            val rawTitle = v.title.replace("\u0000", "").trim()
+            val safeTitle = if (rawTitle.isEmpty()) "未命名待办" else rawTitle.take(500)
+            val status = if (v.status == TodoStatus.COMPLETED) "completed" else "notStarted"
+            val importance = when (v.importance) {
+                TodoImportance.LOW -> "low"
+                TodoImportance.NORMAL -> "normal"
+                TodoImportance.HIGH -> "high"
+            }
+
+            val bodyValue = v.body?.let { body ->
+                val isHtml = body.contentType.equals("html", ignoreCase = true)
+                val plain = extractPlainText(body.content, isHtml).replace("\u0000", "").trim()
+                if (plain.isEmpty()) {
+                    null
+                } else {
+                    if (isHtml) droppedHtmlBodyCount += 1
+                    SharedTaskBody(content = plain, contentType = "text")
+                }
+            }
+
+            val dueValue = v.dueDateKey?.let { key ->
+                SharedTaskDueDate(dateTime = "${key}T00:00:00", timeZone = timeZoneId)
+            }
+
+            val seenChecklistIds = HashSet<String>()
+            val checklist = mutableListOf<SharedChecklistItem>()
+            for (item in v.checklistItems) {
+                val displayName = item.displayName.replace("\u0000", "").trim()
+                if (displayName.isEmpty()) continue
+                var cid = (item.id ?: "").replace("\u0000", "").trim()
+                if (cid.isEmpty() || !seenChecklistIds.add(cid)) {
+                    cid = UUID.randomUUID().toString().lowercase()
+                    seenChecklistIds.add(cid)
+                }
+                checklist.add(
+                    SharedChecklistItem(
+                        id = cid,
+                        displayName = displayName.take(500),
+                        isChecked = item.isChecked,
+                    ),
+                )
+            }
+
+            val validLinks = mutableListOf<SharedLinkedResource>()
+            for (link in v.linkedResources) {
+                val safeUrl = safeSharedHttpUrl(link.webUrl)
+                if (safeUrl == null) {
+                    droppedInvalidLinkCount += 1
+                    continue
+                }
+                val label = link.displayName?.replace("\u0000", "")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
+                validLinks.add(
+                    SharedLinkedResource(
+                        id = link.id?.replace("\u0000", ""),
+                        webUrl = safeUrl,
+                        displayName = label,
+                    ),
+                )
+            }
+
+            var candidate = SharedTaskValue(
+                title = safeTitle,
+                status = status,
+                importance = importance,
+                body = bodyValue,
+                dueDateTime = dueValue,
+                checklistItems = checklist.takeIf { it.isNotEmpty() },
+                linkedResources = validLinks.takeIf { it.isNotEmpty() },
+                assigneeUid = null,
+            )
+
+            val initialChecklist = candidate.checklistItems
+            if (!initialChecklist.isNullOrEmpty() && exceedsPayloadLimit(candidate)) {
+                val mutableChecklist = initialChecklist.toMutableList()
+                while (mutableChecklist.isNotEmpty() && exceedsPayloadLimit(candidate)) {
+                    mutableChecklist.removeAt(mutableChecklist.lastIndex)
+                    candidate = candidate.copy(checklistItems = mutableChecklist.takeIf { it.isNotEmpty() })
+                }
+                truncatedChecklistCount += 1
+            }
+
+            if (exceedsPayloadLimit(candidate)) {
+                skippedTitles.add(safeTitle)
+                continue
+            }
+
+            included.add(
+                SharedProjectedTask(
+                    taskId = UUID.randomUUID().toString().lowercase(),
+                    mutationId = UUID.randomUUID().toString().lowercase(),
+                    value = candidate,
+                ),
+            )
+        }
+
+        return SharedCopyProjectionResult(
+            included = included,
+            skippedTitles = skippedTitles,
+            droppedRecurrenceCount = droppedRecurrenceCount,
+            droppedMyDayCount = droppedMyDayCount,
+            droppedHtmlBodyCount = droppedHtmlBodyCount,
+            droppedInvalidLinkCount = droppedInvalidLinkCount,
+            truncatedChecklistCount = truncatedChecklistCount,
+        )
+    }
+
+    fun exceedsPayloadLimit(value: SharedTaskValue): Boolean {
+        val json = SharedListJson.encodeTaskValue(value)
+        if (json.toString().toByteArray(Charsets.UTF_8).size > MAX_PAYLOAD_BYTES) {
+            return true
+        }
+        return measurePgJsonbTextBytes(json) > MAX_PAYLOAD_BYTES
+    }
+
+    /**
+     * Mirrors PostgreSQL `jsonb::text` byte length (`": "`, `", "`, keys ordered by byte length then ASCII)
+     * so client preflight agrees with `octet_length(p_value::text) <= 32768`.
+     */
+    fun measurePgJsonbTextBytes(json: JSONObject): Int {
+        return pgJsonbFormat(json).toByteArray(Charsets.UTF_8).size
+    }
+
+    private fun pgJsonbFormat(any: Any?): String {
+        return when (any) {
+            null, JSONObject.NULL -> "null"
+            is Boolean -> if (any) "true" else "false"
+            is Number -> any.toString()
+            is String -> JSONObject.quote(any)
+            is JSONArray -> buildString {
+                append('[')
+                for (i in 0 until any.length()) {
+                    if (i > 0) append(", ")
+                    append(pgJsonbFormat(any.get(i)))
+                }
+                append(']')
+            }
+            is JSONObject -> {
+                val keys = buildList {
+                    val iter = any.keys()
+                    while (iter.hasNext()) add(iter.next())
+                }.sortedWith(
+                    compareBy<String> { it.toByteArray(Charsets.UTF_8).size }.thenBy { it },
+                )
+                buildString {
+                    append('{')
+                    keys.forEachIndexed { idx, key ->
+                        if (idx > 0) append(", ")
+                        append(JSONObject.quote(key))
+                        append(": ")
+                        append(pgJsonbFormat(any.opt(key)))
+                    }
+                    append('}')
+                }
+            }
+            else -> JSONObject.quote(any.toString())
+        }
+    }
+
+    private fun extractPlainText(raw: String, isHtml: Boolean): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return ""
+        if (!isHtml) return trimmed
+        return raw
+            .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("</(?:p|div|li|h[1-6]|tr|blockquote)>", RegexOption.IGNORE_CASE), "\n")
+            .replace(Regex("<[^>]+>"), "")
+            .replace("\r\n", "\n")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+}
+
+object SharedListJson {
+    private fun optNullableString(obj: JSONObject, key: String): String? {
+        if (obj.isNull(key)) return null
+        val value = obj.optString(key, "")
+        return value.takeIf { it.isNotEmpty() }
+    }
+
+    fun parseMemberPreview(obj: JSONObject): SharedMemberPreview {
+        return SharedMemberPreview(
+            uid = obj.getString("uid"),
+            displayName = optNullableString(obj, "displayName"),
+            role = SharedListRole.fromWire(optNullableString(obj, "role")),
+        )
+    }
+
+    fun parseListSummary(obj: JSONObject): SharedListSummary {
+        val previewArr = obj.optJSONArray("membersPreview")
+        val previews = if (previewArr != null) {
+            buildList(previewArr.length()) {
+                for (i in 0 until previewArr.length()) {
+                    add(parseMemberPreview(previewArr.getJSONObject(i)))
+                }
+            }
+        } else {
+            emptyList()
+        }
+        return SharedListSummary(
+            id = obj.getString("id"),
+            title = obj.getString("title"),
+            ownerUid = obj.getString("ownerUid"),
+            role = SharedListRole.fromWire(obj.getString("role")),
+            membershipInstanceId = obj.getString("membershipInstanceId"),
+            listRevision = obj.optString("listRevision", "0"),
+            activeTaskCount = obj.optInt("activeTaskCount", 0),
+            completedTaskCount = obj.optInt("completedTaskCount", 0),
+            memberCount = obj.optInt("memberCount", 1),
+            membersPreview = previews,
+            updatedAt = obj.optString("updatedAt", ""),
+        )
+    }
+
+    fun parseListMember(obj: JSONObject): SharedListMember {
+        return SharedListMember(
+            uid = obj.getString("uid"),
+            displayName = optNullableString(obj, "displayName"),
+            role = optNullableString(obj, "role")?.let { SharedListRole.fromWire(it) },
+            active = obj.optBoolean("active", true),
+            joinedAt = optNullableString(obj, "joinedAt"),
+        )
+    }
+
+    fun parseTaskValue(obj: JSONObject): SharedTaskValue {
+        val bodyObj = obj.optJSONObject("body")
+        val body = bodyObj?.let {
+            SharedTaskBody(
+                content = it.optString("content", ""),
+                contentType = it.optString("contentType", "text"),
+            )
+        }
+        val dueObj = obj.optJSONObject("dueDateTime")
+        val due = dueObj?.let {
+            SharedTaskDueDate(
+                dateTime = it.optString("dateTime", ""),
+                timeZone = optNullableString(it, "timeZone"),
+            )
+        }
+        val clArr = obj.optJSONArray("checklistItems")
+        val checklist = if (clArr != null) {
+            buildList<SharedChecklistItem>(clArr.length()) {
+                for (i in 0 until clArr.length()) {
+                    val item = clArr.getJSONObject(i)
+                    add(
+                        SharedChecklistItem(
+                            id = item.getString("id"),
+                            displayName = item.optString("displayName", ""),
+                            isChecked = item.optBoolean("isChecked", false),
+                        ),
+                    )
+                }
+            }
+        } else {
+            null
+        }
+        val linkArr = obj.optJSONArray("linkedResources")
+        val links = if (linkArr != null) {
+            buildList<SharedLinkedResource>(linkArr.length()) {
+                for (i in 0 until linkArr.length()) {
+                    val item = linkArr.getJSONObject(i)
+                    val webUrl = item.optString("webUrl", "")
+                    if (webUrl.isNotEmpty()) {
+                        add(
+                            SharedLinkedResource(
+                                id = optNullableString(item, "id"),
+                                webUrl = webUrl,
+                                displayName = optNullableString(item, "displayName"),
+                            ),
+                        )
+                    }
+                }
+            }
+        } else {
+            null
+        }
+
+        return SharedTaskValue(
+            title = obj.optString("title", ""),
+            status = obj.optString("status", "notStarted"),
+            importance = optNullableString(obj, "importance") ?: "normal",
+            body = body,
+            dueDateTime = due,
+            checklistItems = checklist,
+            linkedResources = links,
+            assigneeUid = optNullableString(obj, "assigneeUid"),
+        )
+    }
+
+    fun encodeTaskValue(value: SharedTaskValue): JSONObject {
+        return JSONObject().apply {
+            put("title", value.title)
+            put("status", value.status)
+            put("importance", value.importance)
+            value.body?.let { body ->
+                put(
+                    "body",
+                    JSONObject().apply {
+                        put("content", body.content)
+                        put("contentType", body.contentType)
+                    },
+                )
+            }
+            value.dueDateTime?.let { due ->
+                put(
+                    "dueDateTime",
+                    JSONObject().apply {
+                        put("dateTime", due.dateTime)
+                        due.timeZone?.let { put("timeZone", it) }
+                    },
+                )
+            }
+            value.checklistItems?.let { items ->
+                put(
+                    "checklistItems",
+                    JSONArray().apply {
+                        for (item in items) {
+                            put(
+                                JSONObject().apply {
+                                    put("id", item.id)
+                                    put("displayName", item.displayName)
+                                    put("isChecked", item.isChecked)
+                                },
+                            )
+                        }
+                    },
+                )
+            }
+            value.linkedResources?.let { links ->
+                put(
+                    "linkedResources",
+                    JSONArray().apply {
+                        for (link in links) {
+                            put(
+                                JSONObject().apply {
+                                    link.id?.let { put("id", it) }
+                                    put("webUrl", link.webUrl)
+                                    link.displayName?.let { put("displayName", it) }
+                                },
+                            )
+                        }
+                    },
+                )
+            }
+            put("assigneeUid", value.assigneeUid ?: JSONObject.NULL)
+        }
+    }
+
+    fun parseTaskRecord(obj: JSONObject): SharedTaskRecord {
+        val valueObj = if (obj.isNull("value")) null else obj.optJSONObject("value")
+        return SharedTaskRecord(
+            id = obj.getString("id"),
+            version = obj.getInt("version"),
+            value = valueObj?.let(::parseTaskValue),
+            createdByUid = obj.getString("createdByUid"),
+            updatedByUid = obj.getString("updatedByUid"),
+            completedByUid = optNullableString(obj, "completedByUid"),
+            completedAt = optNullableString(obj, "completedAt"),
+            createdAt = obj.optString("createdAt", ""),
+            updatedAt = obj.optString("updatedAt", ""),
+            deletedAt = optNullableString(obj, "deletedAt"),
+        )
+    }
+
+    fun parseSnapshot(obj: JSONObject): SharedListSnapshot {
+        val listObj = obj.getJSONObject("list")
+        val header = SharedListHeader(
+            id = listObj.getString("id"),
+            title = listObj.getString("title"),
+            ownerUid = listObj.getString("ownerUid"),
+            role = SharedListRole.fromWire(listObj.getString("role")),
+            membershipInstanceId = listObj.getString("membershipInstanceId"),
+            listRevision = listObj.optString("listRevision", "0"),
+            updatedAt = listObj.optString("updatedAt", ""),
+        )
+        val membersArr = obj.optJSONArray("members") ?: JSONArray()
+        val members = buildList(membersArr.length()) {
+            for (i in 0 until membersArr.length()) {
+                add(parseListMember(membersArr.getJSONObject(i)))
+            }
+        }
+        val tasksArr = obj.optJSONArray("tasks") ?: JSONArray()
+        val tasks = buildList(tasksArr.length()) {
+            for (i in 0 until tasksArr.length()) {
+                add(parseTaskRecord(tasksArr.getJSONObject(i)))
+            }
+        }
+        return SharedListSnapshot(list = header, members = members, tasks = tasks)
+    }
+
+    fun parseInviteSummary(obj: JSONObject): SharedInviteSummary {
+        return SharedInviteSummary(
+            id = obj.getString("id"),
+            expiresAt = obj.getString("expiresAt"),
+            maxUses = obj.getInt("maxUses"),
+            useCount = obj.getInt("useCount"),
+            createdAt = obj.getString("createdAt"),
+        )
+    }
+
+    fun parseInvitePreview(obj: JSONObject): SharedInvitePreview {
+        return SharedInvitePreview(
+            listId = obj.getString("listId"),
+            listTitle = obj.getString("listTitle"),
+            ownerDisplayName = optNullableString(obj, "ownerDisplayName"),
+            memberCount = obj.getInt("memberCount"),
+            maxMembers = obj.getInt("maxMembers"),
+            alreadyMember = obj.optBoolean("alreadyMember", false),
+            expiresAt = obj.getString("expiresAt"),
+        )
+    }
+}

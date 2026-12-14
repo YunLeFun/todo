@@ -9,8 +9,11 @@ import `fun`.yunle.todo.auth.ReauthRequiredException
 import `fun`.yunle.todo.auth.SessionSwitchedException
 import `fun`.yunle.todo.auth.TodoAuthManager
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.GuestMigrationOutcome
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
+import `fun`.yunle.todo.data.shared.HttpSharedListApiClient
+import `fun`.yunle.todo.data.shared.SharedListsRepository
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import `fun`.yunle.todo.data.sync.TodoSyncScheduler
@@ -21,7 +24,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+data class GuestMigrationPrompt(
+    val uid: String,
+    val sessionId: String?,
+    val listsCount: Int,
+    val tasksCount: Int,
+)
 
 class TodoApplication : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -83,10 +96,34 @@ class TodoApplication : Application() {
         repo
     }
 
+    val sharedListsRepository: SharedListsRepository by lazy {
+        val sharedApiClient = HttpSharedListApiClient(
+            tokenProvider = { forceRefresh, expectedUid, expectedSessionId ->
+                authManager.getAccessToken(
+                    forceRefresh = forceRefresh,
+                    expectedUid = expectedUid,
+                    expectedSessionId = expectedSessionId,
+                )
+            },
+        )
+        val sharedRepo = SharedListsRepository(apiClient = sharedApiClient)
+        val initialAuth = authManager.snapshot.value
+        if (initialAuth.status == AuthStatus.AUTHENTICATED && !initialAuth.uid.isNullOrBlank()) {
+            sharedRepo.setSession(initialAuth.uid, initialAuth.sessionId, initialAuth.displayName)
+        }
+        appScope.launch {
+            authManager.snapshot.collect { snap ->
+                sessionCoordinator.syncSharedSession(snap)
+            }
+        }
+        sharedRepo
+    }
+
     private val sessionCoordinator: TodoSessionCoordinator by lazy {
         TodoSessionCoordinator(
             authManager = authManager,
             repository = repository,
+            sharedListsRepository = sharedListsRepository,
             onCancelPendingSync = {
                 debouncedSyncJob?.cancel()
                 TodoSyncScheduler.cancel(this)
@@ -106,9 +143,17 @@ class TodoApplication : Application() {
     }
 
     suspend fun syncOrSchedule() {
+        val sharedSession = sessionCoordinator.syncSharedSession(authManager.snapshot.value)
         if (authManager.snapshot.value.status != AuthStatus.AUTHENTICATED) return
         appScope.launch {
             authManager.refreshProfileIfNeeded()
+        }
+        if (sharedSession != null) {
+            val (uid, sessionId, displayName) = sharedSession
+            appScope.launch {
+                sharedListsRepository.syncDisplayNameIfNeeded(displayName)
+                sharedListsRepository.refreshInventory(expectedUid = uid, expectedSessionId = sessionId)
+            }
         }
         val result = repository.syncNow()
         val error = result.exceptionOrNull()
@@ -132,6 +177,21 @@ class TodoApplication : Application() {
         }
     }
 
+    val pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>
+        get() = sessionCoordinator.pendingGuestMigrationPrompt
+
+    fun dismissGuestMigrationPrompt() {
+        sessionCoordinator.dismissGuestMigrationPrompt()
+    }
+
+    fun confirmGuestMigrationPrompt(): GuestMigrationOutcome? {
+        val outcome = sessionCoordinator.confirmGuestMigrationPrompt()
+        if (outcome != null && outcome.totalMigrated > 0) {
+            triggerBackgroundSync(debounceMs = 0L)
+        }
+        return outcome
+    }
+
     fun signOut() {
         reminderScheduler.cancelAll()
         sessionCoordinator.signOut()
@@ -141,11 +201,15 @@ class TodoApplication : Application() {
 internal class TodoSessionCoordinator(
     private val authManager: TodoAuthManager,
     private val repository: TodoRepository,
+    private val sharedListsRepository: SharedListsRepository? = null,
     private val onCancelPendingSync: () -> Unit = {},
 ) {
     private val sessionLock = Any()
+    private val _pendingGuestMigrationPrompt = MutableStateFlow<GuestMigrationPrompt?>(null)
+    val pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?> = _pendingGuestMigrationPrompt.asStateFlow()
 
     suspend fun handleAuthCallback(uri: Uri): Boolean {
+        val previousStatus = authManager.snapshot.value.status
         val result = authManager.completeCallback(uri)
         val snapshot = result.getOrNull() ?: return false
         val uid = snapshot.uid ?: return false
@@ -157,6 +221,22 @@ internal class TodoSessionCoordinator(
                 activeSnapshot.sessionId == snapshot.sessionId
             ) {
                 repository.setActiveSession(uid, snapshot.sessionId)
+                sharedListsRepository?.setSession(uid, snapshot.sessionId, activeSnapshot.displayName)
+                if (previousStatus == AuthStatus.GUEST) {
+                    val counts = repository.localGuestMigratableCounts()
+                    _pendingGuestMigrationPrompt.value = if (counts.totalCount > 0) {
+                        GuestMigrationPrompt(
+                            uid = uid,
+                            sessionId = snapshot.sessionId,
+                            listsCount = counts.listsCount,
+                            tasksCount = counts.tasksCount,
+                        )
+                    } else {
+                        null
+                    }
+                } else {
+                    _pendingGuestMigrationPrompt.value = null
+                }
                 true
             } else {
                 false
@@ -164,11 +244,51 @@ internal class TodoSessionCoordinator(
         }
     }
 
+    fun dismissGuestMigrationPrompt() {
+        synchronized(sessionLock) {
+            _pendingGuestMigrationPrompt.value = null
+        }
+    }
+
+    fun confirmGuestMigrationPrompt(): GuestMigrationOutcome? {
+        val prompt = synchronized(sessionLock) {
+            val current = _pendingGuestMigrationPrompt.value ?: return null
+            _pendingGuestMigrationPrompt.value = null
+            val activeAuth = authManager.snapshot.value
+            val activeRepoUid = repository.snapshot.value.activeUid
+            if (
+                activeAuth.status != AuthStatus.AUTHENTICATED ||
+                activeAuth.uid != current.uid ||
+                activeAuth.sessionId != current.sessionId ||
+                activeRepoUid != current.uid
+            ) {
+                return null
+            }
+            current
+        }
+        return repository.migrateLocalGuestDataToActiveAccount()
+    }
+
+    fun syncSharedSession(snapshot: `fun`.yunle.todo.auth.AuthSnapshot): Triple<String, String?, String?>? {
+        return synchronized(sessionLock) {
+            val uid = snapshot.uid
+            if (snapshot.status == AuthStatus.AUTHENTICATED && !uid.isNullOrBlank()) {
+                sharedListsRepository?.setSession(uid, snapshot.sessionId, snapshot.displayName)
+                Triple(uid, snapshot.sessionId, snapshot.displayName)
+            } else {
+                sharedListsRepository?.reset()
+                null
+            }
+        }
+    }
+
     fun signOut() {
         synchronized(sessionLock) {
             onCancelPendingSync()
+            _pendingGuestMigrationPrompt.value = null
             authManager.signOut()
             repository.setActiveSession(TodoConfig.LOCAL_UID, null)
+            sharedListsRepository?.reset()
         }
     }
 }

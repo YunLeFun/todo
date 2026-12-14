@@ -2,13 +2,65 @@ import type { AuthPrompt } from '@yunlefun/auth'
 import { buildLogoutUrl, hasAuthHintCookie, isSilentAuthError, sanitizeReturnPath } from '@yunlefun/auth'
 import { computed, ref } from 'vue'
 import { getDeploymentId, getDeploymentStorageSuffix, getTodoConfig, isRuntimeConfigDegraded } from '@/config/env'
-import { buildAuthorizeUrl, exchangeAuthorizationCode, extractJwtScopes, fetchUserInfo } from './oauth-client'
+import { buildAuthorizeUrl, exchangeAuthorizationCode, extractJwtScopes, fetchUserInfo, OAuthTokenError } from './oauth-client'
 import { computeCodeChallenge, consumePendingAuthFlow, generateRandomToken, savePendingAuthFlow } from './pkce'
 import { createTokenManager } from './token-manager'
 
+export const PROFILE_VERSION_COOKIE = 'ylf_profile_v'
 const PROFILE_TTL_MS = 15 * 60 * 1000
+const PROFILE_TTL_WITH_HINT_MS = 6 * 60 * 60 * 1000
+const PROFILE_FAILURE_COOLDOWN_MS = 30 * 1000
+const PROFILE_HINT_VALUE_RE = /^[\w.-]{1,64}$/
 const AUTO_LOGIN_ATTEMPT_KEY = 'ylf:todo:auto-login:v1'
-const SILENT_SKIP_PATHS = new Set(['/auth/callback', '/import/microsoft/callback'])
+const GUEST_MIGRATION_PROMPT_KEY = 'ylf:todo:guest-migration-prompt:v1'
+const SILENT_SKIP_PATHS = new Set(['/auth/callback', '/import/microsoft/callback', '/join'])
+
+export interface PendingGuestMigrationTarget {
+  uid: string
+  sessionId: string | null
+}
+
+/**
+ * Read and sanitize the parent-domain profile version cookie (`ylf_profile_v`).
+ *
+ * @param cookieString - Optional cookie header/string; defaults to `document.cookie`
+ * @returns Validated opaque profile version token, or `null` if absent/invalid
+ */
+export function readProfileVersionCookie(cookieString?: string | null): string | null {
+  const fallbackCookie = typeof document !== 'undefined'
+    ? document.cookie
+    : ''
+  const raw = cookieString ?? fallbackCookie
+  if (typeof raw !== 'string' || !raw)
+    return null
+  for (const segment of raw.split(';')) {
+    const eqIndex = segment.indexOf('=')
+    if (eqIndex <= 0)
+      continue
+    const name = segment.slice(0, eqIndex).trim()
+    if (name !== PROFILE_VERSION_COOKIE)
+      continue
+    const rawValue = segment.slice(eqIndex + 1).trim()
+    if (!rawValue)
+      return null
+    let decoded = rawValue
+    try {
+      decoded = decodeURIComponent(rawValue).trim()
+    }
+    catch {
+      decoded = rawValue
+    }
+    return PROFILE_HINT_VALUE_RE.test(decoded)
+      ? decoded
+      : null
+  }
+  return null
+}
+
+function shouldSkipSilentLogin(pathname: string): boolean {
+  const normalized = normalizeRoutePath(pathname)
+  return SILENT_SKIP_PATHS.has(normalized) || normalized.startsWith('/join/')
+}
 
 const config = getTodoConfig()
 export const sharedTokenManager = createTokenManager({ config })
@@ -18,7 +70,9 @@ sharedTokenManager.subscribe((next) => {
   snapshot.value = next
 })
 
-let inFlightProfileRefresh: { key: string, promise: Promise<void> } | null = null
+const profileRefreshing = ref(false)
+let inFlightProfileRefresh: { key: string, fetchesProfile: boolean, promise: Promise<void> } | null = null
+let lastProfileFailure: { key: string, at: number } | null = null
 
 export type CallbackResult
   = | { outcome: 'authenticated', subject: string, returnTo: string, silent: boolean }
@@ -28,6 +82,16 @@ export class UpgradeAuthAbortedError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'UpgradeAuthAbortedError'
+  }
+}
+
+export class PhoneVerificationRequiredError extends Error {
+  readonly settingsUrl: string
+
+  constructor(message: string, settingsUrl = 'https://www.yunle.fun/settings?tab=security') {
+    super(message)
+    this.name = 'PhoneVerificationRequiredError'
+    this.settingsUrl = settingsUrl
   }
 }
 
@@ -74,6 +138,68 @@ function clearAutoLoginFlag(): void {
   }
 }
 
+function guestMigrationStorageKey(): string {
+  return `${GUEST_MIGRATION_PROMPT_KEY}${getDeploymentStorageSuffix(config)}`
+}
+
+function readPendingGuestMigrationFromStorage(): PendingGuestMigrationTarget | null {
+  if (typeof window === 'undefined' || !window.sessionStorage)
+    return null
+  try {
+    const raw = window.sessionStorage.getItem(guestMigrationStorageKey())
+    if (!raw)
+      return null
+    const parsed = JSON.parse(raw) as Partial<PendingGuestMigrationTarget>
+    if (typeof parsed?.uid !== 'string' || !parsed.uid)
+      return null
+    return {
+      uid: parsed.uid,
+      sessionId: typeof parsed.sessionId === 'string'
+        ? parsed.sessionId
+        : null,
+    }
+  }
+  catch {
+    return null
+  }
+}
+
+function writePendingGuestMigrationToStorage(target: PendingGuestMigrationTarget | null): boolean {
+  if (typeof window === 'undefined' || !window.sessionStorage)
+    return false
+  try {
+    if (target)
+      window.sessionStorage.setItem(guestMigrationStorageKey(), JSON.stringify(target))
+    else
+      window.sessionStorage.removeItem(guestMigrationStorageKey())
+    return true
+  }
+  catch {
+    return false
+  }
+}
+
+const pendingGuestMigrationTarget = ref<PendingGuestMigrationTarget | null>(readPendingGuestMigrationFromStorage())
+
+export function markPendingGuestMigrationPrompt(uid: string, sessionId: string | null): void {
+  const next: PendingGuestMigrationTarget = { uid, sessionId }
+  pendingGuestMigrationTarget.value = next
+  writePendingGuestMigrationToStorage(next)
+}
+
+export function clearPendingGuestMigrationPrompt(): void {
+  pendingGuestMigrationTarget.value = null
+  writePendingGuestMigrationToStorage(null)
+}
+
+export function consumePendingGuestMigrationPrompt(uid: string, sessionId: string | null): boolean {
+  const current = readPendingGuestMigrationFromStorage() ?? pendingGuestMigrationTarget.value
+  clearPendingGuestMigrationPrompt()
+  if (!current)
+    return false
+  return current.uid === uid && current.sessionId === sessionId
+}
+
 function resolveSafeReturnTo(raw?: string): string {
   return sanitizeReturnPath(raw ?? '/', {
     fallback: '/',
@@ -118,6 +244,7 @@ export function useAuth() {
   const needsProfileScopeUpgrade = computed(
     () => snapshot.value.status === 'authenticated' && snapshot.value.profileScopeGranted === false,
   )
+  const refreshingProfile = computed(() => profileRefreshing.value)
   const canGlobalSignOut = computed(
     () => resolveHttpOrigin(config.authOrigin) !== resolveHttpOrigin(config.apiOrigin),
   )
@@ -174,8 +301,8 @@ export function useAuth() {
     }))
   }
 
-  async function startLogin(): Promise<void> {
-    return beginAuthFlow()
+  async function startLogin(options?: { returnTo?: string }): Promise<void> {
+    return beginAuthFlow(undefined, options)
   }
 
   async function trySilentLogin(options?: { returnTo?: string, force?: boolean }): Promise<boolean> {
@@ -188,7 +315,7 @@ export function useAuth() {
       return false
     if (typeof navigator !== 'undefined' && navigator.onLine === false)
       return false
-    if (SILENT_SKIP_PATHS.has(normalizeRoutePath(window.location.pathname)))
+    if (shouldSkipSilentLogin(window.location.pathname))
       return false
 
     if (options?.force !== true) {
@@ -262,11 +389,25 @@ export function useAuth() {
     if (!flow)
       throw new Error('授权会话已过期或状态不匹配，请重新发起登录')
 
-    const tokens = await exchangeAuthorizationCode(config, {
-      code,
-      redirectUri: flow.redirectUri,
-      codeVerifier: flow.codeVerifier,
-    })
+    let tokens
+    try {
+      tokens = await exchangeAuthorizationCode(config, {
+        code,
+        redirectUri: flow.redirectUri,
+        codeVerifier: flow.codeVerifier,
+      })
+    }
+    catch (error) {
+      if (error instanceof OAuthTokenError && error.status === 403) {
+        if (error.code === 'PHONE_VERIFICATION_REQUIRED' || /phone verification required/i.test(error.message)) {
+          throw new PhoneVerificationRequiredError(
+            '当前云乐坊账号尚未绑定中国大陆手机号，云待办同步需先完成手机号验证后方可使用。',
+          )
+        }
+        throw new Error('当前账号暂未开通云待办访问权限，请确认已在云乐坊绑定中国大陆手机号且账号状态正常。')
+      }
+      throw error
+    }
 
     // Confirm authoritative subject from GET /v1/todos/sync before binding local session & UID partition.
     const probe = await fetch(`${config.apiOrigin}/v1/todos/sync?cursor=0&limit=1`, {
@@ -278,8 +419,12 @@ export function useAuth() {
     })
 
     if (!probe.ok) {
-      if (probe.status === 403)
-        throw new Error('当前账号尚未开通云待办访问权限，请确认生产白名单或账号状态')
+      if (probe.status === 403) {
+        const isJoinFlow = resolveSafeReturnTo(flow.returnTo) === '/join'
+        throw new Error(isJoinFlow
+          ? '当前账号尚未开通该云待办实例的访问权限，请联系清单发起人或管理员将该账号加入访问白名单后重试'
+          : '当前账号尚未开通云待办访问权限，请确认生产白名单或账号状态')
+      }
       throw new Error(`核对账号主体失败（HTTP ${probe.status}）`)
     }
 
@@ -302,10 +447,14 @@ export function useAuth() {
       && !grantedScopes.includes('profile'),
     )
     if (!missingProfileScope) {
+      const capturedHintVersion = readProfileVersionCookie()
       try {
         const userInfo = await fetchUserInfo(config, tokens.access_token)
-        if (userInfo.sub === subject)
-          resolvedProfile = userInfo.profile
+        if (userInfo.sub === subject) {
+          resolvedProfile = capturedHintVersion
+            ? { ...userInfo.profile, hintVersion: capturedHintVersion }
+            : userInfo.profile
+        }
       }
       catch {
         // Best-effort profile enrichment must never block login completion.
@@ -324,7 +473,13 @@ export function useAuth() {
     }
 
     clearAutoLoginFlag()
+    lastProfileFailure = null
+    const previousStatus = sharedTokenManager.getSnapshot().status
     sharedTokenManager.setSession(subject, tokens, resolvedProfile)
+    if (previousStatus === 'guest')
+      markPendingGuestMigrationPrompt(subject, sharedTokenManager.getSnapshot().sessionId)
+    else
+      clearPendingGuestMigrationPrompt()
     return {
       outcome: 'authenticated',
       subject,
@@ -344,9 +499,14 @@ export function useAuth() {
     if (!force && current.profileScopeGranted === false)
       return
 
+    const currentHintVersion = readProfileVersionCookie()
+    const hintMismatch = Boolean(currentHintVersion) && currentHintVersion !== current.profile?.hintVersion
+    const effectiveTtlMs = currentHintVersion && !hintMismatch
+      ? PROFILE_TTL_WITH_HINT_MS
+      : PROFILE_TTL_MS
     const lastUpdated = current.profile?.updatedAt ?? 0
     const age = Date.now() - lastUpdated
-    const profileFresh = lastUpdated > 0 && age >= 0 && age < PROFILE_TTL_MS
+    const profileFresh = !hintMismatch && lastUpdated > 0 && age >= 0 && age < effectiveTtlMs
     const grantUnknown = current.profileScopeGranted === null
     if (!force && !grantUnknown && profileFresh)
       return
@@ -354,9 +514,22 @@ export function useAuth() {
     const expectedUid = current.uid
     const expectedSessionId = current.sessionId
     const refreshKey = `${expectedUid}:${expectedSessionId}`
+    const needsFetch = force || !profileFresh
 
-    if (inFlightProfileRefresh?.key === refreshKey)
+    if (!force && needsFetch && lastProfileFailure?.key === refreshKey && Date.now() - lastProfileFailure.at < PROFILE_FAILURE_COOLDOWN_MS)
+      return
+
+    if (inFlightProfileRefresh?.key === refreshKey) {
+      if (needsFetch && !inFlightProfileRefresh.fetchesProfile) {
+        await inFlightProfileRefresh.promise
+        return refreshProfile(options)
+      }
       return inFlightProfileRefresh.promise
+    }
+
+    const capturedHintVersion = currentHintVersion
+    if (needsFetch)
+      profileRefreshing.value = true
 
     const promise = (async () => {
       try {
@@ -381,7 +554,26 @@ export function useAuth() {
         if (!force && profileFresh)
           return
 
-        const info = await fetchUserInfo(config, accessToken)
+        let info
+        try {
+          info = await fetchUserInfo(config, accessToken)
+        }
+        catch (err) {
+          if (err instanceof OAuthTokenError && err.status === 401) {
+            const refreshedToken = await sharedTokenManager.getAccessToken({
+              forceRefresh: true,
+              expectedUid,
+              expectedSessionId,
+            })
+            const latestAfterRetryToken = sharedTokenManager.getSnapshot()
+            if (latestAfterRetryToken.uid !== expectedUid || latestAfterRetryToken.sessionId !== expectedSessionId)
+              return
+            info = await fetchUserInfo(config, refreshedToken)
+          }
+          else {
+            throw err
+          }
+        }
         if (info.sub !== expectedUid)
           return
 
@@ -389,34 +581,65 @@ export function useAuth() {
         if (latest.uid !== expectedUid || latest.sessionId !== expectedSessionId)
           return
 
+        if (lastProfileFailure?.key === refreshKey)
+          lastProfileFailure = null
+
         const hasClaims = Boolean(info.profile.name || info.profile.preferredUsername || info.profile.avatarUrl)
         const nextProfile = hasClaims
-          ? info.profile
+          ? {
+              ...info.profile,
+              ...(capturedHintVersion
+                ? { hintVersion: capturedHintVersion }
+                : {}),
+            }
           : {
-              ...(latest.profile ?? {}),
+              ...(latest.profile?.name
+                ? { name: latest.profile.name }
+                : {}),
+              ...(latest.profile?.preferredUsername
+                ? { preferredUsername: latest.profile.preferredUsername }
+                : {}),
+              ...(latest.profile?.avatarUrl
+                ? { avatarUrl: latest.profile.avatarUrl }
+                : {}),
               updatedAt: info.profile.updatedAt,
+              ...(capturedHintVersion
+                ? { hintVersion: capturedHintVersion }
+                : {}),
             }
         sharedTokenManager.updateProfile(expectedUid, expectedSessionId, nextProfile)
       }
       catch {
-        // Silently ignore transient or legacy pre-profile errors.
+        // Silently ignore transient or legacy pre-profile errors, with cooldown for non-force retries.
+        if (needsFetch) {
+          lastProfileFailure = {
+            key: refreshKey,
+            at: Date.now(),
+          }
+        }
       }
       finally {
         if (inFlightProfileRefresh?.key === refreshKey)
           inFlightProfileRefresh = null
+        if (needsFetch)
+          profileRefreshing.value = false
       }
     })()
 
-    inFlightProfileRefresh = { key: refreshKey, promise }
+    inFlightProfileRefresh = { key: refreshKey, fetchesProfile: needsFetch, promise }
     return promise
   }
 
   function signOut(): void {
+    lastProfileFailure = null
+    clearPendingGuestMigrationPrompt()
     writeAutoLoginFlag('logged_out')
     sharedTokenManager.clearSession()
   }
 
   function signOutGlobal(options?: { postLogoutRedirectUri?: string }): void {
+    lastProfileFailure = null
+    clearPendingGuestMigrationPrompt()
     writeAutoLoginFlag('logged_out')
     sharedTokenManager.clearSession()
     if (typeof window === 'undefined')
@@ -444,6 +667,7 @@ export function useAuth() {
     isAuthenticated,
     needsReauth,
     needsProfileScopeUpgrade,
+    refreshingProfile,
     canGlobalSignOut,
     startLogin,
     trySilentLogin,

@@ -90,6 +90,13 @@ export interface ServerConfig {
   freeMaxTasks: number
   dotFreeManualPushCooldownSeconds: number
   membershipUrl: string
+
+  // Shared project lists operational limits (deployment-wide anti-abuse caps)
+  sharedListsMaxOwned: number
+  sharedListsMaxJoined: number
+  sharedListsMaxMembersPerList: number
+  sharedListsMaxTasksPerList: number
+  sharedListsMaxActiveInvitesPerList: number
 }
 
 const DEFAULT_PUBLIC_ORIGIN = 'http://localhost:8787'
@@ -371,6 +378,12 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     },
   ]
 
+  const sharedListsMaxOwned = parsePositiveInt(env.TODO_SHARED_MAX_OWNED_LISTS, 20)
+  const sharedListsMaxJoined = parsePositiveInt(env.TODO_SHARED_MAX_JOINED_LISTS, 50)
+  const sharedListsMaxMembersPerList = parsePositiveInt(env.TODO_SHARED_MAX_MEMBERS_PER_LIST, 20)
+  const sharedListsMaxTasksPerList = parsePositiveInt(env.TODO_SHARED_MAX_TASKS_PER_LIST, 300)
+  const sharedListsMaxActiveInvitesPerList = parsePositiveInt(env.TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST, 5)
+
   return {
     authMode,
     publicOrigin,
@@ -444,5 +457,10 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     freeMaxTasks,
     dotFreeManualPushCooldownSeconds,
     membershipUrl,
+    sharedListsMaxOwned,
+    sharedListsMaxJoined,
+    sharedListsMaxMembersPerList,
+    sharedListsMaxTasksPerList,
+    sharedListsMaxActiveInvitesPerList,
   }
 }

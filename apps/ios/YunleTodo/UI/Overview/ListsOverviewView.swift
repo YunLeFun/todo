@@ -4,9 +4,13 @@ struct ListsOverviewView: View {
     let snapshot: TodoUiSnapshot
     let syncState: SyncUiState
     let authSnapshot: AuthSnapshot
-    @Binding var activeFilter: TodoFilter
+    @Bindable var sharedStore: SharedListsStore
+    @Binding var activeRoute: WorkspaceRoute
     let isSidebarMode: Bool
-    let onSelectFilter: (TodoFilter) -> Void
+    let onSelectRoute: (WorkspaceRoute) -> Void
+    let onOpenCreateSharedList: () -> Void
+    let onOpenJoinSharedList: () -> Void
+    let onOpenSharedHelp: () -> Void
     let onCreateList: (_ title: String, _ group: TodoListGroupRef?) -> Void
     let onRenameList: (_ listId: String, _ newTitle: String) -> Void
     let onAssignListGroup: (_ listId: String, _ group: TodoListGroupRef?) -> Void
@@ -265,12 +269,12 @@ struct ListsOverviewView: View {
         }
     }
 
-    private var sidebarSelection: Binding<TodoFilter?> {
+    private var sidebarSelection: Binding<WorkspaceRoute?> {
         Binding(
-            get: { isSidebarMode ? activeFilter : nil },
+            get: { isSidebarMode ? activeRoute : nil },
             set: { next in
                 if let next {
-                    onSelectFilter(next)
+                    onSelectRoute(next)
                 }
             }
         )
@@ -458,6 +462,82 @@ struct ListsOverviewView: View {
                     }
                 }
             }
+
+            Section {
+                if authSnapshot.status != .authenticated {
+                    Text("登录后可创建共享项目清单并发送邀请链接，让不会用 GitHub Issue 的伙伴也能一起协作待办。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        onOpenAccountSheet()
+                    } label: {
+                        Label("登录账号以开启", systemImage: "person.crop.circle")
+                    }
+
+                    Button {
+                        onOpenSharedHelp()
+                    } label: {
+                        Label("查看共享使用指南", systemImage: "questionmark.circle")
+                    }
+                } else {
+                    if sharedStore.lists.isEmpty {
+                        if sharedStore.isLoadingInventory {
+                            HStack(spacing: 10) {
+                                ProgressView().controlSize(.small)
+                                Text("正在加载共享清单…")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } else {
+                            Text("创建后可在右上角生成邀请链接，朋友或客户打开即可共同记录与完成。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(sharedStore.lists) { sharedList in
+                            sharedListRow(sharedList)
+                        }
+                    }
+
+                    Button {
+                        onOpenCreateSharedList()
+                    } label: {
+                        Label("新建共享清单", systemImage: "person.2.badge.plus")
+                    }
+
+                    Button {
+                        onOpenJoinSharedList()
+                    } label: {
+                        Label("通过链接加入", systemImage: "link.badge.plus")
+                    }
+
+                    Button {
+                        onOpenSharedHelp()
+                    } label: {
+                        Label("如何共享与权限说明", systemImage: "questionmark.circle")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("共享项目清单")
+                    Spacer()
+                    if sharedStore.isLoadingInventory {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Button {
+                            onOpenSharedHelp()
+                        } label: {
+                            Image(systemName: "questionmark.circle")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("共享清单使用说明")
+                    }
+                }
+            }
         }
     }
 
@@ -578,12 +658,54 @@ struct ListsOverviewView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(count > 0 ? "\(title)，\(count) 项待办" : title)
 
+        let route = WorkspaceRoute.personal(filter)
         if isSidebarMode {
             content
-                .tag(filter)
+                .tag(route)
         } else {
-            NavigationLink(value: filter) {
+            NavigationLink(value: route) {
                 content
+            }
+        }
+    }
+
+    private func sharedListRow(_ list: SharedListSummary) -> some View {
+        let route = WorkspaceRoute.shared(list.id)
+        let content = HStack(spacing: 12) {
+            Image(systemName: "person.2.fill")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(TodoColors.inboxTeal)
+                .frame(width: 28, height: 28)
+                .background(TodoColors.inboxTeal.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(list.title)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text("\(list.memberCount) 人 · \(list.role == .owner ? "拥有者" : "协作者")")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if list.activeTaskCount > 0 {
+                Text("\(list.activeTaskCount)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(list.title)，\(list.memberCount) 人协作，\(list.activeTaskCount) 项待办")
+
+        return Group {
+            if isSidebarMode {
+                content
+                    .tag(route)
+            } else {
+                NavigationLink(value: route) {
+                    content
+                }
             }
         }
     }
@@ -614,12 +736,13 @@ struct ListsOverviewView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(count > 0 ? "\(list.value.title)，\(count) 项待办" : list.value.title)
 
+        let route = WorkspaceRoute.personal(filter)
         return Group {
             if isSidebarMode {
                 content
-                    .tag(filter)
+                    .tag(route)
             } else {
-                NavigationLink(value: filter) {
+                NavigationLink(value: route) {
                     content
                 }
             }

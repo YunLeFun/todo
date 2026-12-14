@@ -1,4 +1,8 @@
 import type { PgClientLike, PgPoolLike } from '../storage/postgres-store.js'
+import { readdirSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { PGlite } from '@electric-sql/pglite'
 import { Client } from 'pg'
 import { describe, expect, it, vi } from 'vitest'
 import { createServerApp } from '../app.js'
@@ -670,4 +674,279 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       .mockResolvedValueOnce({ rows: [] })
     expect(await store.consumeMicrosoftOAuthState?.('hash-missing', 1_500_000)).toBeNull()
   })
+
+  it('routes SharedListStore queries through todo_sync.shared_* with REPEATABLE READ snapshots and maps 42883/42P01 to 503', async () => {
+    const { pool, client } = createFakePgPool()
+    const queryMock = client.query as unknown as ReturnType<typeof vi.fn>
+    const store = createPostgresTodoStore({ pool })
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      TODO_SYNC_DATABASE_URL: 'postgresql://user:pass@localhost:5432/yunle',
+      TODO_AUTH_ISSUER: 'https://auth.yunle.fun/api/auth',
+      TODO_SYNC_ALLOWED_UIDS: 'uid-pg-1',
+    })
+    const app = createServerApp({
+      config,
+      store,
+      authVerifier: {
+        async verifyAccessToken() {
+          return {
+            uid: 'uid-pg-1',
+            clientId: 'todo-web',
+            scopes: ['todos:read', 'todos:write'],
+          }
+        },
+      },
+    })
+
+    // 1. Inventory uses REPEATABLE READ READ ONLY
+    queryMock.mockReset().mockImplementation(async (sql: string) => ({
+      rows: sql.includes('shared_lists_inventory')
+        ? [
+            { result: [] },
+          ]
+        : [],
+    }))
+    const invRes = await app.request('/v1/shared-lists', {
+      headers: { Authorization: 'Bearer pg-token-00000001' },
+    })
+    expect(invRes.status).toBe(200)
+    expect(queryMock.mock.calls).toEqual([
+      ['begin transaction isolation level repeatable read read only'],
+      [
+        'select set_config(\'yunlefun.todo_user\', $1, true)',
+        ['uid-pg-1'],
+      ],
+      ['select todo_sync.shared_lists_inventory() as result', []],
+      ['commit'],
+    ])
+
+    // 2. Missing function (42883) or missing table (42P01) -> 503 shared_storage_not_ready
+    for (const pgErrCode of ['42883', '42P01']) {
+      queryMock.mockReset().mockImplementation(async (sql: string) => {
+        if (sql.includes('shared_lists_inventory'))
+          throw Object.assign(new Error('missing shared object'), { code: pgErrCode })
+        return { rows: [] }
+      })
+      const unmigratedRes = await app.request('/v1/shared-lists', {
+        headers: { Authorization: 'Bearer pg-token-00000001' },
+      })
+      expect(unmigratedRes.status).toBe(503)
+      expect((await unmigratedRes.json() as { error: string }).error).toBe('shared_storage_not_ready')
+    }
+
+    // 3. Static verification of PostgreSQL migration privileges & SECURITY DEFINER isolation
+    const pgMigrationSql = readFileSync(
+      fileURLToPath(new URL('../../migrations/postgres/20261214000000_shared_lists.sql', import.meta.url).href),
+      'utf8',
+    )
+    expect(pgMigrationSql).toContain('revoke all on table')
+    expect(pgMigrationSql).toContain('from public, todo_sync_api')
+    expect(pgMigrationSql).toContain('revoke all on function')
+    expect(pgMigrationSql).toContain('security definer set search_path = pg_catalog')
+    expect(pgMigrationSql).toContain('todo_sync.require_user()')
+  })
+
+  it('executes full shared-lists lifecycle, NUL rejection, replay revision, and dissolve purge in real PGlite as todo_sync_api', async () => {
+    const pg = new PGlite()
+    const migDir = fileURLToPath(new URL('../../migrations/postgres', import.meta.url).href)
+    const files = readdirSync(migDir).filter(f => f.endsWith('.sql')).sort()
+    await pg.exec('CREATE ROLE todo_sync_owner SUPERUSER; CREATE ROLE todo_sync_api; SET ROLE todo_sync_owner;')
+    for (const file of files) {
+      await pg.exec(readFileSync(join(migDir, file), 'utf8'))
+    }
+
+    const pgPool: PgPoolLike = {
+      async connect(): Promise<PgClientLike> {
+        return {
+          async query<T = Record<string, unknown>>(text: string, values?: unknown[]) {
+            const res = await pg.query(text, values)
+            if (text.trim().toLowerCase().startsWith('begin'))
+              await pg.exec('SET LOCAL ROLE todo_sync_api;')
+            return { rows: res.rows as unknown as T[] }
+          },
+          release() {},
+        }
+      },
+      async end() {},
+      on() {},
+    }
+
+    const store = createPostgresTodoStore({ pool: pgPool })
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      WEB_CLIENT_IDS: 'todo-web',
+    })
+    const app = createServerApp({
+      config,
+      store,
+      authVerifier: {
+        async verifyAccessToken(token) {
+          return {
+            uid: token,
+            clientId: 'todo-web',
+            scopes: [
+              'openid',
+              'profile',
+              'todos:read',
+              'todos:write',
+            ],
+          }
+        },
+      },
+    })
+
+    const owner = 'pg-owner-token-0001'
+    const editor = 'pg-editor-token-002'
+    const listId = '11111111-1111-4111-8111-111111111111'
+
+    try {
+      // Direct table access as todo_sync_api must fail
+      const rlsClient = await pgPool.connect()
+      await rlsClient.query('begin')
+      await expect(rlsClient.query('select * from todo_sync.shared_lists')).rejects.toThrow(/permission denied/)
+      await rlsClient.query('rollback')
+
+      // Create list + cross-user list_id_conflict
+      const createRes = await app.request('/v1/shared-lists', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: listId, title: 'PGlite List', displayName: 'Alice' }),
+      })
+      expect(createRes.status).toBe(201)
+      const { list } = await createRes.json() as { list: { id: string, membershipInstanceId: string } }
+
+      const conflictCreate = await app.request('/v1/shared-lists', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: listId, title: 'Hijack', displayName: 'Bob' }),
+      })
+      expect(conflictCreate.status).toBe(409)
+      expect((await conflictCreate.json() as { error: string }).error).toBe('list_id_conflict')
+
+      // Invite -> preview -> join
+      const invRes = await app.request(`/v1/shared-lists/${listId}/invites`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxUses: 5 }),
+      })
+      expect(invRes.status).toBe(201)
+      const { token } = await invRes.json() as { token: string }
+
+      const prevRes = await app.request('/v1/shared-invites/preview', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      })
+      expect(prevRes.status).toBe(200)
+
+      const joinRes = await app.request('/v1/shared-invites/join', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, displayName: 'Bob' }),
+      })
+      expect(joinRes.status).toBe(200)
+
+      // NUL character in body returns 400 (never 503 PG 22P05)
+      const nulRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: crypto.randomUUID(),
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: 0,
+          value: {
+            title: 'Bad note',
+            status: 'notStarted',
+            body: { content: 'abc\u0000def', contentType: 'text' },
+          },
+        }),
+      })
+      expect(nulRes.status).toBe(400)
+
+      // Create task -> replay after peer deletion returns original listRevision (NOT current listRevision)
+      const taskId = crypto.randomUUID()
+      const createMutId = crypto.randomUUID()
+      const createTaskRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: createMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: 0,
+          value: { title: 'Ephemeral Task', status: 'notStarted' },
+        }),
+      })
+      expect(createTaskRes.status).toBe(200)
+      const createdBody = await createTaskRes.json() as { task: { version: number }, listRevision: string }
+
+      const delTaskRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: createdBody.task.version,
+          value: null,
+        }),
+      })
+      expect(delTaskRes.status).toBe(200)
+      const deletedBody = await delTaskRes.json() as { listRevision: string }
+
+      const replayRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: createMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: 0,
+          value: { title: 'Ephemeral Task', status: 'notStarted' },
+        }),
+      })
+      expect(replayRes.status).toBe(200)
+      const replayBody = await replayRes.json() as { listRevision: string }
+      expect(replayBody.listRevision).toBe(createdBody.listRevision)
+      expect(Number(replayBody.listRevision)).toBeLessThan(Number(deletedBody.listRevision))
+
+      // Snapshot 200 & 304 (multi-tag and *)
+      const snap200 = await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })
+      expect(snap200.status).toBe(200)
+      const snap304 = await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { 'Authorization': `Bearer ${editor}`, 'If-None-Match': `W/"${deletedBody.listRevision}"` },
+      })
+      expect(snap304.status).toBe(304)
+
+      // Remove editor -> delete list -> verify child purge as owner role
+      const remRes = await app.request(`/v1/shared-lists/${listId}/members/${editor}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${owner}` },
+      })
+      expect(remRes.status).toBe(200)
+
+      const delListRes = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${owner}` },
+      })
+      expect(delListRes.status).toBe(200)
+
+      await pg.exec('SET ROLE todo_sync_owner;')
+      const remTasks = await pg.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM todo_sync.shared_tasks WHERE list_id = $1', [listId])
+      const remMuts = await pg.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM todo_sync.shared_mutations WHERE list_id = $1', [listId])
+      const remInvs = await pg.query<{ cnt: number }>('SELECT COUNT(*)::int AS cnt FROM todo_sync.shared_list_invites WHERE list_id = $1', [listId])
+      expect(remTasks.rows[0]?.cnt).toBe(0)
+      expect(remMuts.rows[0]?.cnt).toBe(0)
+      expect(remInvs.rows[0]?.cnt).toBe(0)
+    }
+    finally {
+      await pg.close()
+    }
+  }, 30_000)
 })

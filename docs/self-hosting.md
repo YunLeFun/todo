@@ -75,7 +75,7 @@ pnpm exec wrangler d1 create yunle-todo
 
 将输出的 `database_id` 填入 `apps/server/wrangler.jsonc` 中的 `d1_databases[0].database_id`，同时按实际域名修改 `vars` 中的 `PUBLIC_ORIGIN` 与 `ALLOWED_WEB_ORIGINS`。
 
-执行 D1 表结构迁移：
+执行 D1 表结构迁移（按编号顺序执行至最新 `0005_shared_lists.sql`）：
 
 ```bash
 pnpm exec wrangler d1 migrations apply yunle-todo --remote
@@ -108,7 +108,7 @@ pnpm web:build
 ```
 
 `apps/web/vite.config.ts` 在构建时会自动：
-- 将 `apps/web/dist/edgeone.json` 中的 CSP `connect-src` 更新为你的自建域名；
+- 将 `apps/web/dist/edgeone.json` 中的 CSP `connect-src` 更新为你的自建域名（仓库根目录 `edgeone.json` 已包含 `/auth/callback`、`/import/microsoft/callback` 与共享清单邀请入口 `/join` 的 SPA Rewrite；若托管至其它静态平台请同样将 `/join` 重写至 `/index.html`）；
 - 更新 `index.html` 的 `dns-prefetch`；
 - 按配置的 `resource` 与 `authOrigin` 发起 OAuth2 PKCE 与同步请求。
 
@@ -199,6 +199,17 @@ pnpm server:artifact
 >      pnpm server:migrate:pg -- --only 20261208170000_todo_entitlements_limit.sql
 >    ```
 > 2. **环境变量**：当配置了 `AUTH_STATUS_URL` + `AUTH_STATUS_SECRET` 或 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET` 时，`TODO_ENFORCE_MEMBERSHIP` 默认开启；默认限制与引导参数为 `TODO_FREE_MAX_TASKS=1000`、`TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS=60`、`TODO_MEMBERSHIP_URL=https://www.yunle.fun/pricing`。详见 [membership.md](./membership.md)。
+
+> **共享项目清单（SQLite / D1 / PostgreSQL 增量迁移）**：
+> 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0005_shared_lists.sql`。
+> 2. **Cloudflare D1**：通过 `wrangler d1 migrations apply <db> --remote` 应用 `0005_shared_lists.sql`。
+> 3. **PostgreSQL 生产库**（需以 schema owner `todo_sync_owner` 执行）：
+>    ```bash
+>    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
+>    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
+>      pnpm server:migrate:pg -- --only 20261214000000_shared_lists.sql
+>    ```
+>    可直接在 Docker Compose 的 `.env` 中覆盖防滥用上限变量（`docker-compose.yml` 已透传至容器）：`TODO_SHARED_MAX_OWNED_LISTS`（默认 `20`）、`TODO_SHARED_MAX_JOINED_LISTS`（`50`）、`TODO_SHARED_MAX_MEMBERS_PER_LIST`（`20`）、`TODO_SHARED_MAX_TASKS_PER_LIST`（`300`）、`TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`（`5`）。使用方式见 [shared-lists.md](./shared-lists.md)。
 
 若部署全新的 PostgreSQL 数据库实例，请先预先创建应用角色 `todo_sync_api`（例如 `CREATE ROLE todo_sync_api LOGIN PASSWORD '...';`，因为首条迁移文件会向 `todo_sync_api` 授予 Schema 与函数执行权限），再按文件名顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)（或运行 `pnpm server:migrate:pg -- --track`）；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/docs` 交互文档与 `/openapi.json`）。
 

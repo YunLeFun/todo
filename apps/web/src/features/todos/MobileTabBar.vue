@@ -42,7 +42,7 @@ function selectTab(key: SmartViewKey) {
     <button
       type="button"
       class="text-[10px] px-2.5 py-1 rounded-ylf-sm flex flex-col gap-0.5 min-h-44px min-w-60px cursor-pointer transition items-center justify-center"
-      :class="store.activeNav.type === 'list' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'important' || store.activeNav.key === 'all' || store.activeNav.key === 'completed'))
+      :class="store.activeNav.type === 'list' || store.activeNav.type === 'shared' || (store.activeNav.type === 'smart' && (store.activeNav.key === 'important' || store.activeNav.key === 'all' || store.activeNav.key === 'completed'))
         ? 'text-brand font-medium'
         : 'text-fg-muted [@media(hover:hover)]:hover:text-fg'"
       @click="emit('openLists')"

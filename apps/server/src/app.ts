@@ -7,6 +7,7 @@ import type { AuthVerifier } from './auth/types.js'
 import type { ServerConfig } from './config.js'
 import type { EntitlementResolver, MembershipCheckStatus } from './entitlements/types.js'
 import type { IntegrationProvider, IntegrationStore } from './integrations/types.js'
+import type { SharedListStore } from './shared/types.js'
 import type { AuthStore, MicrosoftIntegrationStore, TodoStore } from './todo/store.js'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
@@ -23,12 +24,13 @@ import { createIntegrationDispatcher } from './integrations/dispatcher.js'
 import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.js'
 import { createIntegrationRoutes } from './integrations/routes.js'
 import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
+import { createSharedRoutes } from './shared/routes.js'
 import { createTodoEventHub } from './todo/events.js'
 import { createTodoRoutes } from './todo/routes.js'
 
 export interface CreateServerAppOptions {
   config: ServerConfig
-  store: TodoStore & Partial<AuthStore> & Partial<IntegrationStore> & Partial<MicrosoftIntegrationStore> & Partial<TodoAttachmentStore>
+  store: TodoStore & Partial<AuthStore> & Partial<IntegrationStore> & Partial<MicrosoftIntegrationStore> & Partial<TodoAttachmentStore> & Partial<SharedListStore>
   authVerifier?: AuthVerifier
   checkAccountStatus?: (uid: string, clientId: string) => Promise<AccountStatusDecision>
   cosClient?: CosAttachmentClient
@@ -73,6 +75,23 @@ function isIntegrationStore(store: unknown): store is IntegrationStore {
   )
 }
 
+function isSharedListStore(store: unknown): store is SharedListStore {
+  if (!store || typeof store !== 'object')
+    return false
+  const candidate = store as Partial<SharedListStore>
+  return (
+    typeof candidate.upsertSharedProfile === 'function'
+    && typeof candidate.listSharedLists === 'function'
+    && typeof candidate.createSharedList === 'function'
+    && typeof candidate.getSharedListSnapshot === 'function'
+    && typeof candidate.applySharedTaskMutation === 'function'
+    && typeof candidate.createSharedInvite === 'function'
+    && typeof candidate.previewSharedInvite === 'function'
+    && typeof candidate.joinSharedInvite === 'function'
+    && typeof candidate.removeSharedMember === 'function'
+  )
+}
+
 function buildCorsMiddleware(allowedOrigins: string[]) {
   const originSet = new Set(allowedOrigins)
   return cors({
@@ -91,8 +110,13 @@ function buildCorsMiddleware(allowedOrigins: string[]) {
       'DELETE',
       'OPTIONS',
     ],
-    allowHeaders: ['Authorization', 'Content-Type'],
-    exposeHeaders: ['Yunle-Todo-Subject', 'Content-Disposition', 'Retry-After'],
+    allowHeaders: ['Authorization', 'Content-Type', 'If-None-Match'],
+    exposeHeaders: [
+      'Yunle-Todo-Subject',
+      'Content-Disposition',
+      'Retry-After',
+      'ETag',
+    ],
     maxAge: 86_400,
     credentials: false,
   })
@@ -423,6 +447,39 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     now: options.now,
   })
   app.route('/v1/todos', attachmentRoutes)
+
+  if (isSharedListStore(store)) {
+    const sharedRoutes = createSharedRoutes({
+      store,
+      authVerifier,
+      authStore: store,
+      limits: {
+        maxOwnedLists: config.sharedListsMaxOwned,
+        maxJoinedLists: config.sharedListsMaxJoined,
+        maxMembersPerList: config.sharedListsMaxMembersPerList,
+        maxTasksPerList: config.sharedListsMaxTasksPerList,
+        maxActiveInvitesPerList: config.sharedListsMaxActiveInvitesPerList,
+      },
+      eventHub,
+      now: options.now,
+    })
+    app.route('/v1/shared-lists', sharedRoutes.listRoutes)
+    app.route('/v1/shared-invites', sharedRoutes.inviteRoutes)
+  }
+  else {
+    const unavailableHandler = (c: Context) => {
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        statusCode: 503,
+        error: 'shared_lists_unavailable',
+        message: '当前存储后端不支持共享清单',
+      }, 503)
+    }
+    app.all('/v1/shared-lists', unavailableHandler)
+    app.all('/v1/shared-lists/*', unavailableHandler)
+    app.all('/v1/shared-invites', unavailableHandler)
+    app.all('/v1/shared-invites/*', unavailableHandler)
+  }
 
   if (config.attachmentQuotaSecret) {
     const internalStorageRoutes = createInternalStorageRoutes({

@@ -1,0 +1,967 @@
+import type { SharedApiClient } from './api-client'
+import type {
+  SharedInviteMeta,
+  SharedInvitePreview,
+  SharedListSnapshot,
+  SharedListSummary,
+  SharedMemberView,
+  SharedMutationConflictState,
+  SharedTaskRecord,
+  SharedTaskValue,
+} from './types'
+import { defineStore } from 'pinia'
+import { computed, ref, shallowRef } from 'vue'
+import { getDeploymentId, getTodoConfig } from '@/config/env'
+import { sharedTokenManager } from '@/features/auth'
+import { useTodoStore } from '@/features/todos/store'
+import { useToast } from '@/features/todos/use-toast'
+import { createSharedApiClient, SharedApiError } from './api-client'
+
+export interface SharedStoreDeps {
+  apiClient?: SharedApiClient
+  getAuthSnapshot?: () => ReturnType<typeof sharedTokenManager.getSnapshot>
+  getDeploymentId?: () => string
+  isOnline?: () => boolean
+}
+
+function buildScopeKey(deploymentId: string, uid: string | null, sessionId: string | null): string | null {
+  if (!uid || !sessionId)
+    return null
+  return `${deploymentId}:${uid}:${sessionId}`
+}
+
+function parseRevisionBigInt(rev: string | null | undefined): bigint {
+  if (!rev || !/^\d+$/.test(rev.trim()))
+    return 0n
+  try {
+    return BigInt(rev.trim())
+  }
+  catch {
+    return 0n
+  }
+}
+
+export const useSharedListsStore = defineStore('shared-lists', () => {
+  let deps: SharedStoreDeps = {}
+  const todoStore = useTodoStore()
+  const { showToast } = useToast()
+
+  let defaultClient: SharedApiClient | null = null
+  function getClient(): SharedApiClient {
+    if (deps.apiClient)
+      return deps.apiClient
+    if (!defaultClient) {
+      const config = getTodoConfig()
+      defaultClient = createSharedApiClient({
+        apiOrigin: config.apiOrigin,
+        tokenManager: sharedTokenManager,
+      })
+    }
+    return defaultClient
+  }
+
+  function getAuth() {
+    return deps.getAuthSnapshot
+      ? deps.getAuthSnapshot()
+      : sharedTokenManager.getSnapshot()
+  }
+
+  function currentScope(): { key: string, uid: string, sessionId: string } | null {
+    const auth = getAuth()
+    if (auth.status !== 'authenticated' || !auth.uid || !auth.sessionId)
+      return null
+    const deploymentId = deps.getDeploymentId
+      ? deps.getDeploymentId()
+      : getDeploymentId(getTodoConfig())
+    const key = buildScopeKey(deploymentId, auth.uid, auth.sessionId)
+    if (!key)
+      return null
+    return { key, uid: auth.uid, sessionId: auth.sessionId }
+  }
+
+  function checkOnline(): boolean {
+    if (deps.isOnline)
+      return deps.isOnline()
+    return typeof navigator === 'undefined' || navigator.onLine !== false
+  }
+
+  const boundScopeKey = ref<string | null>(null)
+  const lists = shallowRef<SharedListSummary[]>([])
+  const snapshotsByListId = shallowRef<Map<string, SharedListSnapshot>>(new Map())
+  const snapshotRevisionByListId = shallowRef<Map<string, string>>(new Map())
+  const invitesByListId = shallowRef<Map<string, SharedInviteMeta[]>>(new Map())
+  const selectedTaskId = ref<string | null>(null)
+  const pendingSelectListId = shallowRef<string | null>(null)
+  const loadingInventory = ref(false)
+  const loadingListId = ref<string | null>(null)
+  const conflictState = shallowRef<SharedMutationConflictState | null>(null)
+  const searchQuery = ref('')
+  let syncedProfileKey: string | null = null
+  let inventoryMutationEpoch = 0
+  let inventoryRequestSeq = 0
+  let appliedInventorySeq = 0
+  const listEpochById = new Map<string, number>()
+  const snapshotRequestSeqByListId = new Map<string, number>()
+  const appliedSnapshotSeqByListId = new Map<string, number>()
+  const appliedMutationRevisionByListId = new Map<string, string>()
+
+  function maxRevision(a: string | null | undefined, b: string | null | undefined): string | null {
+    if (!a)
+      return b ?? null
+    if (!b)
+      return a
+    return parseRevisionBigInt(a) >= parseRevisionBigInt(b)
+      ? a
+      : b
+  }
+
+  function getListEpoch(listId: string): number {
+    return listEpochById.get(listId) ?? 0
+  }
+
+  function bumpInventoryEpoch(listId?: string) {
+    inventoryMutationEpoch += 1
+    if (listId)
+      listEpochById.set(listId, getListEpoch(listId) + 1)
+  }
+
+  function configureDeps(custom: SharedStoreDeps) {
+    deps = custom
+    if (custom.apiClient)
+      defaultClient = custom.apiClient
+  }
+
+  function clearAll(options: { clearPendingSelect?: boolean } = {}) {
+    boundScopeKey.value = null
+    lists.value = []
+    snapshotsByListId.value = new Map()
+    snapshotRevisionByListId.value = new Map()
+    invitesByListId.value = new Map()
+    selectedTaskId.value = null
+    if (options.clearPendingSelect)
+      pendingSelectListId.value = null
+    loadingInventory.value = false
+    loadingListId.value = null
+    conflictState.value = null
+    syncedProfileKey = null
+    inventoryMutationEpoch += 1
+    listEpochById.clear()
+    snapshotRequestSeqByListId.clear()
+    appliedSnapshotSeqByListId.clear()
+    appliedMutationRevisionByListId.clear()
+  }
+
+  function currentSessionScope(): { key: string, uid: string, sessionId: string } | null {
+    return currentScope()
+  }
+
+  function ensureScopeMatches(): { key: string, uid: string, sessionId: string } | null {
+    const scope = currentScope()
+    if (!scope) {
+      clearAll({ clearPendingSelect: true })
+      return null
+    }
+    if (boundScopeKey.value && boundScopeKey.value !== scope.key)
+      clearAll({ clearPendingSelect: true })
+    boundScopeKey.value = scope.key
+    return scope
+  }
+
+  const activeSharedListId = computed(() => (
+    todoStore.activeNav.type === 'shared'
+      ? todoStore.activeNav.listId
+      : null
+  ))
+
+  const activeListSummary = computed(() => {
+    const id = activeSharedListId.value
+    if (!id)
+      return null
+    return lists.value.find(item => item.id === id) ?? null
+  })
+
+  const activeSnapshot = computed(() => {
+    const id = activeSharedListId.value
+    if (!id)
+      return null
+    return snapshotsByListId.value.get(id) ?? null
+  })
+
+  const activeTasks = computed(() => {
+    const snap = activeSnapshot.value
+    if (!snap)
+      return []
+    const q = searchQuery.value.trim().toLowerCase()
+    return snap.tasks.filter((task) => {
+      if (task.deletedAt || !task.value || task.value.status === 'completed')
+        return false
+      if (!q)
+        return true
+      const titleHit = task.value.title.toLowerCase().includes(q)
+      const noteHit = (task.value.body?.content ?? '').toLowerCase().includes(q)
+      const stepHit = Boolean(task.value.checklistItems?.some(s => s.displayName.toLowerCase().includes(q)))
+      return titleHit || noteHit || stepHit
+    })
+  })
+
+  const completedTasks = computed(() => {
+    const snap = activeSnapshot.value
+    if (!snap)
+      return []
+    const q = searchQuery.value.trim().toLowerCase()
+    return snap.tasks.filter((task) => {
+      if (task.deletedAt || !task.value || task.value.status !== 'completed')
+        return false
+      if (!q)
+        return true
+      const titleHit = task.value.title.toLowerCase().includes(q)
+      const noteHit = (task.value.body?.content ?? '').toLowerCase().includes(q)
+      return titleHit || noteHit
+    })
+  })
+
+  const selectedTask = computed(() => {
+    const snap = activeSnapshot.value
+    const id = selectedTaskId.value
+    if (!snap || !id)
+      return null
+    return snap.tasks.find(t => t.id === id && !t.deletedAt) ?? null
+  })
+
+  const activeMembersMap = computed(() => {
+    const map = new Map<string, SharedMemberView>()
+    for (const member of activeSnapshot.value?.members ?? [])
+      map.set(member.uid, member)
+    return map
+  })
+
+  function purgeListLocal(listId: string, options?: { notifyIfViewing?: boolean }) {
+    bumpInventoryEpoch(listId)
+
+    const nextSnaps = new Map(snapshotsByListId.value)
+    nextSnaps.delete(listId)
+    snapshotsByListId.value = nextSnaps
+
+    const nextRevs = new Map(snapshotRevisionByListId.value)
+    nextRevs.delete(listId)
+    snapshotRevisionByListId.value = nextRevs
+
+    const nextInvites = new Map(invitesByListId.value)
+    nextInvites.delete(listId)
+    invitesByListId.value = nextInvites
+
+    appliedMutationRevisionByListId.delete(listId)
+
+    lists.value = lists.value.filter(l => l.id !== listId)
+
+    if (conflictState.value?.listId === listId)
+      conflictState.value = null
+
+    if (todoStore.activeNav.type === 'shared' && todoStore.activeNav.listId === listId) {
+      selectedTaskId.value = null
+      todoStore.activeNav = { type: 'smart', key: 'today' }
+      if (options?.notifyIfViewing)
+        showToast({ message: '你已不在该共享清单中或清单已解散', tone: 'warning' })
+    }
+  }
+
+  async function syncProfileIfNeeded(displayNameRaw?: string | null): Promise<void> {
+    const scope = ensureScopeMatches()
+    const cleanName = displayNameRaw?.trim()
+    if (!scope || !cleanName || !checkOnline())
+      return
+    const key = `${scope.key}:${cleanName}`
+    if (syncedProfileKey === key)
+      return
+    try {
+      await getClient().upsertProfile(cleanName, {
+        expectedUid: scope.uid,
+        expectedSessionId: scope.sessionId,
+      })
+      if (currentScope()?.key === scope.key)
+        syncedProfileKey = key
+    }
+    catch {
+      // Non-blocking profile sync.
+    }
+  }
+
+  async function refreshInventory(): Promise<SharedListSummary[]> {
+    const scope = ensureScopeMatches()
+    if (!scope || !checkOnline())
+      return lists.value
+
+    const startScopeKey = scope.key
+    const reqSeq = ++inventoryRequestSeq
+    const startEpoch = inventoryMutationEpoch
+    loadingInventory.value = true
+    try {
+      const nextLists = await getClient().listSharedLists({
+        expectedUid: scope.uid,
+        expectedSessionId: scope.sessionId,
+      })
+      if (currentScope()?.key !== startScopeKey)
+        return []
+      if (reqSeq < appliedInventorySeq)
+        return lists.value
+      if (inventoryMutationEpoch !== startEpoch) {
+        // Local membership changed or a list was purged while this request was in flight.
+        return lists.value
+      }
+
+      appliedInventorySeq = reqSeq
+      const byId = new Map(nextLists.map(item => [item.id, item]))
+      const previousMembershipByListId = new Map<string, string>()
+      for (const item of lists.value)
+        previousMembershipByListId.set(item.id, item.membershipInstanceId)
+      for (const [id, snap] of snapshotsByListId.value)
+        previousMembershipByListId.set(id, snap.list.membershipInstanceId)
+
+      const knownListIds = new Set<string>([
+        ...previousMembershipByListId.keys(),
+        ...snapshotRequestSeqByListId.keys(),
+      ])
+
+      const nextSnaps = new Map(snapshotsByListId.value)
+      const nextRevs = new Map(snapshotRevisionByListId.value)
+      const nextInvites = new Map(invitesByListId.value)
+      let viewingRemoved = false
+
+      for (const listId of knownListIds) {
+        const latest = byId.get(listId)
+        const prevMembership = previousMembershipByListId.get(listId)
+        if (!latest || (prevMembership && latest.membershipInstanceId !== prevMembership)) {
+          listEpochById.set(listId, getListEpoch(listId) + 1)
+          nextSnaps.delete(listId)
+          nextRevs.delete(listId)
+          nextInvites.delete(listId)
+          appliedMutationRevisionByListId.delete(listId)
+          if (todoStore.activeNav.type === 'shared' && todoStore.activeNav.listId === listId)
+            viewingRemoved = true
+          if (conflictState.value?.listId === listId)
+            conflictState.value = null
+        }
+      }
+
+      if (
+        todoStore.activeNav.type === 'shared'
+        && !byId.has(todoStore.activeNav.listId)
+      ) {
+        viewingRemoved = true
+      }
+
+      lists.value = nextLists
+      snapshotsByListId.value = nextSnaps
+      snapshotRevisionByListId.value = nextRevs
+      invitesByListId.value = nextInvites
+
+      if (viewingRemoved) {
+        selectedTaskId.value = null
+        todoStore.activeNav = { type: 'smart', key: 'today' }
+        showToast({ message: '你已不在该共享清单中或清单已解散', tone: 'warning' })
+      }
+      return nextLists
+    }
+    catch (error) {
+      if (error instanceof SharedApiError && error.status === 503)
+        return lists.value
+      return lists.value
+    }
+    finally {
+      if (reqSeq === inventoryRequestSeq)
+        loadingInventory.value = false
+    }
+  }
+
+  async function refreshSnapshot(listId: string, options: { force?: boolean } = {}): Promise<SharedListSnapshot | null> {
+    const scope = ensureScopeMatches()
+    if (!scope || !checkOnline())
+      return snapshotsByListId.value.get(listId) ?? null
+
+    const knownRevision = options.force
+      ? null
+      : (snapshotRevisionByListId.value.get(listId) ?? null)
+    const startScopeKey = scope.key
+    const startListEpoch = getListEpoch(listId)
+    const reqSeq = (snapshotRequestSeqByListId.get(listId) ?? 0) + 1
+    snapshotRequestSeqByListId.set(listId, reqSeq)
+
+    loadingListId.value = listId
+    try {
+      const result = await getClient().getSnapshot(listId, {
+        expectedUid: scope.uid,
+        expectedSessionId: scope.sessionId,
+        knownRevision,
+      })
+
+      if (currentScope()?.key !== startScopeKey)
+        return null
+      if (getListEpoch(listId) !== startListEpoch)
+        return null
+      const prevAppliedSeq = appliedSnapshotSeqByListId.get(listId) ?? 0
+      if (reqSeq < prevAppliedSeq)
+        return snapshotsByListId.value.get(listId) ?? null
+
+      if (result.status === 'not_modified') {
+        appliedSnapshotSeqByListId.set(listId, reqSeq)
+        return snapshotsByListId.value.get(listId) ?? null
+      }
+
+      const prevSnap = snapshotsByListId.value.get(listId)
+      const highestKnownMutRev = appliedMutationRevisionByListId.get(listId)
+      if (prevSnap && prevSnap.list.membershipInstanceId === result.snapshot.list.membershipInstanceId) {
+        const incomingRev = parseRevisionBigInt(result.snapshot.list.listRevision)
+        if (
+          incomingRev < parseRevisionBigInt(prevSnap.list.listRevision)
+          || (highestKnownMutRev && incomingRev < parseRevisionBigInt(highestKnownMutRev))
+        ) {
+          return prevSnap
+        }
+      }
+
+      appliedSnapshotSeqByListId.set(listId, reqSeq)
+
+      if (
+        prevSnap
+        && prevSnap.list.membershipInstanceId !== result.snapshot.list.membershipInstanceId
+      ) {
+        appliedMutationRevisionByListId.delete(listId)
+        if (conflictState.value?.listId === listId)
+          conflictState.value = null
+      }
+
+      const nextSnaps = new Map(snapshotsByListId.value)
+      nextSnaps.set(listId, result.snapshot)
+      snapshotsByListId.value = nextSnaps
+
+      const nextRevs = new Map(snapshotRevisionByListId.value)
+      nextRevs.set(listId, result.snapshot.list.listRevision)
+      snapshotRevisionByListId.value = nextRevs
+
+      const nextAppliedRev = maxRevision(
+        appliedMutationRevisionByListId.get(listId),
+        result.snapshot.list.listRevision,
+      )
+      if (nextAppliedRev)
+        appliedMutationRevisionByListId.set(listId, nextAppliedRev)
+
+      const nextLists = lists.value.map((item) => {
+        if (item.id !== listId)
+          return item
+        const activeCount = result.snapshot.tasks.filter(t => !t.deletedAt && t.value?.status !== 'completed').length
+        const completedCount = result.snapshot.tasks.filter(t => !t.deletedAt && t.value?.status === 'completed').length
+        const activeMembers = result.snapshot.members.filter(m => m.active)
+        return {
+          ...item,
+          title: result.snapshot.list.title,
+          role: result.snapshot.list.role,
+          membershipInstanceId: result.snapshot.list.membershipInstanceId,
+          listRevision: result.snapshot.list.listRevision,
+          activeTaskCount: activeCount,
+          completedTaskCount: completedCount,
+          memberCount: activeMembers.length,
+          membersPreview: activeMembers
+            .filter((m): m is SharedMemberView & { role: 'owner' | 'editor' } => m.role !== null)
+            .slice(0, 5)
+            .map(m => ({ uid: m.uid, displayName: m.displayName, role: m.role })),
+          updatedAt: result.snapshot.list.updatedAt,
+        }
+      })
+      lists.value = nextLists
+
+      if (selectedTaskId.value && todoStore.activeNav.type === 'shared' && todoStore.activeNav.listId === listId) {
+        const stillLive = result.snapshot.tasks.some(t => t.id === selectedTaskId.value && !t.deletedAt)
+        if (!stillLive)
+          selectedTaskId.value = null
+      }
+
+      return result.snapshot
+    }
+    catch (error) {
+      if (currentScope()?.key !== startScopeKey)
+        return null
+      if (getListEpoch(listId) !== startListEpoch)
+        return null
+      if (error instanceof SharedApiError && error.code === 'not_a_member') {
+        purgeListLocal(listId, { notifyIfViewing: true })
+        return null
+      }
+      throw error
+    }
+    finally {
+      if (loadingListId.value === listId && reqSeq === snapshotRequestSeqByListId.get(listId))
+        loadingListId.value = null
+    }
+  }
+
+  async function selectSharedList(listId: string): Promise<void> {
+    selectedTaskId.value = null
+    conflictState.value = null
+    todoStore.selectedTaskId = null
+    todoStore.activeNav = { type: 'shared', listId }
+    await refreshSnapshot(listId).catch(() => null)
+  }
+
+  async function createSharedList(input: {
+    id?: string
+    title: string
+    displayName?: string
+    sessionScope?: { uid: string, sessionId: string }
+  }): Promise<SharedListSummary | null> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      return null
+    if (
+      input.sessionScope
+      && (scope.uid !== input.sessionScope.uid || scope.sessionId !== input.sessionScope.sessionId)
+    ) {
+      return null
+    }
+    if (!checkOnline()) {
+      showToast({ message: '共享清单需要联网创建', tone: 'warning' })
+      return null
+    }
+
+    const created = await getClient().createSharedList(
+      {
+        id: input.id,
+        title: input.title,
+        displayName: input.displayName,
+      },
+      {
+        expectedUid: scope.uid,
+        expectedSessionId: scope.sessionId,
+      },
+    )
+    if (currentScope()?.key !== scope.key)
+      return null
+    bumpInventoryEpoch(created.id)
+    lists.value = [
+      created,
+      ...lists.value.filter(l => l.id !== created.id),
+    ]
+    await refreshSnapshot(created.id, { force: true }).catch(() => null)
+    return created
+  }
+
+  async function renameSharedList(listId: string, title: string): Promise<SharedListSummary | null> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      return null
+    if (!checkOnline()) {
+      showToast({ message: '共享清单需要联网保存', tone: 'warning' })
+      return null
+    }
+    const updated = await getClient().renameSharedList(listId, title, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key !== scope.key)
+      return null
+    lists.value = lists.value.map(item => (item.id === listId
+      ? updated
+      : item))
+    await refreshSnapshot(listId, { force: true }).catch(() => null)
+    return updated
+  }
+
+  async function deleteSharedList(listId: string): Promise<boolean> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      return false
+    if (!checkOnline()) {
+      showToast({ message: '共享清单需要联网操作', tone: 'warning' })
+      return false
+    }
+    await getClient().deleteSharedList(listId, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key !== scope.key)
+      return false
+    purgeListLocal(listId)
+    return true
+  }
+
+  async function leaveOrRemoveMember(listId: string, targetUid: string): Promise<boolean> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      return false
+    if (!checkOnline()) {
+      showToast({ message: '共享清单需要联网操作', tone: 'warning' })
+      return false
+    }
+    await getClient().removeMember(listId, targetUid, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key !== scope.key)
+      return false
+    if (targetUid === 'me' || targetUid === scope.uid) {
+      purgeListLocal(listId)
+      return true
+    }
+    await refreshSnapshot(listId, { force: true }).catch(() => null)
+    await refreshInventory().catch(() => [])
+    return true
+  }
+
+  function applyLocalTaskIntoSnapshot(
+    listId: string,
+    task: SharedTaskRecord,
+    context?: {
+      expectedEpoch?: number
+      expectedMembershipInstanceId?: string
+      listRevision?: string
+    },
+  ): void {
+    if (context?.expectedEpoch !== undefined && getListEpoch(listId) !== context.expectedEpoch)
+      return
+
+    const snap = snapshotsByListId.value.get(listId)
+    if (!snap)
+      return
+    if (
+      context?.expectedMembershipInstanceId
+      && snap.list.membershipInstanceId !== context.expectedMembershipInstanceId
+    ) {
+      return
+    }
+    const minAllowedRevision = maxRevision(
+      appliedMutationRevisionByListId.get(listId),
+      snap.list.listRevision,
+    )
+    if (
+      context?.listRevision
+      && minAllowedRevision
+      && parseRevisionBigInt(context.listRevision) < parseRevisionBigInt(minAllowedRevision)
+    ) {
+      return
+    }
+
+    const existing = snap.tasks.find(item => item.id === task.id)
+    if (existing && task.version < existing.version)
+      return
+
+    if (context?.listRevision) {
+      const nextMutRev = maxRevision(appliedMutationRevisionByListId.get(listId), context.listRevision)
+      if (nextMutRev)
+        appliedMutationRevisionByListId.set(listId, nextMutRev)
+    }
+
+    let nextTasks: SharedTaskRecord[]
+    if (task.deletedAt) {
+      nextTasks = snap.tasks.filter(item => item.id !== task.id)
+    }
+    else {
+      if (!existing) {
+        nextTasks = [task, ...snap.tasks]
+      }
+      else {
+        nextTasks = snap.tasks.map(item => (item.id === task.id
+          ? task
+          : item))
+      }
+    }
+
+    const nextSnaps = new Map(snapshotsByListId.value)
+    nextSnaps.set(listId, {
+      ...snap,
+      tasks: nextTasks,
+    })
+    snapshotsByListId.value = nextSnaps
+
+    const activeCount = nextTasks.filter(t => !t.deletedAt && t.value?.status !== 'completed').length
+    const completedCount = nextTasks.filter(t => !t.deletedAt && t.value?.status === 'completed').length
+    lists.value = lists.value.map(item => (item.id === listId
+      ? {
+          ...item,
+          activeTaskCount: activeCount,
+          completedTaskCount: completedCount,
+          updatedAt: task.updatedAt,
+        }
+      : item))
+  }
+
+  async function mutateTask(
+    listId: string,
+    input: {
+      taskId: string
+      expectedVersion: number
+      value: SharedTaskValue | null
+      mutationId?: string
+      membershipInstanceId?: string
+      sessionScope?: { uid: string, sessionId: string }
+      isQuickCompleteToggle?: boolean
+      _retried?: boolean
+    },
+  ): Promise<SharedTaskRecord | null> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      return null
+    if (
+      input.sessionScope
+      && (scope.uid !== input.sessionScope.uid || scope.sessionId !== input.sessionScope.sessionId)
+    ) {
+      return null
+    }
+    if (!checkOnline()) {
+      showToast({ message: '共享清单需要联网保存', tone: 'warning' })
+      return null
+    }
+
+    const summary = lists.value.find(l => l.id === listId)
+    const snap = snapshotsByListId.value.get(listId)
+    const resolvedMembership = snap?.list.membershipInstanceId ?? summary?.membershipInstanceId
+    const membershipInstanceId = input.membershipInstanceId ?? resolvedMembership
+    if (!membershipInstanceId || (resolvedMembership && membershipInstanceId !== resolvedMembership)) {
+      if (resolvedMembership && membershipInstanceId !== resolvedMembership)
+        return null
+      showToast({ message: '正在加载共享清单成员状态，请稍后再试', tone: 'warning' })
+      return null
+    }
+
+    const startEpoch = getListEpoch(listId)
+    const mutationId = input.mutationId ?? crypto.randomUUID()
+    try {
+      const result = await getClient().mutateTask(
+        listId,
+        {
+          mutationId,
+          taskId: input.taskId,
+          membershipInstanceId,
+          expectedVersion: input.expectedVersion,
+          value: input.value,
+        },
+        {
+          expectedUid: scope.uid,
+          expectedSessionId: scope.sessionId,
+        },
+      )
+
+      if (currentScope()?.key !== scope.key)
+        return null
+
+      const currentSummary = lists.value.find(l => l.id === listId)
+      if (currentSummary && currentSummary.membershipInstanceId !== membershipInstanceId)
+        return null
+
+      applyLocalTaskIntoSnapshot(listId, result.task, {
+        expectedEpoch: startEpoch,
+        expectedMembershipInstanceId: membershipInstanceId,
+        listRevision: result.listRevision,
+      })
+      if (conflictState.value?.listId === listId && conflictState.value.taskId === input.taskId)
+        conflictState.value = null
+
+      return result.task
+    }
+    catch (error) {
+      if (currentScope()?.key !== scope.key)
+        return null
+      if (getListEpoch(listId) !== startEpoch)
+        return null
+      const latestSummary = lists.value.find(l => l.id === listId)
+      if (latestSummary && latestSummary.membershipInstanceId !== membershipInstanceId)
+        return null
+
+      if (error instanceof SharedApiError) {
+        if (error.code === 'not_a_member') {
+          purgeListLocal(listId, { notifyIfViewing: true })
+          return null
+        }
+        if (error.code === 'forbidden_delete') {
+          showToast({ message: '仅清单主人或该待办的提出人可以删除', tone: 'warning' })
+          return null
+        }
+        if (error.code === 'membership_changed') {
+          showToast({ message: '你的清单成员状态已更新，已重新加载', tone: 'warning' })
+          await refreshInventory()
+          await refreshSnapshot(listId, { force: true }).catch(() => null)
+          return null
+        }
+        if (error.code === 'version_conflict') {
+          const serverTask = error.task ?? null
+          if (serverTask) {
+            applyLocalTaskIntoSnapshot(listId, serverTask, {
+              expectedEpoch: startEpoch,
+              expectedMembershipInstanceId: membershipInstanceId,
+              listRevision: error.listRevision,
+            })
+          }
+
+          const isDeletedOnServer = !serverTask || serverTask.deletedAt !== null
+          if (isDeletedOnServer) {
+            if (selectedTaskId.value === input.taskId)
+              selectedTaskId.value = null
+            if (input.value !== null) {
+              conflictState.value = {
+                listId,
+                taskId: input.taskId,
+                serverTask,
+                draftValue: input.value,
+                isDeletedOnServer: true,
+              }
+            }
+            showToast({ message: '该待办已被协作者删除', tone: 'warning' })
+            await refreshSnapshot(listId, { force: true }).catch(() => null)
+            return null
+          }
+
+          if (input.isQuickCompleteToggle && input.value && serverTask?.value && !input._retried) {
+            if (serverTask.value.status === input.value.status) {
+              await refreshSnapshot(listId, { force: true }).catch(() => null)
+              return serverTask
+            }
+            return mutateTask(listId, {
+              taskId: input.taskId,
+              expectedVersion: serverTask.version,
+              value: {
+                ...serverTask.value,
+                status: input.value.status,
+              },
+              isQuickCompleteToggle: true,
+              _retried: true,
+            })
+          }
+
+          if (input.value !== null) {
+            conflictState.value = {
+              listId,
+              taskId: input.taskId,
+              serverTask,
+              draftValue: input.value,
+              isDeletedOnServer: serverTask === null,
+            }
+          }
+          showToast({ message: '该待办已被协作者修改，请确认冲突处理方式', tone: 'warning' })
+          return null
+        }
+        showToast({ message: error.message || '保存共享待办失败', tone: 'warning' })
+        return null
+      }
+      throw error
+    }
+  }
+
+  async function previewInvite(token: string): Promise<SharedInvitePreview> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      throw new SharedApiError(401, 'unauthorized', '请先登录云乐坊账号')
+    return getClient().previewInvite(token, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+  }
+
+  async function joinInvite(token: string, displayName?: string): Promise<{ status: 'joined' | 'already_member', list: SharedListSummary }> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      throw new SharedApiError(401, 'unauthorized', '请先登录云乐坊账号')
+    const res = await getClient().joinInvite(token, displayName, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key === scope.key) {
+      bumpInventoryEpoch(res.list.id)
+      lists.value = [
+        res.list,
+        ...lists.value.filter(l => l.id !== res.list.id),
+      ]
+      await refreshSnapshot(res.list.id, { force: true }).catch(() => null)
+    }
+    return res
+  }
+
+  async function loadInvites(listId: string): Promise<SharedInviteMeta[]> {
+    const scope = ensureScopeMatches()
+    if (!scope || !checkOnline())
+      return invitesByListId.value.get(listId) ?? []
+    const invites = await getClient().listInvites(listId, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key === scope.key) {
+      const next = new Map(invitesByListId.value)
+      next.set(listId, invites)
+      invitesByListId.value = next
+    }
+    return invites
+  }
+
+  async function createInvite(listId: string, opts?: { expiresInHours?: number, maxUses?: number }): Promise<{ invite: SharedInviteMeta, token: string } | null> {
+    const scope = ensureScopeMatches()
+    if (!scope || !checkOnline())
+      return null
+    const res = await getClient().createInvite(listId, opts, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key === scope.key) {
+      const next = new Map(invitesByListId.value)
+      next.set(listId, [
+        res.invite,
+        ...(next.get(listId) ?? []),
+      ])
+      invitesByListId.value = next
+    }
+    return res
+  }
+
+  async function revokeInvite(listId: string, inviteId: string): Promise<void> {
+    const scope = ensureScopeMatches()
+    if (!scope || !checkOnline())
+      return
+    await getClient().revokeInvite(listId, inviteId, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key === scope.key) {
+      const next = new Map(invitesByListId.value)
+      next.set(listId, (next.get(listId) ?? []).filter(i => i.id !== inviteId))
+      invitesByListId.value = next
+    }
+  }
+
+  function dismissConflict() {
+    conflictState.value = null
+  }
+
+  return {
+    lists,
+    snapshotsByListId,
+    snapshotRevisionByListId,
+    invitesByListId,
+    selectedTaskId,
+    pendingSelectListId,
+    loadingInventory,
+    loadingListId,
+    conflictState,
+    searchQuery,
+    activeSharedListId,
+    activeListSummary,
+    activeSnapshot,
+    activeTasks,
+    completedTasks,
+    selectedTask,
+    activeMembersMap,
+    configureDeps,
+    currentSessionScope,
+    clearAll,
+    syncProfileIfNeeded,
+    refreshInventory,
+    refreshSnapshot,
+    selectSharedList,
+    createSharedList,
+    renameSharedList,
+    deleteSharedList,
+    leaveOrRemoveMember,
+    mutateTask,
+    previewInvite,
+    joinInvite,
+    loadInvites,
+    createInvite,
+    revokeInvite,
+    dismissConflict,
+  }
+})

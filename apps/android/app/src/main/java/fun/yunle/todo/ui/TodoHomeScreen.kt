@@ -115,14 +115,22 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import `fun`.yunle.todo.BuildConfig
+import `fun`.yunle.todo.GuestMigrationPrompt
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.auth.AuthSnapshot
+import `fun`.yunle.todo.data.shared.SharedListsRepository
+import `fun`.yunle.todo.data.shared.SharedListsUiState
+import `fun`.yunle.todo.ui.shared.CreateSharedListDialog
+import `fun`.yunle.todo.ui.shared.JoinSharedListDialog
+import `fun`.yunle.todo.ui.shared.SharedHelpDialog
+import `fun`.yunle.todo.ui.shared.SharedListPane
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.auth.TodoAuthManager
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.BackupImportOutcome
+import `fun`.yunle.todo.data.GuestMigrationOutcome
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
@@ -136,6 +144,8 @@ import `fun`.yunle.todo.widget.MyDayWidgetReceiver
 import `fun`.yunle.todo.widget.QuickAddWidgetReceiver
 import `fun`.yunle.todo.widget.TodoListWidgetReceiver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -154,6 +164,7 @@ sealed interface TodoFilter {
     data object Inbox : TodoFilter
     data object All : TodoFilter
     data class CustomList(val listId: String) : TodoFilter
+    data class SharedList(val listId: String) : TodoFilter
 }
 
 enum class TodoSortMode(val key: String, val label: String) {
@@ -174,17 +185,28 @@ enum class TodoSortMode(val key: String, val label: String) {
 fun TodoHomeScreen(
     repository: TodoRepository,
     authManager: TodoAuthManager,
+    sharedListsRepository: SharedListsRepository? = null,
+    pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>? = null,
     initialTaskId: String? = null,
     onConsumedInitialTask: () -> Unit = {},
     initialFilterKey: String? = null,
     onConsumedInitialFilter: () -> Unit = {},
+    initialSharedInviteInput: String? = null,
+    onConsumedInitialSharedInvite: () -> Unit = {},
     onStartLogin: (switchAccount: Boolean) -> Unit = {},
+    onConfirmGuestMigration: () -> GuestMigrationOutcome? = { null },
+    onDismissGuestMigration: () -> Unit = {},
     onSyncNow: () -> Unit = {},
     onSignOut: () -> Unit = {},
 ) {
     val snapshot by repository.snapshot.collectAsState()
     val syncState by repository.syncState.collectAsState()
     val authSnapshot by authManager.snapshot.collectAsState()
+    val guestMigrationPromptState = remember(pendingGuestMigrationPrompt) {
+        pendingGuestMigrationPrompt ?: MutableStateFlow(null)
+    }
+    val guestMigrationPrompt by guestMigrationPromptState.collectAsState()
+    val sharedState by (sharedListsRepository?.state?.collectAsState() ?: remember { mutableStateOf(SharedListsUiState()) })
     val entitlements by repository.entitlements.collectAsState()
     val isLoadingEntitlements by repository.isLoadingEntitlements.collectAsState()
     val haptic = LocalHapticFeedback.current
@@ -192,7 +214,7 @@ fun TodoHomeScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var filterKey by rememberSaveable { mutableStateOf("today") }
-    val activeFilter = remember(filterKey, snapshot.lists) {
+    val activeFilter = remember(filterKey, snapshot.lists, sharedState.lists) {
         when {
             filterKey == "today" -> TodoFilter.Today
             filterKey == "important" -> TodoFilter.Important
@@ -202,6 +224,10 @@ fun TodoHomeScreen(
             filterKey.startsWith("list:") -> {
                 val id = filterKey.removePrefix("list:")
                 if (snapshot.lists.any { it.id == id }) TodoFilter.CustomList(id) else TodoFilter.All
+            }
+            filterKey.startsWith("shared:") -> {
+                val id = filterKey.removePrefix("shared:")
+                TodoFilter.SharedList(id)
             }
             else -> TodoFilter.Today
         }
@@ -219,6 +245,34 @@ fun TodoHomeScreen(
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSyncSheet by rememberSaveable { mutableStateOf(false) }
     var showMyDaySuggestions by rememberSaveable { mutableStateOf(false) }
+    var showCreateSharedDialog by rememberSaveable { mutableStateOf(false) }
+    var showJoinSharedDialog by rememberSaveable { mutableStateOf(false) }
+    var showSharedHelpDialog by rememberSaveable { mutableStateOf(false) }
+    var joinSharedInitialInput by rememberSaveable { mutableStateOf("") }
+
+    LaunchedEffect(initialSharedInviteInput) {
+        val raw = initialSharedInviteInput ?: return@LaunchedEffect
+        joinSharedInitialInput = raw
+        showJoinSharedDialog = true
+        onConsumedInitialSharedInvite()
+    }
+
+    LaunchedEffect(sharedState.lists, sharedState.isLoadingInventory, authSnapshot.status, filterKey) {
+        if (filterKey.startsWith("shared:")) {
+            val activeSharedId = filterKey.removePrefix("shared:")
+            val missing = !sharedState.isLoadingInventory && sharedState.lists.none { it.id == activeSharedId }
+            if (authSnapshot.status != `fun`.yunle.todo.auth.AuthStatus.AUTHENTICATED || missing) {
+                filterKey = "today"
+                isShowingListsOverview = true
+            }
+        }
+    }
+
+    LaunchedEffect(sharedState.removedListNotice) {
+        val notice = sharedState.removedListNotice ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(notice)
+        sharedListsRepository?.clearRemovedListNotice()
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     var today by remember { mutableStateOf(LocalDate.now()) }
@@ -278,6 +332,7 @@ fun TodoHomeScreen(
                     TodoFilter.Inbox -> task.value.listId.isNullOrBlank()
                     TodoFilter.All -> true
                     is TodoFilter.CustomList -> task.value.listId == activeFilter.listId
+                    is TodoFilter.SharedList -> false
                 }
             }
         }
@@ -439,6 +494,14 @@ fun TodoHomeScreen(
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        sharedLists = sharedState.lists,
+                        isLoadingSharedLists = sharedState.isLoadingInventory,
+                        onOpenCreateSharedList = { showCreateSharedDialog = true },
+                        onOpenJoinSharedList = {
+                            joinSharedInitialInput = ""
+                            showJoinSharedDialog = true
+                        },
+                        onOpenSharedHelp = { showSharedHelpDialog = true },
                     )
                 }
                 VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -447,7 +510,18 @@ fun TodoHomeScreen(
                         .weight(1f)
                         .fillMaxHeight(),
                 ) {
-                    TaskListPane(
+                    if (activeFilter is TodoFilter.SharedList && sharedListsRepository != null) {
+                        SharedListPane(
+                            listId = activeFilter.listId,
+                            sharedState = sharedState,
+                            repository = sharedListsRepository,
+                            snackbarHostState = snackbarHostState,
+                            showBackArrow = false,
+                            onNavigateBack = ::navigateBackToOverview,
+                            onOpenSharedHelp = { showSharedHelpDialog = true },
+                        )
+                    } else {
+                        TaskListPane(
                         snackbarHostState = snackbarHostState,
                         activeFilter = activeFilter,
                         headerTitle = headerTitle,
@@ -498,6 +572,7 @@ fun TodoHomeScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
                     )
+                    }
                 }
             }
         } else {
@@ -543,6 +618,24 @@ fun TodoHomeScreen(
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        sharedLists = sharedState.lists,
+                        isLoadingSharedLists = sharedState.isLoadingInventory,
+                        onOpenCreateSharedList = { showCreateSharedDialog = true },
+                        onOpenJoinSharedList = {
+                            joinSharedInitialInput = ""
+                            showJoinSharedDialog = true
+                        },
+                        onOpenSharedHelp = { showSharedHelpDialog = true },
+                    )
+                } else if (activeFilter is TodoFilter.SharedList && sharedListsRepository != null) {
+                    SharedListPane(
+                        listId = activeFilter.listId,
+                        sharedState = sharedState,
+                        repository = sharedListsRepository,
+                        snackbarHostState = snackbarHostState,
+                        showBackArrow = true,
+                        onNavigateBack = ::navigateBackToOverview,
+                        onOpenSharedHelp = { showSharedHelpDialog = true },
                     )
                 } else {
                     TaskListPane(
@@ -718,10 +811,21 @@ fun TodoHomeScreen(
                 },
                 onSyncNow = onSyncNow,
                 onRefreshEntitlements = { force ->
+                    if (force) {
+                        scope.launch { authManager.refreshProfileIfNeeded(force = true) }
+                    }
                     scope.launch { repository.refreshEntitlements(force = force) }
                 },
                 onMigrateLocal = {
-                    repository.migrateLocalTasksToActiveAccount()
+                    val outcome = repository.migrateLocalGuestDataToActiveAccount()
+                    onDismissGuestMigration()
+                    if (outcome.totalMigrated > 0) {
+                        onSyncNow()
+                        val migratedSummary = formatGuestMigrationSummary(outcome.listsMigrated, outcome.tasksMigrated)
+                        scope.launch {
+                            snackbarHostState.showSnackbar("已合并 $migratedSummary 并开始同步")
+                        }
+                    }
                 },
                 onExportBackupJson = { expectedUid, expectedSessionId ->
                     repository.exportBackupJson(expectedUid, expectedSessionId)
@@ -735,7 +839,90 @@ fun TodoHomeScreen(
                 },
             )
         }
+
+        if (showCreateSharedDialog && sharedListsRepository != null) {
+            CreateSharedListDialog(
+                sharedState = sharedState,
+                repository = sharedListsRepository,
+                personalLists = snapshot.lists,
+                personalTasks = snapshot.tasks,
+                onDismiss = { showCreateSharedDialog = false },
+                onCreated = { createdListId ->
+                    showCreateSharedDialog = false
+                    selectFilter("shared:$createdListId")
+                },
+            )
+        }
+
+        if (showJoinSharedDialog && sharedListsRepository != null) {
+            JoinSharedListDialog(
+                repository = sharedListsRepository,
+                initialInput = joinSharedInitialInput,
+                onDismiss = { showJoinSharedDialog = false },
+                onJoined = { joinedListId ->
+                    showJoinSharedDialog = false
+                    selectFilter("shared:$joinedListId")
+                },
+            )
+        }
+
+        if (showSharedHelpDialog) {
+            SharedHelpDialog(
+                isAuthenticated = authSnapshot.status == `fun`.yunle.todo.auth.AuthStatus.AUTHENTICATED,
+                onDismiss = { showSharedHelpDialog = false },
+                onOpenSignIn = { showSyncSheet = true },
+                onOpenCreate = { showCreateSharedDialog = true },
+                onOpenJoin = {
+                    joinSharedInitialInput = ""
+                    showJoinSharedDialog = true
+                },
+            )
+        }
+
+        val activePrompt = guestMigrationPrompt
+        if (
+            activePrompt != null &&
+            authSnapshot.status == AuthStatus.AUTHENTICATED &&
+            authSnapshot.uid == activePrompt.uid &&
+            authSnapshot.sessionId == activePrompt.sessionId
+        ) {
+            val summary = formatGuestMigrationSummary(activePrompt.listsCount, activePrompt.tasksCount)
+            AlertDialog(
+                onDismissRequest = onDismissGuestMigration,
+                title = { Text("导入本机离线数据？") },
+                text = {
+                    Text("检测到本机离线模式中有 $summary（自动去重）。是否合并并同步到当前账号？选择暂不导入也会安全保留在本机，后续可随时在「设置」中导入。")
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            val outcome = onConfirmGuestMigration()
+                            if (outcome != null && outcome.totalMigrated > 0) {
+                                val migratedSummary = formatGuestMigrationSummary(outcome.listsMigrated, outcome.tasksMigrated)
+                                scope.launch {
+                                    snackbarHostState.showSnackbar("已合并 $migratedSummary 并开始同步")
+                                }
+                            }
+                        },
+                    ) {
+                        Text("合并并同步")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismissGuestMigration) {
+                        Text("暂不导入")
+                    }
+                },
+            )
+        }
     }
+}
+
+private fun formatGuestMigrationSummary(listsCount: Int, tasksCount: Int): String = when {
+    listsCount > 0 && tasksCount > 0 -> "${listsCount} 个清单和 ${tasksCount} 条待办"
+    tasksCount > 0 -> "${tasksCount} 条待办"
+    listsCount > 0 -> "${listsCount} 个清单"
+    else -> "离线数据"
 }
 
 @Composable
@@ -2247,7 +2434,7 @@ private fun SyncInfoSheet(
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                                     ) {
                                         Text(
-                                            text = if (isLoadingEntitlements) "刷新中…" else "刷新配额",
+                                            text = if (isLoadingEntitlements) "刷新中…" else "刷新状态",
                                             style = MaterialTheme.typography.labelSmall,
                                         )
                                     }
@@ -2373,7 +2560,7 @@ private fun SyncInfoSheet(
                             onClick = onMigrateLocal,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("导入本机离线待办 ($localGuestTaskCount 条)")
+                            Text("导入本机离线数据 ($localGuestTaskCount 项)")
                         }
                     }
 
@@ -2533,6 +2720,15 @@ private fun SyncInfoSheet(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (TodoConfig.WEB_ORIGIN.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
+                            }
+                        },
+                    ) {
+                        Text("访问网页版")
+                    }
                     TextButton(
                         onClick = {
                             runCatching {

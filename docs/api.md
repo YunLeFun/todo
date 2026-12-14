@@ -100,7 +100,16 @@ pnpm docs:openapi
 - **`POST /v1/integrations/{provider}/push`**（需 `todos:write`）：立即触发一次推送或仅生成本地预览（传 `{ dryRun: true }` 时不下发第三方接口，也支持传入未保存的 `config` / `secret` 进行表单试推）。上游 HTTP 异常通过 `200` 响应中的 `{ ok: false, upstreamStatus, message }` 返回，便于前端精准提示。
 - **变更联动**：当 `POST /v1/todos/mutations` 或 `POST /v1/todos/import/apply`（有新建记录）成功提交后，服务端会异步防抖/冷却触发已启用渠道推送；推送失败或尚未执行集成表迁移时仅静默降级，不影响核心待办同步主链路。
 
-### 4.5 错误码约定
+### 4.5 共享项目清单（独立分区与快照协议）
+
+- 与个人待办 `/v1/todos/*` 完全隔离，不影响现有个人游标、JSON 导出备份、微软 To Do 同步及旧版原生客户端。
+- **`GET /v1/shared-lists`** & **`POST /v1/shared-lists`** & **`PATCH/DELETE /v1/shared-lists/{listId}`**：管理当前用户参与的共享清单权威清单（含 `membershipInstanceId` 与 `listRevision`）。
+- **`GET /v1/shared-lists/{listId}/snapshot`**：支持 `If-None-Match` / `ETag` 与 `?knownRevision=` 协商；未变更返回 `304 Not Modified`，非成员或已解散清单统一返回 `403 not_a_member`。
+- **`POST /v1/shared-lists/{listId}/mutations`**：绑定 `membershipInstanceId`、单任务 `expectedVersion` 乐观锁与 `mutationId` 幂等键，并由服务端校验严格字段白名单及防误删权限（`editor` 仅可删除自己提出的待办）。
+- **`POST /v1/shared-lists/{listId}/invites`** / **`POST /v1/shared-invites/preview`** / **`POST /v1/shared-invites/join`**：邀请口令仅通过 URL Fragment（`/join#token=<token>`）与 `POST` JSON 请求体传递（不写入 URL Path 或 Query，避免经由 HTTP 请求头或网关/CDN 访问日志泄露），并在 `GET /v1/todos/events` 中通过无载荷的 `shared_lists_changed` SSE 帧尽力加速前景刷新。
+- **部署顺序**：升级包含共享清单的后端前须先执行数据库迁移（SQLite/D1 `0005_shared_lists.sql` 或 PostgreSQL `20261214000000_shared_lists.sql`）；未执行迁移时相关接口返回 `503 shared_storage_not_ready`，不影响个人待办主链路。
+
+### 4.6 错误码约定
 
 | HTTP 状态 | `error` 常见取值 | 客户端处理建议 |
 |---|---|---|
@@ -117,6 +126,6 @@ pnpm docs:openapi
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
-- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`，Node 本地 SQLite 启动时自动按序应用）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。

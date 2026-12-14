@@ -63,6 +63,8 @@ import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.TodoListGroupRef
+import `fun`.yunle.todo.data.shared.SharedListRole
+import `fun`.yunle.todo.data.shared.SharedListSummary
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.ui.theme.ImportantAmber
@@ -104,6 +106,11 @@ internal fun ListsOverviewPane(
     onToggleTaskComplete: (TodoTaskItem) -> Unit,
     onToggleTaskImportant: (TodoTaskItem) -> Unit,
     onClickTask: (String) -> Unit,
+    sharedLists: List<SharedListSummary> = emptyList(),
+    isLoadingSharedLists: Boolean = false,
+    onOpenCreateSharedList: () -> Unit = {},
+    onOpenJoinSharedList: () -> Unit = {},
+    onOpenSharedHelp: () -> Unit = {},
 ) {
     var isSearchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
@@ -499,6 +506,156 @@ internal fun ListsOverviewPane(
                                             onClick = { onSelectFilter("list:${list.id}") },
                                             onManage = { onManageList(list.id) },
                                         )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "shared_lists_header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "共享项目清单",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            TextButton(onClick = onOpenSharedHelp) {
+                                Text("使用说明", style = MaterialTheme.typography.labelMedium)
+                            }
+                            if (authSnapshot.status == AuthStatus.AUTHENTICATED) {
+                                Text(
+                                    text = if (isLoadingSharedLists) "同步中…" else "${sharedLists.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "shared_lists_card") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            1.dp,
+                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column {
+                            if (authSnapshot.status != AuthStatus.AUTHENTICATED) {
+                                Text(
+                                    text = "登录后可创建共享项目清单并发送邀请链接，让不会用 GitHub Issue 的伙伴也能一起协作待办。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(14.dp),
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    TextButton(onClick = onOpenSyncSheet) {
+                                        Text("登录以开启")
+                                    }
+                                    TextButton(onClick = onOpenSharedHelp) {
+                                        Text("查看指南")
+                                    }
+                                }
+                            } else {
+                                if (sharedLists.isEmpty()) {
+                                    Text(
+                                        text = if (isLoadingSharedLists) {
+                                            "正在加载共享清单…"
+                                        } else {
+                                            "创建清单并发链接给朋友或同事，打开即可共同记录、指派与勾选完成。"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(14.dp),
+                                    )
+                                } else {
+                                    sharedLists.forEachIndexed { idx, sList ->
+                                        if (idx > 0) {
+                                            HorizontalDivider(
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                                modifier = Modifier.padding(start = 46.dp),
+                                            )
+                                        }
+                                        val selected = isSidebarMode &&
+                                            activeFilter is TodoFilter.SharedList &&
+                                            activeFilter.listId == sList.id
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .background(
+                                                    if (selected) {
+                                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
+                                                    } else {
+                                                        Color.Transparent
+                                                    },
+                                                )
+                                                .clickable { onSelectFilter("shared:${sList.id}") }
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_cloud),
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(20.dp),
+                                            )
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = sList.title,
+                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                )
+                                                Text(
+                                                    text = "${sList.memberCount} 人 · ${if (sList.role == SharedListRole.OWNER) "拥有者" else "协作者"}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                            if (sList.activeTaskCount > 0) {
+                                                Text(
+                                                    text = "${sList.activeTaskCount}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    TextButton(onClick = onOpenCreateSharedList) {
+                                        Text("新建共享清单")
+                                    }
+                                    TextButton(onClick = onOpenJoinSharedList) {
+                                        Text("通过链接加入")
                                     }
                                 }
                             }

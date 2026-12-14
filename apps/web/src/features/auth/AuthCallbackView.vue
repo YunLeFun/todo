@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
-import { UpgradeAuthAbortedError, useAuth } from './use-auth'
+import { PhoneVerificationRequiredError, UpgradeAuthAbortedError, useAuth } from './use-auth'
 
 const router = useRouter()
 const { completeCallback, startLogin } = useAuth()
 
 const errorMessage = ref<string | null>(null)
 const isUpgradeAborted = ref(false)
+const phoneBindingUrl = ref<string | null>(null)
 const loading = ref(true)
 
 onMounted(async () => {
@@ -19,6 +20,9 @@ onMounted(async () => {
   }
   catch (error) {
     isUpgradeAborted.value = error instanceof UpgradeAuthAbortedError
+    phoneBindingUrl.value = error instanceof PhoneVerificationRequiredError
+      ? error.settingsUrl
+      : null
     errorMessage.value = error instanceof Error
       ? error.message
       : '登录回调处理失败'
@@ -52,12 +56,25 @@ onMounted(async () => {
         {{ errorMessage }}
       </p>
 
-      <div v-if="!loading" class="flex gap-2.5 items-center">
+      <div v-if="!loading" class="flex flex-wrap gap-2.5 items-center">
+        <a
+          v-if="phoneBindingUrl"
+          :href="phoneBindingUrl"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
+        >
+          <span class="i-lucide-smartphone size-4.5" />
+          前往绑定手机号
+        </a>
         <button
           v-if="!isUpgradeAborted"
           type="button"
-          class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
-          @click="startLogin"
+          class="text-sm font-medium px-4 py-2.5 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center justify-center"
+          :class="phoneBindingUrl
+            ? 'border border-border bg-surface text-fg hover:bg-bg-soft'
+            : 'flex-1 bg-brand text-fg-onAccent hover:bg-brand-hover'"
+          @click="startLogin()"
         >
           <span class="i-lucide-refresh-cw size-4.5" />
           重新授权

@@ -1372,4 +1372,51 @@ describe('useTodoStore', () => {
     expect(store.activeTasks[2].version).toBe(beforeVersions[2])
     expect(store.activeTasks[1].version).toBeGreaterThan(beforeVersions[0])
   })
+
+  it('tracks guestMigratableListCount and guestMigratableTaskCount accurately and resets after migration', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    let authStatus: 'guest' | 'authenticated' = 'guest'
+    let authUid: string | null = null
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage: createMemoryGroupStorage(),
+      syncEngine,
+      getAuthSnapshot: () => ({ status: authStatus, uid: authUid }),
+      isOnline: () => false,
+    })
+
+    await store.switchPartition(null)
+    await store.createList('离线清单')
+    const guestList = store.lists[0]!
+    await store.createTask({ title: '离线任务 1', listId: guestList.id })
+    await store.createTask({ title: '离线任务 2' })
+    expect(store.guestMigratableCount).toBe(0)
+    expect(store.guestMigratableListCount).toBe(0)
+    expect(store.guestMigratableTaskCount).toBe(0)
+
+    authStatus = 'authenticated'
+    authUid = 'uid-web-migrate-1'
+    await store.switchPartition('uid-web-migrate-1')
+    expect(store.guestMigratableListCount).toBe(1)
+    expect(store.guestMigratableTaskCount).toBe(2)
+    expect(store.guestMigratableCount).toBe(3)
+
+    const outcome = await store.migrateGuestDataToActiveAccount()
+    expect(outcome).toEqual({ listsMigrated: 1, tasksMigrated: 2 })
+    expect(store.guestMigratableListCount).toBe(0)
+    expect(store.guestMigratableTaskCount).toBe(0)
+    expect(store.guestMigratableCount).toBe(0)
+    expect(store.lists).toHaveLength(1)
+    expect(store.tasks).toHaveLength(2)
+  })
 })

@@ -11,6 +11,7 @@ import type {
 } from '../attachments/types.js'
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
+import type { SharedListStore } from '../shared/types.js'
 import type {
   AuthSessionRecord,
   AuthStore,
@@ -43,8 +44,10 @@ import type {
 } from './sql-common.js'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
+import { SharedStorageNotReadyError } from '../shared/types.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
+import { createNodeSqliteSharedStore } from './shared-sqlite-store.js'
 import {
   appendAttachmentToTaskValue,
   attachmentsReserveMatches,
@@ -75,7 +78,7 @@ function withSqliteGuard<T>(fn: () => T): T {
     return fn()
   }
   catch (error) {
-    if (error instanceof StoreUnavailableError || error instanceof StoreBadRequestError)
+    if (error instanceof StoreUnavailableError || error instanceof StoreBadRequestError || error instanceof SharedStorageNotReadyError)
       throw error
     if (isSqliteAvailabilityError(error))
       throw new StoreUnavailableError('SQLite 数据库暂不可用')
@@ -116,8 +119,9 @@ export function initNodeSqliteSchema(db: DatabaseSync, migrationSql: string): vo
 /**
  * Create a Node 24 `node:sqlite` implementation of TodoStore, AuthStore, and IntegrationStore using synchronous `BEGIN IMMEDIATE` transactions.
  */
-export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore {
+export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & SharedListStore {
   return {
+    ...createNodeSqliteSharedStore(db, runImmediate, withSqliteGuard),
     dialect: 'sqlite',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       return withSqliteGuard(() => {

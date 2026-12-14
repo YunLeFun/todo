@@ -19,6 +19,11 @@ export const router = createRouter({
       component: () => import('@/features/microsoft-import/MicrosoftImportCallbackView.vue'),
     },
     {
+      path: '/join',
+      name: 'shared-join',
+      component: () => import('@/features/shared/JoinSharedListView.vue'),
+    },
+    {
       path: '/:pathMatch(.*)*',
       redirect: '/',
     },

@@ -69,3 +69,24 @@
 - `TODO_FREE_MAX_TASKS`：普通用户待办总条数上限（含已完成，不含已删除），默认 `1000`（设为 `0` 可关闭数量限制；兼容旧变量 `TODO_FREE_MAX_ACTIVE_TASKS`）。
 - `TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS`：普通用户 Dot. 墨水屏手动推送冷却秒数，默认 `60`。
 - `TODO_MEMBERSHIP_URL`：会员升级说明页地址（官方 `external` 默认 `https://www.yunle.fun/pricing`，自建实例默认留空不下发）。
+
+### 3.6 共享项目清单实例级运维防滥用上限（全员与自建统一）
+
+共享项目清单（`/v1/shared-lists/*`）在试点期不区分会员商业拦截（不触发 `402`），而是统一适用部署级防滥用运维上限（超出返回 `409`）：
+
+- `TODO_SHARED_MAX_OWNED_LISTS`：单用户可创建的活跃共享清单上限，默认 `20`。
+- `TODO_SHARED_MAX_JOINED_LISTS`：单用户可参与的活跃共享清单上限（含自己创建），默认 `50`。
+- `TODO_SHARED_MAX_MEMBERS_PER_LIST`：单个共享清单活跃成员上限，默认 `20`。
+- `TODO_SHARED_MAX_TASKS_PER_LIST`：单个共享清单存活待办上限，默认 `300`。
+- `TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`：单个共享清单有效未撤销未过期邀请链接上限，默认 `5`。
+
+编辑、完成/重开、删除待办、退出清单与撤销邀请始终放行，不受上述上限影响。
+
+#### 存储保留与清理策略
+
+- **活跃清单幂等回执窗口**：`shared_mutations` 幂等回执保留最近 **7 天**（且单清单最多保留最近 `2,000` 条回执），在每次成功写入时在事务内自动裁剪。
+- **活跃清单历史墓碑与无效记录裁剪**：
+  - `shared_tasks` 已删除任务墓碑保留 **30 天**且单清单最多保留最近 `1,000` 条，避免 `deleted` 状态与冲突提示立即丢失，同时防止反复删改造成墓碑无限增长。
+  - `shared_list_invites` 已撤销、已过期或已用尽的无效邀请保留 **30 天**（单清单最多保留最近 `100` 条），以便协作者打开旧链接时获得明确原因提示。
+  - `shared_list_members` 已退出/被移除记录保留 **90 天**（单清单最多保留最近 `200` 条）。
+- **解散清单即时清理**：当清单发起人解散共享清单时，服务端在同一事务内保留轻量的已删除清单墓碑记录（维持 `403 not_a_member` 与 `409 list_id_conflict` 语义），并**立即物理删除**该清单关联的所有 `shared_tasks` 任务正文、`shared_mutations` 幂等回执与 `shared_list_invites` 邀请记录，避免已解散清单持续占用存储。

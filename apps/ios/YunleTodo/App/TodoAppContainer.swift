@@ -48,11 +48,38 @@ nonisolated struct NetworkPathSignature: Equatable, Sendable {
     }
 }
 
+nonisolated struct GuestMigrationPrompt: Equatable, Identifiable, Sendable {
+    let uid: String
+    let sessionId: String?
+    let listsCount: Int
+    let tasksCount: Int
+
+    var id: String { "\(uid)|\(sessionId ?? "")" }
+
+    var formattedSummary: String {
+        switch (listsCount > 0, tasksCount > 0) {
+        case (true, true):
+            return "\(listsCount) 个清单和 \(tasksCount) 条待办"
+        case (false, true):
+            return "\(tasksCount) 条待办"
+        case (true, false):
+            return "\(listsCount) 个清单"
+        case (false, false):
+            return "离线数据"
+        }
+    }
+
+    var alertMessage: String {
+        "检测到本机离线模式中有 \(formattedSummary)（自动去重）。是否合并并同步到当前账号？选择暂不导入也会安全保留在本机，后续可随时在「设置」中导入。"
+    }
+}
+
 @MainActor
 @Observable
 final class TodoAppContainer {
     private let backgroundSyncScheduler: BackgroundSyncScheduling
     private let enableBackgroundSync: Bool
+    private let isXCTest: Bool
     private let sharedHintStore: any YunleSharedAccountHintStorage
     private let onNetworkRouteChanged: @Sendable () async -> Void
 
@@ -62,6 +89,7 @@ final class TodoAppContainer {
     private(set) var syncEngine: TodoSyncEngine?
     let notificationScheduler = TodoNotificationScheduler()
     private(set) var repository: TodoRepository
+    private(set) var sharedListsStore: SharedListsStore
     private let webAuthPresenter = WebAuthSessionPresenter()
 
     private(set) var storageUnavailableError: String?
@@ -69,7 +97,9 @@ final class TodoAppContainer {
     private(set) var sharedHint: YunleSharedAccountHint?
     private(set) var entitlements: TodoEntitlementsSnapshot?
     private(set) var isLoadingEntitlements: Bool = false
+    private(set) var pendingGuestMigrationPrompt: GuestMigrationPrompt?
     var pendingDeepLinkTaskId: String?
+    var pendingSharedInviteInput: String?
     var isQuickAddPresented: Bool = false
     var isAccountSheetPresented: Bool = false
     var requestedFilterKey: String?
@@ -83,6 +113,8 @@ final class TodoAppContainer {
 
     init(
         authStorage: AuthSessionStorage? = nil,
+        oauthClient: OAuthClient = OAuthClient(),
+        apiClient overrideApiClient: (any TodoApiClientProtocol)? = nil,
         sharedHintStore: (any YunleSharedAccountHintStorage)? = nil,
         backgroundSyncScheduler: BackgroundSyncScheduling? = nil,
         onNetworkRouteChanged: (@Sendable () async -> Void)? = nil,
@@ -94,6 +126,7 @@ final class TodoAppContainer {
         self.sharedHintStore = resolvedSharedHintStore
         self.backgroundSyncScheduler = resolvedBackgroundScheduler
         self.enableBackgroundSync = (backgroundSyncScheduler != nil) || !isXCTest
+        self.isXCTest = isXCTest
         if let onNetworkRouteChanged {
             self.onNetworkRouteChanged = onNetworkRouteChanged
         } else if isXCTest {
@@ -103,16 +136,35 @@ final class TodoAppContainer {
                 await SharedHttpSession.resetConnections()
             }
         }
-        let authManager = TodoAuthManager(storage: resolvedAuthStorage)
+        let authManager = TodoAuthManager(storage: resolvedAuthStorage, oauthClient: oauthClient)
         self.authManager = authManager
         self.authSnapshot = authManager.snapshot
         self.sharedHint = resolvedSharedHintStore.readHint()
 
-        let initResult = Self.openDurableStore(authManager: authManager, isXCTest: isXCTest)
+        let initResult = Self.openDurableStore(
+            authManager: authManager,
+            overrideApiClient: overrideApiClient,
+            isXCTest: isXCTest
+        )
         self.localStore = initResult.store
         self.apiClient = initResult.apiClient
         self.syncEngine = initResult.engine
         self.storageUnavailableError = initResult.error
+        if isXCTest {
+            self.sharedListsStore = SharedListsStore(
+                apiClient: URLSessionSharedListApiClient(tokenProvider: { _, _, _ in nil })
+            )
+        } else {
+            self.sharedListsStore = SharedListsStore(
+                apiClient: URLSessionSharedListApiClient(tokenProvider: { [weak authManager] forceRefresh, expectedUid, expectedSessionId in
+                    try await authManager?.getAccessToken(
+                        forceRefresh: forceRefresh,
+                        expectedUid: expectedUid,
+                        expectedSessionId: expectedSessionId
+                    )
+                })
+            )
+        }
 
         let isolatedDefaults: UserDefaults? = isXCTest
             ? UserDefaults(suiteName: "fun.yunle.todo.xctest.\(UUID().uuidString)")
@@ -261,28 +313,32 @@ final class TodoAppContainer {
 
     private static func openDurableStore(
         authManager: TodoAuthManager,
+        overrideApiClient: (any TodoApiClientProtocol)? = nil,
         isXCTest: Bool = TodoConfig.isRunningUnderXCTest
     ) -> (store: SqliteTodoLocalStore?, engine: TodoSyncEngine?, apiClient: URLSessionTodoApiClient?, error: String?) {
         do {
             let store: SqliteTodoLocalStore
-            let apiClient: URLSessionTodoApiClient
+            let defaultApiClient: URLSessionTodoApiClient?
             if isXCTest {
                 let tempURL = FileManager.default.temporaryDirectory
                     .appendingPathComponent("yunle-todo-xctest-host-\(UUID().uuidString).sqlite")
                 store = try SqliteTodoLocalStore(databaseURL: tempURL)
-                apiClient = URLSessionTodoApiClient(tokenProvider: { _, _, _ in nil })
+                defaultApiClient = overrideApiClient as? URLSessionTodoApiClient
+                    ?? (overrideApiClient == nil ? URLSessionTodoApiClient(tokenProvider: { _, _, _ in nil }) : nil)
             } else {
                 store = try SqliteTodoLocalStore.openShared(requireAppGroup: true)
-                apiClient = URLSessionTodoApiClient(tokenProvider: { [weak authManager] forceRefresh, expectedUid, expectedSessionId in
-                    try await authManager?.getAccessToken(
-                        forceRefresh: forceRefresh,
-                        expectedUid: expectedUid,
-                        expectedSessionId: expectedSessionId
-                    )
-                })
+                defaultApiClient = overrideApiClient as? URLSessionTodoApiClient
+                    ?? (overrideApiClient == nil ? URLSessionTodoApiClient(tokenProvider: { [weak authManager] forceRefresh, expectedUid, expectedSessionId in
+                        try await authManager?.getAccessToken(
+                            forceRefresh: forceRefresh,
+                            expectedUid: expectedUid,
+                            expectedSessionId: expectedSessionId
+                        )
+                    }) : nil)
             }
-            let engine = TodoSyncEngine(localStore: store, apiClient: apiClient)
-            return (store, engine, apiClient, nil)
+            let syncApiClient: any TodoApiClientProtocol = overrideApiClient ?? defaultApiClient!
+            let engine = TodoSyncEngine(localStore: store, apiClient: syncApiClient)
+            return (store, engine, defaultApiClient, nil)
         } catch {
             let msg = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             return (nil, nil, nil, msg)
@@ -297,7 +353,9 @@ final class TodoAppContainer {
             // Token refresh re-emits `.authenticated` for the same `(uid, sessionId)`; do not cancel in-flight sync.
             return
         }
+        let previousStatus = lastAppliedAuthKey?.status
         lastAppliedAuthKey = nextKey
+        pendingGuestMigrationPrompt = nil
         notificationScheduler.invalidatePendingPasses()
         entitlements = nil
 
@@ -305,21 +363,44 @@ final class TodoAppContainer {
         case .authenticated:
             if let uid = snapshot.uid, !uid.isEmpty {
                 repository.setActiveSession(uid: uid, sessionId: snapshot.sessionId)
-                scheduleSync(debounced: false)
-                scheduleBackgroundSync()
-                Task { [weak authManager] in
-                    await authManager?.refreshProfileIfNeeded()
+                if previousStatus == .guest {
+                    let listsCount = repository.localGuestListCount()
+                    let tasksCount = repository.localGuestTaskCount()
+                    if listsCount + tasksCount > 0 {
+                        pendingGuestMigrationPrompt = GuestMigrationPrompt(
+                            uid: uid,
+                            sessionId: snapshot.sessionId,
+                            listsCount: listsCount,
+                            tasksCount: tasksCount
+                        )
+                    }
                 }
+                sharedListsStore.setSession(uid: uid, sessionId: snapshot.sessionId, displayName: snapshot.displayName)
+                if !isXCTest {
+                    Task { [weak self] in
+                        guard let self else { return }
+                        await self.sharedListsStore.syncDisplayNameIfNeeded(snapshot.displayName)
+                        _ = await self.sharedListsStore.refreshInventory()
+                    }
+                    scheduleSync(debounced: false)
+                    Task { [weak authManager] in
+                        await authManager?.refreshProfileIfNeeded()
+                    }
+                }
+                scheduleBackgroundSync()
             } else {
                 repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+                sharedListsStore.reset()
             }
         case .reauthRequired:
+            sharedListsStore.reset()
             if let uid = snapshot.uid, !uid.isEmpty {
                 repository.setActiveSession(uid: uid, sessionId: snapshot.sessionId)
             } else {
                 repository.setUnresolvedSession()
             }
         case .guest:
+            sharedListsStore.reset()
             repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
         }
         reconcileLocalReminders()
@@ -332,8 +413,11 @@ final class TodoAppContainer {
         guard storageUnavailableError == nil else { return }
         repository.refreshSnapshot(notifyWidgets: true)
         reconcileLocalReminders()
-        if authSnapshot.status == .authenticated {
+        if !isXCTest && authSnapshot.status == .authenticated {
             scheduleSync(debounced: false)
+            Task { [weak self] in
+                await self?.sharedListsStore.refreshInventory()
+            }
             Task { [weak authManager] in
                 await authManager?.refreshProfileIfNeeded()
             }
@@ -383,7 +467,7 @@ final class TodoAppContainer {
     }
 
     func scheduleSync(debounced: Bool) {
-        guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
+        guard !isXCTest, storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
         syncTask?.cancel()
         syncTask = Task { @MainActor [weak self] in
             if debounced {
@@ -398,13 +482,13 @@ final class TodoAppContainer {
     func syncNow() async {
         guard storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
         syncTask?.cancel()
-        let shouldForceProfile = (authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-            && authSnapshot.profileScopeGranted != false
+        let shouldForceProfile = authSnapshot.profileScopeGranted != false
         Task { [authManager] in
             await authManager.refreshProfileIfNeeded(force: shouldForceProfile)
         }
         _ = await repository.syncNow()
         await refreshEntitlements(force: true)
+        _ = await sharedListsStore.refreshInventory()
     }
 
     func refreshEntitlements(force: Bool = false) async {
@@ -506,6 +590,7 @@ final class TodoAppContainer {
 
     func signOut() {
         let currentUID = authSnapshot.uid
+        pendingGuestMigrationPrompt = nil
         guard authManager.signOut() else { return }
         if let existing = sharedHintStore.readHint(), currentUID == nil || existing.uid == currentUID {
             sharedHintStore.writeHint(nil)
@@ -517,6 +602,39 @@ final class TodoAppContainer {
             backgroundSyncScheduler.cancel(identifier: TodoConfig.backgroundSyncTaskIdentifier)
         }
         repository.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+        sharedListsStore.reset()
+    }
+
+    func dismissPendingGuestMigrationPrompt() {
+        pendingGuestMigrationPrompt = nil
+    }
+
+    @discardableResult
+    func confirmPendingGuestMigration() -> GuestMigrationOutcome? {
+        guard let prompt = pendingGuestMigrationPrompt else { return nil }
+        pendingGuestMigrationPrompt = nil
+        guard authSnapshot.status == .authenticated,
+              authSnapshot.uid == prompt.uid,
+              authSnapshot.sessionId == prompt.sessionId,
+              repository.activeUid == prompt.uid
+        else {
+            return nil
+        }
+        let outcome = repository.migrateLocalGuestDataToActiveAccount()
+        if outcome.listsMigrated + outcome.tasksMigrated > 0 {
+            scheduleSync(debounced: false)
+        }
+        return outcome
+    }
+
+    @discardableResult
+    func migrateLocalGuestData() -> GuestMigrationOutcome {
+        pendingGuestMigrationPrompt = nil
+        let outcome = repository.migrateLocalGuestDataToActiveAccount()
+        if outcome.listsMigrated + outcome.tasksMigrated > 0 {
+            scheduleSync(debounced: false)
+        }
+        return outcome
     }
 
     func makeAccountClient() -> YunleAccountClient {
@@ -552,6 +670,13 @@ final class TodoAppContainer {
     }
 
     func handleIncomingURL(_ url: URL) {
+        if let token = SharedInviteTokenParser.extractToken(fromURL: url),
+           (url.scheme?.caseInsensitiveCompare("https") == .orderedSame || url.scheme?.caseInsensitiveCompare("http") == .orderedSame)
+        {
+            pendingSharedInviteInput = token
+            return
+        }
+
         guard let scheme = url.scheme,
               scheme.caseInsensitiveCompare(TodoConfig.callbackScheme) == .orderedSame
         else {
@@ -580,6 +705,12 @@ final class TodoAppContainer {
         case "filter":
             if let key = query?["key"]?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
                 requestedFilterKey = key
+            }
+        case "join":
+            if let token = SharedInviteTokenParser.extractToken(fromURL: url, allowedWebOrigin: nil) {
+                pendingSharedInviteInput = token
+            } else {
+                pendingSharedInviteInput = ""
             }
         case "sync":
             isAccountSheetPresented = true

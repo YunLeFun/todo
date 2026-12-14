@@ -2,9 +2,12 @@
 import type { SmartViewKey, TodoTaskItem } from './store'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRouter } from 'vue-router'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
-import { sharedTokenManager, useAuth } from '@/features/auth'
+import { clearPendingGuestMigrationPrompt, consumePendingGuestMigrationPrompt, markPendingGuestMigrationPrompt, sharedTokenManager, useAuth } from '@/features/auth'
 import { consumeMsFlashToast, useMicrosoftSync } from '@/features/microsoft-import'
+import { savePendingInvite } from '@/features/shared/pending-invite'
+import { useSharedListsStore } from '@/features/shared/store'
 import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermission } from '@/features/sync'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
@@ -18,6 +21,12 @@ const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue
 const ClientDownloadsDialog = defineAsyncComponent(() => import('./ClientDownloadsDialog.vue'))
 const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
 const IntegrationsDialog = defineAsyncComponent(() => import('@/features/integrations/IntegrationsDialog.vue'))
+const SharedListPane = defineAsyncComponent(() => import('@/features/shared/SharedListPane.vue'))
+const SharedTaskDetailDrawer = defineAsyncComponent(() => import('@/features/shared/SharedTaskDetailDrawer.vue'))
+const CreateSharedListDialog = defineAsyncComponent(() => import('@/features/shared/CreateSharedListDialog.vue'))
+const ShareManageDialog = defineAsyncComponent(() => import('@/features/shared/ShareManageDialog.vue'))
+const GuestMigrationDialog = defineAsyncComponent(() => import('./GuestMigrationDialog.vue'))
+const SharedHelpDialog = defineAsyncComponent(() => import('@/features/shared/SharedHelpDialog.vue'))
 
 const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
   'today',
@@ -28,8 +37,10 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
   'completed',
 ]
 
+const router = useRouter()
 const store = useTodoStore()
-const { uid, sessionId, isAuthenticated, needsReauth, refreshProfile, trySilentLogin } = useAuth()
+const sharedStore = useSharedListsStore()
+const { status: authStatus, uid, sessionId, displayName, isAuthenticated, needsReauth, refreshProfile, trySilentLogin } = useAuth()
 const msSync = useMicrosoftSync()
 const { showToast, dismissToast } = useToast()
 
@@ -95,12 +106,64 @@ const shortcutsOpen = ref(false)
 const downloadsOpen = ref(false)
 const microsoftImportOpen = ref(false)
 const integrationsOpen = ref(false)
+const createSharedListOpen = ref(false)
+const shareManageOpen = ref(false)
+const guestMigrationPrompt = ref<{
+  uid: string
+  sessionId: string | null
+  listCount: number
+  taskCount: number
+} | null>(null)
+const guestMigrationOpen = computed({
+  get: () => guestMigrationPrompt.value !== null,
+  set: (next: boolean) => {
+    if (!next)
+      guestMigrationPrompt.value = null
+  },
+})
+
+function maybeOpenGuestMigrationPrompt() {
+  if (!isAuthenticated.value || !uid.value || !store.initialized || store.activeUid !== uid.value)
+    return
+  if (!consumePendingGuestMigrationPrompt(uid.value, sessionId.value))
+    return
+  if (store.guestMigratableCount <= 0)
+    return
+  guestMigrationPrompt.value = {
+    uid: uid.value,
+    sessionId: sessionId.value,
+    listCount: store.guestMigratableListCount,
+    taskCount: store.guestMigratableTaskCount,
+  }
+}
+
+async function handleConfirmGuestMigration() {
+  const target = guestMigrationPrompt.value
+  guestMigrationPrompt.value = null
+  if (!target || !isAuthenticated.value || uid.value !== target.uid || sessionId.value !== target.sessionId)
+    return
+  const outcome = await store.migrateGuestDataToActiveAccount()
+  if (outcome.listsMigrated === 0 && outcome.tasksMigrated === 0) {
+    showToast({ message: '本机离线数据已全部迁移过' })
+    return
+  }
+  const parts: string[] = []
+  if (outcome.listsMigrated > 0)
+    parts.push(`${outcome.listsMigrated} 个清单`)
+  if (outcome.tasksMigrated > 0)
+    parts.push(`${outcome.tasksMigrated} 条待办`)
+  showToast({
+    message: `已合并 ${parts.join('与')}并开始同步`,
+    tone: 'success',
+  })
+}
+const sharedHelpOpen = ref(false)
 const shortcutsEnabled = useStorage('ylf-todo-shortcuts-enabled', true)
 const keyboardTaskId = ref<string | null>(null)
 const listPaneRef = ref<InstanceType<typeof TaskListPane> | null>(null)
 
 // Start loading the local IndexedDB partition immediately instead of waiting for mount.
-void store.switchPartition(uid.value)
+const initialPartitionPromise = store.switchPartition(uid.value)
 
 const realtimeClient = createTodoRealtimeClient({
   apiOrigin: todoConfig.apiOrigin,
@@ -120,6 +183,13 @@ const realtimeClient = createTodoRealtimeClient({
   onTodosChanged: () => {
     if (isAuthenticated.value && store.activeUid !== GUEST_PARTITION)
       void store.syncNow()
+  },
+  onSharedListsChanged: () => {
+    if (isAuthenticated.value && store.activeUid !== GUEST_PARTITION) {
+      void sharedStore.refreshInventory()
+      if (sharedStore.activeSharedListId)
+        void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+    }
   },
 })
 
@@ -144,6 +214,11 @@ function flushMicrosoftFlashToast(targetUid: string) {
       tone: flash.tone,
     })
   }
+}
+
+function handleJoinTokenFromHelp(token: string) {
+  savePendingInvite(todoConfig, token)
+  void router.push('/join')
 }
 
 function handleServerMicrosoftCallbackQuery() {
@@ -199,15 +274,27 @@ function handleServerMicrosoftCallbackQuery() {
   }
 }
 
-onMounted(() => {
+onMounted(async () => {
   stopExternalGroupSync = store.subscribeExternalGroupChanges()
   reminderScheduler.reconcile(store.tasks)
   flushMicrosoftFlashToast(store.activeUid)
   handleServerMicrosoftCallbackQuery()
   syncRealtimeState()
+  await initialPartitionPromise
   if (isAuthenticated.value) {
+    maybeOpenGuestMigrationPrompt()
     void refreshProfile()
     void msSync.refreshServerStatus()
+    void sharedStore.syncProfileIfNeeded(displayName.value)
+    await sharedStore.refreshInventory()
+    if (sharedStore.pendingSelectListId) {
+      const targetId = sharedStore.pendingSelectListId
+      sharedStore.pendingSelectListId = null
+      await sharedStore.selectSharedList(targetId)
+    }
+    else if (sharedStore.activeSharedListId) {
+      void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+    }
   }
   else if (!needsReauth.value) {
     void trySilentLogin()
@@ -224,12 +311,33 @@ watch(() => store.tasks, (nextTasks) => {
   reminderScheduler.reconcile(nextTasks)
 })
 
+watch(authStatus, (next, prev) => {
+  if (prev === 'guest' && next === 'authenticated' && uid.value) {
+    markPendingGuestMigrationPrompt(uid.value, sessionId.value)
+    maybeOpenGuestMigrationPrompt()
+  }
+  else if (next !== 'authenticated') {
+    guestMigrationPrompt.value = null
+    clearPendingGuestMigrationPrompt()
+  }
+})
+
+watch(() => store.guestMigratableCount, (count) => {
+  if (count <= 0)
+    guestMigrationPrompt.value = null
+})
+
 watch(isAuthenticated, (authed) => {
   if (authed) {
     void refreshProfile()
     void msSync.refreshServerStatus({ force: true })
+    void sharedStore.syncProfileIfNeeded(displayName.value)
+    void sharedStore.refreshInventory()
   }
   else {
+    sharedStore.clearAll({ clearPendingSelect: true })
+    if (store.activeNav.type === 'shared')
+      store.activeNav = { type: 'smart', key: 'today' }
     void msSync.refreshServerStatus()
   }
   syncRealtimeState()
@@ -237,13 +345,25 @@ watch(isAuthenticated, (authed) => {
 
 watch(uid, async (nextUid, prevUid) => {
   if (nextUid !== prevUid) {
+    guestMigrationPrompt.value = null
     lastSelectedTask.value = null
     dismissToast()
     realtimeClient.stop()
+    sharedStore.clearAll({ clearPendingSelect: true })
     await store.switchPartition(nextUid)
     flushMicrosoftFlashToast(store.activeUid)
     syncRealtimeState()
+    if (isAuthenticated.value) {
+      maybeOpenGuestMigrationPrompt()
+      void sharedStore.syncProfileIfNeeded(displayName.value)
+      void sharedStore.refreshInventory()
+    }
   }
+})
+
+watch(displayName, (nextName) => {
+  if (isAuthenticated.value && nextName)
+    void sharedStore.syncProfileIfNeeded(nextName)
 })
 
 const navigableTasks = computed(() => {
@@ -270,6 +390,11 @@ useEventListener(window, 'online', () => {
   syncRealtimeState()
   void store.syncNow()
   void refreshProfile()
+  if (isAuthenticated.value) {
+    void sharedStore.refreshInventory()
+    if (sharedStore.activeSharedListId)
+      void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+  }
 })
 
 useEventListener(window, 'offline', () => {
@@ -280,12 +405,29 @@ useIntervalFn(() => {
   store.refreshTodayKey()
 }, 60_000)
 
+useIntervalFn(() => {
+  if (!isAuthenticated.value || document.visibilityState !== 'visible' || navigator.onLine === false)
+    return
+  void sharedStore.refreshInventory()
+}, 30_000)
+
+useIntervalFn(() => {
+  if (!isAuthenticated.value || !sharedStore.activeSharedListId || document.visibilityState !== 'visible' || navigator.onLine === false)
+    return
+  void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+}, 10_000)
+
 useEventListener(document, 'visibilitychange', () => {
   syncRealtimeState()
   if (document.visibilityState === 'visible') {
     store.refreshTodayKey()
     void store.syncNow()
     void refreshProfile()
+    if (isAuthenticated.value) {
+      void sharedStore.refreshInventory()
+      if (sharedStore.activeSharedListId)
+        void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+    }
   }
 })
 
@@ -342,6 +484,10 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       mobileSidebarOpen.value = false
       return
     }
+    if (sharedStore.selectedTaskId) {
+      sharedStore.selectedTaskId = null
+      return
+    }
     if (store.selectedTaskId) {
       store.selectedTaskId = null
       return
@@ -351,6 +497,9 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
   }
 
   if (isTyping || mobileSidebarOpen.value || event.metaKey || event.ctrlKey || event.altKey)
+    return
+
+  if (store.activeNav.type === 'shared')
     return
 
   if (event.key === '?' && shortcutsEnabled.value && (!hasPopup || shortcutsOpen.value)) {
@@ -445,6 +594,8 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         @open-microsoft-import="microsoftImportOpen = true"
         @open-integrations="integrationsOpen = true"
         @open-downloads="downloadsOpen = true"
+        @open-create-shared-list="createSharedListOpen = true"
+        @open-shared-help="sharedHelpOpen = true"
       />
     </div>
 
@@ -467,11 +618,21 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
           @open-microsoft-import="mobileSidebarOpen = false; microsoftImportOpen = true"
           @open-integrations="mobileSidebarOpen = false; integrationsOpen = true"
           @open-downloads="mobileSidebarOpen = false; downloadsOpen = true"
+          @open-create-shared-list="mobileSidebarOpen = false; createSharedListOpen = true"
+          @open-shared-help="mobileSidebarOpen = false; sharedHelpOpen = true"
         />
       </div>
     </Transition>
 
+    <SharedListPane
+      v-if="store.activeNav.type === 'shared'"
+      :key="sharedStore.activeSharedListId ?? 'shared-none'"
+      @open-sidebar="mobileSidebarOpen = true"
+      @open-share-manage="shareManageOpen = true"
+      @open-shared-help="sharedHelpOpen = true"
+    />
     <TaskListPane
+      v-else
       ref="listPaneRef"
       :keyboard-task-id="keyboardTaskId"
       @open-sidebar="mobileSidebarOpen = true"
@@ -482,7 +643,15 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
 
     <Transition name="drawer-slide" @after-leave="onDrawerAfterLeave">
       <div
-        v-if="store.selectedTask"
+        v-if="store.activeNav.type === 'shared' && sharedStore.selectedTask"
+        key="shared-drawer"
+        class="bg-[var(--todo-inspector-bg)] inset-0 fixed overflow-hidden z-ylf-modal lg:shrink-0 lg:h-full lg:w-372px lg:static lg:z-auto"
+      >
+        <SharedTaskDetailDrawer />
+      </div>
+      <div
+        v-else-if="store.activeNav.type !== 'shared' && store.selectedTask"
+        key="personal-drawer"
         class="bg-[var(--todo-inspector-bg)] inset-0 fixed overflow-hidden z-ylf-modal lg:shrink-0 lg:h-full lg:w-372px lg:static lg:z-auto"
       >
         <TaskDetailDrawer
@@ -493,6 +662,24 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     </Transition>
 
     <TodoToast />
+
+    <CreateSharedListDialog
+      v-if="createSharedListOpen"
+      v-model:open="createSharedListOpen"
+    />
+
+    <ShareManageDialog
+      v-if="shareManageOpen"
+      v-model:open="shareManageOpen"
+      :list-id="sharedStore.activeSharedListId"
+    />
+
+    <SharedHelpDialog
+      v-if="sharedHelpOpen"
+      v-model:open="sharedHelpOpen"
+      @open-create="createSharedListOpen = true"
+      @open-join="handleJoinTokenFromHelp"
+    />
 
     <ShortcutsDialog
       v-if="shortcutsOpen"
@@ -513,6 +700,14 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <ClientDownloadsDialog
       v-if="downloadsOpen"
       v-model:open="downloadsOpen"
+    />
+
+    <GuestMigrationDialog
+      v-if="guestMigrationPrompt"
+      v-model:open="guestMigrationOpen"
+      :list-count="guestMigrationPrompt.listCount"
+      :task-count="guestMigrationPrompt.taskCount"
+      @confirm="handleConfirmGuestMigration"
     />
   </div>
 </template>

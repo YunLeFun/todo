@@ -775,6 +775,101 @@ class TodoAuthManagerTest {
         assertNotNull(storage.readSession())
     }
 
+    @Test
+    fun sessionCoordinatorPromptsOnlyOnGuestLoginAndClearsOnConfirmOrSignOut() = runTest {
+        val now = 1_000_000L
+        val storage = InMemoryAuthSessionStorage { now }
+        var currentSubject = "uid-android-1"
+        val oauthClient = OAuthClient(
+            connectionFactory = { url ->
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"access_token":"acc-1","refresh_token":"ref-1","token_type":"Bearer","expires_in":300}""")
+                    }
+                    url.path.endsWith("/v1/todos/sync") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"records":[],"cursor":"0","hasMore":false}""", mapOf("Yunle-Todo-Subject" to currentSubject))
+                    }
+                    url.path.endsWith("/oauth2/userinfo") -> FakeHttpConnection(url) {
+                        FakeResponse(200, """{"sub":"$currentSubject","name":"测试用户"}""")
+                    }
+                    else -> error("Unexpected URL: $url")
+                }
+            },
+        )
+        val authManager = TodoAuthManager(storage = storage, oauthClient = oauthClient, nowMs = { now })
+        val store = SqliteTodoLocalStore(RuntimeEnvironment.getApplication())
+        val noopApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
+                SyncPageResponse(emptyList(), cursor, false)
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
+                error("unused")
+        }
+        val repo = TodoRepository(store, TodoSyncEngine(store, noopApi))
+        val coordinator = `fun`.yunle.todo.TodoSessionCoordinator(authManager, repo)
+
+        val guestList = repo.createList("离线清单")!!
+        repo.createTask(title = "离线待办", listId = guestList.id)!!
+        assertNull(coordinator.pendingGuestMigrationPrompt.value)
+
+        // 1. GUEST -> AUTHENTICATED emits prompt with exact counts
+        val state1 = Uri.parse(authManager.beginAuthUrl()).getQueryParameter("state")!!
+        assertTrue(coordinator.handleAuthCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c1&state=$state1")))
+        val prompt = coordinator.pendingGuestMigrationPrompt.value
+        assertNotNull(prompt)
+        assertEquals("uid-android-1", prompt!!.uid)
+        assertEquals(authManager.snapshot.value.sessionId, prompt.sessionId)
+        assertEquals(1, prompt.listsCount)
+        assertEquals(1, prompt.tasksCount)
+
+        // 2. Confirming migrates both records and clears prompt
+        val outcome = coordinator.confirmGuestMigrationPrompt()
+        assertNotNull(outcome)
+        assertEquals(1, outcome!!.listsMigrated)
+        assertEquals(1, outcome.tasksMigrated)
+        assertNull(coordinator.pendingGuestMigrationPrompt.value)
+        assertEquals(0, repo.localGuestMigratableCount())
+
+        // 3. Re-login after signOut with no new unmigrated guest data does not emit prompt
+        coordinator.signOut()
+        val state2 = Uri.parse(authManager.beginAuthUrl()).getQueryParameter("state")!!
+        assertTrue(coordinator.handleAuthCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c2&state=$state2")))
+        assertNull(coordinator.pendingGuestMigrationPrompt.value)
+
+        // 4. Add another guest item, sign out -> login -> signOut clears prompt without migrating
+        coordinator.signOut()
+        repo.createTask(title = "暂不迁移任务")!!
+        val state3 = Uri.parse(authManager.beginAuthUrl()).getQueryParameter("state")!!
+        assertTrue(coordinator.handleAuthCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c3&state=$state3")))
+        assertNotNull(coordinator.pendingGuestMigrationPrompt.value)
+        coordinator.signOut()
+        assertNull(coordinator.pendingGuestMigrationPrompt.value)
+
+        // 5. Account switch (AUTHENTICATED -> AUTHENTICATED) and Reauth (REAUTH_REQUIRED -> AUTHENTICATED) do not prompt
+        val state4 = Uri.parse(authManager.beginAuthUrl()).getQueryParameter("state")!!
+        assertTrue(coordinator.handleAuthCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c4&state=$state4")))
+        assertNotNull(coordinator.pendingGuestMigrationPrompt.value)
+        coordinator.dismissGuestMigrationPrompt()
+        assertNull(coordinator.pendingGuestMigrationPrompt.value)
+
+        currentSubject = "uid-android-2"
+        val switchState = Uri.parse(authManager.beginAuthUrl(switchAccount = true)).getQueryParameter("state")!!
+        assertTrue(coordinator.handleAuthCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c5&state=$switchState")))
+        assertEquals("uid-android-2", repo.snapshot.value.activeUid)
+        assertNull(coordinator.pendingGuestMigrationPrompt.value)
+        assertTrue(repo.localGuestMigratableCount() > 0)
+
+        authManager.markReauthRequired(
+            errorMessage = "过期",
+            expectedUid = authManager.snapshot.value.uid,
+            expectedSessionId = authManager.snapshot.value.sessionId,
+        )
+        assertEquals(AuthStatus.REAUTH_REQUIRED, authManager.snapshot.value.status)
+        val reauthState = Uri.parse(authManager.beginAuthUrl()).getQueryParameter("state")!!
+        assertTrue(coordinator.handleAuthCallback(Uri.parse("fun.yunle.todo:/oauth/callback?code=c6&state=$reauthState")))
+        assertEquals(AuthStatus.AUTHENTICATED, authManager.snapshot.value.status)
+        assertNull(coordinator.pendingGuestMigrationPrompt.value)
+    }
+
     private class InMemoryAuthSessionStorage(
         private val nowMs: () -> Long,
     ) : AuthSessionStorage {

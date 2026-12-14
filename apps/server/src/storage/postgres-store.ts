@@ -11,6 +11,7 @@ import type {
 } from '../attachments/types.js'
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
+import type { SharedListStore } from '../shared/types.js'
 import type {
   MicrosoftIntegrationStore,
   StoredMicrosoftConnection,
@@ -31,6 +32,7 @@ import { Pool } from 'pg'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import { createPostgresSharedStore } from './shared-postgres-store.js'
 import {
   appendAttachmentToTaskValue,
   attachmentsReserveMatches,
@@ -190,7 +192,7 @@ const ISSUER_BINDING_RECORD_ID = '00000000-0000-0000-0000-000000000001'
  */
 export function createPostgresTodoStore(
   options: CreatePostgresTodoStoreOptions,
-): TodoStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & { close: () => Promise<void> } {
+): TodoStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & SharedListStore & { close: () => Promise<void> } {
   const pool: PgPoolLike | undefined = options.pool ?? (
     options.connectionString
       ? new Pool(buildPgPoolConfig(options.connectionString, options.sslCa))
@@ -199,6 +201,7 @@ export function createPostgresTodoStore(
 
   // Idle connections can close during database failovers; the pool replaces them on demand.
   pool?.on?.('error', () => undefined)
+  const sharedStore = createPostgresSharedStore(() => pool)
 
   async function runForUser<T extends keyof TodoOperations>(
     uid: string,
@@ -250,6 +253,7 @@ export function createPostgresTodoStore(
   }
 
   return {
+    ...sharedStore,
     dialect: 'postgres',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       const result = await runForUser(uid, 'todo_sync_pull', [

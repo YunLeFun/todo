@@ -4,10 +4,10 @@
 
 ## 仓库结构
 
-- `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持我的一天与智能推荐、重复任务、标签页内提醒通知、微软 To Do 一键导入、Dot. 墨水屏外部集成配置与实时预览、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
-- `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持我的一天与推荐、重复任务、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
-- `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 重复任务 / 我的一天 + JSON 备份导出 + SQLite3 离线存储）
-- `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**，并内置解耦的外部集成调度层（如 Dot. Text API 墨水屏推送，凭据经 AES-256-GCM 加密存储）
+- `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持个人待办、**共享项目清单（链接邀请协作）**、我的一天与智能推荐、重复任务、标签页内提醒通知、微软 To Do 一键导入、Dot. 墨水屏外部集成配置与实时预览、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
+- `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持个人待办、**共享项目清单（邀请链接加入与协作成员管理）**、我的一天与推荐、重复任务、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
+- `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 重复任务 / 我的一天 + JSON 备份导出 + SQLite3 离线存储），现已原生支持**共享项目清单**
+- `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**，提供个人同步 (`/v1/todos/*`)、共享项目清单 (`/v1/shared-lists/*`) 与外部集成调度层（如 Dot. Text API 墨水屏推送，凭据经 AES-256-GCM 加密存储）
 
 ## 本地开发
 
@@ -66,8 +66,18 @@ pnpm ios:build              # iOS Simulator 构建
 - [在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 · 云待办接入指南 (`docs.yunle.fun/apps/todo`)](https://docs.yunle.fun/apps/todo)
 - [在线交互式 API 文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs) · [线上实时 OpenAPI 3.1 规范 (`todo-api.yunle.fun/openapi.json`)](https://todo-api.yunle.fun/openapi.json)
 - [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 静态规范 (openapi.json)](docs/openapi.json)
+- [共享项目清单使用与协作指南](docs/shared-lists.md)
 - [会员与普通用户权益设计规范](docs/membership.md)
 - [自建部署指南（Docker / Cloudflare Workers + D1 / 三端覆写 / 官方生产配置）](docs/self-hosting.md)
+
+## 共享项目清单（跨端多人协作）
+
+面向非技术背景协作者（无需会用 GitHub Issue）的轻量级项目待办协作，**Web、iOS、Android 三端已完整打通**：
+
+1. **创建或复制**：登录后点击「共享项目清单」新建空白清单，或从个人清单带降级提示复制基础待办。
+2. **发链接邀请**：拥有者在「分享与成员」面板生成 `/join#token=...` 邀请链接（Web 端默认 7 天内最多 20 次；iOS / Android 支持选择有效期与 1–50 次可用上限；令牌仅存放在 URL Fragment `#` 后，不会泄漏到服务端访问日志），支持随时撤销与成员管理。
+3. **加入与协作**：协作者在浏览器直接打开链接，或在 iOS / Android App 内点击「通过链接加入」粘贴链接，即可共同增改待办、子步骤、纯文本备注、参考链接与指派负责人，并基于 `version` 乐观锁避免静默覆盖。
+4. **严格边界隔离**：共享数据与个人 `/v1/todos/*`、个人 SQLite、本地闹钟提醒、小组件及 JSON 备份完全隔离；自建与生产部署分别需执行迁移 `apps/server/migrations/0005_shared_lists.sql`（SQLite/D1）或 `apps/server/migrations/postgres/20261214000000_shared_lists.sql`（PostgreSQL）。详细步骤见 [docs/shared-lists.md](docs/shared-lists.md)。
 
 ## 微软 To Do 一键同步与导入配置（服务端 + Web / Augma）
 

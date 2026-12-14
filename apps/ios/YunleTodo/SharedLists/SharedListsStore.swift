@@ -1,0 +1,787 @@
+import Foundation
+import Observation
+
+@MainActor
+@Observable
+final class SharedListsStore {
+    private(set) var activeUid: String?
+    private(set) var activeSessionId: String?
+    private(set) var activeDisplayName: String?
+
+    private(set) var lists: [SharedListSummary] = []
+    private(set) var snapshotsByListId: [String: SharedListSnapshot] = [:]
+    private(set) var invitesByListId: [String: [SharedInviteSummary]] = [:]
+
+    private(set) var isLoadingInventory: Bool = false
+    private(set) var loadingSnapshotIds: Set<String> = []
+    private(set) var loadingInviteIds: Set<String> = []
+    private(set) var conflictState: SharedConflictState?
+    private(set) var lastErrorMessage: String?
+
+    /// Incremented whenever the active session resets or a list is removed/membership changes.
+    private(set) var removedListNotice: String?
+
+    private let apiClient: SharedListApiClientProtocol
+
+    /// Separate `snapshotRevisionByListId` (ETag for `If-None-Match`) from `appliedMutationRevisionByListId`
+    /// so single-task mutations never advance the conditional snapshot ETag.
+    private var snapshotRevisionByListId: [String: String] = [:]
+    private var appliedMutationRevisionByListId: [String: String] = [:]
+    private var listEpochByListId: [String: Int] = [:]
+    private var inventoryRequestSeq: Int = 0
+    private var snapshotRequestSeqByListId: [String: Int] = [:]
+    private var sessionEpoch: Int = 0
+
+    init(apiClient: SharedListApiClientProtocol) {
+        self.apiClient = apiClient
+    }
+
+    func setSession(uid: String?, sessionId: String?, displayName: String?) {
+        let normalizedUid = uid?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveUid = (normalizedUid?.isEmpty == false && normalizedUid != TodoConfig.localUid) ? normalizedUid : nil
+        if effectiveUid == activeUid && sessionId == activeSessionId {
+            activeDisplayName = displayName
+            return
+        }
+        reset()
+        sessionEpoch += 1
+        activeUid = effectiveUid
+        activeSessionId = sessionId
+        activeDisplayName = displayName
+    }
+
+    func reset() {
+        sessionEpoch += 1
+        inventoryRequestSeq += 1
+        activeUid = nil
+        activeSessionId = nil
+        activeDisplayName = nil
+        lists = []
+        snapshotsByListId = [:]
+        invitesByListId = [:]
+        isLoadingInventory = false
+        loadingSnapshotIds = []
+        loadingInviteIds = []
+        conflictState = nil
+        lastErrorMessage = nil
+        removedListNotice = nil
+        snapshotRevisionByListId = [:]
+        appliedMutationRevisionByListId = [:]
+        listEpochByListId = [:]
+        snapshotRequestSeqByListId = [:]
+    }
+
+    func clearError() {
+        lastErrorMessage = nil
+    }
+
+    func clearConflict() {
+        conflictState = nil
+    }
+
+    func clearRemovedListNotice() {
+        removedListNotice = nil
+    }
+
+    func syncDisplayNameIfNeeded(_ displayName: String?) async {
+        guard let uid = activeUid,
+              let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else { return }
+        let sessionId = activeSessionId
+        _ = try? await apiClient.upsertProfile(
+            displayName: trimmed,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+    }
+
+    @discardableResult
+    func refreshInventory() async -> [SharedListSummary] {
+        guard let uid = activeUid else {
+            return []
+        }
+        let sessionId = activeSessionId
+        inventoryRequestSeq += 1
+        let requestSeq = inventoryRequestSeq
+        isLoadingInventory = true
+        defer {
+            if inventoryRequestSeq == requestSeq {
+                isLoadingInventory = false
+            }
+        }
+
+        do {
+            let nextLists = try await apiClient.listSharedLists(expectedUid: uid, expectedSessionId: sessionId)
+            guard activeUid == uid && activeSessionId == sessionId && inventoryRequestSeq == requestSeq else {
+                return lists
+            }
+
+            let prevById = Dictionary(lists.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            let nextById = Dictionary(nextLists.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            let knownIds = Set(prevById.keys)
+                .union(snapshotsByListId.keys)
+                .union(snapshotRequestSeqByListId.keys)
+
+            for knownId in knownIds {
+                guard let nextItem = nextById[knownId] else {
+                    purgeListLocal(knownId, notifyReason: nil)
+                    continue
+                }
+                let prevMembership = prevById[knownId]?.membershipInstanceId
+                    ?? snapshotsByListId[knownId]?.list.membershipInstanceId
+                if let prevMembership, prevMembership != nextItem.membershipInstanceId {
+                    bumpEpoch(knownId)
+                    snapshotsByListId.removeValue(forKey: knownId)
+                    invitesByListId.removeValue(forKey: knownId)
+                    snapshotRevisionByListId.removeValue(forKey: knownId)
+                    appliedMutationRevisionByListId.removeValue(forKey: knownId)
+                }
+            }
+
+            lists = nextLists
+            return nextLists
+        } catch {
+            if activeUid == uid && activeSessionId == sessionId {
+                lastErrorMessage = error.localizedDescription
+            }
+            return lists
+        }
+    }
+
+    func refreshSnapshot(listId: String, force: Bool = false) async {
+        guard let uid = activeUid else { return }
+        let sessionId = activeSessionId
+        let startEpoch = listEpochByListId[listId, default: 0]
+        let startMembershipId = currentMembershipInstanceId(for: listId)
+        let reqSeq = snapshotRequestSeqByListId[listId, default: 0] + 1
+        snapshotRequestSeqByListId[listId] = reqSeq
+        loadingSnapshotIds.insert(listId)
+
+        defer {
+            if snapshotRequestSeqByListId[listId] == reqSeq {
+                loadingSnapshotIds.remove(listId)
+            }
+        }
+
+        let knownRevision = force ? nil : snapshotRevisionByListId[listId]
+
+        do {
+            let result = try await apiClient.fetchSnapshot(
+                listId: listId,
+                knownRevision: knownRevision,
+                expectedUid: uid,
+                expectedSessionId: sessionId
+            )
+
+            guard isCurrentListSession(
+                listId: listId,
+                uid: uid,
+                sessionId: sessionId,
+                startEpoch: startEpoch,
+                reqSeq: reqSeq
+            ) else { return }
+
+            switch result {
+            case .notModified(let etag):
+                if let etag, !etag.isEmpty {
+                    snapshotRevisionByListId[listId] = etag
+                }
+            case .updated(let snapshot, let etag):
+                if let appliedRev = appliedMutationRevisionByListId[listId],
+                   compareRevisions(snapshot.list.listRevision, appliedRev) < 0
+                {
+                    // Stale 200 snapshot older than an already-applied mutation must not roll back UI.
+                    return
+                }
+                snapshotRevisionByListId[listId] = etag ?? snapshot.list.listRevision
+                snapshotsByListId[listId] = snapshot
+                reconcileSummaryWithSnapshot(snapshot)
+            }
+        } catch let apiError as SharedApiError where apiError.code == "not_a_member" {
+            guard activeUid == uid,
+                  activeSessionId == sessionId,
+                  listEpochByListId[listId, default: 0] == startEpoch,
+                  currentMembershipInstanceId(for: listId) == startMembershipId
+            else { return }
+            purgeListLocal(listId, notifyReason: "你已不在该共享清单中，已返回个人待办")
+        } catch {
+            if isCurrentListSession(
+                listId: listId,
+                uid: uid,
+                sessionId: sessionId,
+                startEpoch: startEpoch,
+                reqSeq: reqSeq
+            ) {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func createSharedList(title: String) async throws -> SharedListSummary {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        let summary = try await apiClient.createSharedList(
+            id: nil,
+            title: title,
+            displayName: activeDisplayName,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        upsertSummary(summary)
+        return summary
+    }
+
+    func createSharedListIdempotent(
+        id: String,
+        title: String,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) async throws -> SharedListSummary {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        if let expectedUid, expectedUid != uid || expectedSessionId != sessionId {
+            throw SharedApiError(status: 409, code: "session_changed", message: "账号会话已切换，已取消操作")
+        }
+        let startEpoch = sessionEpoch
+        let summary = try await apiClient.createSharedList(
+            id: id,
+            title: title,
+            displayName: activeDisplayName,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        upsertSummary(summary)
+        return summary
+    }
+
+    func renameSharedList(listId: String, title: String) async throws -> SharedListSummary {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        let updated = try await apiClient.renameSharedList(
+            listId: listId,
+            title: title,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        upsertSummary(updated)
+        if var snap = snapshotsByListId[listId] {
+            snap.list.title = updated.title
+            snap.list.updatedAt = updated.updatedAt
+            snapshotsByListId[listId] = snap
+        }
+        return updated
+    }
+
+    func dissolveSharedList(listId: String) async throws {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        try await apiClient.dissolveSharedList(
+            listId: listId,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        purgeListLocal(listId, notifyReason: nil)
+    }
+
+    func mutateTask(
+        listId: String,
+        taskId: String,
+        expectedVersion: Int,
+        value: SharedTaskValue?,
+        mutationId: String = UUID().uuidString.lowercased(),
+        allowVersionConflictQuickRetry: Bool = false,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) async throws -> SharedMutationOutcome {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        if let expectedUid, expectedUid != uid || expectedSessionId != sessionId {
+            throw SharedApiError(status: 409, code: "session_changed", message: "账号会话已切换，已取消操作")
+        }
+        guard let membershipInstanceId = currentMembershipInstanceId(for: listId) else {
+            await refreshSnapshot(listId: listId, force: true)
+            guard let refreshedMembership = currentMembershipInstanceId(for: listId) else {
+                throw SharedApiError(status: 409, code: "membership_changed", message: "清单状态尚未就绪，请稍后重试")
+            }
+            return try await executeMutationWithGuards(
+                listId: listId,
+                taskId: taskId,
+                membershipInstanceId: refreshedMembership,
+                expectedVersion: expectedVersion,
+                value: value,
+                mutationId: mutationId,
+                allowVersionConflictQuickRetry: allowVersionConflictQuickRetry,
+                uid: uid,
+                sessionId: sessionId
+            )
+        }
+        return try await executeMutationWithGuards(
+            listId: listId,
+            taskId: taskId,
+            membershipInstanceId: membershipInstanceId,
+            expectedVersion: expectedVersion,
+            value: value,
+            mutationId: mutationId,
+            allowVersionConflictQuickRetry: allowVersionConflictQuickRetry,
+            uid: uid,
+            sessionId: sessionId
+        )
+    }
+
+    private func executeMutationWithGuards(
+        listId: String,
+        taskId: String,
+        membershipInstanceId: String,
+        expectedVersion: Int,
+        value: SharedTaskValue?,
+        mutationId: String,
+        allowVersionConflictQuickRetry: Bool,
+        uid: String,
+        sessionId: String?
+    ) async throws -> SharedMutationOutcome {
+        let startEpoch = listEpochByListId[listId, default: 0]
+
+        do {
+            let outcome = try await apiClient.mutateTask(
+                listId: listId,
+                mutationId: mutationId,
+                taskId: taskId,
+                membershipInstanceId: membershipInstanceId,
+                expectedVersion: expectedVersion,
+                value: value,
+                expectedUid: uid,
+                expectedSessionId: sessionId
+            )
+            applyMutationOutcomeIfCurrent(
+                listId: listId,
+                taskId: taskId,
+                outcome: outcome,
+                uid: uid,
+                sessionId: sessionId,
+                startEpoch: startEpoch,
+                startMembershipId: membershipInstanceId
+            )
+            return outcome
+        } catch let apiError as SharedApiError {
+            if apiError.code == "not_a_member" {
+                if activeUid == uid,
+                   activeSessionId == sessionId,
+                   listEpochByListId[listId, default: 0] == startEpoch,
+                   currentMembershipInstanceId(for: listId) == membershipInstanceId
+                {
+                    purgeListLocal(listId, notifyReason: "你已不在该共享清单中，已返回个人待办")
+                }
+                throw apiError
+            }
+
+            if apiError.code == "membership_changed" {
+                if activeUid == uid && activeSessionId == sessionId {
+                    await refreshInventory()
+                    await refreshSnapshot(listId: listId, force: true)
+                }
+                throw apiError
+            }
+
+            if apiError.code == "version_conflict" {
+                let serverTask = apiError.conflictTask
+                if let serverTask,
+                   activeUid == uid,
+                   activeSessionId == sessionId,
+                   listEpochByListId[listId, default: 0] == startEpoch,
+                   currentMembershipInstanceId(for: listId) == membershipInstanceId
+                {
+                    applyConflictServerTask(listId: listId, serverTask: serverTask, listRevision: apiError.listRevision)
+                }
+
+                if allowVersionConflictQuickRetry,
+                   let serverTask,
+                   serverTask.deletedAt == nil,
+                   var nextValue = serverTask.value,
+                   let desiredStatus = value?.status,
+                   activeUid == uid,
+                   activeSessionId == sessionId,
+                   listEpochByListId[listId, default: 0] == startEpoch,
+                   currentMembershipInstanceId(for: listId) == membershipInstanceId
+                {
+                    nextValue.status = desiredStatus
+                    let retryOutcome = try await apiClient.mutateTask(
+                        listId: listId,
+                        mutationId: UUID().uuidString.lowercased(),
+                        taskId: taskId,
+                        membershipInstanceId: membershipInstanceId,
+                        expectedVersion: serverTask.version,
+                        value: nextValue,
+                        expectedUid: uid,
+                        expectedSessionId: sessionId
+                    )
+                    applyMutationOutcomeIfCurrent(
+                        listId: listId,
+                        taskId: taskId,
+                        outcome: retryOutcome,
+                        uid: uid,
+                        sessionId: sessionId,
+                        startEpoch: startEpoch,
+                        startMembershipId: membershipInstanceId
+                    )
+                    return retryOutcome
+                }
+
+                if activeUid == uid,
+                   activeSessionId == sessionId,
+                   listEpochByListId[listId, default: 0] == startEpoch,
+                   currentMembershipInstanceId(for: listId) == membershipInstanceId
+                {
+                    conflictState = SharedConflictState(
+                        listId: listId,
+                        taskId: taskId,
+                        code: apiError.code,
+                        message: apiError.message,
+                        serverTask: serverTask
+                    )
+                }
+                throw apiError
+            }
+
+            throw apiError
+        }
+    }
+
+    func loadInvites(listId: String) async {
+        guard let uid = activeUid else { return }
+        let sessionId = activeSessionId
+        let startEpoch = listEpochByListId[listId, default: 0]
+        loadingInviteIds.insert(listId)
+        defer { loadingInviteIds.remove(listId) }
+
+        do {
+            let invites = try await apiClient.listInvites(listId: listId, expectedUid: uid, expectedSessionId: sessionId)
+            guard activeUid == uid,
+                  activeSessionId == sessionId,
+                  listEpochByListId[listId, default: 0] == startEpoch
+            else { return }
+            invitesByListId[listId] = invites
+        } catch {
+            if activeUid == uid && activeSessionId == sessionId {
+                lastErrorMessage = error.localizedDescription
+            }
+        }
+    }
+
+    func createInvite(listId: String, expiresInHours: Int? = nil, maxUses: Int? = nil) async throws -> CreatedSharedInvite {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        let startListEpoch = listEpochByListId[listId, default: 0]
+        let created = try await apiClient.createInvite(
+            listId: listId,
+            expiresInHours: expiresInHours,
+            maxUses: maxUses,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        if listEpochByListId[listId, default: 0] == startListEpoch {
+            var current = invitesByListId[listId, default: []]
+            current.insert(created.invite, at: 0)
+            invitesByListId[listId] = current
+        }
+        return created
+    }
+
+    func revokeInvite(listId: String, inviteId: String) async throws {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        let startListEpoch = listEpochByListId[listId, default: 0]
+        try await apiClient.revokeInvite(
+            listId: listId,
+            inviteId: inviteId,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        if listEpochByListId[listId, default: 0] == startListEpoch, var current = invitesByListId[listId] {
+            current.removeAll { $0.id == inviteId }
+            invitesByListId[listId] = current
+        }
+    }
+
+    func removeMember(listId: String, targetUid: String) async throws {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        try await apiClient.removeMember(
+            listId: listId,
+            targetUid: targetUid,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        if targetUid == "me" || targetUid == uid {
+            purgeListLocal(listId, notifyReason: nil)
+        } else {
+            await refreshSnapshot(listId: listId, force: true)
+            _ = await refreshInventory()
+        }
+    }
+
+    func previewInvite(token: String) async throws -> SharedInvitePreview {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录后再查看邀请")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        let preview = try await apiClient.previewInvite(
+            token: token,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        return preview
+    }
+
+    func joinInvite(
+        token: String,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) async throws -> JoinSharedInviteResult {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录后再加入共享清单")
+        }
+        let sessionId = activeSessionId
+        if let expectedUid, expectedUid != uid || expectedSessionId != sessionId {
+            throw SharedApiError(status: 409, code: "session_changed", message: "账号会话已切换，已取消加入")
+        }
+        let startEpoch = sessionEpoch
+        let result = try await apiClient.joinInvite(
+            token: token,
+            displayName: activeDisplayName,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        upsertSummary(result.list)
+        await refreshSnapshot(listId: result.list.id, force: true)
+        return result
+    }
+
+    // MARK: - Internal Invariants
+
+    private func ensureSameSession(uid: String, sessionId: String?, startEpoch: Int) throws {
+        guard activeUid == uid, activeSessionId == sessionId, sessionEpoch == startEpoch else {
+            throw SharedApiError(status: 409, code: "session_changed", message: "账号会话已切换")
+        }
+    }
+
+    private func isCurrentListSession(
+        listId: String,
+        uid: String,
+        sessionId: String?,
+        startEpoch: Int,
+        reqSeq: Int
+    ) -> Bool {
+        activeUid == uid &&
+            activeSessionId == sessionId &&
+            listEpochByListId[listId, default: 0] == startEpoch &&
+            snapshotRequestSeqByListId[listId] == reqSeq
+    }
+
+    private func currentMembershipInstanceId(for listId: String) -> String? {
+        snapshotsByListId[listId]?.list.membershipInstanceId
+            ?? lists.first(where: { $0.id == listId })?.membershipInstanceId
+    }
+
+    private func bumpEpoch(_ listId: String) {
+        listEpochByListId[listId, default: 0] += 1
+    }
+
+    private func purgeListLocal(_ listId: String, notifyReason: String?) {
+        bumpEpoch(listId)
+        lists.removeAll { $0.id == listId }
+        snapshotsByListId.removeValue(forKey: listId)
+        invitesByListId.removeValue(forKey: listId)
+        snapshotRevisionByListId.removeValue(forKey: listId)
+        appliedMutationRevisionByListId.removeValue(forKey: listId)
+        loadingSnapshotIds.remove(listId)
+        loadingInviteIds.remove(listId)
+        if conflictState?.listId == listId {
+            conflictState = nil
+        }
+        if let notifyReason, !notifyReason.isEmpty {
+            removedListNotice = notifyReason
+        }
+    }
+
+    private func upsertSummary(_ summary: SharedListSummary) {
+        if let idx = lists.firstIndex(where: { $0.id == summary.id }) {
+            let prev = lists[idx]
+            if prev.membershipInstanceId != summary.membershipInstanceId {
+                bumpEpoch(summary.id)
+                snapshotsByListId.removeValue(forKey: summary.id)
+                snapshotRevisionByListId.removeValue(forKey: summary.id)
+                appliedMutationRevisionByListId.removeValue(forKey: summary.id)
+            }
+            lists[idx] = summary
+        } else {
+            lists.insert(summary, at: 0)
+        }
+    }
+
+    private func applyMutationOutcomeIfCurrent(
+        listId: String,
+        taskId: String,
+        outcome: SharedMutationOutcome,
+        uid: String,
+        sessionId: String?,
+        startEpoch: Int,
+        startMembershipId: String
+    ) {
+        guard activeUid == uid,
+              activeSessionId == sessionId,
+              listEpochByListId[listId, default: 0] == startEpoch,
+              currentMembershipInstanceId(for: listId) == startMembershipId
+        else { return }
+
+        guard var snap = snapshotsByListId[listId] else {
+            if let currentApplied = appliedMutationRevisionByListId[listId],
+               compareRevisions(outcome.listRevision, currentApplied) < 0
+            {
+                return
+            }
+            appliedMutationRevisionByListId[listId] = outcome.listRevision
+            return
+        }
+
+        let currentFloorRev = maxRevision(
+            appliedMutationRevisionByListId[listId],
+            snap.list.listRevision
+        )
+        if let currentFloorRev, compareRevisions(outcome.listRevision, currentFloorRev) < 0 {
+            // Replayed mutation older than current list state must not resurrect deleted or older tasks.
+            return
+        }
+
+        if let task = outcome.task {
+            if let existingIdx = snap.tasks.firstIndex(where: { $0.id == task.id }) {
+                if task.version < snap.tasks[existingIdx].version {
+                    return
+                }
+                if task.deletedAt != nil || task.value == nil {
+                    snap.tasks.remove(at: existingIdx)
+                } else {
+                    snap.tasks[existingIdx] = task
+                }
+            } else if task.deletedAt == nil && task.value != nil {
+                snap.tasks.insert(task, at: 0)
+            }
+        } else {
+            snap.tasks.removeAll { $0.id == taskId }
+        }
+
+        snap.list.listRevision = outcome.listRevision
+        appliedMutationRevisionByListId[listId] = outcome.listRevision
+        snapshotsByListId[listId] = snap
+        reconcileSummaryWithSnapshot(snap)
+    }
+
+    private func applyConflictServerTask(
+        listId: String,
+        serverTask: SharedTaskRecord,
+        listRevision: String?
+    ) {
+        guard var snap = snapshotsByListId[listId] else { return }
+        if let listRevision {
+            let floorRev = maxRevision(appliedMutationRevisionByListId[listId], snap.list.listRevision)
+            if let floorRev, compareRevisions(listRevision, floorRev) < 0 {
+                // Stale conflict payload must never reinsert or regress newer list state.
+                return
+            }
+        }
+        if let existingIdx = snap.tasks.firstIndex(where: { $0.id == serverTask.id }) {
+            if serverTask.version >= snap.tasks[existingIdx].version {
+                if serverTask.deletedAt != nil || serverTask.value == nil {
+                    snap.tasks.remove(at: existingIdx)
+                } else {
+                    snap.tasks[existingIdx] = serverTask
+                }
+            }
+        } else if serverTask.deletedAt == nil && serverTask.value != nil {
+            snap.tasks.insert(serverTask, at: 0)
+        }
+        if let listRevision, compareRevisions(listRevision, snap.list.listRevision) >= 0 {
+            snap.list.listRevision = listRevision
+            appliedMutationRevisionByListId[listId] = listRevision
+        }
+        snapshotsByListId[listId] = snap
+        reconcileSummaryWithSnapshot(snap)
+    }
+
+    private func reconcileSummaryWithSnapshot(_ snapshot: SharedListSnapshot) {
+        let activeCount = snapshot.tasks.filter { $0.deletedAt == nil && $0.value?.isCompleted == false }.count
+        let completedCount = snapshot.tasks.filter { $0.deletedAt == nil && $0.value?.isCompleted == true }.count
+        let activeMembers = snapshot.members.filter(\.active)
+        if let idx = lists.firstIndex(where: { $0.id == snapshot.list.id }) {
+            var item = lists[idx]
+            item.title = snapshot.list.title
+            item.listRevision = snapshot.list.listRevision
+            item.updatedAt = snapshot.list.updatedAt
+            item.activeTaskCount = activeCount
+            item.completedTaskCount = completedCount
+            item.memberCount = activeMembers.count
+            item.membersPreview = activeMembers.prefix(4).map {
+                SharedMemberPreview(uid: $0.uid, displayName: $0.displayName, role: $0.role ?? .editor)
+            }
+            lists[idx] = item
+        }
+    }
+
+    private func compareRevisions(_ lhs: String, _ rhs: String) -> Int {
+        if let l = Int64(lhs), let r = Int64(rhs) {
+            if l < r { return -1 }
+            if l > r { return 1 }
+            return 0
+        }
+        if lhs < rhs { return -1 }
+        if lhs > rhs { return 1 }
+        return 0
+    }
+
+    private func maxRevision(_ a: String?, _ b: String?) -> String? {
+        switch (a, b) {
+        case (nil, nil): return nil
+        case let (x?, nil): return x
+        case let (nil, y?): return y
+        case let (x?, y?): return compareRevisions(x, y) >= 0 ? x : y
+        }
+    }
+}

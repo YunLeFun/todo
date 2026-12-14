@@ -59,7 +59,12 @@ export interface TodoListTarget {
   listId: string
 }
 
-export type ActiveNavTarget = TodoFilterTarget | TodoListTarget
+export interface TodoSharedListTarget {
+  type: 'shared'
+  listId: string
+}
+
+export type ActiveNavTarget = TodoFilterTarget | TodoListTarget | TodoSharedListTarget
 
 export interface TodoListItem {
   id: string
@@ -225,6 +230,8 @@ export const useTodoStore = defineStore('todo', () => {
   const localGroups = ref<LocalListGroup[]>([])
   const pendingCount = ref(0)
   const guestMigratableCount = ref(0)
+  const guestMigratableListCount = ref(0)
+  const guestMigratableTaskCount = ref(0)
   const lastSyncedAt = ref<number | null>(null)
   const syncing = ref(false)
   const loading = ref(false)
@@ -428,6 +435,8 @@ export const useTodoStore = defineStore('todo', () => {
 
       if (nav.type === 'list')
         return task.value.listId === nav.listId
+      if (nav.type !== 'smart')
+        return false
 
       switch (nav.key) {
         case 'today':
@@ -583,6 +592,8 @@ export const useTodoStore = defineStore('todo', () => {
     const nav = activeNav.value
     if (nav.type === 'list')
       return listTitleMap.value.get(nav.listId) ?? '清单'
+    if (nav.type !== 'smart')
+      return '共享清单'
     switch (nav.key) {
       case 'today':
         return '我的一天'
@@ -736,8 +747,11 @@ export const useTodoStore = defineStore('todo', () => {
 
   async function refreshGuestMigratableCount(expectedUid = activeUid.value, expectedEpoch = partitionEpoch) {
     if (expectedUid === GUEST_PARTITION) {
-      if (activeUid.value === expectedUid && partitionEpoch === expectedEpoch)
+      if (activeUid.value === expectedUid && partitionEpoch === expectedEpoch) {
+        guestMigratableListCount.value = 0
+        guestMigratableTaskCount.value = 0
         guestMigratableCount.value = 0
+      }
       return
     }
     try {
@@ -748,6 +762,8 @@ export const useTodoStore = defineStore('todo', () => {
         rec => rec.deletedAt === null && Boolean(rec.value) && (rec.kind === 'list' || rec.kind === 'task'),
       )
       if (!eligible.length) {
+        guestMigratableListCount.value = 0
+        guestMigratableTaskCount.value = 0
         guestMigratableCount.value = 0
         return
       }
@@ -756,15 +772,22 @@ export const useTodoStore = defineStore('todo', () => {
       )
       if (activeUid.value !== expectedUid || partitionEpoch !== expectedEpoch)
         return
-      let count = 0
+      let listCount = 0
+      let taskCount = 0
       for (let i = 0; i < eligible.length; i += 1) {
         const rec = eligible[i]
         const destId = destIds[i]
         const legacyAndroidId = deterministicLegacyAndroidMigrationId(expectedUid, rec.id)
-        if (!recordsMap.value.has(destId) && !recordsMap.value.has(legacyAndroidId))
-          count += 1
+        if (!recordsMap.value.has(destId) && !recordsMap.value.has(legacyAndroidId)) {
+          if (rec.kind === 'list')
+            listCount += 1
+          else
+            taskCount += 1
+        }
       }
-      guestMigratableCount.value = count
+      guestMigratableListCount.value = listCount
+      guestMigratableTaskCount.value = taskCount
+      guestMigratableCount.value = listCount + taskCount
     }
     catch {
       // Ignore transient guest storage read errors when computing badge count.
@@ -813,6 +836,8 @@ export const useTodoStore = defineStore('todo', () => {
     recordsMap.value = new Map()
     localGroups.value = groupStorage.loadGroups(nextUid)
     pendingCount.value = 0
+    guestMigratableListCount.value = 0
+    guestMigratableTaskCount.value = 0
     guestMigratableCount.value = 0
     lastSyncedAt.value = null
     selectedTaskId.value = null
@@ -2218,6 +2243,8 @@ export const useTodoStore = defineStore('todo', () => {
       (r): r is TodoRecord & { value: TodoTaskValue } => r.kind === 'task' && r.deletedAt === null && r.value !== null,
     )
     if (!guestLists.length && !guestTasks.length) {
+      guestMigratableListCount.value = 0
+      guestMigratableTaskCount.value = 0
       guestMigratableCount.value = 0
       return { listsMigrated: 0, tasksMigrated: 0 }
     }
@@ -2684,6 +2711,8 @@ export const useTodoStore = defineStore('todo', () => {
     syncing,
     pendingCount,
     guestMigratableCount,
+    guestMigratableListCount,
+    guestMigratableTaskCount,
     lastSyncedAt,
     activeNav,
     sortMode,

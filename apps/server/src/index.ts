@@ -102,6 +102,40 @@ export {
   type StoredIntegration,
 } from './integrations/types.js'
 export { buildOpenApiSpec, type BuildOpenApiSpecOptions, renderScalarDocsHtml, type RenderScalarDocsHtmlOptions } from './openapi.js'
+export { createSharedRoutes, type CreateSharedRoutesOptions } from './shared/routes.js'
+export {
+  type SharedInviteErrorCode,
+  type SharedInviteMeta,
+  type SharedInvitePreview,
+  type SharedListLimits,
+  type SharedListRole,
+  type SharedListSnapshot,
+  type SharedListSnapshotHeader,
+  type SharedListStore,
+  type SharedListSummary,
+  type SharedMemberPreview,
+  type SharedMemberView,
+  SharedStorageNotReadyError,
+  type SharedTaskBody,
+  type SharedTaskChecklistItem,
+  type SharedTaskDueDateTime,
+  type SharedTaskImportance,
+  type SharedTaskLinkedResource,
+  type SharedTaskRecord,
+  type SharedTaskValue,
+} from './shared/types.js'
+export {
+  MAX_SHARED_CHECKLIST_ITEMS,
+  MAX_SHARED_LINKED_RESOURCES,
+  MAX_SHARED_META_BODY_BYTES,
+  MAX_SHARED_MUTATION_BODY_BYTES,
+  MAX_SHARED_TASK_VALUE_BYTES,
+  type ValidatedSharedMutationInput,
+  validateSharedDisplayName,
+  validateSharedListTitle,
+  validateSharedMutationRequest,
+  validateSharedTaskValue,
+} from './shared/validation.js'
 export { createD1Store, type D1DatabaseLike, type D1PreparedStatementLike } from './storage/d1-store.js'
 export { createTodoRoutes, type CreateTodoRoutesOptions } from './todo/routes.js'
 export {

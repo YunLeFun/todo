@@ -6,6 +6,7 @@ const SESSION_KEY = 'yunlefun.todo.session.v1'
 const CHANNEL_NAME = 'yunlefun-todo-auth'
 const LOCK_NAME = 'yunlefun-todo-refresh'
 const TOKEN_SKEW_MS = 15_000
+const PROFILE_HINT_VALUE_RE = /^[\w.-]{1,64}$/
 
 export class ReauthRequiredError extends Error {
   constructor(message = '需要重新授权云乐坊账号') {
@@ -116,6 +117,12 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
       ? candidate.preferredUsername.trim()
       : undefined
     const avatarUrl = sanitizeAvatarUrl(candidate.avatarUrl, options.config.authOrigin)
+    const rawHintVersion = typeof candidate.hintVersion === 'string'
+      ? candidate.hintVersion.trim()
+      : ''
+    const hintVersion = PROFILE_HINT_VALUE_RE.test(rawHintVersion)
+      ? rawHintVersion
+      : undefined
     const updatedAt = typeof candidate.updatedAt === 'number' && Number.isFinite(candidate.updatedAt)
       ? candidate.updatedAt
       : 0
@@ -130,6 +137,9 @@ export function createTokenManager(options: TokenManagerOptions): TokenManager {
         : {}),
       ...(avatarUrl
         ? { avatarUrl }
+        : {}),
+      ...(hintVersion
+        ? { hintVersion }
         : {}),
       updatedAt,
     }

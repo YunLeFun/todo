@@ -14,10 +14,13 @@ struct AccountSyncSheet: View {
     let isLoadingEntitlements: Bool
     let onStartLogin: (_ switchAccount: Bool) async -> Void
     let onUpgradeProfileScope: () async -> Void
-    let onRefreshProfileIfNeeded: (_ force: Bool) async -> Void
+    let onRefreshProfileIfNeeded: @MainActor @Sendable (_ force: Bool) async -> Void
     let onRefreshEntitlements: (_ force: Bool) async -> Void
     let onSyncNow: () async -> Void
     let onMigrateLocalData: () -> GuestMigrationOutcome
+    var pendingGuestMigrationPrompt: GuestMigrationPrompt? = nil
+    var onConfirmGuestMigration: (() -> GuestMigrationOutcome?)? = nil
+    var onDismissGuestMigration: (() -> Void)? = nil
     let onExportBackupJson: () -> String
     let onImportBackupJson: (_ rawJson: String, _ expectedUid: String, _ expectedSessionId: String?) throws -> BackupImportOutcome
     let accountClient: YunleAccountClient
@@ -191,6 +194,28 @@ struct AccountSyncSheet: View {
                 }
 
                 Section("关于") {
+                    if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
+                        Button {
+                            openURL(webUrl)
+                        } label: {
+                            HStack(spacing: 12) {
+                                SettingsIconBadge(
+                                    systemImage: "globe",
+                                    color: TodoColors.inboxTeal
+                                )
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("访问网页版")
+                                        .foregroundStyle(.primary)
+                                    Text(webUrl.host ?? TodoConfig.webOrigin)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                SettingsExternalLinkTrailing()
+                            }
+                        }
+                    }
+
                     Button {
                         if let url = URL(string: TodoConfig.privacyPolicyUrl) {
                             openURL(url)
@@ -255,6 +280,29 @@ struct AccountSyncSheet: View {
                 if entitlements == nil {
                     await onRefreshEntitlements(false)
                 }
+            }
+            .alert(
+                "导入本机离线数据？",
+                isPresented: Binding(
+                    get: { pendingGuestMigrationPrompt != nil },
+                    set: { if !$0 { onDismissGuestMigration?() } }
+                )
+            ) {
+                Button("合并并同步") {
+                    TodoFeedbackEngine.shared.playLightTap()
+                    if let outcome = onConfirmGuestMigration?(),
+                       outcome.listsMigrated + outcome.tasksMigrated > 0
+                    {
+                        withAnimation(.snappy) {
+                            migrationToast = "已迁移 \(outcome.listsMigrated) 个清单和 \(outcome.tasksMigrated) 条待办至云端队列"
+                        }
+                    }
+                }
+                Button("暂不导入", role: .cancel) {
+                    onDismissGuestMigration?()
+                }
+            } message: {
+                Text(pendingGuestMigrationPrompt?.alertMessage ?? "")
             }
         }
         .presentationDragIndicator(.visible)
@@ -518,7 +566,11 @@ struct AccountSyncSheet: View {
                 Spacer()
 
                 Button {
-                    Task { await onRefreshEntitlements(true) }
+                    Task {
+                        async let profileRefresh: Void = onRefreshProfileIfNeeded(true)
+                        await onRefreshEntitlements(true)
+                        await profileRefresh
+                    }
                 } label: {
                     if isLoadingEntitlements {
                         ProgressView()

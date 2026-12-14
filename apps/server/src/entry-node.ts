@@ -195,12 +195,14 @@ export async function startNodeServer(env: Record<string, string | undefined> = 
         ? 'public, max-age=31536000, immutable'
         : reqPath === '/sw.js' || reqPath === '/manifest.webmanifest'
           ? 'public, max-age=0, must-revalidate'
-          : reqPath.startsWith('/auth/callback') || reqPath.startsWith('/import/microsoft/callback') || isHtml
+          : reqPath.startsWith('/auth/callback') || reqPath.startsWith('/import/microsoft/callback') || normalizedReqPath === '/join' || normalizedReqPath.startsWith('/join/') || isHtml
             ? 'no-store'
             : 'public, max-age=3600'
 
       c.header('Content-Type', resolveStaticContentType(targetFile))
       c.header('Cache-Control', cacheControl)
+      if (normalizedReqPath === '/join' || normalizedReqPath.startsWith('/join/'))
+        c.header('X-Robots-Tag', 'noindex, nofollow, noarchive')
       c.header('X-Content-Type-Options', 'nosniff')
       c.header('X-Frame-Options', 'DENY')
       c.header('Referrer-Policy', 'no-referrer')

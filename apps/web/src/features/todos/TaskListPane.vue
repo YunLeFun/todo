@@ -681,7 +681,7 @@ defineExpose({
             type="button"
             title="登录授权已过期，点击重新授权"
             class="text-xs text-warning-text px-2 rounded-ylf-pill bg-warning-soft/60 inline-flex shrink-0 gap-1 h-7 cursor-pointer transition items-center hover:bg-warning-soft"
-            @click="startLogin"
+            @click="startLogin()"
           >
             <span class="i-lucide-cloud-off size-3.5" />
             <span>需重新授权</span>
@@ -752,7 +752,7 @@ defineExpose({
           <button
             type="button"
             class="text-xs text-fg-onAccent font-medium px-3 py-1.5 rounded-ylf-sm bg-brand cursor-pointer hover:bg-brand-hover"
-            @click="startLogin"
+            @click="startLogin()"
           >
             重新授权
           </button>

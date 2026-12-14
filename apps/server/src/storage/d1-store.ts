@@ -10,6 +10,7 @@ import type {
 } from '../attachments/types.js'
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type { IntegrationStore, StoredIntegration } from '../integrations/types.js'
+import type { SharedListStore } from '../shared/types.js'
 import type {
   AuthSessionRecord,
   AuthStore,
@@ -42,8 +43,10 @@ import type {
 } from './sql-common.js'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
+import { SharedStorageNotReadyError } from '../shared/types.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
 import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
+import { createD1SharedStore } from './shared-d1-store.js'
 import {
   appendAttachmentToTaskValue,
   attachmentsReserveMatches,
@@ -66,6 +69,7 @@ async function withD1Guard<T>(fn: () => Promise<T>): Promise<T> {
       error instanceof ExportSnapshotConflictError
       || error instanceof StoreBadRequestError
       || error instanceof StoreUnavailableError
+      || error instanceof SharedStorageNotReadyError
     ) {
       throw error
     }
@@ -91,8 +95,9 @@ const RATE_LIMIT_RETENTION_MS = 24 * 3600 * 1000
 /**
  * Create a Cloudflare D1-backed implementation of TodoStore, AuthStore, and IntegrationStore using atomic `db.batch()` statements.
  */
-export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore {
+export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1DatabaseLike<S>): TodoStore & AuthStore & IntegrationStore & MicrosoftIntegrationStore & TodoAttachmentStore & SharedListStore {
   return {
+    ...createD1SharedStore(db, withD1Guard),
     dialect: 'd1',
     async syncPage(uid: string, cursor: string, limit: number): Promise<SyncPage> {
       return withD1Guard(async () => {

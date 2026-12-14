@@ -1,0 +1,669 @@
+// @vitest-environment happy-dom
+import type { SharedApiClient } from '../api-client'
+import type { SharedInviteMeta, SharedListSnapshot, SharedListSummary, SharedTaskRecord } from '../types'
+import { createPinia, setActivePinia } from 'pinia'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { createApp, nextTick } from 'vue'
+import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
+import { createMemoryGroupStorage } from '@/features/todos/group-storage'
+import { useTodoStore } from '@/features/todos/store'
+import CreateSharedListDialog from '../CreateSharedListDialog.vue'
+import SharedHelpDialog from '../SharedHelpDialog.vue'
+import SharedListPane from '../SharedListPane.vue'
+import SharedTaskDetailDrawer from '../SharedTaskDetailDrawer.vue'
+import ShareManageDialog from '../ShareManageDialog.vue'
+import { useSharedListsStore } from '../store'
+
+async function flushUi() {
+  await nextTick()
+  await new Promise(resolve => setTimeout(resolve, 0))
+  await nextTick()
+}
+
+describe('shared project list UI components', () => {
+  const listId = '11111111-1111-4111-8111-111111111111'
+  const membershipInstanceId = '22222222-2222-4222-8222-222222222222'
+  let authState = { status: 'authenticated' as const, uid: 'owner-uid', sessionId: 'sess-1' } as ReturnType<typeof import('@/features/auth').sharedTokenManager.getSnapshot>
+  const mountedApps: Array<{ unmount: () => void, el: HTMLElement }> = []
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    authState = { status: 'authenticated', uid: 'owner-uid', sessionId: 'sess-1' } as typeof authState
+  })
+
+  afterEach(() => {
+    while (mountedApps.length > 0) {
+      const item = mountedApps.pop()!
+      item.unmount()
+      item.el.remove()
+    }
+    vi.restoreAllMocks()
+  })
+
+  function mountWithPinia(component: Parameters<typeof createApp>[0], props: Record<string, unknown> = {}) {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(component, props)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    return { app, el, pinia }
+  }
+
+  it('ShareManageDialog loads invites and initializes rename field when mounted already open, and revokes invite on click', async () => {
+    const inviteMeta: SharedInviteMeta = {
+      id: '33333333-3333-4333-8333-333333333333',
+      expiresAt: '2026-12-21T00:00:00.000Z',
+      maxUses: 20,
+      useCount: 3,
+      createdAt: '2026-12-14T00:00:00.000Z',
+    }
+    const snapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Fresh Session List',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '4',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [
+        {
+          uid: 'owner-uid',
+          displayName: 'Alice',
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-14T00:00:00.000Z',
+        },
+      ],
+      tasks: [],
+    }
+    const listInvites = vi.fn<SharedApiClient['listInvites']>(async () => [inviteMeta])
+    const revokeInvite = vi.fn<SharedApiClient['revokeInvite']>(async () => {})
+    const getSnapshot = vi.fn<SharedApiClient['getSnapshot']>(async () => ({ status: 'ok', snapshot }))
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot,
+      mutateTask: vi.fn(),
+      createInvite: vi.fn(),
+      listInvites,
+      revokeInvite,
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const { pinia } = mountWithPinia(ShareManageDialog, {
+      'open': true,
+      listId,
+      'onUpdate:open': () => {},
+    })
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-ui',
+      isOnline: () => true,
+    })
+
+    // Re-mount cleanly now that store deps are configured (simulating Workspace v-if="shareManageOpen" mount with open=true)
+    mountedApps.pop()!.unmount()
+    const el2 = document.body.appendChild(document.createElement('div'))
+    const app2 = createApp(ShareManageDialog, {
+      'open': true,
+      listId,
+      'onUpdate:open': () => {},
+    })
+    app2.use(pinia)
+    app2.mount(el2)
+    mountedApps.push({
+      unmount: () => app2.unmount(),
+      el: el2,
+    })
+
+    await flushUi()
+    expect(getSnapshot).toHaveBeenCalledWith(listId, expect.anything())
+    expect(listInvites).toHaveBeenCalledWith(listId, expect.anything())
+
+    const renameInput = document.body.querySelector('input[maxlength="200"]') as HTMLInputElement | null
+    expect(renameInput?.value).toBe('Fresh Session List')
+    expect(document.body.textContent).toContain('已用 3/20 次')
+
+    const revokeButton = [
+      ...document.body.querySelectorAll('button'),
+    ].find(btn => btn.textContent?.trim() === '撤销')
+    expect(revokeButton).toBeTruthy()
+    revokeButton!.click()
+    await flushUi()
+
+    expect(revokeInvite).toHaveBeenCalledWith(listId, inviteMeta.id, expect.anything())
+    expect(document.body.textContent).not.toContain('已用 3/20 次')
+  })
+
+  it('SharedTaskDetailDrawer preserves unsaved title and note drafts across background snapshot refreshes', async () => {
+    const taskId = '44444444-4444-4444-8444-444444444444'
+    const baseTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: {
+        title: 'Original Title',
+        status: 'notStarted',
+        body: { content: 'Original Note', contentType: 'text' },
+      },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const snap1: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Collab',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [baseTask],
+    }
+    const snap2: SharedListSnapshot = {
+      ...snap1,
+      list: { ...snap1.list, listRevision: '2', updatedAt: '2026-12-14T00:01:00.000Z' },
+      // Background refresh returns new task object references (e.g. checklist/other peer change)
+      tasks: [
+        {
+          ...baseTask,
+          version: 2,
+          value: { ...baseTask.value!, importance: 'high' },
+        },
+      ],
+    }
+
+    const getSnapshot = vi.fn<SharedApiClient['getSnapshot']>()
+      .mockResolvedValueOnce({ status: 'ok', snapshot: snap1 })
+      .mockResolvedValueOnce({ status: 'ok', snapshot: snap2 })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot,
+      mutateTask: vi.fn(),
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-drawer',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedTaskDetailDrawer)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+
+    await flushUi()
+    const textareas = [
+      ...el.querySelectorAll('textarea'),
+    ]
+    const titleBox = textareas[0]!
+    const noteBox = textareas[1]!
+    expect(titleBox.value).toBe('Original Title')
+    expect(noteBox.value).toBe('Original Note')
+
+    // User types unsaved edits into both fields
+    titleBox.value = 'Unsaved User Title'
+    titleBox.dispatchEvent(new Event('input'))
+    noteBox.value = 'Unsaved User Note'
+    noteBox.dispatchEvent(new Event('input'))
+    await flushUi()
+
+    // Background snapshot refresh replaces task object
+    await sharedStore.refreshSnapshot(listId, { force: true })
+    await flushUi()
+
+    expect(titleBox.value).toBe('Unsaved User Title')
+    expect(noteBox.value).toBe('Unsaved User Note')
+  })
+
+  it('CreateSharedListDialog reuses frozen taskId/mutationId on retry after partial failure and aborts if account switches', async () => {
+    const createdSummary: SharedListSummary = {
+      id: listId,
+      title: 'Copied List',
+      ownerUid: 'owner-uid',
+      role: 'owner',
+      membershipInstanceId,
+      listRevision: '1',
+      activeTaskCount: 0,
+      completedTaskCount: 0,
+      memberCount: 1,
+      membersPreview: [],
+      updatedAt: '2026-12-14T00:00:00.000Z',
+    }
+    const createdSnap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Copied List',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [],
+    }
+
+    const createSharedList = vi.fn<SharedApiClient['createSharedList']>(async () => createdSummary)
+    const getSnapshot = vi.fn<SharedApiClient['getSnapshot']>(async () => ({ status: 'ok', snapshot: createdSnap }))
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>()
+      .mockResolvedValueOnce({
+        task: {
+          id: 't1',
+          version: 1,
+          value: { title: 'Task 1', status: 'notStarted' },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+        listRevision: '2',
+      })
+      .mockRejectedValueOnce(new Error('network drop on task 2'))
+      .mockResolvedValueOnce({
+        task: {
+          id: 't2',
+          version: 1,
+          value: { title: 'Task 2', status: 'notStarted' },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+        listRevision: '3',
+      })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => [createdSummary]),
+      createSharedList,
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot,
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const syncApiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient: syncApiClient })
+    const todoStore = useTodoStore()
+    todoStore.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => authState,
+    })
+    await todoStore.switchPartition(authState.uid)
+    await todoStore.createList('My Personal')
+    const createdPersonalId = todoStore.lists[0]!.id
+    await todoStore.createTask({ title: 'Task 1', listId: createdPersonalId })
+    await todoStore.createTask({ title: 'Task 2', listId: createdPersonalId })
+
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-copy',
+      isOnline: () => true,
+    })
+
+    const openRef = { value: true }
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(CreateSharedListDialog, {
+      'open': true,
+      'onUpdate:open': (v: boolean) => {
+        openRef.value = v
+      },
+    })
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // Enter title and enable copyFromPersonal
+    const titleInput = document.body.querySelector('input[maxlength="200"]') as HTMLInputElement
+    titleInput.value = 'Copied List'
+    titleInput.dispatchEvent(new Event('input'))
+    const copyCheckbox = document.body.querySelector('input[type="checkbox"]') as HTMLInputElement
+    copyCheckbox.click()
+    await flushUi()
+
+    const form = document.body.querySelector('form')!
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+
+    // First attempt: task 1 committed, task 2 failed -> dialog stays open & shows retry!
+    expect(openRef.value).toBe(true)
+    expect(createSharedList).toHaveBeenCalledTimes(1)
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).toContain('重试未完成复制')
+    const failedTask2Call = mutateTask.mock.calls[1]!
+
+    // Switch account mid-retry -> must abort immediately without sending Task 2!
+    authState = { status: 'authenticated', uid: 'other-uid', sessionId: 'sess-2' } as typeof authState
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).toContain('当前登录账号已变更')
+
+    // Restore initiating session -> retries ONLY unfinished Task 2 with exact same taskId & mutationId!
+    authState = { status: 'authenticated', uid: 'owner-uid', sessionId: 'sess-1' } as typeof authState
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+
+    expect(createSharedList).toHaveBeenCalledTimes(1)
+    expect(mutateTask).toHaveBeenCalledTimes(3)
+    const retriedCall = mutateTask.mock.calls[2]!
+    expect(retriedCall[1].taskId).toBe(failedTask2Call[1].taskId)
+    expect(retriedCall[1].mutationId).toBe(failedTask2Call[1].mutationId)
+    expect(openRef.value).toBe(false)
+  })
+
+  it('SharedTaskDetailDrawer preserves text typed while an in-flight save resolves', async () => {
+    const taskId = '66666666-6666-4666-8666-666666666666'
+    const baseTask: SharedTaskRecord = {
+      id: taskId,
+      version: 1,
+      value: { title: 'Initial Title', status: 'notStarted' },
+      createdByUid: 'owner-uid',
+      updatedByUid: 'owner-uid',
+      completedByUid: null,
+      completedAt: null,
+      createdAt: '2026-12-14T00:00:00.000Z',
+      updatedAt: '2026-12-14T00:00:00.000Z',
+      deletedAt: null,
+    }
+    const snap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Collab',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [baseTask],
+    }
+
+    let resolveFirstSave!: (res: { task: SharedTaskRecord, listRevision: string }) => void
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>()
+      .mockImplementationOnce(() => new Promise((resolve) => {
+        resolveFirstSave = resolve
+      }))
+      .mockResolvedValueOnce({
+        task: {
+          ...baseTask,
+          version: 3,
+          value: { title: 'Draft 2', status: 'notStarted' },
+        },
+        listRevision: '3',
+      })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(async () => ({ status: 'ok' as const, snapshot: snap })),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-inflight',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    sharedStore.selectedTaskId = taskId
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedTaskDetailDrawer)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    const titleBox = el.querySelectorAll('textarea')[0]!
+    titleBox.value = 'Draft 1'
+    titleBox.dispatchEvent(new Event('input'))
+    titleBox.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await nextTick()
+
+    // While Draft 1 is in flight, user keeps typing Draft 2
+    titleBox.value = 'Draft 2'
+    titleBox.dispatchEvent(new Event('input'))
+
+    // First save resolves with Draft 1 (version 2)
+    resolveFirstSave({
+      task: {
+        ...baseTask,
+        version: 2,
+        value: { title: 'Draft 1', status: 'notStarted' },
+      },
+      listRevision: '2',
+    })
+    await flushUi()
+
+    // Draft 2 MUST be preserved!
+    expect(titleBox.value).toBe('Draft 2')
+
+    // Blur saves Draft 2 cleanly against version 2
+    titleBox.dispatchEvent(new Event('blur'))
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[1]![1].expectedVersion).toBe(2)
+    expect(mutateTask.mock.calls[1]![1].value?.title).toBe('Draft 2')
+  })
+
+  it('SharedListPane quick-add reuses frozen taskId and mutationId after an ambiguous failure', async () => {
+    const snap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: 'Quick Add Retry',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId,
+        listRevision: '1',
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [],
+      tasks: [],
+    }
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>()
+      .mockRejectedValueOnce(new Error('timeout after commit'))
+      .mockResolvedValueOnce({
+        task: {
+          id: 'unused',
+          version: 1,
+          value: { title: 'Retry Item', status: 'notStarted' },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+        listRevision: '2',
+      })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn(async () => []),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(async () => ({ status: 'ok' as const, snapshot: snap })),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-quickadd',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    todoStore.activeNav = { type: 'shared', listId }
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedListPane)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    const input = el.querySelector('input[maxlength="512"]') as HTMLInputElement
+    const form = input.closest('form')!
+    input.value = 'Retry Item'
+    input.dispatchEvent(new Event('input'))
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+
+    // First attempt failed -> input remains populated; retry reuses exact taskId & mutationId!
+    expect(input.value).toBe('Retry Item')
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[1]![1].taskId).toBe(mutateTask.mock.calls[0]![1].taskId)
+    expect(mutateTask.mock.calls[1]![1].mutationId).toBe(mutateTask.mock.calls[0]![1].mutationId)
+    expect(input.value).toBe('')
+  })
+
+  it('SharedHelpDialog guides users and validates pasted fragment invite links only', async () => {
+    const receivedTokens: string[] = []
+    mountWithPinia(SharedHelpDialog, {
+      'open': true,
+      'onUpdate:open': () => {},
+      'onOpenJoin': (token: string) => receivedTokens.push(token),
+    })
+    await flushUi()
+
+    const dialog = document.body.querySelector('[role="dialog"]')!
+    expect(dialog.textContent).toContain('共享项目清单使用指南')
+    expect(dialog.textContent).toContain('三步开始协作')
+
+    const input = dialog.querySelector('input[type="text"]') as HTMLInputElement
+    const form = dialog.querySelector('form')!
+
+    // Query-only tokens (including prefixed params) should be rejected with guidance error
+    for (const badInput of [
+      'https://todo.yunle.fun/join?token=AbCdEfGhIjKlMnOpQrStUvWx',
+      'https://todo.yunle.fun/join?a=1&token=AbCdEfGhIjKlMnOpQrStUvWx',
+    ]) {
+      input.value = badInput
+      input.dispatchEvent(new Event('input'))
+      await flushUi()
+      form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+      await flushUi()
+      expect(receivedTokens).toHaveLength(0)
+      expect(dialog.textContent).toContain('#token=')
+    }
+
+    // Fragment token should be accepted and emitted
+    input.value = 'https://todo.yunle.fun/join#token=AbCdEfGhIjKlMnOpQrStUvWx'
+    input.dispatchEvent(new Event('input'))
+    await flushUi()
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(receivedTokens).toEqual(['AbCdEfGhIjKlMnOpQrStUvWx'])
+  })
+})

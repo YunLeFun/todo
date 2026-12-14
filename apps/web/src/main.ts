@@ -1,11 +1,13 @@
 import { createPinia } from 'pinia'
 import { createApp } from 'vue'
-import { loadRuntimeConfig } from './config/env'
+import { getTodoConfig, loadRuntimeConfig } from './config/env'
+import { capturePendingInviteFromWindow } from './features/shared/pending-invite'
 import 'virtual:uno.css'
 import './styles/main.css'
 
 async function bootstrap() {
   await loadRuntimeConfig()
+  capturePendingInviteFromWindow(getTodoConfig())
   const [{ default: App }, { router }] = await Promise.all([
     import('./App.vue'),
     import('./router'),

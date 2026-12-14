@@ -1,0 +1,356 @@
+package `fun`.yunle.todo.data.shared
+
+import `fun`.yunle.todo.data.model.TodoBody
+import `fun`.yunle.todo.data.model.TodoChecklistItem
+import `fun`.yunle.todo.data.model.TodoDateTime
+import `fun`.yunle.todo.data.model.TodoImportance
+import `fun`.yunle.todo.data.model.TodoLinkedResource
+import `fun`.yunle.todo.data.model.TodoRecurrence
+import `fun`.yunle.todo.data.model.TodoRecurrencePattern
+import `fun`.yunle.todo.data.model.TodoStatus
+import `fun`.yunle.todo.data.model.TodoTaskItem
+import `fun`.yunle.todo.data.model.TodoTaskValue
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [35])
+class SharedListsTest {
+    private class FakeSharedListApiClient : SharedListApiClient {
+        var listsToReturn: List<SharedListSummary> = emptyList()
+        var snapshotHandler: (suspend (listId: String, knownRevision: String?) -> SharedSnapshotFetchResult)? = null
+        var mutateHandler: (suspend (listId: String, mutationId: String, taskId: String, membershipInstanceId: String, expectedVersion: Int, value: SharedTaskValue?) -> SharedMutationOutcome)? = null
+        var lastKnownRevisionSent: String? = null
+
+        override suspend fun upsertProfile(displayName: String, expectedUid: String?, expectedSessionId: String?): String = displayName
+        override suspend fun listSharedLists(expectedUid: String?, expectedSessionId: String?): List<SharedListSummary> = listsToReturn
+
+        override suspend fun createSharedList(
+            id: String?,
+            title: String,
+            displayName: String?,
+            expectedUid: String?,
+            expectedSessionId: String?,
+        ): SharedListSummary = SharedListSummary(
+            id = id ?: "list-new",
+            title = title,
+            ownerUid = expectedUid ?: "u1",
+            role = SharedListRole.OWNER,
+            membershipInstanceId = "m-1",
+            listRevision = "1",
+            activeTaskCount = 0,
+            completedTaskCount = 0,
+            memberCount = 1,
+            membersPreview = emptyList(),
+            updatedAt = "2026-12-14T00:00:00Z",
+        )
+
+        override suspend fun renameSharedList(listId: String, title: String, expectedUid: String?, expectedSessionId: String?): SharedListSummary =
+            error("unused")
+
+        override suspend fun dissolveSharedList(listId: String, expectedUid: String?, expectedSessionId: String?) {}
+
+        override suspend fun fetchSnapshot(
+            listId: String,
+            knownRevision: String?,
+            expectedUid: String?,
+            expectedSessionId: String?,
+        ): SharedSnapshotFetchResult {
+            lastKnownRevisionSent = knownRevision
+            return snapshotHandler?.invoke(listId, knownRevision)
+                ?: SharedSnapshotFetchResult.NotModified(knownRevision)
+        }
+
+        override suspend fun mutateTask(
+            listId: String,
+            mutationId: String,
+            taskId: String,
+            membershipInstanceId: String,
+            expectedVersion: Int,
+            value: SharedTaskValue?,
+            expectedUid: String?,
+            expectedSessionId: String?,
+        ): SharedMutationOutcome {
+            return mutateHandler?.invoke(listId, mutationId, taskId, membershipInstanceId, expectedVersion, value)
+                ?: SharedMutationOutcome(task = null, listRevision = "1")
+        }
+
+        override suspend fun listInvites(listId: String, expectedUid: String?, expectedSessionId: String?): List<SharedInviteSummary> = emptyList()
+        override suspend fun createInvite(listId: String, expiresInHours: Int?, maxUses: Int?, expectedUid: String?, expectedSessionId: String?): CreatedSharedInvite =
+            error("unused")
+
+        override suspend fun revokeInvite(listId: String, inviteId: String, expectedUid: String?, expectedSessionId: String?) {}
+        override suspend fun removeMember(listId: String, targetUid: String, expectedUid: String?, expectedSessionId: String?) {}
+        override suspend fun previewInvite(token: String, expectedUid: String?, expectedSessionId: String?): SharedInvitePreview = error("unused")
+        override suspend fun joinInvite(token: String, displayName: String?, expectedUid: String?, expectedSessionId: String?): JoinSharedInviteResult =
+            error("unused")
+    }
+
+    @Test
+    fun inviteTokenParserOnlyAcceptsFragmentAndSafeHttpUrls() {
+        assertEquals(
+            "AbCdEfGhIjKlMnOpQrStUv",
+            SharedInviteTokenParser.extractToken("https://todo.yunle.fun/join#token=AbCdEfGhIjKlMnOpQrStUv"),
+        )
+        assertNull(
+            SharedInviteTokenParser.extractToken("https://todo.yunle.fun/join?token=AbCdEfGhIjKlMnOpQrStUv"),
+        )
+        assertNull(
+            SharedInviteTokenParser.extractToken("https://todo.yunle.fun/join?a=1&token=AbCdEfGhIjKlMnOpQrStUv"),
+        )
+        assertNull(
+            SharedInviteTokenParser.extractTokenFromUri("https://evil.example/join#token=AbCdEfGhIjKlMnOpQrStUv", allowedWebOrigin = "https://todo.yunle.fun"),
+        )
+        assertNotNull(
+            SharedInviteTokenParser.extractTokenFromUri("https://todo.yunle.fun/join#token=AbCdEfGhIjKlMnOpQrStUv", allowedWebOrigin = "https://todo.yunle.fun"),
+        )
+        assertNull(SharedInviteTokenParser.extractToken("short"))
+        assertNotNull(safeSharedHttpUrl("https://example.com/a"))
+        assertNull(safeSharedHttpUrl("javascript:alert(1)"))
+    }
+
+    @Test
+    fun copyProjectionDowngradesFieldsAndRespectsPgJsonb32KiBLimit() {
+        val task1 = TodoTaskItem(
+            id = "t1",
+            version = 1,
+            value = TodoTaskValue(
+                title = "项目对齐",
+                status = TodoStatus.NOT_STARTED,
+                listId = "l1",
+                importance = TodoImportance.HIGH,
+                body = TodoBody(content = "<p>Hello<br>World</p>", contentType = "html"),
+                dueDateTime = TodoDateTime(dateTime = "2026-12-20T00:00:00", timeZone = "Asia/Shanghai"),
+                isReminderOn = true,
+                recurrence = TodoRecurrence(
+                    pattern = TodoRecurrencePattern(type = "daily", interval = 1),
+                    rawJson = "{}",
+                ),
+                myDayDate = "2026-12-14",
+                checklistItems = listOf(
+                    TodoChecklistItem(id = "dup", displayName = "步骤一", isChecked = false),
+                    TodoChecklistItem(id = "dup", displayName = "步骤二", isChecked = true),
+                ),
+                linkedResources = listOf(
+                    TodoLinkedResource(id = "r1", webUrl = "https://example.com/doc", displayName = "文档"),
+                    TodoLinkedResource(id = "r2", webUrl = "javascript:evil()", displayName = "坏链接"),
+                ),
+                rawJson = "{}",
+            ),
+            updatedAt = "2026-12-14T00:00:00Z",
+        )
+
+        val hugeChecklist = (0 until 100).map { i ->
+            TodoChecklistItem(
+                id = String.format("00000000-0000-4000-8000-%012d", i),
+                displayName = "测".repeat(95),
+                isChecked = false,
+            )
+        }
+        val task2 = TodoTaskItem(
+            id = "t2",
+            version = 1,
+            value = TodoTaskValue(
+                title = "接近 32KB 上限的任务",
+                status = TodoStatus.NOT_STARTED,
+                listId = "l1",
+                checklistItems = hugeChecklist,
+                rawJson = "{}",
+            ),
+            updatedAt = "2026-12-14T00:00:00Z",
+        )
+
+        val result = SharedCopyProjection.projectPersonalTasks(listOf(task1, task2), timeZoneId = "Asia/Shanghai")
+        assertEquals(2, result.included.size)
+        assertEquals(1, result.droppedHtmlBodyCount)
+        assertEquals(1, result.droppedRecurrenceCount)
+        assertEquals(1, result.droppedMyDayCount)
+        assertEquals(1, result.droppedInvalidLinkCount)
+
+        val p1 = result.included[0].value
+        assertEquals("text", p1.body?.contentType)
+        assertEquals("Hello\nWorld", p1.body?.content)
+        assertEquals(1, p1.linkedResources?.size)
+        assertEquals(2, p1.checklistItems?.size)
+        assertNotEquals(p1.checklistItems?.get(0)?.id, p1.checklistItems?.get(1)?.id)
+
+        val p2 = result.included[1].value
+        assertFalse(SharedCopyProjection.exceedsPayloadLimit(p2))
+        assertTrue(SharedCopyProjection.measurePgJsonbTextBytes(SharedListJson.encodeTaskValue(p2)) <= SharedCopyProjection.MAX_PAYLOAD_BYTES)
+    }
+
+    @Test
+    fun repositorySeparatesETagAndPreventsReplayResurrection() = runTest {
+        val client = FakeSharedListApiClient()
+        val repo = SharedListsRepository(client)
+        repo.setSession(uid = "uid-1", sessionId = "sess-1", displayName = "Alice")
+
+        val summary = SharedListSummary(
+            id = "list-1",
+            title = "项目 A",
+            ownerUid = "uid-1",
+            role = SharedListRole.OWNER,
+            membershipInstanceId = "m-1",
+            listRevision = "10",
+            activeTaskCount = 1,
+            completedTaskCount = 0,
+            memberCount = 1,
+            membersPreview = emptyList(),
+            updatedAt = "2026-12-14T00:00:00Z",
+        )
+        client.listsToReturn = listOf(summary)
+
+        val task1 = SharedTaskRecord(
+            id = "task-1",
+            version = 1,
+            value = SharedTaskValue(title = "旧任务", status = "notStarted"),
+            createdByUid = "uid-1",
+            updatedByUid = "uid-1",
+            createdAt = "2026-12-14T00:00:00Z",
+            updatedAt = "2026-12-14T00:00:00Z",
+        )
+        client.snapshotHandler = { _, _ ->
+            SharedSnapshotFetchResult.Updated(
+                snapshot = SharedListSnapshot(
+                    list = SharedListHeader(
+                        id = "list-1",
+                        title = "项目 A",
+                        ownerUid = "uid-1",
+                        role = SharedListRole.OWNER,
+                        membershipInstanceId = "m-1",
+                        listRevision = "10",
+                        updatedAt = "2026-12-14T00:00:00Z",
+                    ),
+                    members = listOf(
+                        SharedListMember(uid = "uid-1", displayName = "Alice", role = SharedListRole.OWNER, active = true, joinedAt = "2026-12-14T00:00:00Z"),
+                    ),
+                    tasks = listOf(task1),
+                ),
+                etag = "10",
+            )
+        }
+
+        repo.refreshInventory()
+        repo.refreshSnapshot("list-1")
+        assertEquals("10", repo.state.value.snapshotsByListId["list-1"]?.list?.listRevision)
+
+        val deletedTask = task1.copy(version = 2, value = null, deletedAt = "2026-12-14T00:01:00Z")
+        client.mutateHandler = { _, _, _, _, _, value ->
+            if (value == null) {
+                SharedMutationOutcome(task = deletedTask, listRevision = "12")
+            } else {
+                SharedMutationOutcome(task = task1, listRevision = "9")
+            }
+        }
+
+        repo.mutateTask(listId = "list-1", taskId = "task-1", expectedVersion = 1, value = null)
+        assertTrue(repo.state.value.snapshotsByListId["list-1"]?.tasks?.isEmpty() == true)
+
+        repo.refreshSnapshot("list-1")
+        assertEquals("10", client.lastKnownRevisionSent)
+
+        repo.mutateTask(
+            listId = "list-1",
+            taskId = "task-1",
+            expectedVersion = 0,
+            value = SharedTaskValue(title = "不该复活", status = "notStarted"),
+        )
+        assertTrue(repo.state.value.snapshotsByListId["list-1"]?.tasks?.isEmpty() == true)
+    }
+
+    @Test
+    fun repositoryUncachedNotAMemberNoticeAndReset() = runTest {
+        val client = FakeSharedListApiClient()
+        val repo = SharedListsRepository(client)
+        repo.setSession(uid = "uid-1", sessionId = "sess-1", displayName = "Alice")
+
+        client.snapshotHandler = { _, _ ->
+            throw SharedApiException(403, "not_a_member", "removed")
+        }
+        repo.refreshSnapshot("list-1")
+        assertEquals("你已不在该共享清单中，已返回个人待办", repo.state.value.removedListNotice)
+
+        repo.reset()
+        assertNull(repo.state.value.activeUid)
+        assertTrue(repo.state.value.lists.isEmpty())
+        assertTrue(repo.state.value.snapshotsByListId.isEmpty())
+        assertNull(repo.state.value.removedListNotice)
+    }
+
+    @Test
+    fun httpApiClientDecodesTopLevelPreviewHitsMeProfileAndRemovedMembers() = runTest {
+        val snapJson = """
+            {
+              "list": {
+                "id": "list-1",
+                "title": "项目",
+                "ownerUid": "uid-1",
+                "role": "owner",
+                "membershipInstanceId": "m-1",
+                "listRevision": "5",
+                "updatedAt": "2026-12-14T00:00:00Z"
+              },
+              "members": [
+                { "uid": "uid-1", "displayName": "Owner", "role": "owner", "active": true, "joinedAt": "2026-12-14T00:00:00Z" },
+                { "uid": "uid-2", "displayName": "Former", "role": null, "active": false, "joinedAt": null }
+              ],
+              "tasks": []
+            }
+        """.trimIndent()
+        val parsed = SharedListJson.parseSnapshot(JSONObject(snapJson))
+        assertEquals(2, parsed.members.size)
+        assertNull(parsed.members[1].role)
+        assertNull(parsed.members[1].joinedAt)
+
+        val paths = mutableListOf<String>()
+        val apiClient = HttpSharedListApiClient(
+            apiOrigin = "https://todo-api.yunle.fun",
+            tokenProvider = { _, _, _ -> "tok-1" },
+            connectionFactory = { url ->
+                paths.add(url.path)
+                val body = when (url.path) {
+                    "/v1/shared-lists/me/profile" -> """{"displayName":"Alice"}"""
+                    "/v1/shared-invites/preview" -> """{"listId":"list-1","listTitle":"项目","ownerDisplayName":"Bob","memberCount":2,"maxMembers":20,"alreadyMember":false,"expiresAt":"2026-12-21T00:00:00Z"}"""
+                    else -> "{}"
+                }
+                FakeHttpURLConnection(url, 200, body, "uid-1")
+            },
+        )
+        assertEquals("Alice", apiClient.upsertProfile("Alice", "uid-1", "s-1"))
+        val preview = apiClient.previewInvite("AbCdEfGhIjKlMnOpQrStUv", "uid-1", "s-1")
+        assertEquals("list-1", preview.listId)
+        assertEquals("项目", preview.listTitle)
+        assertEquals(listOf("/v1/shared-lists/me/profile", "/v1/shared-invites/preview"), paths)
+    }
+
+    private class FakeHttpURLConnection(
+        url: URL,
+        private val code: Int,
+        private val body: String,
+        private val subjectHeader: String?,
+    ) : HttpURLConnection(url) {
+        override fun disconnect() {}
+        override fun usingProxy(): Boolean = false
+        override fun connect() {}
+        override fun getResponseCode(): Int = code
+        override fun getOutputStream() = ByteArrayOutputStream()
+        override fun getInputStream() = ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
+        override fun getErrorStream() = ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
+        override fun getHeaderField(name: String?): String? =
+            if (name.equals("Yunle-Todo-Subject", ignoreCase = true)) subjectHeader else null
+    }
+}

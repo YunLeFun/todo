@@ -19,7 +19,7 @@ export const MAX_INT64_CURSOR = 9_223_372_036_854_775_807n
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const COMPACT_UUID_RE = /^[0-9a-f]{32}$/i
-const VALID_STATUSES = new Set([
+export const VALID_STATUSES = new Set([
   'notStarted',
   'inProgress',
   'completed',
@@ -40,15 +40,15 @@ export class MutationValidationError extends Error {
   }
 }
 
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
 }
 
-function codePointLength(str: string): number {
+export function codePointLength(str: string): number {
   return [...str].length
 }
 
-function parseUuidToCanonical(raw: string): string | null {
+export function parseUuidToCanonical(raw: string): string | null {
   if (UUID_RE.test(raw))
     return raw.toLowerCase()
   if (COMPACT_UUID_RE.test(raw)) {

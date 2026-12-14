@@ -21,6 +21,7 @@ export interface AuthProfile {
   name?: string
   preferredUsername?: string
   avatarUrl?: string
+  hintVersion?: string
   updatedAt: number
 }
 
