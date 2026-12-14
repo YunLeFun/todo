@@ -373,10 +373,13 @@ public sealed class SqliteTodoStore : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_connection is not null)
+        var conn = _connection;
+        _connection = null;
+        if (conn is not null)
         {
-            await _connection.DisposeAsync().ConfigureAwait(false);
-            _connection = null;
+            await conn.CloseAsync().ConfigureAwait(false);
+            SqliteConnection.ClearPool(conn);
+            await conn.DisposeAsync().ConfigureAwait(false);
         }
         _dbLock.Dispose();
     }
