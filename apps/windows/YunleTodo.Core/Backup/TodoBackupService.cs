@@ -39,7 +39,7 @@ public static class TodoBackupService
     public const string FormatId = "yunlefun/todo-backup";
     public const int CurrentVersion = 1;
 
-    private static readonly JsonSerializerOptions PrettyOptions = new(TodoJson.SerializerOptions)
+    private static readonly JsonSerializerOptions PrettyOptions = new(TodoJson.CamelCaseOptions)
     {
         WriteIndented = true,
     };
@@ -83,7 +83,7 @@ public static class TodoBackupService
         if (string.IsNullOrWhiteSpace(rawJson))
             throw new InvalidDataException("备份文件为空。");
 
-        var parsed = JsonSerializer.Deserialize<TodoBackupFile>(rawJson, TodoJson.SerializerOptions)
+        var parsed = JsonSerializer.Deserialize<TodoBackupFile>(rawJson, TodoJson.CamelCaseOptions)
             ?? throw new InvalidDataException("无法解析备份文件 JSON。");
 
         if (!string.Equals(parsed.Format, FormatId, StringComparison.Ordinal))

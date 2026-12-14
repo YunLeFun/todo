@@ -311,7 +311,7 @@ public sealed class HttpTodoAttachmentApiClient : ITodoAttachmentApiClient
         CancellationToken cancellationToken)
     {
         var uri = new Uri($"{_deployment.ApiOrigin.TrimEnd('/')}{path}", UriKind.Absolute);
-        var jsonBody = body is null ? null : JsonSerializer.Serialize(body, TodoJson.SerializerOptions);
+        var jsonBody = body is null ? null : JsonSerializer.Serialize(body, TodoJson.CamelCaseOptions);
 
         var token = await GetTokenAsync(expectedSubject, forceRefresh: false, cancellationToken).ConfigureAwait(false);
         var response = await SendOnceAsync(method, uri, jsonBody, token, cancellationToken).ConfigureAwait(false);
@@ -342,7 +342,7 @@ public sealed class HttpTodoAttachmentApiClient : ITodoAttachmentApiClient
         if (!ok)
             throw ParseError(status, raw);
 
-        return JsonSerializer.Deserialize<TRes>(raw, TodoJson.SerializerOptions)
+        return JsonSerializer.Deserialize<TRes>(raw, TodoJson.CamelCaseOptions)
             ?? throw new TodoApiException(status, "invalid_response", "服务端返回了空响应");
     }
 
@@ -381,7 +381,7 @@ public sealed class HttpTodoAttachmentApiClient : ITodoAttachmentApiClient
         {
             try
             {
-                var env = JsonSerializer.Deserialize<ErrorEnvelope>(raw, TodoJson.SerializerOptions);
+                var env = JsonSerializer.Deserialize<ErrorEnvelope>(raw, TodoJson.CamelCaseOptions);
                 if (env is not null)
                 {
                     var code = string.IsNullOrWhiteSpace(env.Error) ? $"http_{status}" : env.Error;

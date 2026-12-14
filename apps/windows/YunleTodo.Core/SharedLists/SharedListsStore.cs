@@ -34,7 +34,7 @@ public sealed class SharedListsStore : IAsyncDisposable
             await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
             while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                var parsed = JsonSerializer.Deserialize<SharedListSummary>(reader.GetString(0), TodoJson.SerializerOptions);
+                var parsed = JsonSerializer.Deserialize<SharedListSummary>(reader.GetString(0), TodoJson.CamelCaseOptions);
                 if (parsed is not null)
                     results.Add(parsed);
             }
@@ -71,7 +71,7 @@ public sealed class SharedListsStore : IAsyncDisposable
                     """;
                 insCmd.Parameters.AddWithValue("$id", list.Id);
                 insCmd.Parameters.AddWithValue("$updatedAt", list.UpdatedAt);
-                insCmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(list, TodoJson.SerializerOptions));
+                insCmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(list, TodoJson.CamelCaseOptions));
                 await insCmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
             }
 
@@ -97,7 +97,7 @@ public sealed class SharedListsStore : IAsyncDisposable
                 return (null, null);
 
             var etag = reader.IsDBNull(0) ? null : reader.GetString(0);
-            var snapshot = JsonSerializer.Deserialize<SharedListSnapshot>(reader.GetString(1), TodoJson.SerializerOptions);
+            var snapshot = JsonSerializer.Deserialize<SharedListSnapshot>(reader.GetString(1), TodoJson.CamelCaseOptions);
             return (snapshot, etag);
         }
         finally
@@ -122,7 +122,7 @@ public sealed class SharedListsStore : IAsyncDisposable
                 """;
             cmd.Parameters.AddWithValue("$id", listId);
             cmd.Parameters.AddWithValue("$etag", (object?)etag ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(snapshot, TodoJson.SerializerOptions));
+            cmd.Parameters.AddWithValue("$json", JsonSerializer.Serialize(snapshot, TodoJson.CamelCaseOptions));
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
         finally
@@ -222,10 +222,13 @@ public sealed class SharedListsStore : IAsyncDisposable
         await _lock.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_connection is not null)
+            var conn = _connection;
+            _connection = null;
+            if (conn is not null)
             {
-                await _connection.DisposeAsync().ConfigureAwait(false);
-                _connection = null;
+                await conn.CloseAsync().ConfigureAwait(false);
+                SqliteConnection.ClearPool(conn);
+                await conn.DisposeAsync().ConfigureAwait(false);
             }
         }
         finally

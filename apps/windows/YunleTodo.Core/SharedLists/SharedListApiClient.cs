@@ -154,7 +154,7 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
             return new SharedSnapshotFetchResult(NotModified: true, Snapshot: null, ETag: etag);
 
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        var snapshot = JsonSerializer.Deserialize<SharedListSnapshot>(body, TodoJson.SerializerOptions)
+        var snapshot = JsonSerializer.Deserialize<SharedListSnapshot>(body, TodoJson.CamelCaseOptions)
             ?? throw new SharedApiException((int)response.StatusCode, "invalid_response", "共享清单快照响应无效");
         return new SharedSnapshotFetchResult(NotModified: false, Snapshot: snapshot, ETag: etag ?? snapshot.List.ListRevision);
     }
@@ -259,7 +259,7 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
     {
         string? jsonBody = body is null
             ? null
-            : JsonSerializer.Serialize(body, TodoJson.SerializerOptions);
+            : JsonSerializer.Serialize(body, TodoJson.CamelCaseOptions);
 
         using var response = await SendAuthorizedAsync(
             () =>
@@ -275,7 +275,7 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
             cancellationToken).ConfigureAwait(false);
 
         var raw = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
-        return JsonSerializer.Deserialize<TRes>(raw, TodoJson.SerializerOptions)
+        return JsonSerializer.Deserialize<TRes>(raw, TodoJson.CamelCaseOptions)
             ?? throw new SharedApiException((int)response.StatusCode, "invalid_response", "共享清单响应为空");
     }
 
@@ -353,7 +353,7 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
         {
             try
             {
-                var env = JsonSerializer.Deserialize<ErrorEnvelope>(raw, TodoJson.SerializerOptions);
+                var env = JsonSerializer.Deserialize<ErrorEnvelope>(raw, TodoJson.CamelCaseOptions);
                 if (env is not null)
                 {
                     var code = string.IsNullOrWhiteSpace(env.Error) ? $"http_{status}" : env.Error;

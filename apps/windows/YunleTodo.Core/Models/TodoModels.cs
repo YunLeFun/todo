@@ -405,6 +405,13 @@ public static class TodoJson
         PropertyNamingPolicy = null,
     };
 
+    public static readonly JsonSerializerOptions CamelCaseOptions = new(JsonSerializerDefaults.Web)
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
     public static TodoListValue? ParseListValue(string? rawJson)
     {
         if (string.IsNullOrWhiteSpace(rawJson))
