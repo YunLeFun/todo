@@ -39,6 +39,7 @@ public sealed class WindowsDesktopShellService : IDisposable
     private const int CmdShowWindow = 1001;
     private const int CmdQuickAdd = 1002;
     private const int CmdExitApp = 1003;
+    private const int CmdToggleWidget = 1004;
 
     private const int SwHide = 0;
     private const int SwShow = 5;
@@ -48,6 +49,7 @@ public sealed class WindowsDesktopShellService : IDisposable
     private readonly nint _hwnd;
     private readonly Action _onQuickAddActivated;
     private readonly Action _onExitRequested;
+    private readonly Action? _onToggleWidgetRequested;
     private readonly WndProcDelegate _wndProcDelegate;
     private nint _prevWndProc;
     private nint _trayIconHandle;
@@ -61,11 +63,13 @@ public sealed class WindowsDesktopShellService : IDisposable
     public WindowsDesktopShellService(
         Window window,
         Action onQuickAddActivated,
-        Action onExitRequested)
+        Action onExitRequested,
+        Action? onToggleWidgetRequested = null)
     {
         _hwnd = WindowNative.GetWindowHandle(window);
         _onQuickAddActivated = onQuickAddActivated;
         _onExitRequested = onExitRequested;
+        _onToggleWidgetRequested = onToggleWidgetRequested;
         _wndProcDelegate = WindowProc;
 
         _prevWndProc = SetWindowLongPtrW(_hwnd, GwlWndProc, Marshal.GetFunctionPointerForDelegate(_wndProcDelegate));
@@ -170,6 +174,10 @@ public sealed class WindowsDesktopShellService : IDisposable
                     ShowAndActivate();
                     _onQuickAddActivated();
                 }
+                else if (cmd == CmdToggleWidget)
+                {
+                    _onToggleWidgetRequested?.Invoke();
+                }
                 else if (cmd == CmdExitApp)
                 {
                     _onExitRequested();
@@ -194,6 +202,8 @@ public sealed class WindowsDesktopShellService : IDisposable
         {
             AppendMenuW(menu, MfString, CmdShowWindow, "显示云待办");
             AppendMenuW(menu, MfString, CmdQuickAdd, "快速添加 (Ctrl+Alt+T)");
+            if (_onToggleWidgetRequested is not null)
+                AppendMenuW(menu, MfString, CmdToggleWidget, "显示/隐藏桌面挂件");
             AppendMenuW(menu, MfSeparator, 0, null);
             AppendMenuW(menu, MfString, CmdExitApp, "退出云待办");
 
@@ -206,6 +216,10 @@ public sealed class WindowsDesktopShellService : IDisposable
             {
                 ShowAndActivate();
                 _onQuickAddActivated();
+            }
+            else if (selected == CmdToggleWidget)
+            {
+                _onToggleWidgetRequested?.Invoke();
             }
             else if (selected == CmdExitApp)
             {

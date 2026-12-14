@@ -103,6 +103,8 @@ public sealed record TodoTaskItem(
     public bool IsReminderOn => Value.IsReminderOn == true;
     public string CheckGlyph => IsCompleted ? "\uE73E" : "\uEA3A";
     public string StarGlyph => IsImportant ? "\uE735" : "\uE734";
+    public bool IsInMyDay(DateOnly today) => string.Equals(MyDayDate, TodoJson.FormatDateKey(today), StringComparison.Ordinal);
+    public bool IsOverdue(DateOnly today) => !IsCompleted && DueDate.HasValue && DueDate.Value < today;
     public string Subtitle
     {
         get
@@ -143,7 +145,8 @@ public sealed record TodoWorkspaceSnapshot(
     string Cursor,
     long? LastSyncedAtMs,
     int MigratableGuestCount,
-    ListGroupPreferences? GroupPreferences = null
+    ListGroupPreferences? GroupPreferences = null,
+    int OverdueCount = 0
 )
 {
     public ListGroupPreferences ResolvedGroupPreferences => GroupPreferences ?? ListGroupPreferences.Empty;
@@ -249,6 +252,7 @@ public sealed class TodoRepository : IAsyncDisposable
         var myDayCount = activeTasks.Count(t => string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal));
         var importantCount = activeTasks.Count(t => t.IsImportant);
         var plannedCount = activeTasks.Count(t => t.DueDate.HasValue);
+        var overdueCount = activeTasks.Count(t => t.DueDate.HasValue && t.DueDate.Value < today);
         var inboxCount = activeTasks.Count(t => string.IsNullOrWhiteSpace(t.ListId));
 
         var migratableGuestCount = await GetMigratableGuestCountAsync(cancellationToken).ConfigureAwait(false);
@@ -267,7 +271,8 @@ public sealed class TodoRepository : IAsyncDisposable
             Cursor: cursor,
             LastSyncedAtMs: lastSyncedAt,
             MigratableGuestCount: migratableGuestCount,
-            GroupPreferences: groupPrefs);
+            GroupPreferences: groupPrefs,
+            OverdueCount: overdueCount);
     }
 
     public async Task<string> CreateListAsync(string title, CancellationToken cancellationToken = default)

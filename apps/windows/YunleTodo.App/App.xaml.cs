@@ -120,6 +120,7 @@ public partial class App : Application
             if (string.Equals(uri.Scheme, TodoDeploymentConfig.WindowsRedirectScheme, StringComparison.OrdinalIgnoreCase))
             {
                 _authBroker.TryDeliverActivationUri(uri);
+                _window?.RestoreAndActivate();
                 return;
             }
 
@@ -135,6 +136,7 @@ public partial class App : Application
                 {
                     _window?.NotifyDeepLinkReceived(uri);
                 }
+                _window?.RestoreAndActivate();
             }
             return;
         }
@@ -148,7 +150,11 @@ public partial class App : Application
                 _pendingToastAction = parsed.Value;
                 _ = FlushPendingActivationsAsync();
             }
+            return;
         }
+
+        // Restore main window when re-launched from Start Menu / Taskbar while running or hidden to tray.
+        _window?.RestoreAndActivate();
     }
 
     protected override void OnLaunched(Microsoft.UI.Xaml.LaunchActivatedEventArgs args)

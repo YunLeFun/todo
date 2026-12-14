@@ -294,4 +294,120 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         vmReloaded.SelectCustomList(listId);
         Assert.Equal(TodoTaskViewMode.ByTag, vmReloaded.CurrentViewMode);
     }
+
+    [Fact]
+    public async Task TagColorIndexSearchQueryAndOverdueCountWorkDeterministically()
+    {
+        Assert.Equal(0, TodoTagHelper.ColorIndex("红色类别"));
+        Assert.Equal(0, TodoTagHelper.ColorIndex("Red category"));
+        Assert.Equal(4, TodoTagHelper.ColorIndex("blue"));
+        Assert.Equal(5, TodoTagHelper.ColorIndex("紫色"));
+        Assert.Equal(TodoTagHelper.ColorIndex("工作"), TodoTagHelper.ColorIndex("#工作"));
+
+        var today = new DateOnly(2026, 12, 14);
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.ReloadSnapshotAsync();
+
+        var overdueId = await repo.CreateTaskAsync("提交季度总结", dueDate: today.AddDays(-2), today: today);
+        await repo.UpdateTaskDetailsAsync(overdueId, note: "包含 Q4 财务核对", tags: ["财务"], today: today);
+
+        var completedPastId = await repo.CreateTaskAsync("已完成旧任务", dueDate: today.AddDays(-5), today: today);
+        await repo.ToggleTaskCompletedAsync(completedPastId, today);
+
+        var futureId = await repo.CreateTaskAsync("采购办公用品", dueDate: today.AddDays(1), today: today);
+
+        await vm.ReloadSnapshotAsync();
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+
+        Assert.Equal(1, vm.OverdueCount);
+        Assert.Equal(2, vm.ActiveTasks.Count);
+        Assert.Equal(1, vm.GetTagActiveCount("财务"));
+
+        // Search by title
+        vm.SearchQuery = "采购";
+        Assert.Single(vm.ActiveTasks);
+        Assert.Equal(futureId, vm.ActiveTasks[0].Id);
+
+        // Search by note
+        vm.SearchQuery = "Q4";
+        Assert.Single(vm.ActiveTasks);
+        Assert.Equal(overdueId, vm.ActiveTasks[0].Id);
+
+        // Search by #tag
+        vm.SearchQuery = "#财务";
+        Assert.Single(vm.ActiveTasks);
+        Assert.Equal(overdueId, vm.ActiveTasks[0].Id);
+
+        // Clearing SearchQuery restores all active tasks
+        vm.SearchQuery = "";
+        Assert.Equal(2, vm.ActiveTasks.Count);
+    }
+
+    [Fact]
+    public async Task DesktopWidgetPreferencesStoreAndViewModelWidgetHelpersWork()
+    {
+        var prefsPath = Path.Combine(_tempDir, "nested", "desktop-widget.json");
+        var store = new DesktopWidgetPreferencesStore(prefsPath);
+
+        var initial = store.Load();
+        Assert.False(initial.IsOpen);
+        Assert.Equal("MyDay", initial.Filter);
+
+        store.Save(new DesktopWidgetPreferences
+        {
+            IsOpen = true,
+            IsAlwaysOnTop = true,
+            IsLocked = true,
+            Filter = "Important",
+            X = 120,
+            Y = 80,
+            Width = 100,  // below min -> clamped to 260
+            Height = 2000, // above max -> clamped to 1000
+        });
+
+        var reloaded = store.Load();
+        Assert.True(reloaded.IsOpen);
+        Assert.True(reloaded.IsAlwaysOnTop);
+        Assert.True(reloaded.IsLocked);
+        Assert.Equal("Important", reloaded.Filter);
+        Assert.Equal(120, reloaded.X);
+        Assert.Equal(80, reloaded.Y);
+        Assert.Equal(260, reloaded.Width);
+        Assert.Equal(1000, reloaded.Height);
+
+        var today = new DateOnly(2026, 12, 14);
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.ReloadSnapshotAsync();
+        vm.SelectSmartFilter(TodoSmartFilter.Inbox);
+
+        var myDayId = await vm.QuickAddTaskForFilterAsync("晨会准备 #工作", TodoSmartFilter.MyDay);
+        var impId = await vm.QuickAddTaskForFilterAsync("审批合同", TodoSmartFilter.Important);
+        var planId = await vm.QuickAddTaskForFilterAsync("周报归档", TodoSmartFilter.Planned);
+
+        Assert.NotNull(myDayId);
+        Assert.NotNull(impId);
+        Assert.NotNull(planId);
+        Assert.Equal(TodoSmartFilter.Inbox, vm.CurrentFilter);
+
+        var myDayTasks = vm.GetWidgetTasks(TodoSmartFilter.MyDay);
+        Assert.Single(myDayTasks);
+        Assert.Equal(myDayId, myDayTasks[0].Id);
+        Assert.Equal(["工作"], myDayTasks[0].Tags);
+
+        var impTasks = vm.GetWidgetTasks(TodoSmartFilter.Important);
+        Assert.Single(impTasks);
+        Assert.Equal(impId, impTasks[0].Id);
+
+        var planTasks = vm.GetWidgetTasks(TodoSmartFilter.Planned);
+        Assert.Single(planTasks);
+        Assert.Equal(planId, planTasks[0].Id);
+
+        Assert.Equal(3, vm.GetWidgetTasks(TodoSmartFilter.All).Count);
+    }
 }

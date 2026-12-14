@@ -63,7 +63,7 @@
           </uap:Protocol>
         </uap:Extension>
         <!-- Opt-in startup task (Disabled by default; user toggles in Settings) -->
-        <desktop:Extension Category="windows.startupTask" Executable="$targetnametoken$.exe" EntryPoint="$targetentrypoint$">
+        <desktop:Extension Category="windows.startupTask" Executable="YunleTodo.App.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask
             TaskId="YunleTodoStartupTask"
             Enabled="false"
@@ -72,7 +72,7 @@
         <!-- Out-of-process COM server hosting Windows 11 Widget Provider -->
         <com:Extension Category="windows.comServer">
           <com:ComServer>
-            <com:ExeServer Executable="$targetnametoken$.exe" Arguments="-RegisterProcessAsComServer" DisplayName="云待办桌面小组件服务">
+            <com:ExeServer Executable="YunleTodo.App.exe" Arguments="-RegisterProcessAsComServer" DisplayName="云待办桌面小组件服务">
               <com:Class Id="7F3A1D4B-9C2E-4A81-B6F0-2E91C4A58D10" DisplayName="YunleTodoWidgetProvider" />
             </com:ExeServer>
           </com:ComServer>

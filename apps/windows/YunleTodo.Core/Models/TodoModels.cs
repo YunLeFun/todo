@@ -575,6 +575,34 @@ public static class TodoTagHelper
         "紫色类别",
     ];
 
+    private static readonly Dictionary<string, int> PresetColorAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["红色类别"] = 0,
+        ["red category"] = 0,
+        ["red"] = 0,
+        ["红色"] = 0,
+        ["橙色类别"] = 1,
+        ["orange category"] = 1,
+        ["orange"] = 1,
+        ["橙色"] = 1,
+        ["黄色类别"] = 2,
+        ["yellow category"] = 2,
+        ["yellow"] = 2,
+        ["黄色"] = 2,
+        ["绿色类别"] = 3,
+        ["green category"] = 3,
+        ["green"] = 3,
+        ["绿色"] = 3,
+        ["蓝色类别"] = 4,
+        ["blue category"] = 4,
+        ["blue"] = 4,
+        ["蓝色"] = 4,
+        ["紫色类别"] = 5,
+        ["purple category"] = 5,
+        ["purple"] = 5,
+        ["紫色"] = 5,
+    };
+
     private static readonly Regex QuickAddTagTokenRegex = new(@"(?:^|\s)([#＃][^\s#＃]+)", RegexOptions.Compiled);
     private static readonly Regex TrailingTagQueryRegex = new(@"(?:^|\s)([#＃]([^\s#＃]*))$", RegexOptions.Compiled);
     private static readonly Regex MultiSpaceRegex = new(@"[ \t]{2,}", RegexOptions.Compiled);
@@ -652,6 +680,22 @@ public static class TodoTagHelper
     {
         var safe = StripUnsafeCharacters(raw).Normalize(NormalizationForm.FormC);
         return ControlSpaceRegex.Replace(safe, " ").Trim().ToLowerInvariant();
+    }
+
+    public static string CanonicalKey(string raw) =>
+        NormalizeSingle(raw, maxLength: null).ToLowerInvariant();
+
+    public static int ColorIndex(string raw)
+    {
+        var canonical = CanonicalKey(raw);
+        var key = string.IsNullOrEmpty(canonical) ? TagKey(raw) : canonical;
+        if (PresetColorAliases.TryGetValue(key, out var presetIdx))
+            return presetIdx;
+
+        uint hash = 0;
+        foreach (var ch in key)
+            hash = unchecked(hash * 31u + ch);
+        return (int)(hash % 6u);
     }
 
     public static IReadOnlyList<TodoTagCountItem> TagCountsFromLists(IEnumerable<IEnumerable<string>> tagLists)

@@ -23,8 +23,6 @@ public sealed record TodoDeploymentConfig
         "offline_access",
         "todos:read",
         "todos:write",
-        "account:deletion:read",
-        "account:deletion:write",
     ];
 
     public required string DeploymentKey { get; init; }

@@ -31,6 +31,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
     private string? _selectedListId;
     private string? _selectedTagFilter;
+    private string _searchQuery = "";
     private TodoTagFilter _inViewTagFilter = TodoTagFilter.All;
     private readonly Dictionary<string, TodoTaskViewMode> _viewModeByKey = new(StringComparer.OrdinalIgnoreCase);
     private int _uncategorizedCount;
@@ -57,6 +58,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private int _myDayCount;
     private int _importantCount;
     private int _plannedCount;
+    private int _overdueCount;
     private int _allActiveCount;
     private int _inboxCount;
     private string _currentViewTitle = "我的一天";
@@ -133,7 +135,37 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             ActiveTasks,
             t => t.Tags,
             tagFilter: _inViewTagFilter,
-            searchQuery: searchQuery);
+            searchQuery: searchQuery ?? _searchQuery);
+
+    public DateOnly Today => _todayProvider();
+
+    public string SearchQuery
+    {
+        get => _searchQuery;
+        set
+        {
+            var normalized = value ?? "";
+            if (SetProperty(ref _searchQuery, normalized))
+                ApplyCurrentFilter();
+        }
+    }
+
+    public string ResolveListTitle(string? listId)
+    {
+        if (string.IsNullOrWhiteSpace(listId))
+            return "任务";
+        return CustomLists.FirstOrDefault(l => string.Equals(l.Id, listId, StringComparison.OrdinalIgnoreCase))?.Title ?? "任务";
+    }
+
+    public int GetTagActiveCount(string tag)
+    {
+        var key = TodoTagHelper.TagKey(tag);
+        if (string.IsNullOrEmpty(key))
+            return 0;
+        return _allTasks.Count(t =>
+            !t.IsCompleted
+            && TodoTagHelper.ReadTaskTags(t.Tags).Any(tt => string.Equals(TodoTagHelper.TagKey(tt), key, StringComparison.OrdinalIgnoreCase)));
+    }
 
     public TodoSmartFilter CurrentFilter
     {
@@ -308,6 +340,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         private set => SetProperty(ref _plannedCount, value);
     }
 
+    public int OverdueCount
+    {
+        get => _overdueCount;
+        private set => SetProperty(ref _overdueCount, value);
+    }
+
     public int AllActiveCount
     {
         get => _allActiveCount;
@@ -383,6 +421,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         MyDayCount = snapshot.MyDayCount;
         ImportantCount = snapshot.ImportantCount;
         PlannedCount = snapshot.PlannedCount;
+        OverdueCount = snapshot.OverdueCount;
         AllActiveCount = snapshot.AllActiveCount;
         InboxCount = snapshot.InboxCount;
         PendingOutboxCount = snapshot.PendingOutboxCount;
@@ -706,6 +745,61 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public IReadOnlyList<TodoTaskItem> GetAllTasksSnapshot() => _allTasks;
 
+    public IReadOnlyList<TodoTaskItem> GetWidgetTasks(TodoSmartFilter filter, int maxCount = 30)
+    {
+        var todayKey = TodoJson.FormatDateKey(_todayProvider());
+        IEnumerable<TodoTaskItem> query = filter switch
+        {
+            TodoSmartFilter.MyDay => _allTasks.Where(t => !t.IsCompleted && string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal)),
+            TodoSmartFilter.Important => _allTasks.Where(t => !t.IsCompleted && t.IsImportant),
+            TodoSmartFilter.Planned => _allTasks.Where(t => !t.IsCompleted && t.DueDate.HasValue),
+            _ => _allTasks.Where(t => !t.IsCompleted),
+        };
+
+        return query
+            .OrderByDescending(t => t.IsImportant)
+            .ThenBy(t => t.DueDate ?? DateOnly.MaxValue)
+            .ThenBy(t => t.UpdatedAt, StringComparer.Ordinal)
+            .Take(Math.Max(1, maxCount))
+            .ToList();
+    }
+
+    public async Task<string?> QuickAddTaskForFilterAsync(
+        string rawTitle,
+        TodoSmartFilter targetFilter,
+        CancellationToken cancellationToken = default)
+    {
+        var parsed = TodoTagHelper.ParseQuickAddTags(rawTitle);
+        if (string.IsNullOrEmpty(parsed.Title))
+            return null;
+
+        var today = _todayProvider();
+        var important = targetFilter == TodoSmartFilter.Important;
+        var addToMyDay = targetFilter == TodoSmartFilter.MyDay;
+        DateOnly? dueDate = targetFilter == TodoSmartFilter.Planned ? today : null;
+
+        var createdId = await _repository.CreateTaskAsync(
+            parsed.Title,
+            listId: null,
+            important: important,
+            dueDate: dueDate,
+            addToMyDay: addToMyDay,
+            today: today,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (parsed.Tags.Count > 0)
+        {
+            await _repository.UpdateTaskDetailsAsync(
+                createdId,
+                tags: parsed.Tags,
+                today: today,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+
+        await ReloadSnapshotAsync(cancellationToken).ConfigureAwait(false);
+        return createdId;
+    }
+
     public async Task AddChecklistStepAsync(string stepTitle, CancellationToken cancellationToken = default)
     {
         if (SelectedTask is null || string.IsNullOrWhiteSpace(stepTitle))
@@ -911,6 +1005,17 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         IEnumerable<TodoTaskItem> filtered = _inViewTagFilter.IsAll
             ? baseList
             : baseList.Where(t => _inViewTagFilter.Matches(t.Tags));
+
+        if (!string.IsNullOrWhiteSpace(_searchQuery))
+        {
+            var needle = _searchQuery.Trim();
+            var tagNeedle = TodoTagHelper.NormalizeSingle(needle, maxLength: null);
+            filtered = filtered.Where(t =>
+                t.Title.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || t.NoteText.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(tagNeedle) && t.Tags.Any(tag => tag.Contains(tagNeedle, StringComparison.OrdinalIgnoreCase)))
+                || (!string.IsNullOrWhiteSpace(t.ListId) && ResolveListTitle(t.ListId).Contains(needle, StringComparison.OrdinalIgnoreCase)));
+        }
 
         CurrentViewTitle = CurrentFilter switch
         {

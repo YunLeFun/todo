@@ -18,7 +18,9 @@ public sealed class TodoDeploymentConfigTests
         var authConfig = official.ToYunleAuthConfig();
         Assert.Equal("fun.yunle.todo.windows:/oauth/callback", authConfig.Redirect.UriString);
         Assert.Contains("todos:write", authConfig.Scopes);
-        Assert.Contains("account:deletion:write", authConfig.Scopes);
+        Assert.Contains("todos:read", authConfig.Scopes);
+        Assert.DoesNotContain("account:deletion:read", authConfig.Scopes);
+        Assert.DoesNotContain("account:deletion:write", authConfig.Scopes);
     }
 
     [Fact]
