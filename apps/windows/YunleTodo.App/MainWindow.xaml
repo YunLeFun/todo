@@ -3,52 +3,264 @@
     x:Class="YunleTodo.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:repo="using:YunleTodo.Core.Repository"
+    xmlns:models="using:YunleTodo.Core.Models"
+    xmlns:sync="using:YunleTodo.Core.Sync"
     Title="云待办 · Windows">
 
     <Window.SystemBackdrop>
         <MicaBackdrop />
     </Window.SystemBackdrop>
 
-    <Grid RowDefinitions="Auto,*">
+    <Grid x:Name="RootGrid" RowDefinitions="Auto,*">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="N" Modifiers="Control" Invoked="OnQuickAddAcceleratorInvoked" />
+            <KeyboardAccelerator Key="R" Modifiers="Control" Invoked="OnSyncAcceleratorInvoked" />
+            <KeyboardAccelerator Key="F5" Invoked="OnSyncAcceleratorInvoked" />
+        </Grid.KeyboardAccelerators>
+
+        <!-- Top Bar -->
         <Border Grid.Row="0" Padding="16,10" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
-                <StackPanel Grid.Column="0" Spacing="2">
-                    <TextBlock Text="云待办 · Windows (Phase 0 骨架)" Style="{ThemeResource BodyStrongTextBlockStyle}" />
-                    <TextBlock x:Name="StatusText" Text="分区: guest (离线)" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8">
+                <StackPanel Grid.Column="0" Spacing="2" VerticalAlignment="Center">
+                    <TextBlock Text="云待办 · Windows" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                    <TextBlock x:Name="AccountStatusText" Text="离线访客 · 分区: guest" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </StackPanel>
-                <Button x:Name="SignInButton" Grid.Column="1" Content="登录云乐坊账号" Click="OnSignInClick" />
-                <Button x:Name="SignOutButton" Grid.Column="2" Content="退出登录" IsEnabled="False" Click="OnSignOutClick" />
+
+                <ProgressRing x:Name="SyncProgressRing" Grid.Column="1" Width="18" Height="18" IsActive="False" Visibility="Collapsed" VerticalAlignment="Center" />
+                <TextBlock x:Name="LastSyncedTextBlock" Grid.Column="2" Text="尚未同步" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                <Button x:Name="SyncButton" Grid.Column="3" Content="立即同步" Click="OnSyncClick" />
+                <Button x:Name="DeploymentButton" Grid.Column="4" Content="部署设置" Click="OnDeploymentSettingsClick" />
+                <StackPanel Grid.Column="5" Orientation="Horizontal" Spacing="6">
+                    <Button x:Name="SignInButton" Content="登录云乐坊账号" Style="{ThemeResource AccentButtonStyle}" Click="OnSignInClick" />
+                    <Button x:Name="SwitchAccountButton" Content="切换账号" Visibility="Collapsed" Click="OnSwitchAccountClick" />
+                    <Button x:Name="SignOutButton" Content="退出" Visibility="Collapsed" Click="OnSignOutClick" />
+                </StackPanel>
             </Grid>
         </Border>
 
-        <NavigationView
-            Grid.Row="1"
-            PaneDisplayMode="Left"
-            IsBackButtonVisible="Collapsed"
-            IsSettingsVisible="False">
-            <NavigationView.MenuItems>
-                <NavigationViewItem Content="我的一天" Icon="Home" IsSelected="True" />
-                <NavigationViewItem Content="重要" Icon="Favorite" />
-                <NavigationViewItem Content="计划内" Icon="Calendar" />
-                <NavigationViewItem Content="全部待办" Icon="List" />
-            </NavigationView.MenuItems>
-
-            <Grid ColumnDefinitions="2*,1*" ColumnSpacing="12" Padding="16">
-                <Border Grid.Column="0" CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
-                    <StackPanel Spacing="10">
-                        <TextBlock Text="任务列表（Phase 1 接入 SQLite 离线分区）" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                        <TextBox x:Name="DeploymentOriginBox" Header="自建部署 Origin（留空使用官方 todo-api.yunle.fun）" PlaceholderText="https://todo.example.com" />
-                        <Button Content="应用部署配置" Click="OnApplyDeploymentClick" />
+        <!-- Three-Column Desktop Workspace -->
+        <Grid Grid.Row="1" ColumnDefinitions="240,*,340">
+            <!-- Left Column: Smart Views & Custom Lists -->
+            <Border Grid.Column="0" Padding="12" BorderThickness="0,0,1,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="10">
+                    <StackPanel Grid.Row="0" Spacing="4">
+                        <Button x:Name="NavMyDayBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnSmartNavClick" Tag="MyDay">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="我的一天" />
+                                <TextBlock x:Name="MyDayCountText" Grid.Column="1" Text="0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </Button>
+                        <Button x:Name="NavImportantBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnSmartNavClick" Tag="Important">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="重要" />
+                                <TextBlock x:Name="ImportantCountText" Grid.Column="1" Text="0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </Button>
+                        <Button x:Name="NavPlannedBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnSmartNavClick" Tag="Planned">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="计划内" />
+                                <TextBlock x:Name="PlannedCountText" Grid.Column="1" Text="0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </Button>
+                        <Button x:Name="NavAllBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnSmartNavClick" Tag="All">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="全部待办" />
+                                <TextBlock x:Name="AllCountText" Grid.Column="1" Text="0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </Button>
+                        <Button x:Name="NavInboxBtn" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Click="OnSmartNavClick" Tag="Inbox">
+                            <Grid ColumnDefinitions="*,Auto">
+                                <TextBlock Text="任务 (收件箱)" />
+                                <TextBlock x:Name="InboxCountText" Grid.Column="1" Text="0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                            </Grid>
+                        </Button>
                     </StackPanel>
-                </Border>
 
-                <Border Grid.Column="1" CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
-                    <StackPanel Spacing="8">
-                        <TextBlock Text="详情 Inspector" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                        <TextBlock x:Name="DeepLinkText" Text="深链状态：等待激活" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Border Grid.Row="1" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+
+                    <Grid Grid.Row="2" RowDefinitions="Auto,*" RowSpacing="6">
+                        <TextBlock Text="自定义清单" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                        <ListView x:Name="CustomListsView" Grid.Row="1" SelectionMode="Single" SelectionChanged="OnCustomListSelectionChanged">
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="repo:TodoListItem">
+                                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6" Padding="2,4">
+                                        <Grid.ContextFlyout>
+                                            <MenuFlyout>
+                                                <MenuFlyoutItem Text="重命名清单" Tag="{x:Bind Id}" Click="OnRenameListClick" />
+                                                <MenuFlyoutItem Text="删除清单" Tag="{x:Bind Id}" Click="OnDeleteListClick" />
+                                            </MenuFlyout>
+                                        </Grid.ContextFlyout>
+                                        <TextBlock Text="{x:Bind Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Grid.Column="1" Text="{x:Bind ActiveTaskCount}" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <Button Grid.Column="2" Padding="4" Background="Transparent" BorderThickness="0">
+                                            <FontIcon Glyph="&#xE712;" FontSize="12" />
+                                            <Button.Flyout>
+                                                <MenuFlyout>
+                                                    <MenuFlyoutItem Text="重命名清单" Tag="{x:Bind Id}" Click="OnRenameListClick" />
+                                                    <MenuFlyoutItem Text="删除清单" Tag="{x:Bind Id}" Click="OnDeleteListClick" />
+                                                </MenuFlyout>
+                                            </Button.Flyout>
+                                        </Button>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+                    </Grid>
+
+                    <StackPanel Grid.Row="3" Spacing="8">
+                        <InfoBar x:Name="GuestMergeInfoBar" IsOpen="False" IsClosable="False" Severity="Informational" Title="发现本机离线待办">
+                            <InfoBar.ActionButton>
+                                <Button Content="合并到账号" Click="OnMigrateGuestClick" />
+                            </InfoBar.ActionButton>
+                        </InfoBar>
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                            <TextBox x:Name="NewListBox" PlaceholderText="新建清单名称..." KeyDown="OnNewListKeyDown" />
+                            <Button Grid.Column="1" Content="+" Click="OnCreateListClick" />
+                        </Grid>
                     </StackPanel>
-                </Border>
+                </Grid>
+            </Border>
+
+            <!-- Middle Column: Task List & Quick Add -->
+            <Grid Grid.Column="1" Padding="20,16" RowDefinitions="Auto,Auto,Auto,*" RowSpacing="12">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto">
+                    <TextBlock x:Name="CurrentViewTitleText" Text="我的一天" Style="{ThemeResource TitleTextBlockStyle}" />
+                    <TextBlock x:Name="PendingOutboxText" Grid.Column="1" Text="" VerticalAlignment="Center" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </Grid>
+
+                <StackPanel Grid.Row="1" Spacing="6">
+                    <InfoBar x:Name="StatusBannerInfoBar" IsOpen="False" Severity="Informational" />
+                    <ListView x:Name="NoticesListView" SelectionMode="None">
+                        <ListView.ItemTemplate>
+                            <DataTemplate x:DataType="sync:SyncNotice">
+                                <InfoBar IsOpen="True" Severity="Warning" Title="{x:Bind Message}" Tag="{x:Bind Id}" CloseButtonClick="OnDismissNoticeClick" />
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </StackPanel>
+
+                <!-- Quick Add Bar -->
+                <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBox x:Name="QuickAddBox" PlaceholderText="添加待办（Ctrl+N 聚焦，Enter 创建）..." KeyDown="OnQuickAddKeyDown" />
+                    <Button Grid.Column="1" Content="添加" Style="{ThemeResource AccentButtonStyle}" Click="OnQuickAddClick" />
+                </Grid>
+
+                <ScrollViewer Grid.Row="3">
+                    <StackPanel Spacing="12">
+                        <ListView x:Name="ActiveTasksView" SelectionMode="Single" SelectionChanged="OnTaskSelectionChanged">
+                            <ListView.ItemTemplate>
+                                <DataTemplate x:DataType="repo:TodoTaskItem">
+                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Padding="4,6">
+                                        <Button Grid.Column="0" Width="28" Height="28" Padding="0" Tag="{x:Bind Id}" Click="OnToggleTaskCompletedClick">
+                                            <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="12" />
+                                        </Button>
+                                        <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                            <TextBlock Text="{x:Bind Title}" TextWrapping="Wrap" />
+                                            <TextBlock Text="{x:Bind Subtitle}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        </StackPanel>
+                                        <Button Grid.Column="2" Width="28" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" Click="OnToggleTaskImportantClick">
+                                            <FontIcon Glyph="{x:Bind StarGlyph}" FontSize="14" />
+                                        </Button>
+                                    </Grid>
+                                </DataTemplate>
+                            </ListView.ItemTemplate>
+                        </ListView>
+
+                        <Expander x:Name="CompletedExpander" Header="已完成" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
+                            <ListView x:Name="CompletedTasksView" SelectionMode="Single" SelectionChanged="OnTaskSelectionChanged">
+                                <ListView.ItemTemplate>
+                                    <DataTemplate x:DataType="repo:TodoTaskItem">
+                                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Padding="4,6" Opacity="0.72">
+                                            <Button Grid.Column="0" Width="28" Height="28" Padding="0" Tag="{x:Bind Id}" Click="OnToggleTaskCompletedClick">
+                                                <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="12" />
+                                            </Button>
+                                            <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
+                                                <TextBlock Text="{x:Bind Title}" TextDecorations="Strikethrough" TextWrapping="Wrap" />
+                                                <TextBlock Text="{x:Bind Subtitle}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                            </StackPanel>
+                                            <Button Grid.Column="2" Width="28" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" Click="OnToggleTaskImportantClick">
+                                                <FontIcon Glyph="{x:Bind StarGlyph}" FontSize="14" />
+                                            </Button>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                        </Expander>
+                    </StackPanel>
+                </ScrollViewer>
             </Grid>
-        </NavigationView>
+
+            <!-- Right Column: Task Inspector -->
+            <Border Grid.Column="2" Padding="16" BorderThickness="1,0,0,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                <Grid>
+                    <StackPanel x:Name="InspectorEmptyPanel" VerticalAlignment="Center" HorizontalAlignment="Center" Spacing="8">
+                        <TextBlock Text="选择一条待办以查看或编辑详情" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+
+                    <ScrollViewer x:Name="InspectorContentScroll" Visibility="Collapsed">
+                        <StackPanel Spacing="12">
+                            <TextBox x:Name="InspectorTitleBox" Header="标题" />
+
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <Button x:Name="InspectorCompleteBtn" Content="标记完成" Click="OnInspectorToggleCompleteClick" />
+                                <Button x:Name="InspectorMyDayBtn" Content="添加到我的一天" Click="OnInspectorToggleMyDayClick" />
+                                <Button x:Name="InspectorImportantBtn" Content="重要" Click="OnInspectorToggleImportantClick" />
+                            </StackPanel>
+
+                            <StackPanel Spacing="6">
+                                <CalendarDatePicker x:Name="InspectorDuePicker" Header="截止日期" HorizontalAlignment="Stretch" DateChanged="OnInspectorDueDateChanged" />
+                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                    <Button Content="今天" Click="OnDueTodayClick" />
+                                    <Button Content="明天" Click="OnDueTomorrowClick" />
+                                    <Button Content="清除" Click="OnDueClearClick" />
+                                </StackPanel>
+                            </StackPanel>
+
+                            <ComboBox x:Name="InspectorRecurrenceCombo" Header="重复规则" HorizontalAlignment="Stretch" SelectionChanged="OnInspectorRecurrenceChanged">
+                                <ComboBoxItem Content="不重复" Tag="None" />
+                                <ComboBoxItem Content="每天" Tag="Daily" />
+                                <ComboBoxItem Content="工作日 (周一至周五)" Tag="Weekdays" />
+                                <ComboBoxItem Content="每周" Tag="Weekly" />
+                                <ComboBoxItem Content="每月" Tag="Monthly" />
+                                <ComboBoxItem Content="每年" Tag="Yearly" />
+                            </ComboBox>
+
+                            <ComboBox x:Name="InspectorMoveListCombo" Header="所属清单" HorizontalAlignment="Stretch" SelectionChanged="OnInspectorListChanged" />
+
+                            <StackPanel Spacing="6">
+                                <TextBlock Text="子步骤" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                                <ListView x:Name="ChecklistView" SelectionMode="None">
+                                    <ListView.ItemTemplate>
+                                        <DataTemplate x:DataType="models:TodoChecklistItem">
+                                            <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8" Padding="0,2">
+                                                <Button Grid.Column="0" Width="24" Height="24" Padding="0" Tag="{x:Bind Id}" Click="OnToggleChecklistStepClick">
+                                                    <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="11" />
+                                                </Button>
+                                                <TextBlock Grid.Column="1" Text="{x:Bind DisplayName}" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                                <Button Grid.Column="2" Padding="4" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" Click="OnRemoveChecklistStepClick">
+                                                    <FontIcon Glyph="&#xE711;" FontSize="11" />
+                                                </Button>
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ListView.ItemTemplate>
+                                </ListView>
+                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                    <TextBox x:Name="NewStepBox" PlaceholderText="添加子步骤..." KeyDown="OnNewStepKeyDown" />
+                                    <Button Grid.Column="1" Content="+" Click="OnAddChecklistStepClick" />
+                                </Grid>
+                            </StackPanel>
+
+                            <TextBox x:Name="InspectorNoteBox" Header="备注" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="96" />
+
+                            <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                                <Button Grid.Column="0" Content="保存修改" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnSaveInspectorClick" />
+                                <Button Grid.Column="1" Content="删除待办" Click="OnDeleteInspectorClick" />
+                            </Grid>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </Border>
+        </Grid>
     </Grid>
 </Window>
