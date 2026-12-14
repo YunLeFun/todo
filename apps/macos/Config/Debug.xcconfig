@@ -1,0 +1,4 @@
+#include "Base.xcconfig"
+
+// Debug 使用独立 Bundle ID，可与正式版同时安装在同一台 Mac 上
+PRODUCT_BUNDLE_IDENTIFIER = $(APP_BUNDLE_IDENTIFIER).dev

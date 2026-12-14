@@ -1,0 +1,92 @@
+name: YunleTodoMac
+options:
+  bundleIdPrefix: fun.yunle
+  deploymentTarget:
+    macOS: '15.0'
+  createIntermediateGroups: true
+  developmentLanguage: zh-Hans
+  generateEmptyDirectories: true
+configFiles:
+  Debug: Config/Debug.xcconfig
+  Release: Config/Release.xcconfig
+packages:
+  YunleApple:
+    url: https://github.com/YunLeFun/ylf.git
+    revision: 66eefa2c2c87a100c0a695f1790f111ecb1bfd83 # v0.5.0
+settings:
+  base:
+    SWIFT_VERSION: '6.0'
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+targets:
+  YunleTodoMac:
+    type: application
+    platform: macOS
+    sources:
+      - path: YunleTodoMac
+      - path: ../ios/Shared
+        excludes:
+          - Intents/ToggleTaskWidgetIntent.swift
+      - path: ../ios/YunleTodo/SharedLists/SharedListModels.swift
+      - path: ../ios/YunleTodo/SharedLists/SharedListApiClient.swift
+      - path: ../ios/YunleTodo/SharedLists/SharedListsStore.swift
+      - path: ../ios/YunleTodo/Notifications/TodoNotificationScheduler.swift
+      - path: ../ios/YunleTodo/App/TodoAppContainer.swift
+      - path: ../ios/YunleTodo/App/WebAuthSessionPresenter.swift
+      - path: ../ios/YunleTodo/UI/Theme/TodoColors.swift
+      - path: ../ios/YunleTodo/UI/Feedback/TodoFeedbackEngine.swift
+      - path: ../ios/YunleTodo/UI/Tasks/CompletionFireworks.swift
+      - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCheckbox.swift
+      - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCoordinator.swift
+      - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionLinger.swift
+      - path: ../ios/YunleTodo/UI/Detail/TodoAttachmentStripView.swift
+      - path: ../ios/YunleTodo/Resources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    dependencies:
+      - package: YunleApple
+        product: YunleAuth
+      - package: YunleApple
+        product: YunleAuthBrowser
+      - package: YunleApple
+        product: YunleAccountUI
+      - package: YunleApple
+        product: YunleSupportUI
+      - sdk: libsqlite3.tbd
+    settings:
+      base:
+        PRODUCT_NAME: YunTodo
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_FILE: Config/App-Info.plist
+        CODE_SIGN_ENTITLEMENTS: Config/YunleTodoMac.entitlements
+        INFOPLIST_KEY_CFBundleDisplayName: YunTodo
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
+        INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        ENABLE_HARDENED_RUNTIME: YES
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+  YunleTodoMacTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: YunleTodoMacTests
+    dependencies:
+      - target: YunleTodoMac
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: $(PRODUCT_BUNDLE_IDENTIFIER).tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/YunTodo.app/Contents/MacOS/YunTodo
+        BUNDLE_LOADER: $(TEST_HOST)
+schemes:
+  YunleTodoMac:
+    build:
+      targets:
+        YunleTodoMac: all
+        YunleTodoMacTests: [test]
+    test:
+      targets:
+        - YunleTodoMacTests
+      gatherCoverageData: false

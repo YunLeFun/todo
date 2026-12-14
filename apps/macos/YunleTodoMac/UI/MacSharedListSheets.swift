@@ -1,0 +1,913 @@
+import AppKit
+import SwiftUI
+
+struct MacCreateSharedListSheet: View {
+    @Bindable var store: SharedListsStore
+    let personalLists: [TodoListItem]
+    let personalTasks: [TodoTaskItem]
+    let request: CreateSharedListRequest?
+    let onCreated: (_ listId: String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var title: String
+    @State private var selectedSourceListId: String
+    @State private var includeCompleted: Bool = false
+    @State private var isSubmitting: Bool = false
+    @State private var errorMessage: String?
+
+    init(
+        store: SharedListsStore,
+        personalLists: [TodoListItem],
+        personalTasks: [TodoTaskItem],
+        request: CreateSharedListRequest?,
+        onCreated: @escaping (_ listId: String) -> Void
+    ) {
+        self.store = store
+        self.personalLists = personalLists
+        self.personalTasks = personalTasks
+        self.request = request
+        self.onCreated = onCreated
+
+        if let sourceId = request?.sourceListId,
+           let source = personalLists.first(where: { $0.id == sourceId })
+        {
+            _selectedSourceListId = State(initialValue: source.id)
+            _title = State(initialValue: SharedCopyProjection.buildSharedCopyTitle(source.value.title))
+        } else {
+            _selectedSourceListId = State(initialValue: "")
+            _title = State(initialValue: "")
+        }
+    }
+
+    var body: some View {
+        let sourceTasks: [TodoTaskItem] = selectedSourceListId.isEmpty
+            ? []
+            : personalTasks.filter { $0.value.listId == selectedSourceListId && (includeCompleted || !$0.value.isCompleted) }
+        let projection = SharedCopyProjection.projectPersonalTasks(sourceTasks)
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(TodoColors.accent.opacity(0.14))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "person.2.badge.plus")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(TodoColors.accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(selectedSourceListId.isEmpty ? "新建共享项目清单" : "复制为共享项目清单")
+                        .font(.title3.weight(.semibold))
+                    Text("独立协作空间，原个人清单保持不变")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Form {
+                TextField("共享清单名称", text: $title)
+
+                if !personalLists.isEmpty {
+                    Picker("从个人清单复制", selection: $selectedSourceListId) {
+                        Text("创建空白共享清单").tag("")
+                        ForEach(personalLists) { list in
+                            Text(list.value.title).tag(list.id)
+                        }
+                    }
+
+                    if !selectedSourceListId.isEmpty {
+                        Toggle("包含已完成待办", isOn: $includeCompleted)
+                        Text("将复制 \(projection.included.count) 项任务（原个人清单保持不变）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        ForEach(projection.downgradeSummaryLines, id: \.self) { line in
+                            Text("· \(line)")
+                                .font(.caption)
+                                .foregroundStyle(TodoColors.importantAmber)
+                        }
+                    }
+                }
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(TodoColors.overdueRed)
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button(isSubmitting ? "创建中…" : "创建") {
+                    Task { await submit(tasks: projection.included) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isSubmitting || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+
+    private func submit(tasks: [SharedProjectedTask]) async {
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isSubmitting else { return }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        errorMessage = nil
+
+        do {
+            let listId = UUID().uuidString.lowercased()
+            let created = try await store.createSharedListIdempotent(
+                id: listId,
+                title: trimmed
+            )
+            for item in tasks {
+                _ = try? await store.mutateTask(
+                    listId: created.id,
+                    taskId: item.taskId,
+                    expectedVersion: 0,
+                    value: item.value,
+                    mutationId: item.mutationId,
+                    allowVersionConflictQuickRetry: true
+                )
+            }
+            onCreated(created.id)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+struct MacJoinSharedListSheet: View {
+    @Bindable var store: SharedListsStore
+    let initialInput: String
+    let onJoined: (_ listId: String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rawInput: String
+    @State private var preview: SharedInvitePreview?
+    @State private var isLoadingPreview: Bool = false
+    @State private var isJoining: Bool = false
+    @State private var errorMessage: String?
+
+    init(
+        store: SharedListsStore,
+        initialInput: String = "",
+        onJoined: @escaping (_ listId: String) -> Void
+    ) {
+        self.store = store
+        self.initialInput = initialInput
+        self.onJoined = onJoined
+        _rawInput = State(initialValue: initialInput)
+    }
+
+    var body: some View {
+        let token = SharedInviteTokenParser.extractToken(from: rawInput)
+
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(TodoColors.accent.opacity(0.14))
+                        .frame(width: 40, height: 40)
+                    Image(systemName: "link.badge.plus")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(TodoColors.accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("通过链接加入共享清单")
+                        .font(.title3.weight(.semibold))
+                    Text("粘贴伙伴发来的邀请链接或口令，核验后即可协作")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Form {
+                TextField("粘贴邀请链接（https://.../join#token=...）或口令", text: $rawInput, axis: .vertical)
+                    .onChange(of: rawInput) { _, _ in
+                        preview = nil
+                        errorMessage = nil
+                    }
+
+                HStack {
+                    Button(isLoadingPreview ? "核验中…" : "核验邀请详情") {
+                        Task { await loadPreview(token: token) }
+                    }
+                    .disabled(token == nil || isLoadingPreview || isJoining)
+                }
+
+                if let preview {
+                    HStack(spacing: 12) {
+                        MacSharedMemberAvatar(
+                            displayName: preview.ownerDisplayName ?? "协作者",
+                            uid: preview.listId,
+                            size: 38
+                        )
+                        VStack(alignment: .leading, spacing: 3) {
+                            if let owner = preview.ownerDisplayName, !owner.isEmpty {
+                                Text("\(owner) 邀请你加入")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text(preview.listTitle)
+                                .font(.headline.weight(.semibold))
+                            Text("成员 \(preview.memberCount)/\(preview.maxMembers) · \(SharedPresentationFormatter.formatExpiryDetail(preview.expiresAt))")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+
+                if let errorMessage {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(TodoColors.overdueRed)
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button(preview?.alreadyMember == true ? "进入清单" : "确认加入") {
+                    Task { await join(token: token) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(preview == nil || token == nil || isJoining)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+        .task {
+            if let token, preview == nil {
+                await loadPreview(token: token)
+            }
+        }
+    }
+
+    private func loadPreview(token: String?) async {
+        guard let token else { return }
+        isLoadingPreview = true
+        defer { isLoadingPreview = false }
+        errorMessage = nil
+        do {
+            preview = try await store.previewInvite(token: token)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func join(token: String?) async {
+        guard let token else { return }
+        isJoining = true
+        defer { isJoining = false }
+        errorMessage = nil
+        do {
+            let joined = try await store.joinInvite(token: token)
+            onJoined(joined.list.id)
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+struct MacShareManageSheet: View {
+    let listId: String
+    let snapshot: SharedListSnapshot
+    @Bindable var store: SharedListsStore
+    let onDissolvedOrLeft: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var renameText: String
+    @State private var isEditingTitle: Bool = false
+    @FocusState private var isRenameFieldFocused: Bool
+
+    @State private var expiresInHours: Int = 24 * 7
+    @State private var maxUses: Int = 20
+    @State private var showInviteOptions: Bool = false
+    @State private var latestInviteUrl: String?
+    @State private var lastCreatedRuleLabel: String = "7 天有效 · 限 20 人"
+    @State private var copiedInvite: Bool = false
+    @State private var copyResetTask: Task<Void, Never>?
+
+    @State private var isBusy: Bool = false
+    @State private var isCreatingInvite: Bool = false
+    @State private var isConfirmingDissolve: Bool = false
+    @State private var isConfirmingLeave: Bool = false
+    @State private var memberPendingRemoval: SharedListMember?
+    @State private var errorMessage: String?
+
+    init(
+        listId: String,
+        snapshot: SharedListSnapshot,
+        store: SharedListsStore,
+        onDissolvedOrLeft: @escaping () -> Void
+    ) {
+        self.listId = listId
+        self.snapshot = snapshot
+        self.store = store
+        self.onDissolvedOrLeft = onDissolvedOrLeft
+        _renameText = State(initialValue: snapshot.list.title)
+    }
+
+    private var expiryShortLabel: String {
+        switch expiresInHours {
+        case 24: return "24 小时"
+        case 24 * 30: return "30 天"
+        default: return "7 天"
+        }
+    }
+
+    private var currentRuleLabel: String {
+        "\(expiryShortLabel)有效 · 限 \(maxUses) 人"
+    }
+
+    var body: some View {
+        let current = store.snapshotsByListId[listId] ?? snapshot
+        let isOwner = current.list.role == .owner
+        let activeMembers = current.members.filter(\.active)
+        let invites = store.invitesByListId[listId] ?? []
+
+        VStack(alignment: .leading, spacing: 14) {
+            heroHeader(
+                snapshot: current,
+                isOwner: isOwner,
+                activeMembers: activeMembers
+            )
+
+            Form {
+                if isOwner {
+                    Section("邀请协作者") {
+                        Button {
+                            Task { await createInvite() }
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isCreatingInvite {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: "link.badge.plus")
+                                }
+                                Text(isCreatingInvite ? "正在生成邀请链接…" : "生成邀请链接")
+                                    .fontWeight(.semibold)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TodoColors.accent)
+                        .controlSize(.large)
+                        .disabled(isBusy || isCreatingInvite)
+
+                        DisclosureGroup("链接规则：\(currentRuleLabel)", isExpanded: $showInviteOptions) {
+                            Picker("有效期", selection: $expiresInHours) {
+                                Text("24 小时").tag(24)
+                                Text("7 天").tag(24 * 7)
+                                Text("30 天").tag(24 * 30)
+                            }
+                            Picker("可用人数", selection: $maxUses) {
+                                Text("1 次").tag(1)
+                                Text("5 次").tag(5)
+                                Text("20 次").tag(20)
+                                Text("50 次").tag(50)
+                            }
+                        }
+
+                        if let latestInviteUrl, let shareUrl = URL(string: latestInviteUrl) {
+                            VStack(alignment: .leading, spacing: 10) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .foregroundStyle(TodoColors.todayGreen)
+                                    Text("邀请链接已就绪")
+                                        .font(.caption.weight(.semibold))
+                                    Spacer()
+                                    Text(lastCreatedRuleLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(TodoColors.accent)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(TodoColors.accent.opacity(0.12), in: Capsule())
+                                }
+
+                                Text(SharedPresentationFormatter.compactInviteURL(latestInviteUrl))
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
+
+                                HStack(spacing: 8) {
+                                    Button {
+                                        copyInvite(latestInviteUrl)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: copiedInvite ? "checkmark" : "doc.on.doc")
+                                            Text(copiedInvite ? "已复制" : "复制链接")
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(copiedInvite ? TodoColors.todayGreen : TodoColors.accent)
+                                    .controlSize(.small)
+
+                                    ShareLink(
+                                        item: shareUrl,
+                                        subject: Text("加入共享清单「\(current.list.title)」"),
+                                        message: Text("邀请你一起协作「\(current.list.title)」：")
+                                    ) {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "square.and.arrow.up")
+                                            Text("分享")
+                                        }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(TodoColors.accent)
+                                    .controlSize(.small)
+                                }
+                            }
+                            .padding(10)
+                            .background(TodoColors.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(TodoColors.accent.opacity(0.2), lineWidth: 1)
+                            )
+                        }
+                    }
+
+                    if store.loadingInviteIds.contains(listId) || !invites.isEmpty {
+                        Section("有效邀请链接（\(invites.count)）") {
+                            if store.loadingInviteIds.contains(listId) && invites.isEmpty {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("正在同步有效邀请…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else {
+                                ForEach(invites) { invite in
+                                    HStack(spacing: 10) {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            Text("已用 \(invite.useCount)/\(invite.maxUses) 次")
+                                                .font(.subheadline.weight(.medium))
+                                            ProgressView(
+                                                value: Double(min(invite.useCount, max(1, invite.maxUses))),
+                                                total: Double(max(1, invite.maxUses))
+                                            )
+                                            .tint(TodoColors.accent)
+                                            Text(SharedPresentationFormatter.formatExpiryDetail(invite.expiresAt))
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        Spacer()
+                                        Button("撤销", role: .destructive) {
+                                            Task { await revokeInvite(invite.id) }
+                                        }
+                                        .controlSize(.small)
+                                        .disabled(isBusy)
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Section("成员（\(activeMembers.count)）") {
+                    ForEach(activeMembers) { member in
+                        let displayName = memberDisplayName(member)
+                        HStack(spacing: 10) {
+                            MacSharedMemberAvatar(displayName: displayName, uid: member.uid, size: 30)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(displayName)
+                                        .font(.subheadline.weight(.medium))
+                                    if member.uid == store.activeUid {
+                                        Text("我")
+                                            .font(.caption2.weight(.semibold))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(TodoColors.accent.opacity(0.12), in: Capsule())
+                                            .foregroundStyle(TodoColors.accent)
+                                    }
+                                }
+                                Text(member.role == .owner ? "拥有者 · 可管理成员与邀请" : "协作者 · 可共同增改与完成待办")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if isOwner && member.role != .owner && member.uid != store.activeUid {
+                                Button("移除", role: .destructive) {
+                                    memberPendingRemoval = member
+                                }
+                                .controlSize(.small)
+                                .disabled(isBusy)
+                            }
+                        }
+                    }
+                }
+
+                if let errorMessage {
+                    Section {
+                        Text(errorMessage)
+                            .font(.caption)
+                            .foregroundStyle(TodoColors.overdueRed)
+                    }
+                }
+
+                Section {
+                    if isOwner {
+                        Button("解散共享清单", role: .destructive) {
+                            isConfirmingDissolve = true
+                        }
+                    } else {
+                        Button("退出共享清单", role: .destructive) {
+                            isConfirmingLeave = true
+                        }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("完成") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 520, height: 580)
+        .task(id: listId) {
+            if isOwner {
+                await store.loadInvites(listId: listId)
+            }
+        }
+        .onDisappear {
+            copyResetTask?.cancel()
+            copyResetTask = nil
+        }
+        .confirmationDialog("解散此共享清单？", isPresented: $isConfirmingDissolve, titleVisibility: .visible) {
+            Button("解散共享清单", role: .destructive) {
+                Task { await dissolveList() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("解散后所有成员将无法访问「\(current.list.title)」，其中的共享待办将被永久删除。")
+        }
+        .confirmationDialog("退出此共享清单？", isPresented: $isConfirmingLeave, titleVisibility: .visible) {
+            Button("退出共享清单", role: .destructive) {
+                Task { await leaveList() }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("退出后你将无法继续查看或编辑「\(current.list.title)」。")
+        }
+        .confirmationDialog(
+            "移除成员「\(memberPendingRemoval.map(memberDisplayName) ?? "")」？",
+            isPresented: Binding(
+                get: { memberPendingRemoval != nil },
+                set: { if !$0 { memberPendingRemoval = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = memberPendingRemoval {
+                Button("移除成员", role: .destructive) {
+                    memberPendingRemoval = nil
+                    Task { await removeMember(target.uid) }
+                }
+            }
+            Button("取消", role: .cancel) { memberPendingRemoval = nil }
+        } message: {
+            Text("移除后对方将立即失去该共享清单的访问权限。")
+        }
+    }
+
+    @ViewBuilder
+    private func heroHeader(
+        snapshot: SharedListSnapshot,
+        isOwner: Bool,
+        activeMembers: [SharedListMember]
+    ) -> some View {
+        let visibleMembers = Array(activeMembers.prefix(4))
+        let extraCount = max(0, activeMembers.count - visibleMembers.count)
+
+        HStack(spacing: 14) {
+            HStack(spacing: -10) {
+                ForEach(visibleMembers) { member in
+                    MacSharedMemberAvatar(
+                        displayName: memberDisplayName(member),
+                        uid: member.uid,
+                        size: 38
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2)
+                    )
+                }
+                if extraCount > 0 {
+                    ZStack {
+                        Circle()
+                            .fill(Color.primary.opacity(0.08))
+                            .frame(width: 38, height: 38)
+                        Text("+\(extraCount)")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .overlay(
+                        Circle()
+                            .stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 2)
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                if isOwner && isEditingTitle {
+                    HStack(spacing: 8) {
+                        TextField("输入清单名称", text: $renameText)
+                            .textFieldStyle(.roundedBorder)
+                            .focused($isRenameFieldFocused)
+                            .onSubmit {
+                                Task { await renameList() }
+                            }
+                        Button("保存") {
+                            Task { await renameList() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isBusy || renameText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button("取消") {
+                            renameText = snapshot.list.title
+                            isEditingTitle = false
+                            isRenameFieldFocused = false
+                        }
+                        .controlSize(.small)
+                    }
+                } else {
+                    HStack(spacing: 6) {
+                        Text(snapshot.list.title)
+                            .font(.title3.weight(.semibold))
+                            .lineLimit(1)
+                        if isOwner {
+                            Button {
+                                renameText = snapshot.list.title
+                                isEditingTitle = true
+                                isRenameFieldFocused = true
+                            } label: {
+                                Image(systemName: "pencil.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.plain)
+                            .help("重命名共享清单")
+                        }
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Text(isOwner ? "拥有者" : "协作者")
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            (isOwner ? TodoColors.accent : TodoColors.inboxTeal).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(isOwner ? TodoColors.accent : TodoColors.inboxTeal)
+
+                    Text("\(activeMembers.count) 位成员")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Spacer()
+        }
+        .padding(.horizontal, 4)
+    }
+
+    private func memberDisplayName(_ member: SharedListMember) -> String {
+        let name = member.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (name?.isEmpty == false ? name : nil) ?? String(member.uid.prefix(8))
+    }
+
+    private func copyInvite(_ urlString: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(urlString, forType: .string)
+        copiedInvite = true
+        copyResetTask?.cancel()
+        copyResetTask = Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            copiedInvite = false
+        }
+    }
+
+    private func renameList() async {
+        let trimmed = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isBusy = true
+        defer { isBusy = false }
+        errorMessage = nil
+        do {
+            _ = try await store.renameSharedList(listId: listId, title: trimmed)
+            isEditingTitle = false
+            isRenameFieldFocused = false
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func createInvite() async {
+        isCreatingInvite = true
+        defer { isCreatingInvite = false }
+        errorMessage = nil
+        do {
+            let capturedRule = currentRuleLabel
+            let created = try await store.createInvite(listId: listId, expiresInHours: expiresInHours, maxUses: maxUses)
+            latestInviteUrl = SharedInviteTokenParser.buildInviteShareURL(token: created.token)
+            lastCreatedRuleLabel = capturedRule
+            copiedInvite = false
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func revokeInvite(_ inviteId: String) async {
+        isBusy = true
+        defer { isBusy = false }
+        errorMessage = nil
+        do {
+            try await store.revokeInvite(listId: listId, inviteId: inviteId)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func removeMember(_ uid: String) async {
+        isBusy = true
+        defer { isBusy = false }
+        errorMessage = nil
+        do {
+            try await store.removeMember(listId: listId, targetUid: uid)
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func dissolveList() async {
+        isBusy = true
+        defer { isBusy = false }
+        errorMessage = nil
+        do {
+            try await store.dissolveSharedList(listId: listId)
+            onDissolvedOrLeft()
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func leaveList() async {
+        isBusy = true
+        defer { isBusy = false }
+        errorMessage = nil
+        do {
+            try await store.removeMember(listId: listId, targetUid: "me")
+            onDissolvedOrLeft()
+            dismiss()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
+struct MacSharedMemberAvatar: View {
+    let displayName: String?
+    let uid: String
+    let size: CGFloat
+
+    var body: some View {
+        let color = TodoColors.memberAvatarColor(for: uid, displayName: displayName)
+        let initial = SharedPresentationFormatter.avatarInitial(displayName: displayName, uid: uid)
+
+        ZStack {
+            Circle()
+                .fill(color.opacity(0.16))
+                .frame(width: size, height: size)
+            Circle()
+                .strokeBorder(color.opacity(0.28), lineWidth: 1)
+                .frame(width: size, height: size)
+            Text(initial)
+                .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
+                .foregroundStyle(color)
+        }
+    }
+}
+
+struct MacSharedHelpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
+                ZStack {
+                    Circle()
+                        .fill(TodoColors.accent.opacity(0.14))
+                        .frame(width: 42, height: 42)
+                    Image(systemName: "person.2.fill")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(TodoColors.accent)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("共享项目清单使用指南")
+                        .font(.title3.weight(.semibold))
+                    Text("不用学 GitHub Issue，发一个链接就能一起记录和推进待办")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 10) {
+                Text("三步开始协作")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                macStepRow(
+                    number: "1",
+                    title: "创建或复制项目清单",
+                    detail: "新建空白共享清单，或从个人清单带降级预览复制基础待办。"
+                )
+                macStepRow(
+                    number: "2",
+                    title: "生成并分享邀请链接",
+                    detail: "进入清单右上角「分享与成员」，生成 /join#token=... 链接发给协作者。"
+                )
+                macStepRow(
+                    number: "3",
+                    title: "加入后实时协同推进",
+                    detail: "协作者核验加入即可增改待办、指派成员并采用乐观锁避免覆盖。"
+                )
+            }
+            .padding(12)
+            .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+
+            HStack(alignment: .top, spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("分工权限清晰", systemImage: "person.2.badge.key")
+                        .font(.caption.weight(.semibold))
+                    Text("成员均可增改待办与完成；删除待办限拥有者或创建者；仅拥有者可管理邀请与成员。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("隐私数据隔离", systemImage: "lock.shield")
+                        .font(.caption.weight(.semibold))
+                    Text("仅同步标题、状态、重要度、纯文本备注、截止日、子步骤与链接，不混入个人提醒与备份。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            HStack {
+                Spacer()
+                Button("知道了") { dismiss() }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 500)
+    }
+
+    private func macStepRow(number: String, title: String, detail: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(number)
+                .font(.caption.weight(.bold))
+                .foregroundStyle(.white)
+                .frame(width: 20, height: 20)
+                .background(TodoColors.accent, in: Circle())
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.medium))
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}

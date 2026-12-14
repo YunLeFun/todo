@@ -1,0 +1,18 @@
+// 共享签名与标识配置。个人覆盖写在 Local.xcconfig（已忽略，不提交）。
+DEVELOPMENT_TEAM = QT792GAY4C
+CODE_SIGN_STYLE = Automatic
+APP_BUNDLE_IDENTIFIER = fun.yunle.todo.macos
+
+// 服务端点与 OAuth 配置（自建部署可在 Local.xcconfig 中覆盖；在 .xcconfig 中 // 须写成 /$()/ ）
+TODO_AUTH_ORIGIN = https:/$()/auth.yunle.fun
+TODO_API_ORIGIN = https:/$()/todo-api.yunle.fun
+TODO_PLATFORM_API_ORIGIN = https:/$()/api.yunle.fun
+TODO_RESOURCE = $(TODO_API_ORIGIN)
+TODO_CLIENT_ID = todo-macos
+TODO_CALLBACK_SCHEME = fun.yunle.todo.macos
+TODO_REDIRECT_URI = $(TODO_CALLBACK_SCHEME):/oauth/callback
+TODO_WEB_ORIGIN = https:/$()/todo.yunle.fun
+TODO_PRIVACY_POLICY_URL = https:/$()/www.yunle.fun/docs/privacy-policy
+TODO_ACCOUNT_MANAGEMENT_URL = $(TODO_AUTH_ORIGIN)
+
+#include? "Local.xcconfig"

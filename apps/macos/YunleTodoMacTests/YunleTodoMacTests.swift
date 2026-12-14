@@ -1,0 +1,316 @@
+import Foundation
+import SwiftUI
+import XCTest
+import class YunleAuth.InMemorySharedAccountHintStorage
+@testable import YunTodo
+
+nonisolated final class YunleTodoMacTests: XCTestCase {
+    private actor MockTodoApiClient: TodoApiClientProtocol {
+        var failNextMutationWith402TaskId: String?
+        var appliedMutationIds: [String] = []
+
+        func setFailNextMutation402(taskId: String?) {
+            failNextMutationWith402TaskId = taskId
+        }
+
+        func getAppliedMutationIds() -> [String] {
+            appliedMutationIds
+        }
+
+        func sync(
+            cursor: String,
+            limit: Int,
+            expectedUid: String?,
+            expectedSessionId: String?
+        ) async throws -> SyncPageResponse {
+            SyncPageResponse(records: [], cursor: cursor, hasMore: false)
+        }
+
+        func applyMutation(
+            _ mutation: QueuedMutation,
+            expectedUid: String?,
+            expectedSessionId: String?
+        ) async throws -> MutationSuccessResponse {
+            if mutation.id == failNextMutationWith402TaskId, mutation.kind == .task {
+                throw TodoApiError(status: 402, code: "task_limit_exceeded", message: "任务数量已达上限")
+            }
+            appliedMutationIds.append(mutation.id)
+            return MutationSuccessResponse(
+                record: TodoRecord(
+                    id: mutation.id,
+                    kind: mutation.kind,
+                    version: mutation.version + 1,
+                    valueJson: mutation.valueJson,
+                    updatedAt: TodoDateUtils.iso8601NowString(),
+                    deletedAt: mutation.valueJson == nil ? TodoDateUtils.iso8601NowString() : nil
+                )
+            )
+        }
+
+        func getEntitlements(
+            refresh: Bool,
+            expectedUid: String?,
+            expectedSessionId: String?
+        ) async throws -> TodoEntitlementsSnapshot {
+            TodoEntitlementsSnapshot(
+                tier: "free",
+                membershipActive: false,
+                membershipStatus: "inactive",
+                limits: TodoEntitlementsLimits(maxTasks: 1000),
+                usage: TodoEntitlementsUsage(activeTasks: 0, totalLiveTasks: 0, totalLiveLists: 0),
+                attachments: TodoEntitlementsAttachments(enabled: false, maxUploadBytes: 0, maxPerTask: 0, quotaUnavailable: true, quota: nil)
+            )
+        }
+    }
+
+    func testMacOSTodoConfigDefaultsAndSandboxStorage() throws {
+        XCTAssertEqual(TodoConfig.clientId, "todo-macos")
+        XCTAssertEqual(TodoConfig.callbackScheme, "fun.yunle.todo.macos")
+        XCTAssertEqual(TodoConfig.redirectUri, "fun.yunle.todo.macos:/oauth/callback")
+        XCTAssertEqual(TodoConfig.authStorageNamespace, "todo-macos")
+        XCTAssertEqual(TodoConfig.productDeepLinkScheme, "fun.yunle.todo")
+        XCTAssertEqual(TodoConfig.appGroupId, "")
+
+        let url = try TodoConfig.resolveSharedDatabaseURL(
+            fileName: "yunle_todo_test.sqlite",
+            requireAppGroup: false
+        )
+        XCTAssertTrue(url.path.contains("Application Support/YunleTodo/yunle_todo_test.sqlite"))
+    }
+
+    @MainActor
+    func testOfflineGuestCrudAndMergeOnSignIn() throws {
+        let now = TodoDateUtils.currentEpochMillis()
+        let authStorage = InMemoryAuthStorage(nowMs: { now })
+        let container = TodoAppContainer(
+            authStorage: authStorage,
+            sharedHintStore: InMemorySharedAccountHintStorage(),
+            isXCTest: true
+        )
+
+        XCTAssertEqual(container.authSnapshot.status, .guest)
+        XCTAssertEqual(container.repository.activeUid, TodoConfig.localUid)
+
+        let list = try XCTUnwrap(container.repository.createList(title: "Mac 离线清单"))
+        let task = try XCTUnwrap(container.repository.createTask(title: "离线待办 A", listId: list.id))
+        XCTAssertEqual(container.repository.snapshot.tasks.count, 1)
+        XCTAssertEqual(container.repository.snapshot.lists.count, 1)
+
+        try authStorage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-mac-1",
+                sessionId: "sess-mac-1",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "rt-mac-1",
+                reauthRequired: false,
+                updatedAt: now,
+                displayName: "Mac 测试账号",
+                avatarUrl: nil,
+                profileUpdatedAt: now
+            )
+        )
+        container.authManager.reloadSessionFromStorage()
+
+        let promptExp = expectation(description: "wait guest migration prompt")
+        DispatchQueue.main.async {
+            promptExp.fulfill()
+        }
+        wait(for: [promptExp], timeout: 2.0)
+
+        XCTAssertEqual(container.authSnapshot.status, .authenticated)
+        XCTAssertEqual(container.pendingGuestMigrationPrompt?.tasksCount, 1)
+        XCTAssertEqual(container.pendingGuestMigrationPrompt?.listsCount, 1)
+
+        let outcome = try XCTUnwrap(container.confirmPendingGuestMigration())
+        XCTAssertEqual(outcome.listsMigrated, 1)
+        XCTAssertEqual(outcome.tasksMigrated, 1)
+        let migratedTaskId = TodoRepository.deterministicMigrationId(namespace: "uid-mac-1", sourceId: task.id)
+        XCTAssertTrue(container.repository.snapshot.tasks.contains { $0.id == migratedTaskId && $0.value.title == "离线待办 A" })
+        XCTAssertEqual(container.repository.localGuestTaskCount(), 0)
+    }
+
+    @MainActor
+    func testIncomingUrlRoutingSeparatesOAuthAndProductDeepLinks() throws {
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            sharedHintStore: InMemorySharedAccountHintStorage(),
+            isXCTest: true
+        )
+
+        container.handleIncomingURL(URL(string: "fun.yunle.todo://open?view=important&taskId=TASK-123")!)
+        XCTAssertEqual(container.requestedFilterKey, "important")
+        XCTAssertEqual(container.pendingDeepLinkTaskId, "task-123")
+
+        container.handleIncomingURL(URL(string: "fun.yunle.todo://quick-add")!)
+        XCTAssertTrue(container.isQuickAddPresented)
+
+        container.handleIncomingURL(URL(string: "fun.yunle.todo://join#token=abcdefghijklmnop")!)
+        XCTAssertEqual(container.pendingSharedInviteInput, "abcdefghijklmnop")
+    }
+
+    @MainActor
+    func testTaskLimit402DefersOverLimitTaskWithoutBlockingDelete() async throws {
+        let now = TodoDateUtils.currentEpochMillis()
+        let authStorage = InMemoryAuthStorage(nowMs: { now })
+        try authStorage.writeSession(
+            PersistedAuthSession(
+                uid: "uid-cap-1",
+                sessionId: "sess-cap-1",
+                deploymentId: TodoConfig.deploymentId,
+                refreshToken: "rt-cap-1",
+                reauthRequired: false,
+                updatedAt: now,
+                displayName: "Cap User",
+                avatarUrl: nil,
+                profileUpdatedAt: now
+            )
+        )
+        let api = MockTodoApiClient()
+        let container = TodoAppContainer(
+            authStorage: authStorage,
+            apiClient: api,
+            sharedHintStore: InMemorySharedAccountHintStorage(),
+            isXCTest: true
+        )
+
+        let oldTask = try XCTUnwrap(container.repository.createTask(title: "旧任务"))
+        _ = await container.repository.syncNow()
+
+        let blockedTask = try XCTUnwrap(container.repository.createTask(title: "超限任务"))
+        await api.setFailNextMutation402(taskId: blockedTask.id)
+
+        XCTAssertTrue(container.repository.deleteTask(taskId: oldTask.id))
+
+        _ = await container.repository.syncNow()
+
+        let applied = await api.getAppliedMutationIds()
+        XCTAssertTrue(applied.contains(oldTask.id))
+        XCTAssertFalse(applied.contains(blockedTask.id))
+        XCTAssertNotNil(container.repository.snapshot.deferredTaskErrors[blockedTask.id])
+    }
+
+    @MainActor
+    func testMacOSColorsAndFeedbackEngineDoNotCrash() {
+        _ = TodoColors.accent
+        _ = TodoColors.overdueRed
+        _ = TodoColors.fireworkCloudFill
+        TodoFeedbackEngine.shared.prepare()
+        TodoFeedbackEngine.shared.playLightTap()
+        TodoFeedbackEngine.shared.playTaskCompleted()
+    }
+
+    func testSharedPresentationHelpersAndAttachmentParsingOnMacOS() throws {
+        let raw = #"{"title":"Mac 附图任务","attachments":[{"id":"att_mac_1","name":"shot.png","contentType":"image/png","size":1024,"sha256":"\#(String(repeating: "c", count: 64))","width":120,"height":80}]}"#
+        let value = try XCTUnwrap(TodoJson.parseTaskValue(raw))
+        XCTAssertEqual(value.attachments.count, 1)
+        XCTAssertEqual(value.attachments.first?.name, "shot.png")
+
+        let item = TodoTaskItem(id: "t-mac-1", version: 1, value: value, updatedAt: "2026-12-14T10:00:00Z")
+        XCTAssertTrue(TodoSearchHelper.matches(item, query: "shot.png", listTitles: [:]))
+        XCTAssertEqual(TodoFilter.all.filterTasks([item]).count, 1)
+        XCTAssertEqual(TodoSortMode.default.sortTasks([item]).count, 1)
+        XCTAssertFalse(MyDaySuggestionsBuilder.build(tasks: [item]).isEmpty)
+    }
+
+    func testSharedPresentationFormatterOnMacOS() throws {
+        let tz = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let now = try XCTUnwrap(SharedPresentationFormatter.parseISODate("2026-12-14T15:05:37.000+08:00"))
+        XCTAssertEqual(
+            SharedPresentationFormatter.formatExpiryDetail("2026-12-21T15:05:37.514+08:00", now: now, timeZone: tz),
+            "剩余 7 天 · 12月21日 15:05 到期"
+        )
+        XCTAssertEqual(
+            SharedPresentationFormatter.compactInviteURL("https://todo.yunle.fun/join#token=8Gn0fOzSRtVngHWf65LyWikNO6mlQGHC"),
+            "todo.yunle.fun/join#token=8Gn0…QGHC"
+        )
+        XCTAssertEqual(SharedPresentationFormatter.avatarInitial(displayName: "云游君", uid: "u-1"), "云")
+        XCTAssertTrue((0..<6).contains(SharedPresentationFormatter.avatarToneIndex(uid: "u-1", displayName: "云游君")))
+    }
+
+    @MainActor
+    func testQuickAddDeepLinkCreatesTaskIdempotentlyAndHandlesEmptyTitle() throws {
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            sharedHintStore: InMemorySharedAccountHintStorage(),
+            isXCTest: true
+        )
+
+        container.handleIncomingURL(URL(string: "fun.yunle.todo://quick-add")!)
+        XCTAssertTrue(container.isQuickAddPresented)
+
+        container.isQuickAddPresented = false
+        let quickAddURL = URL(
+            string: "fun.yunle.todo://quick-add?title=%E4%B9%B0%E5%92%96%E5%95%A1&notes=%E7%AC%AC%E4%BA%8C%E8%A1%8C%E5%A4%87%E6%B3%A8&myDay=1&dueDate=2026-12-20&important=1&clientRequestId=cap-req-1&silent=1"
+        )!
+        container.handleIncomingURL(quickAddURL)
+
+        XCTAssertFalse(container.isQuickAddPresented)
+        XCTAssertNil(container.pendingDeepLinkTaskId)
+        XCTAssertEqual(container.repository.snapshot.tasks.count, 1)
+
+        let created = try XCTUnwrap(container.repository.snapshot.tasks.first)
+        XCTAssertEqual(created.value.title, "买咖啡")
+        XCTAssertEqual(created.value.body?.content, "第二行备注")
+        XCTAssertTrue(created.value.isInMyDay())
+        XCTAssertEqual(created.value.dueDateKey, "2026-12-20")
+        XCTAssertTrue(created.value.isImportant)
+
+        // Repeating the exact same clientRequestId must be idempotent.
+        container.handleIncomingURL(quickAddURL)
+        XCTAssertEqual(container.repository.snapshot.tasks.count, 1)
+    }
+
+    @MainActor
+    func testMacBadgeSnapshotWritesCountsAtomically() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-todo-badge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let snapshotURL = dir.appendingPathComponent(TodoBadgeSnapshot.fileName)
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            sharedHintStore: InMemorySharedAccountHintStorage(),
+            isXCTest: true,
+            macBadgeSnapshotURL: snapshotURL
+        )
+
+        let today = Date()
+        let todayKey = TodoDateUtils.todayKey(today: today)
+        let overdueDate = Calendar.current.date(byAdding: .day, value: -1, to: today)!
+        let overdueKey = TodoDateUtils.dateKey(from: overdueDate)
+
+        _ = try XCTUnwrap(container.repository.createTask(title: "今日秘密待办", myDayDate: todayKey))
+        let overdueTask = try XCTUnwrap(container.repository.createTask(title: "逾期待办", dueDateKey: overdueKey))
+        _ = try XCTUnwrap(container.repository.createTask(title: "未来待办"))
+        let completedTask = try XCTUnwrap(container.repository.createTask(title: "已完成我的一天", myDayDate: todayKey))
+        _ = container.repository.setTaskStatus(taskId: completedTask.id, status: .completed)
+
+        container.publishMacBadgeSnapshot(today: today)
+
+        let rawData = try Data(contentsOf: snapshotURL)
+        let rawText = try XCTUnwrap(String(data: rawData, encoding: .utf8))
+        XCTAssertFalse(rawText.contains("今日秘密待办"))
+
+        let decoded = try JSONDecoder().decode(TodoBadgeSnapshot.self, from: rawData)
+        XCTAssertEqual(decoded.schemaVersion, 1)
+        XCTAssertEqual(decoded.todayKey, todayKey)
+        XCTAssertEqual(decoded.myDayOpenCount, 1)
+        XCTAssertEqual(decoded.overdueCount, 1)
+        XCTAssertEqual(decoded.dockBadgeCount, 2)
+        XCTAssertEqual(decoded.totalOpenCount, 3)
+
+        // Complete all My Day & overdue tasks and verify badge drops to zero.
+        for item in container.repository.snapshot.tasks where item.id == overdueTask.id || item.value.title == "今日秘密待办" {
+            _ = container.repository.setTaskStatus(taskId: item.id, status: .completed)
+        }
+        container.publishMacBadgeSnapshot(today: today)
+
+        let clearedData = try Data(contentsOf: snapshotURL)
+        let cleared = try JSONDecoder().decode(TodoBadgeSnapshot.self, from: clearedData)
+        XCTAssertEqual(cleared.dockBadgeCount, 0)
+        XCTAssertEqual(cleared.myDayOpenCount, 0)
+        XCTAssertEqual(cleared.overdueCount, 0)
+        XCTAssertEqual(cleared.totalOpenCount, 1)
+    }
+}

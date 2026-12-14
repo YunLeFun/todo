@@ -1,0 +1,321 @@
+import SwiftUI
+
+struct MacTodoSidebarView: View {
+    @Bindable var container: TodoAppContainer
+    @Binding var activeRoute: WorkspaceRoute
+    let onCreateList: () -> Void
+    let onRenameList: (TodoListItem) -> Void
+    let onDeleteList: (TodoListItem) -> Void
+    let onCopyListToShared: (TodoListItem) -> Void
+    let onCreateSharedList: () -> Void
+    let onJoinSharedList: () -> Void
+
+    @Environment(\.openSettings) private var openSettings
+
+    var body: some View {
+        let snapshot = container.repository.snapshot
+        let authSnapshot = container.authSnapshot
+        let today = Date()
+        let activeTasks = snapshot.tasks.filter { !$0.value.isCompleted }
+
+        let todayCount = activeTasks.count { $0.value.isTodayOrMyDay(today: today) }
+        let importantCount = activeTasks.count { $0.value.isImportant }
+        let plannedCount = activeTasks.count { $0.value.dueDateKey != nil }
+        let overdueCount = activeTasks.count {
+            TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == .overdue
+        }
+        let inboxCount = activeTasks.count { $0.value.listId == nil }
+        let allCount = activeTasks.count
+        let guestPendingCount = authSnapshot.status == .authenticated
+            ? container.repository.localGuestMigratableCount()
+            : 0
+
+        List(selection: Binding<WorkspaceRoute?>(
+            get: { activeRoute },
+            set: { next in
+                if let next {
+                    activeRoute = next
+                }
+            }
+        )) {
+            Section {
+                accountStatusCard(authSnapshot: authSnapshot, snapshot: snapshot, guestPendingCount: guestPendingCount)
+                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
+                    .listRowSeparator(.hidden)
+            }
+
+            Section("智能视图") {
+                sidebarPersonalRow(
+                    filter: .today,
+                    count: todayCount,
+                    badgeTone: .secondary
+                )
+                sidebarPersonalRow(
+                    filter: .important,
+                    count: importantCount,
+                    badgeTone: .secondary
+                )
+                sidebarPersonalRow(
+                    filter: .planned,
+                    count: plannedCount,
+                    badgeTone: overdueCount > 0 ? TodoColors.overdueRed : .secondary
+                )
+                sidebarPersonalRow(
+                    filter: .all,
+                    count: allCount,
+                    badgeTone: .secondary
+                )
+                sidebarPersonalRow(
+                    filter: .inbox,
+                    count: inboxCount,
+                    badgeTone: .secondary
+                )
+            }
+
+            Section {
+                ForEach(snapshot.lists) { list in
+                    let count = activeTasks.count { $0.value.listId == list.id }
+                    sidebarPersonalRow(
+                        filter: .customList(list.id),
+                        titleOverride: list.value.title,
+                        count: count,
+                        badgeTone: .secondary
+                    )
+                    .contextMenu {
+                        Button("重命名清单") {
+                            onRenameList(list)
+                        }
+                        if authSnapshot.status == .authenticated {
+                            Button("复制为共享清单…") {
+                                onCopyListToShared(list)
+                            }
+                        }
+                        Divider()
+                        Button("删除清单", role: .destructive) {
+                            onDeleteList(list)
+                        }
+                    }
+                }
+            } header: {
+                HStack {
+                    Text("我的清单")
+                    Spacer()
+                    Button {
+                        onCreateList()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("新建清单 (⇧⌘N)")
+                }
+            }
+
+            Section {
+                if authSnapshot.status == .authenticated {
+                    ForEach(container.sharedListsStore.lists) { shared in
+                        Label {
+                            HStack {
+                                Text(shared.title)
+                                    .lineLimit(1)
+                                Spacer()
+                                if shared.activeTaskCount > 0 {
+                                    Text("\(shared.activeTaskCount)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        } icon: {
+                            Image(systemName: "person.2.fill")
+                                .foregroundStyle(TodoColors.inboxTeal)
+                        }
+                        .tag(WorkspaceRoute.shared(shared.id))
+                    }
+
+                    if container.sharedListsStore.lists.isEmpty {
+                        Text("暂无共享项目清单")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    Button {
+                        Task { await container.startLogin(switchAccount: false) }
+                    } label: {
+                        Label("登录后开启共享清单", systemImage: "person.2")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            } header: {
+                HStack {
+                    Text("共享项目清单")
+                    Spacer()
+                    if authSnapshot.status == .authenticated {
+                        Button {
+                            onJoinSharedList()
+                        } label: {
+                            Image(systemName: "link.badge.plus")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("通过邀请链接加入 (⇧⌘J)")
+
+                        Button {
+                            onCreateSharedList()
+                        } label: {
+                            Image(systemName: "plus")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .buttonStyle(.borderless)
+                        .help("新建共享清单")
+                    }
+                }
+            }
+        }
+        .listStyle(.sidebar)
+    }
+
+    @ViewBuilder
+    private func sidebarPersonalRow(
+        filter: TodoFilter,
+        titleOverride: String? = nil,
+        count: Int,
+        badgeTone: Color
+    ) -> some View {
+        Label {
+            HStack {
+                Text(titleOverride ?? filter.displayTitle(lists: container.repository.snapshot.lists))
+                    .lineLimit(1)
+                Spacer()
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(badgeTone)
+                }
+            }
+        } icon: {
+            Image(systemName: filter.symbolName)
+                .foregroundStyle(MacTodoFilterHelper.tint(for: filter))
+        }
+        .tag(WorkspaceRoute.personal(filter))
+    }
+
+    @ViewBuilder
+    private func accountStatusCard(
+        authSnapshot: AuthSnapshot,
+        snapshot: TodoUiSnapshot,
+        guestPendingCount: Int
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Image(systemName: statusIcon(for: authSnapshot.status))
+                    .font(.title3)
+                    .foregroundStyle(statusColor(for: authSnapshot.status))
+                    .frame(width: 28, height: 28)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(statusTitle(for: authSnapshot))
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    Text(statusSubtitle(for: authSnapshot, snapshot: snapshot))
+                        .font(.caption2)
+                        .foregroundStyle(authSnapshot.status == .reauthRequired ? TodoColors.overdueRed : .secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                if authSnapshot.status == .guest {
+                    Button("登录") {
+                        Task { await container.startLogin(switchAccount: false) }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(authSnapshot.busy)
+                } else {
+                    Button {
+                        openSettings()
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("账号与设置 (⌘,)")
+                }
+            }
+
+            if guestPendingCount > 0 {
+                Button {
+                    _ = container.migrateLocalGuestData()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "tray.and.arrow.down.fill")
+                            .font(.caption2)
+                        Text("发现 \(guestPendingCount) 项本机离线数据，点击合并")
+                            .font(.caption2)
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(TodoColors.todayGreen)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if authSnapshot.status == .reauthRequired {
+                Button {
+                    Task { await container.startLogin(switchAccount: false) }
+                } label: {
+                    Text("重新授权以恢复云同步")
+                        .font(.caption2.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(authSnapshot.busy)
+            }
+        }
+        .padding(8)
+        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func statusIcon(for status: AuthStatus) -> String {
+        switch status {
+        case .authenticated: return "checkmark.icloud.fill"
+        case .reauthRequired: return "exclamationmark.icloud.fill"
+        case .guest: return "desktopcomputer"
+        }
+    }
+
+    private func statusColor(for status: AuthStatus) -> Color {
+        switch status {
+        case .authenticated: return TodoColors.todayGreen
+        case .reauthRequired: return TodoColors.overdueRed
+        case .guest: return TodoColors.accent
+        }
+    }
+
+    private func statusTitle(for auth: AuthSnapshot) -> String {
+        switch auth.status {
+        case .guest:
+            return "本地离线模式"
+        case .authenticated, .reauthRequired:
+            let name = auth.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (name?.isEmpty == false) ? name! : "云乐坊账号"
+        }
+    }
+
+    private func statusSubtitle(for auth: AuthSnapshot, snapshot: TodoUiSnapshot) -> String {
+        switch auth.status {
+        case .guest:
+            return "仅保存在本机 · 登录后可云同步"
+        case .reauthRequired:
+            return "登录已过期，需重新授权"
+        case .authenticated:
+            if container.repository.syncState.isSyncing {
+                return "正在同步…"
+            }
+            if snapshot.pendingMutationCount > 0 {
+                return "待同步 \(snapshot.pendingMutationCount) 项"
+            }
+            return "云同步已就绪"
+        }
+    }
+}
