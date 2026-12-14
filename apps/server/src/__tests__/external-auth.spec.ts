@@ -1,6 +1,6 @@
 import { createLocalJWKSet, errors, exportJWK, generateKeyPair, SignJWT } from 'jose'
 import { describe, expect, it } from 'vitest'
-import { createExternalAuthVerifier, createHttpAccountStatusChecker } from '../auth/external-verifier.js'
+import { createExternalAuthVerifier, createHttpAccountStatusChecker, DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS } from '../auth/external-verifier.js'
 import { AuthVerificationError } from '../auth/types.js'
 import { resolveServerConfig } from '../config.js'
 
@@ -210,6 +210,10 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     expect(extCfg.authOrigin).toBe('https://auth.yunle.fun')
     expect(extCfg.requireSubjectAllowlist).toBe(true)
     expect(extCfg.externalRequireStatusCheck).toBe(true)
+    expect(extCfg.externalAllowedClientIds).toContain('todo-macos')
+    expect(extCfg.externalAllowedClientIds).toContain('augma-todo-macos')
+    expect(DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS).toContain('todo-macos')
+    expect(DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS).toContain('augma-todo-macos')
     expect(() => resolveServerConfig({
       AUTH_MODE: 'self-hosted',
       JWT_SECRET: 'test-jwt-secret-that-is-over-32-bytes-long!!',
