@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { SharedInvitePreview } from './types'
-import { computed, onMounted, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getTodoConfig } from '@/config/env'
 import { useAuth } from '@/features/auth'
@@ -102,9 +102,19 @@ async function loadPreviewIfReady() {
   }
 }
 
+function handlePageShow() {
+  redirectingAuth.value = false
+}
+
 onMounted(() => {
+  if (typeof window !== 'undefined')
+    window.addEventListener('pageshow', handlePageShow)
   syncTokenFromStorage()
-  void loadPreviewIfReady()
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined')
+    window.removeEventListener('pageshow', handlePageShow)
 })
 
 watch([isAuthenticated, uid, pendingToken], ([authed]) => {
@@ -265,7 +275,7 @@ function formatExpiryDetail(iso: string): string {
 </script>
 
 <template>
-  <main class="text-fg px-4 py-8 bg-bg-soft grid min-h-svh place-items-center">
+  <main class="text-fg px-4 py-8 bg-bg-soft grid place-items-center min-h-svh">
     <div class="max-w-420px w-full space-y-5">
       <!-- Brand Header -->
       <header class="text-center flex flex-col gap-2.5 items-center">
@@ -275,7 +285,7 @@ function formatExpiryDetail(iso: string): string {
           class="rounded-[13px] h-12 w-12 shadow-sm"
         >
         <div class="space-y-0.5">
-          <h1 class="text-base text-fg font-semibold tracking-tight">
+          <h1 class="text-base text-fg tracking-tight font-semibold">
             云待办 · 共享项目清单邀请
           </h1>
           <p class="text-xs text-fg-muted">
@@ -334,7 +344,7 @@ function formatExpiryDetail(iso: string): string {
         <!-- State 2: Unauthenticated -->
         <template v-else-if="!isAuthenticated">
           <div class="space-y-4">
-            <div class="p-4 border border-border/80 rounded-ylf-md bg-bg-soft/70 space-y-3">
+            <div class="rounded-ylf-md p-4 border border-border/80 bg-bg-soft/70 space-y-3">
               <div class="text-sm text-fg font-semibold">
                 你收到了一份共享清单邀请
               </div>
@@ -400,7 +410,7 @@ function formatExpiryDetail(iso: string): string {
 
           <!-- Error State -->
           <div v-else-if="errorMessage" class="space-y-4">
-            <div class="text-sm text-danger-text px-3.5 py-3 border border-danger/25 rounded-ylf-md bg-danger-soft flex gap-2.5 items-start">
+            <div class="rounded-ylf-md text-sm text-danger-text px-3.5 py-3 border border-danger/25 bg-danger-soft flex gap-2.5 items-start">
               <span class="i-lucide-alert-circle mt-0.5 shrink-0 size-4" />
               <span class="leading-relaxed">{{ errorMessage }}</span>
             </div>
@@ -478,7 +488,7 @@ function formatExpiryDetail(iso: string): string {
                   v-if="avatarUrl && !avatarLoadFailed"
                   :src="avatarUrl"
                   :alt="currentAccountLabel"
-                  class="rounded-full shrink-0 h-5 w-5 object-cover ring-1 ring-black/10 dark:ring-white/15"
+                  class="rounded-full shrink-0 h-5 w-5 ring-1 ring-black/10 object-cover dark:ring-white/15"
                   @error="avatarLoadFailed = true"
                 >
                 <MemberAvatar
@@ -494,7 +504,7 @@ function formatExpiryDetail(iso: string): string {
               <button
                 type="button"
                 :disabled="joining || redirectingAuth"
-                class="text-xs text-brand font-medium shrink-0 cursor-pointer hover:underline disabled:opacity-50"
+                class="text-xs text-brand font-medium shrink-0 cursor-pointer disabled:opacity-50 hover:underline"
                 @click="handleSwitchAccount"
               >
                 切换账号
