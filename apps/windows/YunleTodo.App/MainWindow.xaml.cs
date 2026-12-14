@@ -1985,7 +1985,7 @@ public sealed partial class MainWindow : Window
 
         IReadOnlyList<string> resolvedPreset = presetTags is { Count: > 0 }
             ? presetTags
-            : (_sharedTagFilter.SelectedTagString is { } activeFilterTag ? [activeFilterTag] : []);
+            : (_sharedTagFilter.SelectedTagString is { } activeFilterTag ? new[] { activeFilterTag } : Array.Empty<string>());
         var parsed = TodoTagHelper.ParseQuickAddTags(rawInput, resolvedPreset);
         if (string.IsNullOrWhiteSpace(parsed.Title))
             return;
@@ -2436,7 +2436,7 @@ public sealed partial class MainWindow : Window
     private (IReadOnlyList<TodoTagCountItem> Tags, int UncategorizedCount) ComputeSharedActiveTagCounts()
     {
         if (_activeSharedSnapshot is null)
-            return ([], 0);
+            return (Array.Empty<TodoTagCountItem>(), 0);
 
         var counts = new Dictionary<string, (string Label, int Count)>(StringComparer.Ordinal);
         var uncategorized = 0;
@@ -2566,7 +2566,7 @@ public sealed partial class MainWindow : Window
                     onRightTapped: OnPersonalTaskRightTapped),
                 onInlineQuickAdd: group.IsUncategorized
                     ? null
-                    : text => ViewModel.QuickAddTaskAsync(text, [group.Label]));
+                    : text => ViewModel.QuickAddTaskAsync(text, new[] { group.Label }));
             PersonalGroupedTasksPanel.Children.Add(card);
         }
     }
@@ -2614,7 +2614,7 @@ public sealed partial class MainWindow : Window
                     onRightTapped: OnSharedTaskRightTapped),
                 onInlineQuickAdd: group.IsUncategorized
                     ? null
-                    : text => CreateSharedTaskAsync(text, [group.Label]));
+                    : text => CreateSharedTaskAsync(text, new[] { group.Label }));
             SharedGroupedTasksPanel.Children.Add(card);
         }
     }
