@@ -8,10 +8,12 @@ import { sha256Hex } from '../crypto.js'
 import {
   canonicalJsonStringify,
   codePointLength,
+  hasUnpairedSurrogate,
   isPlainObject,
   MAX_INT32_VERSION,
   measurePgJsonbTextBytes,
   MutationValidationError,
+  normalizeCategoryName,
   parseUuidToCanonical,
   VALID_STATUSES,
 } from '../todo/validation.js'
@@ -21,6 +23,8 @@ export const MAX_SHARED_TASK_VALUE_BYTES = 32 * 1024
 export const MAX_SHARED_META_BODY_BYTES = 4 * 1024
 export const MAX_SHARED_CHECKLIST_ITEMS = 100
 export const MAX_SHARED_LINKED_RESOURCES = 20
+export const MAX_SHARED_CATEGORIES = 10
+export const MAX_SHARED_CATEGORY_LENGTH = 32
 
 const ALLOWED_TASK_KEYS = new Set([
   'title',
@@ -30,6 +34,7 @@ const ALLOWED_TASK_KEYS = new Set([
   'dueDateTime',
   'checklistItems',
   'linkedResources',
+  'categories',
   'assigneeUid',
 ])
 
@@ -275,6 +280,32 @@ function validateSharedLinkedResources(raw: unknown): SharedTaskLinkedResource[]
   })
 }
 
+function validateSharedCategories(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_SHARED_CATEGORIES)
+    throw new MutationValidationError(400, 'invalid_value', `标签数量不能超过 ${MAX_SHARED_CATEGORIES} 个`)
+  if (raw.length === 0)
+    return []
+
+  const deduped: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string')
+      throw new MutationValidationError(400, 'invalid_value', '标签必须是字符串')
+    assertNoNul(item, 'invalid_value', '标签')
+    if (hasUnpairedSurrogate(item))
+      throw new MutationValidationError(400, 'invalid_value', '标签包含无效的 Unicode 代理项')
+    const clean = normalizeCategoryName(item)
+    if (!clean || codePointLength(clean) > MAX_SHARED_CATEGORY_LENGTH)
+      throw new MutationValidationError(400, 'invalid_value', `标签长度必须在 1-${MAX_SHARED_CATEGORY_LENGTH} 个字符之间`)
+    const key = clean.toLowerCase()
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    deduped.push(clean)
+  }
+  return deduped
+}
+
 export function validateSharedTaskValue(rawValue: unknown): SharedTaskValue {
   if (!isPlainObject(rawValue))
     throw new MutationValidationError(400, 'invalid_value', '任务内容必须是 JSON 对象')
@@ -330,6 +361,9 @@ export function validateSharedTaskValue(rawValue: unknown): SharedTaskValue {
 
   if (rawValue.linkedResources !== undefined)
     normalized.linkedResources = validateSharedLinkedResources(rawValue.linkedResources)
+
+  if ('categories' in rawValue && rawValue.categories !== undefined)
+    normalized.categories = validateSharedCategories(rawValue.categories)
 
   if (rawValue.assigneeUid !== undefined) {
     if (rawValue.assigneeUid === null) {

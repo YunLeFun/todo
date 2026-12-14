@@ -31,7 +31,12 @@ import type { RawAttachmentRow, RawMicrosoftConnectionRow, RawMicrosoftOAuthStat
 import { Pool } from 'pg'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
-import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import {
+  MICROSOFT_COMPLETION_LEASE_PREFIX,
+  MICROSOFT_COMPLETION_LEASE_TTL_MS,
+  StoreBadRequestError,
+  StoreUnavailableError,
+} from '../todo/store.js'
 import { createPostgresSharedStore } from './shared-postgres-store.js'
 import {
   appendAttachmentToTaskValue,
@@ -653,23 +658,98 @@ export function createPostgresTodoStore(
       }
     },
 
-    async deleteMicrosoftConnection(uid: string): Promise<void> {
-      if (!pool)
-        throw new StoreUnavailableError('PostgreSQL 待办存储尚未配置')
+    async updateMicrosoftConnectionIfConnected(
+      conn: StoredMicrosoftConnection,
+      expectedConnectedAt: string | null,
+    ): Promise<boolean> {
+      return await runIntegrationTx(conn.uid, async (client) => {
+        const res = await client.query<{ owner_uid: string }>(
+          `update todo_sync.microsoft_connections
+           set encrypted_refresh_token = $1,
+               include_completed = $2,
+               list_id_mapping = $3::jsonb,
+               last_synced_at = $4::timestamptz,
+               last_sync_summary = $5::jsonb,
+               updated_at = $6::timestamptz
+           where owner_uid = $7
+             and encrypted_refresh_token is not null
+             and connected_at is not distinct from $8::timestamptz
+           returning owner_uid`,
+          [
+            conn.encryptedRefreshToken,
+            conn.includeCompleted,
+            JSON.stringify(conn.listIdMapping),
+            conn.lastSyncedAt,
+            conn.lastSyncSummary
+              ? JSON.stringify(conn.lastSyncSummary)
+              : null,
+            conn.updatedAt,
+            conn.uid,
+            expectedConnectedAt,
+          ],
+        )
+        return res.rows.length > 0
+      })
+    },
 
-      const client = await pool.connect()
-      try {
-        await client.query('begin')
-        await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [uid])
+    async completeMicrosoftOAuthConnection(
+      completionStateHash: string,
+      conn: StoredMicrosoftConnection,
+      nowMs: number,
+    ): Promise<boolean> {
+      return await runIntegrationTx(conn.uid, async (client) => {
+        await client.query(`insert into todo_sync.accounts (owner_uid) values ($1) on conflict do nothing`, [conn.uid])
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [conn.uid])
+        const res = await client.query<{ owner_uid: string }>(
+          `with claimed as (
+             delete from todo_sync.microsoft_oauth_states
+             where state_hash = $1 and owner_uid = $2 and expires_at > $3
+             returning owner_uid
+           ),
+           upserted as (
+             insert into todo_sync.microsoft_connections (
+               owner_uid, encrypted_refresh_token, include_completed, list_id_mapping, connected_at, last_synced_at, last_sync_summary, updated_at
+             )
+             select
+               claimed.owner_uid, $4, $5, $6::jsonb, $7::timestamptz, $8::timestamptz, $9::jsonb, $10::timestamptz
+             from claimed
+             on conflict (owner_uid) do update set
+               encrypted_refresh_token = excluded.encrypted_refresh_token,
+               include_completed = excluded.include_completed,
+               list_id_mapping = todo_sync.microsoft_connections.list_id_mapping,
+               connected_at = coalesce(todo_sync.microsoft_connections.connected_at, excluded.connected_at),
+               last_synced_at = coalesce(todo_sync.microsoft_connections.last_synced_at, excluded.last_synced_at),
+               last_sync_summary = coalesce(todo_sync.microsoft_connections.last_sync_summary, excluded.last_sync_summary),
+               updated_at = excluded.updated_at
+             returning owner_uid
+           )
+           select owner_uid from upserted`,
+          [
+            completionStateHash,
+            conn.uid,
+            nowMs,
+            conn.encryptedRefreshToken,
+            conn.includeCompleted,
+            JSON.stringify(conn.listIdMapping),
+            conn.connectedAt,
+            conn.lastSyncedAt,
+            conn.lastSyncSummary
+              ? JSON.stringify(conn.lastSyncSummary)
+              : null,
+            conn.updatedAt,
+          ],
+        )
+        return res.rows.length > 0
+      })
+    },
+
+    async deleteMicrosoftConnection(uid: string): Promise<void> {
+      await runIntegrationTx(uid, async (client) => {
+        await client.query(`insert into todo_sync.accounts (owner_uid) values ($1) on conflict do nothing`, [uid])
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [uid])
+        await client.query(`delete from todo_sync.microsoft_oauth_states where owner_uid = $1`, [uid])
         await client.query(`delete from todo_sync.microsoft_connections where owner_uid = $1`, [uid])
-        await client.query('commit')
-        client.release()
-      }
-      catch (error) {
-        await client.query('rollback').catch(() => undefined)
-        client.release(true)
-        throw error
-      }
+      })
     },
 
     async saveMicrosoftOAuthState(state: StoredMicrosoftOAuthState): Promise<void> {
@@ -712,16 +792,50 @@ export function createPostgresTodoStore(
       const client = await pool.connect()
       try {
         await client.query('begin')
-        await client.query(`delete from todo_sync.microsoft_oauth_states where expires_at <= $1`, [nowMs])
+        const peekRes = await client.query<{ owner_uid: string }>(
+          `select owner_uid from todo_sync.microsoft_oauth_states where state_hash = $1 and expires_at > $2`,
+          [stateHash, nowMs],
+        )
+        const ownerUid = peekRes.rows[0]?.owner_uid
+        if (!ownerUid) {
+          await client.query('commit')
+          client.release()
+          return null
+        }
+
+        await client.query('select set_config(\'yunlefun.todo_user\', $1, true)', [ownerUid])
+        await client.query(`insert into todo_sync.accounts (owner_uid) values ($1) on conflict do nothing`, [ownerUid])
+        await client.query(`select 1 from todo_sync.accounts where owner_uid = $1 for update`, [ownerUid])
+        await client.query(
+          `delete from todo_sync.microsoft_oauth_states where owner_uid = $1 and expires_at <= $2`,
+          [ownerUid, nowMs],
+        )
+
         const res = await client.query<RawMicrosoftOAuthStateRow>(
           `delete from todo_sync.microsoft_oauth_states
            where state_hash = $1 and expires_at > $2
            returning state_hash, owner_uid as uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at`,
           [stateHash, nowMs],
         )
+        const row = res.rows[0]
+        if (row) {
+          await client.query(
+            `insert into todo_sync.microsoft_oauth_states (
+               state_hash, owner_uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at
+             ) values ($1, $2, '', null, $3, $4, $5, $6)
+             on conflict (state_hash) do nothing`,
+            [
+              `${MICROSOFT_COMPLETION_LEASE_PREFIX}${stateHash}`,
+              row.uid,
+              row.include_completed,
+              row.auto_sync,
+              nowMs + MICROSOFT_COMPLETION_LEASE_TTL_MS,
+              nowMs,
+            ],
+          )
+        }
         await client.query('commit')
         client.release()
-        const row = res.rows[0]
         return row
           ? mapMicrosoftOAuthStateRow(row)
           : null
@@ -1146,6 +1260,40 @@ export function createPostgresTodoStore(
           deletedObjectKey: existingAtt.objectKey,
           deletedStagingKey: existingAtt.stagingKey,
         }
+      })
+    },
+
+    async releaseReservedAttachment(
+      uid: string,
+      taskIdRaw: string,
+      attachmentId: string,
+      mutationId: string,
+      nowIso = new Date().toISOString(),
+    ): Promise<{ released: boolean, objectKey: string | null }> {
+      return await runIntegrationTx(uid, async (client) => {
+        const taskId = taskIdRaw.toLowerCase()
+        const normalizedMutationId = mutationId.toLowerCase()
+        const res = await client.query<{ object_key: string }>(
+          `update todo_sync.attachments
+           set status = 'expired', updated_at = $5::timestamptz
+           where owner_uid = $1
+             and id = $2
+             and task_id = $3::uuid
+             and status = 'reserved'
+             and mutation_id = $4::uuid
+           returning object_key`,
+          [
+            uid,
+            attachmentId,
+            taskId,
+            normalizedMutationId,
+            nowIso,
+          ],
+        )
+        const row = res.rows[0]
+        return row
+          ? { released: true, objectKey: row.object_key }
+          : { released: false, objectKey: null }
       })
     },
 

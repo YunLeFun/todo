@@ -15,6 +15,9 @@ import type {
   RawSharedTaskRow,
 } from './shared-sql-common.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
+import { MAX_SHARED_TASK_VALUE_BYTES } from '../shared/validation.js'
+import { StoreBadRequestError } from '../todo/store.js'
+import { measurePgJsonbTextBytes } from '../todo/validation.js'
 import {
   buildSnapshotMembers,
   isSharedStorageMissingError,
@@ -23,6 +26,7 @@ import {
   mapSharedListInventoryRow,
   mapSharedTaskRow,
   matchesKnownRevision,
+  resolveEffectiveSharedTaskValue,
   subtractDaysIso,
 } from './shared-sql-common.js'
 
@@ -496,7 +500,7 @@ export function createNodeSqliteSharedStore(
         else {
           const nextAssignee = input.value.assigneeUid?.trim() || null
           const prevValue = taskRow?.value_json
-            ? (JSON.parse(taskRow.value_json) as { assigneeUid?: string | null, status?: string })
+            ? (JSON.parse(taskRow.value_json) as { assigneeUid?: string | null, status?: string, categories?: unknown })
             : null
           const prevAssignee = prevValue?.assigneeUid?.trim() || null
 
@@ -540,7 +544,17 @@ export function createNodeSqliteSharedStore(
             `UPDATE shared_lists SET list_revision = list_revision + 1, updated_at = ? WHERE id = ?`,
           ).run(input.nowIso, input.listId)
 
-          const valueJson = JSON.stringify(input.value)
+          const effectiveValue = resolveEffectiveSharedTaskValue(
+            input.value,
+            taskRow ? prevValue?.categories : undefined,
+          )
+          const valueJson = JSON.stringify(effectiveValue)
+          if (
+            new TextEncoder().encode(valueJson).byteLength > MAX_SHARED_TASK_VALUE_BYTES
+              || measurePgJsonbTextBytes(effectiveValue) > MAX_SHARED_TASK_VALUE_BYTES
+          ) {
+            throw new StoreBadRequestError('共享任务载荷超出 32 KiB 上限')
+          }
           if (!taskRow) {
             db.prepare(
               `INSERT INTO shared_tasks (

@@ -23,6 +23,7 @@ export interface TodoTaskValue {
   status: TodoStatus
   listId?: string
   sortOrder?: number
+  categories?: string[]
   [key: string]: unknown
 }
 

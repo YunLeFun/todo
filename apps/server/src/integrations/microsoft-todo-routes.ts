@@ -10,21 +10,29 @@ import type {
   TodoStore,
 } from '../todo/store.js'
 import type { YunleStatusCardPageOptions } from '../ui/yunle-page.js'
-import type { MicrosoftAttachmentImporter } from './microsoft-todo.js'
+import type { MicrosoftAttachmentImporter, MsAttachmentImportTarget } from './microsoft-todo.js'
 import { Hono } from 'hono'
 import { AuthVerificationError } from '../auth/types.js'
 import { encryptSecret, generateToken, sha256Base64Url, sha256Hex } from '../crypto.js'
 import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
-import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import {
+  MICROSOFT_COMPLETION_LEASE_PREFIX,
+  StoreBadRequestError,
+  StoreUnavailableError,
+} from '../todo/store.js'
 import { renderYunleStatusCardPage, YUNLE_PAGE_CSP } from '../ui/yunle-page.js'
 import {
   buildMicrosoftServerAuthorizeUrl,
   exchangeMicrosoftServerCode,
   MicrosoftIntegrationError,
   runServerMicrosoftSync,
+  transferMicrosoftAttachmentsWithToken,
 } from './microsoft-todo.js'
 
 const MAX_BODY_BYTES = 16 * 1024
+const MAX_TRANSFER_BODY_BYTES = 128 * 1024
+const MAX_TRANSFER_ITEMS = 50
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const STATE_TTL_MS = 20 * 60 * 1000
 const CALLBACK_CACHE_TTL_MS = 5 * 60 * 1000
 const CALLBACK_CACHE_MAX_ENTRIES = 256
@@ -298,6 +306,7 @@ function hasMicrosoftStore(
   return Boolean(
     store.getMicrosoftConnection
     && store.upsertMicrosoftConnection
+    && store.completeMicrosoftOAuthConnection
     && store.deleteMicrosoftConnection
     && store.saveMicrosoftOAuthState
     && store.consumeMicrosoftOAuthState,
@@ -315,7 +324,7 @@ function formatStatusResponse(
 ) {
   return {
     enabled,
-    connected: Boolean(enabled && conn?.encryptedRefreshToken),
+    connected: Boolean(conn?.encryptedRefreshToken),
     includeCompleted: conn?.includeCompleted ?? false,
     connectedAt: conn?.connectedAt ?? null,
     lastSyncedAt: conn?.lastSyncedAt ?? null,
@@ -375,10 +384,10 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     return null
   }
 
-  async function readOptionalJsonBody(c: Context): Promise<Record<string, unknown> | Response> {
+  async function readOptionalJsonBody(c: Context, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown> | Response> {
     let rawText: string
     try {
-      rawText = await readTextWithLimit(c.req.raw, MAX_BODY_BYTES)
+      rawText = await readTextWithLimit(c.req.raw, maxBytes)
     }
     catch (error) {
       if (error instanceof BodyTooLargeError)
@@ -405,9 +414,9 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     uid: string,
     clientId: string,
     alwaysBypassCache = false,
-  ): Promise<{ ok: true } | { ok: false, status: 402 | 503, error: string, message: string }> {
+  ): Promise<{ ok: true, allowAttachments: boolean } | { ok: false, status: 402 | 503, error: string, message: string }> {
     if (!options.entitlementResolver)
-      return { ok: true }
+      return { ok: true, allowAttachments: true }
     let resolved = await options.entitlementResolver.resolve(uid, clientId, {
       bypassCache: alwaysBypassCache,
     })
@@ -426,7 +435,35 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         ok: false,
         status: 402,
         error: 'membership_required',
-        message: '微软 To Do 服务端托管同步为云乐坊会员权益；普通用户可在网页端免费使用手动预览导入',
+        message: '微软 To Do 服务端托管同步为云乐坊会员权益；普通用户可在网页端免费使用单向搬家导入',
+      }
+    }
+    return { ok: true, allowAttachments: resolved.features.microsoftAttachmentImport }
+  }
+
+  async function requireAttachmentImportEntitlement(
+    uid: string,
+    clientId: string,
+  ): Promise<{ ok: true } | { ok: false, status: 402 | 503, error: string, message: string }> {
+    if (!options.entitlementResolver)
+      return { ok: true }
+    let resolved = await options.entitlementResolver.resolve(uid, clientId)
+    if (resolved.membershipStatus === 'inactive')
+      resolved = await options.entitlementResolver.resolve(uid, clientId, { bypassCache: true })
+    if (resolved.membershipStatus === 'unavailable') {
+      return {
+        ok: false,
+        status: 503,
+        error: 'entitlements_unavailable',
+        message: '会员状态服务暂不可用，请稍后重试',
+      }
+    }
+    if (!resolved.features.microsoftAttachmentImport) {
+      return {
+        ok: false,
+        status: 402,
+        error: 'membership_required',
+        message: '微软 To Do 图片附件转存需要云乐坊会员权益',
       }
     }
     return { ok: true }
@@ -441,8 +478,13 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     c.header('Cache-Control', 'private, no-store')
 
     try {
-      if (!config.msTodoEnabled || !hasMicrosoftStore(store))
+      if (!hasMicrosoftStore(store))
         return c.json(formatStatusResponse(false, null), 200)
+
+      if (!config.msTodoEnabled) {
+        const legacyConn = await store.getMicrosoftConnection(principalOrResp.uid)
+        return c.json(formatStatusResponse(false, legacyConn), 200)
+      }
 
       const resolvedEntitlement = options.entitlementResolver
         ? await options.entitlementResolver.resolve(principalOrResp.uid, principalOrResp.clientId)
@@ -732,17 +774,24 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
           oauthState.uid,
         )
         const nowIso = new Date(nowFn()).toISOString()
-        const existing = await store.getMicrosoftConnection(oauthState.uid)
-        await store.upsertMicrosoftConnection({
+        const nextConn: StoredMicrosoftConnection = {
           uid: oauthState.uid,
           encryptedRefreshToken,
           includeCompleted: oauthState.includeCompleted,
-          listIdMapping: existing?.listIdMapping ?? {},
-          connectedAt: existing?.connectedAt ?? nowIso,
-          lastSyncedAt: existing?.lastSyncedAt ?? null,
-          lastSyncSummary: existing?.lastSyncSummary ?? null,
+          listIdMapping: {},
+          connectedAt: nowIso,
+          lastSyncedAt: null,
+          lastSyncSummary: null,
           updatedAt: nowIso,
-        })
+        }
+        const completed = await store.completeMicrosoftOAuthConnection(
+          `${MICROSOFT_COMPLETION_LEASE_PREFIX}${stateHash}`,
+          nextConn,
+          nowFn(),
+        )
+        if (!completed) {
+          throw new MicrosoftIntegrationError(409, 'microsoft_disconnected', '微软授权已在其他操作中断开，请重新发起连接')
+        }
 
         let syncSummary: StoredMicrosoftSyncSummary | null = null
         let syncFailed = false
@@ -754,7 +803,9 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
             store,
             config,
             includeCompletedOverride: oauthState.includeCompleted,
-            attachmentImporter: options.attachmentImporter,
+            attachmentImporter: callbackEntitlement.allowAttachments
+              ? options.attachmentImporter
+              : undefined,
             fetchImpl: options.fetchImpl,
             sleep: options.sleep,
             now: options.now,
@@ -885,7 +936,7 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         store,
         config,
         includeCompletedOverride,
-        attachmentImporter: options.attachmentImporter
+        attachmentImporter: entitlementCheck.allowAttachments && options.attachmentImporter
           ? {
               ...options.attachmentImporter,
               clientId: principalOrResp.clientId,
@@ -927,6 +978,17 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     }
 
     try {
+      const resolvedEntitlement = options.entitlementResolver
+        ? await options.entitlementResolver.resolve(principalOrResp.uid, principalOrResp.clientId)
+        : null
+      const entitlementMeta = resolvedEntitlement && resolvedEntitlement.membershipStatus !== 'not_applicable'
+        ? {
+            managedSyncAllowed: resolvedEntitlement.features.microsoftManagedSync,
+            membershipRequired: resolvedEntitlement.membershipStatus === 'inactive',
+            membershipStatus: resolvedEntitlement.membershipStatus,
+          }
+        : undefined
+
       const nowIso = new Date(nowFn()).toISOString()
       const existing = await store.getMicrosoftConnection(principalOrResp.uid)
       const next: StoredMicrosoftConnection = {
@@ -939,10 +1001,114 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         lastSyncSummary: existing?.lastSyncSummary ?? null,
         updatedAt: nowIso,
       }
-      await store.upsertMicrosoftConnection(next)
+      if (existing?.encryptedRefreshToken && store.updateMicrosoftConnectionIfConnected) {
+        const updated = await store.updateMicrosoftConnectionIfConnected(next, existing.connectedAt)
+        if (!updated) {
+          c.header('Yunle-Todo-Subject', principalOrResp.uid)
+          c.header('Cache-Control', 'private, no-store')
+          return c.json(formatStatusResponse(true, null, entitlementMeta), 200)
+        }
+      }
+      else if (existing) {
+        await store.upsertMicrosoftConnection(next)
+      }
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
-      return c.json(formatStatusResponse(true, next), 200)
+      return c.json(formatStatusResponse(true, existing ? next : null, entitlementMeta), 200)
+    }
+    catch (error) {
+      const handled = handleRouteError(c, error)
+      if (handled)
+        return handled
+      throw error
+    }
+  })
+
+  app.post('/transfer-attachments', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    if (!options.attachmentImporter) {
+      return sendJsonError(c, 501, 'attachments_unavailable', '当前服务端未启用图片附件云端存储')
+    }
+
+    const entitlementCheck = await requireAttachmentImportEntitlement(principalOrResp.uid, principalOrResp.clientId)
+    if (!entitlementCheck.ok)
+      return sendJsonError(c, entitlementCheck.status, entitlementCheck.error, entitlementCheck.message)
+
+    const bodyOrResp = await readOptionalJsonBody(c, MAX_TRANSFER_BODY_BYTES)
+    if (bodyOrResp instanceof Response)
+      return bodyOrResp
+
+    const rawToken = typeof bodyOrResp.msAccessToken === 'string'
+      ? bodyOrResp.msAccessToken.trim()
+      : ''
+    if (!rawToken || rawToken.length > 8192) {
+      return sendJsonError(c, 400, 'invalid_token', '缺少有效的微软 Graph 访问令牌')
+    }
+
+    if (!Array.isArray(bodyOrResp.items) || bodyOrResp.items.length === 0 || bodyOrResp.items.length > MAX_TRANSFER_ITEMS) {
+      return sendJsonError(c, 400, 'invalid_items', `items 必须为 1-${MAX_TRANSFER_ITEMS} 条附件转存任务数组`)
+    }
+
+    const items: MsAttachmentImportTarget[] = []
+    for (const rawItem of bodyOrResp.items) {
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+        return sendJsonError(c, 400, 'invalid_items', 'items 包含无效的条目对象')
+      }
+      const record = rawItem as Record<string, unknown>
+      const targetTaskId = typeof record.targetTaskId === 'string'
+        ? record.targetTaskId.trim().toLowerCase()
+        : ''
+      const msListId = typeof record.msListId === 'string'
+        ? record.msListId.trim()
+        : ''
+      const msTaskId = typeof record.msTaskId === 'string'
+        ? record.msTaskId.trim()
+        : ''
+      const taskTitle = typeof record.taskTitle === 'string' && record.taskTitle.trim()
+        ? record.taskTitle.trim().slice(0, 120)
+        : undefined
+      if (
+        !UUID_RE.test(targetTaskId)
+        || !msListId
+        || msListId.length > 512
+        || !msTaskId
+        || msTaskId.length > 512
+      ) {
+        return sendJsonError(c, 400, 'invalid_items', '附件转存条目缺少有效 targetTaskId / msListId / msTaskId')
+      }
+      items.push({
+        targetTaskId,
+        msListId,
+        msTaskId,
+        ...(taskTitle
+          ? { taskTitle }
+          : {}),
+      })
+    }
+
+    try {
+      const report = await transferMicrosoftAttachmentsWithToken({
+        uid: principalOrResp.uid,
+        msAccessToken: rawToken,
+        items,
+        store,
+        config,
+        attachmentImporter: {
+          ...options.attachmentImporter,
+          clientId: principalOrResp.clientId,
+        },
+        fetchImpl: options.fetchImpl,
+        sleep: options.sleep,
+        now: options.now,
+      })
+      if (report.importedCount > 0)
+        options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
+      c.header('Yunle-Todo-Subject', principalOrResp.uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json(report, 200)
     }
     catch (error) {
       const handled = handleRouteError(c, error)
@@ -957,8 +1123,8 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
     if (principalOrResp instanceof Response)
       return principalOrResp
 
-    if (!config.msTodoEnabled || !hasMicrosoftStore(store)) {
-      return sendJsonError(c, 501, 'microsoft_integration_unavailable', '服务端尚未配置微软 To Do 同步集成')
+    if (!hasMicrosoftStore(store)) {
+      return sendJsonError(c, 501, 'microsoft_integration_unavailable', '当前存储后端不支持微软 To Do 集成记录清理')
     }
 
     try {

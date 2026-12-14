@@ -45,7 +45,12 @@ import type {
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
-import { StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import {
+  MICROSOFT_COMPLETION_LEASE_PREFIX,
+  MICROSOFT_COMPLETION_LEASE_TTL_MS,
+  StoreBadRequestError,
+  StoreUnavailableError,
+} from '../todo/store.js'
 import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
 import { createNodeSqliteSharedStore } from './shared-sqlite-store.js'
 import {
@@ -1087,8 +1092,81 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
       })
     },
 
+    async updateMicrosoftConnectionIfConnected(
+      conn: StoredMicrosoftConnection,
+      expectedConnectedAt: string | null,
+    ): Promise<boolean> {
+      return runImmediate(db, () => {
+        const res = db.prepare(
+          `UPDATE ms_todo_connections
+           SET encrypted_refresh_token = ?,
+               include_completed = ?,
+               list_id_mapping_json = ?,
+               last_synced_at = ?,
+               last_sync_summary_json = ?,
+               updated_at = ?
+           WHERE uid = ?
+             AND encrypted_refresh_token IS NOT NULL
+             AND connected_at IS ?`,
+        ).run(
+          conn.encryptedRefreshToken,
+          conn.includeCompleted ? 1 : 0,
+          JSON.stringify(conn.listIdMapping),
+          conn.lastSyncedAt,
+          conn.lastSyncSummary
+            ? JSON.stringify(conn.lastSyncSummary)
+            : null,
+          conn.updatedAt,
+          conn.uid,
+          expectedConnectedAt,
+        )
+        return Number(res.changes ?? 0) > 0
+      })
+    },
+
+    async completeMicrosoftOAuthConnection(
+      completionStateHash: string,
+      conn: StoredMicrosoftConnection,
+      nowMs: number,
+    ): Promise<boolean> {
+      return runImmediate(db, () => {
+        const deleted = db.prepare(
+          `DELETE FROM ms_todo_oauth_states
+           WHERE state_hash = ? AND uid = ? AND expires_at > ?`,
+        ).run(completionStateHash, conn.uid, nowMs)
+        if (Number(deleted.changes ?? 0) === 0)
+          return false
+        db.prepare(
+          `INSERT INTO ms_todo_connections (
+             uid, encrypted_refresh_token, include_completed, list_id_mapping_json, connected_at, last_synced_at, last_sync_summary_json, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(uid) DO UPDATE SET
+             encrypted_refresh_token = excluded.encrypted_refresh_token,
+             include_completed = excluded.include_completed,
+             list_id_mapping_json = ms_todo_connections.list_id_mapping_json,
+             connected_at = COALESCE(ms_todo_connections.connected_at, excluded.connected_at),
+             last_synced_at = COALESCE(ms_todo_connections.last_synced_at, excluded.last_synced_at),
+             last_sync_summary_json = COALESCE(ms_todo_connections.last_sync_summary_json, excluded.last_sync_summary_json),
+             updated_at = excluded.updated_at`,
+        ).run(
+          conn.uid,
+          conn.encryptedRefreshToken,
+          conn.includeCompleted ? 1 : 0,
+          JSON.stringify(conn.listIdMapping),
+          conn.connectedAt,
+          conn.lastSyncedAt,
+          conn.lastSyncSummary
+            ? JSON.stringify(conn.lastSyncSummary)
+            : null,
+          conn.updatedAt,
+        )
+        return true
+      })
+    },
+
     async deleteMicrosoftConnection(uid: string): Promise<void> {
       runImmediate(db, () => {
+        db.prepare(`DELETE FROM ms_todo_oauth_states WHERE uid = ?`).run(uid)
         db.prepare(`DELETE FROM ms_todo_connections WHERE uid = ?`).run(uid)
       })
     },
@@ -1123,6 +1201,18 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
         if (!row)
           return null
         db.prepare(`DELETE FROM ms_todo_oauth_states WHERE state_hash = ?`).run(stateHash)
+        db.prepare(
+          `INSERT OR REPLACE INTO ms_todo_oauth_states (
+             state_hash, uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at
+           ) VALUES (?, ?, '', NULL, ?, ?, ?, ?)`,
+        ).run(
+          `${MICROSOFT_COMPLETION_LEASE_PREFIX}${stateHash}`,
+          row.uid,
+          row.include_completed ? 1 : 0,
+          row.auto_sync ? 1 : 0,
+          nowMs + MICROSOFT_COMPLETION_LEASE_TTL_MS,
+          nowMs,
+        )
         return mapMicrosoftOAuthStateRow(row)
       })
     },
@@ -1428,6 +1518,28 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           deletedObjectKey: existingAtt.objectKey,
           deletedStagingKey: existingAtt.stagingKey,
         }
+      })
+    },
+
+    async releaseReservedAttachment(
+      uid: string,
+      taskIdRaw: string,
+      attachmentId: string,
+      mutationId: string,
+      nowIso = new Date().toISOString(),
+    ): Promise<{ released: boolean, objectKey: string | null }> {
+      return runImmediate(db, () => {
+        const taskId = taskIdRaw.toLowerCase()
+        const normalizedMutationId = mutationId.toLowerCase()
+        const row = db.prepare(
+          `UPDATE todo_attachments
+           SET status = 'expired', updated_at = ?
+           WHERE uid = ? AND id = ? AND task_id = ? AND status = 'reserved' AND mutation_id = ?
+           RETURNING object_key`,
+        ).get(nowIso, uid, attachmentId, taskId, normalizedMutationId) as { object_key: string } | undefined
+        return row
+          ? { released: true, objectKey: row.object_key }
+          : { released: false, objectKey: null }
       })
     },
 

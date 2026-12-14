@@ -44,7 +44,13 @@ import type {
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
-import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from '../todo/store.js'
+import {
+  ExportSnapshotConflictError,
+  MICROSOFT_COMPLETION_LEASE_PREFIX,
+  MICROSOFT_COMPLETION_LEASE_TTL_MS,
+  StoreBadRequestError,
+  StoreUnavailableError,
+} from '../todo/store.js'
 import { canonicalJsonStringify, measurePgJsonbTextBytes } from '../todo/validation.js'
 import { createD1SharedStore } from './shared-d1-store.js'
 import {
@@ -1645,9 +1651,95 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
       })
     },
 
+    async updateMicrosoftConnectionIfConnected(
+      conn: StoredMicrosoftConnection,
+      expectedConnectedAt: string | null,
+    ): Promise<boolean> {
+      return withD1Guard(async () => {
+        const res = await db
+          .prepare(
+            `UPDATE ms_todo_connections
+             SET encrypted_refresh_token = ?,
+                 include_completed = ?,
+                 list_id_mapping_json = ?,
+                 last_synced_at = ?,
+                 last_sync_summary_json = ?,
+                 updated_at = ?
+             WHERE uid = ?
+               AND encrypted_refresh_token IS NOT NULL
+               AND connected_at IS ?`,
+          )
+          .bind(
+            conn.encryptedRefreshToken,
+            conn.includeCompleted ? 1 : 0,
+            JSON.stringify(conn.listIdMapping),
+            conn.lastSyncedAt,
+            conn.lastSyncSummary
+              ? JSON.stringify(conn.lastSyncSummary)
+              : null,
+            conn.updatedAt,
+            conn.uid,
+            expectedConnectedAt,
+          )
+          .run()
+        return Number(res?.meta?.changes ?? 0) > 0
+      })
+    },
+
+    async completeMicrosoftOAuthConnection(
+      completionStateHash: string,
+      conn: StoredMicrosoftConnection,
+      nowMs: number,
+    ): Promise<boolean> {
+      return withD1Guard(async () => {
+        const res = await db.batch([
+          db
+            .prepare(
+              `INSERT INTO ms_todo_connections (
+                 uid, encrypted_refresh_token, include_completed, list_id_mapping_json, connected_at, last_synced_at, last_sync_summary_json, updated_at
+               ) SELECT ?, ?, ?, ?, ?, ?, ?, ?
+               WHERE EXISTS (
+                 SELECT 1 FROM ms_todo_oauth_states
+                 WHERE state_hash = ? AND uid = ? AND expires_at > ?
+               )
+               ON CONFLICT(uid) DO UPDATE SET
+                 encrypted_refresh_token = excluded.encrypted_refresh_token,
+                 include_completed = excluded.include_completed,
+                 list_id_mapping_json = ms_todo_connections.list_id_mapping_json,
+                 connected_at = COALESCE(ms_todo_connections.connected_at, excluded.connected_at),
+                 last_synced_at = COALESCE(ms_todo_connections.last_synced_at, excluded.last_synced_at),
+                 last_sync_summary_json = COALESCE(ms_todo_connections.last_sync_summary_json, excluded.last_sync_summary_json),
+                 updated_at = excluded.updated_at`,
+            )
+            .bind(
+              conn.uid,
+              conn.encryptedRefreshToken,
+              conn.includeCompleted ? 1 : 0,
+              JSON.stringify(conn.listIdMapping),
+              conn.connectedAt,
+              conn.lastSyncedAt,
+              conn.lastSyncSummary
+                ? JSON.stringify(conn.lastSyncSummary)
+                : null,
+              conn.updatedAt,
+              completionStateHash,
+              conn.uid,
+              nowMs,
+            ),
+          db
+            .prepare(`DELETE FROM ms_todo_oauth_states WHERE state_hash = ? AND uid = ?`)
+            .bind(completionStateHash, conn.uid),
+        ])
+        return Number(res[0]?.meta?.changes ?? 0) > 0
+      })
+    },
+
     async deleteMicrosoftConnection(uid: string): Promise<void> {
       return withD1Guard(async () => {
-        await db.prepare(`DELETE FROM ms_todo_connections WHERE uid = ?`).bind(uid).run()
+        await db.batch([
+          db.prepare(`DELETE FROM ms_todo_oauth_states WHERE uid = ?`).bind(uid),
+          db.prepare(`DELETE FROM ms_todo_connections WHERE uid = ?`).bind(uid),
+        ])
       })
     },
 
@@ -1687,6 +1779,21 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                WHERE state_hash = ? AND expires_at > ?`,
             )
             .bind(stateHash, nowMs),
+          db
+            .prepare(
+              `INSERT OR REPLACE INTO ms_todo_oauth_states (
+                 state_hash, uid, code_verifier, return_to, include_completed, auto_sync, expires_at, created_at
+               ) SELECT ?, uid, '', NULL, include_completed, auto_sync, ?, ?
+               FROM ms_todo_oauth_states
+               WHERE state_hash = ? AND expires_at > ?`,
+            )
+            .bind(
+              `${MICROSOFT_COMPLETION_LEASE_PREFIX}${stateHash}`,
+              nowMs + MICROSOFT_COMPLETION_LEASE_TTL_MS,
+              nowMs,
+              stateHash,
+              nowMs,
+            ),
           db
             .prepare(`DELETE FROM ms_todo_oauth_states WHERE state_hash = ?`)
             .bind(stateHash),
@@ -2094,6 +2201,31 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           }
         }
         throw new ExportSnapshotConflictError('删除附件时待办状态发生并发变更，请重试')
+      })
+    },
+
+    async releaseReservedAttachment(
+      uid: string,
+      taskIdRaw: string,
+      attachmentId: string,
+      mutationId: string,
+      nowIso = new Date().toISOString(),
+    ): Promise<{ released: boolean, objectKey: string | null }> {
+      return withD1Guard(async () => {
+        const taskId = taskIdRaw.toLowerCase()
+        const normalizedMutationId = mutationId.toLowerCase()
+        const row = await db
+          .prepare(
+            `UPDATE todo_attachments
+             SET status = 'expired', updated_at = ?
+             WHERE uid = ? AND id = ? AND task_id = ? AND status = 'reserved' AND mutation_id = ?
+             RETURNING object_key`,
+          )
+          .bind(nowIso, uid, attachmentId, taskId, normalizedMutationId)
+          .first<{ object_key: string }>()
+        return row
+          ? { released: true, objectKey: row.object_key }
+          : { released: false, objectKey: null }
       })
     },
 

@@ -627,6 +627,14 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
 
     queryMock.mockReset()
       .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({
+        rows: [
+          { owner_uid: 'uid-pg-1' },
+        ],
+      })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({
         rows: [
@@ -643,6 +651,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
         ],
       })
       .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [] })
     const consumedState = await store.consumeMicrosoftOAuthState?.('hash-abc', 1_500_000)
     expect(consumedState).toEqual({
       stateHash: 'hash-abc',
@@ -657,18 +666,44 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
     expect(queryMock.mock.calls).toEqual([
       ['begin'],
       [
-        'delete from todo_sync.microsoft_oauth_states where expires_at <= $1',
-        [1_500_000],
+        expect.stringContaining('select owner_uid from todo_sync.microsoft_oauth_states'),
+        ['hash-abc', 1_500_000],
+      ],
+      [
+        'select set_config(\'yunlefun.todo_user\', $1, true)',
+        ['uid-pg-1'],
+      ],
+      [
+        expect.stringContaining('insert into todo_sync.accounts'),
+        ['uid-pg-1'],
+      ],
+      [
+        expect.stringContaining('from todo_sync.accounts where owner_uid = $1 for update'),
+        ['uid-pg-1'],
+      ],
+      [
+        'delete from todo_sync.microsoft_oauth_states where owner_uid = $1 and expires_at <= $2',
+        ['uid-pg-1', 1_500_000],
       ],
       [
         expect.stringContaining('delete from todo_sync.microsoft_oauth_states'),
         ['hash-abc', 1_500_000],
       ],
+      [
+        expect.stringContaining('on conflict (state_hash) do nothing'),
+        [
+          'completion:hash-abc',
+          'uid-pg-1',
+          true,
+          true,
+          1_800_000,
+          1_500_000,
+        ],
+      ],
       ['commit'],
     ])
 
     queryMock.mockReset()
-      .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [] })
@@ -867,7 +902,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       })
       expect(nulRes.status).toBe(400)
 
-      // Create task -> replay after peer deletion returns original listRevision (NOT current listRevision)
+      // Create task -> set categories -> omitted preserve -> explicit [] clear -> replay
       const taskId = crypto.randomUUID()
       const createMutId = crypto.randomUUID()
       const createTaskRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
@@ -878,11 +913,127 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           taskId,
           membershipInstanceId: list.membershipInstanceId,
           expectedVersion: 0,
-          value: { title: 'Ephemeral Task', status: 'notStarted' },
+          value: {
+            title: 'Ephemeral Task',
+            status: 'notStarted',
+            categories: ['＃ #Work', '蓝色类别'],
+          },
         }),
       })
       expect(createTaskRes.status).toBe(200)
-      const createdBody = await createTaskRes.json() as { task: { version: number }, listRevision: string }
+      const createdBody = await createTaskRes.json() as { task: { version: number, value: { categories?: string[] } }, listRevision: string }
+      expect(createdBody.task.value.categories).toEqual(['Work', '蓝色类别'])
+
+      // Omitting categories preserves existing PG JSONB categories
+      const omitUpdateRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: createdBody.task.version,
+          value: { title: 'Ephemeral Task Updated', status: 'notStarted' },
+        }),
+      })
+      expect(omitUpdateRes.status).toBe(200)
+      const omittedUpdateBody = await omitUpdateRes.json() as { task: { version: number, value: { categories?: string[] } } }
+      expect(omittedUpdateBody.task.value.categories).toEqual(['Work', '蓝色类别'])
+
+      // Explicit [] clears categories in PG JSONB & omits key from response
+      const clearMutId = crypto.randomUUID()
+      const clearUpdateRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: clearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: omittedUpdateBody.task.version,
+          value: { title: 'Ephemeral Task Cleared', status: 'notStarted', categories: [] },
+        }),
+      })
+      expect(clearUpdateRes.status).toBe(200)
+      const clearedUpdateBody = await clearUpdateRes.json() as { task: { version: number, value: Record<string, unknown> } }
+      expect('categories' in clearedUpdateBody.task.value).toBe(false)
+
+      // Snapshot readback confirms categories were cleared
+      const snapAfterClear = await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { Authorization: `Bearer ${owner}` },
+      })
+      expect(snapAfterClear.status).toBe(200)
+      const snapClearBody = await snapAfterClear.json() as { tasks: Array<{ id: string, value: Record<string, unknown> | null }> }
+      const clearedTaskSnap = snapClearBody.tasks.find(t => t.id === taskId)
+      expect(clearedTaskSnap?.value && 'categories' in clearedTaskSnap.value).toBe(false)
+
+      // Reusing clearMutId with omitted categories returns mutation_reused
+      const mismatchReplayRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: clearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: omittedUpdateBody.task.version,
+          value: { title: 'Ephemeral Task Cleared', status: 'notStarted' },
+        }),
+      })
+      expect(mismatchReplayRes.status).toBe(409)
+      expect((await mismatchReplayRes.json() as { error: string }).error).toBe('mutation_reused')
+
+      // Exact replay of clearMutId succeeds
+      const exactClearReplayRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: clearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: omittedUpdateBody.task.version,
+          value: { title: 'Ephemeral Task Cleared', status: 'notStarted', categories: [] },
+        }),
+      })
+      expect(exactClearReplayRes.status).toBe(200)
+
+      // Personal todo in PGlite: legacy/Microsoft categories preserved verbatim across mutation, replay, and import
+      const personalId = crypto.randomUUID()
+      const personalMutId = crypto.randomUUID()
+      const personalLegacyCats = [
+        '  #LegacyPG ',
+        'work',
+        'WORK',
+        '超长微软分类标签原样透传保留在个人待办同步记录中不被改写超过三十二字符',
+      ]
+      const pCreateRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: personalMutId,
+          id: personalId,
+          kind: 'task',
+          version: 0,
+          value: { title: 'PG 个人任务', status: 'notStarted', categories: personalLegacyCats },
+        }),
+      })
+      expect(pCreateRes.status).toBe(200)
+      const pReplayRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: personalMutId,
+          id: personalId,
+          kind: 'task',
+          version: 0,
+          value: { title: 'PG 个人任务', status: 'notStarted', categories: personalLegacyCats },
+        }),
+      })
+      expect(pReplayRes.status).toBe(200)
+      const pSyncRes = await app.request('/v1/todos/sync?cursor=0&limit=50', {
+        headers: { Authorization: `Bearer ${owner}` },
+      })
+      expect(pSyncRes.status).toBe(200)
+      const pSyncBody = await pSyncRes.json() as { records: Array<{ id: string, value: { categories?: string[] } | null }> }
+      expect(pSyncBody.records.find(r => r.id === personalId)?.value?.categories).toEqual(personalLegacyCats)
 
       const delTaskRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
@@ -891,7 +1042,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           mutationId: crypto.randomUUID(),
           taskId,
           membershipInstanceId: list.membershipInstanceId,
-          expectedVersion: createdBody.task.version,
+          expectedVersion: clearedUpdateBody.task.version,
           value: null,
         }),
       })
@@ -906,7 +1057,11 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           taskId,
           membershipInstanceId: list.membershipInstanceId,
           expectedVersion: 0,
-          value: { title: 'Ephemeral Task', status: 'notStarted' },
+          value: {
+            title: 'Ephemeral Task',
+            status: 'notStarted',
+            categories: ['＃ #Work', '蓝色类别'],
+          },
         }),
       })
       expect(replayRes.status).toBe(200)
@@ -944,6 +1099,64 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       expect(remTasks.rows[0]?.cnt).toBe(0)
       expect(remMuts.rows[0]?.cnt).toBe(0)
       expect(remInvs.rows[0]?.cnt).toBe(0)
+
+      // Exercise Microsoft OAuth state + completion lease + disconnect under real todo_sync_api privileges
+      await store.saveMicrosoftOAuthState?.({
+        stateHash: 'pg-state-1',
+        uid: owner,
+        codeVerifier: 'verifier-pg-1',
+        returnTo: 'https://todo.yunle.fun/',
+        includeCompleted: true,
+        autoSync: false,
+        expiresAt: 2_000_000,
+        createdAt: 1_000_000,
+      })
+      const consumed = await store.consumeMicrosoftOAuthState?.('pg-state-1', 1_500_000)
+      expect(consumed?.uid).toBe(owner)
+      const completed = await store.completeMicrosoftOAuthConnection?.(
+        'completion:pg-state-1',
+        {
+          uid: owner,
+          encryptedRefreshToken: 'enc-pg-rt-1',
+          includeCompleted: true,
+          listIdMapping: {},
+          connectedAt: '2026-12-14T00:00:00.000Z',
+          lastSyncedAt: null,
+          lastSyncSummary: null,
+          updatedAt: '2026-12-14T00:00:00.000Z',
+        },
+        1_500_100,
+      )
+      expect(completed).toBe(true)
+
+      await store.saveMicrosoftOAuthState?.({
+        stateHash: 'pg-state-2',
+        uid: owner,
+        codeVerifier: 'verifier-pg-2',
+        returnTo: null,
+        includeCompleted: false,
+        autoSync: false,
+        expiresAt: 2_000_000,
+        createdAt: 1_600_000,
+      })
+      await store.consumeMicrosoftOAuthState?.('pg-state-2', 1_600_100)
+      await store.deleteMicrosoftConnection?.(owner)
+      const completedAfterDelete = await store.completeMicrosoftOAuthConnection?.(
+        'completion:pg-state-2',
+        {
+          uid: owner,
+          encryptedRefreshToken: 'enc-pg-rt-should-not-stick',
+          includeCompleted: false,
+          listIdMapping: {},
+          connectedAt: '2026-12-14T00:01:00.000Z',
+          lastSyncedAt: null,
+          lastSyncSummary: null,
+          updatedAt: '2026-12-14T00:01:00.000Z',
+        },
+        1_600_200,
+      )
+      expect(completedAfterDelete).toBe(false)
+      expect(await store.getMicrosoftConnection?.(owner)).toBeNull()
     }
     finally {
       await pg.close()

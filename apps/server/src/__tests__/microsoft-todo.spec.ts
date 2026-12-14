@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createServerApp } from '../app.js'
 import { createCosAttachmentClient } from '../attachments/cos-client.js'
 import { resolveServerConfig } from '../config.js'
@@ -772,7 +772,7 @@ describe('server Microsoft To Do integration', () => {
       store,
       authVerifier: createAuthVerifier(),
       fetchImpl: mockFetch,
-      callbackSyncTimeoutMs: 40,
+      callbackSyncTimeoutMs: 150,
     })
 
     try {
@@ -852,22 +852,803 @@ describe('server Microsoft To Do integration', () => {
       expect(slowHtml).toContain('微软 To Do 绑定成功')
       expect(slowHtml).toContain('后台同步中')
 
-      // Release slow Graph fetch and verify background sync completes and persists summary
+      // Release slow Graph fetch and poll status deterministically until background sync finishes
       expect(releaseSlowLists).toBeTruthy()
       releaseSlowLists!()
-      await new Promise(resolve => setTimeout(resolve, 40))
 
-      const status2Res = await app.request('/v1/integrations/microsoft-todo/status', {
-        headers: { Authorization: 'Bearer uid_resilient_2.augma-todo-macos' },
+      await vi.waitFor(async () => {
+        const pollRes = await app.request('/v1/integrations/microsoft-todo/status', {
+          headers: { Authorization: 'Bearer uid_resilient_2.augma-todo-macos' },
+        })
+        expect(pollRes.status).toBe(200)
+        expect(await pollRes.json()).toMatchObject({
+          enabled: true,
+          connected: true,
+          lastSyncSummary: {
+            newTasks: 1,
+          },
+        })
+      }, { timeout: 2000, interval: 10 })
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('prevents in-flight sync from resurrecting disconnected tokens, allows DELETE when disabled, and preserves entitlement metadata on PATCH /preferences', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      MS_TODO_CLIENT_ID: 'ms-client-id-race',
+      MS_TODO_CLIENT_SECRET: 'ms-client-secret-race',
+      MS_TODO_TOKEN_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+      EXTERNAL_ACCOUNT_STATUS_URL: 'https://auth.example.com/status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret',
+    })
+
+    let releaseLists: (() => void) | null = null
+    let resolveListsStarted: (() => void) | null = null
+    let listsStarted = new Promise<void>((resolve) => {
+      resolveListsStarted = resolve
+    })
+    const resetListsBarrier = () => {
+      releaseLists = null
+      listsStarted = new Promise<void>((resolve) => {
+        resolveListsStarted = resolve
       })
-      expect(status2Res.status).toBe(200)
-      expect(await status2Res.json()).toMatchObject({
+    }
+    let releaseTokenRefresh: (() => void) | null = null
+    let resolveTokenRefreshStarted: (() => void) | null = null
+    const tokenRefreshStarted = new Promise<void>((resolve) => {
+      resolveTokenRefreshStarted = resolve
+    })
+    let delayNextTokenRefresh = false
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url.startsWith('https://auth.example.com/status')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
+        return Response.json({
+          uid: body.uid,
+          clientId: body.clientId,
+          active: true,
+          membershipActive: true,
+        })
+      }
+      if (url === 'https://login.microsoftonline.com/common/oauth2/v2.0/token') {
+        if (delayNextTokenRefresh) {
+          await new Promise<void>((resolve) => {
+            releaseTokenRefresh = resolve
+            resolveTokenRefreshStarted?.()
+          })
+        }
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-access-race',
+          refresh_token: 'ms-refresh-rotated',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        await new Promise<void>((resolve) => {
+          releaseLists = resolve
+          resolveListsStarted?.()
+        })
+        return Response.json({
+          value: [
+            { id: 'ms-list-race', displayName: '默认', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-list-race/tasks')) {
+        return Response.json({ value: [] })
+      }
+      return Response.json({}, { status: 404 })
+    }
+
+    const app = createServerApp({
+      config,
+      store,
+      authVerifier: createAuthVerifier(),
+      fetchImpl: mockFetch,
+    })
+
+    try {
+      const uid = 'uid_race_1'
+      await store.upsertMicrosoftConnection({
+        uid,
+        encryptedRefreshToken: await encryptSecret('ms-refresh-initial', TEST_ENCRYPTION_KEY, uid),
+        includeCompleted: false,
+        listIdMapping: {},
+        connectedAt: '2026-12-07T00:00:00.000Z',
+        lastSyncedAt: null,
+        lastSyncSummary: null,
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      })
+
+      // PATCH /preferences keeps entitlement metadata
+      const prefRes = await app.request('/v1/integrations/microsoft-todo/preferences', {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ includeCompleted: true }),
+      })
+      expect(prefRes.status).toBe(200)
+      expect(await prefRes.json()).toMatchObject({
         enabled: true,
         connected: true,
-        lastSyncSummary: {
-          newTasks: 1,
+        includeCompleted: true,
+        managedSyncAllowed: true,
+        membershipRequired: false,
+        membershipStatus: 'active',
+      })
+
+      // Start sync and wait deterministically until Graph lists fetch is in-flight
+      const syncPromise = app.request('/v1/integrations/microsoft-todo/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${uid}.todo-web` },
+      })
+      await listsStarted
+      expect(releaseLists).toBeTruthy()
+
+      // Disconnect while sync is in flight
+      const delRes = await app.request('/v1/integrations/microsoft-todo', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${uid}.todo-web` },
+      })
+      expect(delRes.status).toBe(200)
+
+      releaseLists!()
+      const syncRes = await syncPromise
+      expect(syncRes.status).toBe(200)
+
+      // Connection must remain deleted (no credential resurrection)
+      expect(await store.getMicrosoftConnection(uid)).toBeNull()
+
+      // Disconnect while token rotation itself is in flight also does not resurrect
+      const uidRotate = 'uid_race_rotate'
+      delayNextTokenRefresh = true
+      await store.upsertMicrosoftConnection({
+        uid: uidRotate,
+        encryptedRefreshToken: await encryptSecret('ms-refresh-rotate-race', TEST_ENCRYPTION_KEY, uidRotate),
+        includeCompleted: false,
+        listIdMapping: {},
+        connectedAt: '2026-12-07T00:00:00.000Z',
+        lastSyncedAt: null,
+        lastSyncSummary: null,
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      })
+      const rotateSyncPromise = app.request('/v1/integrations/microsoft-todo/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${uidRotate}.todo-web` },
+      })
+      await tokenRefreshStarted
+      const delRotateRes = await app.request('/v1/integrations/microsoft-todo', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${uidRotate}.todo-web` },
+      })
+      expect(delRotateRes.status).toBe(200)
+      resetListsBarrier()
+      releaseTokenRefresh!()
+      // Unblock lists fetch once reached
+      await listsStarted
+      releaseLists!()
+      await rotateSyncPromise
+      expect(await store.getMicrosoftConnection(uidRotate)).toBeNull()
+
+      // GET /status surfaces connected=true and DELETE / works when msTodoEnabled=false
+      const disabledConfig = resolveServerConfig({
+        AUTH_MODE: 'external',
+        PUBLIC_ORIGIN: 'https://todo-api.example.com',
+        CORS_ORIGINS: 'https://todo.example.com',
+      })
+      const disabledApp = createServerApp({
+        config: disabledConfig,
+        store,
+        authVerifier: createAuthVerifier(),
+      })
+      await store.upsertMicrosoftConnection({
+        uid: 'uid_cleanup_disabled',
+        encryptedRefreshToken: await encryptSecret('legacy', TEST_ENCRYPTION_KEY, 'uid_cleanup_disabled'),
+        includeCompleted: false,
+        listIdMapping: {},
+        connectedAt: '2026-12-07T00:00:00.000Z',
+        lastSyncedAt: null,
+        lastSyncSummary: null,
+        updatedAt: '2026-12-07T00:00:00.000Z',
+      })
+      const disabledStatusRes = await disabledApp.request('/v1/integrations/microsoft-todo/status', {
+        headers: { Authorization: 'Bearer uid_cleanup_disabled.todo-web' },
+      })
+      expect(disabledStatusRes.status).toBe(200)
+      expect(await disabledStatusRes.json()).toMatchObject({
+        enabled: false,
+        connected: true,
+      })
+      const cleanupRes = await disabledApp.request('/v1/integrations/microsoft-todo', {
+        method: 'DELETE',
+        headers: { Authorization: 'Bearer uid_cleanup_disabled.todo-web' },
+      })
+      expect(cleanupRes.status).toBe(200)
+      expect(await store.getMicrosoftConnection('uid_cleanup_disabled')).toBeNull()
+      const postCleanupStatusRes = await disabledApp.request('/v1/integrations/microsoft-todo/status', {
+        headers: { Authorization: 'Bearer uid_cleanup_disabled.todo-web' },
+      })
+      expect(await postCleanupStatusRes.json()).toMatchObject({
+        enabled: false,
+        connected: false,
+      })
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('supports stateless POST /transfer-attachments with detailed skip report, zero token storage, and entitlement enforcement', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+
+    const pngBytes = Buffer.from([
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x0C,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x5A,
+      0xB2,
+      0x89,
+      0xF9,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ])
+    const secondPngBytes = Buffer.concat([
+      pngBytes,
+      Buffer.alloc(20, 7),
+    ]) // 65 bytes
+    const cosObjects = new Map<string, { body: Uint8Array, contentType: string }>()
+    let membershipState: 'member' | 'free' | 'unavailable' = 'member'
+
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      EXTERNAL_ACCOUNT_STATUS_URL: 'https://auth.example.com/status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret',
+      TODO_COS_BUCKET: 'yunlefun-todo-prod-1325586649',
+      TODO_COS_REGION: 'ap-guangzhou',
+      TODO_COS_SECRET_ID: 'cos-id',
+      TODO_COS_SECRET_KEY: 'cos-key',
+    })
+
+    const cosClient = createCosAttachmentClient({
+      bucket: config.attachmentCosBucket,
+      region: config.attachmentCosRegion,
+      secretId: config.attachmentCosSecretId,
+      secretKey: config.attachmentCosSecretKey,
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input))
+        const key = decodeURIComponent(url.pathname.replace(/^\/+/, ''))
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'PUT') {
+          const raw = init?.body instanceof Uint8Array
+            ? init.body
+            : new Uint8Array(0)
+          cosObjects.set(key, {
+            body: new Uint8Array(raw),
+            contentType: new Headers(init?.headers).get('Content-Type') ?? 'application/octet-stream',
+          })
+          return new Response(null, { status: 200 })
+        }
+        if (method === 'DELETE') {
+          cosObjects.delete(key)
+          return new Response(null, { status: 204 })
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url.startsWith('https://auth.example.com/status')) {
+        if (membershipState === 'unavailable')
+          return new Response('down', { status: 503 })
+        const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
+        return Response.json({
+          uid: body.uid,
+          clientId: body.clientId,
+          active: true,
+          membershipActive: membershipState === 'member',
+        })
+      }
+      if (url.endsWith('/lists/ms-l1/tasks/ms-t1/attachments')) {
+        return Response.json({
+          value: [
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'att-img',
+              'name': 'cover.png',
+              'contentType': 'image/png',
+              'size': pngBytes.byteLength,
+            },
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'att-doc',
+              'name': 'contract.pdf',
+              'contentType': 'application/pdf',
+              'size': 2048,
+            },
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'att-quota',
+              'name': 'overflow.png',
+              'contentType': 'image/png',
+              'size': secondPngBytes.byteLength,
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/attachments/att-img/$value'))
+        return new Response(pngBytes, { status: 200 })
+      if (url.endsWith('/attachments/att-quota/$value'))
+        return new Response(secondPngBytes, { status: 200 })
+      return Response.json({}, { status: 404 })
+    }
+
+    const app = createServerApp({
+      config,
+      store,
+      cosClient,
+      quotaResolver: async () => ({
+        quotaBytes: 55,
+        externalUsedBytes: 0,
+        membershipActive: true,
+        source: 'fixed',
+      }),
+      authVerifier: createAuthVerifier(),
+      fetchImpl: mockFetch,
+    })
+
+    try {
+      const uid = 'uid_ephemeral_att_1'
+      const taskId = '11111111-1111-4111-8111-111111111111'
+      await store.applyMutation(
+        uid,
+        {
+          mutationId: '22222222-2222-4222-8222-222222222222',
+          id: taskId,
+          kind: 'task',
+          version: 0,
+          value: { title: '搬家带图任务', status: 'notStarted' },
+          rawValue: { title: '搬家带图任务', status: 'notStarted' },
+          removeGroup: false,
+          listId: null,
+          requestHash: 'hash-task-1',
+          preserveGroupWhenOmitted: false,
+        },
+        '2026-12-14T00:00:00.000Z',
+      )
+
+      const res = await app.request('/v1/integrations/microsoft-todo/transfer-attachments', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          msAccessToken: 'ephemeral-ms-graph-token',
+          items: [
+            {
+              targetTaskId: taskId,
+              msListId: 'ms-l1',
+              msTaskId: 'ms-t1',
+              taskTitle: '搬家带图任务',
+            },
+          ],
+        }),
+      })
+      expect(res.status).toBe(200)
+      const report = await res.json() as {
+        importedCount: number
+        skippedCount: number
+        skippedItems: Array<{ attachmentName: string, reason: string, taskTitle?: string }>
+      }
+      expect(report.importedCount).toBe(1)
+      expect(report.skippedCount).toBe(2)
+      expect(report.skippedItems).toEqual([
+        {
+          taskId,
+          taskTitle: '搬家带图任务',
+          attachmentName: 'contract.pdf',
+          contentType: 'application/pdf',
+          size: 2048,
+          reason: 'non_image',
+        },
+        {
+          taskId,
+          taskTitle: '搬家带图任务',
+          attachmentName: 'overflow.png',
+          contentType: 'image/png',
+          size: secondPngBytes.byteLength,
+          reason: 'quota_exceeded',
+        },
+      ])
+      // Ephemeral transfer must NOT persist any Microsoft connection or token
+      expect(await store.getMicrosoftConnection(uid)).toBeNull()
+
+      // Free user receives 402
+      membershipState = 'free'
+      const freeRes = await app.request('/v1/integrations/microsoft-todo/transfer-attachments', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid_free_transfer.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          msAccessToken: 'ephemeral-token',
+          items: [
+            { targetTaskId: taskId, msListId: 'ms-l1', msTaskId: 'ms-t1' },
+          ],
+        }),
+      })
+      expect(freeRes.status).toBe(402)
+
+      // Unavailable entitlement service fails closed with 503
+      membershipState = 'unavailable'
+      const unavailRes = await app.request('/v1/integrations/microsoft-todo/transfer-attachments', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid_unavail_transfer.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          msAccessToken: 'ephemeral-token',
+          items: [
+            { targetTaskId: taskId, msListId: 'ms-l1', msTaskId: 'ms-t1' },
+          ],
+        }),
+      })
+      expect(unavailRes.status).toBe(503)
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('scopes attachment reservation rollback to mutationId and never deletes a committed attachment on retry race', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const deletedKeys: string[] = []
+    const uid = 'uid_att_race'
+    const taskId = '44444444-4444-4444-8444-444444444444'
+
+    try {
+      await store.applyMutation(
+        uid,
+        {
+          mutationId: '55555555-5555-4555-8555-555555555555',
+          id: taskId,
+          kind: 'task',
+          version: 0,
+          value: {
+            title: '并发附件保护',
+            status: 'notStarted',
+          },
+          rawValue: {
+            title: '并发附件保护',
+            status: 'notStarted',
+          },
+          removeGroup: false,
+          listId: null,
+          requestHash: 'hash-task-race',
+          preserveGroupWhenOmitted: false,
+        },
+        '2026-12-14T00:00:00.000Z',
+      )
+
+      const pngBytes = Buffer.from([
+        0x89,
+        0x50,
+        0x4E,
+        0x47,
+        0x0D,
+        0x0A,
+        0x1A,
+        0x0A,
+        0x00,
+        0x00,
+        0x00,
+        0x0D,
+        0x49,
+        0x48,
+        0x44,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x0C,
+        0x00,
+        0x00,
+        0x00,
+        0x0A,
+        0x08,
+        0x06,
+        0x00,
+        0x00,
+        0x00,
+        0x5A,
+        0xB2,
+        0x89,
+        0xF9,
+        0x00,
+        0x00,
+        0x00,
+        0x00,
+        0x49,
+        0x45,
+        0x4E,
+        0x44,
+        0xAE,
+        0x42,
+        0x60,
+        0x82,
+      ])
+
+      let releasePut: (() => void) | null = null
+      let resolvePutStarted: (() => void) | null = null
+      const putStarted = new Promise<void>((resolve) => {
+        resolvePutStarted = resolve
+      })
+
+      const config = resolveServerConfig({
+        AUTH_MODE: 'external',
+        PUBLIC_ORIGIN: 'https://todo-api.example.com',
+        CORS_ORIGINS: 'https://todo.example.com',
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://auth.example.com/status',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret',
+        TODO_COS_BUCKET: 'yunlefun-todo-prod-1325586649',
+        TODO_COS_REGION: 'ap-guangzhou',
+        TODO_COS_SECRET_ID: 'cos-id',
+        TODO_COS_SECRET_KEY: 'cos-key',
+      })
+
+      const cosClient = createCosAttachmentClient({
+        bucket: config.attachmentCosBucket,
+        region: config.attachmentCosRegion,
+        secretId: config.attachmentCosSecretId,
+        secretKey: config.attachmentCosSecretKey,
+        fetchImpl: async (input, init) => {
+          const url = new URL(String(input))
+          const key = decodeURIComponent(url.pathname.replace(/^\/+/, ''))
+          const method = (init?.method ?? 'GET').toUpperCase()
+          if (method === 'PUT') {
+            await new Promise<void>((resolve) => {
+              releasePut = resolve
+              resolvePutStarted?.()
+            })
+            return new Response('simulated slow putObject failure', { status: 500 })
+          }
+          if (method === 'DELETE') {
+            deletedKeys.push(key)
+            return new Response(null, { status: 204 })
+          }
+          return new Response(null, { status: 204 })
         },
       })
+
+      const app = createServerApp({
+        config,
+        store,
+        cosClient,
+        quotaResolver: async () => ({
+          quotaBytes: 100 * 1024 * 1024,
+          externalUsedBytes: 0,
+          membershipActive: true,
+          source: 'fixed',
+        }),
+        authVerifier: createAuthVerifier(),
+        fetchImpl: async (input, init) => {
+          const url = String(input)
+          if (url.startsWith('https://auth.example.com/status')) {
+            const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
+            return Response.json({
+              uid: body.uid,
+              clientId: body.clientId,
+              active: true,
+              membershipActive: true,
+            })
+          }
+          if (url.endsWith('/lists/ms-l1/tasks/ms-t1/attachments')) {
+            return Response.json({
+              value: [
+                {
+                  '@odata.type': '#microsoft.graph.taskFileAttachment',
+                  'id': 'ms-att-race',
+                  'name': 'photo.png',
+                  'contentType': 'image/png',
+                  'size': pngBytes.byteLength,
+                },
+              ],
+            })
+          }
+          if (url.endsWith('/attachments/ms-att-race/$value'))
+            return new Response(pngBytes, { status: 200 })
+          return Response.json({}, { status: 404 })
+        },
+      })
+
+      const firstAttempt = app.request('/v1/integrations/microsoft-todo/transfer-attachments', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          msAccessToken: 'ephemeral-token',
+          items: [
+            { targetTaskId: taskId, msListId: 'ms-l1', msTaskId: 'ms-t1' },
+          ],
+        }),
+      })
+      await putStarted
+
+      // Commit the reserved attachment out-of-band before the slow PUT fails & triggers rollback
+      const attIdRes = db.prepare(`SELECT id, mutation_id, object_key FROM todo_attachments WHERE uid = ? AND task_id = ?`).get(uid, taskId) as {
+        id: string
+        mutation_id: string
+        object_key: string
+      }
+      const commitRes = await store.commitAttachment(uid, taskId, attIdRes.id, attIdRes.mutation_id)
+      expect(commitRes.status).toBe('ok')
+
+      releasePut!()
+      const firstRes = await firstAttempt
+      expect(firstRes.status).toBe(200)
+
+      // The committed attachment row and its COS object must remain intact!
+      const storedAtt = await store.getAttachment(uid, attIdRes.id)
+      expect(storedAtt?.status).toBe('committed')
+      expect(deletedKeys).toEqual([])
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('prevents cross-instance OAuth callback from resurrecting credentials after DELETE disconnect', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const storeA = createNodeSqliteStore(db)
+    const storeB = createNodeSqliteStore(db)
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      MS_TODO_CLIENT_ID: 'ms-client-cross',
+      MS_TODO_CLIENT_SECRET: 'ms-secret-cross',
+      MS_TODO_TOKEN_ENCRYPTION_KEY: TEST_ENCRYPTION_KEY,
+      EXTERNAL_ACCOUNT_STATUS_URL: 'https://auth.example.com/status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret',
+    })
+
+    let releaseTokenExchange: (() => void) | null = null
+    let resolveTokenExchangeStarted: (() => void) | null = null
+    const tokenExchangeStarted = new Promise<void>((resolve) => {
+      resolveTokenExchangeStarted = resolve
+    })
+
+    const appA = createServerApp({
+      config,
+      store: storeA,
+      authVerifier: createAuthVerifier(),
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.startsWith('https://auth.example.com/status')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
+          return Response.json({
+            uid: body.uid,
+            clientId: body.clientId,
+            active: true,
+            membershipActive: true,
+          })
+        }
+        if (url === 'https://login.microsoftonline.com/common/oauth2/v2.0/token') {
+          await new Promise<void>((resolve) => {
+            releaseTokenExchange = resolve
+            resolveTokenExchangeStarted?.()
+          })
+          return Response.json({
+            token_type: 'Bearer',
+            access_token: 'ms-access-cross',
+            refresh_token: 'ms-refresh-cross-should-not-persist',
+            expires_in: 3600,
+          })
+        }
+        return Response.json({}, { status: 404 })
+      },
+    })
+    const appB = createServerApp({
+      config,
+      store: storeB,
+      authVerifier: createAuthVerifier(),
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.startsWith('https://auth.example.com/status')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
+          return Response.json({
+            uid: body.uid,
+            clientId: body.clientId,
+            active: true,
+            membershipActive: true,
+          })
+        }
+        return Response.json({}, { status: 404 })
+      },
+    })
+
+    try {
+      const uid = 'uid_cross_instance_disconnect'
+      const connectRes = await appA.request('/v1/integrations/microsoft-todo/connect', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${uid}.todo-web`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ includeCompleted: false, autoSync: false }),
+      })
+      expect(connectRes.status).toBe(200)
+      const connectBody = await connectRes.json() as { authorizeUrl: string }
+      const state = new URL(connectBody.authorizeUrl).searchParams.get('state')!
+
+      // Instance A enters callback and pauses during /token exchange.
+      const callbackPromise = appA.request(
+        `/v1/integrations/microsoft-todo/callback?code=auth-code-cross&state=${encodeURIComponent(state)}`,
+      )
+      await tokenExchangeStarted
+
+      // Instance B disconnects before Instance A completes token exchange & persists credentials.
+      const disconnectRes = await appB.request('/v1/integrations/microsoft-todo', {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${uid}.todo-web` },
+      })
+      expect(disconnectRes.status).toBe(200)
+
+      releaseTokenExchange!()
+      const callbackRes = await callbackPromise
+      expect(callbackRes.status).toBe(502)
+
+      const statusRes = await appB.request('/v1/integrations/microsoft-todo/status', {
+        headers: { Authorization: `Bearer ${uid}.todo-web` },
+      })
+      expect(statusRes.status).toBe(200)
+      const statusBody = await statusRes.json() as { connected: boolean }
+      expect(statusBody.connected).toBe(false)
+      expect(await storeB.getMicrosoftConnection(uid)).toBeNull()
     }
     finally {
       db.close()

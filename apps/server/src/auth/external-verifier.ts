@@ -16,6 +16,7 @@ export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
   'todo-android',
   'todo-ios',
   'todo-macos',
+  'todo-windows',
 ] as const
 
 export interface ExternalAuthVerifierOptions {

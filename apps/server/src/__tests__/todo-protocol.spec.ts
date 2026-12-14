@@ -1197,4 +1197,137 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       cleanup()
     }
   })
+
+  it('preserves personal categories losslessly across mutations, replay, and import while rejecting malformed values', async () => {
+    const { app, cleanup } = makeTestApp(driver)
+    try {
+      const token = 'Bearer u-cat.todo-web.token1234'
+      const taskId = '77777777-7777-4777-8777-777777777701'
+      const mutId = '77777777-7777-4777-8777-777777777702'
+      const legacyCategories = [
+        '  #LegacyTag  ',
+        'work',
+        'WORK',
+        '这是一个超过三十二个字符的微软历史导入标签名称需要原样透传保留',
+      ]
+
+      const createRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: mutId,
+          id: taskId,
+          kind: 'task',
+          version: 0,
+          value: {
+            title: '带历史标签的个人任务',
+            status: 'notStarted',
+            categories: legacyCategories,
+          },
+        }),
+      })
+      expect(createRes.status).toBe(200)
+      const created = await createRes.json() as { record: { value: { categories?: string[] } } }
+      expect(created.record.value.categories).toEqual(legacyCategories)
+
+      // Exact pre-upgrade style replay succeeds with identical receipt
+      const replayRes = await app.request('/v1/todos/mutations', {
+        method: 'POST',
+        headers: { 'Authorization': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: mutId,
+          id: taskId,
+          kind: 'task',
+          version: 0,
+          value: {
+            title: '带历史标签的个人任务',
+            status: 'notStarted',
+            categories: legacyCategories,
+          },
+        }),
+      })
+      expect(replayRes.status).toBe(200)
+
+      // Rejects non-array, NUL, and unpaired surrogate categories
+      for (const badCategories of [
+        'not-an-array',
+        ['ok', 123],
+        ['bad\u0000tag'],
+        ['bad\uD800tag'],
+      ]) {
+        const badRes = await app.request('/v1/todos/mutations', {
+          method: 'POST',
+          headers: { 'Authorization': token, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mutationId: crypto.randomUUID(),
+            id: crypto.randomUUID(),
+            kind: 'task',
+            version: 0,
+            value: {
+              title: '非法标签',
+              status: 'notStarted',
+              categories: badCategories,
+            },
+          }),
+        })
+        expect(badRes.status).toBe(400)
+        expect((await badRes.json() as { error: string }).error).toBe('invalid_categories')
+      }
+
+      // Import preserves valid categories and rejects unpaired surrogates
+      const badImportRes = await app.request('/v1/todos/import/preview', {
+        method: 'POST',
+        headers: { 'Authorization': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            {
+              mutationId: crypto.randomUUID(),
+              id: crypto.randomUUID(),
+              kind: 'task',
+              version: 0,
+              value: {
+                title: '坏代理导入',
+                status: 'notStarted',
+                categories: ['\uDC00'],
+              },
+            },
+          ],
+        }),
+      })
+      expect(badImportRes.status).toBe(400)
+
+      const importId = '77777777-7777-4777-8777-777777777703'
+      const importMutId = '77777777-7777-4777-8777-777777777704'
+      const importRes = await app.request('/v1/todos/import/apply', {
+        method: 'POST',
+        headers: { 'Authorization': token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutations: [
+            {
+              mutationId: importMutId,
+              id: importId,
+              kind: 'task',
+              version: 0,
+              value: {
+                title: '导入保留标签',
+                status: 'notStarted',
+                categories: ['工作', '重要'],
+              },
+            },
+          ],
+        }),
+      })
+      expect(importRes.status).toBe(200)
+
+      const syncRes = await app.request('/v1/todos/sync?cursor=0&limit=50', {
+        headers: { Authorization: token },
+      })
+      expect(syncRes.status).toBe(200)
+      const syncBody = await syncRes.json() as { records: Array<{ id: string, value: { categories?: string[] } | null }> }
+      expect(syncBody.records.find(r => r.id === importId)?.value?.categories).toEqual(['工作', '重要'])
+    }
+    finally {
+      cleanup()
+    }
+  })
 })

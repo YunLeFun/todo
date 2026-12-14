@@ -48,6 +48,110 @@ export function codePointLength(str: string): number {
   return [...str].length
 }
 
+/**
+ * Return true if `str` contains an unpaired UTF-16 surrogate (accepted by SQLite JSON text, rejected by PG JSONB).
+ */
+export function hasUnpairedSurrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i)
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = i + 1 < str.length
+        ? str.charCodeAt(i + 1)
+        : 0
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        i += 1
+        continue
+      }
+      return true
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF)
+      return true
+  }
+  return false
+}
+
+/**
+ * Strip unpaired UTF-16 surrogates and NUL characters for client/importer sanitization.
+ */
+export function stripUnsafeCharacters(str: string): string {
+  let out = ''
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i)
+    if (code === 0)
+      continue
+    if (code >= 0xD800 && code <= 0xDBFF) {
+      const next = i + 1 < str.length
+        ? str.charCodeAt(i + 1)
+        : 0
+      if (next >= 0xDC00 && next <= 0xDFFF) {
+        out += str[i] + str[i + 1]
+        i += 1
+      }
+      continue
+    }
+    if (code >= 0xDC00 && code <= 0xDFFF)
+      continue
+    out += str[i]
+  }
+  return out
+}
+
+/**
+ * Idempotently normalize a single category/tag label (NFC + whitespace/hash cleanup).
+ */
+export function normalizeCategoryName(raw: string): string {
+  return raw
+    .normalize('NFC')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/^[\s#＃]+/, '')
+    .trim()
+}
+
+/**
+ * Normalize an arbitrary category list (for importers/clients): strips unsafe chars, truncates before deduping, dedupes case-insensitively.
+ */
+export function normalizeCategoriesList(
+  raw: unknown,
+  options: { maxItems: number, maxCodePoints: number },
+): string[] {
+  if (!Array.isArray(raw))
+    return []
+  const result: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string')
+      continue
+    const clean = normalizeCategoryName(stripUnsafeCharacters(item))
+    if (!clean)
+      continue
+    const points = [...clean]
+    const truncated = points.length > options.maxCodePoints
+      ? points.slice(0, options.maxCodePoints).join('').trimEnd()
+      : clean
+    if (!truncated)
+      continue
+    const key = truncated.toLowerCase()
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    result.push(truncated)
+    if (result.length >= options.maxItems)
+      break
+  }
+  return result
+}
+
+function validateOptionalPersonalCategories(rawValue: Record<string, unknown>): void {
+  if (!('categories' in rawValue) || rawValue.categories === undefined || rawValue.categories === null)
+    return
+  if (!Array.isArray(rawValue.categories))
+    throw new MutationValidationError(400, 'invalid_categories', 'categories 必须是字符串数组')
+  for (const item of rawValue.categories) {
+    if (typeof item !== 'string' || item.includes('\0') || hasUnpairedSurrogate(item))
+      throw new MutationValidationError(400, 'invalid_categories', 'categories 元素必须是不含空字符或孤立代理项的字符串')
+  }
+}
+
 export function parseUuidToCanonical(raw: string): string | null {
   if (UUID_RE.test(raw))
     return raw.toLowerCase()
@@ -210,6 +314,7 @@ function normalizeAndValidateValue(
   const status = rawValue.status
   if (typeof status !== 'string' || !VALID_STATUSES.has(status))
     throw new MutationValidationError(400, 'invalid_status', '任务状态值无效')
+  validateOptionalPersonalCategories(rawValue)
 
   const normalized: TodoTaskValue = {
     ...(rawValue as TodoTaskValue),
@@ -424,6 +529,7 @@ export async function validateImportRequest(
     else {
       if (typeof rawValue.status !== 'string' || !VALID_STATUSES.has(rawValue.status))
         throw new MutationValidationError(400, 'invalid_import', '导入任务状态值无效')
+      validateOptionalPersonalCategories(rawValue)
       if (rawValue.listId != null && (typeof rawValue.listId !== 'string' || !UUID_RE.test(rawValue.listId)))
         throw new MutationValidationError(400, 'invalid_import', '导入任务的 listId 必须是有效 UUID')
       const importSortOrder = validateOptionalSortOrder(rawValue)

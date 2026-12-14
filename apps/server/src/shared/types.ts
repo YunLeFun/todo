@@ -62,6 +62,7 @@ export interface SharedTaskValue {
   dueDateTime?: SharedTaskDueDateTime
   checklistItems?: SharedTaskChecklistItem[]
   linkedResources?: SharedTaskLinkedResource[]
+  categories?: string[]
   assigneeUid?: string | null
 }
 

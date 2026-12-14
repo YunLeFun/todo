@@ -2,7 +2,7 @@ import type { CosAttachmentClient } from '../attachments/cos-client.js'
 import type { AttachmentQuotaResolver } from '../attachments/quota.js'
 import type { TodoAttachmentStore } from '../attachments/types.js'
 import type { ServerConfig } from '../config.js'
-import type { MicrosoftIntegrationStore, StoredMicrosoftSyncSummary, TodoStore } from '../todo/store.js'
+import type { MicrosoftIntegrationStore, StoredMicrosoftConnection, StoredMicrosoftSyncSummary, TodoStore } from '../todo/store.js'
 import type { TodoListValue, TodoRecord, TodoStatus, TodoTaskValue, ValidatedImportRecord } from '../todo/types.js'
 import {
   ATTACHMENT_RESERVATION_TTL_MS,
@@ -20,6 +20,7 @@ import {
   MAX_IMPORT_BATCH_BYTES,
   MAX_IMPORT_RECORD_BYTES,
   MAX_IMPORT_RECORDS,
+  normalizeCategoriesList,
   validateImportRequest,
 } from '../todo/validation.js'
 
@@ -54,12 +55,14 @@ export type MsIntegrationErrorStatus = 400 | 401 | 403 | 409 | 429 | 501 | 502 |
 export class MicrosoftIntegrationError extends Error {
   readonly status: MsIntegrationErrorStatus
   readonly code: string
+  readonly graphStatus?: number
 
-  constructor(status: MsIntegrationErrorStatus, code: string, message: string) {
+  constructor(status: MsIntegrationErrorStatus, code: string, message: string, graphStatus?: number) {
     super(message)
     this.name = 'MicrosoftIntegrationError'
     this.status = status
     this.code = code
+    this.graphStatus = graphStatus
   }
 }
 
@@ -399,7 +402,7 @@ async function fetchGraphResponse(
 
     if (!response.ok) {
       if (response.status === 401)
-        throw new MicrosoftIntegrationError(409, 'microsoft_reauth_required', '微软 To Do 授权已过期，请重新连接')
+        throw new MicrosoftIntegrationError(409, 'microsoft_reauth_required', '微软 To Do 授权已过期，请重新连接', 401)
       let message = `读取微软 To Do 数据失败 (HTTP ${response.status})`
       try {
         const body = (await response.json()) as { error?: { message?: string } }
@@ -409,7 +412,7 @@ async function fetchGraphResponse(
       catch {
         // Ignore non-JSON error body.
       }
-      throw new MicrosoftIntegrationError(502, 'microsoft_graph_error', message)
+      throw new MicrosoftIntegrationError(502, 'microsoft_graph_error', message, response.status)
     }
 
     return response
@@ -799,11 +802,9 @@ async function mapMicrosoftTaskToValue(
   if (typeof msTask.isReminderOn === 'boolean')
     value.isReminderOn = msTask.isReminderOn
 
-  if (Array.isArray(msTask.categories) && msTask.categories.length) {
-    const categories = msTask.categories.map(item => item.trim()).filter(Boolean)
-    if (categories.length)
-      value.categories = categories
-  }
+  const categories = normalizeCategoriesList(msTask.categories, { maxItems: 20, maxCodePoints: 64 })
+  if (categories.length)
+    value.categories = categories
 
   if (msTask.recurrence !== undefined && msTask.recurrence !== null && typeof msTask.recurrence === 'object' && !Array.isArray(msTask.recurrence))
     value.recurrence = msTask.recurrence as Record<string, unknown>
@@ -885,6 +886,32 @@ export interface MsAttachmentImportTarget {
   targetTaskId: string
   msListId: string
   msTaskId: string
+  taskTitle?: string
+}
+
+export type MicrosoftAttachmentSkipReason
+  = | 'non_image'
+    | 'too_large'
+    | 'quota_exceeded'
+    | 'max_per_task'
+    | 'invalid_image'
+    | 'download_failed'
+    | 'permission_denied'
+    | 'already_exists'
+
+export interface MicrosoftAttachmentSkippedItem {
+  taskId: string
+  taskTitle?: string
+  attachmentName: string
+  contentType?: string
+  size?: number
+  reason: MicrosoftAttachmentSkipReason
+}
+
+export interface MicrosoftAttachmentTransferReport {
+  importedCount: number
+  skippedCount: number
+  skippedItems: MicrosoftAttachmentSkippedItem[]
 }
 
 export interface BuiltServerIncrementalPlan {
@@ -1027,6 +1054,11 @@ export async function buildServerIncrementalImportPlan(
             targetTaskId: existingLive.id.toLowerCase(),
             msListId: msList.id,
             msTaskId: msTask.id,
+            ...(msTask.title?.trim()
+              ? {
+                  taskTitle: msTask.title.trim().slice(0, 120),
+                }
+              : {}),
           })
         }
         continue
@@ -1053,6 +1085,11 @@ export async function buildServerIncrementalImportPlan(
           targetTaskId: taskId,
           msListId: msList.id,
           msTaskId: msTask.id,
+          ...(msTask.title?.trim()
+            ? {
+                taskTitle: msTask.title.trim().slice(0, 120),
+              }
+            : {}),
         })
       }
     }
@@ -1158,6 +1195,373 @@ function resolveMicrosoftAttachmentMime(attachment: MsTodoTaskAttachment): strin
   }
 }
 
+/**
+ * Transfer image attachments from Microsoft To Do into COS for verified live tasks using an ephemeral in-memory access token.
+ */
+export async function transferMicrosoftAttachmentsWithToken(options: {
+  uid: string
+  msAccessToken: string
+  items: MsAttachmentImportTarget[]
+  store: TodoStore
+  config: Pick<ServerConfig, 'msTodoGraphOrigin'>
+  attachmentImporter: MicrosoftAttachmentImporter
+  knownLiveTaskIds?: ReadonlySet<string>
+  fetchImpl?: typeof fetch
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+}): Promise<MicrosoftAttachmentTransferReport> {
+  const { uid, msAccessToken, items, store, config, attachmentImporter } = options
+  if (!items.length) {
+    return {
+      importedCount: 0,
+      skippedCount: 0,
+      skippedItems: [],
+    }
+  }
+
+  const nowFn = options.now ?? (() => Date.now())
+  const nowIso = () => new Date(nowFn()).toISOString()
+  const fetchImpl = options.fetchImpl ?? fetch
+  const sleep = options.sleep ?? defaultSleep
+  const expectedOrigin = new URL(config.msTodoGraphOrigin).origin
+  const uidHash = await sha256Hex(uid)
+
+  const liveTaskIds: ReadonlySet<string> = options.knownLiveTaskIds
+    ?? new Set(
+      (await store.exportLiveRecords(uid))
+        .filter(r => r.kind === 'task' && r.deletedAt === null)
+        .map(r => r.id.toLowerCase()),
+    )
+
+  let importedCount = 0
+  const skippedItems: MicrosoftAttachmentSkippedItem[] = []
+
+  const pushSkipped = (
+    target: MsAttachmentImportTarget,
+    attachmentName: string,
+    reason: MicrosoftAttachmentSkipReason,
+    meta?: { contentType?: string, size?: number },
+  ) => {
+    skippedItems.push({
+      taskId: target.targetTaskId,
+      ...(target.taskTitle
+        ? { taskTitle: target.taskTitle }
+        : {}),
+      attachmentName,
+      ...(meta?.contentType
+        ? { contentType: meta.contentType }
+        : {}),
+      ...(typeof meta?.size === 'number' && Number.isFinite(meta.size)
+        ? { size: meta.size }
+        : {}),
+      reason,
+    })
+  }
+
+  for (const target of items) {
+    const normalizedTaskId = target.targetTaskId.toLowerCase()
+    if (!liveTaskIds.has(normalizedTaskId)) {
+      pushSkipped(target, '(任务附件列表)', 'permission_denied')
+      continue
+    }
+
+    let rawAttachments: MsTodoTaskAttachment[] = []
+    try {
+      const attachmentsUrl = `${config.msTodoGraphOrigin}/v1.0/me/todo/lists/${encodeURIComponent(target.msListId)}/tasks/${encodeURIComponent(target.msTaskId)}/attachments`
+      rawAttachments = await fetchAllPages<MsTodoTaskAttachment>(
+        attachmentsUrl,
+        msAccessToken,
+        expectedOrigin,
+        fetchImpl,
+        sleep,
+        100,
+      )
+    }
+    catch (error) {
+      const isPerm = error instanceof MicrosoftIntegrationError
+        && (error.code === 'microsoft_reauth_required' || error.graphStatus === 401 || error.graphStatus === 403)
+      pushSkipped(target, '(任务附件列表)', isPerm ? 'permission_denied' : 'download_failed')
+      continue
+    }
+
+    let eligibleCount = 0
+    for (let idx = 0; idx < rawAttachments.length; idx += 1) {
+      const msAtt = rawAttachments[idx]
+      const rawName = (msAtt.name || '').trim() || `attachment-${idx + 1}`
+      const rawContentType = typeof msAtt.contentType === 'string' && msAtt.contentType.trim()
+        ? msAtt.contentType.trim()
+        : undefined
+      const rawSize = typeof msAtt.size === 'number' && Number.isFinite(msAtt.size)
+        ? msAtt.size
+        : undefined
+
+      if (msAtt['@odata.type'] && msAtt['@odata.type'] !== '#microsoft.graph.taskFileAttachment') {
+        pushSkipped(target, rawName, 'non_image', { contentType: rawContentType, size: rawSize })
+        continue
+      }
+      const declaredType = resolveMicrosoftAttachmentMime(msAtt)
+      if (!declaredType) {
+        pushSkipped(target, rawName, 'non_image', { contentType: rawContentType, size: rawSize })
+        continue
+      }
+      if (typeof msAtt.size === 'number' && (msAtt.size <= 0 || msAtt.size > MAX_ATTACHMENT_UPLOAD_BYTES)) {
+        pushSkipped(target, rawName, msAtt.size <= 0
+          ? 'invalid_image'
+          : 'too_large', {
+          contentType: declaredType,
+          size: rawSize,
+        })
+        continue
+      }
+      if (eligibleCount >= MAX_ATTACHMENTS_PER_TASK) {
+        pushSkipped(target, rawName, 'max_per_task', { contentType: declaredType, size: rawSize })
+        continue
+      }
+      eligibleCount += 1
+
+      const msAttIdSeed = msAtt.id?.trim()
+      const precomputedAttachmentId = msAttIdSeed
+        ? `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${target.msListId}:${target.msTaskId}:${msAttIdSeed}`)).replace(/-/g, '')}`
+        : null
+      const preExisting = precomputedAttachmentId
+        ? await attachmentImporter.store.getAttachment(uid, precomputedAttachmentId).catch(() => null)
+        : null
+      if (preExisting && preExisting.taskId === normalizedTaskId && (preExisting.status === 'committed' || preExisting.status === 'deleted')) {
+        pushSkipped(target, rawName, 'already_exists', { contentType: declaredType, size: rawSize })
+        continue
+      }
+
+      let bytes: Uint8Array | null = null
+      let fetchFailedReason: MicrosoftAttachmentSkipReason = 'download_failed'
+      if (typeof msAtt.contentBytes === 'string' && msAtt.contentBytes.trim()) {
+        bytes = decodeBase64ToBytes(msAtt.contentBytes)
+      }
+      else if (msAttIdSeed) {
+        const contentUrl = `${config.msTodoGraphOrigin}/v1.0/me/todo/lists/${encodeURIComponent(target.msListId)}/tasks/${encodeURIComponent(target.msTaskId)}/attachments/${encodeURIComponent(msAttIdSeed)}/$value`
+        bytes = await fetchGraphBinary(
+          contentUrl,
+          msAccessToken,
+          expectedOrigin,
+          fetchImpl,
+          sleep,
+          MAX_ATTACHMENT_UPLOAD_BYTES,
+        ).catch((error) => {
+          if (
+            error instanceof MicrosoftIntegrationError
+            && (error.code === 'microsoft_reauth_required' || error.graphStatus === 401 || error.graphStatus === 403)
+          ) {
+            fetchFailedReason = 'permission_denied'
+          }
+          return null
+        })
+      }
+
+      if (!bytes) {
+        pushSkipped(target, rawName, fetchFailedReason, { contentType: declaredType, size: rawSize })
+        continue
+      }
+      if (bytes.byteLength <= 0 || bytes.byteLength > MAX_ATTACHMENT_UPLOAD_BYTES) {
+        pushSkipped(target, rawName, bytes.byteLength <= 0
+          ? 'invalid_image'
+          : 'too_large', {
+          contentType: declaredType,
+          size: bytes.byteLength,
+        })
+        continue
+      }
+
+      const detectedMime = detectImageContentType(bytes)
+      const ext = detectedMime
+        ? extensionForAttachmentContentType(detectedMime)
+        : null
+      if (!detectedMime || !ext) {
+        pushSkipped(target, rawName, 'non_image', { contentType: rawContentType ?? declaredType, size: bytes.byteLength })
+        continue
+      }
+      const dims = detectImageDimensions(bytes, detectedMime)
+      if (!dims || dims.width > MAX_ATTACHMENT_IMAGE_DIMENSION || dims.height > MAX_ATTACHMENT_IMAGE_DIMENSION) {
+        pushSkipped(target, rawName, 'invalid_image', { contentType: detectedMime, size: bytes.byteLength })
+        continue
+      }
+
+      try {
+        const resolvedQuota = await attachmentImporter.quotaResolver(uid, attachmentImporter.clientId ?? 'todo-web')
+        const effectiveQuotaBytes = Math.max(0, resolvedQuota.quotaBytes - resolvedQuota.externalUsedBytes)
+        const sha256 = await sha256Hex(bytes)
+        const stableAttSeed = msAttIdSeed || `${idx}:${sha256}`
+        const attachmentId = precomputedAttachmentId
+          ?? `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${target.msListId}:${target.msTaskId}:${stableAttSeed}`)).replace(/-/g, '')}`
+        const existing = preExisting ?? await attachmentImporter.store.getAttachment(uid, attachmentId).catch(() => null)
+        if (existing && existing.taskId === normalizedTaskId && (existing.status === 'committed' || existing.status === 'deleted')) {
+          pushSkipped(target, rawName, 'already_exists', { contentType: detectedMime, size: bytes.byteLength })
+          continue
+        }
+
+        const isExpiredReservation = existing?.status === 'reserved'
+          && existing.reservationExpiresAt !== null
+          && Date.parse(existing.reservationExpiresAt) <= nowFn()
+        if (existing?.status === 'reserved' && !isExpiredReservation) {
+          pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+          continue
+        }
+
+        if (isExpiredReservation) {
+          if (!attachmentImporter.store.releaseReservedAttachment) {
+            pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+            continue
+          }
+          const released = await attachmentImporter.store
+            .releaseReservedAttachment(uid, normalizedTaskId, existing.id, existing.mutationId, nowIso())
+            .catch(() => ({ released: false, objectKey: null }))
+          if (!released.released) {
+            const latestAtt = await attachmentImporter.store.getAttachment(uid, attachmentId).catch(() => null)
+            pushSkipped(
+              target,
+              rawName,
+              latestAtt && (latestAtt.status === 'committed' || latestAtt.status === 'deleted')
+                ? 'already_exists'
+                : 'download_failed',
+              { contentType: detectedMime, size: bytes.byteLength },
+            )
+            continue
+          }
+          if (released.objectKey && !existing.cosDeletedAt) {
+            try {
+              await attachmentImporter.cosClient.deleteObject(released.objectKey)
+              await attachmentImporter.store.markAttachmentCosDeleted?.(uid, existing.id, nowIso())
+            }
+            catch {
+              pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+              continue
+            }
+          }
+        }
+        else if (existing?.status === 'expired' && !existing.cosDeletedAt) {
+          try {
+            await attachmentImporter.cosClient.deleteObject(existing.objectKey)
+            await attachmentImporter.store.markAttachmentCosDeleted?.(uid, existing.id, nowIso())
+          }
+          catch {
+            pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+            continue
+          }
+        }
+
+        const mutationId = crypto.randomUUID()
+        const cleanName = sanitizeAttachmentFilename(msAtt.name, detectedMime)
+        const objectKey = `todo/${uidHash}/${normalizedTaskId}/${attachmentId}-${mutationId.slice(0, 8)}.${ext}`
+        const currentMs = nowFn()
+        const currentIso = new Date(currentMs).toISOString()
+        const expiresAtIso = new Date(currentMs + ATTACHMENT_RESERVATION_TTL_MS).toISOString()
+
+        const reserved = await attachmentImporter.store.reserveAttachment(
+          uid,
+          {
+            id: attachmentId,
+            taskId: normalizedTaskId,
+            mutationId,
+            name: cleanName,
+            contentType: detectedMime,
+            sizeBytes: bytes.byteLength,
+            sha256,
+            width: dims.width,
+            height: dims.height,
+            objectKey,
+            stagingKey: null,
+            reservationExpiresAt: expiresAtIso,
+          },
+          effectiveQuotaBytes,
+          currentIso,
+        )
+        if (reserved.status !== 'reserved') {
+          if (reserved.error === 'already_committed') {
+            pushSkipped(target, rawName, 'already_exists', { contentType: detectedMime, size: bytes.byteLength })
+          }
+          else if (reserved.error === 'quota_exceeded') {
+            pushSkipped(target, rawName, 'quota_exceeded', { contentType: detectedMime, size: bytes.byteLength })
+          }
+          else if (reserved.error === 'attachment_limit_exceeded') {
+            pushSkipped(target, rawName, 'max_per_task', { contentType: detectedMime, size: bytes.byteLength })
+          }
+          else {
+            pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+          }
+          continue
+        }
+
+        const rollbackReservedAttempt = async (): Promise<void> => {
+          if (attachmentImporter.store.releaseReservedAttachment) {
+            const released = await attachmentImporter.store
+              .releaseReservedAttachment(uid, normalizedTaskId, reserved.attachment.id, mutationId, nowIso())
+              .catch(() => ({ released: false, objectKey: null }))
+            if (!released.released || !released.objectKey)
+              return
+            await attachmentImporter.cosClient.deleteObject(released.objectKey).then(
+              () => attachmentImporter.store.markAttachmentCosDeleted?.(uid, reserved.attachment.id, nowIso()),
+              () => undefined,
+            ).catch(() => undefined)
+            return
+          }
+          await attachmentImporter.store.deleteAttachment(uid, normalizedTaskId, reserved.attachment.id, nowIso()).catch(() => undefined)
+        }
+
+        try {
+          await attachmentImporter.cosClient.putObject({
+            key: reserved.attachment.objectKey,
+            contentType: detectedMime,
+            body: bytes,
+          })
+        }
+        catch {
+          await rollbackReservedAttempt()
+          pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+          continue
+        }
+
+        const committed = await attachmentImporter.store.commitAttachment(
+          uid,
+          normalizedTaskId,
+          reserved.attachment.id,
+          mutationId,
+          new Date(nowFn()).toISOString(),
+          dims,
+        )
+        if (committed.status === 'ok') {
+          importedCount += 1
+        }
+        else {
+          await rollbackReservedAttempt()
+          pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+        }
+      }
+      catch {
+        pushSkipped(target, rawName, 'download_failed', { contentType: detectedMime, size: bytes.byteLength })
+      }
+    }
+  }
+
+  return {
+    importedCount,
+    skippedCount: skippedItems.length,
+    skippedItems,
+  }
+}
+
+async function persistConnectedUpdate(
+  store: MicrosoftIntegrationStore,
+  conn: StoredMicrosoftConnection,
+  expectedConnectedAt: string | null,
+): Promise<boolean> {
+  if (store.updateMicrosoftConnectionIfConnected) {
+    return await store.updateMicrosoftConnectionIfConnected(conn, expectedConnectedAt)
+  }
+  const latest = await store.getMicrosoftConnection(conn.uid)
+  if (!latest?.encryptedRefreshToken || latest.connectedAt !== expectedConnectedAt)
+    return false
+  await store.upsertMicrosoftConnection(conn)
+  return true
+}
+
 export async function runServerMicrosoftSync(options: {
   uid: string
   store: TodoStore & MicrosoftIntegrationStore
@@ -1183,11 +1587,11 @@ export async function runServerMicrosoftSync(options: {
     uid,
   )
   if (!decryptedRefreshToken) {
-    await store.upsertMicrosoftConnection({
+    await persistConnectedUpdate(store, {
       ...conn,
       encryptedRefreshToken: null,
       updatedAt: nowIso(),
-    })
+    }, conn.connectedAt)
     throw new MicrosoftIntegrationError(409, 'microsoft_reauth_required', '微软 To Do 授权已失效，请重新连接')
   }
 
@@ -1197,11 +1601,11 @@ export async function runServerMicrosoftSync(options: {
   }
   catch (error) {
     if (error instanceof MicrosoftIntegrationError && error.code === 'microsoft_reauth_required') {
-      await store.upsertMicrosoftConnection({
+      await persistConnectedUpdate(store, {
         ...conn,
         encryptedRefreshToken: null,
         updatedAt: nowIso(),
-      })
+      }, conn.connectedAt)
     }
     throw error
   }
@@ -1213,12 +1617,14 @@ export async function runServerMicrosoftSync(options: {
       config.msTodoTokenEncryptionKey,
       uid,
     )
-    currentConn = {
-      ...currentConn,
+    const rotatedConn: StoredMicrosoftConnection = {
+      ...conn,
       encryptedRefreshToken: nextEncrypted,
       updatedAt: nowIso(),
     }
-    await store.upsertMicrosoftConnection(currentConn)
+    const persisted = await persistConnectedUpdate(store, rotatedConn, conn.connectedAt)
+    if (persisted)
+      currentConn = rotatedConn
   }
 
   const includeCompleted = options.includeCompletedOverride ?? currentConn.includeCompleted
@@ -1240,11 +1646,11 @@ export async function runServerMicrosoftSync(options: {
   }
   catch (error) {
     if (error instanceof MicrosoftIntegrationError && error.code === 'microsoft_reauth_required') {
-      await store.upsertMicrosoftConnection({
+      await persistConnectedUpdate(store, {
         ...currentConn,
         encryptedRefreshToken: null,
         updatedAt: nowIso(),
-      })
+      }, currentConn.connectedAt)
     }
     throw error
   }
@@ -1295,196 +1701,20 @@ export async function runServerMicrosoftSync(options: {
   ])
 
   if (options.attachmentImporter && plan.attachmentTargets.length > 0 && liveTaskIds.size > 0) {
-    const importer = options.attachmentImporter
-    const fetchImpl = options.fetchImpl ?? fetch
-    const sleep = options.sleep ?? defaultSleep
-    const expectedOrigin = new URL(config.msTodoGraphOrigin).origin
-    const uidHash = await sha256Hex(uid)
-    for (const target of plan.attachmentTargets) {
-      if (!liveTaskIds.has(target.targetTaskId))
-        continue
-      let rawAttachments: MsTodoTaskAttachment[] = []
-      try {
-        const attachmentsUrl = `${config.msTodoGraphOrigin}/v1.0/me/todo/lists/${encodeURIComponent(target.msListId)}/tasks/${encodeURIComponent(target.msTaskId)}/attachments`
-        rawAttachments = await fetchAllPages<MsTodoTaskAttachment>(
-          attachmentsUrl,
-          tokenRes.access_token,
-          expectedOrigin,
-          fetchImpl,
-          sleep,
-          100,
-        )
-      }
-      catch {
-        skippedAttachments += 1
-        continue
-      }
-
-      let eligibleCount = 0
-      for (let idx = 0; idx < rawAttachments.length; idx += 1) {
-        const msAtt = rawAttachments[idx]
-        if (msAtt['@odata.type'] && msAtt['@odata.type'] !== '#microsoft.graph.taskFileAttachment') {
-          skippedAttachments += 1
-          continue
-        }
-        const declaredType = resolveMicrosoftAttachmentMime(msAtt)
-        if (!declaredType) {
-          skippedAttachments += 1
-          continue
-        }
-        if (typeof msAtt.size === 'number' && (msAtt.size <= 0 || msAtt.size > MAX_ATTACHMENT_UPLOAD_BYTES)) {
-          skippedAttachments += 1
-          continue
-        }
-        if (eligibleCount >= MAX_ATTACHMENTS_PER_TASK) {
-          skippedAttachments += 1
-          continue
-        }
-        eligibleCount += 1
-
-        const msAttIdSeed = msAtt.id?.trim()
-        const precomputedAttachmentId = msAttIdSeed
-          ? `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${target.msListId}:${target.msTaskId}:${msAttIdSeed}`)).replace(/-/g, '')}`
-          : null
-        const preExisting = precomputedAttachmentId
-          ? await importer.store.getAttachment(uid, precomputedAttachmentId).catch(() => null)
-          : null
-        if (preExisting && preExisting.taskId === target.targetTaskId && (preExisting.status === 'committed' || preExisting.status === 'deleted'))
-          continue
-
-        let bytes: Uint8Array | null = null
-        if (typeof msAtt.contentBytes === 'string' && msAtt.contentBytes.trim()) {
-          bytes = decodeBase64ToBytes(msAtt.contentBytes)
-        }
-        else if (msAttIdSeed) {
-          const contentUrl = `${config.msTodoGraphOrigin}/v1.0/me/todo/lists/${encodeURIComponent(target.msListId)}/tasks/${encodeURIComponent(target.msTaskId)}/attachments/${encodeURIComponent(msAttIdSeed)}/$value`
-          bytes = await fetchGraphBinary(
-            contentUrl,
-            tokenRes.access_token,
-            expectedOrigin,
-            fetchImpl,
-            sleep,
-            MAX_ATTACHMENT_UPLOAD_BYTES,
-          ).catch(() => null)
-        }
-
-        if (!bytes || bytes.byteLength <= 0 || bytes.byteLength > MAX_ATTACHMENT_UPLOAD_BYTES) {
-          skippedAttachments += 1
-          continue
-        }
-
-        const detectedMime = detectImageContentType(bytes)
-        const ext = detectedMime
-          ? extensionForAttachmentContentType(detectedMime)
-          : null
-        if (!detectedMime || !ext) {
-          skippedAttachments += 1
-          continue
-        }
-        const dims = detectImageDimensions(bytes, detectedMime)
-        if (!dims || dims.width > MAX_ATTACHMENT_IMAGE_DIMENSION || dims.height > MAX_ATTACHMENT_IMAGE_DIMENSION) {
-          skippedAttachments += 1
-          continue
-        }
-
-        try {
-          const resolvedQuota = await importer.quotaResolver(uid, importer.clientId ?? 'todo-web')
-          const effectiveQuotaBytes = Math.max(0, resolvedQuota.quotaBytes - resolvedQuota.externalUsedBytes)
-          const sha256 = await sha256Hex(bytes)
-          const stableAttSeed = msAttIdSeed || `${idx}:${sha256}`
-          const attachmentId = precomputedAttachmentId
-            ?? `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${target.msListId}:${target.msTaskId}:${stableAttSeed}`)).replace(/-/g, '')}`
-          const existing = preExisting ?? await importer.store.getAttachment(uid, attachmentId).catch(() => null)
-          if (existing && existing.taskId === target.targetTaskId && (existing.status === 'committed' || existing.status === 'deleted'))
-            continue
-
-          if (existing?.status === 'expired' && !existing.cosDeletedAt) {
-            try {
-              await importer.cosClient.deleteObject(existing.objectKey)
-              await importer.store.markAttachmentCosDeleted?.(uid, existing.id, nowIso())
-            }
-            catch {
-              skippedAttachments += 1
-              continue
-            }
-          }
-
-          const mutationId = existing?.status === 'reserved'
-            ? existing.mutationId
-            : crypto.randomUUID()
-          const cleanName = sanitizeAttachmentFilename(msAtt.name, detectedMime)
-          const objectKey = `todo/${uidHash}/${target.targetTaskId}/${attachmentId}-${mutationId.slice(0, 8)}.${ext}`
-          const currentMs = nowFn()
-          const currentIso = new Date(currentMs).toISOString()
-          const expiresAtIso = new Date(currentMs + ATTACHMENT_RESERVATION_TTL_MS).toISOString()
-
-          const reserved = await importer.store.reserveAttachment(
-            uid,
-            {
-              id: attachmentId,
-              taskId: target.targetTaskId,
-              mutationId,
-              name: cleanName,
-              contentType: detectedMime,
-              sizeBytes: bytes.byteLength,
-              sha256,
-              width: dims.width,
-              height: dims.height,
-              objectKey,
-              stagingKey: null,
-              reservationExpiresAt: expiresAtIso,
-            },
-            effectiveQuotaBytes,
-            currentIso,
-          )
-          if (reserved.status !== 'reserved') {
-            if (reserved.error !== 'already_committed')
-              skippedAttachments += 1
-            continue
-          }
-
-          try {
-            await importer.cosClient.putObject({
-              key: reserved.attachment.objectKey,
-              contentType: detectedMime,
-              body: bytes,
-            })
-          }
-          catch {
-            await importer.store.deleteAttachment(uid, target.targetTaskId, reserved.attachment.id, nowIso()).catch(() => undefined)
-            await importer.cosClient.deleteObject(reserved.attachment.objectKey).then(
-              () => importer.store.markAttachmentCosDeleted?.(uid, reserved.attachment.id, nowIso()),
-              () => undefined,
-            ).catch(() => undefined)
-            skippedAttachments += 1
-            continue
-          }
-
-          const committed = await importer.store.commitAttachment(
-            uid,
-            target.targetTaskId,
-            reserved.attachment.id,
-            mutationId,
-            new Date(nowFn()).toISOString(),
-            dims,
-          )
-          if (committed.status === 'ok') {
-            importedAttachments += 1
-          }
-          else {
-            await importer.store.deleteAttachment(uid, target.targetTaskId, reserved.attachment.id, nowIso()).catch(() => undefined)
-            await importer.cosClient.deleteObject(reserved.attachment.objectKey).then(
-              () => importer.store.markAttachmentCosDeleted?.(uid, reserved.attachment.id, nowIso()),
-              () => undefined,
-            ).catch(() => undefined)
-            skippedAttachments += 1
-          }
-        }
-        catch {
-          skippedAttachments += 1
-        }
-      }
-    }
+    const report = await transferMicrosoftAttachmentsWithToken({
+      uid,
+      msAccessToken: tokenRes.access_token,
+      items: plan.attachmentTargets,
+      store,
+      config,
+      attachmentImporter: options.attachmentImporter,
+      knownLiveTaskIds: liveTaskIds,
+      fetchImpl: options.fetchImpl,
+      sleep: options.sleep,
+      now: options.now,
+    })
+    importedAttachments = report.importedCount
+    skippedAttachments = report.skippedItems.filter(item => item.reason !== 'already_exists').length
   }
 
   const syncedAt = nowIso()
@@ -1500,16 +1730,20 @@ export async function runServerMicrosoftSync(options: {
       : {}),
   }
 
-  await store.upsertMicrosoftConnection({
-    ...currentConn,
-    listIdMapping: {
-      ...currentConn.listIdMapping,
-      ...plan.resolvedListMappings,
-    },
-    lastSyncedAt: syncedAt,
-    lastSyncSummary: summary,
-    updatedAt: syncedAt,
-  })
+  // Update summary/mappings atomically only if the exact connected row still exists.
+  const latestConn = await store.getMicrosoftConnection(uid)
+  if (latestConn?.encryptedRefreshToken && latestConn.connectedAt === currentConn.connectedAt) {
+    await persistConnectedUpdate(store, {
+      ...latestConn,
+      listIdMapping: {
+        ...latestConn.listIdMapping,
+        ...plan.resolvedListMappings,
+      },
+      lastSyncedAt: syncedAt,
+      lastSyncSummary: summary,
+      updatedAt: syncedAt,
+    }, currentConn.connectedAt)
+  }
 
   return summary
 }

@@ -232,3 +232,31 @@ export function buildSnapshotMembers(
       return a.uid.localeCompare(b.uid)
     })
 }
+
+export function hasExplicitSharedCategories(value: SharedTaskValue): boolean {
+  return Object.hasOwn(value, 'categories') && value.categories !== undefined
+}
+
+/**
+ * Resolve stored shared task value:
+ * - explicit `categories: []` clears and omits the key
+ * - explicit non-empty `categories` sets the array
+ * - omitted `categories` preserves existing non-empty `categories` on update
+ */
+export function resolveEffectiveSharedTaskValue(
+  inputValue: SharedTaskValue,
+  prevCategories?: unknown,
+): SharedTaskValue {
+  const copy: SharedTaskValue = { ...inputValue }
+  if (hasExplicitSharedCategories(inputValue)) {
+    if (!inputValue.categories || inputValue.categories.length === 0)
+      delete copy.categories
+    return copy
+  }
+
+  if (Array.isArray(prevCategories) && prevCategories.length > 0)
+    copy.categories = prevCategories.filter((item): item is string => typeof item === 'string')
+  else
+    delete copy.categories
+  return copy
+}

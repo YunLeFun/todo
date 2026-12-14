@@ -144,6 +144,13 @@ export interface TodoAttachmentStore {
     attachmentId: string,
     nowIso?: string,
   ) => Promise<DeleteAttachmentResult>
+  releaseReservedAttachment?: (
+    uid: string,
+    taskId: string,
+    attachmentId: string,
+    mutationId: string,
+    nowIso?: string,
+  ) => Promise<{ released: boolean, objectKey: string | null }>
   markTaskAttachmentsDeleted: (uid: string, taskId: string, nowIso?: string) => Promise<PendingCosDeleteItem[]>
   listPendingCosDeletes?: (uid: string, limit?: number, nowIso?: string) => Promise<PendingCosDeleteItem[]>
   markAttachmentCosDeleted?: (uid: string, attachmentId: string, nowIso?: string) => Promise<void>

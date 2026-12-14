@@ -110,6 +110,7 @@ export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
   'todo-android',
   'todo-ios',
   'todo-macos',
+  'todo-windows',
 ] as const
 
 function parseCsvList(raw?: string): string[] {
@@ -278,6 +279,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   const androidRedirectUri = (env.ANDROID_REDIRECT_URI || 'fun.yunle.todo:/oauth/callback').trim()
   const iosRedirectUri = (env.IOS_REDIRECT_URI || 'fun.yunle.todo:/oauth/callback').trim()
   const macosRedirectUri = (env.MACOS_REDIRECT_URI || 'fun.yunle.todo.macos:/oauth/callback').trim()
+  const windowsRedirectUri = (env.WINDOWS_REDIRECT_URI || 'fun.yunle.todo.windows:/oauth/callback').trim()
   const devAllowLocalhost = parseBool(env.DEV_ALLOW_LOCALHOST, false)
   const trustProxy = parseBool(env.TRUST_PROXY, false)
   const allowIssuerSwitch = parseBool(env.ALLOW_ISSUER_SWITCH, false)
@@ -382,6 +384,11 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
       clientId: 'todo-macos',
       redirectUris: [macosRedirectUri].filter(Boolean),
       displayName: '云待办 macOS',
+    },
+    {
+      clientId: 'todo-windows',
+      redirectUris: [windowsRedirectUri].filter(Boolean),
+      displayName: '云待办 Windows',
     },
   ]
 

@@ -1242,4 +1242,219 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
       }
     })
   }
+
+  it('supports shared task categories normalization, omitted preserve, explicit [] clear, and strict validation', async () => {
+    const { app, cleanup } = makeSharedTestApp({ driver })
+    try {
+      const owner = 'owner-cat-1.rw.token1234'
+      const listId = 'ffffffff-6666-4666-8666-666666666666'
+      const createListRes = await app.request('/v1/shared-lists', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: listId, title: '共享标签清单' }),
+      })
+      expect(createListRes.status).toBe(201)
+      const { list } = await createListRes.json() as { list: { membershipInstanceId: string } }
+
+      const taskId = 'ffffffff-6666-4666-8666-666666666601'
+      // Create with raw categories including ＃ # prefix, NFC/NFD, and case duplicates
+      const createRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: 0,
+          value: {
+            title: '共享标签任务',
+            status: 'notStarted',
+            categories: [
+              '＃ #Work',
+              'work',
+              'Cafe\u0301',
+              'café',
+              '蓝色类别',
+            ],
+          },
+        }),
+      })
+      expect(createRes.status).toBe(200)
+      const createdBody = await createRes.json() as { task: { version: number, value: { categories?: string[] } } }
+      expect(createdBody.task.value.categories).toEqual(['Work', 'Café', '蓝色类别'])
+
+      // Omitting categories on update (legacy client behavior) MUST preserve existing categories!
+      const omitMutId = crypto.randomUUID()
+      const omitRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: omitMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: createdBody.task.version,
+          value: {
+            title: '旧客户端改标题',
+            status: 'notStarted',
+          },
+        }),
+      })
+      expect(omitRes.status).toBe(200)
+      const omittedBody = await omitRes.json() as { task: { version: number, value: { categories?: string[] } } }
+      expect(omittedBody.task.value.categories).toEqual(['Work', 'Café', '蓝色类别'])
+
+      // Explicit categories: [] clears tags and omits key from stored/returned value
+      const clearMutId = crypto.randomUUID()
+      const clearRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: clearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: omittedBody.task.version,
+          value: {
+            title: '显式清空标签',
+            status: 'notStarted',
+            categories: [],
+          },
+        }),
+      })
+      expect(clearRes.status).toBe(200)
+      const clearedBody = await clearRes.json() as { task: { version: number, value: Record<string, unknown> } }
+      expect('categories' in clearedBody.task.value).toBe(false)
+
+      // Reusing clearMutId with omitted categories (preserve vs clear) MUST fail with 409 mutation_reused
+      const reusedMismatchRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: clearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: omittedBody.task.version,
+          value: {
+            title: '显式清空标签',
+            status: 'notStarted',
+          },
+        }),
+      })
+      expect(reusedMismatchRes.status).toBe(409)
+      expect((await reusedMismatchRes.json() as { error: string }).error).toBe('mutation_reused')
+
+      // Exact replay of clearMutId succeeds
+      const replayClearRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: clearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: omittedBody.task.version,
+          value: {
+            title: '显式清空标签',
+            status: 'notStarted',
+            categories: [],
+          },
+        }),
+      })
+      expect(replayClearRes.status).toBe(200)
+      const replayClearBody = await replayClearRes.json() as { task: { version: number } }
+
+      // Validation errors: >10, >32 code points, empty normalized, unpaired surrogate, NUL
+      for (const badCats of [
+        Array.from({ length: 11 }, (_, i) => `t${i}`),
+        [
+          'a'.repeat(33),
+        ],
+        ['###'],
+        ['bad\uD800'],
+        ['bad\u0000'],
+      ]) {
+        const badRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mutationId: crypto.randomUUID(),
+            taskId: crypto.randomUUID(),
+            membershipInstanceId: list.membershipInstanceId,
+            expectedVersion: 0,
+            value: {
+              title: '校验失败任务',
+              status: 'notStarted',
+              categories: badCats,
+            },
+          }),
+        })
+        expect(badRes.status).toBe(400)
+      }
+
+      // Replay of a near-limit update without categories returns original receipt
+      // even if a later edit added tags that would push old-note+new-tags > 32 KiB.
+      const replayNearMutId = crypto.randomUUID()
+      const nearLimitValue = {
+        title: '临界大小旧版写入',
+        status: 'notStarted' as const,
+        body: {
+          content: 'n'.repeat(19_800),
+          contentType: 'text' as const,
+        },
+        checklistItems: Array.from({ length: 23 }, (_, idx) => ({
+          id: `s-${idx}`,
+          displayName: 's'.repeat(500),
+          isChecked: false,
+        })),
+      }
+      const replayNearRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: replayNearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: replayClearBody.task.version,
+          value: nearLimitValue,
+        }),
+      })
+      expect(replayNearRes.status).toBe(200)
+      const nearBody = await replayNearRes.json() as { task: { version: number } }
+
+      const shrinkAndTagRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: nearBody.task.version,
+          value: {
+            title: '缩减正文并加标签',
+            status: 'notStarted',
+            body: { content: 'short', contentType: 'text' },
+            categories: Array.from({ length: 10 }, (_, idx) => `${'长'.repeat(28)}${idx}`),
+          },
+        }),
+      })
+      expect(shrinkAndTagRes.status).toBe(200)
+
+      const replayAfterTagRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: replayNearMutId,
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: replayClearBody.task.version,
+          value: nearLimitValue,
+        }),
+      })
+      expect(replayAfterTagRes.status).toBe(200)
+      const replayReceipt = await replayAfterTagRes.json() as { task: { version: number, value: { title: string } } }
+      expect(replayReceipt.task.version).toBe(nearBody.task.version)
+      expect(replayReceipt.task.value.title).toBe('临界大小旧版写入')
+    }
+    finally {
+      cleanup()
+    }
+  })
 })

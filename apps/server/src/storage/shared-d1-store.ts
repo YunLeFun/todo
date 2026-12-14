@@ -15,8 +15,12 @@ import type {
   RawSharedTaskRow,
 } from './shared-sql-common.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
+import { MAX_SHARED_TASK_VALUE_BYTES } from '../shared/validation.js'
+import { StoreBadRequestError } from '../todo/store.js'
+import { measurePgJsonbTextBytes } from '../todo/validation.js'
 import {
   buildSnapshotMembers,
+  hasExplicitSharedCategories,
   isSharedStorageMissingError,
   mapPreviewMembers,
   mapSharedInviteRow,
@@ -24,6 +28,7 @@ import {
   mapSharedTaskRow,
   matchesKnownRevision,
   parseKnownRevisionList,
+  resolveEffectiveSharedTaskValue,
   subtractDaysIso,
 } from './shared-sql-common.js'
 
@@ -575,7 +580,8 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
 
         let writeTaskStmt: S
         if (input.expectedVersion === 0 && input.value !== null) {
-          const valueJson = JSON.stringify(input.value)
+          const effectiveValue = resolveEffectiveSharedTaskValue(input.value)
+          const valueJson = JSON.stringify(effectiveValue)
           const nextAssignee = input.value.assigneeUid?.trim() || null
           const isCompleted = input.value.status === 'completed'
           writeTaskStmt = db
@@ -667,14 +673,73 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             )
         }
         else {
-          const valueJson = JSON.stringify(input.value)
+          const explicitCategories = hasExplicitSharedCategories(input.value)
+          const effectiveValue = resolveEffectiveSharedTaskValue(input.value)
+          const valueJson = JSON.stringify(effectiveValue)
+          if (!explicitCategories && new TextEncoder().encode(valueJson).byteLength > 20_000) {
+            const existingRow = await db
+              .prepare(
+                `SELECT t.value_json
+                 FROM shared_tasks t
+                 JOIN shared_lists l ON l.id = t.list_id
+                 JOIN shared_list_members m ON m.list_id = l.id
+                 WHERE t.list_id = ?
+                   AND t.id = ?
+                   AND t.deleted_at IS NULL
+                   AND t.version = ?
+                   AND l.deleted_at IS NULL
+                   AND m.uid = ?
+                   AND m.removed_at IS NULL
+                   AND m.membership_instance_id = ?
+                   AND NOT EXISTS (
+                     SELECT 1 FROM shared_mutations sm
+                     WHERE sm.list_id = ?
+                       AND sm.actor_uid = ?
+                       AND sm.membership_instance_id = ?
+                       AND sm.mutation_id = ?
+                   )`,
+              )
+              .bind(
+                input.listId,
+                input.taskId,
+                input.expectedVersion,
+                input.actorUid,
+                input.membershipInstanceId,
+                input.listId,
+                input.actorUid,
+                input.membershipInstanceId,
+                input.mutationId,
+              )
+              .first<{ value_json?: string | null }>()
+            if (existingRow?.value_json) {
+              const prevParsed = JSON.parse(existingRow.value_json) as { categories?: unknown }
+              const merged = resolveEffectiveSharedTaskValue(input.value, prevParsed.categories)
+              const mergedJson = JSON.stringify(merged)
+              if (
+                new TextEncoder().encode(mergedJson).byteLength > MAX_SHARED_TASK_VALUE_BYTES
+                  || measurePgJsonbTextBytes(merged) > MAX_SHARED_TASK_VALUE_BYTES
+              ) {
+                throw new StoreBadRequestError('共享任务载荷超出 32 KiB 上限')
+              }
+            }
+          }
           const nextStatus = input.value.status
           const nextAssignee = input.value.assigneeUid?.trim() || null
+          const updateValueSql = explicitCategories
+            ? `value_json = ?`
+            : `value_json = CASE
+                     WHEN json_type(value_json, '$.categories') = 'array' AND json_array_length(value_json, '$.categories') > 0
+                       THEN json_set(?, '$.categories', json(json_extract(value_json, '$.categories')))
+                     ELSE ?
+                   END`
+          const valueBindings = explicitCategories
+            ? [valueJson]
+            : [valueJson, valueJson]
           writeTaskStmt = db
             .prepare(
               `UPDATE shared_tasks
                SET version = version + 1,
-                   value_json = ?,
+                   ${updateValueSql},
                    updated_by_uid = ?,
                    completed_by_uid = CASE
                      WHEN ? = 'completed' THEN
@@ -706,7 +771,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                  )`,
             )
             .bind(
-              valueJson,
+              ...valueBindings,
               input.actorUid,
               nextStatus,
               input.actorUid,

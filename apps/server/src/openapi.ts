@@ -687,6 +687,14 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
               },
             },
+            402: {
+              description: '当前账号未开通云乐坊会员托管同步权益（`membership_required`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
             501: {
               description: '服务端未开启微软 To Do 同步集成',
               content: {
@@ -696,6 +704,14 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               },
             },
             ...standardAuthErrors,
+            503: {
+              description: '认证或会员状态服务暂不可用（`auth_unavailable` / `entitlements_unavailable`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
           },
         },
       },
@@ -733,6 +749,14 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
               },
             },
+            402: {
+              description: '当前账号未开通云乐坊会员托管同步权益（`membership_required`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
             409: {
               description: '尚未绑定或微软授权已过期（`microsoft_not_connected` / `microsoft_reauth_required`）',
               content: {
@@ -750,6 +774,14 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               },
             },
             ...standardAuthErrors,
+            503: {
+              description: '认证或会员状态服务暂不可用（`auth_unavailable` / `entitlements_unavailable`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
           },
         },
       },
@@ -797,6 +829,71 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               },
             },
             ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/integrations/microsoft-todo/transfer-attachments': {
+        post: {
+          tags: ['Integrations'],
+          summary: '使用短时内存令牌将微软 To Do 任务图片附件无状态转存至云盘（COS）',
+          operationId: 'transferMicrosoftTodoAttachments',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/MicrosoftAttachmentTransferRequest' },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '附件转存结果与逐项未迁入报告',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/MicrosoftAttachmentTransferReport' },
+                },
+              },
+            },
+            400: {
+              description: '请求参数或令牌格式无效',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            402: {
+              description: '当前账号未开通微软图片附件转存权益（`membership_required`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            501: {
+              description: '服务端未启用图片附件云端存储',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+            503: {
+              description: '认证或会员状态服务暂不可用（`auth_unavailable` / `entitlements_unavailable`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
           },
         },
       },
@@ -2026,6 +2123,16 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               type: 'number',
               description: '自定义排序权重（数值越小越靠前，用于跨端自定义排序同步）',
             },
+            categories: {
+              oneOf: [
+                {
+                  type: 'array',
+                  items: { type: 'string' },
+                },
+                { type: 'null' },
+              ],
+              description: '任务标签数组（兼容微软 To Do categories；写入/导入时按原值无损同步，空数组或 null 表示清空）',
+            },
             attachments: {
               type: 'array',
               description: '服务端托管的只读云端图片附件元数据数组（客户端写入或导入时会被服务端剥离或保留原值）',
@@ -2056,6 +2163,16 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 { type: 'null' },
               ],
               description: '批量导入时所属清单必须为有效 UUID 或 null（省略表示默认收件箱）',
+            },
+            categories: {
+              oneOf: [
+                {
+                  type: 'array',
+                  items: { type: 'string' },
+                },
+                { type: 'null' },
+              ],
+              description: '任务标签数组（兼容微软 To Do categories；空数组或 null 表示省略/清空）',
             },
           },
         },
@@ -2477,6 +2594,74 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 { type: 'null' },
               ],
             },
+            managedSyncAllowed: { type: 'boolean' },
+            membershipRequired: { type: 'boolean' },
+            membershipStatus: {
+              type: 'string',
+              enum: [
+                'not_applicable',
+                'active',
+                'inactive',
+                'unavailable',
+              ],
+            },
+          },
+        },
+        MicrosoftAttachmentTransferRequest: {
+          type: 'object',
+          required: ['msAccessToken', 'items'],
+          properties: {
+            msAccessToken: { type: 'string', minLength: 1, maxLength: 8192 },
+            items: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 50,
+              items: {
+                type: 'object',
+                required: ['targetTaskId', 'msListId', 'msTaskId'],
+                properties: {
+                  targetTaskId: { type: 'string', format: 'uuid' },
+                  msListId: { type: 'string', minLength: 1, maxLength: 512 },
+                  msTaskId: { type: 'string', minLength: 1, maxLength: 512 },
+                  taskTitle: { type: 'string', maxLength: 120 },
+                },
+              },
+            },
+          },
+        },
+        MicrosoftAttachmentTransferReport: {
+          type: 'object',
+          required: ['importedCount', 'skippedCount', 'skippedItems'],
+          properties: {
+            importedCount: { type: 'integer', minimum: 0 },
+            skippedCount: { type: 'integer', minimum: 0 },
+            skippedItems: {
+              type: 'array',
+              items: {
+                type: 'object',
+                required: ['taskId', 'attachmentName', 'reason'],
+                properties: {
+                  taskId: { type: 'string', format: 'uuid' },
+                  taskTitle: { type: 'string' },
+                  attachmentName: { type: 'string' },
+                  contentType: { type: 'string' },
+                  size: { type: 'integer', minimum: 0 },
+                  reason: {
+                    type: 'string',
+                    enum: [
+                      'non_image',
+                      'too_large',
+                      'quota_exceeded',
+                      'max_per_task',
+                      'invalid_image',
+                      'download_failed',
+                      'permission_denied',
+                      'already_exists',
+                    ],
+                  },
+                },
+              },
+            },
           },
         },
         MicrosoftTodoConnectRequest: {
@@ -2846,6 +3031,12 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                   displayName: { type: 'string', maxLength: 256 },
                 },
               },
+            },
+            categories: {
+              type: 'array',
+              maxItems: 10,
+              description: '共享任务标签数组（最多 10 个，单个不超过 32 字符；更新时省略表示保留服务端现有标签，显式传入 [] 表示清空并在持久化后省略该字段）',
+              items: { type: 'string', minLength: 1, maxLength: 32 },
             },
             assigneeUid: {
               type: ['string', 'null'],

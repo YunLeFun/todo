@@ -216,9 +216,21 @@ export interface StoredMicrosoftOAuthState {
   createdAt: number
 }
 
+export const MICROSOFT_COMPLETION_LEASE_PREFIX = 'completion:'
+export const MICROSOFT_COMPLETION_LEASE_TTL_MS = 5 * 60 * 1000
+
 export interface MicrosoftIntegrationStore {
   getMicrosoftConnection: (uid: string) => Promise<StoredMicrosoftConnection | null>
   upsertMicrosoftConnection: (conn: StoredMicrosoftConnection) => Promise<void>
+  updateMicrosoftConnectionIfConnected?: (
+    conn: StoredMicrosoftConnection,
+    expectedConnectedAt: string | null,
+  ) => Promise<boolean>
+  completeMicrosoftOAuthConnection: (
+    completionStateHash: string,
+    conn: StoredMicrosoftConnection,
+    nowMs: number,
+  ) => Promise<boolean>
   deleteMicrosoftConnection: (uid: string) => Promise<void>
   saveMicrosoftOAuthState: (state: StoredMicrosoftOAuthState) => Promise<void>
   consumeMicrosoftOAuthState: (stateHash: string, nowMs: number) => Promise<StoredMicrosoftOAuthState | null>
