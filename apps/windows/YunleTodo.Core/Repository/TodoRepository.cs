@@ -10,7 +10,10 @@ public sealed record TodoListItem(
     TodoListGroup? Group,
     long Version,
     int ActiveTaskCount
-);
+)
+{
+    public string ActiveTaskCountText => ActiveTaskCount.ToString();
+}
 
 public sealed record TodoTaskItem(
     string Id,

@@ -5,7 +5,6 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:repo="using:YunleTodo.Core.Repository"
     xmlns:models="using:YunleTodo.Core.Models"
-    xmlns:sync="using:YunleTodo.Core.Sync"
     Title="云待办 · Windows">
 
     <Window.SystemBackdrop>
@@ -84,23 +83,14 @@
                         <ListView x:Name="CustomListsView" Grid.Row="1" SelectionMode="Single" SelectionChanged="OnCustomListSelectionChanged">
                             <ListView.ItemTemplate>
                                 <DataTemplate x:DataType="repo:TodoListItem">
-                                    <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6" Padding="2,4">
-                                        <Grid.ContextFlyout>
-                                            <MenuFlyout>
-                                                <MenuFlyoutItem Text="重命名清单" Tag="{x:Bind Id}" Click="OnRenameListClick" />
-                                                <MenuFlyoutItem Text="删除清单" Tag="{x:Bind Id}" Click="OnDeleteListClick" />
-                                            </MenuFlyout>
-                                        </Grid.ContextFlyout>
+                                    <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="4" Padding="2,4">
                                         <TextBlock Text="{x:Bind Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                        <TextBlock Grid.Column="1" Text="{x:Bind ActiveTaskCount}" VerticalAlignment="Center" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                        <Button Grid.Column="2" Padding="4" Background="Transparent" BorderThickness="0">
-                                            <FontIcon Glyph="&#xE712;" FontSize="12" />
-                                            <Button.Flyout>
-                                                <MenuFlyout>
-                                                    <MenuFlyoutItem Text="重命名清单" Tag="{x:Bind Id}" Click="OnRenameListClick" />
-                                                    <MenuFlyoutItem Text="删除清单" Tag="{x:Bind Id}" Click="OnDeleteListClick" />
-                                                </MenuFlyout>
-                                            </Button.Flyout>
+                                        <TextBlock Grid.Column="1" Text="{x:Bind ActiveTaskCountText}" VerticalAlignment="Center" Margin="4,0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                        <Button Grid.Column="2" Padding="4" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="重命名清单" Tag="{x:Bind Id}" Click="OnRenameListClick">
+                                            <FontIcon Glyph="&#xE70F;" FontSize="11" />
+                                        </Button>
+                                        <Button Grid.Column="3" Padding="4" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="删除清单" Tag="{x:Bind Id}" Click="OnDeleteListClick">
+                                            <FontIcon Glyph="&#xE74D;" FontSize="11" />
                                         </Button>
                                     </Grid>
                                 </DataTemplate>
@@ -133,7 +123,7 @@
                     <InfoBar x:Name="StatusBannerInfoBar" IsOpen="False" Severity="Informational" />
                     <ListView x:Name="NoticesListView" SelectionMode="None">
                         <ListView.ItemTemplate>
-                            <DataTemplate x:DataType="sync:SyncNotice">
+                            <DataTemplate x:DataType="models:SyncNotice">
                                 <InfoBar IsOpen="True" Severity="Warning" Title="{x:Bind Message}" Tag="{x:Bind Id}" CloseButtonClick="OnDismissNoticeClick" />
                             </DataTemplate>
                         </ListView.ItemTemplate>

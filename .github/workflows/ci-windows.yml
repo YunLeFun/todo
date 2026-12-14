@@ -73,6 +73,15 @@ jobs:
       - name: Build YunleTodo.App (${{ matrix.platform }})
         run: dotnet build todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=false
 
+      - name: Dump XAML compiler output on failure
+        if: failure()
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path todo/apps/windows/YunleTodo.App/obj -Recurse -Filter output.json -ErrorAction SilentlyContinue | ForEach-Object {
+            Write-Host "=== $($_.FullName) ==="
+            Get-Content $_.FullName -Raw
+          }
+
       - name: Run YunleTodo.Core tests on Windows x64
         if: matrix.platform == 'x64'
         run: dotnet test todo/apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release
