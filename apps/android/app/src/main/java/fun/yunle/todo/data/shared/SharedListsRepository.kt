@@ -1,6 +1,7 @@
 package `fun`.yunle.todo.data.shared
 
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -10,6 +11,7 @@ data class SharedListsUiState(
     val activeUid: String? = null,
     val activeSessionId: String? = null,
     val activeDisplayName: String? = null,
+    val activeAvatarUrl: String? = null,
     val lists: List<SharedListSummary> = emptyList(),
     val snapshotsByListId: Map<String, SharedListSnapshot> = emptyMap(),
     val invitesByListId: Map<String, List<SharedInviteSummary>> = emptyMap(),
@@ -38,14 +40,19 @@ class SharedListsRepository(
     private val snapshotRequestSeqByListId = mutableMapOf<String, Int>()
     private var inventoryRequestSeq: Int = 0
     private var sessionEpoch: Int = 0
+    private var lastSyncedProfileKey: String? = null
 
-    fun setSession(uid: String?, sessionId: String?, displayName: String?) {
+    fun setSession(uid: String?, sessionId: String?, displayName: String?, avatarUrl: String? = null) {
         val trimmedUid = uid?.trim()?.takeIf { it.isNotEmpty() && it != TodoConfig.LOCAL_UID }
+        val normalizedAvatar = avatarUrl?.trim()?.takeIf { it.isNotEmpty() }
         synchronized(lock) {
             val current = _state.value
             if (trimmedUid == current.activeUid && sessionId == current.activeSessionId) {
-                if (displayName != current.activeDisplayName) {
-                    _state.value = current.copy(activeDisplayName = displayName)
+                if (displayName != current.activeDisplayName || normalizedAvatar != current.activeAvatarUrl) {
+                    _state.value = current.copy(
+                        activeDisplayName = displayName,
+                        activeAvatarUrl = normalizedAvatar,
+                    )
                 }
                 return
             }
@@ -55,6 +62,7 @@ class SharedListsRepository(
                 activeUid = trimmedUid,
                 activeSessionId = sessionId,
                 activeDisplayName = displayName,
+                activeAvatarUrl = normalizedAvatar,
             )
         }
     }
@@ -68,6 +76,7 @@ class SharedListsRepository(
     private fun resetLocked() {
         sessionEpoch += 1
         inventoryRequestSeq += 1
+        lastSyncedProfileKey = null
         snapshotRevisionByListId.clear()
         appliedMutationRevisionByListId.clear()
         listEpochByListId.clear()
@@ -93,14 +102,32 @@ class SharedListsRepository(
         }
     }
 
-    suspend fun syncDisplayNameIfNeeded(displayName: String?) {
+    suspend fun syncProfileIfNeeded(displayName: String?, avatarUrl: String?) {
         val trimmed = displayName?.trim()?.takeIf { it.isNotEmpty() } ?: return
-        val (uid, sessionId) = synchronized(lock) {
-            _state.value.activeUid to _state.value.activeSessionId
+        val normalizedAvatar = avatarUrl?.trim()?.takeIf { it.isNotEmpty() }
+        val (uid, sessionId, startEpoch, profileKey) = synchronized(lock) {
+            val s = _state.value
+            val u = s.activeUid ?: return
+            val key = "$u|${s.activeSessionId.orEmpty()}|$trimmed|${normalizedAvatar ?: "__null__"}"
+            if (lastSyncedProfileKey == key) return
+            Quad(u, s.activeSessionId, sessionEpoch, key)
         }
-        if (uid == null) return
-        runCatching {
-            apiClient.upsertProfile(trimmed, uid, sessionId)
+        val synced = runCatching {
+            apiClient.upsertProfile(
+                displayName = trimmed,
+                avatarUrl = normalizedAvatar,
+                updateAvatar = true,
+                expectedUid = uid,
+                expectedSessionId = sessionId,
+            )
+        }.isSuccess
+        if (synced) {
+            synchronized(lock) {
+                val s = _state.value
+                if (s.activeUid == uid && s.activeSessionId == sessionId && sessionEpoch == startEpoch) {
+                    lastSyncedProfileKey = profileKey
+                }
+            }
         }
     }
 
@@ -253,15 +280,22 @@ class SharedListsRepository(
         expectedUid: String? = null,
         expectedSessionId: String? = null,
     ): SharedListSummary {
-        val (uid, sessionId, displayName, startEpoch) = synchronized(lock) {
+        val (uid, sessionId, displayName, avatarUrl, startEpoch) = synchronized(lock) {
             val s = _state.value
             val u = s.activeUid ?: throw SharedApiException(401, "not_authenticated", "请先登录")
             if (expectedUid != null && (u != expectedUid || s.activeSessionId != expectedSessionId)) {
                 throw SharedApiException(409, "session_changed", "账号会话已切换，已取消操作")
             }
-            Quad(u, s.activeSessionId, s.activeDisplayName, sessionEpoch)
+            ProfileSessionGuard(u, s.activeSessionId, s.activeDisplayName, s.activeAvatarUrl, sessionEpoch)
         }
-        val summary = apiClient.createSharedList(id = id, title = title, displayName = displayName, expectedUid = uid, expectedSessionId = sessionId)
+        val summary = apiClient.createSharedList(
+            id = id,
+            title = title,
+            displayName = displayName,
+            avatarUrl = avatarUrl,
+            expectedUid = uid,
+            expectedSessionId = sessionId,
+        )
         synchronized(lock) {
             ensureSameSessionLocked(uid, sessionId, startEpoch)
             inventoryRequestSeq += 1
@@ -270,13 +304,25 @@ class SharedListsRepository(
         return summary
     }
 
-    suspend fun renameSharedList(listId: String, title: String): SharedListSummary {
+    suspend fun updateSharedList(
+        listId: String,
+        title: String? = null,
+        allowCollaboratorDelete: Boolean? = null,
+        groupTags: List<String>? = null,
+    ): SharedListSummary {
         val (uid, sessionId, startEpoch) = synchronized(lock) {
             val s = _state.value
             val u = s.activeUid ?: throw SharedApiException(401, "not_authenticated", "请先登录")
             Triple(u, s.activeSessionId, sessionEpoch)
         }
-        val updated = apiClient.renameSharedList(listId, title, uid, sessionId)
+        val updated = apiClient.updateSharedList(
+            listId = listId,
+            title = title,
+            allowCollaboratorDelete = allowCollaboratorDelete,
+            groupTags = groupTags,
+            expectedUid = uid,
+            expectedSessionId = sessionId,
+        )
         synchronized(lock) {
             ensureSameSessionLocked(uid, sessionId, startEpoch)
             inventoryRequestSeq += 1
@@ -284,13 +330,55 @@ class SharedListsRepository(
             val curSnap = _state.value.snapshotsByListId[listId]
             if (curSnap != null) {
                 val nextSnap = curSnap.copy(
-                    list = curSnap.list.copy(title = updated.title, updatedAt = updated.updatedAt),
+                    list = curSnap.list.copy(
+                        title = updated.title,
+                        allowCollaboratorDelete = updated.allowCollaboratorDelete,
+                        groupTags = updated.groupTags,
+                        listRevision = updated.listRevision,
+                        updatedAt = updated.updatedAt,
+                    ),
                 )
                 _state.value = _state.value.copy(snapshotsByListId = _state.value.snapshotsByListId + (listId to nextSnap))
             }
         }
         return updated
     }
+
+    suspend fun updateSharedListGroupTags(listId: String, groupTags: List<String>): SharedListSummary =
+        updateSharedList(
+            listId = listId,
+            groupTags = TodoTagHelper.normalizeGroupTags(groupTags),
+        )
+
+    suspend fun renameSharedListTag(
+        listId: String,
+        fromTag: String,
+        toTag: String,
+    ): SharedRenameTagResult {
+        val (uid, sessionId, startEpoch) = synchronized(lock) {
+            val s = _state.value
+            val u = s.activeUid ?: throw SharedApiException(401, "not_authenticated", "请先登录")
+            Triple(u, s.activeSessionId, sessionEpoch)
+        }
+        val res = apiClient.renameSharedListTag(
+            listId = listId,
+            fromTag = fromTag,
+            toTag = toTag,
+            expectedUid = uid,
+            expectedSessionId = sessionId,
+        )
+        synchronized(lock) {
+            ensureSameSessionLocked(uid, sessionId, startEpoch)
+            inventoryRequestSeq += 1
+            upsertSummaryLocked(res.list)
+        }
+        refreshSnapshot(listId = listId, force = true)
+        refreshInventory()
+        return res
+    }
+
+    suspend fun renameSharedList(listId: String, title: String): SharedListSummary =
+        updateSharedList(listId = listId, title = title, allowCollaboratorDelete = null, groupTags = null)
 
     suspend fun dissolveSharedList(listId: String) {
         val (uid, sessionId, startEpoch) = synchronized(lock) {
@@ -571,15 +659,15 @@ class SharedListsRepository(
         expectedUid: String? = null,
         expectedSessionId: String? = null,
     ): JoinSharedInviteResult {
-        val (uid, sessionId, displayName, startEpoch) = synchronized(lock) {
+        val (uid, sessionId, displayName, avatarUrl, startEpoch) = synchronized(lock) {
             val s = _state.value
             val u = s.activeUid ?: throw SharedApiException(401, "not_authenticated", "请先登录后再加入共享清单")
             if (expectedUid != null && (u != expectedUid || s.activeSessionId != expectedSessionId)) {
                 throw SharedApiException(409, "session_changed", "账号会话已切换，已取消加入")
             }
-            Quad(u, s.activeSessionId, s.activeDisplayName, sessionEpoch)
+            ProfileSessionGuard(u, s.activeSessionId, s.activeDisplayName, s.activeAvatarUrl, sessionEpoch)
         }
-        val result = apiClient.joinInvite(token, displayName, uid, sessionId)
+        val result = apiClient.joinInvite(token, displayName, avatarUrl, uid, sessionId)
         synchronized(lock) {
             ensureSameSessionLocked(uid, sessionId, startEpoch)
             inventoryRequestSeq += 1
@@ -792,7 +880,12 @@ class SharedListsRepository(
                     completedTaskCount = completedCount,
                     memberCount = activeMembers.size,
                     membersPreview = activeMembers.take(4).map {
-                        SharedMemberPreview(uid = it.uid, displayName = it.displayName, role = it.role ?: SharedListRole.EDITOR)
+                        SharedMemberPreview(
+                            uid = it.uid,
+                            displayName = it.displayName,
+                            avatarUrl = it.avatarUrl,
+                            role = it.role ?: SharedListRole.EDITOR,
+                        )
                     },
                 )
             } else {
@@ -821,5 +914,13 @@ class SharedListsRepository(
         val startMembership: String?,
         val reqSeq: Int,
         val knownRevision: String?,
+    )
+
+    private data class ProfileSessionGuard(
+        val uid: String,
+        val sessionId: String?,
+        val displayName: String?,
+        val avatarUrl: String?,
+        val startEpoch: Int,
     )
 }

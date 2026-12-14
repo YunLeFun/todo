@@ -26,9 +26,22 @@ nonisolated enum SharedListRole: String, Codable, Hashable, Sendable {
 nonisolated struct SharedMemberPreview: Codable, Equatable, Hashable, Sendable, Identifiable {
     var uid: String
     var displayName: String?
+    var avatarUrl: String?
     var role: SharedListRole
 
     var id: String { uid }
+
+    init(
+        uid: String,
+        displayName: String?,
+        avatarUrl: String? = nil,
+        role: SharedListRole
+    ) {
+        self.uid = uid
+        self.displayName = displayName
+        self.avatarUrl = avatarUrl
+        self.role = role
+    }
 }
 
 nonisolated struct SharedListSummary: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -38,21 +51,99 @@ nonisolated struct SharedListSummary: Codable, Equatable, Hashable, Sendable, Id
     var role: SharedListRole
     var membershipInstanceId: String
     var listRevision: String
+    var allowCollaboratorDelete: Bool
+    var groupTags: [String]
     var activeTaskCount: Int
     var completedTaskCount: Int
     var memberCount: Int
     var membersPreview: [SharedMemberPreview]
     var updatedAt: String
+
+    init(
+        id: String,
+        title: String,
+        ownerUid: String,
+        role: SharedListRole,
+        membershipInstanceId: String,
+        listRevision: String,
+        allowCollaboratorDelete: Bool = false,
+        groupTags: [String] = [],
+        activeTaskCount: Int,
+        completedTaskCount: Int,
+        memberCount: Int,
+        membersPreview: [SharedMemberPreview],
+        updatedAt: String
+    ) {
+        self.id = id
+        self.title = title
+        self.ownerUid = ownerUid
+        self.role = role
+        self.membershipInstanceId = membershipInstanceId
+        self.listRevision = listRevision
+        self.allowCollaboratorDelete = allowCollaboratorDelete
+        self.groupTags = groupTags
+        self.activeTaskCount = activeTaskCount
+        self.completedTaskCount = completedTaskCount
+        self.memberCount = memberCount
+        self.membersPreview = membersPreview
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        ownerUid = try container.decode(String.self, forKey: .ownerUid)
+        role = try container.decode(SharedListRole.self, forKey: .role)
+        membershipInstanceId = try container.decode(String.self, forKey: .membershipInstanceId)
+        listRevision = try container.decode(String.self, forKey: .listRevision)
+        allowCollaboratorDelete = try container.decodeIfPresent(Bool.self, forKey: .allowCollaboratorDelete) ?? false
+        groupTags = try container.decodeIfPresent([String].self, forKey: .groupTags) ?? []
+        activeTaskCount = try container.decode(Int.self, forKey: .activeTaskCount)
+        completedTaskCount = try container.decode(Int.self, forKey: .completedTaskCount)
+        memberCount = try container.decode(Int.self, forKey: .memberCount)
+        membersPreview = try container.decode([SharedMemberPreview].self, forKey: .membersPreview)
+        updatedAt = try container.decode(String.self, forKey: .updatedAt)
+    }
 }
 
 nonisolated struct SharedListMember: Codable, Equatable, Hashable, Sendable, Identifiable {
     var uid: String
     var displayName: String?
+    var avatarUrl: String?
     var role: SharedListRole?
     var active: Bool
     var joinedAt: String?
 
     var id: String { uid }
+
+    init(
+        uid: String,
+        displayName: String?,
+        avatarUrl: String? = nil,
+        role: SharedListRole?,
+        active: Bool,
+        joinedAt: String?
+    ) {
+        self.uid = uid
+        self.displayName = displayName
+        self.avatarUrl = avatarUrl
+        self.role = role
+        self.active = active
+        self.joinedAt = joinedAt
+    }
+}
+
+nonisolated struct SharedProfileSyncResult: Codable, Equatable, Sendable {
+    var displayName: String
+    var avatarUrl: String?
+}
+
+nonisolated struct SharedRenameTagResult: Codable, Equatable, Sendable {
+    var list: SharedListSummary
+    var fromTag: String
+    var toTag: String
+    var updatedTaskCount: Int
 }
 
 nonisolated struct SharedListHeader: Codable, Equatable, Hashable, Sendable, Identifiable {
@@ -62,7 +153,52 @@ nonisolated struct SharedListHeader: Codable, Equatable, Hashable, Sendable, Ide
     var role: SharedListRole
     var membershipInstanceId: String
     var listRevision: String
+    var allowCollaboratorDelete: Bool
+    var groupTags: [String]
     var updatedAt: String
+
+    init(
+        id: String,
+        title: String,
+        ownerUid: String,
+        role: SharedListRole,
+        membershipInstanceId: String,
+        listRevision: String,
+        allowCollaboratorDelete: Bool = false,
+        groupTags: [String] = [],
+        updatedAt: String
+    ) {
+        self.id = id
+        self.title = title
+        self.ownerUid = ownerUid
+        self.role = role
+        self.membershipInstanceId = membershipInstanceId
+        self.listRevision = listRevision
+        self.allowCollaboratorDelete = allowCollaboratorDelete
+        self.groupTags = groupTags
+        self.updatedAt = updatedAt
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        ownerUid = try container.decode(String.self, forKey: .ownerUid)
+        role = try container.decode(SharedListRole.self, forKey: .role)
+        membershipInstanceId = try container.decode(String.self, forKey: .membershipInstanceId)
+        listRevision = try container.decode(String.self, forKey: .listRevision)
+        allowCollaboratorDelete = try container.decodeIfPresent(Bool.self, forKey: .allowCollaboratorDelete) ?? false
+        groupTags = try container.decodeIfPresent([String].self, forKey: .groupTags) ?? []
+        updatedAt = try container.decode(String.self, forKey: .updatedAt)
+    }
+
+    func canDeleteTask(_ task: SharedTaskRecord, currentUid: String?) -> Bool {
+        if role == .owner || allowCollaboratorDelete {
+            return true
+        }
+        guard let currentUid, !currentUid.isEmpty else { return false }
+        return task.createdByUid == currentUid
+    }
 }
 
 nonisolated struct SharedTaskBody: Codable, Equatable, Hashable, Sendable {
@@ -109,7 +245,76 @@ nonisolated struct SharedTaskValue: Codable, Equatable, Hashable, Sendable {
     var checklistItems: [SharedChecklistItem]?
     var linkedResources: [SharedLinkedResource]?
     var assigneeUid: String?
-    var categories: [String]? = nil
+    var tags: [String]? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case title
+        case status
+        case importance
+        case body
+        case dueDateTime
+        case checklistItems
+        case linkedResources
+        case assigneeUid
+        case tags
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case categories
+    }
+
+    init(
+        title: String,
+        status: String,
+        importance: String? = nil,
+        body: SharedTaskBody? = nil,
+        dueDateTime: SharedTaskDueDate? = nil,
+        checklistItems: [SharedChecklistItem]? = nil,
+        linkedResources: [SharedLinkedResource]? = nil,
+        assigneeUid: String? = nil,
+        tags: [String]? = nil
+    ) {
+        self.title = title
+        self.status = status
+        self.importance = importance
+        self.body = body
+        self.dueDateTime = dueDateTime
+        self.checklistItems = checklistItems
+        self.linkedResources = linkedResources
+        self.assigneeUid = assigneeUid
+        self.tags = tags
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        title = try container.decode(String.self, forKey: .title)
+        status = try container.decode(String.self, forKey: .status)
+        importance = try container.decodeIfPresent(String.self, forKey: .importance)
+        body = try container.decodeIfPresent(SharedTaskBody.self, forKey: .body)
+        dueDateTime = try container.decodeIfPresent(SharedTaskDueDate.self, forKey: .dueDateTime)
+        checklistItems = try container.decodeIfPresent([SharedChecklistItem].self, forKey: .checklistItems)
+        linkedResources = try container.decodeIfPresent([SharedLinkedResource].self, forKey: .linkedResources)
+        assigneeUid = try container.decodeIfPresent(String.self, forKey: .assigneeUid)
+        if let decodedTags = try container.decodeIfPresent([String].self, forKey: .tags) {
+            tags = decodedTags
+        } else {
+            let legacyContainer = try decoder.container(keyedBy: LegacyCodingKeys.self)
+            tags = try legacyContainer.decodeIfPresent([String].self, forKey: .categories)
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(title, forKey: .title)
+        try container.encode(status, forKey: .status)
+        try container.encodeIfPresent(importance, forKey: .importance)
+        try container.encodeIfPresent(body, forKey: .body)
+        try container.encodeIfPresent(dueDateTime, forKey: .dueDateTime)
+        try container.encodeIfPresent(checklistItems, forKey: .checklistItems)
+        try container.encodeIfPresent(linkedResources, forKey: .linkedResources)
+        try container.encodeIfPresent(assigneeUid, forKey: .assigneeUid)
+        try container.encodeIfPresent(tags, forKey: .tags)
+    }
 
     var isCompleted: Bool { status == "completed" }
     var isImportant: Bool { importance == "high" }
@@ -168,10 +373,31 @@ nonisolated struct SharedInvitePreview: Codable, Equatable, Sendable {
     var listId: String
     var listTitle: String
     var ownerDisplayName: String?
+    var ownerAvatarUrl: String?
     var memberCount: Int
     var maxMembers: Int
     var alreadyMember: Bool
     var expiresAt: String
+
+    init(
+        listId: String,
+        listTitle: String,
+        ownerDisplayName: String?,
+        ownerAvatarUrl: String? = nil,
+        memberCount: Int,
+        maxMembers: Int,
+        alreadyMember: Bool,
+        expiresAt: String
+    ) {
+        self.listId = listId
+        self.listTitle = listTitle
+        self.ownerDisplayName = ownerDisplayName
+        self.ownerAvatarUrl = ownerAvatarUrl
+        self.memberCount = memberCount
+        self.maxMembers = maxMembers
+        self.alreadyMember = alreadyMember
+        self.expiresAt = expiresAt
+    }
 }
 
 nonisolated struct JoinSharedInviteResult: Codable, Equatable, Sendable {
@@ -208,7 +434,7 @@ nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
     var droppedInvalidLinkCount: Int
     var truncatedLinkCount: Int = 0
     var truncatedChecklistCount: Int
-    var categoriesTrimmedCount: Int = 0
+    var tagsTrimmedCount: Int = 0
 
     var downgradeSummaryLines: [String] {
         var lines: [String] = []
@@ -233,8 +459,8 @@ nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
         if truncatedChecklistCount > 0 {
             lines.append("\(truncatedChecklistCount) 项任务的超长或超出 \(SharedCopyProjection.maxChecklistItems) 条上限的子步骤已裁剪")
         }
-        if categoriesTrimmedCount > 0 {
-            lines.append("\(categoriesTrimmedCount) 条待办的超限标签已按共享规范裁剪或略过")
+        if tagsTrimmedCount > 0 {
+            lines.append("\(tagsTrimmedCount) 条待办的超限标签已按共享规范裁剪或略过")
         }
         if !skippedTitles.isEmpty {
             lines.append("\(skippedTitles.count) 项任务超过 32 KB 单条体积限制，未纳入复制")
@@ -369,7 +595,7 @@ nonisolated enum SharedCopyProjection {
         var droppedInvalidLinkCount = 0
         var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
-        var categoriesTrimmedCount = 0
+        var tagsTrimmedCount = 0
 
         for task in batch {
             let v = task.value
@@ -450,13 +676,13 @@ nonisolated enum SharedCopyProjection {
                 )
             }
 
-            let rawCategories = TodoCategoryHelper.readTaskCategories(v.categories)
-            let projectedCategories = TodoCategoryHelper.normalize(
-                rawCategories,
-                maxItems: TodoCategoryHelper.maxCount,
-                maxCodePoints: TodoCategoryHelper.maxLength
+            let rawTags = TodoTagHelper.readTaskTags(v.tags)
+            let projectedTags = TodoTagHelper.normalize(
+                rawTags,
+                maxItems: TodoTagHelper.maxCount,
+                maxCodePoints: TodoTagHelper.maxLength
             )
-            var taskCategoriesTrimmed = rawCategories != projectedCategories
+            var taskTagsTrimmed = rawTags != projectedTags
 
             var value = SharedTaskValue(
                 title: safeTitle,
@@ -467,7 +693,7 @@ nonisolated enum SharedCopyProjection {
                 checklistItems: checklist.isEmpty ? nil : checklist,
                 linkedResources: validLinks.isEmpty ? nil : validLinks,
                 assigneeUid: nil,
-                categories: projectedCategories.isEmpty ? nil : projectedCategories
+                tags: projectedTags.isEmpty ? nil : projectedTags
             )
 
             if let initialChecklist = value.checklistItems, !initialChecklist.isEmpty, exceedsPayloadLimit(value) {
@@ -482,12 +708,12 @@ nonisolated enum SharedCopyProjection {
                 truncatedChecklistCount += 1
             }
 
-            if let currentCats = value.categories, !currentCats.isEmpty, exceedsPayloadLimit(value) {
-                value.categories = nil
-                taskCategoriesTrimmed = true
+            if let currentTags = value.tags, !currentTags.isEmpty, exceedsPayloadLimit(value) {
+                value.tags = nil
+                taskTagsTrimmed = true
             }
-            if taskCategoriesTrimmed {
-                categoriesTrimmedCount += 1
+            if taskTagsTrimmed {
+                tagsTrimmedCount += 1
             }
 
             if exceedsPayloadLimit(value) {
@@ -514,7 +740,7 @@ nonisolated enum SharedCopyProjection {
             droppedInvalidLinkCount: droppedInvalidLinkCount,
             truncatedLinkCount: truncatedLinkCount,
             truncatedChecklistCount: truncatedChecklistCount,
-            categoriesTrimmedCount: categoriesTrimmedCount
+            tagsTrimmedCount: tagsTrimmedCount
         )
     }
 

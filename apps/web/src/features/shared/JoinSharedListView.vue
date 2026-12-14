@@ -209,7 +209,7 @@ async function handleConfirmJoin() {
     await todoStore.switchPartition(uidSnapshot)
     if (uid.value !== uidSnapshot || pendingToken.value !== tokenSnapshot)
       return
-    const result = await sharedStore.joinInvite(tokenSnapshot, displayName.value || undefined)
+    const result = await sharedStore.joinInvite(tokenSnapshot, displayName.value || undefined, avatarUrl.value)
     if (uid.value !== uidSnapshot)
       return
     clearPendingInvite(config)
@@ -449,6 +449,7 @@ function formatExpiryDetail(iso: string): string {
                 <MemberAvatar
                   :name="preview.ownerDisplayName || '协作者'"
                   :uid="preview.listId"
+                  :avatar-url="preview.ownerAvatarUrl"
                   size="md"
                 />
                 <div class="flex-1 min-w-0 space-y-1">

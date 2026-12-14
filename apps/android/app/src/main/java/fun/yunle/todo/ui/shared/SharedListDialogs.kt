@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -46,6 +48,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -62,6 +65,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
@@ -71,6 +75,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.model.TodoListItem
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedInvitePreview
@@ -82,6 +87,7 @@ import `fun`.yunle.todo.data.shared.SharedListsRepository
 import `fun`.yunle.todo.data.shared.SharedListsUiState
 import `fun`.yunle.todo.data.shared.SharedPresentationFormatter
 import `fun`.yunle.todo.data.shared.SharedProjectedTask
+import `fun`.yunle.todo.ui.rememberAvatarBitmap
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
@@ -531,12 +537,14 @@ internal fun AndroidMemberAvatar(
     displayName: String?,
     uid: String,
     size: Dp,
+    avatarUrl: String? = null,
     borderColor: Color? = null,
     modifier: Modifier = Modifier,
 ) {
     val idx = SharedPresentationFormatter.avatarToneIndex(uid, displayName)
     val toneColor = AndroidMemberPalette[idx]
     val initial = SharedPresentationFormatter.avatarInitial(displayName, uid)
+    val loadedBitmap = rememberAvatarBitmap(avatarUrl)
 
     Box(
         contentAlignment = Alignment.Center,
@@ -548,15 +556,28 @@ internal fun AndroidMemberAvatar(
                 if (borderColor != null) {
                     Modifier.border(2.dp, borderColor, CircleShape)
                 } else {
-                    Modifier.border(1.dp, toneColor.copy(alpha = 0.28f), CircleShape)
+                    Modifier.border(
+                        1.dp,
+                        if (loadedBitmap != null) MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f) else toneColor.copy(alpha = 0.28f),
+                        CircleShape,
+                    )
                 },
             ),
     ) {
-        Text(
-            text = initial,
-            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-            color = toneColor,
-        )
+        if (loadedBitmap != null) {
+            Image(
+                bitmap = loadedBitmap,
+                contentDescription = displayName ?: "成员头像",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Text(
+                text = initial,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = toneColor,
+            )
+        }
     }
 }
 
@@ -691,6 +712,7 @@ fun ShareManageDialog(
                             displayName = resolveAndroidMemberDisplayName(member),
                             uid = member.uid,
                             size = 46.dp,
+                            avatarUrl = member.avatarUrl,
                             borderColor = bgRingColor,
                             modifier = if (idx > 0) Modifier.offset(x = (-10 * idx).dp) else Modifier,
                         )
@@ -1128,6 +1150,81 @@ fun ShareManageDialog(
                 shape = RoundedCornerShape(16.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            text = "协作权限 · 允许协作者删除任意待办",
+                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                        )
+                        Text(
+                            text = if (currentSnapshot.list.allowCollaboratorDelete) {
+                                "已开启：所有协作者均可删除任意待办（含他人创建与已完成项）"
+                            } else {
+                                "默认关闭：协作者仅可删除自己创建的待办，拥有者可随时调整"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (isOwner) {
+                        Switch(
+                            checked = currentSnapshot.list.allowCollaboratorDelete,
+                            enabled = !isBusy,
+                            onCheckedChange = { nextValue ->
+                                scope.launch {
+                                    isBusy = true
+                                    errorMessage = null
+                                    try {
+                                        repository.updateSharedList(
+                                            listId = listId,
+                                            allowCollaboratorDelete = nextValue,
+                                        )
+                                    } catch (e: Exception) {
+                                        errorMessage = e.message ?: "更新协作权限失败"
+                                    } finally {
+                                        isBusy = false
+                                    }
+                                }
+                            },
+                        )
+                    } else {
+                        Surface(
+                            color = if (currentSnapshot.list.allowCollaboratorDelete) {
+                                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            shape = CircleShape,
+                        ) {
+                            Text(
+                                text = if (currentSnapshot.list.allowCollaboratorDelete) "已开启" else "未开启",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = if (currentSnapshot.list.allowCollaboratorDelete) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1151,6 +1248,7 @@ fun ShareManageDialog(
                                 displayName = label,
                                 uid = member.uid,
                                 size = 36.dp,
+                                avatarUrl = member.avatarUrl,
                             )
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Row(
@@ -1178,7 +1276,11 @@ fun ShareManageDialog(
                                     }
                                 }
                                 Text(
-                                    text = if (member.role == SharedListRole.OWNER) "拥有者 · 可管理成员与邀请" else "协作者 · 可共同增改与完成待办",
+                                    text = when {
+                                        member.role == SharedListRole.OWNER -> "拥有者 · 可管理成员与删除任意待办"
+                                        currentSnapshot.list.allowCollaboratorDelete -> "协作者 · 可增改完成与删除任意待办"
+                                        else -> "协作者 · 可增改完成与删除自己创建"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
@@ -1498,6 +1600,7 @@ fun JoinSharedListDialog(
                                 displayName = info.ownerDisplayName ?: "协作者",
                                 uid = info.listId,
                                 size = 40.dp,
+                                avatarUrl = info.ownerAvatarUrl,
                             )
                             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 info.ownerDisplayName?.takeIf { it.isNotBlank() }?.let { owner ->
@@ -1640,7 +1743,7 @@ fun SharedHelpDialog(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("权限分工", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
                         Text(
-                            text = "拥有者与协作者均可增改待办、指派成员与完成任务；删除待办仅限清单拥有者或该待办创建者；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。",
+                            text = "拥有者与协作者均可增改待办、指派成员与完成任务；默认仅清单拥有者或该待办创建者可删（拥有者可在「管理与分享」开启允许协作者删除任意待办）；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -1697,6 +1800,303 @@ fun SharedHelpDialog(
             }
         }
     }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun SharedGroupTagsDialog(
+    listId: String,
+    snapshot: SharedListSnapshot,
+    repository: SharedListsRepository,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val currentGroupTags = remember(snapshot.list.groupTags) {
+        TodoTagHelper.normalizeGroupTags(snapshot.list.groupTags)
+    }
+    val listTags = remember(snapshot.tasks) {
+        TodoTagHelper.tagCountsFromLists(
+            snapshot.tasks.filter { it.deletedAt == null }.map { it.value?.tags.orEmpty() },
+        ).map { it.first }
+    }
+    val knownTags = remember(currentGroupTags, listTags) {
+        TodoTagHelper.normalizeGroupTags(currentGroupTags + listTags)
+    }
+
+    var draftGroupTags by remember(listId, currentGroupTags) { mutableStateOf(currentGroupTags) }
+    var newTagInput by remember { mutableStateOf("") }
+    var renameFromTag by remember(listId, knownTags) {
+        mutableStateOf(knownTags.firstOrNull().orEmpty())
+    }
+    var renameToTag by remember { mutableStateOf("") }
+    var fromMenuExpanded by remember { mutableStateOf(false) }
+    var isSavingGroups by remember { mutableStateOf(false) }
+    var isRenamingTag by remember { mutableStateOf(false) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    val pinnedKeys = remember(draftGroupTags) {
+        draftGroupTags.map { TodoTagHelper.tagKey(it) }.toSet()
+    }
+    val unpinnedSuggestions = remember(listTags, pinnedKeys) {
+        listTags.filter { TodoTagHelper.tagKey(it) !in pinnedKeys }
+    }
+    val normalizedTarget = remember(renameToTag) {
+        TodoTagHelper.normalizeSingle(renameToTag, maxCodePoints = TodoTagHelper.MAX_LENGTH)
+    }
+    val willMerge = remember(renameFromTag, normalizedTarget, knownTags) {
+        if (renameFromTag.isEmpty() || normalizedTarget.isEmpty()) return@remember false
+        val toKey = TodoTagHelper.tagKey(normalizedTarget)
+        val fromKey = TodoTagHelper.tagKey(renameFromTag)
+        toKey != fromKey && knownTags.any { TodoTagHelper.tagKey(it) == toKey }
+    }
+
+    fun addDraftGroupTag(raw: String) {
+        val clean = TodoTagHelper.normalizeSingle(raw, maxCodePoints = TodoTagHelper.MAX_LENGTH)
+        if (clean.isEmpty()) return
+        if (draftGroupTags.any { TodoTagHelper.tagKey(it) == TodoTagHelper.tagKey(clean) }) {
+            if (raw == newTagInput) newTagInput = ""
+            return
+        }
+        if (draftGroupTags.size >= TodoTagHelper.MAX_GROUP_TAGS) {
+            errorMessage = "最多支持置顶 ${TodoTagHelper.MAX_GROUP_TAGS} 个分组标签"
+            return
+        }
+        draftGroupTags = draftGroupTags + clean
+        if (raw == newTagInput) newTagInput = ""
+        errorMessage = null
+    }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSavingGroups && !isRenamingTag) onDismiss() },
+        title = { Text("管理分组标签") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    text = "所有成员均可管理置顶分组顺序或原子重命名/合并标签；「平铺 / 按标签分组」视图偏好仅保存在各自设备本地。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+
+                errorMessage?.let { msg ->
+                    Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                }
+                statusMessage?.let { msg ->
+                    Text(msg, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.bodySmall)
+                }
+
+                Text(
+                    text = "置顶分组标签（${draftGroupTags.size}/${TodoTagHelper.MAX_GROUP_TAGS}）",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = newTagInput,
+                        onValueChange = { newTagInput = it },
+                        placeholder = { Text("如：前端、Android、P0") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        enabled = TodoTagHelper.normalizeSingle(newTagInput, maxCodePoints = TodoTagHelper.MAX_LENGTH).isNotEmpty() && !isSavingGroups,
+                        onClick = { addDraftGroupTag(newTagInput) },
+                    ) {
+                        Text("添加")
+                    }
+                }
+
+                if (unpinnedSuggestions.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        unpinnedSuggestions.forEach { tag ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { addDraftGroupTag(tag) },
+                                label = { Text("+ $tag") },
+                            )
+                        }
+                    }
+                }
+
+                if (draftGroupTags.isEmpty()) {
+                    Text(
+                        text = "暂无置顶分组标签；在「按标签分组」视图下将按待办首个标签自动归组。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        draftGroupTags.forEachIndexed { idx, tag ->
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(TodoTagHelper.accentColorHex(tag))),
+                                    )
+                                    Text(
+                                        text = tag,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    TextButton(
+                                        enabled = idx > 0 && !isSavingGroups,
+                                        onClick = {
+                                            val next = draftGroupTags.toMutableList()
+                                            val item = next.removeAt(idx)
+                                            next.add(idx - 1, item)
+                                            draftGroupTags = next
+                                        },
+                                    ) { Text("上移") }
+                                    TextButton(
+                                        enabled = idx < draftGroupTags.lastIndex && !isSavingGroups,
+                                        onClick = {
+                                            val next = draftGroupTags.toMutableList()
+                                            val item = next.removeAt(idx)
+                                            next.add(idx + 1, item)
+                                            draftGroupTags = next
+                                        },
+                                    ) { Text("下移") }
+                                    IconButton(
+                                        enabled = !isSavingGroups,
+                                        onClick = {
+                                            draftGroupTags = draftGroupTags.filterIndexed { index, _ -> index != idx }
+                                        },
+                                    ) {
+                                        Icon(painterResource(R.drawable.ic_close), contentDescription = "移除", modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Button(
+                    enabled = !isSavingGroups && !isRenamingTag,
+                    onClick = {
+                        scope.launch {
+                            isSavingGroups = true
+                            errorMessage = null
+                            statusMessage = null
+                            try {
+                                val updated = repository.updateSharedListGroupTags(listId, draftGroupTags)
+                                draftGroupTags = TodoTagHelper.normalizeGroupTags(updated.groupTags)
+                                statusMessage = "已保存共享分组标签"
+                            } catch (e: Exception) {
+                                errorMessage = e.message ?: "保存分组标签失败"
+                            } finally {
+                                isSavingGroups = false
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(if (isSavingGroups) "保存中…" else "保存分组顺序")
+                }
+
+                if (knownTags.isNotEmpty()) {
+                    HorizontalDivider()
+                    Text(
+                        text = "重命名 / 合并标签（全清单原子更新）",
+                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Box {
+                        OutlinedButton(
+                            onClick = { fromMenuExpanded = true },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (renameFromTag.isEmpty()) "选择原标签" else "原标签：$renameFromTag")
+                        }
+                        DropdownMenu(
+                            expanded = fromMenuExpanded,
+                            onDismissRequest = { fromMenuExpanded = false },
+                        ) {
+                            knownTags.forEach { tag ->
+                                DropdownMenuItem(
+                                    text = { Text(tag) },
+                                    onClick = {
+                                        renameFromTag = tag
+                                        fromMenuExpanded = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = renameToTag,
+                        onValueChange = { renameToTag = it },
+                        label = { Text("新标签名") },
+                        placeholder = { Text("输入目标标签名（已有则合并）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (willMerge) {
+                        Text(
+                            text = "将把「$renameFromTag」合并到已有标签「$normalizedTarget」并自动去重。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    OutlinedButton(
+                        enabled = !isRenamingTag && !isSavingGroups && renameFromTag.isNotEmpty() && normalizedTarget.isNotEmpty() && renameFromTag != normalizedTarget,
+                        onClick = {
+                            scope.launch {
+                                isRenamingTag = true
+                                errorMessage = null
+                                statusMessage = null
+                                try {
+                                    val res = repository.renameSharedListTag(listId, renameFromTag, normalizedTarget)
+                                    renameFromTag = res.toTag
+                                    renameToTag = ""
+                                    statusMessage = "已更新「${res.fromTag}」→「${res.toTag}」（影响 ${res.updatedTaskCount} 项）"
+                                } catch (e: Exception) {
+                                    errorMessage = e.message ?: "重命名标签失败"
+                                } finally {
+                                    isRenamingTag = false
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(if (isRenamingTag) "应用中…" else "应用重命名 / 合并")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !isSavingGroups && !isRenamingTag,
+                onClick = onDismiss,
+            ) {
+                Text("关闭")
+            }
+        },
+    )
 }
 
 @Composable

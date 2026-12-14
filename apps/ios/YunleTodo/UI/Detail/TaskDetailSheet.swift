@@ -9,7 +9,7 @@ private struct ChecklistDraftRow: Identifiable, Equatable {
 struct TaskDetailSheet: View {
     let task: TodoTaskItem
     let lists: [TodoListItem]
-    let availableCategories: [String]
+    let availableTags: [String]
     let onRequestNotificationPermission: () async -> Bool
     let onToggleCompleteImmediate: ((_ taskId: String, _ completed: Bool) -> Bool)?
     var attachmentManager: TodoAttachmentManager? = nil
@@ -31,7 +31,7 @@ struct TaskDetailSheet: View {
         _ myDayDate: OptionalPatch<String?>,
         _ checklistItems: OptionalPatch<[TodoChecklistItem]>,
         _ checklistChanges: [TodoChecklistChange],
-        _ categories: OptionalPatch<[String]>
+        _ tags: OptionalPatch<[String]>
     ) -> String?
     let onDelete: (_ taskId: String) -> Void
 
@@ -47,8 +47,8 @@ struct TaskDetailSheet: View {
     @State private var reminderEnabled: Bool
     @State private var reminderDate: Date
     @State private var selectedRecurrence: TodoRecurrence?
-    @State private var categories: [String]
-    @State private var newCategoryText: String = ""
+    @State private var tags: [String]
+    @State private var newTagText: String = ""
     @State private var noteText: String
     @State private var checklistRows: [ChecklistDraftRow]
     @State private var pendingChecklistChanges: [TodoChecklistChange] = []
@@ -63,7 +63,7 @@ struct TaskDetailSheet: View {
     @State private var dueDateDirty = false
     @State private var reminderDirty = false
     @State private var recurrenceDirty = false
-    @State private var categoriesDirty = false
+    @State private var tagsDirty = false
     @State private var noteDirty = false
 
     @State private var showDatePicker = false
@@ -85,15 +85,15 @@ struct TaskDetailSheet: View {
 
     private var hasUnsavedChanges: Bool {
         titleDirty || completedDirty || importantDirty || myDayDirty || listDirty ||
-            dueDateDirty || reminderDirty || recurrenceDirty || categoriesDirty ||
-            !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            dueDateDirty || reminderDirty || recurrenceDirty || tagsDirty ||
+            !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
             noteDirty || checklistFullArrayDirty || !pendingChecklistChanges.isEmpty
     }
 
     init(
         task: TodoTaskItem,
         lists: [TodoListItem],
-        availableCategories: [String] = [],
+        availableTags: [String] = [],
         onRequestNotificationPermission: @escaping () async -> Bool = { true },
         onToggleCompleteImmediate: ((_ taskId: String, _ completed: Bool) -> Bool)? = nil,
         attachmentManager: TodoAttachmentManager? = nil,
@@ -115,13 +115,13 @@ struct TaskDetailSheet: View {
             _ myDayDate: OptionalPatch<String?>,
             _ checklistItems: OptionalPatch<[TodoChecklistItem]>,
             _ checklistChanges: [TodoChecklistChange],
-            _ categories: OptionalPatch<[String]>
+            _ tags: OptionalPatch<[String]>
         ) -> String?,
         onDelete: @escaping (_ taskId: String) -> Void
     ) {
         self.task = task
         self.lists = lists
-        self.availableCategories = availableCategories
+        self.availableTags = availableTags
         self.onRequestNotificationPermission = onRequestNotificationPermission
         self.onToggleCompleteImmediate = onToggleCompleteImmediate
         self.attachmentManager = attachmentManager
@@ -143,7 +143,7 @@ struct TaskDetailSheet: View {
             ?? Date()
         _reminderDate = State(initialValue: parsedReminder)
         _selectedRecurrence = State(initialValue: task.value.recurrence)
-        _categories = State(initialValue: TodoCategoryHelper.readTaskCategories(task.value.categories))
+        _tags = State(initialValue: TodoTagHelper.readTaskTags(task.value.tags))
         _noteText = State(initialValue: TodoJson.extractPlainTextNote(task.value.body))
         _checklistRows = State(initialValue: Self.buildDraftRows(from: task.value.checklistItems, preserving: []))
     }
@@ -613,18 +613,18 @@ struct TaskDetailSheet: View {
                     }
                 }
 
-                Section("标签（\(categories.count)/\(TodoCategoryHelper.maxCount)）") {
-                    if !categories.isEmpty {
+                Section("标签（\(tags.count)/\(TodoTagHelper.maxCount)）") {
+                    if !tags.isEmpty {
                         FlowLayout(spacing: 8, lineSpacing: 6) {
-                            ForEach(categories, id: \.self) { tag in
+                            ForEach(tags, id: \.self) { tag in
                                 HStack(spacing: 5) {
                                     Circle()
-                                        .fill(TodoColors.categoryAccentColor(for: tag))
+                                        .fill(TodoColors.tagAccentColor(for: tag))
                                         .frame(width: 7, height: 7)
                                     Text("#\(tag)")
                                         .font(.caption.weight(.medium))
                                     Button {
-                                        removeCategoryTag(tag)
+                                        removeTag(tag)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.caption2)
@@ -642,34 +642,34 @@ struct TaskDetailSheet: View {
 
                     HStack(spacing: 8) {
                         TextField(
-                            categories.count >= TodoCategoryHelper.maxCount
-                                ? "已达 \(TodoCategoryHelper.maxCount) 个标签上限"
+                            tags.count >= TodoTagHelper.maxCount
+                                ? "已达 \(TodoTagHelper.maxCount) 个标签上限"
                                 : "添加标签（如 工作 / 红色类别）",
-                            text: $newCategoryText
+                            text: $newTagText
                         )
-                        .disabled(categories.count >= TodoCategoryHelper.maxCount)
+                        .disabled(tags.count >= TodoTagHelper.maxCount)
                         .onSubmit {
-                            addCategoryTag(newCategoryText)
+                            addTag(newTagText)
                         }
 
-                        let canAdd = !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && categories.count < TodoCategoryHelper.maxCount
+                        let canAdd = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && tags.count < TodoTagHelper.maxCount
                         if canAdd {
                             Button("添加") {
-                                addCategoryTag(newCategoryText)
+                                addTag(newTagText)
                             }
                             .buttonStyle(.borderless)
                         }
                     }
 
-                    let existingKeys = Set(categories.map { TodoCategoryHelper.tagKey($0) })
+                    let existingKeys = Set(tags.map { TodoTagHelper.tagKey($0) })
                     let suggestions: [String] = {
                         var seen = existingKeys
                         var list: [String] = []
-                        for tag in availableCategories + TodoCategoryHelper.presets {
-                            let cleaned = TodoCategoryHelper.normalizeSingle(tag, maxCodePoints: TodoCategoryHelper.maxLength)
+                        for tag in availableTags + TodoTagHelper.presets {
+                            let cleaned = TodoTagHelper.normalizeSingle(tag, maxCodePoints: TodoTagHelper.maxLength)
                             guard !cleaned.isEmpty else { continue }
-                            let key = TodoCategoryHelper.canonicalKey(cleaned)
+                            let key = TodoTagHelper.canonicalKey(cleaned)
                             guard !seen.contains(key) else { continue }
                             seen.insert(key)
                             list.append(cleaned)
@@ -677,16 +677,16 @@ struct TaskDetailSheet: View {
                         }
                         return list
                     }()
-                    if !suggestions.isEmpty && categories.count < TodoCategoryHelper.maxCount {
+                    if !suggestions.isEmpty && tags.count < TodoTagHelper.maxCount {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(suggestions, id: \.self) { tag in
                                     Button {
-                                        addCategoryTag(tag, fromSuggestion: true)
+                                        addTag(tag, fromSuggestion: true)
                                     } label: {
                                         HStack(spacing: 5) {
                                             Circle()
-                                                .fill(TodoColors.categoryAccentColor(for: tag))
+                                                .fill(TodoColors.tagAccentColor(for: tag))
                                                 .frame(width: 7, height: 7)
                                             Text("+ \(tag)")
                                                 .font(.caption)
@@ -821,8 +821,8 @@ struct TaskDetailSheet: View {
                 if !recurrenceDirty {
                     selectedRecurrence = latest.value.recurrence
                 }
-                if !categoriesDirty {
-                    categories = TodoCategoryHelper.readTaskCategories(latest.value.categories)
+                if !tagsDirty {
+                    tags = TodoTagHelper.readTaskTags(latest.value.tags)
                 }
                 if !noteDirty { noteText = TodoJson.extractPlainTextNote(latest.value.body) }
                 // Merge pending local checklist edits on top of latest server/local checklist unless full array draft is active
@@ -1010,18 +1010,18 @@ struct TaskDetailSheet: View {
             .unchanged
         }
 
-        let pendingCategoryRaw = newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var effectiveCategories = categories
-        var effectiveCategoriesDirty = categoriesDirty
-        if !pendingCategoryRaw.isEmpty {
-            let mergeResult = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: pendingCategoryRaw)
+        let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveTags = tags
+        var effectiveTagsDirty = tagsDirty
+        if !pendingTagRaw.isEmpty {
+            let mergeResult = TodoTagHelper.mergeNewTag(existing: tags, rawInput: pendingTagRaw)
             if let error = mergeResult.error {
                 saveErrorMessage = error
                 return
             }
-            effectiveCategories = mergeResult.next
-            if effectiveCategories != categories {
-                effectiveCategoriesDirty = true
+            effectiveTags = mergeResult.next
+            if effectiveTags != tags {
+                effectiveTagsDirty = true
             }
         }
 
@@ -1042,12 +1042,12 @@ struct TaskDetailSheet: View {
             myDayPatch,
             fullChecklistPatch,
             deltaChanges,
-            effectiveCategoriesDirty ? .set(effectiveCategories) : .unchanged
+            effectiveTagsDirty ? .set(effectiveTags) : .unchanged
         ) {
-            if !pendingCategoryRaw.isEmpty {
-                categories = effectiveCategories
-                newCategoryText = ""
-                categoriesDirty = effectiveCategoriesDirty
+            if !pendingTagRaw.isEmpty {
+                tags = effectiveTags
+                newTagText = ""
+                tagsDirty = effectiveTagsDirty
             }
             saveErrorMessage = error
             return
@@ -1062,27 +1062,27 @@ struct TaskDetailSheet: View {
         dismiss()
     }
 
-    private func addCategoryTag(_ raw: String, fromSuggestion: Bool = false) {
-        let merged = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: raw)
+    private func addTag(_ raw: String, fromSuggestion: Bool = false) {
+        let merged = TodoTagHelper.mergeNewTag(existing: tags, rawInput: raw)
         if let error = merged.error {
             saveErrorMessage = error
             return
         }
         saveErrorMessage = nil
         if !fromSuggestion {
-            newCategoryText = ""
+            newTagText = ""
         }
-        guard merged.next != categories else { return }
-        categories = merged.next
-        categoriesDirty = true
+        guard merged.next != tags else { return }
+        tags = merged.next
+        tagsDirty = true
     }
 
-    private func removeCategoryTag(_ tag: String) {
-        let key = TodoCategoryHelper.tagKey(tag)
-        let next = categories.filter { TodoCategoryHelper.tagKey($0) != key }
-        guard next != categories else { return }
-        categories = next
-        categoriesDirty = true
+    private func removeTag(_ tag: String) {
+        let key = TodoTagHelper.tagKey(tag)
+        let next = tags.filter { TodoTagHelper.tagKey($0) != key }
+        guard next != tags else { return }
+        tags = next
+        tagsDirty = true
         saveErrorMessage = nil
     }
 

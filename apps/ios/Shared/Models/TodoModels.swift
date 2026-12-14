@@ -297,19 +297,57 @@ nonisolated struct TodoListValue: Equatable, Hashable, Sendable {
     var rawJson: String
 }
 
-nonisolated struct TodoCategoryMergeResult: Equatable, Sendable {
+nonisolated struct TodoTagMergeResult: Equatable, Sendable {
     let next: [String]
     let error: String?
 }
 
-nonisolated struct TodoCategoryCount: Equatable, Hashable, Sendable {
+nonisolated struct TodoTagCount: Equatable, Hashable, Sendable {
     let label: String
     let count: Int
 }
 
-nonisolated enum TodoCategoryHelper {
+nonisolated enum TodoTagFilter: Equatable, Hashable, Sendable {
+    case all
+    case uncategorized
+    case tag(String)
+
+    var selectedTagString: String? {
+        if case let .tag(value) = self { return value }
+        return nil
+    }
+}
+
+nonisolated enum TodoTaskViewMode: String, Codable, CaseIterable, Sendable {
+    case flat
+    case byTag
+}
+
+nonisolated struct TodoQuickAddParseResult: Equatable, Sendable {
+    let title: String
+    let tags: [String]
+}
+
+nonisolated struct TodoTrailingTagQuery: Equatable, Sendable {
+    let query: String
+    let tokenRange: Range<String.Index>
+}
+
+nonisolated struct TodoTagGroupBucket<Item>: Identifiable {
+    let id: String
+    let label: String
+    let tag: String?
+    let isPinned: Bool
+    let isUncategorized: Bool
+    var items: [Item]
+}
+
+nonisolated enum TodoTagHelper {
     static let maxCount = 10
     static let maxLength = 32
+    static let maxGroupTags = 50
+    static let uncategorizedLabel = "未分类"
+    static let viewModeDefaultsKey = "yunle.todo.viewModeByKey.v1"
     static let presets: [String] = [
         "红色类别",
         "橙色类别",
@@ -376,8 +414,8 @@ nonisolated enum TodoCategoryHelper {
         return cleaned
     }
 
-    /// Losslessly read stored/imported categories without truncating legacy lengths.
-    static func readTaskCategories(_ raw: [String]) -> [String] {
+    /// Losslessly read stored/imported tags without truncating legacy lengths.
+    static func readTaskTags(_ raw: [String]) -> [String] {
         var result: [String] = []
         var seen: Set<String> = []
         for item in raw {
@@ -428,28 +466,28 @@ nonisolated enum TodoCategoryHelper {
         normalizeSingle(raw, maxCodePoints: nil).lowercased()
     }
 
-    static func mergeNewCategory(existing: [String], rawInput: String) -> TodoCategoryMergeResult {
+    static func mergeNewTag(existing: [String], rawInput: String) -> TodoTagMergeResult {
         if containsUnsafeCharacters(rawInput) {
-            return TodoCategoryMergeResult(next: existing, error: "标签包含无效字符")
+            return TodoTagMergeResult(next: existing, error: "标签包含无效字符")
         }
         let cleaned = normalizeSingle(rawInput, maxCodePoints: nil)
         guard !cleaned.isEmpty else {
-            return TodoCategoryMergeResult(next: existing, error: nil)
+            return TodoTagMergeResult(next: existing, error: nil)
         }
         if cleaned.unicodeScalars.count > maxLength {
-            return TodoCategoryMergeResult(next: existing, error: "单个标签不能超过 \(maxLength) 个字符")
+            return TodoTagMergeResult(next: existing, error: "单个标签不能超过 \(maxLength) 个字符")
         }
         let key = cleaned.lowercased()
         if existing.contains(where: { tagKey($0) == key }) {
-            return TodoCategoryMergeResult(next: existing, error: nil)
+            return TodoTagMergeResult(next: existing, error: nil)
         }
         if existing.count >= maxCount {
-            return TodoCategoryMergeResult(next: existing, error: "每条待办最多添加 \(maxCount) 个标签")
+            return TodoTagMergeResult(next: existing, error: "每条待办最多添加 \(maxCount) 个标签")
         }
-        return TodoCategoryMergeResult(next: existing + [cleaned], error: nil)
+        return TodoTagMergeResult(next: existing + [cleaned], error: nil)
     }
 
-    static func matchesSearch(categories: [String], query: String) -> Bool {
+    static func matchesSearch(tags: [String], query: String) -> Bool {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
         let nfc = stripUnsafeCharacters(trimmed).precomposedStringWithCanonicalMapping
@@ -461,18 +499,18 @@ nonisolated enum TodoCategoryHelper {
         .trimmingCharacters(in: .whitespacesAndNewlines)
         .lowercased()
         guard !needle.isEmpty else { return false }
-        return readTaskCategories(categories).contains { $0.lowercased().contains(needle) }
+        return readTaskTags(tags).contains { $0.lowercased().contains(needle) }
     }
 
-    static func categoryCountsFromLists(_ categoryLists: [[String]]) -> [TodoCategoryCount] {
-        var counts: [String: TodoCategoryCount] = [:]
-        for list in categoryLists {
-            for tag in readTaskCategories(list) {
+    static func tagCountsFromLists(_ tagLists: [[String]]) -> [TodoTagCount] {
+        var counts: [String: TodoTagCount] = [:]
+        for list in tagLists {
+            for tag in readTaskTags(list) {
                 let key = tag.lowercased()
                 if let existing = counts[key] {
-                    counts[key] = TodoCategoryCount(label: existing.label, count: existing.count + 1)
+                    counts[key] = TodoTagCount(label: existing.label, count: existing.count + 1)
                 } else {
-                    counts[key] = TodoCategoryCount(label: tag, count: 1)
+                    counts[key] = TodoTagCount(label: tag, count: 1)
                 }
             }
         }
@@ -484,8 +522,8 @@ nonisolated enum TodoCategoryHelper {
         }
     }
 
-    static func availableCategories(from tasks: [TodoTaskItem]) -> [String] {
-        categoryCountsFromLists(tasks.map(\.value.categories)).map(\.label)
+    static func availableTags(from tasks: [TodoTaskItem]) -> [String] {
+        tagCountsFromLists(tasks.map(\.value.tags)).map(\.label)
     }
 
     static func colorIndex(for name: String) -> Int {
@@ -499,6 +537,227 @@ nonisolated enum TodoCategoryHelper {
             hash = hash &* 31 &+ UInt32(unit)
         }
         return Int(hash % 6)
+    }
+
+    static func normalizeGroupTags(_ rawTags: [String]) -> [String] {
+        normalize(rawTags, maxItems: maxGroupTags, maxCodePoints: maxLength)
+    }
+
+    static func viewMode(forKey viewKey: String, defaults: UserDefaults = .standard) -> TodoTaskViewMode {
+        guard let map = defaults.dictionary(forKey: viewModeDefaultsKey) as? [String: String],
+              let raw = map[viewKey],
+              let mode = TodoTaskViewMode(rawValue: raw)
+        else {
+            return .flat
+        }
+        return mode
+    }
+
+    static func setViewMode(_ mode: TodoTaskViewMode, forKey viewKey: String, defaults: UserDefaults = .standard) {
+        var map = (defaults.dictionary(forKey: viewModeDefaultsKey) as? [String: String]) ?? [:]
+        map[viewKey] = mode.rawValue
+        defaults.set(map, forKey: viewModeDefaultsKey)
+    }
+
+    private static let quickAddTagTokenRegex = try! NSRegularExpression(pattern: "(?:^|\\s)([#＃][^\\s#＃]+)")
+    private static let trailingTagQueryRegex = try! NSRegularExpression(pattern: "(?:^|\\s)([#＃]([^\\s#＃]*))$")
+
+    static func parseQuickAddTags(
+        _ rawInput: String,
+        presetTags: [String] = []
+    ) -> TodoQuickAddParseResult {
+        let trimmed = rawInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return TodoQuickAddParseResult(title: "", tags: readTaskTags(presetTags))
+        }
+
+        let nsRange = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        let matches = quickAddTagTokenRegex.matches(in: trimmed, range: nsRange)
+        if matches.isEmpty {
+            return TodoQuickAddParseResult(title: trimmed, tags: readTaskTags(presetTags))
+        }
+
+        var extracted: [String] = []
+        var stripped = trimmed
+        for match in matches.reversed() {
+            guard let tokenRange = Range(match.range(at: 1), in: stripped) else { continue }
+            let token = String(stripped[tokenRange])
+            let clean = normalizeSingle(token, maxCodePoints: maxLength)
+            if !clean.isEmpty {
+                extracted.insert(clean, at: 0)
+                stripped.removeSubrange(tokenRange)
+            }
+        }
+
+        let collapsedTitle = stripped
+            .replacingOccurrences(of: "[ \\t]{2,}", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard !collapsedTitle.isEmpty else {
+            return TodoQuickAddParseResult(title: trimmed, tags: readTaskTags(presetTags))
+        }
+
+        let normalizedExtracted = normalize(extracted, maxItems: maxCount, maxCodePoints: maxLength)
+        let merged = mergePresetAndExtractedTags(presetTags: presetTags, extractedTags: normalizedExtracted)
+        return TodoQuickAddParseResult(title: collapsedTitle, tags: merged)
+    }
+
+    private static func mergePresetAndExtractedTags(presetTags: [String], extractedTags: [String]) -> [String] {
+        var result = readTaskTags(presetTags)
+        var seen = Set(result.map { tagKey($0) })
+        for tag in extractedTags {
+            let key = tag.lowercased()
+            if !seen.contains(key) {
+                seen.insert(key)
+                result.append(tag)
+                if result.count >= maxCount {
+                    break
+                }
+            }
+        }
+        return result
+    }
+
+    static func detectTrailingTagQuery(_ rawInput: String) -> TodoTrailingTagQuery? {
+        let nsRange = NSRange(rawInput.startIndex..<rawInput.endIndex, in: rawInput)
+        guard let match = trailingTagQueryRegex.firstMatch(in: rawInput, range: nsRange),
+              let tokenRange = Range(match.range(at: 1), in: rawInput),
+              let queryRange = Range(match.range(at: 2), in: rawInput)
+        else {
+            return nil
+        }
+        let query = normalizeSingle(String(rawInput[queryRange]), maxCodePoints: nil)
+        return TodoTrailingTagQuery(query: query, tokenRange: tokenRange)
+    }
+
+    static func autocompleteCandidates(
+        query: String,
+        groupTags: [String] = [],
+        existingTags: [String] = [],
+        excludeTags: [String] = [],
+        limit: Int = 8
+    ) -> [String] {
+        let needle = normalizeSingle(query, maxCodePoints: nil).lowercased()
+        let excluded = Set(excludeTags.map { tagKey($0) }.filter { !$0.isEmpty })
+        var seen: Set<String> = []
+        var result: [String] = []
+        for raw in groupTags + existingTags + presets {
+            let clean = normalizeSingle(raw, maxCodePoints: nil)
+            guard !clean.isEmpty else { continue }
+            let key = clean.lowercased()
+            guard !seen.contains(key), !excluded.contains(key) else { continue }
+            if !needle.isEmpty && !key.contains(needle) { continue }
+            seen.insert(key)
+            result.append(clean)
+            if result.count >= limit { break }
+        }
+        return result
+    }
+
+    static func applyTagAutocomplete(_ rawInput: String, selectedTag: String) -> String {
+        let cleanTag = normalizeSingle(selectedTag, maxCodePoints: maxLength)
+        guard !cleanTag.isEmpty else { return rawInput }
+        guard let trailing = detectTrailingTagQuery(rawInput) else {
+            let prefix = rawInput.replacingOccurrences(of: "\\s+$", with: "", options: .regularExpression)
+            return prefix.isEmpty ? "#\(cleanTag) " : "\(prefix) #\(cleanTag) "
+        }
+        var next = rawInput
+        next.replaceSubrange(trailing.tokenRange, with: "#\(cleanTag) ")
+        return next
+    }
+
+    static func groupTasksByTag<Item>(
+        _ items: [Item],
+        tagsForItem: (Item) -> [String],
+        groupTags: [String] = [],
+        tagFilter: TodoTagFilter = .all,
+        searchQuery: String = ""
+    ) -> [TodoTagGroupBucket<Item>] {
+        let pinned = normalizeGroupTags(groupTags)
+        var pinnedKeys: [String] = []
+        var bucketOrder: [String] = []
+        var bucketMap: [String: TodoTagGroupBucket<Item>] = [:]
+
+        for tag in pinned {
+            let key = tagKey(tag)
+            guard !key.isEmpty, bucketMap[key] == nil else { continue }
+            pinnedKeys.append(key)
+            bucketOrder.append(key)
+            bucketMap[key] = TodoTagGroupBucket(
+                id: "tag:\(key)",
+                label: tag,
+                tag: tag,
+                isPinned: true,
+                isUncategorized: false,
+                items: []
+            )
+        }
+
+        var uncategorized: [Item] = []
+
+        for item in items {
+            let cleanTags = readTaskTags(tagsForItem(item))
+            guard !cleanTags.isEmpty else {
+                uncategorized.append(item)
+                continue
+            }
+
+            if let matchedPinned = pinnedKeys.first(where: { pKey in
+                cleanTags.contains { tagKey($0) == pKey }
+            }) {
+                bucketMap[matchedPinned]?.items.append(item)
+                continue
+            }
+
+            let firstTag = cleanTags[0]
+            let firstKey = tagKey(firstTag)
+            if bucketMap[firstKey] == nil {
+                bucketOrder.append(firstKey)
+                bucketMap[firstKey] = TodoTagGroupBucket(
+                    id: "tag:\(firstKey)",
+                    label: firstTag,
+                    tag: firstTag,
+                    isPinned: false,
+                    isUncategorized: false,
+                    items: []
+                )
+            }
+            bucketMap[firstKey]?.items.append(item)
+        }
+
+        let hasSearch = !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        var result: [TodoTagGroupBucket<Item>] = []
+        if tagFilter == .all && !hasSearch {
+            for key in bucketOrder {
+                guard let bucket = bucketMap[key] else { continue }
+                if bucket.isPinned || !bucket.items.isEmpty {
+                    result.append(bucket)
+                }
+            }
+        } else {
+            let filterKey = tagFilter.selectedTagString.map { tagKey($0) }
+            for key in bucketOrder {
+                guard let bucket = bucketMap[key] else { continue }
+                if !bucket.items.isEmpty {
+                    result.append(bucket)
+                } else if !hasSearch, let filterKey, bucket.isPinned, bucket.tag.map({ tagKey($0) }) == filterKey {
+                    result.append(bucket)
+                }
+            }
+        }
+
+        if !uncategorized.isEmpty {
+            result.append(TodoTagGroupBucket(
+                id: "uncategorized",
+                label: uncategorizedLabel,
+                tag: nil,
+                isPinned: false,
+                isUncategorized: true,
+                items: uncategorized
+            ))
+        }
+
+        return result
     }
 }
 
@@ -514,7 +773,7 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
     var isReminderOn: Bool = false
     var recurrence: TodoRecurrence?
     var myDayDate: String?
-    var categories: [String] = []
+    var tags: [String] = []
     var checklistItems: [TodoChecklistItem] = []
     var linkedResources: [TodoLinkedResource] = []
     var attachments: [TodoCloudAttachment] = []

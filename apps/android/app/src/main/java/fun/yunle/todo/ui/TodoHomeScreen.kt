@@ -138,7 +138,8 @@ import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.sync.TodoAttachmentManager
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
@@ -216,6 +217,7 @@ fun TodoHomeScreen(
     val entitlements by repository.entitlements.collectAsState()
     val isLoadingEntitlements by repository.isLoadingEntitlements.collectAsState()
     val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -246,7 +248,15 @@ fun TodoHomeScreen(
     val sortMode = remember(sortModeKey) { TodoSortMode.fromKey(sortModeKey) }
 
     var showCompleted by rememberSaveable { mutableStateOf(false) }
-    var selectedCategory by rememberSaveable { mutableStateOf<String?>(null) }
+    var tagFilter by remember { mutableStateOf<TodoTagHelper.TagFilter>(TodoTagHelper.TagFilter.All) }
+    val selectedTag = tagFilter.selectedTagString
+    val viewModePrefs = remember(context) {
+        context.getSharedPreferences("yunle_todo_view_modes", Context.MODE_PRIVATE)
+    }
+    val viewModeStorageKey = "personal:$filterKey"
+    var viewMode by remember(viewModeStorageKey) {
+        mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString(viewModeStorageKey, null)))
+    }
     var editingTaskId by rememberSaveable { mutableStateOf<String?>(null) }
     var showCreateListDialog by rememberSaveable { mutableStateOf(false) }
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -351,15 +361,15 @@ fun TodoHomeScreen(
     }
 
     LaunchedEffect(filterKey, snapshot.activeUid) {
-        selectedCategory = null
+        tagFilter = TodoTagHelper.TagFilter.All
     }
 
     val todayKey = TodoDateUtils.todayKey(today)
     val todaySubtitle = remember(today) { TodoDateUtils.formatHeaderDate(today) }
     val trimmedQuery = searchQuery.trim()
     val isSearching = trimmedQuery.isNotEmpty()
-    val availableCategories = remember(snapshot.tasks) {
-        TodoCategoryHelper.availableCategories(snapshot.tasks)
+    val availableTags = remember(snapshot.tasks) {
+        TodoTagHelper.availableTags(snapshot.tasks)
     }
 
     val activeCustomList = remember(activeFilter, snapshot.lists) {
@@ -388,18 +398,30 @@ fun TodoHomeScreen(
         }
     }
 
-    val currentViewCategories = remember(baseFilteredTasks) {
-        TodoCategoryHelper.categoryCountsFromLists(baseFilteredTasks.map { it.value.categories })
+    val currentViewTags = remember(baseFilteredTasks) {
+        TodoTagHelper.tagCountsFromLists(baseFilteredTasks.map { it.value.tags })
     }
 
-    val filteredTasks = remember(baseFilteredTasks, selectedCategory) {
-        val categoryKey = selectedCategory?.let { TodoCategoryHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
-        if (categoryKey == null) {
-            baseFilteredTasks
-        } else {
-            baseFilteredTasks.filter { task ->
-                TodoCategoryHelper.readTaskCategories(task.value.categories).any {
-                    TodoCategoryHelper.tagKey(it) == categoryKey
+    val uncategorizedCount = remember(baseFilteredTasks) {
+        baseFilteredTasks.count { !it.value.isCompleted && TodoTagHelper.readTaskTags(it.value.tags).isEmpty() }
+    }
+
+    val filteredTasks = remember(baseFilteredTasks, tagFilter) {
+        when (val currentTagFilter = tagFilter) {
+            TodoTagHelper.TagFilter.All -> baseFilteredTasks
+            TodoTagHelper.TagFilter.Uncategorized -> baseFilteredTasks.filter {
+                TodoTagHelper.readTaskTags(it.value.tags).isEmpty()
+            }
+            is TodoTagHelper.TagFilter.Tag -> {
+                val tagKey = TodoTagHelper.tagKey(currentTagFilter.tag).takeIf { it.isNotEmpty() }
+                if (tagKey == null) {
+                    baseFilteredTasks
+                } else {
+                    baseFilteredTasks.filter { task ->
+                        TodoTagHelper.readTaskTags(task.value.tags).any {
+                            TodoTagHelper.tagKey(it) == tagKey
+                        }
+                    }
                 }
             }
         }
@@ -433,16 +455,8 @@ fun TodoHomeScreen(
         }
     }
 
-    val existingGroups = remember(snapshot.lists) {
-        snapshot.lists
-            .mapNotNull { item ->
-                val gid = item.value.groupId
-                val gname = item.value.groupName
-                if (gid != null && gname != null) gid to TodoListGroupRef(gid, gname) else null
-            }
-            .toMap()
-            .values
-            .sortedBy { it.name.lowercase() }
+    val existingGroups = remember(snapshot.lists, snapshot.groupPreferences) {
+        ListGroupPreferences.buildBuckets(snapshot.lists, snapshot.groupPreferences).map { it.group }
     }
 
     val headerTitle = when {
@@ -557,6 +571,16 @@ fun TodoHomeScreen(
                         onUngroup = { groupId ->
                             repository.ungroupLists(groupId)
                         },
+                        groupPreferences = snapshot.groupPreferences,
+                        onToggleGroupCollapsed = { groupId ->
+                            repository.toggleListGroupCollapsed(groupId)
+                        },
+                        onMoveGroup = { groupId, delta ->
+                            repository.moveListGroup(groupId, delta)
+                        },
+                        onReorderGroups = { orderedIds ->
+                            repository.reorderListGroups(orderedIds)
+                        },
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
@@ -604,9 +628,16 @@ fun TodoHomeScreen(
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
                         sortMode = sortMode,
-                        availableCategories = currentViewCategories,
-                        selectedCategory = selectedCategory,
-                        onSelectCategory = { selectedCategory = it },
+                        availableTags = currentViewTags,
+                        allWorkspaceTags = availableTags,
+                        uncategorizedCount = uncategorizedCount,
+                        tagFilter = tagFilter,
+                        onChangeTagFilter = { tagFilter = it },
+                        viewMode = viewMode,
+                        onChangeViewMode = { next ->
+                            viewMode = next
+                            viewModePrefs.edit().putString(viewModeStorageKey, next.wireValue).apply()
+                        },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -632,22 +663,26 @@ fun TodoHomeScreen(
                         onToggleShowCompleted = { showCompleted = !showCompleted },
                         onToggleComplete = ::handleToggleComplete,
                         onToggleImportant = ::handleToggleImportant,
+                        onDeleteTask = { task ->
+                            repository.deleteTask(task.id)
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        },
                         onClickTask = { taskId -> editingTaskId = taskId },
                         onReorderTasks = { fromIndex, toIndex ->
-                            if (selectedCategory == null && !isSearching) {
+                            if (tagFilter == TodoTagHelper.TagFilter.All && viewMode == TodoTagHelper.TaskViewMode.FLAT && !isSearching) {
                                 repository.reorderTasks(activeTasks, fromIndex, toIndex)
                             }
                         },
-                        onCreateTask = { title, inMyDay, dueToday, important ->
+                        onCreateTask = { title, inMyDay, dueToday, important, tags ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
-                            val activeTag = selectedCategory?.let { TodoCategoryHelper.readTaskCategories(listOf(it)) }.orEmpty()
+                            val activeTag = if (tags.isNotEmpty()) tags else selectedTag?.let { TodoTagHelper.readTaskTags(listOf(it)) }.orEmpty()
                             repository.createTask(
                                 title = title,
                                 listId = listId,
                                 important = important,
                                 dueDateKey = if (dueToday) todayKey else null,
                                 myDayDate = if (inMyDay) todayKey else null,
-                                categories = activeTag,
+                                tags = activeTag,
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
@@ -694,6 +729,16 @@ fun TodoHomeScreen(
                         onUngroup = { groupId ->
                             repository.ungroupLists(groupId)
                         },
+                        groupPreferences = snapshot.groupPreferences,
+                        onToggleGroupCollapsed = { groupId ->
+                            repository.toggleListGroupCollapsed(groupId)
+                        },
+                        onMoveGroup = { groupId, delta ->
+                            repository.moveListGroup(groupId, delta)
+                        },
+                        onReorderGroups = { orderedIds ->
+                            repository.reorderListGroups(orderedIds)
+                        },
                         onOpenSyncSheet = { showSyncSheet = true },
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
@@ -734,9 +779,16 @@ fun TodoHomeScreen(
                         isSearchOpen = isSearchOpen,
                         searchQuery = searchQuery,
                         sortMode = sortMode,
-                        availableCategories = currentViewCategories,
-                        selectedCategory = selectedCategory,
-                        onSelectCategory = { selectedCategory = it },
+                        availableTags = currentViewTags,
+                        allWorkspaceTags = availableTags,
+                        uncategorizedCount = uncategorizedCount,
+                        tagFilter = tagFilter,
+                        onChangeTagFilter = { tagFilter = it },
+                        viewMode = viewMode,
+                        onChangeViewMode = { next ->
+                            viewMode = next
+                            viewModePrefs.edit().putString(viewModeStorageKey, next.wireValue).apply()
+                        },
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
@@ -762,22 +814,26 @@ fun TodoHomeScreen(
                         onToggleShowCompleted = { showCompleted = !showCompleted },
                         onToggleComplete = ::handleToggleComplete,
                         onToggleImportant = ::handleToggleImportant,
+                        onDeleteTask = { task ->
+                            repository.deleteTask(task.id)
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        },
                         onClickTask = { taskId -> editingTaskId = taskId },
                         onReorderTasks = { fromIndex, toIndex ->
-                            if (selectedCategory == null && !isSearching) {
+                            if (tagFilter == TodoTagHelper.TagFilter.All && viewMode == TodoTagHelper.TaskViewMode.FLAT && !isSearching) {
                                 repository.reorderTasks(activeTasks, fromIndex, toIndex)
                             }
                         },
-                        onCreateTask = { title, inMyDay, dueToday, important ->
+                        onCreateTask = { title, inMyDay, dueToday, important, tags ->
                             val listId = (activeFilter as? TodoFilter.CustomList)?.listId
-                            val activeTag = selectedCategory?.let { TodoCategoryHelper.readTaskCategories(listOf(it)) }.orEmpty()
+                            val activeTag = if (tags.isNotEmpty()) tags else selectedTag?.let { TodoTagHelper.readTaskTags(listOf(it)) }.orEmpty()
                             repository.createTask(
                                 title = title,
                                 listId = listId,
                                 important = important,
                                 dueDateKey = if (dueToday) todayKey else null,
                                 myDayDate = if (inMyDay) todayKey else null,
-                                categories = activeTag,
+                                tags = activeTag,
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
@@ -797,9 +853,9 @@ fun TodoHomeScreen(
             TaskDetailSheet(
                 task = editingTask,
                 lists = snapshot.lists,
-                availableCategories = availableCategories,
+                availableTags = availableTags,
                 onDismiss = { editingTaskId = null },
-                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, categories, noteText, checklistItems ->
+                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems ->
                     val saved = repository.updateTask(
                         taskId = editingTask.id,
                         title = title,
@@ -811,7 +867,7 @@ fun TodoHomeScreen(
                         isReminderOn = isReminderOn,
                         recurrence = recurrence,
                         myDayDate = myDayDate,
-                        categories = categories,
+                        tags = tags,
                         noteText = noteText,
                         checklistItems = checklistItems,
                     )
@@ -1170,9 +1226,13 @@ private fun TaskListPane(
     isSearchOpen: Boolean,
     searchQuery: String,
     sortMode: TodoSortMode,
-    availableCategories: List<Pair<String, Int>> = emptyList(),
-    selectedCategory: String? = null,
-    onSelectCategory: (String?) -> Unit = {},
+    availableTags: List<Pair<String, Int>> = emptyList(),
+    allWorkspaceTags: List<String> = emptyList(),
+    uncategorizedCount: Int = 0,
+    tagFilter: TodoTagHelper.TagFilter = TodoTagHelper.TagFilter.All,
+    onChangeTagFilter: (TodoTagHelper.TagFilter) -> Unit = {},
+    viewMode: TodoTagHelper.TaskViewMode = TodoTagHelper.TaskViewMode.FLAT,
+    onChangeViewMode: (TodoTagHelper.TaskViewMode) -> Unit = {},
     showCompleted: Boolean,
     reauthRequired: Boolean,
     today: LocalDate,
@@ -1191,11 +1251,16 @@ private fun TaskListPane(
     onToggleShowCompleted: () -> Unit,
     onToggleComplete: (TodoTaskItem) -> Unit,
     onToggleImportant: (TodoTaskItem) -> Unit,
+    onDeleteTask: (TodoTaskItem) -> Unit,
     onClickTask: (String) -> Unit,
     onReorderTasks: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
-    onCreateTask: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean) -> Unit,
+    onCreateTask: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean, tags: List<String>) -> Unit,
 ) {
+    val selectedTag = tagFilter.selectedTagString
     var showSortMenu by remember { mutableStateOf(false) }
+    var pendingDeleteTask by remember(activeFilter) { mutableStateOf<TodoTaskItem?>(null) }
+    var activeGroupQuickAddId by remember(activeFilter) { mutableStateOf<String?>(null) }
+    var groupQuickAddTitle by remember(activeFilter) { mutableStateOf("") }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -1204,7 +1269,8 @@ private fun TaskListPane(
         bottomBar = {
             DockedQuickAddBar(
                 activeFilter = activeFilter,
-                selectedCategory = selectedCategory,
+                selectedTag = selectedTag,
+                availableTags = allWorkspaceTags,
                 onSubmit = onCreateTask,
             )
         },
@@ -1283,6 +1349,19 @@ private fun TaskListPane(
                     if (activeFilter is TodoFilter.Today && !isSearching) {
                         TextButton(onClick = onOpenMyDaySuggestions) {
                             Text("建议")
+                        }
+                    }
+                    if (activeFilter !is TodoFilter.Planned) {
+                        TextButton(onClick = {
+                            onChangeViewMode(
+                                if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) {
+                                    TodoTagHelper.TaskViewMode.FLAT
+                                } else {
+                                    TodoTagHelper.TaskViewMode.BY_TAG
+                                },
+                            )
+                        }) {
+                            Text(if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) "平铺" else "分组")
                         }
                     }
                     if (reauthRequired) {
@@ -1404,17 +1483,17 @@ private fun TaskListPane(
                 )
             }
 
-            val selectedCategoryKey = selectedCategory?.let { TodoCategoryHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
-            if (availableCategories.isNotEmpty() || selectedCategoryKey != null) {
-                val chipsToRender = remember(availableCategories, selectedCategory, selectedCategoryKey) {
+            val selectedTagKey = selectedTag?.let { TodoTagHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
+            if (availableTags.isNotEmpty() || tagFilter != TodoTagHelper.TagFilter.All) {
+                val chipsToRender = remember(availableTags, selectedTag, selectedTagKey) {
                     if (
-                        selectedCategory != null &&
-                        selectedCategoryKey != null &&
-                        availableCategories.none { TodoCategoryHelper.tagKey(it.first) == selectedCategoryKey }
+                        selectedTag != null &&
+                        selectedTagKey != null &&
+                        availableTags.none { TodoTagHelper.tagKey(it.first) == selectedTagKey }
                     ) {
-                        listOf(selectedCategory to 0) + availableCategories
+                        listOf(selectedTag to 0) + availableTags
                     } else {
-                        availableCategories
+                        availableTags
                     }
                 }
                 Row(
@@ -1427,16 +1506,33 @@ private fun TaskListPane(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     FilterChip(
-                        selected = selectedCategoryKey == null,
-                        onClick = { onSelectCategory(null) },
+                        selected = tagFilter == TodoTagHelper.TagFilter.All,
+                        onClick = { onChangeTagFilter(TodoTagHelper.TagFilter.All) },
                         label = { Text("全部") },
                     )
+                    if (uncategorizedCount > 0 || tagFilter == TodoTagHelper.TagFilter.Uncategorized) {
+                        FilterChip(
+                            selected = tagFilter == TodoTagHelper.TagFilter.Uncategorized,
+                            onClick = {
+                                onChangeTagFilter(
+                                    if (tagFilter == TodoTagHelper.TagFilter.Uncategorized) {
+                                        TodoTagHelper.TagFilter.All
+                                    } else {
+                                        TodoTagHelper.TagFilter.Uncategorized
+                                    },
+                                )
+                            },
+                            label = { Text("未分类 $uncategorizedCount") },
+                        )
+                    }
                     chipsToRender.forEach { (tag, count) ->
-                        val isSelected = selectedCategoryKey != null && TodoCategoryHelper.tagKey(tag) == selectedCategoryKey
-                        val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                        val isSelected = selectedTagKey != null && TodoTagHelper.tagKey(tag) == selectedTagKey
+                        val dotColor = Color(TodoTagHelper.accentColorHex(tag))
                         FilterChip(
                             selected = isSelected,
-                            onClick = { onSelectCategory(if (isSelected) null else tag) },
+                            onClick = {
+                                onChangeTagFilter(if (isSelected) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
+                            },
                             leadingIcon = {
                                 Box(
                                     modifier = Modifier
@@ -1464,7 +1560,8 @@ private fun TaskListPane(
                     ) {
                         Text(
                             text = when {
-                                selectedCategory != null -> "标签「#$selectedCategory」下暂无待办"
+                                tagFilter == TodoTagHelper.TagFilter.Uncategorized -> "「未分类」下暂无待办"
+                                selectedTag != null -> "标签「#$selectedTag」下暂无待办"
                                 isSearching -> "没有匹配的待办"
                                 activeFilter is TodoFilter.Today -> "我的一天还没有安排"
                                 activeFilter is TodoFilter.Important -> "暂无标星的重要待办"
@@ -1477,21 +1574,33 @@ private fun TaskListPane(
                         )
                         Text(
                             text = when {
-                                selectedCategory != null -> "点击下方清除筛选，或添加带该标签的待办"
+                                tagFilter != TodoTagHelper.TagFilter.All -> "点击下方清除筛选，或添加带该标签的待办"
                                 isSearching -> "换个关键词试试，或清空搜索查看当前清单"
                                 else -> "在下方输入框直接记一条，回车即存"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
                         )
-                        if (selectedCategory != null) {
-                            TextButton(onClick = { onSelectCategory(null) }) {
+                        if (tagFilter != TodoTagHelper.TagFilter.All) {
+                            TextButton(onClick = { onChangeTagFilter(TodoTagHelper.TagFilter.All) }) {
                                 Text("清除标签筛选")
                             }
                         }
                     }
                 }
             } else {
+                val groupedTagBuckets = remember(activeFilter, viewMode, activeTasks, tagFilter, searchQuery) {
+                    if (activeFilter !is TodoFilter.Planned && viewMode == TodoTagHelper.TaskViewMode.BY_TAG) {
+                        TodoTagHelper.groupTasksByTag(
+                            items = activeTasks,
+                            tagsForItem = { it.value.tags },
+                            tagFilter = tagFilter,
+                            searchQuery = searchQuery,
+                        )
+                    } else {
+                        emptyList()
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
@@ -1524,80 +1633,164 @@ private fun TaskListPane(
                                 }
                             }
                             items(sectionTasks, key = { it.id }) { task ->
-                                TaskRowCard(
-                                    task = task,
-                                    listTitle = listTitleForTask(task),
-                                    today = today,
-                                    deferredError = deferredTaskErrors[task.id],
-                                    onToggleComplete = { onToggleComplete(task) },
-                                    onToggleImportant = { onToggleImportant(task) },
-                                    onClickCategory = { tag ->
-                                        val same = selectedCategory != null &&
-                                            TodoCategoryHelper.tagKey(selectedCategory) == TodoCategoryHelper.tagKey(tag)
-                                        onSelectCategory(if (same) null else tag)
-                                    },
-                                    onClick = { onClickTask(task.id) },
-                                )
+                                SwipeToDeleteContainer(
+                                    enabled = true,
+                                    onRequestDelete = { pendingDeleteTask = task },
+                                    modifier = Modifier.animateItem(),
+                                ) {
+                                    TaskRowCard(
+                                        task = task,
+                                        listTitle = listTitleForTask(task),
+                                        today = today,
+                                        deferredError = deferredTaskErrors[task.id],
+                                        onToggleComplete = { onToggleComplete(task) },
+                                        onToggleImportant = { onToggleImportant(task) },
+                                        onClickTag = { tag ->
+                                            val same = selectedTag != null &&
+                                                TodoTagHelper.tagKey(selectedTag) == TodoTagHelper.tagKey(tag)
+                                            onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
+                                        },
+                                        onClick = { onClickTask(task.id) },
+                                    )
+                                }
+                            }
+                        }
+                    } else if (activeFilter !is TodoFilter.Planned && viewMode == TodoTagHelper.TaskViewMode.BY_TAG) {
+                        groupedTagBuckets.forEach { bucket ->
+                            item(key = "group_header_${bucket.id}") {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        bucket.tag?.let { groupTag ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(TodoTagHelper.accentColorHex(groupTag))),
+                                            )
+                                        }
+                                        Text(
+                                            text = bucket.label,
+                                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        )
+                                        Text(
+                                            text = "${bucket.items.size}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        TextButton(onClick = {
+                                            if (activeGroupQuickAddId == bucket.id) {
+                                                activeGroupQuickAddId = null
+                                                groupQuickAddTitle = ""
+                                            } else {
+                                                activeGroupQuickAddId = bucket.id
+                                                groupQuickAddTitle = ""
+                                            }
+                                        }) {
+                                            Text("+ 在此分组新建", style = MaterialTheme.typography.labelMedium)
+                                        }
+                                    }
+
+                                    if (activeGroupQuickAddId == bucket.id) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            OutlinedTextField(
+                                                value = groupQuickAddTitle,
+                                                onValueChange = { groupQuickAddTitle = it },
+                                                placeholder = { Text(bucket.tag?.let { "添加到 #$it…" } ?: "添加未分类待办…") },
+                                                singleLine = true,
+                                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                                keyboardActions = KeyboardActions(onDone = {
+                                                    val parsed = TodoTagHelper.parseQuickAddTags(
+                                                        groupQuickAddTitle,
+                                                        presetTags = bucket.tag?.let { listOf(it) }.orEmpty(),
+                                                    )
+                                                    if (parsed.title.isNotEmpty()) {
+                                                        onCreateTask(
+                                                            parsed.title,
+                                                            activeFilter is TodoFilter.Today,
+                                                            activeFilter is TodoFilter.Today || activeFilter is TodoFilter.Planned,
+                                                            activeFilter is TodoFilter.Important,
+                                                            parsed.tags,
+                                                        )
+                                                        groupQuickAddTitle = ""
+                                                    }
+                                                }),
+                                                modifier = Modifier.weight(1f),
+                                            )
+                                            Button(
+                                                enabled = groupQuickAddTitle.trim().isNotEmpty(),
+                                                onClick = {
+                                                    val parsed = TodoTagHelper.parseQuickAddTags(
+                                                        groupQuickAddTitle,
+                                                        presetTags = bucket.tag?.let { listOf(it) }.orEmpty(),
+                                                    )
+                                                    if (parsed.title.isNotEmpty()) {
+                                                        onCreateTask(
+                                                            parsed.title,
+                                                            activeFilter is TodoFilter.Today,
+                                                            activeFilter is TodoFilter.Today || activeFilter is TodoFilter.Planned,
+                                                            activeFilter is TodoFilter.Important,
+                                                            parsed.tags,
+                                                        )
+                                                        groupQuickAddTitle = ""
+                                                    }
+                                                },
+                                            ) {
+                                                Text("添加")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            items(bucket.items, key = { it.id }) { task ->
+                                SwipeToDeleteContainer(
+                                    enabled = true,
+                                    onRequestDelete = { pendingDeleteTask = task },
+                                    modifier = Modifier.animateItem(),
+                                ) {
+                                    TaskRowCard(
+                                        task = task,
+                                        listTitle = if (activeFilter is TodoFilter.CustomList && !isSearching) {
+                                            null
+                                        } else {
+                                            listTitleForTask(task)
+                                        },
+                                        today = today,
+                                        deferredError = deferredTaskErrors[task.id],
+                                        onToggleComplete = { onToggleComplete(task) },
+                                        onToggleImportant = { onToggleImportant(task) },
+                                        onClickTag = { tag ->
+                                            val same = selectedTag != null &&
+                                                TodoTagHelper.tagKey(selectedTag) == TodoTagHelper.tagKey(tag)
+                                            onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
+                                        },
+                                        onClick = { onClickTask(task.id) },
+                                    )
+                                }
                             }
                         }
                     } else {
                         val showReorderControls = sortMode == TodoSortMode.MANUAL &&
                             activeFilter !is TodoFilter.Planned &&
                             !isSearching &&
-                            selectedCategory == null &&
+                            tagFilter == TodoTagHelper.TagFilter.All &&
                             activeTasks.size > 1
                         itemsIndexed(activeTasks, key = { _, task -> task.id }) { index, task ->
-                            TaskRowCard(
-                                task = task,
-                                listTitle = if (activeFilter is TodoFilter.CustomList && !isSearching) {
-                                    null
-                                } else {
-                                    listTitleForTask(task)
-                                },
-                                today = today,
-                                deferredError = deferredTaskErrors[task.id],
-                                onToggleComplete = { onToggleComplete(task) },
-                                onToggleImportant = { onToggleImportant(task) },
-                                onClickCategory = { tag ->
-                                    val same = selectedCategory != null &&
-                                        TodoCategoryHelper.tagKey(selectedCategory) == TodoCategoryHelper.tagKey(tag)
-                                    onSelectCategory(if (same) null else tag)
-                                },
-                                onClick = { onClickTask(task.id) },
-                                showReorderControls = showReorderControls,
-                                canMoveUp = index > 0,
-                                canMoveDown = index < activeTasks.lastIndex,
-                                onMoveUp = { onReorderTasks(index, index - 1) },
-                                onMoveDown = { onReorderTasks(index, index + 1) },
-                            )
-                        }
-                    }
-
-                    if (completedTasks.isNotEmpty()) {
-                        item(key = "completed_header") {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .clickable(onClick = onToggleShowCompleted)
-                                    .padding(horizontal = 4.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
+                            SwipeToDeleteContainer(
+                                enabled = !showReorderControls,
+                                onRequestDelete = { pendingDeleteTask = task },
+                                modifier = Modifier.animateItem(),
                             ) {
-                                Text(
-                                    text = "已完成 (${completedTasks.size})",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(
-                                    text = if (showCompleted) "收起" else "展开",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                        if (showCompleted) {
-                            items(completedTasks, key = { it.id }) { task ->
                                 TaskRowCard(
                                     task = task,
                                     listTitle = if (activeFilter is TodoFilter.CustomList && !isSearching) {
@@ -1609,13 +1802,56 @@ private fun TaskListPane(
                                     deferredError = deferredTaskErrors[task.id],
                                     onToggleComplete = { onToggleComplete(task) },
                                     onToggleImportant = { onToggleImportant(task) },
-                                    onClickCategory = { tag ->
-                                        val same = selectedCategory != null &&
-                                            TodoCategoryHelper.tagKey(selectedCategory) == TodoCategoryHelper.tagKey(tag)
-                                        onSelectCategory(if (same) null else tag)
+                                    onClickTag = { tag ->
+                                        val same = selectedTag != null &&
+                                            TodoTagHelper.tagKey(selectedTag) == TodoTagHelper.tagKey(tag)
+                                        onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
                                     },
                                     onClick = { onClickTask(task.id) },
+                                    showReorderControls = showReorderControls,
+                                    canMoveUp = index > 0,
+                                    canMoveDown = index < activeTasks.lastIndex,
+                                    onMoveUp = { onReorderTasks(index, index - 1) },
+                                    onMoveDown = { onReorderTasks(index, index + 1) },
                                 )
+                            }
+                        }
+                    }
+
+                    if (completedTasks.isNotEmpty()) {
+                        item(key = "completed_header") {
+                            CompletedSectionToggleHeader(
+                                count = completedTasks.size,
+                                expanded = showCompleted,
+                                onToggle = onToggleShowCompleted,
+                            )
+                        }
+                        if (showCompleted) {
+                            items(completedTasks, key = { it.id }) { task ->
+                                SwipeToDeleteContainer(
+                                    enabled = true,
+                                    onRequestDelete = { pendingDeleteTask = task },
+                                    modifier = Modifier.animateItem(),
+                                ) {
+                                    TaskRowCard(
+                                        task = task,
+                                        listTitle = if (activeFilter is TodoFilter.CustomList && !isSearching) {
+                                            null
+                                        } else {
+                                            listTitleForTask(task)
+                                        },
+                                        today = today,
+                                        deferredError = deferredTaskErrors[task.id],
+                                        onToggleComplete = { onToggleComplete(task) },
+                                        onToggleImportant = { onToggleImportant(task) },
+                                        onClickTag = { tag ->
+                                            val same = selectedTag != null &&
+                                                TodoTagHelper.tagKey(selectedTag) == TodoTagHelper.tagKey(tag)
+                                            onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
+                                        },
+                                        onClick = { onClickTask(task.id) },
+                                    )
+                                }
                             }
                         }
                     }
@@ -1627,6 +1863,29 @@ private fun TaskListPane(
             }
         }
     }
+
+    pendingDeleteTask?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteTask = null },
+            title = { Text("删除这条待办？") },
+            text = { Text("「${target.value.title}」将被标记为已删除并同步到其他设备。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onDeleteTask(target)
+                        pendingDeleteTask = null
+                    },
+                ) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteTask = null }) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 }
 
 internal fun matchesSearch(task: TodoTaskItem, listTitle: String?, query: String): Boolean {
@@ -1634,7 +1893,7 @@ internal fun matchesSearch(task: TodoTaskItem, listTitle: String?, query: String
     if (!listTitle.isNullOrBlank() && listTitle.contains(query, ignoreCase = true)) return true
     val note = TodoJson.extractPlainTextNote(task.value.body)
     if (note.isNotEmpty() && note.contains(query, ignoreCase = true)) return true
-    if (TodoCategoryHelper.matchesSearch(task.value.categories, query)) return true
+    if (TodoTagHelper.matchesSearch(task.value.tags, query)) return true
     return task.value.checklistItems.any { it.displayName.contains(query, ignoreCase = true) }
 }
 
@@ -1677,7 +1936,7 @@ internal fun TaskRowCard(
     onToggleComplete: () -> Unit,
     onToggleImportant: () -> Unit,
     onClick: () -> Unit,
-    onClickCategory: ((String) -> Unit)? = null,
+    onClickTag: ((String) -> Unit)? = null,
     showReorderControls: Boolean = false,
     canMoveUp: Boolean = false,
     canMoveDown: Boolean = false,
@@ -1696,7 +1955,7 @@ internal fun TaskRowCard(
     val checklistDone = task.value.checklistDone
     val safeLinkCount = remember(task.id, task.version) { task.value.safeLinkedResources.size }
     val attachmentCount = task.value.attachments.size
-    val taskCategories = remember(task.id, task.version) { TodoCategoryHelper.readTaskCategories(task.value.categories) }
+    val taskTags = remember(task.id, task.version) { TodoTagHelper.readTaskTags(task.value.tags) }
     val reminderLabel = remember(task.value.isReminderOn, task.value.reminderDateTime, today) {
         if (task.value.isReminderOn) {
             TodoDateUtils.formatReminderDisplay(task.value.reminderDateTime)
@@ -1706,318 +1965,228 @@ internal fun TaskRowCard(
     }
     val recurrenceLabel = task.value.recurrence?.displayLabel
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-        ),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(
-                onClick = onToggleComplete,
-                modifier = Modifier.size(44.dp),
-            ) {
-                Icon(
-                    painter = painterResource(
-                        if (completed) R.drawable.ic_checkbox_checked else R.drawable.ic_checkbox_unchecked,
-                    ),
-                    contentDescription = if (completed) "取消完成" else "完成",
-                    tint = Color.Unspecified,
-                    modifier = Modifier.size(22.dp),
-                )
-            }
+    val hasMeta = dueDisplay != null ||
+        reminderLabel != null ||
+        recurrenceLabel != null ||
+        !listTitle.isNullOrBlank() ||
+        hasNote ||
+        checklistTotal > 0 ||
+        attachmentCount > 0 ||
+        safeLinkCount > 0 ||
+        taskTags.isNotEmpty() ||
+        !deferredError.isNullOrBlank()
 
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(vertical = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
+    TaskCardShell(
+        title = task.value.title,
+        completed = completed,
+        important = task.value.isImportant,
+        checkContentDescription = if (completed) "取消完成" else "完成",
+        onToggleComplete = onToggleComplete,
+        onToggleImportant = onToggleImportant,
+        onClick = onClick,
+        hasMeta = hasMeta,
+        trailingControls = if (showReorderControls) {
+            {
+                IconButton(
+                    onClick = onMoveUp,
+                    enabled = canMoveUp,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_down),
+                        contentDescription = "上移",
+                        tint = if (canMoveUp) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                        },
+                        modifier = Modifier
+                            .size(16.dp)
+                            .rotate(180f),
+                    )
+                }
+                IconButton(
+                    onClick = onMoveDown,
+                    enabled = canMoveDown,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_down),
+                        contentDescription = "下移",
+                        tint = if (canMoveDown) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
+                        },
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        } else {
+            null
+        },
+        metaContent = {
+            if (dueDisplay != null) {
+                val dueColor = when {
+                    completed -> MaterialTheme.colorScheme.onSurfaceVariant
+                    dueDisplay.tone == DueTone.OVERDUE -> MaterialTheme.colorScheme.error
+                    dueDisplay.tone == DueTone.TODAY -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_calendar),
+                        contentDescription = null,
+                        tint = dueColor,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = dueDisplay.label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = dueColor,
+                    )
+                }
+            }
+            if (reminderLabel != null) {
                 Text(
-                    text = task.value.title,
-                    style = MaterialTheme.typography.bodyLarge,
+                    text = "提醒 $reminderLabel",
+                    style = MaterialTheme.typography.labelSmall,
                     color = if (completed) {
                         MaterialTheme.colorScheme.onSurfaceVariant
                     } else {
-                        MaterialTheme.colorScheme.onSurface
+                        MaterialTheme.colorScheme.primary
                     },
-                    textDecoration = if (completed) TextDecoration.LineThrough else TextDecoration.None,
-                    maxLines = 2,
+                    maxLines = 1,
+                )
+            }
+            if (recurrenceLabel != null) {
+                Text(
+                    text = "↻ $recurrenceLabel",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                )
+            }
+            if (checklistTotal > 0) {
+                val stepColor = if (!completed && checklistDone == checklistTotal) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_checklist),
+                        contentDescription = null,
+                        tint = stepColor,
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = "$checklistDone/$checklistTotal",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = stepColor,
+                    )
+                }
+            }
+            if (!listTitle.isNullOrBlank()) {
+                Text(
+                    text = listTitle,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-
-                if (
-                    dueDisplay != null ||
-                    reminderLabel != null ||
-                    recurrenceLabel != null ||
-                    !listTitle.isNullOrBlank() ||
-                    hasNote ||
-                    checklistTotal > 0 ||
-                    attachmentCount > 0 ||
-                    safeLinkCount > 0 ||
-                    taskCategories.isNotEmpty() ||
-                    !deferredError.isNullOrBlank()
-                ) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        if (dueDisplay != null) {
-                            val dueColor = when {
-                                completed -> MaterialTheme.colorScheme.onSurfaceVariant
-                                dueDisplay.tone == DueTone.OVERDUE -> MaterialTheme.colorScheme.error
-                                dueDisplay.tone == DueTone.TODAY -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_calendar),
-                                    contentDescription = null,
-                                    tint = dueColor,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Text(
-                                    text = dueDisplay.label,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = dueColor,
-                                )
-                            }
-                        }
-                        if (reminderLabel != null) {
-                            Text(
-                                text = "提醒 $reminderLabel",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (completed) {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                } else {
-                                    MaterialTheme.colorScheme.primary
-                                },
-                                maxLines = 1,
-                            )
-                        }
-                        if (recurrenceLabel != null) {
-                            Text(
-                                text = "↻ $recurrenceLabel",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                            )
-                        }
-                        if (checklistTotal > 0) {
-                            val stepColor = if (!completed && checklistDone == checklistTotal) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_checklist),
-                                    contentDescription = null,
-                                    tint = stepColor,
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Text(
-                                    text = "$checklistDone/$checklistTotal",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = stepColor,
-                                )
-                            }
-                        }
-                        if (!listTitle.isNullOrBlank()) {
-                            Text(
-                                text = listTitle,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        if (hasNote) {
-                            Text(
-                                text = "备注",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                            )
-                        }
-                        if (attachmentCount > 0) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_image),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Text(
-                                    text = "$attachmentCount",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                                )
-                            }
-                        }
-                        if (safeLinkCount > 0) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_link),
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                                    modifier = Modifier.size(12.dp),
-                                )
-                                Text(
-                                    text = "$safeLinkCount",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
-                                )
-                            }
-                        }
-                        if (!deferredError.isNullOrBlank()) {
-                            Surface(
-                                shape = RoundedCornerShape(4.dp),
-                                color = ImportantAmber.copy(alpha = 0.16f),
-                            ) {
-                                Text(
-                                    text = "仅本地暂存",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = ImportantAmber,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                                )
-                            }
-                        }
-                        taskCategories.take(3).forEach { tag ->
-                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                                modifier = if (onClickCategory != null) {
-                                    Modifier
-                                        .clip(RoundedCornerShape(999.dp))
-                                        .clickable { onClickCategory(tag) }
-                                } else {
-                                    Modifier
-                                },
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor),
-                                    )
-                                    Text(
-                                        text = "#$tag",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                        if (taskCategories.size > 3) {
-                            Text(
-                                text = "+${taskCategories.size - 3}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                }
             }
-
-            if (showReorderControls) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onMoveUp,
-                        enabled = canMoveUp,
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_chevron_down),
-                            contentDescription = "上移",
-                            tint = if (canMoveUp) {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
-                            },
-                            modifier = Modifier
-                                .size(16.dp)
-                                .rotate(180f),
-                        )
-                    }
-                    IconButton(
-                        onClick = onMoveDown,
-                        enabled = canMoveDown,
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_chevron_down),
-                            contentDescription = "下移",
-                            tint = if (canMoveDown) {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.3f)
-                            },
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                }
-            }
-
-            IconButton(
-                onClick = onToggleImportant,
-                modifier = Modifier.size(44.dp),
-            ) {
-                Icon(
-                    painter = painterResource(
-                        if (task.value.isImportant) R.drawable.ic_star else R.drawable.ic_star_outline,
-                    ),
-                    contentDescription = if (task.value.isImportant) "取消重要" else "标为重要",
-                    tint = if (task.value.isImportant) {
-                        ImportantAmber
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                    },
-                    modifier = Modifier.size(20.dp),
+            if (hasNote) {
+                Text(
+                    text = "备注",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                 )
             }
-        }
-    }
+            if (attachmentCount > 0) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_image),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = "$attachmentCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    )
+                }
+            }
+            if (safeLinkCount > 0) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_link),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                        modifier = Modifier.size(12.dp),
+                    )
+                    Text(
+                        text = "$safeLinkCount",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
+                    )
+                }
+            }
+            if (!deferredError.isNullOrBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(4.dp),
+                    color = ImportantAmber.copy(alpha = 0.16f),
+                ) {
+                    Text(
+                        text = "仅本地暂存",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = ImportantAmber,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                    )
+                }
+            }
+            taskTags.take(3).forEach { tag ->
+                TaskTagChip(
+                    tag = tag,
+                    dotColor = Color(TodoTagHelper.accentColorHex(tag)),
+                    onClick = if (onClickTag != null) {
+                        { onClickTag(tag) }
+                    } else {
+                        null
+                    },
+                )
+            }
+            if (taskTags.size > 3) {
+                Text(
+                    text = "+${taskTags.size - 3}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+    )
 }
 
 @Composable
 private fun DockedQuickAddBar(
     activeFilter: TodoFilter,
-    selectedCategory: String? = null,
-    onSubmit: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean) -> Unit,
+    selectedTag: String? = null,
+    availableTags: List<String> = emptyList(),
+    onSubmit: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean, tags: List<String>) -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     var isFocused by remember { mutableStateOf(false) }
@@ -2029,13 +2198,33 @@ private fun DockedQuickAddBar(
     }
     var important by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Important) }
 
-    val trimmed = text.trim()
+    val parsedPreview = remember(text, selectedTag) {
+        TodoTagHelper.parseQuickAddTags(text, selectedTag?.let { listOf(it) }.orEmpty())
+    }
+    val trailingQuery = remember(text) { TodoTagHelper.detectTrailingTagQuery(text) }
+    val prefixTags = remember(text, trailingQuery) {
+        trailingQuery?.let {
+            TodoTagHelper.parseQuickAddTags(text.substring(0, it.rangeStart)).tags
+        }.orEmpty()
+    }
+    val autocompleteTags = remember(isFocused, trailingQuery, availableTags, prefixTags) {
+        if (!isFocused || trailingQuery == null) {
+            emptyList()
+        } else {
+            TodoTagHelper.autocompleteCandidates(
+                query = trailingQuery.query,
+                existingTags = availableTags,
+                excludeTags = prefixTags,
+            )
+        }
+    }
+    val trimmed = parsedPreview.title
     val titleLength = trimmed.codePointCount(0, trimmed.length)
     val titleTooLong = titleLength > TodoRepository.MAX_TITLE_LENGTH
 
     fun submit() {
         if (trimmed.isEmpty() || titleTooLong) return
-        onSubmit(trimmed, inMyDay, dueToday, important)
+        onSubmit(trimmed, inMyDay, dueToday, important, parsedPreview.tags)
         text = ""
     }
 
@@ -2050,6 +2239,35 @@ private fun DockedQuickAddBar(
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            if (autocompleteTags.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    autocompleteTags.forEach { candidate ->
+                        val dotColor = Color(TodoTagHelper.accentColorHex(candidate))
+                        FilterChip(
+                            selected = false,
+                            onClick = {
+                                text = TodoTagHelper.applyTagAutocomplete(text, candidate)
+                            },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(dotColor),
+                                )
+                            },
+                            label = { Text("#$candidate") },
+                        )
+                    }
+                }
+            }
 
             AnimatedVisibility(visible = isFocused || text.isNotEmpty()) {
                 Row(
@@ -2097,8 +2315,8 @@ private fun DockedQuickAddBar(
                             )
                         },
                     )
-                    if (selectedCategory != null) {
-                        val dotColor = Color(TodoCategoryHelper.accentColorHex(selectedCategory))
+                    parsedPreview.tags.take(3).forEach { tag ->
+                        val dotColor = Color(TodoTagHelper.accentColorHex(tag))
                         FilterChip(
                             selected = true,
                             onClick = {},
@@ -2111,7 +2329,7 @@ private fun DockedQuickAddBar(
                                         .background(dotColor),
                                 )
                             },
-                            label = { Text("将附带 #$selectedCategory") },
+                            label = { Text("#$tag") },
                         )
                     }
                 }
@@ -2133,7 +2351,7 @@ private fun DockedQuickAddBar(
                 ) {
                     if (text.isEmpty()) {
                         Text(
-                            text = "添加待办…",
+                            text = "添加待办（支持 #标签）…",
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -3561,18 +3779,12 @@ private fun SuggestionRowCard(
 }
 
 private object AvatarBitmapCache {
-    val cache = LruCache<String, ImageBitmap>(16)
+    val cache = LruCache<String, ImageBitmap>(64)
 }
 
 @Composable
-internal fun AccountAvatar(
-    authSnapshot: AuthSnapshot,
-    tint: Color,
-    size: Dp = 36.dp,
-) {
-    val avatarUrl = authSnapshot.avatarUrl?.takeIf {
-        authSnapshot.status != AuthStatus.GUEST && it.isNotBlank()
-    }
+internal fun rememberAvatarBitmap(rawAvatarUrl: String?): ImageBitmap? {
+    val avatarUrl = rawAvatarUrl?.trim()?.takeIf { it.isNotEmpty() }
     var bitmap by remember(avatarUrl) {
         mutableStateOf(avatarUrl?.let { AvatarBitmapCache.cache.get(it) })
     }
@@ -3595,6 +3807,20 @@ internal fun AccountAvatar(
             bitmap = loaded
         }
     }
+
+    return bitmap
+}
+
+@Composable
+internal fun AccountAvatar(
+    authSnapshot: AuthSnapshot,
+    tint: Color,
+    size: Dp = 36.dp,
+) {
+    val avatarUrl = authSnapshot.avatarUrl?.takeIf {
+        authSnapshot.status != AuthStatus.GUEST && it.isNotBlank()
+    }
+    val bitmap = rememberAvatarBitmap(avatarUrl)
 
     val initial = if (authSnapshot.status != AuthStatus.GUEST) {
         authSnapshot.displayName?.trim()?.firstOrNull()?.uppercaseChar()?.toString()

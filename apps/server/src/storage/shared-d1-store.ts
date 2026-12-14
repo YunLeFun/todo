@@ -7,6 +7,7 @@ import type {
 } from '../shared/types.js'
 import type { D1DatabaseLike, D1PreparedStatementLike } from './d1-store.js'
 import type {
+  ExtraSharedProfileRow,
   RawSharedInviteRow,
   RawSharedListInventoryRow,
   RawSharedListRow,
@@ -15,18 +16,19 @@ import type {
   RawSharedTaskRow,
 } from './shared-sql-common.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
-import { MAX_SHARED_TASK_VALUE_BYTES } from '../shared/validation.js'
+import { MAX_SHARED_TASK_VALUE_BYTES, rewriteTagArray } from '../shared/validation.js'
 import { StoreBadRequestError } from '../todo/store.js'
 import { measurePgJsonbTextBytes } from '../todo/validation.js'
 import {
   buildSnapshotMembers,
-  hasExplicitSharedCategories,
+  hasExplicitSharedTags,
   isSharedStorageMissingError,
   mapPreviewMembers,
   mapSharedInviteRow,
   mapSharedListInventoryRow,
   mapSharedTaskRow,
   matchesKnownRevision,
+  parseGroupTagsJson,
   parseKnownRevisionList,
   resolveEffectiveSharedTaskValue,
   subtractDaysIso,
@@ -55,6 +57,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         .prepare(
           `SELECT
              l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
+             l.allow_collaborator_delete, l.group_tags_json,
              l.created_at, l.updated_at, l.deleted_at,
              m.role, m.membership_instance_id,
              (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
@@ -68,7 +71,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         .bind(uid, listId),
       db
         .prepare(
-          `SELECT m.list_id, m.uid, m.role, p.display_name
+          `SELECT m.list_id, m.uid, m.role, p.display_name, p.avatar_url
            FROM shared_list_members m
            LEFT JOIN shared_user_profiles p ON p.uid = m.uid
            WHERE m.list_id = ? AND m.removed_at IS NULL
@@ -92,10 +95,12 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
       uid: string
       role: string
       display_name: string | null
+      avatar_url: string | null
     }>
     const preview: SharedMemberPreview[] = previewRows.map(r => ({
       uid: r.uid,
       displayName: r.display_name?.trim() || '协作者',
+      avatarUrl: r.avatar_url?.trim() || null,
       role: r.role === 'owner'
         ? 'owner'
         : 'editor',
@@ -104,9 +109,14 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
   }
 
   return {
-    async upsertSharedProfile(uid, displayName, nowIso) {
+    async upsertSharedProfile(uid, displayName, nowIso, avatar) {
       return guard(async () => {
         const cleanName = displayName.trim()
+        const updateAvatar = Boolean(avatar?.update)
+        const updateAvatarInt = updateAvatar ? 1 : 0
+        const requestedAvatar = updateAvatar
+          ? (avatar?.url ?? null)
+          : null
         const bumpStmt = db
           .prepare(
             `UPDATE shared_lists
@@ -114,7 +124,10 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
              WHERE deleted_at IS NULL
                AND (
                  NOT EXISTS (SELECT 1 FROM shared_user_profiles p WHERE p.uid = ?)
-                 OR EXISTS (SELECT 1 FROM shared_user_profiles p WHERE p.uid = ? AND p.display_name <> ?)
+                 OR EXISTS (
+                   SELECT 1 FROM shared_user_profiles p
+                   WHERE p.uid = ? AND (p.display_name <> ? OR (? = 1 AND p.avatar_url IS NOT ?))
+                 )
                )
                AND (
                  EXISTS (
@@ -133,7 +146,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                  )
                )`,
           )
-          .bind(nowIso, uid, uid, cleanName, uid, uid, uid, uid, uid)
+          .bind(nowIso, uid, uid, cleanName, updateAvatarInt, requestedAvatar, uid, uid, uid, uid, uid)
 
         const affectedStmt = db
           .prepare(
@@ -144,7 +157,10 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                AND l.deleted_at IS NULL
                AND (
                  NOT EXISTS (SELECT 1 FROM shared_user_profiles p WHERE p.uid = ?)
-                 OR EXISTS (SELECT 1 FROM shared_user_profiles p WHERE p.uid = ? AND p.display_name <> ?)
+                 OR EXISTS (
+                   SELECT 1 FROM shared_user_profiles p
+                   WHERE p.uid = ? AND (p.display_name <> ? OR (? = 1 AND p.avatar_url IS NOT ?))
+                 )
                )
                AND (
                  EXISTS (
@@ -164,22 +180,37 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                )
              ORDER BY m.uid ASC`,
           )
-          .bind(uid, uid, cleanName, uid, uid, uid, uid, uid)
+          .bind(uid, uid, cleanName, updateAvatarInt, requestedAvatar, uid, uid, uid, uid, uid)
 
         const upsertStmt = db
           .prepare(
-            `INSERT INTO shared_user_profiles (uid, display_name, updated_at)
-             VALUES (?, ?, ?)
+            `INSERT INTO shared_user_profiles (uid, display_name, avatar_url, updated_at)
+             VALUES (?, ?, ?, ?)
              ON CONFLICT(uid) DO UPDATE SET
                display_name = excluded.display_name,
+               avatar_url = CASE
+                 WHEN ? = 1 THEN excluded.avatar_url
+                 ELSE shared_user_profiles.avatar_url
+               END,
                updated_at = excluded.updated_at`,
           )
-          .bind(uid, cleanName, nowIso)
+          .bind(uid, cleanName, requestedAvatar, nowIso, updateAvatarInt)
 
-        const batchRes = await db.batch([bumpStmt, affectedStmt, upsertStmt])
+        const readProfileStmt = db
+          .prepare(`SELECT avatar_url FROM shared_user_profiles WHERE uid = ?`)
+          .bind(uid)
+
+        const batchRes = await db.batch([
+          bumpStmt,
+          affectedStmt,
+          upsertStmt,
+          readProfileStmt,
+        ])
         const affectedRows = (batchRes[1]?.results ?? []) as Array<{ uid: string }>
+        const savedAvatarUrl = (batchRes[3]?.results?.[0] as { avatar_url?: string | null } | undefined)?.avatar_url ?? null
         return {
           displayName: cleanName,
+          avatarUrl: savedAvatarUrl,
           affectedUids: affectedRows.map(r => r.uid),
         }
       })
@@ -192,6 +223,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .prepare(
               `SELECT
                  l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
+                 l.allow_collaborator_delete, l.group_tags_json,
                  l.created_at, l.updated_at, l.deleted_at,
                  m.role, m.membership_instance_id,
                  (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
@@ -206,7 +238,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .bind(uid),
           db
             .prepare(
-              `SELECT m.list_id, m.uid, m.role, p.display_name
+              `SELECT m.list_id, m.uid, m.role, p.display_name, p.avatar_url
                FROM shared_list_members m
                JOIN shared_list_members self_m
                  ON self_m.list_id = m.list_id AND self_m.uid = ? AND self_m.removed_at IS NULL
@@ -227,6 +259,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
           uid: string
           role: string
           display_name: string | null
+          avatar_url: string | null
         }>
         const previewsByList = mapPreviewMembers(previewRows)
         return rows.map(row => mapSharedListInventoryRow(row, previewsByList.get(row.id) ?? []))
@@ -241,16 +274,20 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         const res = await db.batch([
           db
             .prepare(
-              `INSERT INTO shared_user_profiles (uid, display_name, updated_at)
-               VALUES (?, ?, ?)
+              `INSERT INTO shared_user_profiles (uid, display_name, avatar_url, updated_at)
+               VALUES (?, ?, ?, ?)
                ON CONFLICT(uid) DO UPDATE SET
                  display_name = CASE
                    WHEN TRIM(shared_user_profiles.display_name) = '' THEN excluded.display_name
                    ELSE shared_user_profiles.display_name
                  END,
+                 avatar_url = CASE
+                   WHEN COALESCE(TRIM(shared_user_profiles.avatar_url), '') = '' THEN excluded.avatar_url
+                   ELSE shared_user_profiles.avatar_url
+                 END,
                  updated_at = excluded.updated_at`,
             )
-            .bind(input.ownerUid, cleanName, input.nowIso),
+            .bind(input.ownerUid, cleanName, input.ownerAvatarUrl ?? null, input.nowIso),
           db
             .prepare(
               `INSERT INTO shared_lists (id, owner_uid, title, list_revision, created_at, updated_at, attempt_id)
@@ -321,21 +358,36 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
       })
     },
 
-    async renameSharedList(uid, listId, title, nowIso) {
+    async updateSharedList(uid, listId, patch, nowIso) {
       return guard(async () => {
         const attemptId = crypto.randomUUID()
+        const allowInt = patch.allowCollaboratorDelete !== undefined
+          ? (patch.allowCollaboratorDelete ? 1 : 0)
+          : null
+        const groupTagsJson = patch.groupTags !== undefined
+          ? JSON.stringify(patch.groupTags)
+          : null
+        const needsOwner = patch.title !== undefined || patch.allowCollaboratorDelete !== undefined
+        const roleGateSql = needsOwner
+          ? ` AND m.role = 'owner'`
+          : ''
         const res = await db.batch([
           db
             .prepare(
               `UPDATE shared_lists
-               SET title = ?, list_revision = list_revision + 1, updated_at = ?, attempt_id = ?
+               SET title = COALESCE(?, title),
+                   allow_collaborator_delete = COALESCE(?, allow_collaborator_delete),
+                   group_tags_json = COALESCE(?, group_tags_json),
+                   list_revision = list_revision + 1,
+                   updated_at = ?,
+                   attempt_id = ?
                WHERE id = ? AND deleted_at IS NULL
                  AND EXISTS (
                    SELECT 1 FROM shared_list_members m
-                   WHERE m.list_id = shared_lists.id AND m.uid = ? AND m.removed_at IS NULL AND m.role = 'owner'
+                   WHERE m.list_id = shared_lists.id AND m.uid = ? AND m.removed_at IS NULL${roleGateSql}
                  )`,
             )
-            .bind(title, nowIso, attemptId, listId, uid),
+            .bind(patch.title ?? null, allowInt, groupTagsJson, nowIso, attemptId, listId, uid),
           db
             .prepare(
               `SELECT id, deleted_at, attempt_id FROM shared_lists WHERE id = ?`,
@@ -368,6 +420,149 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
           list: summary!,
           notifyUids,
         }
+      })
+    },
+
+    async renameSharedListTag(uid, listId, input, nowIso) {
+      return guard(async () => {
+        const textEncoder = new TextEncoder()
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const readRes = await db.batch([
+            db
+              .prepare(
+                `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, allow_collaborator_delete, group_tags_json, created_at, updated_at, deleted_at
+                 FROM shared_lists WHERE id = ?`,
+              )
+              .bind(listId),
+            db
+              .prepare(
+                `SELECT role FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`,
+              )
+              .bind(listId, uid),
+            db
+              .prepare(
+                `SELECT list_id, id, version, value_json, created_by_uid, updated_by_uid, completed_by_uid, completed_at, created_at, updated_at, deleted_at
+                 FROM shared_tasks WHERE list_id = ? AND deleted_at IS NULL`,
+              )
+              .bind(listId),
+            db
+              .prepare(
+                `SELECT uid FROM shared_list_members WHERE list_id = ? AND removed_at IS NULL ORDER BY uid ASC`,
+              )
+              .bind(listId),
+            ...summaryBatchStatements(listId, uid),
+          ])
+
+          const listRow = readRes[0]?.results?.[0] as RawSharedListRow | undefined
+          const memberRow = readRes[1]?.results?.[0] as { role: string } | undefined
+          if (!listRow || listRow.deleted_at !== null || !memberRow)
+            return { status: 'forbidden', error: 'not_a_member' }
+
+          const currentRevision = String(listRow.list_revision)
+          const currentGroupTags = parseGroupTagsJson(listRow.group_tags_json)
+          const groupRewrite = rewriteTagArray(currentGroupTags, input.fromTag, input.toTag)
+          const taskRows = (readRes[2]?.results ?? []) as unknown as RawSharedTaskRow[]
+
+          const pendingTaskUpdates: Array<{ id: string, version: number, valueJson: string }> = []
+          for (const row of taskRows) {
+            if (!row.value_json)
+              continue
+            const parsed = JSON.parse(row.value_json) as Record<string, unknown>
+            const rawTags = Array.isArray(parsed.tags)
+              ? parsed.tags.filter((item): item is string => typeof item === 'string')
+              : []
+            if (rawTags.length === 0)
+              continue
+            const rewritten = rewriteTagArray(rawTags, input.fromTag, input.toTag)
+            if (!rewritten.changed)
+              continue
+
+            const nextValue = { ...parsed, tags: rewritten.next }
+            const serialized = JSON.stringify(nextValue)
+            if (
+              textEncoder.encode(serialized).byteLength > MAX_SHARED_TASK_VALUE_BYTES
+              || measurePgJsonbTextBytes(nextValue) > MAX_SHARED_TASK_VALUE_BYTES
+            ) {
+              return { status: 'error', error: 'payload_too_large' }
+            }
+            pendingTaskUpdates.push({
+              id: row.id,
+              version: Number(row.version),
+              valueJson: serialized,
+            })
+          }
+
+          if (!groupRewrite.changed && pendingTaskUpdates.length === 0) {
+            const summary = parseSummaryBatchResults(readRes[4]?.results, readRes[5]?.results)
+            return {
+              status: 'ok',
+              list: summary!,
+              updatedTaskCount: 0,
+              listRevision: currentRevision,
+              notifyUids: [],
+            }
+          }
+
+          const attemptId = crypto.randomUUID()
+          const taskUpdateStmts = pendingTaskUpdates.map(u =>
+            db
+              .prepare(
+                `UPDATE shared_tasks
+                 SET value_json = ?, version = version + 1, updated_by_uid = ?, updated_at = ?, attempt_id = ?
+                 WHERE list_id = ? AND id = ? AND deleted_at IS NULL AND version = ?
+                   AND EXISTS (SELECT 1 FROM shared_lists l WHERE l.id = shared_tasks.list_id AND l.attempt_id = ?)`,
+              )
+              .bind(u.valueJson, uid, nowIso, attemptId, listId, u.id, u.version, attemptId),
+          )
+
+          const writeRes = await db.batch([
+            db
+              .prepare(
+                `UPDATE shared_lists
+                 SET group_tags_json = ?, list_revision = list_revision + 1, updated_at = ?, attempt_id = ?
+                 WHERE id = ? AND deleted_at IS NULL AND CAST(list_revision AS TEXT) = ?
+                   AND EXISTS (SELECT 1 FROM shared_list_members m WHERE m.list_id = shared_lists.id AND m.uid = ? AND m.removed_at IS NULL)`,
+              )
+              .bind(JSON.stringify(groupRewrite.next), nowIso, attemptId, listId, currentRevision, uid),
+            ...taskUpdateStmts,
+            db
+              .prepare(
+                `SELECT id, deleted_at, attempt_id, CAST(list_revision AS TEXT) AS list_revision FROM shared_lists WHERE id = ?`,
+              )
+              .bind(listId),
+            db
+              .prepare(
+                `SELECT role FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`,
+              )
+              .bind(listId, uid),
+            db
+              .prepare(
+                `SELECT uid FROM shared_list_members WHERE list_id = ? AND removed_at IS NULL ORDER BY uid ASC`,
+              )
+              .bind(listId),
+            ...summaryBatchStatements(listId, uid),
+          ])
+
+          const afterIdx = 1 + taskUpdateStmts.length
+          const afterListRow = writeRes[afterIdx]?.results?.[0] as { id: string, deleted_at: string | null, attempt_id: string | null, list_revision: string } | undefined
+          const afterMember = writeRes[afterIdx + 1]?.results?.[0] as { role: string } | undefined
+          if (!afterListRow || afterListRow.deleted_at !== null || !afterMember)
+            return { status: 'forbidden', error: 'not_a_member' }
+
+          if (afterListRow.attempt_id === attemptId) {
+            const summary = parseSummaryBatchResults(writeRes[afterIdx + 3]?.results, writeRes[afterIdx + 4]?.results)
+            const notifyUids = ((writeRes[afterIdx + 2]?.results ?? []) as Array<{ uid: string }>).map(r => r.uid)
+            return {
+              status: 'ok',
+              list: summary!,
+              updatedTaskCount: pendingTaskUpdates.length,
+              listRevision: afterListRow.list_revision,
+              notifyUids,
+            }
+          }
+        }
+
+        return { status: 'conflict', error: 'list_conflict' }
       })
     },
 
@@ -455,7 +650,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         const res = await db.batch([
           db
             .prepare(
-              `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, created_at, updated_at, deleted_at
+              `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, allow_collaborator_delete, group_tags_json, created_at, updated_at, deleted_at
                FROM shared_lists WHERE id = ?`,
             )
             .bind(listId),
@@ -475,7 +670,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .bind(listId, listId, ...revisionGateParams, listId, uid),
           db
             .prepare(
-              `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.joined_at, m.removed_at, m.updated_at, p.display_name
+              `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.joined_at, m.removed_at, m.updated_at, p.display_name, p.avatar_url
                FROM shared_list_members m
                LEFT JOIN shared_user_profiles p ON p.uid = m.uid
                WHERE m.list_id = ?
@@ -485,7 +680,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .bind(listId, listId, ...revisionGateParams, listId, uid),
           db
             .prepare(
-              `SELECT p.uid, p.display_name
+              `SELECT p.uid, p.display_name, p.avatar_url
                FROM (
                  SELECT created_by_uid AS ref_uid FROM shared_tasks
                  WHERE list_id = ? AND deleted_at IS NULL
@@ -517,14 +712,18 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
 
         const taskRows = (res[2]?.results ?? []) as unknown as RawSharedTaskRow[]
         const memberRows = (res[3]?.results ?? []) as unknown as RawSharedMemberRow[]
-        const refProfileRows = (res[4]?.results ?? []) as Array<{ uid: string, display_name: string }>
+        const refProfileRows = (res[4]?.results ?? []) as Array<{ uid: string, display_name: string, avatar_url: string | null }>
 
         const memberMap = new Map<string, RawSharedMemberRow>()
         for (const m of memberRows)
           memberMap.set(m.uid, m)
-        const extraProfiles = new Map<string, string>()
-        for (const p of refProfileRows)
-          extraProfiles.set(p.uid, p.display_name)
+        const extraProfiles = new Map<string, ExtraSharedProfileRow>()
+        for (const p of refProfileRows) {
+          extraProfiles.set(p.uid, {
+            displayName: p.display_name,
+            avatarUrl: p.avatar_url ?? null,
+          })
+        }
 
         const neededUids = new Set<string>()
         for (const m of memberRows) {
@@ -553,6 +752,8 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
               : 'editor',
             membershipInstanceId: member.membership_instance_id,
             listRevision: revisionStr,
+            allowCollaboratorDelete: Boolean(listRow.allow_collaborator_delete),
+            groupTags: parseGroupTagsJson(listRow.group_tags_json),
             updatedAt: listRow.updated_at,
           },
           members,
@@ -651,6 +852,10 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                      SELECT 1 FROM shared_list_members m
                      WHERE m.list_id = shared_tasks.list_id AND m.uid = ? AND m.removed_at IS NULL AND m.role = 'owner'
                    )
+                   OR EXISTS (
+                     SELECT 1 FROM shared_lists l
+                     WHERE l.id = shared_tasks.list_id AND l.deleted_at IS NULL AND l.allow_collaborator_delete = 1
+                   )
                  )`,
             )
             .bind(
@@ -673,10 +878,10 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             )
         }
         else {
-          const explicitCategories = hasExplicitSharedCategories(input.value)
+          const explicitTags = hasExplicitSharedTags(input.value)
           const effectiveValue = resolveEffectiveSharedTaskValue(input.value)
           const valueJson = JSON.stringify(effectiveValue)
-          if (!explicitCategories && new TextEncoder().encode(valueJson).byteLength > 20_000) {
+          if (!explicitTags && new TextEncoder().encode(valueJson).byteLength > 20_000) {
             const existingRow = await db
               .prepare(
                 `SELECT t.value_json
@@ -712,8 +917,8 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
               )
               .first<{ value_json?: string | null }>()
             if (existingRow?.value_json) {
-              const prevParsed = JSON.parse(existingRow.value_json) as { categories?: unknown }
-              const merged = resolveEffectiveSharedTaskValue(input.value, prevParsed.categories)
+              const prevParsed = JSON.parse(existingRow.value_json) as { tags?: unknown }
+              const merged = resolveEffectiveSharedTaskValue(input.value, prevParsed.tags)
               const mergedJson = JSON.stringify(merged)
               if (
                 new TextEncoder().encode(mergedJson).byteLength > MAX_SHARED_TASK_VALUE_BYTES
@@ -725,14 +930,14 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
           }
           const nextStatus = input.value.status
           const nextAssignee = input.value.assigneeUid?.trim() || null
-          const updateValueSql = explicitCategories
+          const updateValueSql = explicitTags
             ? `value_json = ?`
             : `value_json = CASE
-                     WHEN json_type(value_json, '$.categories') = 'array' AND json_array_length(value_json, '$.categories') > 0
-                       THEN json_set(?, '$.categories', json(json_extract(value_json, '$.categories')))
+                     WHEN json_type(value_json, '$.tags') = 'array' AND json_array_length(value_json, '$.tags') > 0
+                       THEN json_set(?, '$.tags', json(json_extract(value_json, '$.tags')))
                      ELSE ?
                    END`
-          const valueBindings = explicitCategories
+          const valueBindings = explicitTags
             ? [valueJson]
             : [valueJson, valueJson]
           writeTaskStmt = db
@@ -1176,7 +1381,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .bind(tokenHash),
           db
             .prepare(
-              `SELECT l.id, l.owner_uid, l.title, p.display_name AS owner_display_name
+              `SELECT l.id, l.owner_uid, l.title, p.display_name AS owner_display_name, p.avatar_url AS owner_avatar_url
                FROM shared_list_invites i
                JOIN shared_lists l ON l.id = i.list_id
                LEFT JOIN shared_user_profiles p ON p.uid = l.owner_uid
@@ -1207,6 +1412,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
           owner_uid: string
           title: string
           owner_display_name: string | null
+          owner_avatar_url: string | null
         } | undefined
         if (!inviteRow || !listRow || inviteRow.list_deleted_at !== null)
           return { status: 'error', error: 'invite_invalid' }
@@ -1227,6 +1433,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             listId: listRow.id,
             listTitle: listRow.title,
             ownerDisplayName: listRow.owner_display_name?.trim() || '清单发起人',
+            ownerAvatarUrl: listRow.owner_avatar_url?.trim() || null,
             memberCount,
             maxMembers: maxMembersPerList,
             alreadyMember,
@@ -1244,16 +1451,20 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         const res = await db.batch([
           db
             .prepare(
-              `INSERT INTO shared_user_profiles (uid, display_name, updated_at)
-               VALUES (?, ?, ?)
+              `INSERT INTO shared_user_profiles (uid, display_name, avatar_url, updated_at)
+               VALUES (?, ?, ?, ?)
                ON CONFLICT(uid) DO UPDATE SET
                  display_name = CASE
                    WHEN TRIM(shared_user_profiles.display_name) = '' THEN excluded.display_name
                    ELSE shared_user_profiles.display_name
                  END,
+                 avatar_url = CASE
+                   WHEN COALESCE(TRIM(shared_user_profiles.avatar_url), '') = '' THEN excluded.avatar_url
+                   ELSE shared_user_profiles.avatar_url
+                 END,
                  updated_at = excluded.updated_at`,
             )
-            .bind(input.uid, cleanName, input.nowIso),
+            .bind(input.uid, cleanName, input.avatarUrl ?? null, input.nowIso),
           db
             .prepare(
               `UPDATE shared_list_invites
@@ -1366,6 +1577,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .prepare(
               `SELECT
                  l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
+                 l.allow_collaborator_delete, l.group_tags_json,
                  l.created_at, l.updated_at, l.deleted_at,
                  m.role, m.membership_instance_id,
                  (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
@@ -1380,7 +1592,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .bind(input.uid, input.tokenHash),
           db
             .prepare(
-              `SELECT m.list_id, m.uid, m.role, p.display_name
+              `SELECT m.list_id, m.uid, m.role, p.display_name, p.avatar_url
                FROM shared_list_members m
                JOIN shared_list_invites i ON i.list_id = m.list_id
                LEFT JOIN shared_user_profiles p ON p.uid = m.uid

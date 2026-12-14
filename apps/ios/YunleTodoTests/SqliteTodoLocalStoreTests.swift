@@ -224,12 +224,12 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
         XCTAssertThrowsError(try store.tryExportLocalSnapshotJson(uid: "u-atomic"))
     }
 
-    func testRecurringTombstoneRecompletionSpawnsAttempt1AndPreservesHtmlAndCategories() throws {
+    func testRecurringTombstoneRecompletionSpawnsAttempt1AndPreservesHtmlAndTags() throws {
         let dbURL = makeTempDBURL()
         defer { try? FileManager.default.removeItem(at: dbURL) }
 
         let store = try SqliteTodoLocalStore(databaseURL: dbURL)
-        let importedJson = #"{"title":"月报归档","status":"notStarted","dueDateTime":{"dateTime":"2026-12-01T00:00:00.0000000","timeZone":"UTC"},"body":{"content":"<p>详情 <a href=\"https://yunle.fun\">链接</a></p>","contentType":"html"},"categories":["工作","重要"],"recurrence":{"pattern":{"type":"daily","interval":1},"range":{"type":"noEnd","startDate":"2026-12-01"}}}"#
+        let importedJson = #"{"title":"月报归档","status":"notStarted","dueDateTime":{"dateTime":"2026-12-01T00:00:00.0000000","timeZone":"UTC"},"body":{"content":"<p>详情 <a href=\"https://yunle.fun\">链接</a></p>","contentType":"html"},"tags":["工作","重要"],"recurrence":{"pattern":{"type":"daily","interval":1},"range":{"type":"noEnd","startDate":"2026-12-01"}}}"#
         _ = try store.mutateRecordAndEnqueue(
             uid: "u-recur",
             id: "task-parent-html",
@@ -254,7 +254,8 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
         let firstChild = try XCTUnwrap(firstOutcome.spawnedSuccessor)
         let childObj = try XCTUnwrap(TodoJson.jsonObject(from: try XCTUnwrap(firstChild.valueJson)))
         XCTAssertEqual((childObj["body"] as? [String: Any])?["contentType"] as? String, "html")
-        XCTAssertEqual(childObj["categories"] as? [String], ["工作", "重要"])
+        XCTAssertEqual(childObj["tags"] as? [String], ["工作", "重要"])
+        XCTAssertNil(childObj["categories"])
 
         // Undo -> reopen parent and tombstone child
         _ = try store.applyTaskCompletionTransition(

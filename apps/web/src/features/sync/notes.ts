@@ -7,7 +7,7 @@ import type {
   TodoStatus,
   TodoTaskValue,
 } from './types'
-import { readTaskCategories } from './categories'
+import { readTaskTags, readTaskValueTags } from './tags'
 
 const BLOCK_BREAK_RE = /<\/(?:p|div|li|h[1-6]|tr|blockquote)>/gi
 const BR_RE = /<br\s*\/?>/gi
@@ -66,7 +66,7 @@ export interface TaskUpdatePatch {
   reminderDateTime?: TodoDateTime | null
   isReminderOn?: boolean
   recurrence?: TodoRecurrence | null
-  categories?: string[] | null
+  tags?: string[] | null
   noteText?: string
   checklistItems?: TodoChecklistItem[]
 }
@@ -166,16 +166,25 @@ export function buildUpdatedTaskValue(existing: TodoTaskValue, patch: TaskUpdate
   if (patch.checklistItems !== undefined)
     next.checklistItems = patch.checklistItems.map(item => ({ ...item }))
 
-  if (patch.categories !== undefined) {
-    if (patch.categories === null) {
-      delete next.categories
+  if ('categories' in next) {
+    if (patch.tags === undefined && next.tags === undefined) {
+      const legacy = readTaskValueTags(next as { tags?: unknown, categories?: unknown })
+      if (legacy.length > 0)
+        next.tags = legacy
+    }
+    delete (next as Record<string, unknown>).categories
+  }
+
+  if (patch.tags !== undefined) {
+    if (patch.tags === null) {
+      delete next.tags
     }
     else {
-      const cleaned = readTaskCategories(patch.categories)
+      const cleaned = readTaskTags(patch.tags)
       if (cleaned.length > 0)
-        next.categories = cleaned
+        next.tags = cleaned
       else
-        delete next.categories
+        delete next.tags
     }
   }
 

@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { getCategoryColorStyle } from '@/features/sync'
+import {
+  applyTagAutocomplete,
+  detectTrailingTagQuery,
+  getTagAutocompleteCandidates,
+  getTagColorStyle,
+  normalizeTags,
+  parseQuickAddTags,
+} from '@/features/sync'
 import { addDaysToKey, formatCustomDueDateLabel, getNextMondayKey } from './date-utils'
 import { useTodoStore } from './store'
 import { useToast } from './use-toast'
@@ -200,11 +207,93 @@ function handleFocusOut(event: FocusEvent) {
   }, 180)
 }
 
+const trailingTagQuery = computed(() => detectTrailingTagQuery(title.value))
+const autocompleteDismissed = ref(false)
+const autocompleteIndex = ref(0)
+
+const committedInlineTags = computed(() => {
+  const prefix = trailingTagQuery.value
+    ? title.value.slice(0, trailingTagQuery.value.rangeStart)
+    : title.value
+  return parseQuickAddTags(prefix).tags
+})
+
+const parsedPreview = computed(() => {
+  return parseQuickAddTags(
+    title.value,
+    store.selectedTag
+      ? [store.selectedTag]
+      : [],
+  )
+})
+
+const autocompleteCandidates = computed(() => {
+  const trailing = trailingTagQuery.value
+  if (!trailing)
+    return []
+  return getTagAutocompleteCandidates({
+    query: trailing.query,
+    existingTags: store.availableTags,
+    excludeTags: committedInlineTags.value,
+  })
+})
+
+const showAutocomplete = computed(() => (
+  isFocused.value
+  && !autocompleteDismissed.value
+  && autocompleteCandidates.value.length > 0
+))
+
+watch(title, () => {
+  autocompleteDismissed.value = false
+  autocompleteIndex.value = 0
+})
+
+function acceptAutocomplete(tag: string) {
+  title.value = applyTagAutocomplete(title.value, tag)
+  autocompleteDismissed.value = true
+  autocompleteIndex.value = 0
+  inputRef.value?.focus()
+}
+
+function handleInputKeydown(event: KeyboardEvent) {
+  if (!showAutocomplete.value)
+    return
+  const list = autocompleteCandidates.value
+  if (list.length === 0)
+    return
+  if (event.key === 'ArrowDown') {
+    event.preventDefault()
+    autocompleteIndex.value = (autocompleteIndex.value + 1) % list.length
+  }
+  else if (event.key === 'ArrowUp') {
+    event.preventDefault()
+    autocompleteIndex.value = (autocompleteIndex.value - 1 + list.length) % list.length
+  }
+  else if (event.key === 'Tab' || (event.key === 'Enter' && trailingTagQuery.value && list[autocompleteIndex.value])) {
+    event.preventDefault()
+    acceptAutocomplete(list[autocompleteIndex.value]!)
+  }
+  else if (event.key === 'Escape') {
+    event.preventDefault()
+    autocompleteDismissed.value = true
+  }
+}
+
 async function submit() {
   if (props.disabled || submitting.value)
     return
   const trimmed = title.value.trim()
   if (!trimmed)
+    return
+  const parsed = parseQuickAddTags(
+    trimmed,
+    store.selectedTag
+      ? [store.selectedTag]
+      : [],
+  )
+  const finalTags = normalizeTags(parsed.tags)
+  if (!parsed.title)
     return
   submitting.value = true
   try {
@@ -213,15 +302,15 @@ async function submit() {
       ? store.todayKey
       : (dueDate.value || undefined)
     const created = await store.createTask({
-      title: trimmed,
+      title: parsed.title,
       important: important.value,
       dueDate: resolvedDue,
       myDayDate: myDay.value
         ? store.todayKey
         : null,
-      ...(store.selectedCategory
+      ...(finalTags.length > 0
         ? {
-            categories: [store.selectedCategory],
+            tags: finalTags,
           }
         : {}),
     })
@@ -230,6 +319,7 @@ async function submit() {
       return
     }
     title.value = ''
+    autocompleteDismissed.value = false
     applyViewDefaults()
     inputRef.value?.focus()
   }
@@ -244,7 +334,7 @@ defineExpose({ focus })
 <template>
   <form
     ref="formRef"
-    class="px-3 py-2 border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] transition-colors focus-within:border-brand/35 focus-within:bg-[var(--todo-well-hover)]"
+    class="px-3 py-2 border border-transparent rounded-ylf-sm bg-[var(--todo-well-bg)] transition-colors relative focus-within:border-brand/35 focus-within:bg-[var(--todo-well-hover)]"
     @focusin="handleFocusIn"
     @focusout="handleFocusOut"
     @submit.prevent="submit"
@@ -260,16 +350,24 @@ defineExpose({ focus })
         type="text"
         maxlength="512"
         :disabled="disabled"
-        placeholder="添加待办，按 Enter 创建"
+        placeholder="添加待办（支持 #标签），按 Enter 创建"
         class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle disabled:opacity-55 disabled:cursor-not-allowed"
+        @keydown="handleInputKeydown"
       >
       <span
-        v-if="store.selectedCategory && !showOptions"
+        v-for="tag in parsedPreview.tags.slice(0, 3)"
+        :key="tag"
         class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex shrink-0 gap-1 max-w-110px items-center"
-        :class="getCategoryColorStyle(store.selectedCategory).pill"
+        :class="getTagColorStyle(tag).pill"
       >
-        <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(store.selectedCategory).dot" aria-hidden="true" />
-        <span class="truncate">{{ store.selectedCategory }}</span>
+        <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
+        <span class="truncate">{{ tag }}</span>
+      </span>
+      <span
+        v-if="parsedPreview.tags.length > 3"
+        class="text-[11px] text-fg-muted px-1.5 py-0.5 rounded-ylf-pill bg-fg/6 shrink-0 tabular-nums"
+      >
+        +{{ parsedPreview.tags.length - 3 }}
       </span>
       <button
         v-if="inlineDefaultToken"
@@ -401,10 +499,36 @@ defineExpose({ focus })
           </div>
 
           <span class="text-[11px] text-fg-subtle hidden truncate sm:inline">
-            存入 {{ destinationLabel }}<template v-if="store.selectedCategory"> · #{{ store.selectedCategory }}</template>
+            存入 {{ destinationLabel }}<template v-if="store.selectedTag"> · #{{ store.selectedTag }}</template>
           </span>
         </div>
       </div>
+    </div>
+
+    <div
+      v-if="showAutocomplete"
+      role="listbox"
+      aria-label="标签自动补全"
+      class="mt-1.5 p-1.5 border border-border rounded-ylf-sm bg-surface shadow-panel left-0 right-0 top-full absolute z-30 space-y-0.5"
+    >
+      <button
+        v-for="(candidate, idx) in autocompleteCandidates"
+        :key="candidate"
+        type="button"
+        role="option"
+        :aria-selected="idx === autocompleteIndex"
+        class="text-xs px-2.5 py-1.5 rounded-ylf-xs flex gap-2 w-full cursor-pointer transition items-center justify-between"
+        :class="idx === autocompleteIndex
+          ? 'bg-brand-soft text-brand font-medium'
+          : 'text-fg hover:bg-fg/5'"
+        @mousedown.prevent="acceptAutocomplete(candidate)"
+      >
+        <span class="flex gap-2 min-w-0 items-center">
+          <span class="rounded-full shrink-0 h-2 w-2" :class="getTagColorStyle(candidate).dot" />
+          <span class="truncate">#{{ candidate }}</span>
+        </span>
+        <span v-if="idx === autocompleteIndex" class="text-[10px] text-fg-subtle shrink-0">Enter / Tab</span>
+      </button>
     </div>
   </form>
 </template>

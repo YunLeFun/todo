@@ -1,0 +1,238 @@
+import { createPinia, setActivePinia } from 'pinia'
+import { describe, expect, it } from 'vitest'
+import {
+  applyTagAutocomplete,
+  detectTrailingTagQuery,
+  getTagAutocompleteCandidates,
+  getTagColorStyle,
+  groupTasksByTag,
+  MAX_PERSONAL_IMPORT_TAGS,
+  MAX_SHARED_GROUP_TAGS,
+  MAX_TASK_TAGS,
+  normalizeGroupTags,
+  normalizeTags,
+  parseQuickAddTags,
+  readTaskValueTags,
+} from '@/features/sync'
+import { useTodoStore } from '../store'
+
+describe('tags', () => {
+  it('normalizes whitespace, deduplicates case-insensitively, clamps length and max count', () => {
+    const longTag = 'a'.repeat(40)
+    const raw = [
+      '  工作 ',
+      '',
+      '   ',
+      'Work',
+      'work',
+      longTag,
+      '采购',
+    ]
+    const normalized = normalizeTags(raw)
+    expect(normalized).toEqual([
+      '工作',
+      'Work',
+      'a'.repeat(32),
+      '采购',
+    ])
+
+    const tooMany = Array.from({ length: 25 }, (_, i) => `tag-${i + 1}`)
+    expect(normalizeTags(tooMany)).toHaveLength(MAX_TASK_TAGS)
+    expect(normalizeTags(tooMany, { maxItems: MAX_PERSONAL_IMPORT_TAGS })).toHaveLength(MAX_PERSONAL_IMPORT_TAGS)
+  })
+
+  it('filters, searches, updates, cleans empty key, migrates legacy backup categories, and resets on account switch', async () => {
+    setActivePinia(createPinia())
+    const store = useTodoStore()
+    await store.switchPartition(null)
+
+    await store.createTask({
+      title: '准备周报',
+      tags: [' 工作 ', 'Urgent', '工作'],
+    })
+    await store.createTask({
+      title: '买牛奶',
+      tags: ['生活'],
+    })
+    expect(store.availableTags).toEqual(['工作', '生活', 'Urgent'])
+
+    store.selectedTag = 'urgent'
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['准备周报'])
+
+    store.selectedTag = null
+    store.searchQuery = '生活'
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['买牛奶'])
+
+    store.searchQuery = ''
+    const reportTask = store.tasks.find(t => t.value.title === '准备周报')!
+    await store.updateTask(reportTask.id, {
+      tags: ['汇报', '  ', '汇报'],
+    })
+    const updated = store.tasks.find(t => t.id === reportTask.id)!
+    expect(updated.value.tags).toEqual(['汇报'])
+
+    await store.updateTask(reportTask.id, { tags: [] })
+    const cleared = store.tasks.find(t => t.id === reportTask.id)!
+    expect('tags' in cleared.value).toBe(false)
+
+    // Backup import rejects non-string array entries while migrating legacy `categories` -> `tags`
+    const badBackup = JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 't-bad',
+          kind: 'task',
+          value: {
+            title: '坏标签',
+            status: 'notStarted',
+            tags: [123],
+          },
+        },
+      ],
+    })
+    await expect(store.importBackupJson(badBackup)).rejects.toThrow(/格式无效/)
+
+    const legacyBackup = JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 't-good',
+          kind: 'task',
+          value: {
+            title: '导入历史标签',
+            status: 'notStarted',
+            categories: [' Work ', 'work'],
+          },
+        },
+      ],
+    })
+    const goodRes = await store.importBackupJson(legacyBackup)
+    expect(goodRes.importedTasks).toBe(1)
+    const migratedTask = store.tasks.find(t => t.id === 't-good')!
+    expect(migratedTask.value.tags).toEqual([' Work ', 'work'])
+    expect('categories' in migratedTask.value).toBe(false)
+
+    // readTaskValueTags reads legacy local cache `categories` when `tags` is absent
+    expect(readTaskValueTags({
+      categories: ['历史缓存'],
+    })).toEqual(['历史缓存'])
+
+    // Backup import treats `tags: null` as cleared/omitted (matching server protocol & OpenAPI)
+    const nullTagBackup = JSON.stringify({
+      format: 'yunlefun/todo-backup',
+      records: [
+        {
+          id: 't-null-tag',
+          kind: 'task',
+          value: {
+            title: '空标签字段',
+            status: 'notStarted',
+            tags: null,
+          },
+        },
+      ],
+    })
+    const nullTagRes = await store.importBackupJson(nullTagBackup)
+    expect(nullTagRes.importedTasks).toBe(1)
+    expect('tags' in (store.tasks.find(t => t.id === 't-null-tag')?.value ?? {})).toBe(false)
+
+    // Object.prototype key names never crash tag styling
+    expect(getTagColorStyle('constructor')).toHaveProperty('pill')
+    expect(getTagColorStyle('toString')).toHaveProperty('pill')
+    expect(getTagColorStyle('__proto__')).toHaveProperty('pill')
+
+    store.selectedTag = '生活'
+    await store.switchPartition(null)
+    expect(store.selectedTag).toBeNull()
+  })
+
+  it('parses inline #tags with URL/empty-title safety, autocompletes, and groups tasks with pinned groupTags', () => {
+    expect(parseQuickAddTags('Fix crash #iOS #后端')).toEqual({
+      title: 'Fix crash',
+      tags: ['iOS', '后端'],
+    })
+    // Fullwidth hash + preset filter tag merged without duplicate
+    expect(parseQuickAddTags('准备发布 ＃iOS #Release', ['ios'])).toEqual({
+      title: '准备发布',
+      tags: ['ios', 'Release'],
+    })
+    // Ignores URL fragment and C# non-leading hashes
+    expect(parseQuickAddTags('Check https://a.com#x and C# notes #Dev')).toEqual({
+      title: 'Check https://a.com#x and C# notes',
+      tags: ['Dev'],
+    })
+    // Guard: if stripping leaves empty title, keep trimmed raw string and extract 0 inline tags
+    expect(parseQuickAddTags('  #工作  ', ['P0'])).toEqual({
+      title: '#工作',
+      tags: ['P0'],
+    })
+
+    // Trailing #query autocomplete detection + replacement
+    expect(detectTrailingTagQuery('Task #io')).toEqual({
+      query: 'io',
+      rangeStart: 5,
+      rangeEnd: 8,
+    })
+    expect(detectTrailingTagQuery('Check https://a.com#io')).toBeNull()
+    expect(getTagAutocompleteCandidates({
+      query: 'io',
+      groupTags: ['Android', 'iOS'],
+      existingTags: ['iOS', 'ios-ci', 'Work'],
+      excludeTags: ['Android'],
+    })).toEqual(['iOS', 'ios-ci'])
+    expect(applyTagAutocomplete('Task #io', 'iOS')).toBe('Task #iOS ')
+
+    // normalizeGroupTags caps at MAX_SHARED_GROUP_TAGS and deduplicates case-insensitively
+    expect(normalizeGroupTags([' P0 ', 'p0', 'Frontend']).length).toBe(2)
+    expect(normalizeGroupTags(Array.from({ length: 60 }, (_, i) => `t${i}`)).length).toBe(MAX_SHARED_GROUP_TAGS)
+
+    // Single-appearance grouping obeys groupTags order, renders 0-task pinned group when all+no-search, and buckets uncategorized last
+    const items = [
+      {
+        id: '1',
+        tags: ['Work', 'iOS'],
+      },
+      {
+        id: '2',
+        tags: ['Frontend'],
+      },
+      { id: '3', tags: [] as string[] },
+    ]
+    const buckets = groupTasksByTag(items, item => item.tags, {
+      groupTags: ['iOS', 'P1'],
+      tagFilter: { kind: 'all' },
+      searchQuery: '',
+    })
+    expect(buckets.map(b => ({
+      label: b.label,
+      isPinned: b.isPinned,
+      isUncategorized: b.isUncategorized,
+      ids: b.items.map(i => i.id),
+    }))).toEqual([
+      {
+        label: 'iOS',
+        isPinned: true,
+        isUncategorized: false,
+        ids: ['1'],
+      },
+      {
+        label: 'P1',
+        isPinned: true,
+        isUncategorized: false,
+        ids: [],
+      },
+      {
+        label: 'Frontend',
+        isPinned: false,
+        isUncategorized: false,
+        ids: ['2'],
+      },
+      {
+        label: '未分类',
+        isPinned: false,
+        isUncategorized: true,
+        ids: ['3'],
+      },
+    ])
+  })
+})

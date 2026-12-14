@@ -235,11 +235,58 @@ data class TodoCloudAttachment(
     val createdAt: String? = null,
 )
 
-object TodoCategoryHelper {
+object TodoTagHelper {
     const val MAX_COUNT = 10
     const val MAX_LENGTH = 32
+    const val MAX_GROUP_TAGS = 50
+    const val UNCATEGORIZED_LABEL = "未分类"
     const val MAX_IMPORT_COUNT = 20
     const val MAX_IMPORT_LENGTH = 64
+
+    sealed interface TagFilter {
+        data object All : TagFilter
+        data object Uncategorized : TagFilter
+        data class Tag(val tag: String) : TagFilter
+
+        val selectedTagString: String?
+            get() = (this as? Tag)?.tag
+    }
+
+    enum class TaskViewMode(val wireValue: String) {
+        FLAT("flat"),
+        BY_TAG("byTag"),
+        ;
+
+        companion object {
+            fun fromWire(value: String?): TaskViewMode =
+                entries.firstOrNull { it.wireValue == value } ?: FLAT
+        }
+    }
+
+    data class QuickAddParseResult(
+        val title: String,
+        val tags: List<String>,
+    )
+
+    data class TrailingTagQuery(
+        val query: String,
+        val rangeStart: Int,
+        val rangeEnd: Int,
+    )
+
+    data class TagGroupBucket<T>(
+        val id: String,
+        val label: String,
+        val tag: String?,
+        val isPinned: Boolean,
+        val isUncategorized: Boolean,
+        val items: List<T>,
+    )
+
+    private val QUICK_ADD_TAG_TOKEN_REGEX = Regex("(?:^|\\s)([#＃][^\\s#＃]+)")
+    private val TRAILING_TAG_QUERY_REGEX = Regex("(?:^|\\s)([#＃]([^\\s#＃]*))$")
+    private val TRAILING_WHITESPACE_REGEX = Regex("\\s+$")
+    private val MULTI_SPACE_REGEX = Regex("[ \\t]{2,}")
 
     val PRESETS: List<String> = listOf(
         "红色类别",
@@ -358,9 +405,9 @@ object TodoCategoryHelper {
     }
 
     /**
-     * Losslessly read stored/imported categories without truncating legacy lengths.
+     * Losslessly read stored/imported tags without truncating legacy lengths.
      */
-    fun readTaskCategories(raw: List<String>): List<String> {
+    fun readTaskTags(raw: List<String>): List<String> {
         val result = ArrayList<String>()
         val seen = HashSet<String>()
         for (item in raw) {
@@ -405,7 +452,7 @@ object TodoCategoryHelper {
             .lowercase(Locale.ROOT)
     }
 
-    fun mergeNewCategory(existing: List<String>, rawInput: String): MergeResult {
+    fun mergeNewTag(existing: List<String>, rawInput: String): MergeResult {
         val cleaned = normalizeSingle(rawInput, maxCodePoints = null)
         if (cleaned.isEmpty()) return MergeResult(existing)
         if (cleaned.codePointCount(0, cleaned.length) > MAX_LENGTH) {
@@ -423,7 +470,7 @@ object TodoCategoryHelper {
 
     fun canonicalKey(raw: String): String = normalizeSingle(raw, maxCodePoints = null).lowercase(Locale.ROOT)
 
-    fun matchesSearch(categories: List<String>, query: String): Boolean {
+    fun matchesSearch(tags: List<String>, query: String): Boolean {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return false
         val needle = Normalizer.normalize(stripUnsafeCharacters(trimmed), Normalizer.Form.NFC)
@@ -431,13 +478,13 @@ object TodoCategoryHelper {
             .trim()
             .lowercase(Locale.ROOT)
         if (needle.isEmpty()) return false
-        return readTaskCategories(categories).any { it.lowercase(Locale.ROOT).contains(needle) }
+        return readTaskTags(tags).any { it.lowercase(Locale.ROOT).contains(needle) }
     }
 
-    fun categoryCountsFromLists(categoryLists: Iterable<List<String>>): List<Pair<String, Int>> {
+    fun tagCountsFromLists(tagLists: Iterable<List<String>>): List<Pair<String, Int>> {
         val counts = LinkedHashMap<String, Pair<String, Int>>()
-        for (list in categoryLists) {
-            for (tag in readTaskCategories(list)) {
+        for (list in tagLists) {
+            for (tag in readTaskTags(list)) {
                 val key = tag.lowercase(Locale.ROOT)
                 val prev = counts[key]
                 counts[key] = if (prev == null) tag to 1 else prev.first to (prev.second + 1)
@@ -449,8 +496,8 @@ object TodoCategoryHelper {
         )
     }
 
-    fun availableCategories(tasks: List<TodoTaskItem>): List<String> =
-        categoryCountsFromLists(tasks.map { it.value.categories }).map { it.first }
+    fun availableTags(tasks: List<TodoTaskItem>): List<String> =
+        tagCountsFromLists(tasks.map { it.value.tags }).map { it.first }
 
     fun colorIndex(name: String): Int {
         val key = canonicalKey(name).ifEmpty { tagKey(name) }
@@ -464,6 +511,182 @@ object TodoCategoryHelper {
     }
 
     fun accentColorHex(name: String): Long = PALETTE_HEX[colorIndex(name)]
+
+    fun normalizeGroupTags(rawTags: List<String>): List<String> =
+        normalize(rawTags, maxItems = MAX_GROUP_TAGS, maxCodePoints = MAX_LENGTH)
+
+    fun parseQuickAddTags(
+        rawInput: String,
+        presetTags: List<String> = emptyList(),
+    ): QuickAddParseResult {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) {
+            return QuickAddParseResult(title = "", tags = readTaskTags(presetTags))
+        }
+        val matches = QUICK_ADD_TAG_TOKEN_REGEX.findAll(trimmed).toList()
+        if (matches.isEmpty()) {
+            return QuickAddParseResult(title = trimmed, tags = readTaskTags(presetTags))
+        }
+
+        val extracted = ArrayList<String>()
+        val sb = StringBuilder(trimmed)
+        for (match in matches.asReversed()) {
+            val tokenGroup = match.groups[1] ?: continue
+            val clean = normalizeSingle(tokenGroup.value, maxCodePoints = MAX_LENGTH)
+            if (clean.isNotEmpty()) {
+                extracted.add(0, clean)
+                sb.delete(tokenGroup.range.first, tokenGroup.range.last + 1)
+            }
+        }
+        val strippedTitle = sb.toString()
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim()
+        if (strippedTitle.isEmpty()) {
+            return QuickAddParseResult(title = trimmed, tags = readTaskTags(presetTags))
+        }
+
+        val normalizedExtracted = normalize(extracted, maxItems = MAX_COUNT, maxCodePoints = MAX_LENGTH)
+        val resultTags = ArrayList(readTaskTags(presetTags))
+        val seen = resultTags.map { tagKey(it) }.toMutableSet()
+        for (tag in normalizedExtracted) {
+            val key = tag.lowercase(Locale.ROOT)
+            if (seen.add(key)) {
+                resultTags.add(tag)
+                if (resultTags.size >= MAX_COUNT) break
+            }
+        }
+        return QuickAddParseResult(title = strippedTitle, tags = resultTags)
+    }
+
+    fun detectTrailingTagQuery(rawInput: String): TrailingTagQuery? {
+        val match = TRAILING_TAG_QUERY_REGEX.find(rawInput) ?: return null
+        val tokenGroup = match.groups[1] ?: return null
+        val queryGroup = match.groups[2]
+        val query = normalizeSingle(queryGroup?.value ?: "", maxCodePoints = null)
+        return TrailingTagQuery(
+            query = query,
+            rangeStart = tokenGroup.range.first,
+            rangeEnd = tokenGroup.range.last + 1,
+        )
+    }
+
+    fun autocompleteCandidates(
+        query: String,
+        groupTags: List<String> = emptyList(),
+        existingTags: List<String> = emptyList(),
+        excludeTags: List<String> = emptyList(),
+        limit: Int = 8,
+    ): List<String> {
+        val needle = normalizeSingle(query, maxCodePoints = null).lowercase(Locale.ROOT)
+        val excluded = excludeTags.map { tagKey(it) }.filter { it.isNotEmpty() }.toSet()
+        val seen = HashSet<String>()
+        val result = ArrayList<String>()
+        for (raw in groupTags + existingTags + PRESETS) {
+            val clean = normalizeSingle(raw, maxCodePoints = null)
+            if (clean.isEmpty()) continue
+            val key = clean.lowercase(Locale.ROOT)
+            if (key in excluded || !seen.add(key)) continue
+            if (needle.isNotEmpty() && !key.contains(needle)) continue
+            result.add(clean)
+            if (result.size >= limit) break
+        }
+        return result
+    }
+
+    fun applyTagAutocomplete(rawInput: String, selectedTag: String): String {
+        val cleanTag = normalizeSingle(selectedTag, maxCodePoints = MAX_LENGTH)
+        if (cleanTag.isEmpty()) return rawInput
+        val trailing = detectTrailingTagQuery(rawInput) ?: run {
+            val prefix = rawInput.replace(TRAILING_WHITESPACE_REGEX, "")
+            return if (prefix.isEmpty()) "#$cleanTag " else "$prefix #$cleanTag "
+        }
+        return rawInput.substring(0, trailing.rangeStart) + "#$cleanTag "
+    }
+
+    fun <T> groupTasksByTag(
+        items: List<T>,
+        tagsForItem: (T) -> List<String>,
+        groupTags: List<String> = emptyList(),
+        tagFilter: TagFilter = TagFilter.All,
+        searchQuery: String = "",
+    ): List<TagGroupBucket<T>> {
+        val pinned = normalizeGroupTags(groupTags)
+        val pinnedKeys = ArrayList<String>()
+        val bucketOrder = ArrayList<String>()
+        val bucketMap = LinkedHashMap<String, MutableList<T>>()
+        val bucketMeta = LinkedHashMap<String, Pair<String, Boolean>>()
+
+        for (tag in pinned) {
+            val key = tagKey(tag)
+            if (key.isEmpty() || bucketMap.containsKey(key)) continue
+            pinnedKeys.add(key)
+            bucketOrder.add(key)
+            bucketMap[key] = ArrayList()
+            bucketMeta[key] = tag to true
+        }
+
+        val uncategorized = ArrayList<T>()
+        for (item in items) {
+            val cleanTags = readTaskTags(tagsForItem(item))
+            if (cleanTags.isEmpty()) {
+                uncategorized.add(item)
+                continue
+            }
+            val matchedPinned = pinnedKeys.firstOrNull { pKey ->
+                cleanTags.any { tagKey(it) == pKey }
+            }
+            if (matchedPinned != null) {
+                bucketMap[matchedPinned]?.add(item)
+                continue
+            }
+            val firstTag = cleanTags[0]
+            val firstKey = tagKey(firstTag)
+            val list = bucketMap.getOrPut(firstKey) {
+                bucketOrder.add(firstKey)
+                bucketMeta[firstKey] = firstTag to false
+                ArrayList()
+            }
+            list.add(item)
+        }
+
+        val hasSearch = searchQuery.trim().isNotEmpty()
+        val result = ArrayList<TagGroupBucket<T>>()
+        val filterKey = tagFilter.selectedTagString?.let { tagKey(it) }
+        for (key in bucketOrder) {
+            val bucketItems = bucketMap[key] ?: continue
+            val (label, isPinned) = bucketMeta[key] ?: continue
+            val include = if (tagFilter == TagFilter.All && !hasSearch) {
+                isPinned || bucketItems.isNotEmpty()
+            } else {
+                bucketItems.isNotEmpty() || (!hasSearch && isPinned && filterKey != null && tagKey(label) == filterKey)
+            }
+            if (include) {
+                result.add(
+                    TagGroupBucket(
+                        id = "tag:$key",
+                        label = label,
+                        tag = label,
+                        isPinned = isPinned,
+                        isUncategorized = false,
+                        items = bucketItems,
+                    ),
+                )
+            }
+        }
+        if (uncategorized.isNotEmpty()) {
+            result.add(
+                TagGroupBucket(
+                    id = "uncategorized",
+                    label = UNCATEGORIZED_LABEL,
+                    tag = null,
+                    isPinned = false,
+                    isUncategorized = true,
+                    items = uncategorized,
+                ),
+            )
+        }
+        return result
+    }
 }
 
 data class TodoTaskValue(
@@ -478,7 +701,7 @@ data class TodoTaskValue(
     val isReminderOn: Boolean = false,
     val recurrence: TodoRecurrence? = null,
     val myDayDate: String? = null,
-    val categories: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val checklistItems: List<TodoChecklistItem> = emptyList(),
     val linkedResources: List<TodoLinkedResource> = emptyList(),
     val attachments: List<TodoCloudAttachment> = emptyList(),

@@ -5,12 +5,14 @@ export type SharedListRole = 'owner' | 'editor'
 export interface SharedMemberPreview {
   uid: string
   displayName: string
+  avatarUrl: string | null
   role: SharedListRole
 }
 
 export interface SharedMemberView {
   uid: string
   displayName: string
+  avatarUrl: string | null
   role: SharedListRole | null
   active: boolean
   joinedAt: string | null
@@ -23,6 +25,8 @@ export interface SharedListSummary {
   role: SharedListRole
   membershipInstanceId: string
   listRevision: string
+  allowCollaboratorDelete: boolean
+  groupTags: string[]
   activeTaskCount: number
   completedTaskCount: number
   memberCount: number
@@ -62,7 +66,7 @@ export interface SharedTaskValue {
   dueDateTime?: SharedTaskDueDateTime
   checklistItems?: SharedTaskChecklistItem[]
   linkedResources?: SharedTaskLinkedResource[]
-  categories?: string[]
+  tags?: string[]
   assigneeUid?: string | null
 }
 
@@ -86,6 +90,8 @@ export interface SharedListSnapshotHeader {
   role: SharedListRole
   membershipInstanceId: string
   listRevision: string
+  allowCollaboratorDelete: boolean
+  groupTags: string[]
   updatedAt: string
 }
 
@@ -107,6 +113,7 @@ export interface SharedInvitePreview {
   listId: string
   listTitle: string
   ownerDisplayName: string
+  ownerAvatarUrl: string | null
   memberCount: number
   maxMembers: number
   alreadyMember: boolean
@@ -134,9 +141,20 @@ export class SharedStorageNotReadyError extends Error {
   }
 }
 
+export interface SharedProfileAvatarPatch {
+  update: boolean
+  url: string | null
+}
+
 export interface SharedListStore {
-  upsertSharedProfile: (uid: string, displayName: string, nowIso: string) => Promise<{
+  upsertSharedProfile: (
+    uid: string,
+    displayName: string,
+    nowIso: string,
+    avatar?: SharedProfileAvatarPatch,
+  ) => Promise<{
     displayName: string
+    avatarUrl: string | null
     affectedUids: string[]
   }>
 
@@ -147,6 +165,7 @@ export interface SharedListStore {
     ownerUid: string
     title: string
     ownerDisplayName: string
+    ownerAvatarUrl?: string | null
     membershipInstanceId: string
     nowIso: string
     limits: SharedListLimits
@@ -156,9 +175,26 @@ export interface SharedListStore {
     | { status: 'conflict', error: 'list_id_conflict' }
   >
 
-  renameSharedList: (uid: string, listId: string, title: string, nowIso: string) => Promise<
+  updateSharedList: (
+    uid: string,
+    listId: string,
+    patch: { title?: string, allowCollaboratorDelete?: boolean, groupTags?: string[] },
+    nowIso: string,
+  ) => Promise<
     | { status: 'ok', list: SharedListSummary, notifyUids: string[] }
     | { status: 'forbidden', error: 'not_a_member' | 'owner_required' }
+  >
+
+  renameSharedListTag: (
+    uid: string,
+    listId: string,
+    input: { fromTag: string, toTag: string },
+    nowIso: string,
+  ) => Promise<
+    | { status: 'ok', list: SharedListSummary, updatedTaskCount: number, listRevision: string, notifyUids: string[] }
+    | { status: 'forbidden', error: 'not_a_member' }
+    | { status: 'error', error: 'payload_too_large' }
+    | { status: 'conflict', error: 'list_conflict' }
   >
 
   deleteSharedList: (uid: string, listId: string, nowIso: string) => Promise<
@@ -229,6 +265,7 @@ export interface SharedListStore {
     uid: string
     tokenHash: string
     displayName: string
+    avatarUrl?: string | null
     membershipInstanceId: string
     nowIso: string
     limits: SharedListLimits

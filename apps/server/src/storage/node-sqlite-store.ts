@@ -118,7 +118,24 @@ export function initNodeSqliteSchema(db: DatabaseSync, migrationSql: string): vo
   db.exec('PRAGMA journal_mode = WAL;')
   db.exec('PRAGMA busy_timeout = 5000;')
   db.exec('PRAGMA foreign_keys = ON;')
-  db.exec(migrationSql)
+  const columnCache = new Map<string, Set<string>>()
+  const effectiveSql = migrationSql.replace(
+    /ALTER\s+TABLE\s+["`]?(\w+)["`]?\s+ADD\s+(?:COLUMN\s+)?["`]?(\w+)["`]?\s[^;]*;/gi,
+    (statement, tableName: string, columnName: string) => {
+      const tableKey = tableName.toLowerCase()
+      let cols = columnCache.get(tableKey)
+      if (!cols) {
+        const infoRows = db.prepare(`PRAGMA table_info("${tableName}")`).all() as Array<{ name: string }>
+        cols = new Set(infoRows.map(r => r.name.toLowerCase()))
+        columnCache.set(tableKey, cols)
+      }
+      if (cols.has(columnName.toLowerCase()))
+        return ''
+      cols.add(columnName.toLowerCase())
+      return statement
+    },
+  )
+  db.exec(effectiveSql)
 }
 
 /**

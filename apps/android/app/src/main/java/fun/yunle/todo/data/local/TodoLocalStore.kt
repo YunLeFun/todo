@@ -91,6 +91,8 @@ interface TodoLocalStore {
 
     fun getMeta(uid: String): PartitionMeta
     fun putMeta(meta: PartitionMeta)
+    fun getListGroupPrefsJson(uid: String): String?
+    fun putListGroupPrefsJson(uid: String, prefsJson: String)
     fun exportLocalSnapshotJson(uid: String): String
 }
 
@@ -921,6 +923,30 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         upsertMeta(db, meta)
     }
 
+    override fun getListGroupPrefsJson(uid: String): String? {
+        val db = dbHelper.readableDatabase
+        db.query(
+            TABLE_LIST_GROUP_PREFS,
+            arrayOf("prefs_json"),
+            "uid = ?",
+            arrayOf(uid),
+            null,
+            null,
+            null,
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }
+
+    override fun putListGroupPrefsJson(uid: String, prefsJson: String) {
+        val db = dbHelper.writableDatabase
+        val cv = ContentValues().apply {
+            put("uid", uid)
+            put("prefs_json", prefsJson)
+        }
+        db.insertWithOnConflict(TABLE_LIST_GROUP_PREFS, null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
     override fun exportLocalSnapshotJson(uid: String): String {
         val active = listRecords(uid)
             .filter { it.deletedAt == null && it.valueJson != null }
@@ -1086,6 +1112,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         private const val TABLE_RECORDS = "todo_records"
         private const val TABLE_MUTATIONS = "queued_mutations"
         private const val TABLE_META = "partition_meta"
+        private const val TABLE_LIST_GROUP_PREFS = "list_group_prefs"
 
         private val RECORD_COLUMNS = arrayOf("id", "kind", "version", "value_json", "updated_at", "deleted_at")
         private val MUTATION_COLUMNS = arrayOf(

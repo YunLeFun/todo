@@ -788,8 +788,46 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
     const files = readdirSync(migDir).filter(f => f.endsWith('.sql')).sort()
     await pg.exec('CREATE ROLE todo_sync_owner SUPERUSER; CREATE ROLE todo_sync_api; SET ROLE todo_sync_owner;')
     for (const file of files) {
+      if (file === '20261214040000_rename_categories_to_tags.sql') {
+        // Seed legacy personal and shared records with `categories` before applying migration 20261214040000
+        await pg.exec(`
+          insert into todo_sync.accounts (owner_uid, change_seq) values ('pg-legacy-mig', 1);
+          insert into todo_sync.records (owner_uid, id, kind, version, change_seq, value)
+          values (
+            'pg-legacy-mig',
+            'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+            'task',
+            1,
+            1,
+            '{"title":"PG历史个人","status":"notStarted","categories":["Work","旧标签"]}'::jsonb
+          );
+          insert into todo_sync.shared_lists (id, owner_uid, title, list_revision)
+          values ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'pg-legacy-mig', 'PG历史共享清单', 1);
+          insert into todo_sync.shared_tasks (list_id, id, version, value, created_by_uid, updated_by_uid)
+          values (
+            'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+            'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+            1,
+            '{"title":"PG历史共享","status":"notStarted","categories":["Bug"]}'::jsonb,
+            'pg-legacy-mig',
+            'pg-legacy-mig'
+          );
+        `)
+      }
       await pg.exec(readFileSync(join(migDir, file), 'utf8'))
     }
+
+    const migratedPersonal = await pg.query<{ value: Record<string, unknown> }>(
+      `select value from todo_sync.records where owner_uid = 'pg-legacy-mig' and id = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'`,
+    )
+    expect(migratedPersonal.rows[0]?.value?.tags).toEqual(['Work', '旧标签'])
+    expect('categories' in (migratedPersonal.rows[0]?.value ?? {})).toBe(false)
+
+    const migratedShared = await pg.query<{ value: Record<string, unknown> }>(
+      `select value from todo_sync.shared_tasks where list_id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' and id = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'`,
+    )
+    expect(migratedShared.rows[0]?.value?.tags).toEqual(['Bug'])
+    expect('categories' in (migratedShared.rows[0]?.value ?? {})).toBe(false)
 
     const pgPool: PgPoolLike = {
       async connect(): Promise<PgClientLike> {
@@ -848,10 +886,22 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       const createRes = await app.request('/v1/shared-lists', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: listId, title: 'PGlite List', displayName: 'Alice' }),
+        body: JSON.stringify({
+          id: listId,
+          title: 'PGlite List',
+          displayName: 'Alice',
+          avatarUrl: 'https://api.yunle.fun/v1/avatars/pg-owner.webp',
+        }),
       })
       expect(createRes.status).toBe(201)
-      const { list } = await createRes.json() as { list: { id: string, membershipInstanceId: string } }
+      const { list } = await createRes.json() as {
+        list: {
+          id: string
+          membershipInstanceId: string
+          membersPreview: Array<{ uid: string, avatarUrl: string | null }>
+        }
+      }
+      expect(list.membersPreview[0]?.avatarUrl).toBe('https://api.yunle.fun/v1/avatars/pg-owner.webp')
 
       const conflictCreate = await app.request('/v1/shared-lists', {
         method: 'POST',
@@ -876,6 +926,48 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
         body: JSON.stringify({ token }),
       })
       expect(prevRes.status).toBe(200)
+      expect((await prevRes.json() as { ownerAvatarUrl: string | null }).ownerAvatarUrl).toBe('https://api.yunle.fun/v1/avatars/pg-owner.webp')
+
+      // Profile PUT preserve on omit, update, and clear on null in PGlite
+      const omitAvatarProfile = await app.request('/v1/shared-lists/me/profile', {
+        method: 'PUT',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Alice PG' }),
+      })
+      expect(omitAvatarProfile.status).toBe(200)
+      expect(await omitAvatarProfile.json()).toEqual({
+        displayName: 'Alice PG',
+        avatarUrl: 'https://api.yunle.fun/v1/avatars/pg-owner.webp',
+      })
+
+      const updateAvatarProfile = await app.request('/v1/shared-lists/me/profile', {
+        method: 'PUT',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Alice PG', avatarUrl: 'https://api.yunle.fun/v1/avatars/pg-owner-2.webp' }),
+      })
+      expect(updateAvatarProfile.status).toBe(200)
+      expect(await updateAvatarProfile.json()).toEqual({
+        displayName: 'Alice PG',
+        avatarUrl: 'https://api.yunle.fun/v1/avatars/pg-owner-2.webp',
+      })
+
+      const clearAvatarProfile = await app.request('/v1/shared-lists/me/profile', {
+        method: 'PUT',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Alice PG', avatarUrl: null }),
+      })
+      expect(clearAvatarProfile.status).toBe(200)
+      expect(await clearAvatarProfile.json()).toEqual({
+        displayName: 'Alice PG',
+        avatarUrl: null,
+      })
+
+      const restoreAvatarProfile = await app.request('/v1/shared-lists/me/profile', {
+        method: 'PUT',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Alice PG', avatarUrl: 'https://api.yunle.fun/v1/avatars/pg-owner-2.webp' }),
+      })
+      expect(restoreAvatarProfile.status).toBe(200)
 
       const joinRes = await app.request('/v1/shared-invites/join', {
         method: 'POST',
@@ -883,6 +975,66 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
         body: JSON.stringify({ token, displayName: 'Bob' }),
       })
       expect(joinRes.status).toBe(200)
+      const joinBody = await joinRes.json() as { list: { membershipInstanceId: string, allowCollaboratorDelete: boolean } }
+      expect(joinBody.list.allowCollaboratorDelete).toBe(false)
+
+      // Collaborator delete permission toggle in PGlite: off -> 403, on -> 200, off -> 403
+      const ownerDoneTaskId = crypto.randomUUID()
+      const createDoneRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: ownerDoneTaskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: 0,
+          value: { title: 'Owner Completed Task', status: 'completed' },
+        }),
+      })
+      expect(createDoneRes.status).toBe(200)
+
+      const editorDeniedDel = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: ownerDoneTaskId,
+          membershipInstanceId: joinBody.list.membershipInstanceId,
+          expectedVersion: 1,
+          value: null,
+        }),
+      })
+      expect(editorDeniedDel.status).toBe(403)
+      expect((await editorDeniedDel.json() as { error: string }).error).toBe('forbidden_delete')
+
+      const enableCollabDelRes = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowCollaboratorDelete: true }),
+      })
+      expect(enableCollabDelRes.status).toBe(200)
+      expect((await enableCollabDelRes.json() as { list: { allowCollaboratorDelete: boolean } }).list.allowCollaboratorDelete).toBe(true)
+
+      const editorAllowedDel = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: ownerDoneTaskId,
+          membershipInstanceId: joinBody.list.membershipInstanceId,
+          expectedVersion: 1,
+          value: null,
+        }),
+      })
+      expect(editorAllowedDel.status).toBe(200)
+
+      const disableCollabDelRes = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowCollaboratorDelete: false }),
+      })
+      expect(disableCollabDelRes.status).toBe(200)
+      expect((await disableCollabDelRes.json() as { list: { allowCollaboratorDelete: boolean } }).list.allowCollaboratorDelete).toBe(false)
 
       // NUL character in body returns 400 (never 503 PG 22P05)
       const nulRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
@@ -902,7 +1054,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       })
       expect(nulRes.status).toBe(400)
 
-      // Create task -> set categories -> omitted preserve -> explicit [] clear -> replay
+      // Create task -> set tags -> omitted preserve -> explicit [] clear -> replay
       const taskId = crypto.randomUUID()
       const createMutId = crypto.randomUUID()
       const createTaskRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
@@ -916,15 +1068,15 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           value: {
             title: 'Ephemeral Task',
             status: 'notStarted',
-            categories: ['＃ #Work', '蓝色类别'],
+            tags: ['＃ #Work', '蓝色类别'],
           },
         }),
       })
       expect(createTaskRes.status).toBe(200)
-      const createdBody = await createTaskRes.json() as { task: { version: number, value: { categories?: string[] } }, listRevision: string }
-      expect(createdBody.task.value.categories).toEqual(['Work', '蓝色类别'])
+      const createdBody = await createTaskRes.json() as { task: { version: number, value: { tags?: string[] } }, listRevision: string }
+      expect(createdBody.task.value.tags).toEqual(['Work', '蓝色类别'])
 
-      // Omitting categories preserves existing PG JSONB categories
+      // Omitting tags preserves existing PG JSONB tags
       const omitUpdateRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
@@ -937,10 +1089,10 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
         }),
       })
       expect(omitUpdateRes.status).toBe(200)
-      const omittedUpdateBody = await omitUpdateRes.json() as { task: { version: number, value: { categories?: string[] } } }
-      expect(omittedUpdateBody.task.value.categories).toEqual(['Work', '蓝色类别'])
+      const omittedUpdateBody = await omitUpdateRes.json() as { task: { version: number, value: { tags?: string[] } } }
+      expect(omittedUpdateBody.task.value.tags).toEqual(['Work', '蓝色类别'])
 
-      // Explicit [] clears categories in PG JSONB & omits key from response
+      // Explicit [] clears tags in PG JSONB & omits key from response
       const clearMutId = crypto.randomUUID()
       const clearUpdateRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
@@ -950,23 +1102,27 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           taskId,
           membershipInstanceId: list.membershipInstanceId,
           expectedVersion: omittedUpdateBody.task.version,
-          value: { title: 'Ephemeral Task Cleared', status: 'notStarted', categories: [] },
+          value: { title: 'Ephemeral Task Cleared', status: 'notStarted', tags: [] },
         }),
       })
       expect(clearUpdateRes.status).toBe(200)
       const clearedUpdateBody = await clearUpdateRes.json() as { task: { version: number, value: Record<string, unknown> } }
-      expect('categories' in clearedUpdateBody.task.value).toBe(false)
+      expect('tags' in clearedUpdateBody.task.value).toBe(false)
 
-      // Snapshot readback confirms categories were cleared
+      // Snapshot readback confirms tags were cleared
       const snapAfterClear = await app.request(`/v1/shared-lists/${listId}/snapshot`, {
         headers: { Authorization: `Bearer ${owner}` },
       })
       expect(snapAfterClear.status).toBe(200)
-      const snapClearBody = await snapAfterClear.json() as { tasks: Array<{ id: string, value: Record<string, unknown> | null }> }
+      const snapClearBody = await snapAfterClear.json() as {
+        members: Array<{ uid: string, avatarUrl: string | null }>
+        tasks: Array<{ id: string, value: Record<string, unknown> | null }>
+      }
+      expect(snapClearBody.members.find(m => m.uid === owner)?.avatarUrl).toBe('https://api.yunle.fun/v1/avatars/pg-owner-2.webp')
       const clearedTaskSnap = snapClearBody.tasks.find(t => t.id === taskId)
-      expect(clearedTaskSnap?.value && 'categories' in clearedTaskSnap.value).toBe(false)
+      expect(clearedTaskSnap?.value && 'tags' in clearedTaskSnap.value).toBe(false)
 
-      // Reusing clearMutId with omitted categories returns mutation_reused
+      // Reusing clearMutId with omitted tags returns mutation_reused
       const mismatchReplayRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
@@ -990,15 +1146,15 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           taskId,
           membershipInstanceId: list.membershipInstanceId,
           expectedVersion: omittedUpdateBody.task.version,
-          value: { title: 'Ephemeral Task Cleared', status: 'notStarted', categories: [] },
+          value: { title: 'Ephemeral Task Cleared', status: 'notStarted', tags: [] },
         }),
       })
       expect(exactClearReplayRes.status).toBe(200)
 
-      // Personal todo in PGlite: legacy/Microsoft categories preserved verbatim across mutation, replay, and import
+      // Personal todo in PGlite: legacy/Microsoft tags preserved verbatim across mutation, replay, and import
       const personalId = crypto.randomUUID()
       const personalMutId = crypto.randomUUID()
-      const personalLegacyCats = [
+      const personalLegacyTags = [
         '  #LegacyPG ',
         'work',
         'WORK',
@@ -1012,7 +1168,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           id: personalId,
           kind: 'task',
           version: 0,
-          value: { title: 'PG 个人任务', status: 'notStarted', categories: personalLegacyCats },
+          value: { title: 'PG 个人任务', status: 'notStarted', tags: personalLegacyTags },
         }),
       })
       expect(pCreateRes.status).toBe(200)
@@ -1024,7 +1180,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           id: personalId,
           kind: 'task',
           version: 0,
-          value: { title: 'PG 个人任务', status: 'notStarted', categories: personalLegacyCats },
+          value: { title: 'PG 个人任务', status: 'notStarted', tags: personalLegacyTags },
         }),
       })
       expect(pReplayRes.status).toBe(200)
@@ -1032,8 +1188,8 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
         headers: { Authorization: `Bearer ${owner}` },
       })
       expect(pSyncRes.status).toBe(200)
-      const pSyncBody = await pSyncRes.json() as { records: Array<{ id: string, value: { categories?: string[] } | null }> }
-      expect(pSyncBody.records.find(r => r.id === personalId)?.value?.categories).toEqual(personalLegacyCats)
+      const pSyncBody = await pSyncRes.json() as { records: Array<{ id: string, value: { tags?: string[] } | null }> }
+      expect(pSyncBody.records.find(r => r.id === personalId)?.value?.tags).toEqual(personalLegacyTags)
 
       const delTaskRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
@@ -1060,7 +1216,7 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
           value: {
             title: 'Ephemeral Task',
             status: 'notStarted',
-            categories: ['＃ #Work', '蓝色类别'],
+            tags: ['＃ #Work', '蓝色类别'],
           },
         }),
       })
@@ -1074,10 +1230,67 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
         headers: { Authorization: `Bearer ${editor}` },
       })
       expect(snap200.status).toBe(200)
+      const snap200Body = await snap200.json() as { list: { groupTags: string[] } }
+      expect(snap200Body.list.groupTags).toEqual([])
       const snap304 = await app.request(`/v1/shared-lists/${listId}/snapshot`, {
         headers: { 'Authorization': `Bearer ${editor}`, 'If-None-Match': `W/"${deletedBody.listRevision}"` },
       })
       expect(snap304.status).toBe(304)
+
+      // Editor updates groupTags and runs atomic tag rename/merge via PostgreSQL functions
+      const pgGroupRes = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groupTags: ['Alpha', 'Beta'],
+        }),
+      })
+      expect(pgGroupRes.status).toBe(200)
+      expect(((await pgGroupRes.json()) as { list: { groupTags: string[] } }).list.groupTags).toEqual(['Alpha', 'Beta'])
+
+      const pgEditorTitleRes = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'ShouldFail',
+          groupTags: ['Gamma'],
+        }),
+      })
+      expect(pgEditorTitleRes.status).toBe(403)
+
+      const renameTaskId = crypto.randomUUID()
+      const editorSnap = await (await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })).json() as { list: { membershipInstanceId: string } }
+      const createRenameTaskRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: renameTaskId,
+          membershipInstanceId: editorSnap.list.membershipInstanceId,
+          expectedVersion: 0,
+          value: {
+            title: 'PG Rename Target',
+            status: 'notStarted',
+            tags: ['Alpha', 'Beta'],
+          },
+        }),
+      })
+      expect(createRenameTaskRes.status).toBe(200)
+
+      const pgRenameRes = await app.request(`/v1/shared-lists/${listId}/tags/rename`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromTag: 'Beta', toTag: 'Alpha' }),
+      })
+      expect(pgRenameRes.status).toBe(200)
+      const pgRenameBody = await pgRenameRes.json() as {
+        list: { groupTags: string[] }
+        updatedTaskCount: number
+      }
+      expect(pgRenameBody.list.groupTags).toEqual(['Alpha'])
+      expect(pgRenameBody.updatedTaskCount).toBe(1)
 
       // Remove editor -> delete list -> verify child purge as owner role
       const remRes = await app.request(`/v1/shared-lists/${listId}/members/${editor}`, {

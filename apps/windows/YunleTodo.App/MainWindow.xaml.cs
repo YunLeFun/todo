@@ -1,8 +1,12 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
+using System.Text.Json;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.Storage.Pickers;
 using Windows.System;
 using WinRT.Interop;
@@ -31,6 +35,18 @@ public sealed partial class MainWindow : Window
     private SharedListSnapshot? _activeSharedSnapshot;
     private string? _activeSharedEtag;
     private SharedTaskRecord? _selectedSharedTask;
+    private readonly Dictionary<string, TodoTaskViewMode> _sharedViewModeByListId = new(StringComparer.Ordinal);
+    private string? _draggingGroupId;
+    private string? _draggingListId;
+    private string? _lastSyncedSharedProfileKey;
+    private string? _activeSharedListIdForFilter;
+    private TodoTagFilter _sharedTagFilter = TodoTagFilter.All;
+
+    private static readonly string ViewModesSettingsPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "YunLeFun",
+        "Todo",
+        "view-modes.json");
 
     public TodoWorkspaceViewModel ViewModel => _app.ViewModel;
 
@@ -39,8 +55,7 @@ public sealed partial class MainWindow : Window
         _app = app;
         InitializeComponent();
 
-        CustomListsView.ItemsSource = ViewModel.CustomLists;
-        CategoriesListView.ItemsSource = ViewModel.Categories;
+        TagsListView.ItemsSource = ViewModel.Tags;
         SharedListsView.ItemsSource = _sharedLists;
         ActiveTasksView.ItemsSource = ViewModel.ActiveTasks;
         CompletedTasksView.ItemsSource = ViewModel.CompletedTasks;
@@ -49,6 +64,7 @@ public sealed partial class MainWindow : Window
         ChecklistView.ItemsSource = ViewModel.SelectedChecklistItems;
         AttachmentsListView.ItemsSource = ViewModel.SelectedAttachments;
         NoticesListView.ItemsSource = ViewModel.Notices;
+        LoadPersistedViewModes();
 
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
 
@@ -171,7 +187,8 @@ public sealed partial class MainWindow : Window
         AllCountText.Text = ViewModel.AllActiveCount.ToString();
         InboxCountText.Text = ViewModel.InboxCount.ToString();
 
-        CategoriesSection.Visibility = ViewModel.Categories.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        TagsSection.Visibility = ViewModel.Tags.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        RebuildPersonalListsSidebar();
 
         GuestMergeInfoBar.IsOpen = ViewModel.HasMigratableGuestData;
         GuestMergeInfoBar.Message = ViewModel.HasMigratableGuestData
@@ -190,17 +207,33 @@ public sealed partial class MainWindow : Window
 
         if (_isSharedMode && _activeSharedSnapshot is not null)
         {
+            var isByTag = GetCurrentSharedViewMode(_activeSharedSnapshot.List.Id) == TodoTaskViewMode.ByTag;
             CurrentViewTitleText.Text = $"{_activeSharedSnapshot.List.Title} (共享)";
             PendingOutboxText.Text = $"成员 {_activeSharedSnapshot.Members.Count} 人";
             PersonalTasksScroll.Visibility = Visibility.Collapsed;
             SharedTasksScroll.Visibility = Visibility.Visible;
             MyDaySuggestionsButton.Visibility = Visibility.Collapsed;
             SharedManageButton.Visibility = Visibility.Visible;
+            SharedGroupTagsButton.Visibility = Visibility.Visible;
             SharedRefreshButton.Visibility = Visibility.Visible;
+            ViewModeToggleButton.Content = isByTag ? "平铺视图" : "按标签分组";
+            RebuildSharedTagFilterStrip();
+            if (isByTag)
+            {
+                SharedActiveTasksView.Visibility = Visibility.Collapsed;
+                SharedGroupedTasksPanel.Visibility = Visibility.Visible;
+                RebuildSharedGroupedTasks();
+            }
+            else
+            {
+                SharedGroupedTasksPanel.Visibility = Visibility.Collapsed;
+                SharedActiveTasksView.Visibility = Visibility.Visible;
+            }
             SyncSharedInspectorFromSelection();
         }
         else
         {
+            var isByTag = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag;
             CurrentViewTitleText.Text = ViewModel.CurrentViewTitle;
             PendingOutboxText.Text = ViewModel.PendingOutboxCount > 0 ? $"待同步变更: {ViewModel.PendingOutboxCount}" : "";
             PersonalTasksScroll.Visibility = Visibility.Visible;
@@ -209,16 +242,33 @@ public sealed partial class MainWindow : Window
                 ? Visibility.Visible
                 : Visibility.Collapsed;
             SharedManageButton.Visibility = Visibility.Collapsed;
+            SharedGroupTagsButton.Visibility = Visibility.Collapsed;
             SharedRefreshButton.Visibility = Visibility.Collapsed;
+            ViewModeToggleButton.Content = isByTag ? "平铺视图" : "按标签分组";
+            RebuildPersonalTagFilterStrip();
+            if (isByTag)
+            {
+                ActiveTasksView.Visibility = Visibility.Collapsed;
+                PersonalGroupedTasksPanel.Visibility = Visibility.Visible;
+                RebuildPersonalGroupedTasks();
+            }
+            else
+            {
+                PersonalGroupedTasksPanel.Visibility = Visibility.Collapsed;
+                ActiveTasksView.Visibility = Visibility.Visible;
+            }
             CompletedExpander.Header = $"已完成 ({ViewModel.CompletedTasks.Count})";
             SyncInspectorFromViewModel();
         }
+        RebuildQuickAddAutocomplete();
     }
 
     private void ExitSharedMode()
     {
         _isSharedMode = false;
         _selectedSharedTask = null;
+        _activeSharedListIdForFilter = null;
+        _sharedTagFilter = TodoTagFilter.All;
         SharedListsView.SelectedItem = null;
     }
 
@@ -241,7 +291,7 @@ public sealed partial class MainWindow : Window
         {
             InspectorTitleBox.Text = ViewModel.DraftTitle;
             InspectorNoteBox.Text = ViewModel.DraftNote;
-            InspectorCategoriesBox.Text = ViewModel.DraftCategoriesText;
+            InspectorTagsBox.Text = ViewModel.DraftTagsText;
             InspectorDuePicker.Date = ViewModel.DraftDueDate;
 
             InspectorReminderToggle.IsOn = ViewModel.DraftReminderEnabled;
@@ -299,7 +349,7 @@ public sealed partial class MainWindow : Window
 
         SharedInspectorTitleBox.Text = task.Value?.Title ?? "";
         SharedNoteBox.Text = task.Value?.Body?.Content ?? "";
-        SharedCategoriesBox.Text = task.Value?.Categories is { Count: > 0 } c ? string.Join(", ", c) : "";
+        SharedTagsBox.Text = task.Value?.Tags is { Count: > 0 } t ? string.Join(", ", t) : "";
         SharedDuePicker.Date = task.Value?.DueDate is { } due
             ? new DateTimeOffset(due.ToDateTime(TimeOnly.MinValue))
             : null;
@@ -319,6 +369,13 @@ public sealed partial class MainWindow : Window
                 selectedAssignee = item;
         }
         SharedAssigneeCombo.SelectedItem = selectedAssignee;
+
+        var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
+        var canDelete = _activeSharedSnapshot.List.CanDeleteTask(task, subject);
+        SharedInspectorDeleteBtn.IsEnabled = canDelete;
+        ToolTipService.SetToolTip(
+            SharedInspectorDeleteBtn,
+            canDelete ? "删除此共享待办" : "仅清单拥有者或该待办创建者可删（拥有者可在管理设置中开启协作者删除权限）");
     }
 
     private async void OnSignInClick(object sender, RoutedEventArgs e) =>
@@ -357,6 +414,7 @@ public sealed partial class MainWindow : Window
         ExitSharedMode();
         _sharedLists.Clear();
         _activeSharedSnapshot = null;
+        _lastSyncedSharedProfileKey = null;
         await _app.ClearCurrentSharedCacheAsync();
         await _app.Coordinator.AuthClient.SignOutAsync();
         await _app.HandleAuthStateTransitionAsync(_app.Coordinator.AuthClient.CurrentSnapshot, triggerSync: false);
@@ -570,31 +628,26 @@ public sealed partial class MainWindow : Window
         if (sender is FrameworkElement { Tag: string tag } && Enum.TryParse<TodoSmartFilter>(tag, out var filter))
         {
             ExitSharedMode();
-            CustomListsView.SelectedItem = null;
-            CategoriesListView.SelectedItem = null;
+            TagsListView.SelectedItem = null;
             ViewModel.SelectSmartFilter(filter);
             SyncAllUiFromViewModel();
         }
     }
 
-    private void OnCustomListSelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void SelectCustomListFromSidebar(string listId)
     {
-        if (CustomListsView.SelectedItem is TodoListItem list)
-        {
-            ExitSharedMode();
-            CategoriesListView.SelectedItem = null;
-            ViewModel.SelectCustomList(list.Id);
-            SyncAllUiFromViewModel();
-        }
+        ExitSharedMode();
+        TagsListView.SelectedItem = null;
+        ViewModel.SelectCustomList(listId);
+        SyncAllUiFromViewModel();
     }
 
-    private void OnCategorySelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void OnTagSelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (CategoriesListView.SelectedItem is string category)
+        if (TagsListView.SelectedItem is string tag)
         {
             ExitSharedMode();
-            CustomListsView.SelectedItem = null;
-            ViewModel.SelectCategoryFilter(category);
+            ViewModel.SelectTagFilter(tag);
             SyncAllUiFromViewModel();
         }
     }
@@ -735,8 +788,415 @@ public sealed partial class MainWindow : Window
             await ViewModel.DeleteListAsync(listId);
     }
 
+    private void RebuildPersonalListsSidebar()
+    {
+        PersonalListsContainer.Children.Clear();
+        var buckets = ViewModel.ListGroupBuckets;
+        Brush dropBrush = new SolidColorBrush(Microsoft.UI.Colors.DodgerBlue);
+        if (Application.Current.Resources.TryGetValue("AccentFillColorDefaultBrush", out var accentObj) && accentObj is Brush accentBrush)
+            dropBrush = accentBrush;
+
+        for (var i = 0; i < buckets.Count; i++)
+        {
+            var bucket = buckets[i];
+            var index = i;
+            var groupPanel = new StackPanel { Spacing = 2 };
+            var groupBorder = new Border
+            {
+                CornerRadius = new CornerRadius(6),
+                BorderBrush = dropBrush,
+                BorderThickness = new Thickness(0),
+                AllowDrop = true,
+                Child = groupPanel,
+            };
+
+            var headerGrid = new Grid
+            {
+                ColumnDefinitions =
+                {
+                    new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                    new ColumnDefinition { Width = GridLength.Auto },
+                },
+                ColumnSpacing = 4,
+                CanDrag = buckets.Count > 1,
+            };
+            headerGrid.DragStarting += (_, args) =>
+            {
+                _draggingListId = null;
+                _draggingGroupId = bucket.GroupId;
+                args.Data.RequestedOperation = DataPackageOperation.Move;
+                args.Data.SetText($"group:{bucket.GroupId}");
+            };
+            headerGrid.DropCompleted += (_, _) =>
+            {
+                _draggingGroupId = null;
+                _draggingListId = null;
+            };
+
+            var toggleBtn = new Button
+            {
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalContentAlignment.Stretch,
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(6, 5, 6, 5),
+            };
+            var toggleContent = new Grid
+            {
+                ColumnDefinitions =
+                {
+                    new ColumnDefinition { Width = GridLength.Auto },
+                    new ColumnDefinition { Width = GridLength.Auto },
+                    new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                    new ColumnDefinition { Width = GridLength.Auto },
+                },
+                ColumnSpacing = 6,
+            };
+            var chevron = new FontIcon
+            {
+                Glyph = bucket.IsCollapsed ? "\uE76C" : "\uE70D",
+                FontSize = 10,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var folderIcon = new FontIcon
+            {
+                Glyph = "\uE8B7",
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            var groupTitle = new TextBlock
+            {
+                Text = bucket.Name,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            Grid.SetColumn(chevron, 0);
+            Grid.SetColumn(folderIcon, 1);
+            Grid.SetColumn(groupTitle, 2);
+            toggleContent.Children.Add(chevron);
+            toggleContent.Children.Add(folderIcon);
+            toggleContent.Children.Add(groupTitle);
+
+            if (bucket.IsCollapsed && bucket.OpenTaskCount > 0)
+            {
+                var countBadge = new TextBlock
+                {
+                    Text = bucket.OpenTaskCount.ToString(),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Opacity = 0.7,
+                };
+                Grid.SetColumn(countBadge, 3);
+                toggleContent.Children.Add(countBadge);
+            }
+
+            toggleBtn.Content = toggleContent;
+            toggleBtn.Click += async (_, _) => await ViewModel.ToggleListGroupCollapsedAsync(bucket.GroupId);
+
+            var flyout = CreateGroupMenuFlyout(bucket, index, buckets.Count);
+            headerGrid.ContextFlyout = flyout;
+
+            var moreBtn = new Button
+            {
+                Padding = new Thickness(6, 4, 6, 4),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                Content = new FontIcon { Glyph = "\uE712", FontSize = 11 },
+                Flyout = CreateGroupMenuFlyout(bucket, index, buckets.Count),
+            };
+            ToolTipService.SetToolTip(moreBtn, "分组操作");
+
+            Grid.SetColumn(toggleBtn, 0);
+            Grid.SetColumn(moreBtn, 1);
+            headerGrid.Children.Add(toggleBtn);
+            headerGrid.Children.Add(moreBtn);
+            groupPanel.Children.Add(headerGrid);
+
+            if (!bucket.IsCollapsed)
+            {
+                foreach (var list in bucket.Lists)
+                    groupPanel.Children.Add(CreateSidebarCustomListRow(list, indented: true, dropBrush: dropBrush));
+            }
+
+            groupBorder.DragOver += (_, args) =>
+            {
+                if (_draggingGroupId is string draggedGid
+                    && !string.Equals(draggedGid, bucket.GroupId, StringComparison.OrdinalIgnoreCase))
+                {
+                    args.AcceptedOperation = DataPackageOperation.Move;
+                    args.DragUIOverride.Caption = "移动到此处";
+                    var insertAfter = args.GetPosition(groupBorder).Y >= groupBorder.ActualHeight / 2;
+                    groupBorder.BorderThickness = insertAfter
+                        ? new Thickness(0, 0, 0, 2)
+                        : new Thickness(0, 2, 0, 0);
+                }
+                else if (_draggingListId is not null)
+                {
+                    args.AcceptedOperation = DataPackageOperation.Move;
+                    args.DragUIOverride.Caption = $"移入「{bucket.Name}」";
+                    groupBorder.BorderThickness = new Thickness(1);
+                }
+            };
+            groupBorder.DragLeave += (_, _) =>
+            {
+                groupBorder.BorderThickness = new Thickness(0);
+            };
+            groupBorder.Drop += async (_, args) =>
+            {
+                groupBorder.BorderThickness = new Thickness(0);
+                if (_draggingGroupId is string draggedGid
+                    && !string.Equals(draggedGid, bucket.GroupId, StringComparison.OrdinalIgnoreCase))
+                {
+                    var insertAfter = args.GetPosition(groupBorder).Y >= groupBorder.ActualHeight / 2;
+                    _draggingGroupId = null;
+                    _draggingListId = null;
+
+                    var currentIds = ViewModel.ListGroupBuckets.Select(b => b.GroupId).ToList();
+                    var remaining = currentIds
+                        .Where(id => !string.Equals(id, draggedGid, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    var targetIdx = remaining.FindIndex(id => string.Equals(id, bucket.GroupId, StringComparison.OrdinalIgnoreCase));
+                    if (targetIdx >= 0)
+                    {
+                        var insertAt = insertAfter ? targetIdx + 1 : targetIdx;
+                        remaining.Insert(insertAt, draggedGid);
+                        await ViewModel.ReorderListGroupsAsync(remaining);
+                    }
+                }
+                else if (_draggingListId is string draggedLid)
+                {
+                    _draggingGroupId = null;
+                    _draggingListId = null;
+                    await ViewModel.SetListGroupAsync(draggedLid, bucket.GroupId, bucket.Name);
+                }
+            };
+
+            PersonalListsContainer.Children.Add(groupBorder);
+        }
+
+        foreach (var list in ViewModel.UngroupedLists)
+            PersonalListsContainer.Children.Add(CreateSidebarCustomListRow(list, indented: false, dropBrush: dropBrush));
+    }
+
+    private MenuFlyout CreateGroupMenuFlyout(TodoListGroupBucket bucket, int index, int total)
+    {
+        var flyout = new MenuFlyout();
+        if (index > 0)
+        {
+            var moveUpItem = new MenuFlyoutItem { Text = "上移分组" };
+            moveUpItem.Click += async (_, _) => await ViewModel.MoveListGroupAsync(bucket.GroupId, -1);
+            flyout.Items.Add(moveUpItem);
+        }
+        if (index < total - 1)
+        {
+            var moveDownItem = new MenuFlyoutItem { Text = "下移分组" };
+            moveDownItem.Click += async (_, _) => await ViewModel.MoveListGroupAsync(bucket.GroupId, 1);
+            flyout.Items.Add(moveDownItem);
+        }
+        if (total > 1)
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+        var renameItem = new MenuFlyoutItem { Text = "重命名分组" };
+        renameItem.Click += async (_, _) => await OnRenameGroupAsync(bucket);
+        flyout.Items.Add(renameItem);
+
+        var ungroupItem = new MenuFlyoutItem { Text = "解散分组" };
+        ungroupItem.Click += async (_, _) => await OnUngroupAsync(bucket);
+        flyout.Items.Add(ungroupItem);
+
+        return flyout;
+    }
+
+    private UIElement CreateSidebarCustomListRow(TodoListItem list, bool indented, Brush dropBrush)
+    {
+        var isSelected = !_isSharedMode
+            && ViewModel.CurrentFilter == TodoSmartFilter.CustomList
+            && string.Equals(ViewModel.SelectedListId, list.Id, StringComparison.OrdinalIgnoreCase);
+
+        Brush rowBackground = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+        if (isSelected && Application.Current.Resources.TryGetValue("SubtleFillColorSecondaryBrush", out var brushObj) && brushObj is Brush selectedBrush)
+            rowBackground = selectedBrush;
+
+        var container = new Border
+        {
+            CornerRadius = new CornerRadius(6),
+            Background = rowBackground,
+            BorderBrush = dropBrush,
+            BorderThickness = new Thickness(0),
+            Margin = indented ? new Thickness(16, 0, 0, 0) : new Thickness(0),
+            CanDrag = true,
+            AllowDrop = !indented,
+        };
+        container.DragStarting += (_, args) =>
+        {
+            _draggingGroupId = null;
+            _draggingListId = list.Id;
+            args.Data.RequestedOperation = DataPackageOperation.Move;
+            args.Data.SetText($"list:{list.Id}");
+        };
+        container.DropCompleted += (_, _) =>
+        {
+            _draggingGroupId = null;
+            _draggingListId = null;
+        };
+        if (!indented)
+        {
+            container.DragOver += (_, args) =>
+            {
+                if (_draggingListId is not null)
+                {
+                    args.AcceptedOperation = DataPackageOperation.Move;
+                    args.DragUIOverride.Caption = "移出分组";
+                    container.BorderThickness = new Thickness(1);
+                }
+            };
+            container.DragLeave += (_, _) =>
+            {
+                container.BorderThickness = new Thickness(0);
+            };
+            container.Drop += async (_, _) =>
+            {
+                container.BorderThickness = new Thickness(0);
+                if (_draggingListId is string draggedLid)
+                {
+                    _draggingGroupId = null;
+                    _draggingListId = null;
+                    await ViewModel.SetListGroupAsync(draggedLid, null, null);
+                }
+            };
+        }
+
+        var grid = new Grid
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto },
+                new ColumnDefinition { Width = GridLength.Auto },
+                new ColumnDefinition { Width = GridLength.Auto },
+            },
+            ColumnSpacing = 2,
+            Padding = new Thickness(4, 2, 2, 2),
+        };
+
+        var selectBtn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalContentAlignment.Stretch,
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(4, 4, 4, 4),
+        };
+        var labelGrid = new Grid
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                new ColumnDefinition { Width = GridLength.Auto },
+            },
+            ColumnSpacing = 6,
+        };
+        var titleBlock = new TextBlock
+        {
+            Text = list.Title,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+        };
+        var countBlock = new TextBlock
+        {
+            Text = list.ActiveTaskCount > 0 ? list.ActiveTaskCountText : "",
+            VerticalAlignment = VerticalAlignment.Center,
+            Opacity = 0.7,
+        };
+        Grid.SetColumn(titleBlock, 0);
+        Grid.SetColumn(countBlock, 1);
+        labelGrid.Children.Add(titleBlock);
+        labelGrid.Children.Add(countBlock);
+        selectBtn.Content = labelGrid;
+        selectBtn.Click += (_, _) => SelectCustomListFromSidebar(list.Id);
+
+        var groupBtn = new Button
+        {
+            Padding = new Thickness(4),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Tag = list.Id,
+            Content = new FontIcon { Glyph = "\uE8B7", FontSize = 11 },
+        };
+        ToolTipService.SetToolTip(groupBtn, "设置分组");
+        groupBtn.Click += OnGroupListClick;
+
+        var renameBtn = new Button
+        {
+            Padding = new Thickness(4),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Tag = list.Id,
+            Content = new FontIcon { Glyph = "\uE70F", FontSize = 11 },
+        };
+        ToolTipService.SetToolTip(renameBtn, "重命名清单");
+        renameBtn.Click += OnRenameListClick;
+
+        var deleteBtn = new Button
+        {
+            Padding = new Thickness(4),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Tag = list.Id,
+            Content = new FontIcon { Glyph = "\uE74D", FontSize = 11 },
+        };
+        ToolTipService.SetToolTip(deleteBtn, "删除清单");
+        deleteBtn.Click += OnDeleteListClick;
+
+        Grid.SetColumn(selectBtn, 0);
+        Grid.SetColumn(groupBtn, 1);
+        Grid.SetColumn(renameBtn, 2);
+        Grid.SetColumn(deleteBtn, 3);
+        grid.Children.Add(selectBtn);
+        grid.Children.Add(groupBtn);
+        grid.Children.Add(renameBtn);
+        grid.Children.Add(deleteBtn);
+
+        container.Child = grid;
+        return container;
+    }
+
+    private async Task OnRenameGroupAsync(TodoListGroupBucket bucket)
+    {
+        var input = new TextBox { Text = bucket.Name };
+        var dialog = new ContentDialog
+        {
+            Title = "重命名分组",
+            Content = input,
+            PrimaryButtonText = "保存",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(input.Text))
+            await ViewModel.RenameListGroupAsync(bucket.GroupId, input.Text);
+    }
+
+    private async Task OnUngroupAsync(TodoListGroupBucket bucket)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = $"解散分组「{bucket.Name}」？",
+            Content = "解散分组不会删除清单与待办，组内清单将恢复为未分组。",
+            PrimaryButtonText = "解散分组",
+            CloseButtonText = "取消",
+            XamlRoot = RootGrid.XamlRoot,
+        };
+
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+            await ViewModel.UngroupListsAsync(bucket.GroupId);
+    }
+
     private async void OnMigrateGuestClick(object sender, RoutedEventArgs e) =>
         await ViewModel.MigrateGuestDataAsync();
+
+    private void OnQuickAddTextChanged(object sender, TextChangedEventArgs e) =>
+        RebuildQuickAddAutocomplete();
 
     private async void OnQuickAddClick(object sender, RoutedEventArgs e) =>
         await SubmitQuickAddAsync();
@@ -765,10 +1225,28 @@ public sealed partial class MainWindow : Window
         await ViewModel.QuickAddTaskAsync(title);
     }
 
+    private static void PlayTaskInteractionSound(bool isCompleting)
+    {
+        try
+        {
+            ElementSoundPlayer.Play(isCompleting ? ElementSoundKind.Invoke : ElementSoundKind.MovePrevious);
+        }
+        catch
+        {
+            // Ignore audio playback issues in headless or unsupported audio configurations.
+        }
+    }
+
     private async void OnToggleTaskCompletedClick(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string taskId })
+        {
+            var existing = ViewModel.ActiveTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase))
+                ?? ViewModel.CompletedTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+            var isCompleting = existing is null || !existing.IsCompleted;
             await ViewModel.ToggleTaskCompletedAsync(taskId);
+            PlayTaskInteractionSound(isCompleting);
+        }
     }
 
     private async void OnToggleTaskImportantClick(object sender, RoutedEventArgs e)
@@ -1029,7 +1507,7 @@ public sealed partial class MainWindow : Window
     {
         ViewModel.DraftTitle = InspectorTitleBox.Text;
         ViewModel.DraftNote = InspectorNoteBox.Text;
-        ViewModel.DraftCategoriesText = InspectorCategoriesBox.Text;
+        ViewModel.DraftTagsText = InspectorTagsBox.Text;
         await ViewModel.SaveSelectedTaskDraftAsync();
     }
 
@@ -1063,11 +1541,50 @@ public sealed partial class MainWindow : Window
     private async void OnRefreshSharedListsClick(object sender, RoutedEventArgs e) =>
         await RefreshSharedListsAsync();
 
+    private async Task SyncSharedProfileIfNeededAsync(string subject)
+    {
+        var displayName = ViewModel.AccountDisplayName?.Trim();
+        if (string.IsNullOrEmpty(displayName))
+            return;
+
+        var avatarUrl = string.IsNullOrWhiteSpace(ViewModel.AccountAvatarUrl)
+            ? null
+            : ViewModel.AccountAvatarUrl.Trim();
+        var key = $"{subject}|{displayName}|{avatarUrl ?? "__null__"}";
+        if (string.Equals(_lastSyncedSharedProfileKey, key, StringComparison.Ordinal))
+            return;
+
+        try
+        {
+            _ = await _app.SharedApiClient.UpsertProfileAsync(
+                displayName,
+                subject,
+                avatarUrl,
+                updateAvatar: true);
+            if (string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal))
+                _lastSyncedSharedProfileKey = key;
+        }
+        catch
+        {
+            // Non-blocking profile sync.
+        }
+    }
+
+    private static bool IsLoopbackOrigin(string? origin)
+    {
+        if (string.IsNullOrWhiteSpace(origin) || !Uri.TryCreate(origin, UriKind.Absolute, out var uri))
+            return false;
+        var host = uri.Host.ToLowerInvariant();
+        return host is "localhost" or "127.0.0.1" or "::1" or "[::1]" || host.EndsWith(".localhost", StringComparison.Ordinal);
+    }
+
     private async Task RefreshSharedListsAsync()
     {
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         if (ViewModel.AuthStatus != AuthSessionStatus.Authenticated || string.IsNullOrWhiteSpace(subject))
             return;
+
+        await SyncSharedProfileIfNeededAsync(subject);
 
         var store = _app.GetActiveSharedListsStore();
         if (store is not null)
@@ -1099,10 +1616,14 @@ public sealed partial class MainWindow : Window
     {
         if (SharedListsView.SelectedItem is SharedListSummary selected)
         {
-            CustomListsView.SelectedItem = null;
-            CategoriesListView.SelectedItem = null;
+            TagsListView.SelectedItem = null;
             _isSharedMode = true;
             _selectedSharedTask = null;
+            if (!string.Equals(_activeSharedListIdForFilter, selected.Id, StringComparison.Ordinal))
+            {
+                _activeSharedListIdForFilter = selected.Id;
+                _sharedTagFilter = TodoTagFilter.All;
+            }
             await LoadSharedSnapshotAsync(selected.Id, forceRefresh: false);
         }
     }
@@ -1166,9 +1687,17 @@ public sealed partial class MainWindow : Window
 
         if (_activeSharedSnapshot is not null)
         {
+            if (!string.Equals(_activeSharedListIdForFilter, _activeSharedSnapshot.List.Id, StringComparison.Ordinal))
+            {
+                _activeSharedListIdForFilter = _activeSharedSnapshot.List.Id;
+                _sharedTagFilter = TodoTagFilter.All;
+            }
+
             foreach (var task in _activeSharedSnapshot.Tasks)
             {
                 if (task.DeletedAt is not null || task.Value is null)
+                    continue;
+                if (!_sharedTagFilter.Matches(task.Value.Tags))
                     continue;
                 if (task.IsCompleted)
                     _sharedCompletedTasks.Add(task);
@@ -1209,7 +1738,8 @@ public sealed partial class MainWindow : Window
                     id: Guid.NewGuid().ToString("D").ToLowerInvariant(),
                     title: box.Text.Trim(),
                     displayName: ViewModel.AccountDisplayName,
-                    expectedSubject: subject);
+                    expectedSubject: subject,
+                    avatarUrl: ViewModel.AccountAvatarUrl);
                 await RefreshSharedListsAsync();
                 _isSharedMode = true;
                 await LoadSharedSnapshotAsync(created.Id, forceRefresh: true);
@@ -1266,7 +1796,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 var preview = await _app.SharedApiClient.PreviewInviteAsync(token, subject);
-                var joined = await _app.SharedApiClient.JoinInviteAsync(token, ViewModel.AccountDisplayName, subject);
+                var joined = await _app.SharedApiClient.JoinInviteAsync(token, ViewModel.AccountDisplayName, subject, ViewModel.AccountAvatarUrl);
                 await RefreshSharedListsAsync();
                 _isSharedMode = true;
                 await LoadSharedSnapshotAsync(joined.List.Id, forceRefresh: true);
@@ -1306,17 +1836,103 @@ public sealed partial class MainWindow : Window
             };
             stack.Children.Add(createInviteBtn);
             stack.Children.Add(shareLinkBox);
+
+            var suppressPolicyToggle = false;
+            var collabDeleteToggle = new ToggleSwitch
+            {
+                Header = "允许协作者删除任意待办",
+                OnContent = "已开启（所有协作者均可删）",
+                OffContent = "仅拥有者或提出人可删",
+                IsOn = list.AllowCollaboratorDelete,
+            };
+            collabDeleteToggle.Toggled += async (_, _) =>
+            {
+                if (suppressPolicyToggle)
+                    return;
+                var nextAllow = collabDeleteToggle.IsOn;
+                collabDeleteToggle.IsEnabled = false;
+                try
+                {
+                    var updated = await _app.SharedApiClient.UpdateSharedListAsync(
+                        list.Id,
+                        title: null,
+                        allowCollaboratorDelete: nextAllow,
+                        subject);
+                    if (_activeSharedSnapshot is not null && string.Equals(_activeSharedSnapshot.List.Id, list.Id, StringComparison.Ordinal))
+                    {
+                        _activeSharedSnapshot = _activeSharedSnapshot with
+                        {
+                            List = _activeSharedSnapshot.List with
+                            {
+                                AllowCollaboratorDelete = updated.AllowCollaboratorDelete,
+                                ListRevision = updated.ListRevision,
+                                UpdatedAt = updated.UpdatedAt,
+                            },
+                        };
+                        SyncSharedInspectorFromSelection();
+                    }
+                    await RefreshSharedListsAsync();
+                }
+                catch (Exception ex)
+                {
+                    suppressPolicyToggle = true;
+                    collabDeleteToggle.IsOn = !nextAllow;
+                    suppressPolicyToggle = false;
+                    ViewModel.StatusBannerMessage = $"更新协作权限失败：{ex.Message}";
+                }
+                finally
+                {
+                    collabDeleteToggle.IsEnabled = true;
+                }
+            };
+            stack.Children.Add(collabDeleteToggle);
+        }
+        else
+        {
+            stack.Children.Add(new TextBlock
+            {
+                Text = list.AllowCollaboratorDelete
+                    ? "协作删除权限：已开启（协作者可删除任意待办）"
+                    : "协作删除权限：仅拥有者或待办提出人可删",
+                Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
+                TextWrapping = TextWrapping.Wrap,
+            });
         }
 
         stack.Children.Add(new TextBlock { Text = $"成员列表（{_activeSharedSnapshot.Members.Count} 人）", Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style });
+        var allowLoopbackAvatar = IsLoopbackOrigin(_app.Deployment.AuthIssuerUrl);
         foreach (var member in _activeSharedSnapshot.Members)
         {
-            var row = new Grid { ColumnDefinitions = { new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }, new ColumnDefinition { Width = GridLength.Auto } }, ColumnSpacing = 8 };
-            row.Children.Add(new TextBlock { Text = $"{(string.IsNullOrWhiteSpace(member.DisplayName) ? member.Uid : member.DisplayName)} · {member.RoleLabel}", VerticalAlignment = VerticalAlignment.Center });
+            var memberLabel = string.IsNullOrWhiteSpace(member.DisplayName) ? member.Uid : member.DisplayName;
+            var safeAvatar = OAuthProtocol.SanitizeAvatarUrl(member.AvatarUrl, allowLoopbackAvatar);
+            var avatar = new PersonPicture
+            {
+                Width = 28,
+                Height = 28,
+                DisplayName = memberLabel,
+                ProfilePicture = safeAvatar is not null && Uri.TryCreate(safeAvatar, UriKind.Absolute, out var avatarUri)
+                    ? new BitmapImage(avatarUri)
+                    : null,
+            };
+            var row = new Grid
+            {
+                ColumnDefinitions =
+                {
+                    new ColumnDefinition { Width = GridLength.Auto },
+                    new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
+                    new ColumnDefinition { Width = GridLength.Auto },
+                },
+                ColumnSpacing = 8,
+            };
+            Grid.SetColumn(avatar, 0);
+            row.Children.Add(avatar);
+            var labelBlock = new TextBlock { Text = $"{memberLabel} · {member.RoleLabel}", VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetColumn(labelBlock, 1);
+            row.Children.Add(labelBlock);
             if (list.IsOwner && !member.IsOwner)
             {
                 var removeBtn = new Button { Content = "移除" };
-                Grid.SetColumn(removeBtn, 1);
+                Grid.SetColumn(removeBtn, 2);
                 removeBtn.Click += async (_, _) =>
                 {
                     await _app.SharedApiClient.RemoveMemberAsync(list.Id, member.Uid, subject);
@@ -1358,16 +1974,31 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task CreateSharedTaskAsync(string title)
+    private Task CreateSharedTaskAsync(string rawInput) =>
+        CreateSharedTaskAsync(rawInput, presetTags: null);
+
+    private async Task CreateSharedTaskAsync(string rawInput, IReadOnlyList<string>? presetTags)
     {
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         if (_activeSharedSnapshot is null || string.IsNullOrWhiteSpace(subject))
             return;
 
+        IReadOnlyList<string> resolvedPreset = presetTags is { Count: > 0 }
+            ? presetTags
+            : (_sharedTagFilter.SelectedTagString is { } activeFilterTag ? [activeFilterTag] : []);
+        var parsed = TodoTagHelper.ParseQuickAddTags(rawInput, resolvedPreset);
+        if (string.IsNullOrWhiteSpace(parsed.Title))
+            return;
+
         await ExecuteSharedMutationAsync(
             taskId: Guid.NewGuid().ToString("D").ToLowerInvariant(),
             expectedVersion: 0,
-            value: new SharedTaskValue { Title = title, Status = TodoStatus.NotStarted },
+            value: new SharedTaskValue
+            {
+                Title = parsed.Title,
+                Status = TodoStatus.NotStarted,
+                Tags = parsed.Tags.Count > 0 ? parsed.Tags : null,
+            },
             subject);
     }
 
@@ -1396,8 +2027,10 @@ public sealed partial class MainWindow : Window
             if (existing?.Value is not { } val)
                 return;
 
-            var next = val with { Status = val.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed };
+            var isCompleting = !val.IsCompleted;
+            var next = val with { Status = isCompleting ? TodoStatus.Completed : TodoStatus.NotStarted };
             await ExecuteSharedMutationAsync(existing.Id, existing.Version, next, subject);
+            PlayTaskInteractionSound(isCompleting);
         }
     }
 
@@ -1455,8 +2088,8 @@ public sealed partial class MainWindow : Window
         var nextAssignee = SharedAssigneeCombo.SelectedItem is ComboBoxItem { Tag: string uid } && !string.IsNullOrWhiteSpace(uid)
             ? uid
             : null;
-        var nextCategories = TodoRepository.NormalizeCategories(
-            SharedCategoriesBox.Text.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries));
+        var nextTags = TodoRepository.NormalizeTags(
+            SharedTagsBox.Text.Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries));
 
         var next = current with
         {
@@ -1464,16 +2097,147 @@ public sealed partial class MainWindow : Window
             Body = nextNote,
             DueDateTime = nextDue,
             AssigneeUid = nextAssignee,
-            Categories = nextCategories.Count > 0 ? nextCategories : null,
+            Tags = nextTags.Count > 0 ? nextTags : null,
         };
         await ExecuteSharedMutationAsync(_selectedSharedTask.Id, _selectedSharedTask.Version, next, subject);
     }
 
     private async void OnDeleteSharedInspectorClick(object sender, RoutedEventArgs e)
     {
-        if (_selectedSharedTask is { } task && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
+        if (_selectedSharedTask is { } task)
+            await ConfirmAndDeleteSharedTaskAsync(task);
+    }
+
+    private async void OnPersonalTaskRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: TodoTaskItem task } element)
+            return;
+
+        e.Handled = true;
+        var flyout = new MenuFlyout();
+
+        var toggleCompleteItem = new MenuFlyoutItem
         {
-            _selectedSharedTask = null;
+            Text = task.IsCompleted ? "标为未完成" : "标记完成",
+        };
+        toggleCompleteItem.Click += async (_, _) =>
+        {
+            await ViewModel.ToggleTaskCompletedAsync(task.Id);
+            SyncAllUiFromViewModel();
+        };
+        flyout.Items.Add(toggleCompleteItem);
+
+        var toggleImportantItem = new MenuFlyoutItem
+        {
+            Text = task.IsImportant ? "取消重要" : "标为重要",
+        };
+        toggleImportantItem.Click += async (_, _) =>
+        {
+            await ViewModel.ToggleTaskImportantAsync(task.Id);
+            SyncAllUiFromViewModel();
+        };
+        flyout.Items.Add(toggleImportantItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        var deleteItem = new MenuFlyoutItem { Text = "删除待办" };
+        deleteItem.Click += async (_, _) =>
+        {
+            var confirm = new ContentDialog
+            {
+                Title = "删除这条待办？",
+                Content = $"「{task.Title}」将被标记为已删除并同步到其他设备。",
+                PrimaryButtonText = "删除",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = RootGrid.XamlRoot,
+            };
+            if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+            {
+                await ViewModel.DeleteTaskAsync(task.Id);
+                SyncAllUiFromViewModel();
+            }
+        };
+        flyout.Items.Add(deleteItem);
+
+        flyout.ShowAt(element, e.GetPosition(element));
+    }
+
+    private void OnSharedTaskRightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: SharedTaskRecord task } element
+            || _activeSharedSnapshot is null)
+        {
+            return;
+        }
+
+        var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
+        if (string.IsNullOrWhiteSpace(subject))
+            return;
+
+        e.Handled = true;
+        var flyout = new MenuFlyout();
+
+        var toggleCompleteItem = new MenuFlyoutItem
+        {
+            Text = task.IsCompleted ? "标为未完成" : "标记完成",
+        };
+        toggleCompleteItem.Click += async (_, _) =>
+        {
+            if (task.Value is { } val)
+            {
+                var next = val with { Status = val.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed };
+                await ExecuteSharedMutationAsync(task.Id, task.Version, next, subject);
+            }
+        };
+        flyout.Items.Add(toggleCompleteItem);
+
+        var toggleImportantItem = new MenuFlyoutItem
+        {
+            Text = task.IsImportant ? "取消重要" : "标为重要",
+        };
+        toggleImportantItem.Click += async (_, _) =>
+        {
+            if (task.Value is { } val)
+            {
+                var next = val with { Importance = val.IsImportant ? TodoImportance.Normal : TodoImportance.High };
+                await ExecuteSharedMutationAsync(task.Id, task.Version, next, subject);
+            }
+        };
+        flyout.Items.Add(toggleImportantItem);
+
+        if (_activeSharedSnapshot.List.CanDeleteTask(task, subject))
+        {
+            flyout.Items.Add(new MenuFlyoutSeparator());
+            var deleteItem = new MenuFlyoutItem { Text = "删除共享待办" };
+            deleteItem.Click += async (_, _) => await ConfirmAndDeleteSharedTaskAsync(task);
+            flyout.Items.Add(deleteItem);
+        }
+
+        flyout.ShowAt(element, e.GetPosition(element));
+    }
+
+    private async Task ConfirmAndDeleteSharedTaskAsync(SharedTaskRecord task)
+    {
+        var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
+        if (_activeSharedSnapshot is null || string.IsNullOrWhiteSpace(subject))
+            return;
+        if (!_activeSharedSnapshot.List.CanDeleteTask(task, subject))
+            return;
+
+        var confirm = new ContentDialog
+        {
+            Title = "删除这条共享待办？",
+            Content = $"删除「{task.Title}」后，所有成员都将同步移除且无法撤销。",
+            PrimaryButtonText = "删除",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+        if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+        {
+            if (_selectedSharedTask is not null && string.Equals(_selectedSharedTask.Id, task.Id, StringComparison.Ordinal))
+                _selectedSharedTask = null;
             await ExecuteSharedMutationAsync(task.Id, task.Version, value: null, subject);
         }
     }
@@ -1504,5 +2268,789 @@ public sealed partial class MainWindow : Window
         {
             ViewModel.StatusBannerMessage = $"共享清单更新失败：{ex.Message}";
         }
+    }
+
+    private TodoTaskViewMode GetCurrentSharedViewMode(string listId) =>
+        _sharedViewModeByListId.TryGetValue(listId, out var mode) ? mode : TodoTaskViewMode.Flat;
+
+    private void LoadPersistedViewModes()
+    {
+        try
+        {
+            if (!File.Exists(ViewModesSettingsPath))
+                return;
+            var json = File.ReadAllText(ViewModesSettingsPath);
+            var persisted = JsonSerializer.Deserialize<PersistedViewModes>(json);
+            if (persisted is null)
+                return;
+
+            ViewModel.LoadViewModes(persisted.Personal);
+            _sharedViewModeByListId.Clear();
+            foreach (var (listId, modeRaw) in persisted.Shared)
+            {
+                if (!string.IsNullOrWhiteSpace(listId))
+                {
+                    _sharedViewModeByListId[listId] = string.Equals(modeRaw, "byTag", StringComparison.OrdinalIgnoreCase)
+                        ? TodoTaskViewMode.ByTag
+                        : TodoTaskViewMode.Flat;
+                }
+            }
+        }
+        catch
+        {
+            // Ignore malformed local view-mode preferences and start with defaults.
+        }
+    }
+
+    private void SavePersistedViewModes()
+    {
+        try
+        {
+            var dir = Path.GetDirectoryName(ViewModesSettingsPath);
+            if (!string.IsNullOrWhiteSpace(dir))
+                Directory.CreateDirectory(dir);
+
+            var payload = new PersistedViewModes
+            {
+                Personal = new Dictionary<string, string>(ViewModel.ExportViewModes(), StringComparer.Ordinal),
+                Shared = _sharedViewModeByListId.ToDictionary(
+                    kvp => kvp.Key,
+                    kvp => kvp.Value == TodoTaskViewMode.ByTag ? "byTag" : "flat",
+                    StringComparer.Ordinal),
+            };
+            File.WriteAllText(ViewModesSettingsPath, JsonSerializer.Serialize(payload));
+        }
+        catch
+        {
+            // Ignore IO errors when saving non-critical UI preferences.
+        }
+    }
+
+    private void OnToggleViewModeClick(object sender, RoutedEventArgs e)
+    {
+        if (_isSharedMode && _activeSharedSnapshot is not null)
+        {
+            var listId = _activeSharedSnapshot.List.Id;
+            var next = GetCurrentSharedViewMode(listId) == TodoTaskViewMode.ByTag
+                ? TodoTaskViewMode.Flat
+                : TodoTaskViewMode.ByTag;
+            _sharedViewModeByListId[listId] = next;
+        }
+        else
+        {
+            var next = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag
+                ? TodoTaskViewMode.Flat
+                : TodoTaskViewMode.ByTag;
+            ViewModel.SetViewMode(next);
+        }
+
+        SavePersistedViewModes();
+        SyncAllUiFromViewModel();
+    }
+
+    private void RebuildPersonalTagFilterStrip()
+    {
+        TagFilterStripPanel.Children.Clear();
+        if (ViewModel.CurrentFilter == TodoSmartFilter.Tag)
+        {
+            TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var tags = ViewModel.CurrentViewTags;
+        var uncategorized = ViewModel.UncategorizedCount;
+        if (tags.Count == 0 && uncategorized == 0 && ViewModel.InViewTagFilter.IsAll)
+        {
+            TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PopulateTagFilterChips(
+            activeFilter: ViewModel.InViewTagFilter,
+            tags: tags,
+            uncategorizedCount: uncategorized,
+            onSelect: filter =>
+            {
+                ViewModel.SetInViewTagFilter(filter);
+                SyncAllUiFromViewModel();
+            });
+    }
+
+    private void RebuildSharedTagFilterStrip()
+    {
+        TagFilterStripPanel.Children.Clear();
+        if (_activeSharedSnapshot is null)
+        {
+            TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var (tags, uncategorized) = ComputeSharedActiveTagCounts();
+        if (tags.Count == 0 && uncategorized == 0 && _sharedTagFilter.IsAll)
+        {
+            TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        PopulateTagFilterChips(
+            activeFilter: _sharedTagFilter,
+            tags: tags,
+            uncategorizedCount: uncategorized,
+            onSelect: filter =>
+            {
+                _sharedTagFilter = filter;
+                PopulateSharedTasks();
+            });
+    }
+
+    private void PopulateTagFilterChips(
+        TodoTagFilter activeFilter,
+        IReadOnlyList<TodoTagCountItem> tags,
+        int uncategorizedCount,
+        Action<TodoTagFilter> onSelect)
+    {
+        TagFilterStripScroll.Visibility = Visibility.Visible;
+        var accentStyle = Application.Current.Resources["AccentButtonStyle"] as Style;
+
+        void AddChip(string label, TodoTagFilter filter)
+        {
+            var btn = new Button
+            {
+                Content = label,
+                Padding = new Thickness(10, 4, 10, 4),
+            };
+            if (activeFilter.Equals(filter) && accentStyle is not null)
+                btn.Style = accentStyle;
+            btn.Click += (_, _) => onSelect(filter);
+            TagFilterStripPanel.Children.Add(btn);
+        }
+
+        AddChip("全部", TodoTagFilter.All);
+        if (uncategorizedCount > 0 || activeFilter.Kind == TodoTagFilterKind.Uncategorized)
+            AddChip($"未分类 ({uncategorizedCount})", TodoTagFilter.Uncategorized);
+
+        foreach (var item in tags)
+            AddChip($"#{item.Label} ({item.Count})", TodoTagFilter.ForTag(item.Label));
+    }
+
+    private (IReadOnlyList<TodoTagCountItem> Tags, int UncategorizedCount) ComputeSharedActiveTagCounts()
+    {
+        if (_activeSharedSnapshot is null)
+            return ([], 0);
+
+        var counts = new Dictionary<string, (string Label, int Count)>(StringComparer.Ordinal);
+        var uncategorized = 0;
+
+        foreach (var task in _activeSharedSnapshot.Tasks)
+        {
+            if (task.DeletedAt is not null || task.Value is null || task.IsCompleted)
+                continue;
+            var cleanTags = TodoTagHelper.ReadTaskTags(task.Value.Tags);
+            if (cleanTags.Count == 0)
+            {
+                uncategorized++;
+                continue;
+            }
+
+            foreach (var tag in cleanTags)
+            {
+                var key = TodoTagHelper.TagKey(tag);
+                if (counts.TryGetValue(key, out var existing))
+                    counts[key] = (existing.Label, existing.Count + 1);
+                else
+                    counts[key] = (tag, 1);
+            }
+        }
+
+        var sorted = counts.Values
+            .OrderByDescending(v => v.Count)
+            .ThenBy(v => v.Label, StringComparer.OrdinalIgnoreCase)
+            .Select(v => new TodoTagCountItem(v.Label, v.Count))
+            .ToArray();
+        return (sorted, uncategorized);
+    }
+
+    private void RebuildQuickAddAutocomplete()
+    {
+        QuickAddAutocompletePanel.Children.Clear();
+        var trailing = TodoTagHelper.DetectTrailingTagQuery(QuickAddBox.Text ?? "");
+        if (trailing is null)
+        {
+            QuickAddAutocompleteScroll.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        IReadOnlyList<string>? pinnedTags = null;
+        IEnumerable<string> existingTags;
+        if (_isSharedMode && _activeSharedSnapshot is not null)
+        {
+            pinnedTags = _activeSharedSnapshot.List.GroupTags;
+            existingTags = _activeSharedSnapshot.Tasks
+                .Where(t => t.DeletedAt is null && t.Value is not null)
+                .SelectMany(t => t.Value!.Tags ?? Array.Empty<string>());
+        }
+        else
+        {
+            existingTags = ViewModel.CurrentViewTags.Select(t => t.Label).Concat(ViewModel.Tags);
+        }
+
+        var candidates = TodoTagHelper.AutocompleteCandidates(trailing.Query, pinnedTags, existingTags);
+        if (candidates.Count == 0)
+        {
+            QuickAddAutocompleteScroll.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        var secondaryBrush = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush;
+        QuickAddAutocompletePanel.Children.Add(new TextBlock
+        {
+            Text = "建议标签：",
+            VerticalAlignment = VerticalAlignment.Center,
+            Foreground = secondaryBrush,
+            Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+        });
+
+        foreach (var candidate in candidates)
+        {
+            var tagName = candidate;
+            var btn = new Button
+            {
+                Content = $"#{tagName}",
+                Padding = new Thickness(8, 3, 8, 3),
+            };
+            btn.Click += (_, _) =>
+            {
+                var next = TodoTagHelper.ApplyTagAutocomplete(QuickAddBox.Text ?? "", tagName);
+                QuickAddBox.Text = next;
+                QuickAddBox.SelectionStart = next.Length;
+                QuickAddBox.Focus(FocusState.Programmatic);
+            };
+            QuickAddAutocompletePanel.Children.Add(btn);
+        }
+
+        QuickAddAutocompleteScroll.Visibility = Visibility.Visible;
+    }
+
+    private void RebuildPersonalGroupedTasks()
+    {
+        PersonalGroupedTasksPanel.Children.Clear();
+        var groups = ViewModel.GetActiveTagGroups();
+        if (groups.Count == 0)
+        {
+            PersonalGroupedTasksPanel.Children.Add(new TextBlock
+            {
+                Text = "当前筛选下暂无未完成待办",
+                Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
+            });
+            return;
+        }
+
+        foreach (var group in groups)
+        {
+            var card = BuildTagGroupCard(
+                group: group,
+                buildRow: task => BuildGroupedTaskRow(
+                    title: task.Title,
+                    subtitle: task.Subtitle,
+                    checkGlyph: task.CheckGlyph,
+                    starGlyph: task.StarGlyph,
+                    taskId: task.Id,
+                    dataContext: task,
+                    onSelect: () =>
+                    {
+                        ViewModel.SelectTask(task);
+                        SyncInspectorFromViewModel();
+                    },
+                    onToggleComplete: OnToggleTaskCompletedClick,
+                    onToggleImportant: OnToggleTaskImportantClick,
+                    onRightTapped: OnPersonalTaskRightTapped),
+                onInlineQuickAdd: group.IsUncategorized
+                    ? null
+                    : text => ViewModel.QuickAddTaskAsync(text, [group.Label]));
+            PersonalGroupedTasksPanel.Children.Add(card);
+        }
+    }
+
+    private void RebuildSharedGroupedTasks()
+    {
+        SharedGroupedTasksPanel.Children.Clear();
+        if (_activeSharedSnapshot is null)
+            return;
+
+        var groups = TodoTagHelper.GroupTasksByTag(
+            _sharedActiveTasks,
+            static t => t.Value?.Tags ?? Array.Empty<string>(),
+            _activeSharedSnapshot.List.GroupTags,
+            _sharedTagFilter);
+
+        if (groups.Count == 0)
+        {
+            SharedGroupedTasksPanel.Children.Add(new TextBlock
+            {
+                Text = "当前筛选下暂无未完成待办",
+                Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
+            });
+            return;
+        }
+
+        foreach (var group in groups)
+        {
+            var card = BuildTagGroupCard(
+                group: group,
+                buildRow: task => BuildGroupedTaskRow(
+                    title: task.Title,
+                    subtitle: task.SubtitleText,
+                    checkGlyph: task.CheckGlyph,
+                    starGlyph: task.StarGlyph,
+                    taskId: task.Id,
+                    dataContext: task,
+                    onSelect: () =>
+                    {
+                        _selectedSharedTask = task;
+                        SyncSharedInspectorFromSelection();
+                    },
+                    onToggleComplete: OnToggleSharedTaskCompletedClick,
+                    onToggleImportant: OnToggleSharedTaskImportantClick,
+                    onRightTapped: OnSharedTaskRightTapped),
+                onInlineQuickAdd: group.IsUncategorized
+                    ? null
+                    : text => CreateSharedTaskAsync(text, [group.Label]));
+            SharedGroupedTasksPanel.Children.Add(card);
+        }
+    }
+
+    private Border BuildTagGroupCard<T>(
+        TagGroupBucket<T> group,
+        Func<T, UIElement> buildRow,
+        Func<string, Task>? onInlineQuickAdd)
+    {
+        var secondaryBrush = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush;
+        var content = new StackPanel { Spacing = 8 };
+
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        header.Children.Add(new TextBlock
+        {
+            Text = group.IsUncategorized ? group.Label : $"#{group.Label}",
+            Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        header.Children.Add(new TextBlock
+        {
+            Text = $"{group.Items.Count}",
+            Foreground = secondaryBrush,
+            Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        if (group.IsPinned && !group.IsUncategorized)
+        {
+            header.Children.Add(new TextBlock
+            {
+                Text = "置顶分组",
+                Foreground = secondaryBrush,
+                Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+        }
+        content.Children.Add(header);
+
+        if (group.Items.Count == 0)
+        {
+            content.Children.Add(new TextBlock
+            {
+                Text = "暂无未完成待办",
+                Foreground = secondaryBrush,
+                Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+            });
+        }
+        else
+        {
+            foreach (var item in group.Items)
+                content.Children.Add(buildRow(item));
+        }
+
+        if (onInlineQuickAdd is not null)
+        {
+            var quickGrid = new Grid { ColumnSpacing = 8 };
+            quickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            quickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var inlineBox = new TextBox
+            {
+                PlaceholderText = $"+ 在 #{group.Label} 新建待办...",
+            };
+            var addBtn = new Button
+            {
+                Content = "添加",
+                Padding = new Thickness(10, 4, 10, 4),
+            };
+
+            async Task SubmitInlineAsync()
+            {
+                var raw = inlineBox.Text.Trim();
+                if (string.IsNullOrWhiteSpace(raw))
+                    return;
+                inlineBox.Text = "";
+                await onInlineQuickAdd(raw);
+            }
+
+            addBtn.Click += async (_, _) => await SubmitInlineAsync();
+            inlineBox.KeyDown += async (_, args) =>
+            {
+                if (args.Key == VirtualKey.Enter)
+                {
+                    args.Handled = true;
+                    await SubmitInlineAsync();
+                }
+            };
+
+            Grid.SetColumn(inlineBox, 0);
+            Grid.SetColumn(addBtn, 1);
+            quickGrid.Children.Add(inlineBox);
+            quickGrid.Children.Add(addBtn);
+            content.Children.Add(quickGrid);
+        }
+
+        return new Border
+        {
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(12, 10, 12, 10),
+            BorderBrush = Application.Current.Resources["CardStrokeColorDefaultBrush"] as Brush,
+            Background = Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] as Brush,
+            Child = content,
+        };
+    }
+
+    private UIElement BuildGroupedTaskRow(
+        string title,
+        string subtitle,
+        string checkGlyph,
+        string starGlyph,
+        string taskId,
+        object dataContext,
+        Action onSelect,
+        RoutedEventHandler onToggleComplete,
+        RoutedEventHandler onToggleImportant,
+        RightTappedEventHandler onRightTapped)
+    {
+        var row = new Grid
+        {
+            ColumnSpacing = 10,
+            Padding = new Thickness(4, 4, 4, 4),
+            DataContext = dataContext,
+        };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        row.RightTapped += onRightTapped;
+
+        var checkBtn = new Button
+        {
+            Style = RootGrid.Resources["TaskCheckButtonStyle"] as Style,
+            Tag = taskId,
+            Content = new FontIcon { Glyph = checkGlyph, FontSize = 12 },
+        };
+        ToolTipService.SetToolTip(checkBtn, "切换完成状态");
+        checkBtn.Click += onToggleComplete;
+
+        var textBtn = new Button
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalContentAlignment.Left,
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(4, 2, 4, 2),
+        };
+        var textStack = new StackPanel { Spacing = 2 };
+        textStack.Children.Add(new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap });
+        if (!string.IsNullOrWhiteSpace(subtitle))
+        {
+            textStack.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+                Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
+            });
+        }
+        textBtn.Content = textStack;
+        textBtn.Click += (_, _) => onSelect();
+
+        var starBtn = new Button
+        {
+            Style = RootGrid.Resources["TaskStarButtonStyle"] as Style,
+            Tag = taskId,
+            Content = new FontIcon { Glyph = starGlyph, FontSize = 14 },
+        };
+        ToolTipService.SetToolTip(starBtn, "切换重要标记");
+        starBtn.Click += onToggleImportant;
+
+        Grid.SetColumn(checkBtn, 0);
+        Grid.SetColumn(textBtn, 1);
+        Grid.SetColumn(starBtn, 2);
+        row.Children.Add(checkBtn);
+        row.Children.Add(textBtn);
+        row.Children.Add(starBtn);
+        return row;
+    }
+
+    private async void OnManageSharedGroupTagsClick(object sender, RoutedEventArgs e) =>
+        await ShowManageSharedGroupTagsDialogAsync();
+
+    private async Task ShowManageSharedGroupTagsDialogAsync()
+    {
+        var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
+        if (_activeSharedSnapshot is null || string.IsNullOrWhiteSpace(subject))
+            return;
+
+        var listId = _activeSharedSnapshot.List.Id;
+        var currentTags = _activeSharedSnapshot.List.GroupTags.ToList();
+        var (activeCounts, _) = ComputeSharedActiveTagCounts();
+        var existingAllTags = _activeSharedSnapshot.Tasks
+            .Where(t => t.DeletedAt is null && t.Value is not null)
+            .SelectMany(t => t.Value!.Tags ?? Array.Empty<string>())
+            .Concat(activeCounts.Select(c => c.Label));
+        var normalizedExisting = TodoTagHelper.ReadTaskTags(existingAllTags);
+
+        var root = new StackPanel { Spacing = 10 };
+        var statusText = new TextBlock
+        {
+            Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
+            Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+            TextWrapping = TextWrapping.Wrap,
+        };
+        var tagsListPanel = new StackPanel { Spacing = 6 };
+        var picksPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        var addBox = new TextBox { PlaceholderText = $"输入新分组标签（最多 {TodoTagHelper.MaxGroupTags} 个）" };
+        var addBtn = new Button { Content = "添加分组" };
+
+        async Task PersistGroupTagsAsync(List<string> nextTags, Action rebuild)
+        {
+            var normalized = TodoTagHelper.NormalizeGroupTags(nextTags).ToList();
+            addBtn.IsEnabled = false;
+            try
+            {
+                var updated = await _app.SharedApiClient.UpdateSharedListGroupTagsAsync(listId, normalized, subject);
+                currentTags = updated.GroupTags.ToList();
+                if (_activeSharedSnapshot is not null && string.Equals(_activeSharedSnapshot.List.Id, listId, StringComparison.Ordinal))
+                {
+                    _activeSharedSnapshot = _activeSharedSnapshot with
+                    {
+                        List = _activeSharedSnapshot.List with
+                        {
+                            GroupTags = updated.GroupTags,
+                            ListRevision = updated.ListRevision,
+                            UpdatedAt = updated.UpdatedAt,
+                        },
+                    };
+                    var store = _app.GetActiveSharedListsStore();
+                    if (store is not null)
+                        await store.SaveSnapshotAsync(listId, _activeSharedSnapshot, _activeSharedEtag);
+                    PopulateSharedTasks();
+                }
+                await RefreshSharedListsAsync();
+                statusText.Text = $"已更新 {currentTags.Count} 个分组标签";
+                rebuild();
+            }
+            catch (Exception ex)
+            {
+                statusText.Text = $"更新分组标签失败：{ex.Message}";
+            }
+            finally
+            {
+                addBtn.IsEnabled = true;
+            }
+        }
+
+        void RebuildDialogBody()
+        {
+            tagsListPanel.Children.Clear();
+            if (currentTags.Count == 0)
+            {
+                tagsListPanel.Children.Add(new TextBlock
+                {
+                    Text = "尚未配置固定分组标签（所有协作者都可添加、排序或移除）。",
+                    Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
+                    TextWrapping = TextWrapping.Wrap,
+                });
+            }
+            else
+            {
+                for (var i = 0; i < currentTags.Count; i++)
+                {
+                    var index = i;
+                    var tag = currentTags[index];
+                    var row = new Grid { ColumnSpacing = 6 };
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                    var titleBlock = new TextBlock { Text = $"#{tag}", VerticalAlignment = VerticalAlignment.Center };
+                    var upBtn = new Button { Content = "↑", IsEnabled = index > 0, Padding = new Thickness(8, 2, 8, 2) };
+                    var downBtn = new Button { Content = "↓", IsEnabled = index < currentTags.Count - 1, Padding = new Thickness(8, 2, 8, 2) };
+                    var removeBtn = new Button { Content = "移除", Padding = new Thickness(8, 2, 8, 2) };
+
+                    upBtn.Click += async (_, _) =>
+                    {
+                        var copy = new List<string>(currentTags);
+                        (copy[index - 1], copy[index]) = (copy[index], copy[index - 1]);
+                        await PersistGroupTagsAsync(copy, RebuildDialogBody);
+                    };
+                    downBtn.Click += async (_, _) =>
+                    {
+                        var copy = new List<string>(currentTags);
+                        (copy[index + 1], copy[index]) = (copy[index], copy[index + 1]);
+                        await PersistGroupTagsAsync(copy, RebuildDialogBody);
+                    };
+                    removeBtn.Click += async (_, _) =>
+                    {
+                        var copy = new List<string>(currentTags);
+                        copy.RemoveAt(index);
+                        await PersistGroupTagsAsync(copy, RebuildDialogBody);
+                    };
+
+                    Grid.SetColumn(titleBlock, 0);
+                    Grid.SetColumn(upBtn, 1);
+                    Grid.SetColumn(downBtn, 2);
+                    Grid.SetColumn(removeBtn, 3);
+                    row.Children.Add(titleBlock);
+                    row.Children.Add(upBtn);
+                    row.Children.Add(downBtn);
+                    row.Children.Add(removeBtn);
+                    tagsListPanel.Children.Add(row);
+                }
+            }
+
+            picksPanel.Children.Clear();
+            var currentKeys = currentTags.Select(TodoTagHelper.TagKey).ToHashSet(StringComparer.Ordinal);
+            foreach (var existing in normalizedExisting)
+            {
+                if (currentKeys.Contains(TodoTagHelper.TagKey(existing)))
+                    continue;
+                var picked = existing;
+                var btn = new Button { Content = $"+ #{picked}", Padding = new Thickness(8, 3, 8, 3) };
+                btn.Click += async (_, _) =>
+                {
+                    if (currentTags.Count >= TodoTagHelper.MaxGroupTags)
+                    {
+                        statusText.Text = $"最多配置 {TodoTagHelper.MaxGroupTags} 个分组标签";
+                        return;
+                    }
+                    var copy = new List<string>(currentTags) { picked };
+                    await PersistGroupTagsAsync(copy, RebuildDialogBody);
+                };
+                picksPanel.Children.Add(btn);
+            }
+        }
+
+        addBtn.Click += async (_, _) =>
+        {
+            var normalized = TodoTagHelper.NormalizeSingle(addBox.Text);
+            if (string.IsNullOrEmpty(normalized))
+                return;
+            if (currentTags.Count >= TodoTagHelper.MaxGroupTags && !currentTags.Any(t => TodoTagHelper.TagKey(t) == TodoTagHelper.TagKey(normalized)))
+            {
+                statusText.Text = $"最多配置 {TodoTagHelper.MaxGroupTags} 个分组标签";
+                return;
+            }
+            addBox.Text = "";
+            var copy = new List<string>(currentTags) { normalized };
+            await PersistGroupTagsAsync(copy, RebuildDialogBody);
+        };
+
+        var addRow = new Grid { ColumnSpacing = 8 };
+        addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        addRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(addBox, 0);
+        Grid.SetColumn(addBtn, 1);
+        addRow.Children.Add(addBox);
+        addRow.Children.Add(addBtn);
+
+        root.Children.Add(tagsListPanel);
+        root.Children.Add(addRow);
+        root.Children.Add(new ScrollViewer
+        {
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollMode = ScrollMode.Enabled,
+            VerticalScrollMode = ScrollMode.Disabled,
+            Content = picksPanel,
+        });
+
+        // Atomic Rename / Merge Tag section
+        var renameFromBox = new TextBox
+        {
+            Header = "原标签名（区分前缀无需 #）",
+            PlaceholderText = normalizedExisting.FirstOrDefault() ?? "例如：待确认",
+            Text = normalizedExisting.FirstOrDefault() ?? "",
+        };
+        var renameToBox = new TextBox
+        {
+            Header = "目标标签名（若已存在则自动合并）",
+            PlaceholderText = "例如：本周优先",
+        };
+        var renameBtn = new Button { Content = "原子重命名 / 合并标签" };
+        renameBtn.Click += async (_, _) =>
+        {
+            var fromTag = TodoTagHelper.NormalizeSingle(renameFromBox.Text);
+            var toTag = TodoTagHelper.NormalizeSingle(renameToBox.Text);
+            if (string.IsNullOrEmpty(fromTag) || string.IsNullOrEmpty(toTag))
+            {
+                statusText.Text = "请输入有效的原标签与目标标签名";
+                return;
+            }
+            renameBtn.IsEnabled = false;
+            try
+            {
+                var res = await _app.SharedApiClient.RenameSharedListTagAsync(listId, fromTag, toTag, subject);
+                currentTags = res.List.GroupTags.ToList();
+                await LoadSharedSnapshotAsync(listId, forceRefresh: true);
+                await RefreshSharedListsAsync();
+                statusText.Text = $"已将 #{res.FromTag} 重命名为 #{res.ToTag}（更新 {res.UpdatedTaskCount} 条待办）";
+                renameFromBox.Text = res.ToTag;
+                renameToBox.Text = "";
+                RebuildDialogBody();
+            }
+            catch (Exception ex)
+            {
+                statusText.Text = $"重命名标签失败：{ex.Message}";
+            }
+            finally
+            {
+                renameBtn.IsEnabled = true;
+            }
+        };
+
+        root.Children.Add(new Border
+        {
+            Height = 1,
+            Margin = new Thickness(0, 4, 0, 4),
+            Background = Application.Current.Resources["DividerStrokeColorDefaultBrush"] as Brush,
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = "批量重命名 / 合并标签",
+            Style = Application.Current.Resources["BodyStrongTextBlockStyle"] as Style,
+        });
+        root.Children.Add(renameFromBox);
+        root.Children.Add(renameToBox);
+        root.Children.Add(renameBtn);
+        root.Children.Add(statusText);
+
+        RebuildDialogBody();
+
+        var dialog = new ContentDialog
+        {
+            Title = $"管理「{_activeSharedSnapshot.List.Title}」标签分组",
+            Content = new ScrollViewer { MaxHeight = 520, Content = root },
+            CloseButtonText = "完成",
+            XamlRoot = RootGrid.XamlRoot,
+        };
+        await dialog.ShowAsync();
+    }
+
+    private sealed class PersistedViewModes
+    {
+        public Dictionary<string, string> Personal { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, string> Shared { get; set; } = new(StringComparer.Ordinal);
     }
 }

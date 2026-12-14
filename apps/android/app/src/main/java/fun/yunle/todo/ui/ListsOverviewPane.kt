@@ -8,6 +8,8 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -26,6 +28,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -42,26 +46,36 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.auth.AuthSnapshot
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.data.model.ListGroupBucket
+import `fun`.yunle.todo.data.model.ListGroupPreferences
 import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.shared.SharedListRole
 import `fun`.yunle.todo.data.shared.SharedListSummary
@@ -69,11 +83,6 @@ import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import java.time.LocalDate
-
-private data class ListGroupBucket(
-    val group: TodoListGroupRef,
-    val lists: List<TodoListItem>,
-)
 
 private data class SmartViewItem(
     val key: String,
@@ -102,6 +111,10 @@ internal fun ListsOverviewPane(
     onManageList: (String) -> Unit,
     onRenameGroup: (groupId: String, newName: String) -> Unit,
     onUngroup: (groupId: String) -> Unit,
+    groupPreferences: ListGroupPreferences = ListGroupPreferences(),
+    onToggleGroupCollapsed: (groupId: String) -> Unit = {},
+    onMoveGroup: (groupId: String, delta: Int) -> Unit = { _, _ -> },
+    onReorderGroups: (orderedIds: List<String>) -> Unit = {},
     onOpenSyncSheet: () -> Unit,
     onToggleTaskComplete: (TodoTaskItem) -> Unit,
     onToggleTaskImportant: (TodoTaskItem) -> Unit,
@@ -205,26 +218,39 @@ internal fun ListsOverviewPane(
         }
     }
 
-    val groupedBuckets = remember(lists) {
-        lists
-            .filter { !it.value.groupId.isNullOrBlank() && !it.value.groupName.isNullOrBlank() }
-            .groupBy { it.value.groupId!! }
-            .values
-            .map { groupLists ->
-                val first = groupLists.first().value
-                ListGroupBucket(
-                    group = TodoListGroupRef(first.groupId!!, first.groupName!!),
-                    lists = groupLists.sortedBy { it.value.title.lowercase() },
-                )
-            }
-            .sortedBy { it.group.name.lowercase() }
+    val groupedBuckets = remember(lists, groupPreferences) {
+        ListGroupPreferences.buildBuckets(lists, groupPreferences)
     }
     val ungroupedLists = remember(lists) {
         lists.filter { it.value.groupId.isNullOrBlank() || it.value.groupName.isNullOrBlank() }
     }
 
-    val expandedGroups = remember { mutableStateMapOf<String, Boolean>() }
     var renamingGroup by remember { mutableStateOf<TodoListGroupRef?>(null) }
+    var showReorderGroupsDialog by remember { mutableStateOf(false) }
+
+    val listState = rememberLazyListState()
+    val haptic = LocalHapticFeedback.current
+    var draggingGroupId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var liveGroupOrder by remember { mutableStateOf<List<String>?>(null) }
+
+    val displayedBuckets = remember(groupedBuckets, liveGroupOrder) {
+        val activeOrder = liveGroupOrder ?: return@remember groupedBuckets
+        val byId = groupedBuckets.associateBy { it.group.id }
+        val seen = HashSet<String>()
+        buildList {
+            for (gid in activeOrder) {
+                val matched = byId[gid] ?: continue
+                if (seen.add(gid)) add(matched)
+            }
+            for (bucket in groupedBuckets) {
+                if (seen.add(bucket.group.id)) add(bucket)
+            }
+        }
+    }
+    val latestBuckets by rememberUpdatedState(displayedBuckets)
+    val latestPersistedOrder by rememberUpdatedState(groupedBuckets.map { it.group.id })
+    val latestOnReorderGroups by rememberUpdatedState(onReorderGroups)
 
     Column(
         modifier = Modifier
@@ -286,6 +312,7 @@ internal fun ListsOverviewPane(
         }
 
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
@@ -451,17 +478,110 @@ internal fun ListsOverviewPane(
                         }
                     }
                 } else {
-                    items(groupedBuckets, key = { "group_${it.group.id}" }) { bucket ->
-                        val isExpanded = expandedGroups[bucket.group.id] ?: true
+                    itemsIndexed(displayedBuckets, key = { _, bucket -> "group_${bucket.group.id}" }) { index, bucket ->
+                        val isExpanded = !bucket.isCollapsed
+                        val isDragging = draggingGroupId == bucket.group.id
+                        val openTaskCount = if (bucket.isCollapsed) {
+                            val listIds = bucket.lists.mapTo(HashSet()) { it.id }
+                            tasks.count { task ->
+                                !task.value.isCompleted && task.value.listId != null && listIds.contains(task.value.listId)
+                            }
+                        } else {
+                            0
+                        }
                         GroupListsCard(
                             bucket = bucket,
                             isExpanded = isExpanded,
+                            openTaskCount = openTaskCount,
+                            canMoveUp = index > 0,
+                            canMoveDown = index < displayedBuckets.lastIndex,
+                            canReorder = displayedBuckets.size > 1,
+                            isDragging = isDragging,
+                            dragOffsetY = if (isDragging) dragOffsetY else 0f,
                             activeFilter = activeFilter,
                             countsByListId = countsByListId,
                             highlightSelected = isSidebarMode,
-                            onToggleExpand = { expandedGroups[bucket.group.id] = !isExpanded },
+                            headerDragModifier = Modifier.pointerInput(bucket.group.id) {
+                                detectDragGesturesAfterLongPress(
+                                    onDragStart = {
+                                        if (latestBuckets.size <= 1) return@detectDragGesturesAfterLongPress
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        draggingGroupId = bucket.group.id
+                                        dragOffsetY = 0f
+                                        liveGroupOrder = latestBuckets.map { it.group.id }
+                                    },
+                                    onDrag = { change, dragAmount ->
+                                        if (draggingGroupId != bucket.group.id) return@detectDragGesturesAfterLongPress
+                                        change.consume()
+                                        dragOffsetY += dragAmount.y
+                                        val currentOrder = liveGroupOrder ?: return@detectDragGesturesAfterLongPress
+                                        val currentIdx = currentOrder.indexOf(bucket.group.id)
+                                        if (currentIdx == -1) return@detectDragGesturesAfterLongPress
+
+                                        val visibleGroups = listState.layoutInfo.visibleItemsInfo
+                                            .filter { (it.key as? String)?.startsWith("group_") == true }
+                                        val draggedInfo = visibleGroups.firstOrNull { it.key == "group_${bucket.group.id}" }
+                                            ?: return@detectDragGesturesAfterLongPress
+                                        val draggedCenter = draggedInfo.offset + dragOffsetY + draggedInfo.size / 2f
+
+                                        val targetIdx = when {
+                                            dragOffsetY > 0f && currentIdx < currentOrder.lastIndex -> {
+                                                val nextKey = "group_${currentOrder[currentIdx + 1]}"
+                                                val nextInfo = visibleGroups.firstOrNull { it.key == nextKey }
+                                                if (nextInfo != null && draggedCenter > nextInfo.offset + nextInfo.size / 2f) {
+                                                    currentIdx + 1
+                                                } else {
+                                                    null
+                                                }
+                                            }
+                                            dragOffsetY < 0f && currentIdx > 0 -> {
+                                                val prevKey = "group_${currentOrder[currentIdx - 1]}"
+                                                val prevInfo = visibleGroups.firstOrNull { it.key == prevKey }
+                                                if (prevInfo != null && draggedCenter < prevInfo.offset + prevInfo.size / 2f) {
+                                                    currentIdx - 1
+                                                } else {
+                                                    null
+                                                }
+                                            }
+                                            else -> null
+                                        }
+
+                                        if (targetIdx != null) {
+                                            val targetInfo = visibleGroups.firstOrNull {
+                                                it.key == "group_${currentOrder[targetIdx]}"
+                                            }
+                                            val mutable = currentOrder.toMutableList()
+                                            val moved = mutable.removeAt(currentIdx)
+                                            mutable.add(targetIdx, moved)
+                                            liveGroupOrder = mutable
+                                            if (targetInfo != null) {
+                                                dragOffsetY -= (targetInfo.offset - draggedInfo.offset).toFloat()
+                                            }
+                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        val finalOrder = liveGroupOrder
+                                        draggingGroupId = null
+                                        dragOffsetY = 0f
+                                        liveGroupOrder = null
+                                        if (finalOrder != null && finalOrder != latestPersistedOrder) {
+                                            latestOnReorderGroups(finalOrder)
+                                        }
+                                    },
+                                    onDragCancel = {
+                                        draggingGroupId = null
+                                        dragOffsetY = 0f
+                                        liveGroupOrder = null
+                                    },
+                                )
+                            },
+                            onToggleExpand = { onToggleGroupCollapsed(bucket.group.id) },
                             onSelectList = { listId -> onSelectFilter("list:$listId") },
                             onManageList = onManageList,
+                            onMoveUp = { onMoveGroup(bucket.group.id, -1) },
+                            onMoveDown = { onMoveGroup(bucket.group.id, 1) },
+                            onOpenReorder = { showReorderGroupsDialog = true },
                             onRenameGroup = { renamingGroup = bucket.group },
                             onUngroup = { onUngroup(bucket.group.id) },
                         )
@@ -712,6 +832,192 @@ internal fun ListsOverviewPane(
             },
         )
     }
+
+    if (showReorderGroupsDialog && groupedBuckets.size > 1) {
+        ReorderListGroupsDialog(
+            groups = groupedBuckets.map { it.group },
+            onDismiss = { showReorderGroupsDialog = false },
+            onSave = { orderedIds ->
+                onReorderGroups(orderedIds)
+                showReorderGroupsDialog = false
+            },
+        )
+    }
+}
+
+@Composable
+private fun ReorderListGroupsDialog(
+    groups: List<TodoListGroupRef>,
+    onDismiss: () -> Unit,
+    onSave: (List<String>) -> Unit,
+) {
+    var draft by remember(groups) { mutableStateOf(groups) }
+    val latestDraft by rememberUpdatedState(draft)
+    val rowHeights = remember { mutableStateMapOf<String, Int>() }
+    var draggingId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    val haptic = LocalHapticFeedback.current
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("调整分组顺序") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "按住左侧拖拽手柄可上下排序，或点击右侧按钮调整",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 4.dp),
+                )
+                draft.forEachIndexed { index, group ->
+                    val isDragging = draggingId == group.id
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .zIndex(if (isDragging) 1f else 0f)
+                            .onGloballyPositioned { coords ->
+                                rowHeights[group.id] = coords.size.height
+                            }
+                            .graphicsLayer {
+                                translationY = if (isDragging) dragOffsetY else 0f
+                                shadowElevation = if (isDragging) 8f else 0f
+                                scaleX = if (isDragging) 1.02f else 1f
+                                scaleY = if (isDragging) 1.02f else 1f
+                            }
+                            .background(
+                                color = if (isDragging) {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                } else {
+                                    Color.Transparent
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                            )
+                            .padding(vertical = 4.dp, horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .pointerInput(group.id) {
+                                        detectDragGestures(
+                                            onDragStart = {
+                                                draggingId = group.id
+                                                dragOffsetY = 0f
+                                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            },
+                                            onDrag = { change, dragAmount ->
+                                                if (draggingId != group.id) return@detectDragGestures
+                                                change.consume()
+                                                dragOffsetY += dragAmount.y
+                                                val currentList = latestDraft
+                                                val currentIdx = currentList.indexOfFirst { it.id == group.id }
+                                                if (currentIdx == -1) return@detectDragGestures
+
+                                                if (dragOffsetY > 0f && currentIdx < currentList.lastIndex) {
+                                                    val nextItem = currentList[currentIdx + 1]
+                                                    val threshold = (rowHeights[nextItem.id] ?: 96) / 2f
+                                                    if (dragOffsetY > threshold) {
+                                                        val mutable = currentList.toMutableList()
+                                                        val moved = mutable.removeAt(currentIdx)
+                                                        mutable.add(currentIdx + 1, moved)
+                                                        draft = mutable
+                                                        dragOffsetY -= (rowHeights[nextItem.id] ?: 96).toFloat()
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                } else if (dragOffsetY < 0f && currentIdx > 0) {
+                                                    val prevItem = currentList[currentIdx - 1]
+                                                    val threshold = (rowHeights[prevItem.id] ?: 96) / 2f
+                                                    if (dragOffsetY < -threshold) {
+                                                        val mutable = currentList.toMutableList()
+                                                        val moved = mutable.removeAt(currentIdx)
+                                                        mutable.add(currentIdx - 1, moved)
+                                                        draft = mutable
+                                                        dragOffsetY += (rowHeights[prevItem.id] ?: 96).toFloat()
+                                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    }
+                                                }
+                                            },
+                                            onDragEnd = {
+                                                draggingId = null
+                                                dragOffsetY = 0f
+                                            },
+                                            onDragCancel = {
+                                                draggingId = null
+                                                dragOffsetY = 0f
+                                            },
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_tune),
+                                    contentDescription = "拖拽调整顺序",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                            Icon(
+                                painter = painterResource(R.drawable.ic_folder),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = group.name,
+                                style = MaterialTheme.typography.bodyMedium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = {
+                                    if (index > 0) {
+                                        val next = draft.toMutableList()
+                                        val moved = next.removeAt(index)
+                                        next.add(index - 1, moved)
+                                        draft = next
+                                    }
+                                },
+                                enabled = index > 0,
+                            ) {
+                                Text("上移")
+                            }
+                            TextButton(
+                                onClick = {
+                                    if (index < draft.lastIndex) {
+                                        val next = draft.toMutableList()
+                                        val moved = next.removeAt(index)
+                                        next.add(index + 1, moved)
+                                        draft = next
+                                    }
+                                },
+                                enabled = index < draft.lastIndex,
+                            ) {
+                                Text("下移")
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(draft.map { it.id }) }) {
+                Text("保存")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
 }
 
 @Composable
@@ -1017,12 +1323,22 @@ private fun SidebarSmartRow(
 private fun GroupListsCard(
     bucket: ListGroupBucket,
     isExpanded: Boolean,
+    openTaskCount: Int,
+    canMoveUp: Boolean,
+    canMoveDown: Boolean,
+    canReorder: Boolean,
+    isDragging: Boolean,
+    dragOffsetY: Float,
     activeFilter: TodoFilter,
     countsByListId: Map<String, Int>,
     highlightSelected: Boolean,
+    headerDragModifier: Modifier = Modifier,
     onToggleExpand: () -> Unit,
     onSelectList: (String) -> Unit,
     onManageList: (String) -> Unit,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onOpenReorder: () -> Unit,
     onRenameGroup: () -> Unit,
     onUngroup: () -> Unit,
 ) {
@@ -1031,13 +1347,29 @@ private fun GroupListsCard(
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
-        modifier = Modifier.fillMaxWidth(),
+        border = BorderStroke(
+            width = if (isDragging) 1.5.dp else 1.dp,
+            color = if (isDragging) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+            },
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .zIndex(if (isDragging) 1f else 0f)
+            .graphicsLayer {
+                translationY = dragOffsetY
+                shadowElevation = if (isDragging) 12f else 0f
+                scaleX = if (isDragging) 1.02f else 1f
+                scaleY = if (isDragging) 1.02f else 1f
+            },
     ) {
         Column {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .then(headerDragModifier)
                     .clickable(onClick = onToggleExpand)
                     .padding(start = 14.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1062,7 +1394,7 @@ private fun GroupListsCard(
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        text = "${bucket.lists.size}",
+                        text = if (!isExpanded && openTaskCount > 0) "${bucket.lists.size} · $openTaskCount 项待办" else "${bucket.lists.size}",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1093,6 +1425,34 @@ private fun GroupListsCard(
                             expanded = showGroupMenu,
                             onDismissRequest = { showGroupMenu = false },
                         ) {
+                            if (canMoveUp) {
+                                DropdownMenuItem(
+                                    text = { Text("上移分组") },
+                                    onClick = {
+                                        showGroupMenu = false
+                                        onMoveUp()
+                                    },
+                                )
+                            }
+                            if (canMoveDown) {
+                                DropdownMenuItem(
+                                    text = { Text("下移分组") },
+                                    onClick = {
+                                        showGroupMenu = false
+                                        onMoveDown()
+                                    },
+                                )
+                            }
+                            if (canReorder) {
+                                DropdownMenuItem(
+                                    text = { Text("调整分组顺序") },
+                                    onClick = {
+                                        showGroupMenu = false
+                                        onOpenReorder()
+                                    },
+                                )
+                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            }
                             DropdownMenuItem(
                                 text = { Text("重命名分组") },
                                 onClick = {

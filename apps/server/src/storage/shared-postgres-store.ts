@@ -49,7 +49,7 @@ export function createPostgresSharedStore(
     catch (error) {
       if (isPlainRecord(error)) {
         const code = String(error.code ?? '')
-        if (code === '42883' || code === '42P01')
+        if (code === '42883' || code === '42P01' || code === '42703')
           throw new SharedStorageNotReadyError()
         if (code === '22023' || code === '22P02')
           throw new StoreBadRequestError('无效的共享待办请求参数')
@@ -63,11 +63,15 @@ export function createPostgresSharedStore(
   }
 
   return {
-    async upsertSharedProfile(uid, displayName) {
-      return runSharedFn<{ displayName: string, affectedUids: string[] }>(
+    async upsertSharedProfile(uid, displayName, _nowIso, avatar) {
+      return runSharedFn<{ displayName: string, avatarUrl: string | null, affectedUids: string[] }>(
         uid,
-        'select todo_sync.shared_profile_upsert($1::text) as result',
-        [displayName],
+        'select todo_sync.shared_profile_upsert($1::text, $2::text, $3::boolean) as result',
+        [
+          displayName,
+          avatar?.update ? avatar.url : null,
+          Boolean(avatar?.update),
+        ],
       )
     },
 
@@ -83,7 +87,7 @@ export function createPostgresSharedStore(
     async createSharedList(input) {
       return runSharedFn(
         input.ownerUid,
-        'select todo_sync.shared_list_create($1::uuid, $2::text, $3::text, $4::uuid, $5::integer, $6::integer) as result',
+        'select todo_sync.shared_list_create($1::uuid, $2::text, $3::text, $4::uuid, $5::integer, $6::integer, $7::text) as result',
         [
           input.id,
           input.title,
@@ -91,15 +95,33 @@ export function createPostgresSharedStore(
           input.membershipInstanceId,
           input.limits.maxOwnedLists,
           input.limits.maxJoinedLists,
+          input.ownerAvatarUrl ?? null,
         ],
       )
     },
 
-    async renameSharedList(uid, listId, title) {
+    async updateSharedList(uid, listId, patch) {
+      const updateGroupTags = patch.groupTags !== undefined
       return runSharedFn(
         uid,
-        'select todo_sync.shared_list_rename($1::uuid, $2::text) as result',
-        [listId, title],
+        'select todo_sync.shared_list_update($1::uuid, $2::text, $3::boolean, $4::jsonb, $5::boolean) as result',
+        [
+          listId,
+          patch.title ?? null,
+          patch.allowCollaboratorDelete ?? null,
+          updateGroupTags
+            ? JSON.stringify(patch.groupTags)
+            : null,
+          updateGroupTags,
+        ],
+      )
+    },
+
+    async renameSharedListTag(uid, listId, input) {
+      return runSharedFn(
+        uid,
+        'select todo_sync.shared_list_rename_tag($1::uuid, $2::text, $3::text) as result',
+        [listId, input.fromTag, input.toTag],
       )
     },
 
@@ -196,13 +218,14 @@ export function createPostgresSharedStore(
     async joinSharedInvite(input) {
       return runSharedFn(
         input.uid,
-        'select todo_sync.shared_invite_join($1::text, $2::text, $3::uuid, $4::integer, $5::integer) as result',
+        'select todo_sync.shared_invite_join($1::text, $2::text, $3::uuid, $4::integer, $5::integer, $6::text) as result',
         [
           input.tokenHash,
           input.displayName,
           input.membershipInstanceId,
           input.limits.maxMembersPerList,
           input.limits.maxJoinedLists,
+          input.avatarUrl ?? null,
         ],
       )
     },

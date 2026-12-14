@@ -174,7 +174,7 @@ struct TodoRootView: View {
             TaskDetailSheet(
                 task: latest,
                 lists: snapshot.lists,
-                availableCategories: TodoCategoryHelper.availableCategories(from: snapshot.tasks),
+                availableTags: TodoTagHelper.availableTags(from: snapshot.tasks),
                 onRequestNotificationPermission: {
                     await container.notificationScheduler.requestAuthorizationIfNeeded()
                 },
@@ -196,7 +196,7 @@ struct TodoRootView: View {
                     guard repo.activeUid == sheetUid else { return false }
                     return await container.deleteTaskAttachment(taskId: taskId, attachmentId: attachmentId)
                 },
-                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, recurrence, myDayDate, checklistItems, checklistChanges, categories in
+                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, recurrence, myDayDate, checklistItems, checklistChanges, tags in
                     guard repo.activeUid == sheetUid else {
                         return "账号已切换，已取消保存以免写入错误账号"
                     }
@@ -212,7 +212,7 @@ struct TodoRootView: View {
                         isReminderOn: isReminderOn,
                         recurrence: recurrence,
                         myDayDate: myDayDate,
-                        categories: categories,
+                        tags: tags,
                         checklistItems: checklistItems,
                         checklistChanges: checklistChanges
                     )
@@ -520,6 +520,15 @@ struct TodoRootView: View {
             onUngroup: { groupId in
                 repo.ungroupLists(groupId: groupId)
             },
+            onToggleGroupCollapsed: { groupId in
+                repo.toggleListGroupCollapsed(groupId: groupId)
+            },
+            onMoveGroup: { groupId, direction in
+                repo.moveListGroup(groupId: groupId, direction: direction)
+            },
+            onReorderGroups: { orderedIds in
+                repo.reorderListGroups(orderedIds: orderedIds)
+            },
             onOpenAccountSheet: {
                 container.isAccountSheetPresented = true
             },
@@ -625,14 +634,14 @@ struct TodoRootView: View {
             onSelectTask: { task in
                 selectedTaskForDetail = task
             },
-            onQuickAdd: { title, listId, important, dueDateKey, myDayDate, categories in
+            onQuickAdd: { title, listId, important, dueDateKey, myDayDate, tags in
                 repo.createTask(
                     title: title,
                     listId: listId,
                     important: important,
                     dueDateKey: dueDateKey,
                     myDayDate: myDayDate,
-                    categories: categories
+                    tags: tags
                 ) != nil
             },
             onRenameCustomList: { listId in

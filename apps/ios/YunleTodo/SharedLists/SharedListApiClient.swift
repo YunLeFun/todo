@@ -27,9 +27,11 @@ nonisolated struct SharedApiError: Error, LocalizedError, Sendable {
 nonisolated protocol SharedListApiClientProtocol: Sendable {
     func upsertProfile(
         displayName: String,
+        avatarUrl: String?,
+        updateAvatar: Bool,
         expectedUid: String?,
         expectedSessionId: String?
-    ) async throws -> String
+    ) async throws -> SharedProfileSyncResult
 
     func listSharedLists(
         expectedUid: String?,
@@ -40,9 +42,27 @@ nonisolated protocol SharedListApiClientProtocol: Sendable {
         id: String?,
         title: String,
         displayName: String?,
+        avatarUrl: String?,
         expectedUid: String?,
         expectedSessionId: String?
     ) async throws -> SharedListSummary
+
+    func updateSharedList(
+        listId: String,
+        title: String?,
+        allowCollaboratorDelete: Bool?,
+        groupTags: [String]?,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws -> SharedListSummary
+
+    func renameSharedListTag(
+        listId: String,
+        fromTag: String,
+        toTag: String,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws -> SharedRenameTagResult
 
     func renameSharedList(
         listId: String,
@@ -112,6 +132,7 @@ nonisolated protocol SharedListApiClientProtocol: Sendable {
     func joinInvite(
         token: String,
         displayName: String?,
+        avatarUrl: String?,
         expectedUid: String?,
         expectedSessionId: String?
     ) async throws -> JoinSharedInviteResult
@@ -134,17 +155,42 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
         self.tokenProvider = tokenProvider
     }
 
-    func upsertProfile(displayName: String, expectedUid: String?, expectedSessionId: String?) async throws -> String {
-        struct Body: Encodable { let displayName: String }
-        struct Response: Decodable { let displayName: String }
-        let res: Response = try await requestJSON(
+    func upsertProfile(
+        displayName: String,
+        avatarUrl: String? = nil,
+        updateAvatar: Bool = false,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws -> SharedProfileSyncResult {
+        struct Body: Encodable {
+            let displayName: String
+            let avatarUrl: String?
+            let updateAvatar: Bool
+
+            enum CodingKeys: String, CodingKey {
+                case displayName
+                case avatarUrl
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                try container.encode(displayName, forKey: .displayName)
+                if updateAvatar {
+                    if let avatarUrl {
+                        try container.encode(avatarUrl, forKey: .avatarUrl)
+                    } else {
+                        try container.encodeNil(forKey: .avatarUrl)
+                    }
+                }
+            }
+        }
+        return try await requestJSON(
             method: "PUT",
             path: "/v1/shared-lists/me/profile",
-            body: Body(displayName: displayName),
+            body: Body(displayName: displayName, avatarUrl: avatarUrl, updateAvatar: updateAvatar),
             expectedUid: expectedUid,
             expectedSessionId: expectedSessionId
         )
-        return res.displayName
     }
 
     func listSharedLists(expectedUid: String?, expectedSessionId: String?) async throws -> [SharedListSummary] {
@@ -163,6 +209,7 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
         id: String?,
         title: String,
         displayName: String?,
+        avatarUrl: String? = nil,
         expectedUid: String?,
         expectedSessionId: String?
     ) async throws -> SharedListSummary {
@@ -170,16 +217,82 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
             let id: String?
             let title: String
             let displayName: String?
+            let avatarUrl: String?
         }
         struct Response: Decodable { let list: SharedListSummary }
         let res: Response = try await requestJSON(
             method: "POST",
             path: "/v1/shared-lists",
-            body: Body(id: id, title: title, displayName: displayName),
+            body: Body(id: id, title: title, displayName: displayName, avatarUrl: avatarUrl),
             expectedUid: expectedUid,
             expectedSessionId: expectedSessionId
         )
         return res.list
+    }
+
+    func updateSharedList(
+        listId: String,
+        title: String?,
+        allowCollaboratorDelete: Bool?,
+        groupTags: [String]?,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws -> SharedListSummary {
+        struct Body: Encodable {
+            let title: String?
+            let allowCollaboratorDelete: Bool?
+            let groupTags: [String]?
+
+            enum CodingKeys: String, CodingKey {
+                case title
+                case allowCollaboratorDelete
+                case groupTags
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.container(keyedBy: CodingKeys.self)
+                if let title {
+                    try container.encode(title, forKey: .title)
+                }
+                if let allowCollaboratorDelete {
+                    try container.encode(allowCollaboratorDelete, forKey: .allowCollaboratorDelete)
+                }
+                if let groupTags {
+                    try container.encode(groupTags, forKey: .groupTags)
+                }
+            }
+        }
+        struct Response: Decodable { let list: SharedListSummary }
+        let escapedId = listId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? listId
+        let res: Response = try await requestJSON(
+            method: "PATCH",
+            path: "/v1/shared-lists/\(escapedId)",
+            body: Body(title: title, allowCollaboratorDelete: allowCollaboratorDelete, groupTags: groupTags),
+            expectedUid: expectedUid,
+            expectedSessionId: expectedSessionId
+        )
+        return res.list
+    }
+
+    func renameSharedListTag(
+        listId: String,
+        fromTag: String,
+        toTag: String,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws -> SharedRenameTagResult {
+        struct Body: Encodable {
+            let fromTag: String
+            let toTag: String
+        }
+        let escapedId = listId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? listId
+        return try await requestJSON(
+            method: "POST",
+            path: "/v1/shared-lists/\(escapedId)/tags/rename",
+            body: Body(fromTag: fromTag, toTag: toTag),
+            expectedUid: expectedUid,
+            expectedSessionId: expectedSessionId
+        )
     }
 
     func renameSharedList(
@@ -188,17 +301,14 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
         expectedUid: String?,
         expectedSessionId: String?
     ) async throws -> SharedListSummary {
-        struct Body: Encodable { let title: String }
-        struct Response: Decodable { let list: SharedListSummary }
-        let escapedId = listId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? listId
-        let res: Response = try await requestJSON(
-            method: "PATCH",
-            path: "/v1/shared-lists/\(escapedId)",
-            body: Body(title: title),
+        try await updateSharedList(
+            listId: listId,
+            title: title,
+            allowCollaboratorDelete: nil,
+            groupTags: nil,
             expectedUid: expectedUid,
             expectedSessionId: expectedSessionId
         )
-        return res.list
     }
 
     func dissolveSharedList(listId: String, expectedUid: String?, expectedSessionId: String?) async throws {
@@ -364,17 +474,19 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
     func joinInvite(
         token: String,
         displayName: String?,
+        avatarUrl: String? = nil,
         expectedUid: String?,
         expectedSessionId: String?
     ) async throws -> JoinSharedInviteResult {
         struct Body: Encodable {
             let token: String
             let displayName: String?
+            let avatarUrl: String?
         }
         return try await requestJSON(
             method: "POST",
             path: "/v1/shared-invites/join",
-            body: Body(token: token, displayName: displayName),
+            body: Body(token: token, displayName: displayName, avatarUrl: avatarUrl),
             expectedUid: expectedUid,
             expectedSessionId: expectedSessionId
         )
@@ -504,6 +616,7 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
         case "mutation_reused": return "同步请求编号重复，请重新提交"
         case "invalid_assignee": return "所选负责人已不在该共享清单中"
         case "forbidden_delete": return "只有清单创建者或该待办创建者可以删除"
+        case "owner_required": return "仅清单拥有者可修改该设置"
         case "owned_list_limit_reached": return "你创建的共享清单数量已达上限"
         case "joined_list_limit_reached": return "你参与的共享清单数量已达上限"
         case "list_task_limit_reached": return "该共享清单待办数量已达上限"

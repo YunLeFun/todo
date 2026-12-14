@@ -189,11 +189,13 @@ describe('JoinSharedListView', () => {
     authState.isAuthenticated.value = true
     authState.uid.value = 'uid-collab'
     authState.displayName.value = '小云'
+    authState.avatarUrl.value = 'https://api.yunle.fun/v1/avatars/collab.webp'
 
     const preview: SharedInvitePreview = {
       listId,
       listTitle: '周末采购计划',
       ownerDisplayName: 'Alice',
+      ownerAvatarUrl: 'https://api.yunle.fun/v1/avatars/owner.webp',
       memberCount: 2,
       maxMembers: 10,
       expiresAt: new Date(Date.now() + 2 * 86_400_000).toISOString(),
@@ -226,6 +228,10 @@ describe('JoinSharedListView', () => {
     expect(el.textContent).toContain('周末采购计划')
     expect(el.textContent).toContain('成员 2/10 人')
     expect(el.textContent).toContain('当前账号：小云')
+    const ownerAvatarImg = [
+      ...el.querySelectorAll('img'),
+    ].find(img => img.getAttribute('src') === 'https://api.yunle.fun/v1/avatars/owner.webp')
+    expect(ownerAvatarImg).toBeDefined()
 
     const joinBtn = [
       ...el.querySelectorAll('button'),
@@ -233,7 +239,11 @@ describe('JoinSharedListView', () => {
     joinBtn.click()
     await flushUi()
 
-    expect(joinInvite).toHaveBeenCalledWith(validToken, '小云', expect.anything())
+    expect(joinInvite).toHaveBeenCalledWith(
+      validToken,
+      '小云',
+      expect.objectContaining({ avatarUrl: 'https://api.yunle.fun/v1/avatars/collab.webp' }),
+    )
     expect(readPendingInvite(getTodoConfig())).toBeNull()
     expect(sharedStore.pendingSelectListId).toBe(listId)
     expect(routerReplaceMock).toHaveBeenCalledWith('/')

@@ -4,7 +4,7 @@ import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.model.OptionalPatch
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoListGroupRef
@@ -189,40 +189,90 @@ class TodoJsonAndDateTest {
     }
 
     @Test
-    fun categoryHelperNormalizesSearchColorsAndPreservesLegacyRead() {
+    fun tagHelperNormalizesSearchColorsAndPreservesLegacyRead() {
         assertEquals(
             listOf("Work", "Café"),
-            TodoCategoryHelper.normalize(listOf(" ＃ #Work ", "Work", "Cafe\u0301", "Caf\u00e9", "#  ")),
+            TodoTagHelper.normalize(listOf(" ＃ #Work ", "Work", "Cafe\u0301", "Caf\u00e9", "#  ")),
         )
         // Truncate before deduping so two distinct 33-char strings sharing 32-char prefix deduplicate.
         val p32 = "a".repeat(32)
-        assertEquals(listOf(p32), TodoCategoryHelper.normalize(listOf("${p32}1", "${p32}2")))
+        assertEquals(listOf(p32), TodoTagHelper.normalize(listOf("${p32}1", "${p32}2")))
 
         // Search strips leading '#' only when matching tags, and '#'-only returns false.
-        assertFalse(TodoCategoryHelper.matchesSearch(listOf("Work"), "#"))
-        assertFalse(TodoCategoryHelper.matchesSearch(listOf("Work"), "  ＃ "))
-        assertTrue(TodoCategoryHelper.matchesSearch(listOf("Work"), "#wor"))
+        assertFalse(TodoTagHelper.matchesSearch(listOf("Work"), "#"))
+        assertFalse(TodoTagHelper.matchesSearch(listOf("Work"), "  ＃ "))
+        assertTrue(TodoTagHelper.matchesSearch(listOf("Work"), "#wor"))
 
         // Color aliases & deterministic palette index
-        assertEquals(0, TodoCategoryHelper.colorIndex("红色类别"))
-        assertEquals(0, TodoCategoryHelper.colorIndex("Red category"))
-        assertEquals(4, TodoCategoryHelper.colorIndex("blue"))
-        assertEquals(TodoCategoryHelper.accentColorHex("工作"), TodoCategoryHelper.accentColorHex("#工作"))
+        assertEquals(0, TodoTagHelper.colorIndex("红色类别"))
+        assertEquals(0, TodoTagHelper.colorIndex("Red category"))
+        assertEquals(4, TodoTagHelper.colorIndex("blue"))
+        assertEquals(TodoTagHelper.accentColorHex("工作"), TodoTagHelper.accentColorHex("#工作"))
 
-        // Lossless read preserves legacy >32 chars, while mergeNewCategory preserves existing and enforces 10/32 on new additions.
+        // Lossless read preserves legacy >32 chars (including legacy "categories" key), while mergeNewTag preserves existing and enforces 10/32 on new additions.
         val legacyLong = "旧".repeat(40)
         val parsedLegacy = TodoJson.parseTaskValue(
             """{"title":"旧任务","status":"notStarted","categories":["$legacyLong","Work"]}""",
         )
-        assertEquals(listOf(legacyLong, "Work"), parsedLegacy.categories)
+        assertEquals(listOf(legacyLong, "Work"), parsedLegacy.tags)
 
-        val tooLongAdd = TodoCategoryHelper.mergeNewCategory(parsedLegacy.categories, "新".repeat(33))
+        val tooLongAdd = TodoTagHelper.mergeNewTag(parsedLegacy.tags, "新".repeat(33))
         assertNotNullOrError(tooLongAdd.error)
-        assertEquals(parsedLegacy.categories, tooLongAdd.next)
+        assertEquals(parsedLegacy.tags, tooLongAdd.next)
 
-        val validAdd = TodoCategoryHelper.mergeNewCategory(parsedLegacy.categories, " #P0 ")
+        val validAdd = TodoTagHelper.mergeNewTag(parsedLegacy.tags, " #P0 ")
         assertNull(validAdd.error)
         assertEquals(listOf(legacyLong, "Work", "P0"), validAdd.next)
+    }
+
+    @Test
+    fun quickAddParsingAutocompleteAndGroupTasksByTagWork() {
+        assertEquals(
+            TodoTagHelper.QuickAddParseResult("Fix crash", listOf("iOS", "后端")),
+            TodoTagHelper.parseQuickAddTags("Fix crash #iOS #后端"),
+        )
+        assertEquals(
+            TodoTagHelper.QuickAddParseResult("准备发布", listOf("ios", "Release")),
+            TodoTagHelper.parseQuickAddTags("准备发布 ＃iOS #Release", listOf("ios")),
+        )
+        assertEquals(
+            TodoTagHelper.QuickAddParseResult("Check https://a.com#x and C# notes", listOf("Dev")),
+            TodoTagHelper.parseQuickAddTags("Check https://a.com#x and C# notes #Dev"),
+        )
+        assertEquals(
+            TodoTagHelper.QuickAddParseResult("#工作", listOf("P0")),
+            TodoTagHelper.parseQuickAddTags("  #工作  ", listOf("P0")),
+        )
+
+        val trailing = TodoTagHelper.detectTrailingTagQuery("Task #io")
+        assertEquals("io", trailing?.query)
+        assertNull(TodoTagHelper.detectTrailingTagQuery("Check https://a.com#io"))
+        assertEquals(
+            listOf("iOS", "ios-ci"),
+            TodoTagHelper.autocompleteCandidates(
+                query = "io",
+                groupTags = listOf("Android", "iOS"),
+                existingTags = listOf("iOS", "ios-ci", "Work"),
+                excludeTags = listOf("Android"),
+            ),
+        )
+        assertEquals("Task #iOS ", TodoTagHelper.applyTagAutocomplete("Task #io", "iOS"))
+
+        data class Sample(val id: String, val tags: List<String>)
+        val buckets = TodoTagHelper.groupTasksByTag(
+            items = listOf(
+                Sample("1", listOf("Work", "iOS")),
+                Sample("2", listOf("Frontend")),
+                Sample("3", emptyList()),
+            ),
+            tagsForItem = { it.tags },
+            groupTags = listOf("iOS", "P1"),
+            tagFilter = TodoTagHelper.TagFilter.All,
+        )
+        assertEquals(listOf("iOS", "P1", "Frontend", "未分类"), buckets.map { it.label })
+        assertEquals(listOf(listOf("1"), emptyList(), listOf("2"), listOf("3")), buckets.map { b -> b.items.map { it.id } })
+        assertEquals(listOf(true, true, false, false), buckets.map { it.isPinned })
+        assertEquals(listOf(false, false, false, true), buckets.map { it.isUncategorized })
     }
 
     private fun assertNotNullOrError(value: String?) {

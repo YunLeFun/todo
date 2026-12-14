@@ -1198,13 +1198,13 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
     }
   })
 
-  it('preserves personal categories losslessly across mutations, replay, and import while rejecting malformed values', async () => {
+  it('preserves personal tags losslessly across mutations, replay, and import while rejecting malformed values', async () => {
     const { app, cleanup } = makeTestApp(driver)
     try {
       const token = 'Bearer u-cat.todo-web.token1234'
       const taskId = '77777777-7777-4777-8777-777777777701'
       const mutId = '77777777-7777-4777-8777-777777777702'
-      const legacyCategories = [
+      const legacyTags = [
         '  #LegacyTag  ',
         'work',
         'WORK',
@@ -1222,13 +1222,13 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
           value: {
             title: '带历史标签的个人任务',
             status: 'notStarted',
-            categories: legacyCategories,
+            tags: legacyTags,
           },
         }),
       })
       expect(createRes.status).toBe(200)
-      const created = await createRes.json() as { record: { value: { categories?: string[] } } }
-      expect(created.record.value.categories).toEqual(legacyCategories)
+      const created = await createRes.json() as { record: { value: { tags?: string[] } } }
+      expect(created.record.value.tags).toEqual(legacyTags)
 
       // Exact pre-upgrade style replay succeeds with identical receipt
       const replayRes = await app.request('/v1/todos/mutations', {
@@ -1242,14 +1242,14 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
           value: {
             title: '带历史标签的个人任务',
             status: 'notStarted',
-            categories: legacyCategories,
+            tags: legacyTags,
           },
         }),
       })
       expect(replayRes.status).toBe(200)
 
-      // Rejects non-array, NUL, and unpaired surrogate categories
-      for (const badCategories of [
+      // Rejects non-array, NUL, and unpaired surrogate tags
+      for (const badTags of [
         'not-an-array',
         ['ok', 123],
         ['bad\u0000tag'],
@@ -1266,15 +1266,15 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
             value: {
               title: '非法标签',
               status: 'notStarted',
-              categories: badCategories,
+              tags: badTags,
             },
           }),
         })
         expect(badRes.status).toBe(400)
-        expect((await badRes.json() as { error: string }).error).toBe('invalid_categories')
+        expect((await badRes.json() as { error: string }).error).toBe('invalid_tags')
       }
 
-      // Import preserves valid categories and rejects unpaired surrogates
+      // Import preserves valid tags and rejects unpaired surrogates
       const badImportRes = await app.request('/v1/todos/import/preview', {
         method: 'POST',
         headers: { 'Authorization': token, 'Content-Type': 'application/json' },
@@ -1288,7 +1288,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
               value: {
                 title: '坏代理导入',
                 status: 'notStarted',
-                categories: ['\uDC00'],
+                tags: ['\uDC00'],
               },
             },
           ],
@@ -1311,7 +1311,7 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
               value: {
                 title: '导入保留标签',
                 status: 'notStarted',
-                categories: ['工作', '重要'],
+                tags: ['工作', '重要'],
               },
             },
           ],
@@ -1323,8 +1323,8 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
         headers: { Authorization: token },
       })
       expect(syncRes.status).toBe(200)
-      const syncBody = await syncRes.json() as { records: Array<{ id: string, value: { categories?: string[] } | null }> }
-      expect(syncBody.records.find(r => r.id === importId)?.value?.categories).toEqual(['工作', '重要'])
+      const syncBody = await syncRes.json() as { records: Array<{ id: string, value: { tags?: string[] } | null }> }
+      expect(syncBody.records.find(r => r.id === importId)?.value?.tags).toEqual(['工作', '重要'])
     }
     finally {
       cleanup()

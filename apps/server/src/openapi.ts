@@ -1309,7 +1309,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       '/v1/shared-lists/me/profile': {
         put: {
           tags: ['SharedLists'],
-          summary: '同步当前账号在共享清单中的展示昵称',
+          summary: '同步当前账号在共享清单中的展示昵称与可选头像 URL',
           operationId: 'upsertSharedProfile',
           security: [
             { bearerAuth: [] },
@@ -1326,6 +1326,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                   required: ['displayName'],
                   properties: {
                     displayName: { type: 'string', minLength: 1, maxLength: 80 },
+                    avatarUrl: {
+                      type: ['string', 'null'],
+                      maxLength: 512,
+                    },
                   },
                 },
               },
@@ -1333,15 +1337,18 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
           responses: {
             200: {
-              description: '已保存展示昵称',
+              description: '已保存展示昵称与头像 URL',
               headers: subjectHeaderRef,
               content: {
                 'application/json': {
                   schema: {
                     type: 'object',
-                    required: ['displayName'],
+                    required: ['displayName', 'avatarUrl'],
                     properties: {
                       displayName: { type: 'string' },
+                      avatarUrl: {
+                        type: ['string', 'null'],
+                      },
                     },
                   },
                 },
@@ -1405,6 +1412,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                     id: { type: 'string', format: 'uuid' },
                     title: { type: 'string', minLength: 1, maxLength: 200 },
                     displayName: { type: 'string', maxLength: 80 },
+                    avatarUrl: {
+                      type: ['string', 'null'],
+                      maxLength: 512,
+                    },
                   },
                 },
               },
@@ -1444,8 +1455,8 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       '/v1/shared-lists/{listId}': {
         patch: {
           tags: ['SharedLists'],
-          summary: '重命名共享清单（仅清单主人）',
-          operationId: 'renameSharedList',
+          summary: '更新共享清单设置（名称/协作者删除权仅主人可改，groupTags 所有协作者可改）',
+          operationId: 'updateSharedList',
           security: [
             { bearerAuth: [] },
             {
@@ -1466,9 +1477,20 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               'application/json': {
                 schema: {
                   type: 'object',
-                  required: ['title'],
+                  minProperties: 1,
+                  additionalProperties: false,
                   properties: {
                     title: { type: 'string', minLength: 1, maxLength: 200 },
+                    allowCollaboratorDelete: {
+                      type: 'boolean',
+                      description: '是否允许协作者删除清单内任意待办（含他人创建与已完成项）',
+                    },
+                    groupTags: {
+                      type: 'array',
+                      maxItems: 50,
+                      items: { type: 'string', minLength: 1, maxLength: 32 },
+                      description: '按顺序置顶展示的分组标签列表（所有活跃成员均可维护）',
+                    },
                   },
                 },
               },
@@ -1476,7 +1498,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
           responses: {
             200: {
-              description: '重命名成功',
+              description: '更新成功',
               headers: subjectHeaderRef,
               content: {
                 'application/json': {
@@ -1512,6 +1534,63 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               content: {
                 'application/json': {
                   schema: { $ref: '#/components/schemas/OkResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
+      '/v1/shared-lists/{listId}/tags/rename': {
+        post: {
+          tags: ['SharedLists'],
+          summary: '原子重命名或合并共享清单标签（更新 groupTags 与所有相关待办）',
+          operationId: 'renameSharedListTag',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          parameters: [
+            {
+              name: 'listId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string', format: 'uuid' },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['fromTag', 'toTag'],
+                  properties: {
+                    fromTag: { type: 'string', minLength: 1, maxLength: 64 },
+                    toTag: { type: 'string', minLength: 1, maxLength: 32 },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '标签重命名/合并成功',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['list', 'updatedTaskCount', 'listRevision'],
+                    properties: {
+                      list: { $ref: '#/components/schemas/SharedListSummary' },
+                      updatedTaskCount: { type: 'integer', minimum: 0 },
+                      listRevision: { type: 'string', pattern: '^[1-9]\\d{0,18}$' },
+                    },
+                  },
                 },
               },
             },
@@ -1957,6 +2036,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                   properties: {
                     token: { type: 'string' },
                     displayName: { type: 'string', maxLength: 80 },
+                    avatarUrl: {
+                      type: ['string', 'null'],
+                      maxLength: 512,
+                    },
                   },
                 },
               },
@@ -2123,7 +2206,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               type: 'number',
               description: '自定义排序权重（数值越小越靠前，用于跨端自定义排序同步）',
             },
-            categories: {
+            tags: {
               oneOf: [
                 {
                   type: 'array',
@@ -2131,7 +2214,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
                 { type: 'null' },
               ],
-              description: '任务标签数组（兼容微软 To Do categories；写入/导入时按原值无损同步，空数组或 null 表示清空）',
+              description: '任务标签数组（写入/导入时按原值无损同步，空数组或 null 表示清空；微软搬家时由源端 categories 映射而来）',
             },
             attachments: {
               type: 'array',
@@ -2164,7 +2247,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               ],
               description: '批量导入时所属清单必须为有效 UUID 或 null（省略表示默认收件箱）',
             },
-            categories: {
+            tags: {
               oneOf: [
                 {
                   type: 'array',
@@ -2172,7 +2255,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
                 { type: 'null' },
               ],
-              description: '任务标签数组（兼容微软 To Do categories；空数组或 null 表示省略/清空）',
+              description: '任务标签数组（空数组或 null 表示省略/清空）',
             },
           },
         },
@@ -2891,10 +2974,18 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
         },
         SharedMemberPreview: {
           type: 'object',
-          required: ['uid', 'displayName', 'role'],
+          required: [
+            'uid',
+            'displayName',
+            'avatarUrl',
+            'role',
+          ],
           properties: {
             uid: { type: 'string' },
             displayName: { type: 'string' },
+            avatarUrl: {
+              type: ['string', 'null'],
+            },
             role: {
               type: 'string',
               enum: ['owner', 'editor'],
@@ -2906,6 +2997,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           required: [
             'uid',
             'displayName',
+            'avatarUrl',
             'role',
             'active',
             'joinedAt',
@@ -2913,6 +3005,9 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           properties: {
             uid: { type: 'string' },
             displayName: { type: 'string' },
+            avatarUrl: {
+              type: ['string', 'null'],
+            },
             role: {
               type: ['string', 'null'],
               enum: ['owner', 'editor', null],
@@ -2933,6 +3028,8 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             'role',
             'membershipInstanceId',
             'listRevision',
+            'allowCollaboratorDelete',
+            'groupTags',
             'activeTaskCount',
             'completedTaskCount',
             'memberCount',
@@ -2949,6 +3046,15 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             },
             membershipInstanceId: { type: 'string', format: 'uuid' },
             listRevision: { type: 'string', pattern: '^[1-9]\\d{0,18}$' },
+            allowCollaboratorDelete: {
+              type: 'boolean',
+              description: '是否允许协作者删除清单内任意待办（默认 false）',
+            },
+            groupTags: {
+              type: 'array',
+              items: { type: 'string', minLength: 1, maxLength: 32 },
+              description: '按顺序置顶展示的分组标签（最多 50 个）',
+            },
             activeTaskCount: { type: 'integer', minimum: 0 },
             completedTaskCount: { type: 'integer', minimum: 0 },
             memberCount: { type: 'integer', minimum: 1 },
@@ -3032,7 +3138,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
               },
             },
-            categories: {
+            tags: {
               type: 'array',
               maxItems: 10,
               description: '共享任务标签数组（最多 10 个，单个不超过 32 字符；更新时省略表示保留服务端现有标签，显式传入 [] 表示清空并在持久化后省略该字段）',
@@ -3097,6 +3203,8 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 'role',
                 'membershipInstanceId',
                 'listRevision',
+                'allowCollaboratorDelete',
+                'groupTags',
                 'updatedAt',
               ],
               properties: {
@@ -3109,6 +3217,15 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
                 membershipInstanceId: { type: 'string', format: 'uuid' },
                 listRevision: { type: 'string', pattern: '^[1-9]\\d{0,18}$' },
+                allowCollaboratorDelete: {
+                  type: 'boolean',
+                  description: '是否允许协作者删除清单内任意待办（默认 false）',
+                },
+                groupTags: {
+                  type: 'array',
+                  items: { type: 'string', minLength: 1, maxLength: 32 },
+                  description: '按顺序置顶展示的分组标签（最多 50 个）',
+                },
                 updatedAt: { type: 'string', format: 'date-time' },
               },
             },
@@ -3192,6 +3309,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             'listId',
             'listTitle',
             'ownerDisplayName',
+            'ownerAvatarUrl',
             'memberCount',
             'maxMembers',
             'alreadyMember',
@@ -3201,6 +3319,9 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             listId: { type: 'string', format: 'uuid' },
             listTitle: { type: 'string' },
             ownerDisplayName: { type: 'string' },
+            ownerAvatarUrl: {
+              type: ['string', 'null'],
+            },
             memberCount: { type: 'integer', minimum: 1 },
             maxMembers: { type: 'integer', minimum: 1 },
             alreadyMember: { type: 'boolean' },

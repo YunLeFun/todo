@@ -87,6 +87,40 @@ final class TaskCompletionCoordinator {
         }
     }
 
+    func beginExternalLinger(
+        taskId: String,
+        insertAfterId: String?,
+        previousStatus: TodoStatus = .notStarted
+    ) {
+        let token = lingerStore.begin(
+            taskId: taskId,
+            previousStatus: previousStatus,
+            insertAfterId: insertAfterId,
+            plannedHorizon: nil,
+            spawnedNextId: nil
+        )
+        lingerTimerTasks.removeValue(forKey: taskId)?.cancel()
+        lingerTimerTasks[taskId] = Task { [weak self] in
+            guard let self else { return }
+            try? await self.clock.sleep(for: .milliseconds(560))
+            guard !Task.isCancelled else { return }
+            self.lingerTimerTasks.removeValue(forKey: taskId)
+            let moved = withAnimation(.default) {
+                self.lingerStore.finish(taskId: taskId, token: token)
+            }
+            if moved {
+                self.scheduleCompletedLandingHighlight(landedTaskId: taskId, delayMs: 160)
+            }
+        }
+    }
+
+    func cancelExternalLinger(taskId: String) {
+        lingerTimerTasks.removeValue(forKey: taskId)?.cancel()
+        withAnimation(.default) {
+            _ = lingerStore.cancel(taskId: taskId)
+        }
+    }
+
     func prune(validCompletedTaskIds: Set<String>, activeTaskIds: Set<String> = []) {
         let prunedIds = lingerStore.prune(
             validCompletedTaskIds: validCompletedTaskIds,

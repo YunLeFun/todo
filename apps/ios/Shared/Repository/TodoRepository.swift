@@ -9,6 +9,7 @@ nonisolated struct TodoUiSnapshot: Equatable, Sendable {
     var activeUid: String = TodoConfig.localUid
     var lists: [TodoListItem] = []
     var tasks: [TodoTaskItem] = []
+    var groupPreferences: ListGroupPreferences = ListGroupPreferences()
     var pendingMutationCount: Int = 0
     var deferredTaskErrors: [String: String] = [:]
     var lastSyncedAt: Int64?
@@ -71,6 +72,7 @@ final class TodoRepository {
     private let localStore: TodoLocalStore
     private let syncEngine: TodoSyncEngine
     private let activeUidDefaults: UserDefaults
+    private let groupPreferencesStore: ListGroupPreferencesStore
     private let onDataChanged: () -> Void
     private let onSyncRequested: () -> Void
     private let onReauthRequired: (_ message: String?, _ uid: String, _ sessionId: String?) -> Void
@@ -100,7 +102,9 @@ final class TodoRepository {
     ) {
         self.localStore = localStore
         self.syncEngine = syncEngine
-        self.activeUidDefaults = activeUidDefaults ?? TodoConfig.sharedDefaults
+        let defaults = activeUidDefaults ?? TodoConfig.sharedDefaults
+        self.activeUidDefaults = defaults
+        self.groupPreferencesStore = ListGroupPreferencesStore(defaults: defaults)
         self.onDataChanged = onDataChanged
         self.onSyncRequested = onSyncRequested
         self.onReauthRequired = onReauthRequired
@@ -371,7 +375,7 @@ final class TodoRepository {
         isReminderOn: Bool = false,
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
-        categories: [String] = [],
+        tags: [String] = [],
         linkedResources: [TodoLinkedResource] = [],
         explicitId: String? = nil
     ) -> TodoTaskItem? {
@@ -402,7 +406,7 @@ final class TodoRepository {
             isReminderOn: isReminderOn,
             recurrence: recurrence,
             myDayDate: myDayDate,
-            categories: categories,
+            tags: tags,
             linkedResources: linkedResources
         )
         guard TodoJson.fitsMutationPayloadLimit(valueJson) else {
@@ -569,7 +573,7 @@ final class TodoRepository {
         isReminderOn: OptionalPatch<Bool> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
-        categories: OptionalPatch<[String]> = .unchanged,
+        tags: OptionalPatch<[String]> = .unchanged,
         checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
         checklistChanges: [TodoChecklistChange] = [],
         sortOrder: OptionalPatch<Double?> = .unchanged,
@@ -621,7 +625,7 @@ final class TodoRepository {
                     isReminderOn: isReminderOn,
                     recurrence: recurrence,
                     myDayDate: myDayDate,
-                    categories: categories,
+                    tags: tags,
                     checklistItems: resolvedChecklistPatch,
                     sortOrder: sortOrder
                 )
@@ -858,6 +862,9 @@ final class TodoRepository {
                 valueJson: valueJson,
                 localOnly: isLocalOnly
             )
+            if let normalizedGroup {
+                expandGroupIfCollapsed(groupId: normalizedGroup.id, uid: activeUid)
+            }
             snapshot = buildSnapshot(uid: activeUid)
             notifyMutated()
             return toListItem(created)
@@ -935,6 +942,9 @@ final class TodoRepository {
             }
 
             if let updated {
+                if case .set(let targetGroup?) = resolvedGroupPatch {
+                    expandGroupIfCollapsed(groupId: targetGroup.id, uid: activeUid)
+                }
                 snapshot = buildSnapshot(uid: activeUid)
                 notifyMutated()
                 return toListItem(updated)
@@ -981,6 +991,8 @@ final class TodoRepository {
             }
             lastActionError = nil
             if count > 0 {
+                let updatedPrefs = groupPreferencesStore.load(uid: activeUid).removing(groupId: groupId)
+                groupPreferencesStore.save(updatedPrefs, uid: activeUid)
                 snapshot = buildSnapshot(uid: activeUid)
                 notifyMutated()
             }
@@ -1027,6 +1039,8 @@ final class TodoRepository {
             }
             lastActionError = nil
             if count > 0 {
+                let updatedPrefs = groupPreferencesStore.load(uid: activeUid).removing(groupId: groupId)
+                groupPreferencesStore.save(updatedPrefs, uid: activeUid)
                 snapshot = buildSnapshot(uid: activeUid)
                 notifyMutated()
             }
@@ -1039,6 +1053,47 @@ final class TodoRepository {
             }
             return count
         }
+    }
+
+    func toggleListGroupCollapsed(groupId: String) {
+        let updated = groupPreferencesStore.load(uid: activeUid).togglingCollapsed(groupId: groupId)
+        groupPreferencesStore.save(updated, uid: activeUid)
+        snapshot.groupPreferences = updated
+    }
+
+    func setListGroupCollapsed(groupId: String, collapsed: Bool) {
+        let updated = groupPreferencesStore.load(uid: activeUid).settingCollapsed(groupId: groupId, collapsed: collapsed)
+        groupPreferencesStore.save(updated, uid: activeUid)
+        snapshot.groupPreferences = updated
+    }
+
+    func moveListGroup(groupId: String, direction: Int) {
+        let currentPrefs = groupPreferencesStore.load(uid: activeUid)
+        let currentOrderedIds = ListGroupPreferencesStore.buildBuckets(lists: snapshot.lists, prefs: currentPrefs)
+            .map(\.group.id)
+        let updated = currentPrefs.moving(groupId: groupId, direction: direction, currentOrderedIds: currentOrderedIds)
+        guard updated != currentPrefs else { return }
+        groupPreferencesStore.save(updated, uid: activeUid)
+        snapshot.groupPreferences = updated
+    }
+
+    func reorderListGroups(orderedIds: [String]) {
+        let currentPrefs = groupPreferencesStore.load(uid: activeUid)
+        let currentOrderedIds = ListGroupPreferencesStore.buildBuckets(lists: snapshot.lists, prefs: currentPrefs)
+            .map(\.group.id)
+        let orderedSet = Set(orderedIds)
+        let mergedOrder = orderedIds + currentOrderedIds.filter { !orderedSet.contains($0) }
+        let updated = currentPrefs.reordering(orderedIds: mergedOrder)
+        guard updated != currentPrefs else { return }
+        groupPreferencesStore.save(updated, uid: activeUid)
+        snapshot.groupPreferences = updated
+    }
+
+    private func expandGroupIfCollapsed(groupId: String, uid: String) {
+        let currentPrefs = groupPreferencesStore.load(uid: uid)
+        guard currentPrefs.collapsedSet.contains(groupId) else { return }
+        let updated = currentPrefs.settingCollapsed(groupId: groupId, collapsed: false)
+        groupPreferencesStore.save(updated, uid: uid)
     }
 
     func deleteList(listId: String) {
@@ -1185,16 +1240,36 @@ final class TodoRepository {
                 } else {
                     valueObj["status"] = TodoStatus.notStarted.rawValue
                 }
-                if let rawCategories = valueObj["categories"], !(rawCategories is NSNull) {
-                    guard let catArr = rawCategories as? [Any],
-                          catArr.allSatisfy({ item in
+                var importedTags: [String]? = nil
+                if let rawTags = valueObj["tags"], !(rawTags is NSNull) {
+                    guard let tagArr = rawTags as? [Any],
+                          tagArr.allSatisfy({ item in
                               guard let str = item as? String else { return false }
-                              return !TodoCategoryHelper.containsUnsafeCharacters(str)
+                              return !TodoTagHelper.containsUnsafeCharacters(str)
                           })
                     else {
                         invalidCount += 1
                         continue
                     }
+                    importedTags = tagArr.compactMap { $0 as? String }
+                }
+                if let rawCategories = valueObj["categories"], !(rawCategories is NSNull) {
+                    guard let catArr = rawCategories as? [Any],
+                          catArr.allSatisfy({ item in
+                              guard let str = item as? String else { return false }
+                              return !TodoTagHelper.containsUnsafeCharacters(str)
+                          })
+                    else {
+                        invalidCount += 1
+                        continue
+                    }
+                    if importedTags == nil {
+                        importedTags = catArr.compactMap { $0 as? String }
+                    }
+                }
+                valueObj.removeValue(forKey: "categories")
+                if let importedTags {
+                    valueObj["tags"] = importedTags
                 }
                 guard let valueJson = TodoJson.jsonString(from: valueObj),
                       TodoJson.fitsMutationPayloadLimit(valueJson)
@@ -1340,6 +1415,7 @@ final class TodoRepository {
                 activeUid: uid,
                 lists: snapshot.activeUid == uid ? snapshot.lists : [],
                 tasks: snapshot.activeUid == uid ? snapshot.tasks : [],
+                groupPreferences: groupPreferencesStore.load(uid: uid),
                 pendingMutationCount: localStore.countMutations(uid: uid),
                 deferredTaskErrors: snapshot.activeUid == uid ? snapshot.deferredTaskErrors : [:],
                 lastSyncedAt: meta.lastSyncedAt
@@ -1375,6 +1451,7 @@ final class TodoRepository {
             activeUid: uid,
             lists: lists,
             tasks: tasks,
+            groupPreferences: groupPreferencesStore.load(uid: uid),
             pendingMutationCount: pendingCount,
             deferredTaskErrors: deferredTaskErrors,
             lastSyncedAt: meta.lastSyncedAt

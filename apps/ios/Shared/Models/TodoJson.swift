@@ -129,7 +129,7 @@ nonisolated enum TodoJson {
         let myDayDate = (obj["myDayDate"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nonEmpty
-        let categories = (obj["categories"] as? [Any])?.compactMap { $0 as? String } ?? []
+        let tags = ((obj["tags"] as? [Any]) ?? (obj["categories"] as? [Any]))?.compactMap { $0 as? String } ?? []
         let checklistItems = parseChecklistItems(obj["checklistItems"] as? [Any])
         let linkedResources = parseLinkedResources(obj["linkedResources"] as? [Any])
         let attachments = parseAttachments(obj["attachments"] as? [Any])
@@ -147,7 +147,7 @@ nonisolated enum TodoJson {
             isReminderOn: isReminderOn,
             recurrence: recurrence,
             myDayDate: myDayDate,
-            categories: categories,
+            tags: tags,
             checklistItems: checklistItems,
             linkedResources: linkedResources,
             attachments: attachments,
@@ -209,7 +209,7 @@ nonisolated enum TodoJson {
         isReminderOn: Bool = false,
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
-        categories: [String] = [],
+        tags: [String] = [],
         checklistItems: [TodoChecklistItem] = [],
         linkedResources: [TodoLinkedResource] = [],
         sortOrder: Double? = nil
@@ -240,9 +240,9 @@ nonisolated enum TodoJson {
         if let myDayDate = myDayDate?.trimmingCharacters(in: .whitespacesAndNewlines), !myDayDate.isEmpty {
             obj["myDayDate"] = myDayDate
         }
-        let normalizedCategories = TodoCategoryHelper.readTaskCategories(categories)
-        if !normalizedCategories.isEmpty {
-            obj["categories"] = normalizedCategories
+        let normalizedTags = TodoTagHelper.readTaskTags(tags)
+        if !normalizedTags.isEmpty {
+            obj["tags"] = normalizedTags
         }
         if !checklistItems.isEmpty {
             let encoded = encodeChecklistArray(checklistItems, existingRawChecklist: nil)
@@ -274,7 +274,7 @@ nonisolated enum TodoJson {
         isReminderOn: OptionalPatch<Bool> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
-        categories: OptionalPatch<[String]> = .unchanged,
+        tags: OptionalPatch<[String]> = .unchanged,
         checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
         sortOrder: OptionalPatch<Double?> = .unchanged,
         nowIso: String = TodoDateUtils.iso8601NowString()
@@ -382,17 +382,23 @@ nonisolated enum TodoJson {
             break
         }
 
-        switch categories {
-        case .set(let nextCategories):
-            let normalized = TodoCategoryHelper.readTaskCategories(nextCategories)
+        switch tags {
+        case .set(let nextTags):
+            let normalized = TodoTagHelper.readTaskTags(nextTags)
             if normalized.isEmpty {
-                obj.removeValue(forKey: "categories")
+                obj.removeValue(forKey: "tags")
             } else {
-                obj["categories"] = normalized
+                obj["tags"] = normalized
             }
         case .unchanged:
-            break
+            if obj["tags"] == nil, let legacyRaw = obj["categories"] as? [Any] {
+                let normalized = TodoTagHelper.readTaskTags(legacyRaw.compactMap { $0 as? String })
+                if !normalized.isEmpty {
+                    obj["tags"] = normalized
+                }
+            }
         }
+        obj.removeValue(forKey: "categories")
 
         switch checklistItems {
         case .set(let items):
@@ -530,7 +536,16 @@ nonisolated enum TodoJson {
             "version": record.version,
             "updatedAt": record.updatedAt,
         ]
-        if let valueJson = record.valueJson, let parsed = jsonObject(from: valueJson) {
+        if let valueJson = record.valueJson, var parsed = jsonObject(from: valueJson) {
+            if record.kind == .task, parsed["categories"] != nil {
+                if parsed["tags"] == nil, let legacyArr = parsed["categories"] as? [Any] {
+                    let normalized = TodoTagHelper.readTaskTags(legacyArr.compactMap { $0 as? String })
+                    if !normalized.isEmpty {
+                        parsed["tags"] = normalized
+                    }
+                }
+                parsed.removeValue(forKey: "categories")
+            }
             obj["value"] = parsed
         } else {
             obj["value"] = NSNull()

@@ -2,7 +2,7 @@ package `fun`.yunle.todo
 
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.model.OptionalPatch
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoCustomRecurrenceEndMode
 import `fun`.yunle.todo.data.model.TodoCustomRecurrenceUnit
 import `fun`.yunle.todo.data.model.TodoDateTime
@@ -165,31 +165,37 @@ class TodoRecurrenceTest {
     }
 
     @Test
-    fun categoriesNormalizationJsonRoundTripAndCustomRecurrenceBuilder() {
+    fun tagsNormalizationJsonRoundTripAndCustomRecurrenceBuilder() {
         val longTag = "a".repeat(40)
-        val normalized = TodoCategoryHelper.normalize(listOf("  工作 ", "", "Work", "work", longTag, "采购"))
+        val normalized = TodoTagHelper.normalize(listOf("  工作 ", "", "Work", "work", longTag, "采购"))
         assertEquals(listOf("工作", "Work", "a".repeat(32), "采购"), normalized)
 
         val tooMany = (1..25).map { "tag-$it" }
-        assertEquals(TodoCategoryHelper.MAX_COUNT, TodoCategoryHelper.normalize(tooMany).size)
+        assertEquals(TodoTagHelper.MAX_COUNT, TodoTagHelper.normalize(tooMany).size)
 
         val rawJson = """{"title":"标签测试","status":"notStarted","customExtra":7,"categories":[" Work ","work","买菜"]}"""
         val parsed = TodoJson.parseTaskValue(rawJson)
-        assertEquals(listOf(" Work ", "work", "买菜"), parsed.categories)
-        assertEquals(listOf("Work", "买菜"), TodoCategoryHelper.readTaskCategories(parsed.categories))
+        assertEquals(listOf(" Work ", "work", "买菜"), parsed.tags)
+        assertEquals(listOf("Work", "买菜"), TodoTagHelper.readTaskTags(parsed.tags))
+
+        val migratedOnTitleUpdate = TodoJson.updateTaskJson(existingRawJson = rawJson, title = "新标题")
+        assertTrue(!migratedOnTitleUpdate.contains("\"categories\""))
+        assertEquals(listOf("Work", "买菜"), TodoJson.parseTaskValue(migratedOnTitleUpdate).tags)
 
         val updated = TodoJson.updateTaskJson(
             existingRawJson = rawJson,
-            categories = OptionalPatch.Set(listOf("  ", "生活", "LIFE")),
+            tags = OptionalPatch.Set(listOf("  ", "生活", "LIFE")),
         )
-        assertEquals(listOf("生活", "LIFE"), TodoJson.parseTaskValue(updated).categories)
+        assertEquals(listOf("生活", "LIFE"), TodoJson.parseTaskValue(updated).tags)
+        assertTrue(!updated.contains("\"categories\""))
         assertTrue(updated.contains("customExtra"))
 
         val cleared = TodoJson.updateTaskJson(
             existingRawJson = updated,
-            categories = OptionalPatch.Set(emptyList()),
+            tags = OptionalPatch.Set(emptyList()),
         )
-        assertEquals(emptyList<String>(), TodoJson.parseTaskValue(cleared).categories)
+        assertEquals(emptyList<String>(), TodoJson.parseTaskValue(cleared).tags)
+        assertTrue(!cleared.contains("\"tags\""))
         assertTrue(!cleared.contains("\"categories\""))
         assertTrue(cleared.contains("customExtra"))
 

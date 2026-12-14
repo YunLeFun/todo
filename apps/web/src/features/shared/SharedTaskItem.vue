@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import type { SharedMemberView, SharedTaskRecord } from './types'
 import { computed } from 'vue'
-import { extractDueDateInput, getCategoryColorStyle, readTaskCategories } from '@/features/sync'
+import { extractDueDateInput, readTaskValueTags } from '@/features/sync'
 import { formatDueDateMeta } from '@/features/todos/date-utils'
 import { STATUS_LABELS } from '@/features/todos/store'
+import TaskRowShell from '@/features/todos/TaskRowShell.vue'
 import MemberAvatar from './MemberAvatar.vue'
 
 interface Props {
@@ -12,24 +13,28 @@ interface Props {
   todayKey: string
   membersMap: Map<string, SharedMemberView>
   submitting?: boolean
+  canDelete?: boolean
+  lingeringCompleted?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   submitting: false,
+  canDelete: false,
+  lingeringCompleted: false,
 })
 
 const emit = defineEmits<{
   select: [taskId: string]
   toggleComplete: [taskId: string]
   toggleImportant: [taskId: string]
-  selectCategory: [category: string]
+  selectTag: [tag: string]
+  requestDelete: [taskId: string]
 }>()
 
 const value = computed(() => props.task.value)
-const categories = computed(() => readTaskCategories(value.value?.categories))
-const visibleCategories = computed(() => categories.value.slice(0, 3))
-const overflowCategoryCount = computed(() => Math.max(0, categories.value.length - 3))
+const tags = computed(() => readTaskValueTags(value.value as { tags?: unknown, categories?: unknown }))
 const isCompleted = computed(() => value.value?.status === 'completed')
+const isVisuallyCompleted = computed(() => isCompleted.value || props.lingeringCompleted)
 const isImportant = computed(() => value.value?.importance === 'high')
 
 const secondaryStatusLabel = computed(() => {
@@ -51,7 +56,7 @@ const dueMeta = computed(() => {
 const dueTextClass = computed(() => {
   if (!dueMeta.value)
     return ''
-  if (isCompleted.value)
+  if (isVisuallyCompleted.value)
     return 'text-fg-subtle'
   switch (dueMeta.value.tone) {
     case 'overdue':
@@ -95,117 +100,77 @@ const completerName = computed(() => {
     return null
   return props.membersMap.get(props.task.completedByUid)?.displayName ?? '协作者'
 })
+
+const checkAriaLabel = computed(() => {
+  if (!value.value)
+    return '切换共享待办完成状态'
+  return isVisuallyCompleted.value
+    ? `将 ${value.value.title} 标记为未完成`
+    : `将 ${value.value.title} 标记为已完成`
+})
 </script>
 
 <template>
-  <div
+  <TaskRowShell
     v-if="value"
-    :data-shared-task-id="task.id"
-    role="button"
-    tabindex="0"
-    class="group px-3 py-2.5 border rounded-ylf-sm flex gap-2.5 cursor-pointer transition-colors items-start focus:outline-none focus-visible:ring-2 focus-visible:ring-brand/40"
-    :class="selected
-      ? 'border-brand/45 bg-brand-soft/45'
-      : 'border-border/75 bg-surface [@media(hover:hover)]:hover:border-border-strong [@media(hover:hover)]:hover:bg-bg-soft/75'"
-    @click="emit('select', task.id)"
-    @keydown.enter.self="emit('select', task.id)"
+    :task-id="task.id"
+    data-attr="shared"
+    :title="value.title"
+    :completed="isCompleted"
+    :important="isImportant"
+    :selected="selected"
+    :lingering-completed="lingeringCompleted"
+    :disabled="submitting"
+    :can-delete="canDelete"
+    :check-aria-label="checkAriaLabel"
+    :tags="tags"
+    @select="emit('select', $event)"
+    @toggle-complete="emit('toggleComplete', $event)"
+    @toggle-important="emit('toggleImportant', $event)"
+    @select-tag="emit('selectTag', $event)"
+    @request-delete="emit('requestDelete', $event)"
   >
-    <button
-      type="button"
-      role="checkbox"
-      :aria-checked="isCompleted"
-      :aria-label="isCompleted ? `将 ${value.title} 标记为未完成` : `将 ${value.title} 标记为已完成`"
-      :disabled="submitting"
-      class="mt-0.5 rounded-full shrink-0 grid h-5 w-5 cursor-pointer transition place-items-center disabled:opacity-50"
-      :class="isCompleted
-        ? 'bg-brand text-fg-onAccent'
-        : 'border border-border-strong text-transparent hover:border-brand hover:text-brand/50'"
-      @click.stop="emit('toggleComplete', task.id)"
-    >
-      <span class="i-lucide-check size-3" />
-    </button>
-
-    <div class="flex-1 min-w-0">
-      <div class="flex flex-wrap gap-1.5 items-center">
-        <span
-          class="text-sm leading-snug break-words"
-          :class="isCompleted ? 'line-through text-fg-muted' : 'text-fg'"
-        >
-          {{ value.title }}
-        </span>
-      </div>
-
-      <div class="text-[11px] text-fg-muted mt-1 flex flex-wrap gap-x-2.5 gap-y-1 items-center">
-        <span
-          v-if="secondaryStatusLabel"
-          class="text-[10px] text-brand font-medium px-1.5 py-0.5 rounded-ylf-2xs bg-brand-soft"
-        >
-          {{ secondaryStatusLabel }}
-        </span>
-
-        <span v-if="dueMeta" class="inline-flex gap-1 items-center" :class="dueTextClass">
-          <span class="i-lucide-calendar size-3" />
-          <span>{{ dueMeta.label }}</span>
-        </span>
-
-        <span v-if="checklistProgress" class="inline-flex gap-1 items-center">
-          <span class="i-lucide-list-checks size-3" />
-          <span>{{ checklistProgress.done }}/{{ checklistProgress.total }}</span>
-        </span>
-
-        <span v-if="hasNote" class="inline-flex gap-1 items-center" title="包含备注">
-          <span class="i-lucide-sticky-note size-3" />
-          <span>备注</span>
-        </span>
-
-        <span v-if="assignee" class="px-1.5 py-0.5 rounded-full bg-fg/5 inline-flex gap-1 items-center dark:bg-white/8">
-          <MemberAvatar :name="assignee.displayName" :uid="assignee.uid" size="xs" />
-          <span>{{ assignee.displayName }}</span>
-        </span>
-
-        <span class="text-fg-subtle">
-          {{ creatorName }} 提出
-          <template v-if="isCompleted && completerName">
-            · {{ completerName }} 完成
-          </template>
-        </span>
-      </div>
-
-      <div
-        v-if="visibleCategories.length > 0"
-        class="mt-1.5 flex flex-wrap gap-1.5 items-center"
+    <template #meta>
+      <span
+        v-if="secondaryStatusLabel"
+        class="text-fg-muted inline-flex shrink-0 gap-1 items-center"
       >
-        <button
-          v-for="tag in visibleCategories"
-          :key="tag"
-          type="button"
-          class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex shrink-0 gap-1.5 max-w-120px cursor-pointer transition items-center hover:opacity-85"
-          :class="getCategoryColorStyle(tag).pill"
-          @click.stop="emit('selectCategory', tag)"
-        >
-          <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
-          <span class="truncate">{{ tag }}</span>
-        </button>
-        <span
-          v-if="overflowCategoryCount > 0"
-          class="text-[11px] text-fg-subtle shrink-0 tabular-nums"
-        >
-          +{{ overflowCategoryCount }}
-        </span>
-      </div>
-    </div>
+        <span class="i-lucide-clock size-3" />
+        <span>{{ secondaryStatusLabel }}</span>
+      </span>
 
-    <button
-      type="button"
-      :aria-pressed="isImportant"
-      :aria-label="isImportant ? '取消重要标记' : '标记为重要'"
-      class="mt-0.5 rounded-ylf-2xs shrink-0 grid h-7 w-7 cursor-pointer transition place-items-center"
-      :class="isImportant
-        ? 'text-accent-sun-text'
-        : 'text-fg-subtle opacity-60 hover:opacity-100 hover:bg-fg/5'"
-      @click.stop="emit('toggleImportant', task.id)"
-    >
-      <span :class="isImportant ? 'i-lucide-star size-4 fill-current' : 'i-lucide-star size-4'" />
-    </button>
-  </div>
+      <span
+        v-if="dueMeta"
+        class="inline-flex shrink-0 gap-1 items-center tabular-nums"
+        :class="dueTextClass"
+      >
+        <span class="i-lucide-calendar size-3" />
+        <span>{{ dueMeta.label }}</span>
+      </span>
+
+      <span v-if="checklistProgress" class="inline-flex shrink-0 gap-1 items-center tabular-nums">
+        <span class="i-lucide-list-checks size-3" />
+        <span>{{ checklistProgress.done }}/{{ checklistProgress.total }}</span>
+      </span>
+
+      <span
+        v-if="hasNote"
+        title="包含备注"
+        aria-label="包含备注"
+        class="i-lucide-file-text text-fg-subtle size-3"
+      />
+
+      <span v-if="assignee" class="px-1.5 py-0.5 rounded-full bg-fg/5 inline-flex shrink-0 gap-1 items-center dark:bg-white/8">
+        <MemberAvatar :name="assignee.displayName" :uid="assignee.uid" :avatar-url="assignee.avatarUrl" size="xs" />
+        <span>{{ assignee.displayName }}</span>
+      </span>
+
+      <span class="text-fg-subtle">
+        {{ creatorName }} 提出
+        <template v-if="isCompleted && completerName">
+          · {{ completerName }} 完成
+        </template>
+      </span>
+    </template>
+  </TaskRowShell>
 </template>

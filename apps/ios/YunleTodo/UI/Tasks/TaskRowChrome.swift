@@ -1,0 +1,273 @@
+import SwiftUI
+
+struct TaskRowChrome<Metadata: View>: View {
+    let title: String
+    let isCompleted: Bool
+    let isImportant: Bool
+    let isLingeringCompleted: Bool
+    let hasMeta: Bool
+    let celebrationTrigger: Int
+    let checkboxAccessibilityLabel: String
+    let starAccessibilityLabel: String
+    let checkboxSize: CGFloat
+    let checkboxHitTargetSize: CGFloat
+    let onToggleComplete: () -> Void
+    let onToggleImportant: () -> Void
+    let onTap: (() -> Void)?
+    @ViewBuilder let metadata: () -> Metadata
+
+    @ScaledMetric(relativeTo: .body) private var starIconSize: CGFloat = 18
+
+    init(
+        title: String,
+        isCompleted: Bool,
+        isImportant: Bool,
+        isLingeringCompleted: Bool = false,
+        hasMeta: Bool = true,
+        celebrationTrigger: Int = 0,
+        checkboxAccessibilityLabel: String? = nil,
+        starAccessibilityLabel: String? = nil,
+        checkboxSize: CGFloat? = nil,
+        checkboxHitTargetSize: CGFloat? = nil,
+        onToggleComplete: @escaping () -> Void,
+        onToggleImportant: @escaping () -> Void,
+        onTap: (() -> Void)? = nil,
+        @ViewBuilder metadata: @escaping () -> Metadata
+    ) {
+        self.title = title
+        self.isCompleted = isCompleted
+        self.isImportant = isImportant
+        self.isLingeringCompleted = isLingeringCompleted
+        self.hasMeta = hasMeta
+        self.celebrationTrigger = celebrationTrigger
+        self.checkboxAccessibilityLabel = checkboxAccessibilityLabel ?? title
+        self.starAccessibilityLabel = starAccessibilityLabel ?? (isImportant ? "取消「\(title)」重要标记" : "将「\(title)」标为重要")
+        #if os(iOS)
+        self.checkboxSize = checkboxSize ?? 22
+        self.checkboxHitTargetSize = checkboxHitTargetSize ?? 44
+        #else
+        self.checkboxSize = checkboxSize ?? 16
+        self.checkboxHitTargetSize = checkboxHitTargetSize ?? 22
+        #endif
+        self.onToggleComplete = onToggleComplete
+        self.onToggleImportant = onToggleImportant
+        self.onTap = onTap
+        self.metadata = metadata
+    }
+
+    private var isVisuallyCompleted: Bool {
+        isCompleted || isLingeringCompleted
+    }
+
+    var body: some View {
+        #if os(iOS)
+        let horizontalSpacing: CGFloat = 4
+        let contentSpacing: CGFloat = 5
+        let titleLineLimit = 3
+        #else
+        let horizontalSpacing: CGFloat = 10
+        let contentSpacing: CGFloat = 3
+        let titleLineLimit = 2
+        #endif
+
+        let titleAndMeta = VStack(alignment: .leading, spacing: contentSpacing) {
+            Text(title)
+                .font(.body)
+                .foregroundStyle(isVisuallyCompleted ? .secondary : .primary)
+                .strikethrough(isVisuallyCompleted, color: .secondary)
+                .lineLimit(titleLineLimit)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .animation(.easeInOut(duration: 0.22), value: isVisuallyCompleted)
+
+            if hasMeta {
+                metadata()
+            }
+        }
+        #if os(iOS)
+        .padding(.vertical, 10)
+        #endif
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+
+        HStack(alignment: centerAlignment, spacing: horizontalSpacing) {
+            TaskCompletionCheckbox(
+                isCompleted: isVisuallyCompleted,
+                accentColor: TodoColors.accent,
+                size: checkboxSize,
+                hitTargetSize: checkboxHitTargetSize,
+                isImportant: isImportant,
+                celebrationStyle: .firework,
+                celebrationTrigger: celebrationTrigger,
+                accessibilityLabel: checkboxAccessibilityLabel,
+                action: onToggleComplete
+            )
+
+            if let onTap {
+                Button(action: onTap) {
+                    titleAndMeta
+                }
+                .foregroundStyle(.primary)
+                .opacity(isLingeringCompleted ? 0.62 : 1.0)
+                .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
+                .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+            } else {
+                titleAndMeta
+                    .opacity(isLingeringCompleted ? 0.62 : 1.0)
+                    .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
+            }
+
+            Button {
+                TodoFeedbackEngine.shared.playLightTap()
+                onToggleImportant()
+            } label: {
+                #if os(iOS)
+                Image(systemName: isImportant ? "star.fill" : "star")
+                    .font(.system(size: min(starIconSize, 26)))
+                    .foregroundStyle(isImportant ? TodoColors.importantAmber : Color.secondary.opacity(0.65))
+                    .contentTransition(.symbolEffect(.replace))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+                #else
+                Image(systemName: isImportant ? "star.fill" : "star")
+                    .foregroundStyle(isImportant ? TodoColors.importantAmber : .secondary)
+                    .contentTransition(.symbolEffect(.replace))
+                #endif
+            }
+            .buttonStyle(.borderless)
+            .opacity(isLingeringCompleted ? 0.62 : 1.0)
+            .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
+            .accessibilityLabel(starAccessibilityLabel)
+            #if os(macOS)
+            .help(isImportant ? "取消重要" : "标为重要")
+            #endif
+        }
+        #if os(iOS)
+        .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
+        #else
+        .padding(.vertical, 3)
+        #endif
+    }
+
+    private var centerAlignment: VerticalAlignment {
+        #if os(iOS)
+        .top
+        #else
+        .center
+        #endif
+    }
+}
+
+struct TaskCompletedSectionHeaderView: View {
+    let coordinator: TaskCompletionCoordinator
+    let count: Int
+    let showCompleted: Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        let highlighted = coordinator.completedHeaderHighlighted
+        Button(action: onToggle) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .rotationEffect(.degrees(showCompleted ? 90 : 0))
+                Text("已完成")
+                    .foregroundStyle(highlighted ? TodoColors.accent : .secondary)
+                Text("\(count)")
+                    .font(.caption.monospacedDigit().weight(.medium))
+                    .foregroundStyle(highlighted ? TodoColors.accent : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        highlighted ? TodoColors.accent.opacity(0.16) : pillFillColor,
+                        in: Capsule()
+                    )
+                    .scaleEffect(highlighted ? 1.10 : 1.0)
+                Spacer()
+            }
+            .frame(minHeight: 28)
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+            .animation(.spring(response: 0.28, dampingFraction: 0.65), value: highlighted)
+        }
+        .buttonStyle(.plain)
+        .textCase(nil)
+    }
+
+    private var pillFillColor: Color {
+        #if os(iOS)
+        Color(.tertiarySystemFill)
+        #else
+        Color.secondary.opacity(0.14)
+        #endif
+    }
+}
+
+struct TaskTagFilterChip: View {
+    let title: String
+    let dotColor: Color?
+    let isSelected: Bool
+    let compact: Bool
+    let action: () -> Void
+
+    init(
+        title: String,
+        dotColor: Color?,
+        isSelected: Bool,
+        compact: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.dotColor = dotColor
+        self.isSelected = isSelected
+        self.compact = compact
+        self.action = action
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                }
+                Text(title)
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+            }
+            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.vertical, compact ? 4 : 6)
+            .background(
+                isSelected ? TodoColors.accent.opacity(0.16) : defaultBackgroundColor,
+                in: Capsule()
+            )
+            .foregroundStyle(isSelected ? TodoColors.accent : .primary)
+        }
+        #if os(iOS)
+        .buttonStyle(.borderless)
+        #else
+        .buttonStyle(.plain)
+        #endif
+    }
+
+    private var defaultBackgroundColor: Color {
+        #if os(iOS)
+        Color(.secondarySystemBackground)
+        #else
+        Color.secondary.opacity(0.12)
+        #endif
+    }
+}
+
+#if os(iOS)
+struct TaskCompletedLandedRowModifier: ViewModifier {
+    let coordinator: TaskCompletionCoordinator
+    let taskId: String
+
+    func body(content: Content) -> some View {
+        let isHighlighted = coordinator.recentlyLandedCompletedId == taskId
+        content.listRowBackground(
+            isHighlighted ? TodoColors.accent.opacity(0.09) : nil
+        )
+    }
+}
+#endif

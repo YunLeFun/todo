@@ -84,7 +84,7 @@ pnpm docs:openapi
 - 请求体：`{ mutationId, id, kind, version, value, removeGroup? }`
   - `mutationId`、`id` 为 UUID；新建时 `version: 0`，更新或删除（`value: null`）传当前已知 `version`。
   - **清单记录（`kind: "list"`）**：仅允许 `title` 与可选 `group: { id, name }`；传统 Web 端重命名未传 `group` 时服务端保留原分组，显式移出分组须传顶层 `removeGroup: true`（原生端直接提交省略 `group` 的完整对象）。
-  - **任务记录（`kind: "task"`）**：必填 `title` 与 `status`（`notStarted` | `inProgress` | `completed` | `waitingOnOthers` | `deferred`），可选 `listId`（省略或 `null` 表示收件箱）与 `categories`（标签字符串数组，服务端无损透传并校验非法空字符/孤立代理项）。
+  - **任务记录（`kind: "task"`）**：必填 `title` 与 `status`（`notStarted` | `inProgress` | `completed` | `waitingOnOthers` | `deferred`），可选 `listId`（省略或 `null` 表示收件箱）与 `tags`（标签字符串数组，服务端无损透传并校验非法空字符/孤立代理项）。
 - 断网重放规则：客户端须持久化待发送队列并**原样重发同一个 `mutationId` 和请求载荷**。同一 `mutationId` + 相同请求返回原始回执（`200`）；复用同一 `mutationId` 提交不同内容返回 `409 mutation_reused`。
 
 ### 4.3 批量迁移与全量备份
@@ -105,11 +105,13 @@ pnpm docs:openapi
 ### 4.5 共享项目清单（独立分区与快照协议）
 
 - 与个人待办 `/v1/todos/*` 完全隔离，不影响现有个人游标、JSON 导出备份、微软 To Do 同步及旧版原生客户端。
-- **`GET /v1/shared-lists`** & **`POST /v1/shared-lists`** & **`PATCH/DELETE /v1/shared-lists/{listId}`**：管理当前用户参与的共享清单权威清单（含 `membershipInstanceId` 与 `listRevision`）。
+- **`PUT /v1/shared-lists/me/profile`**：同步当前用户在共享清单中的展示昵称与可选头像 URL（`avatarUrl`，来自 OIDC `userinfo.picture`；省略保留现有头像，传 `null`/空串清空；仅允许合法 `https://` 或开发态 loopback URL，长度 ≤ 512 字符）。
+- **`GET /v1/shared-lists`** & **`POST /v1/shared-lists`** & **`PATCH/DELETE /v1/shared-lists/{listId}`**：管理当前用户参与的共享清单权威清单（含 `membershipInstanceId`、`listRevision`、`allowCollaboratorDelete`、`groupTags` 与 `membersPreview[].avatarUrl`）；拥有者可通过 `PATCH` 修改 `title` 或切换 `allowCollaboratorDelete`，任意活跃成员（`owner`/`editor`）均可通过 `PATCH` 维护 `groupTags` 置顶分组标签秩序。
+- **`POST /v1/shared-lists/{listId}/tags/rename`**：由任意活跃成员（`owner`/`editor`）原子重命名或合并标签（`{ fromTag, toTag }`），同步更新 `groupTags` 与清单内所有存活待办的 `tags` 并递增受影响待办的 `version` 与清单 `listRevision`。
 - **`GET /v1/shared-lists/{listId}/snapshot`**：支持 `If-None-Match` / `ETag` 与 `?knownRevision=` 协商；未变更返回 `304 Not Modified`，非成员或已解散清单统一返回 `403 not_a_member`。
-- **`POST /v1/shared-lists/{listId}/mutations`**：绑定 `membershipInstanceId`、单任务 `expectedVersion` 乐观锁与 `mutationId` 幂等键，并由服务端校验严格字段白名单（支持 `categories` 标签数组：最多 10 个、单个不超过 32 字符；更新时省略 `categories` 保留现有标签以兼容旧客户端，显式传 `[]` 清空）及防误删权限（`editor` 仅可删除自己提出的待办）。
+- **`POST /v1/shared-lists/{listId}/mutations`**：绑定 `membershipInstanceId`、单任务 `expectedVersion` 乐观锁与 `mutationId` 幂等键，并由服务端校验严格字段白名单（支持 `tags` 标签数组：最多 10 个、单个不超过 32 字符；更新时省略 `tags` 保留现有标签，显式传 `[]` 清空）及防误删权限（默认 `editor` 仅可删除自己提出的待办；当清单 `allowCollaboratorDelete = true` 时，活跃协作者也可删除他人待办）。
 - **`POST /v1/shared-lists/{listId}/invites`** / **`POST /v1/shared-invites/preview`** / **`POST /v1/shared-invites/join`**：邀请口令仅通过 URL Fragment（`/join#token=<token>`）与 `POST` JSON 请求体传递（不写入 URL Path 或 Query，避免经由 HTTP 请求头或网关/CDN 访问日志泄露），并在 `GET /v1/todos/events` 中通过无载荷的 `shared_lists_changed` SSE 帧尽力加速前景刷新。
-- **部署顺序**：升级包含共享清单与任务标签的后端前须先执行数据库迁移（SQLite/D1 `0005_shared_lists.sql` 或 PostgreSQL `20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`）；**开启客户端共享标签写入前应先完成服务端升级与迁移**，未执行共享清单迁移时相关接口返回 `503 shared_storage_not_ready`，不影响个人待办主链路。
+- **部署顺序**：升级包含共享清单与任务标签的后端前须先执行数据库迁移（SQLite/D1 `0005_shared_lists.sql` ~ `0009_shared_list_group_tags.sql` 或 PostgreSQL `20261214000000_shared_lists.sql` ~ `20261214050000_shared_list_group_tags.sql`）；**开启客户端共享标签写入前应先完成服务端升级与迁移**，未执行共享清单迁移时相关接口返回 `503 shared_storage_not_ready`，不影响个人待办主链路。
 
 ### 4.6 错误码约定
 
@@ -128,6 +130,6 @@ pnpm docs:openapi
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
-- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`，Node 本地 SQLite 启动时自动按序应用）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。

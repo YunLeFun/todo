@@ -36,22 +36,22 @@ import { useAuth } from '@/features/auth'
 import {
   buildCustomRecurrence,
   buildRecurrence,
-  categoriesEqual,
   encodeLocalReminderDateTime,
   extractDueDateInput,
   extractPlainTextNote,
   formatReminderDisplay,
   formatReminderInputValue,
-  getCategoryColorStyle,
   getNotificationPermission,
   getRecurrenceLabel,
   getRecurrencePreset,
+  getTagColorStyle,
   isReminderActive,
-  MAX_TASK_CATEGORIES,
-  mergeNewCategory,
-  PRESET_CATEGORIES,
-  readTaskCategories,
+  MAX_TASK_TAGS,
+  mergeNewTag,
+  PRESET_TAGS,
+  readTaskValueTags,
   requestNotificationPermission,
+  tagsEqual,
   TODO_STATUSES,
 } from '@/features/sync'
 import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
@@ -83,7 +83,7 @@ const noteDraft = ref('')
 const titleDirty = ref(false)
 const noteDirty = ref(false)
 const newStepTitle = ref('')
-const newCategoryInput = ref('')
+const newTagInput = ref('')
 const dueDateDraft = ref('')
 const reminderDraft = ref('')
 const savedIndicator = ref(false)
@@ -100,7 +100,7 @@ let activeDraftTaskId: string | null = null
 let activeDraftUid = ''
 let activeOriginalTitle = ''
 let activeOriginalNote = ''
-let activeOriginalCategories: string[] = []
+let activeOriginalTags: string[] = []
 
 function markSaved() {
   savedIndicator.value = true
@@ -115,12 +115,12 @@ function flushDirtyDraftsFor(
   taskId: string | null,
   originalTitle: string,
   originalNote: string,
-  originalCategories: string[],
+  originalTags: string[],
   targetUid: string,
 ) {
   if (!taskId || targetUid !== store.activeUid)
     return
-  const patch: { title?: string, noteText?: string, categories?: string[] } = {}
+  const patch: { title?: string, noteText?: string, tags?: string[] } = {}
   if (titleDirty.value) {
     titleDirty.value = false
     const trimmed = titleDraft.value.trim()
@@ -132,14 +132,14 @@ function flushDirtyDraftsFor(
     if (noteDraft.value !== originalNote)
       patch.noteText = noteDraft.value
   }
-  const pendingTag = newCategoryInput.value.trim()
+  const pendingTag = newTagInput.value.trim()
   if (pendingTag) {
-    const merged = mergeNewCategory(originalCategories, pendingTag)
-    newCategoryInput.value = ''
-    if (!merged.error && !categoriesEqual(merged.next, originalCategories))
-      patch.categories = merged.next
+    const merged = mergeNewTag(originalTags, pendingTag)
+    newTagInput.value = ''
+    if (!merged.error && !tagsEqual(merged.next, originalTags))
+      patch.tags = merged.next
   }
-  if (patch.title !== undefined || patch.noteText !== undefined || patch.categories !== undefined)
+  if (patch.title !== undefined || patch.noteText !== undefined || patch.tags !== undefined)
     void store.updateTask(taskId, patch)
 }
 
@@ -151,7 +151,7 @@ onBeforeUnmount(() => {
     activeDraftTaskId,
     activeOriginalTitle,
     activeOriginalNote,
-    activeOriginalCategories,
+    activeOriginalTags,
     activeDraftUid,
   )
   if (savedTimer !== null)
@@ -201,7 +201,7 @@ watch(
         prevId,
         activeOriginalTitle,
         activeOriginalNote,
-        activeOriginalCategories,
+        activeOriginalTags,
         activeDraftUid,
       )
       titleDirty.value = false
@@ -210,14 +210,14 @@ watch(
     if (!current) {
       activeDraftTaskId = null
       activeDraftUid = ''
-      activeOriginalCategories = []
+      activeOriginalTags = []
       return
     }
     activeDraftTaskId = current.id
     activeDraftUid = store.activeUid
     activeOriginalTitle = current.value.title
     activeOriginalNote = extractPlainTextNote(current.value.body)
-    activeOriginalCategories = readTaskCategories(current.value.categories)
+    activeOriginalTags = readTaskValueTags(current.value)
     if (!titleDirty.value)
       titleDraft.value = current.value.title
     if (!noteDirty.value)
@@ -225,7 +225,7 @@ watch(
     dueDateDraft.value = extractDueDateInput(current.value)
     if (prevId !== current.id) {
       showCustomRecurrenceEditor.value = false
-      newCategoryInput.value = ''
+      newTagInput.value = ''
     }
     reminderDraft.value = isReminderActive(current.value)
       ? formatReminderInputValue(current.value.reminderDateTime)
@@ -283,20 +283,20 @@ const recurrenceOptions = computed(() => {
   return base
 })
 
-const taskCategories = computed(() => readTaskCategories(task.value?.value.categories))
-const suggestedCategories = computed(() => {
-  const existingKeys = new Set(taskCategories.value.map(c => c.toLowerCase()))
+const taskTags = computed(() => readTaskValueTags(task.value?.value))
+const suggestedTags = computed(() => {
+  const existingKeys = new Set(taskTags.value.map(c => c.toLowerCase()))
   const merged: string[] = []
   const seen = new Set<string>()
-  for (const cat of [
-    ...store.availableCategories,
-    ...PRESET_CATEGORIES,
+  for (const tag of [
+    ...store.availableTags,
+    ...PRESET_TAGS,
   ]) {
-    const key = cat.toLowerCase()
+    const key = tag.toLowerCase()
     if (existingKeys.has(key) || seen.has(key))
       continue
     seen.add(key)
-    merged.push(cat)
+    merged.push(tag)
   }
   return merged.slice(0, 10)
 })
@@ -424,43 +424,43 @@ async function commitCustomRecurrence() {
   }
 }
 
-async function addCategoryTag(rawTag?: string) {
+async function addTaskTag(rawTag?: string) {
   if (!task.value)
     return
-  const rawCandidate = rawTag ?? newCategoryInput.value
+  const rawCandidate = rawTag ?? newTagInput.value
   if (!rawCandidate.trim())
     return
-  const merged = mergeNewCategory(taskCategories.value, rawCandidate)
+  const merged = mergeNewTag(taskTags.value, rawCandidate)
   if (merged.error) {
     showToast({ message: merged.error, tone: 'warning' })
     return
   }
   if (rawTag === undefined)
-    newCategoryInput.value = ''
-  if (categoriesEqual(merged.next, taskCategories.value))
+    newTagInput.value = ''
+  if (tagsEqual(merged.next, taskTags.value))
     return
-  if (await store.updateTask(task.value.id, { categories: merged.next }))
+  if (await store.updateTask(task.value.id, { tags: merged.next }))
     markSaved()
 }
 
-function handleCategoryEnter(event: KeyboardEvent) {
+function handleTagEnter(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229)
     return
   event.preventDefault()
-  void addCategoryTag()
+  void addTaskTag()
 }
 
-function flushCategoryOnBlur() {
-  if (newCategoryInput.value.trim())
-    void addCategoryTag()
+function flushTagOnBlur() {
+  if (newTagInput.value.trim())
+    void addTaskTag()
 }
 
-async function removeCategoryTag(tagToRemove: string) {
+async function removeTaskTag(tagToRemove: string) {
   if (!task.value)
     return
   const key = tagToRemove.toLowerCase()
-  const next = taskCategories.value.filter(tag => tag.toLowerCase() !== key)
-  if (await store.updateTask(task.value.id, { categories: next }))
+  const next = taskTags.value.filter(tag => tag.toLowerCase() !== key)
+  if (await store.updateTask(task.value.id, { tags: next }))
     markSaved()
 }
 
@@ -989,51 +989,51 @@ async function handleDeleteTask() {
         </form>
       </div>
 
-      <!-- Card 2.5: Tags / Categories -->
+      <!-- Card 2.5: Tags -->
       <div class="p-3.5 border border-border/60 rounded-ylf bg-[var(--todo-inspector-card)] shadow-[0_0.5px_1px_rgba(0,0,0,0.03)] dark:shadow-none">
         <div class="mb-2 flex items-center justify-between">
           <span class="text-xs text-fg-muted font-medium">标签</span>
           <span class="text-[11px] text-fg-subtle tabular-nums">
-            {{ taskCategories.length }}/{{ MAX_TASK_CATEGORIES }}
+            {{ taskTags.length }}/{{ MAX_TASK_TAGS }}
           </span>
         </div>
 
-        <div v-if="taskCategories.length" class="mb-2.5 flex flex-wrap gap-1.5">
+        <div v-if="taskTags.length" class="mb-2.5 flex flex-wrap gap-1.5">
           <span
-            v-for="tag in taskCategories"
+            v-for="tag in taskTags"
             :key="tag"
             class="text-xs px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1.5 max-w-full items-center"
-            :class="getCategoryColorStyle(tag).pill"
+            :class="getTagColorStyle(tag).pill"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
             <span class="truncate">{{ tag }}</span>
             <button
               type="button"
               :aria-label="`移除标签 ${tag}`"
               class="rounded-ylf-pill opacity-75 shrink-0 grid h-4 w-4 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft/80 hover:opacity-100"
-              @click="removeCategoryTag(tag)"
+              @click="removeTaskTag(tag)"
             >
               <span class="i-lucide-x size-3" />
             </button>
           </span>
         </div>
 
-        <form class="flex gap-2 items-center" @submit.prevent="addCategoryTag()">
+        <form class="flex gap-2 items-center" @submit.prevent="addTaskTag()">
           <div class="flex flex-1 gap-2 min-w-0 items-center">
             <span class="i-lucide-tag text-fg-subtle shrink-0 size-3.5" />
             <input
-              v-model="newCategoryInput"
+              v-model="newTagInput"
               type="text"
               maxlength="64"
-              :disabled="taskCategories.length >= MAX_TASK_CATEGORIES"
-              :placeholder="taskCategories.length >= MAX_TASK_CATEGORIES ? `已达 ${MAX_TASK_CATEGORIES} 个标签上限` : '添加标签（如 工作、红色类别）…'"
+              :disabled="taskTags.length >= MAX_TASK_TAGS"
+              :placeholder="taskTags.length >= MAX_TASK_TAGS ? `已达 ${MAX_TASK_TAGS} 个标签上限` : '添加标签（如 工作、红色类别）…'"
               class="text-[13px] text-fg px-1.5 py-1 outline-none rounded-ylf-xs bg-transparent flex-1 min-w-0 transition-colors placeholder:text-fg-subtle focus-visible:bg-[var(--todo-well-bg)] focus-visible:ring-2 focus-visible:ring-brand/30"
-              @keydown.enter="handleCategoryEnter"
-              @blur="flushCategoryOnBlur"
+              @keydown.enter="handleTagEnter"
+              @blur="flushTagOnBlur"
             >
           </div>
           <button
-            v-if="newCategoryInput.trim() && taskCategories.length < MAX_TASK_CATEGORIES"
+            v-if="newTagInput.trim() && taskTags.length < MAX_TASK_TAGS"
             type="submit"
             class="text-xs text-fg-onAccent font-medium px-2.5 py-1 rounded-ylf-xs bg-brand shrink-0 cursor-pointer transition hover:bg-brand-hover"
           >
@@ -1041,17 +1041,17 @@ async function handleDeleteTask() {
           </button>
         </form>
 
-        <div v-if="suggestedCategories.length && taskCategories.length < MAX_TASK_CATEGORIES" class="mt-2.5 pt-2 border-t border-border/50 flex flex-wrap gap-1.5 items-center">
+        <div v-if="suggestedTags.length && taskTags.length < MAX_TASK_TAGS" class="mt-2.5 pt-2 border-t border-border/50 flex flex-wrap gap-1.5 items-center">
           <span class="text-[11px] text-fg-subtle">推荐：</span>
           <button
-            v-for="tag in suggestedCategories"
+            v-for="tag in suggestedTags"
             :key="tag"
             type="button"
             class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1 cursor-pointer transition items-center hover:opacity-85"
-            :class="getCategoryColorStyle(tag).pill"
-            @click="addCategoryTag(tag)"
+            :class="getTagColorStyle(tag).pill"
+            @click="addTaskTag(tag)"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
             <span>+ {{ tag }}</span>
           </button>
         </div>

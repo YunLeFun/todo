@@ -5,13 +5,33 @@ using YunleTodo.Core.Models;
 
 namespace YunleTodo.Core.SharedLists;
 
+public sealed record SharedMemberPreview
+{
+    public string Uid { get; init; } = "";
+    public string DisplayName { get; init; } = "";
+    public string? AvatarUrl { get; init; }
+    public string Role { get; init; } = "editor";
+}
+
 public sealed record SharedListSummary
 {
+    private IReadOnlyList<string> _groupTags = [];
+
     public string Id { get; init; } = "";
     public string Title { get; init; } = "";
     public string Role { get; init; } = "member";
     public string ListRevision { get; init; } = "";
+    public bool AllowCollaboratorDelete { get; init; }
+
+    [JsonPropertyName("groupTags")]
+    public IReadOnlyList<string> GroupTags
+    {
+        get => _groupTags;
+        init => _groupTags = TodoTagHelper.NormalizeGroupTags(value);
+    }
+
     public int MemberCount { get; init; }
+    public IReadOnlyList<SharedMemberPreview> MembersPreview { get; init; } = [];
     public string CreatedAt { get; init; } = "";
     public string UpdatedAt { get; init; } = "";
 
@@ -29,6 +49,7 @@ public sealed record SharedListMember
 {
     public string Uid { get; init; } = "";
     public string DisplayName { get; init; } = "";
+    public string? AvatarUrl { get; init; }
     public string Role { get; init; } = "member";
     public string JoinedAt { get; init; } = "";
     public string MembershipInstanceId { get; init; } = "";
@@ -40,8 +61,24 @@ public sealed record SharedListMember
     public string RoleLabel => IsOwner ? "创建者" : "成员";
 }
 
+public sealed record SharedProfileSyncResult
+{
+    public string DisplayName { get; init; } = "";
+    public string? AvatarUrl { get; init; }
+}
+
+public sealed record SharedRenameTagResult
+{
+    public SharedListSummary List { get; init; } = new();
+    public string FromTag { get; init; } = "";
+    public string ToTag { get; init; } = "";
+    public int UpdatedTaskCount { get; init; }
+}
+
 public sealed record SharedListHeader
 {
+    private IReadOnlyList<string> _groupTags = [];
+
     public string Id { get; init; } = "";
     public string Title { get; init; } = "";
     public string OwnerUid { get; init; } = "";
@@ -53,10 +90,26 @@ public sealed record SharedListHeader
 
     [JsonIgnore]
     public bool IsOwner => string.Equals(Role, "owner", StringComparison.OrdinalIgnoreCase);
+
+    public bool AllowCollaboratorDelete { get; init; }
+
+    [JsonPropertyName("groupTags")]
+    public IReadOnlyList<string> GroupTags
+    {
+        get => _groupTags;
+        init => _groupTags = TodoTagHelper.NormalizeGroupTags(value);
+    }
+
+    public bool CanDeleteTask(SharedTaskRecord task, string? currentUid) =>
+        IsOwner
+        || AllowCollaboratorDelete
+        || (!string.IsNullOrWhiteSpace(currentUid) && string.Equals(task.CreatedByUid, currentUid, StringComparison.Ordinal));
 }
 
-public sealed record SharedTaskValue
+public sealed record SharedTaskValue : IJsonOnDeserialized
 {
+    private IReadOnlyList<string>? _tags;
+
     public required string Title { get; init; }
     public TodoStatus Status { get; init; } = TodoStatus.NotStarted;
     public TodoImportance? Importance { get; init; }
@@ -65,10 +118,33 @@ public sealed record SharedTaskValue
     public IReadOnlyList<TodoChecklistItem>? ChecklistItems { get; init; }
     public IReadOnlyList<TodoLinkedResource>? LinkedResources { get; init; }
     public string? AssigneeUid { get; init; }
-    public IReadOnlyList<string>? Categories { get; init; }
+
+    public IReadOnlyList<string>? Tags
+    {
+        get => _tags;
+        init => _tags = value;
+    }
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalProperties { get; init; }
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (AdditionalProperties is null || !AdditionalProperties.Remove("categories", out var legacyCategories))
+            return;
+
+        if (_tags is null && legacyCategories.ValueKind == JsonValueKind.Array)
+        {
+            var extracted = new List<string>();
+            foreach (var item in legacyCategories.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+                    extracted.Add(s);
+            }
+            if (extracted.Count > 0)
+                _tags = extracted;
+        }
+    }
 
     [JsonIgnore]
     public bool IsCompleted => Status == TodoStatus.Completed;
@@ -116,8 +192,8 @@ public sealed record SharedTaskRecord
             var parts = new List<string>();
             if (Value?.DueDate is { } due)
                 parts.Add($"截止 {TodoJson.FormatDateKey(due)}");
-            if (Value?.Categories is { Count: > 0 } cats)
-                parts.Add(string.Join(", ", cats.Select(c => $"#{c}")));
+            if (Value?.Tags is { Count: > 0 } tags)
+                parts.Add(string.Join(", ", tags.Select(t => $"#{t}")));
             if (Value?.ChecklistItems is { Count: > 0 } steps)
                 parts.Add($"步骤 {steps.Count(s => s.IsChecked)}/{steps.Count}");
             if (!string.IsNullOrWhiteSpace(Value?.Body?.Content))
@@ -162,6 +238,7 @@ public sealed record SharedInvitePreview
     public string ListId { get; init; } = "";
     public string ListTitle { get; init; } = "";
     public string? OwnerDisplayName { get; init; }
+    public string? OwnerAvatarUrl { get; init; }
     public int MemberCount { get; init; }
     public int MaxMembers { get; init; }
     public bool AlreadyMember { get; init; }

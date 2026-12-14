@@ -112,11 +112,14 @@ class TodoApplication : Application() {
         val sharedRepo = SharedListsRepository(apiClient = sharedApiClient)
         val initialAuth = authManager.snapshot.value
         if (initialAuth.status == AuthStatus.AUTHENTICATED && !initialAuth.uid.isNullOrBlank()) {
-            sharedRepo.setSession(initialAuth.uid, initialAuth.sessionId, initialAuth.displayName)
+            sharedRepo.setSession(initialAuth.uid, initialAuth.sessionId, initialAuth.displayName, initialAuth.avatarUrl)
         }
         appScope.launch {
             authManager.snapshot.collect { snap ->
-                sessionCoordinator.syncSharedSession(snap)
+                val binding = sessionCoordinator.syncSharedSession(snap)
+                if (binding != null) {
+                    sharedRepo.syncProfileIfNeeded(binding.displayName, binding.avatarUrl)
+                }
             }
         }
         sharedRepo
@@ -174,10 +177,12 @@ class TodoApplication : Application() {
             authManager.refreshProfileIfNeeded()
         }
         if (sharedSession != null) {
-            val (uid, sessionId, displayName) = sharedSession
             appScope.launch {
-                sharedListsRepository.syncDisplayNameIfNeeded(displayName)
-                sharedListsRepository.refreshInventory(expectedUid = uid, expectedSessionId = sessionId)
+                sharedListsRepository.syncProfileIfNeeded(sharedSession.displayName, sharedSession.avatarUrl)
+                sharedListsRepository.refreshInventory(
+                    expectedUid = sharedSession.uid,
+                    expectedSessionId = sharedSession.sessionId,
+                )
             }
         }
         val result = repository.syncNow()
@@ -296,13 +301,20 @@ internal class TodoSessionCoordinator(
         return repository.migrateLocalGuestDataToActiveAccount()
     }
 
-    fun syncSharedSession(snapshot: `fun`.yunle.todo.auth.AuthSnapshot): Triple<String, String?, String?>? {
+    data class SharedSessionBinding(
+        val uid: String,
+        val sessionId: String?,
+        val displayName: String?,
+        val avatarUrl: String?,
+    )
+
+    fun syncSharedSession(snapshot: `fun`.yunle.todo.auth.AuthSnapshot): SharedSessionBinding? {
         return synchronized(sessionLock) {
             val uid = snapshot.uid
             if (snapshot.status == AuthStatus.AUTHENTICATED && !uid.isNullOrBlank()) {
-                sharedListsRepository?.setSession(uid, snapshot.sessionId, snapshot.displayName)
+                sharedListsRepository?.setSession(uid, snapshot.sessionId, snapshot.displayName, snapshot.avatarUrl)
                 attachmentManager?.setSession(uid, snapshot.sessionId)
-                Triple(uid, snapshot.sessionId, snapshot.displayName)
+                SharedSessionBinding(uid, snapshot.sessionId, snapshot.displayName, snapshot.avatarUrl)
             } else {
                 sharedListsRepository?.reset()
                 attachmentManager?.reset()

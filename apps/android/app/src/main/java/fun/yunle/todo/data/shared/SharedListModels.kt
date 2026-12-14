@@ -1,7 +1,7 @@
 package `fun`.yunle.todo.data.shared
 
 import `fun`.yunle.todo.config.TodoConfig
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoImportance
 import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
@@ -29,6 +29,7 @@ enum class SharedListRole(val wireValue: String) {
 data class SharedMemberPreview(
     val uid: String,
     val displayName: String? = null,
+    val avatarUrl: String? = null,
     val role: SharedListRole,
 )
 
@@ -39,6 +40,8 @@ data class SharedListSummary(
     val role: SharedListRole,
     val membershipInstanceId: String,
     val listRevision: String,
+    val allowCollaboratorDelete: Boolean = false,
+    val groupTags: List<String> = emptyList(),
     val activeTaskCount: Int,
     val completedTaskCount: Int,
     val memberCount: Int,
@@ -49,9 +52,22 @@ data class SharedListSummary(
 data class SharedListMember(
     val uid: String,
     val displayName: String? = null,
+    val avatarUrl: String? = null,
     val role: SharedListRole? = null,
     val active: Boolean,
     val joinedAt: String? = null,
+)
+
+data class SharedProfileSyncResult(
+    val displayName: String,
+    val avatarUrl: String? = null,
+)
+
+data class SharedRenameTagResult(
+    val list: SharedListSummary,
+    val fromTag: String,
+    val toTag: String,
+    val updatedTaskCount: Int,
 )
 
 data class SharedListHeader(
@@ -61,8 +77,15 @@ data class SharedListHeader(
     val role: SharedListRole,
     val membershipInstanceId: String,
     val listRevision: String,
+    val allowCollaboratorDelete: Boolean = false,
+    val groupTags: List<String> = emptyList(),
     val updatedAt: String,
-)
+) {
+    fun canDeleteTask(task: SharedTaskRecord, currentUid: String?): Boolean {
+        if (role == SharedListRole.OWNER || allowCollaboratorDelete) return true
+        return !currentUid.isNullOrBlank() && task.createdByUid == currentUid
+    }
+}
 
 data class SharedTaskBody(
     val content: String,
@@ -101,7 +124,7 @@ data class SharedTaskValue(
     val checklistItems: List<SharedChecklistItem>? = null,
     val linkedResources: List<SharedLinkedResource>? = null,
     val assigneeUid: String? = null,
-    val categories: List<String>? = null,
+    val tags: List<String>? = null,
 ) {
     val isCompleted: Boolean
         get() = status == "completed"
@@ -162,6 +185,7 @@ data class SharedInvitePreview(
     val listId: String,
     val listTitle: String,
     val ownerDisplayName: String? = null,
+    val ownerAvatarUrl: String? = null,
     val memberCount: Int,
     val maxMembers: Int,
     val alreadyMember: Boolean,
@@ -202,7 +226,7 @@ data class SharedCopyProjectionResult(
     val droppedInvalidLinkCount: Int,
     val truncatedLinkCount: Int = 0,
     val truncatedChecklistCount: Int,
-    val categoriesTrimmedCount: Int = 0,
+    val tagsTrimmedCount: Int = 0,
 ) {
     val downgradeSummaryLines: List<String>
         get() = buildList {
@@ -227,8 +251,8 @@ data class SharedCopyProjectionResult(
             if (truncatedChecklistCount > 0) {
                 add("${truncatedChecklistCount} 项任务的超长或超出 ${SharedCopyProjection.MAX_CHECKLIST_ITEMS} 条上限的子步骤已裁剪")
             }
-            if (categoriesTrimmedCount > 0) {
-                add("${categoriesTrimmedCount} 条待办的超限标签已按共享规范裁剪或略过")
+            if (tagsTrimmedCount > 0) {
+                add("${tagsTrimmedCount} 条待办的超限标签已按共享规范裁剪或略过")
             }
             if (skippedTitles.isNotEmpty()) {
                 add("${skippedTitles.size} 项任务超过 32 KB 单条体积限制，未纳入复制")
@@ -375,7 +399,7 @@ object SharedCopyProjection {
         var droppedInvalidLinkCount = 0
         var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
-        var categoriesTrimmedCount = 0
+        var tagsTrimmedCount = 0
 
         for (task in batch) {
             val v = task.value
@@ -459,13 +483,13 @@ object SharedCopyProjection {
                 )
             }
 
-            val rawCategories = TodoCategoryHelper.readTaskCategories(v.categories)
-            val projectedCategories = TodoCategoryHelper.normalize(
-                raw = rawCategories,
-                maxItems = TodoCategoryHelper.MAX_COUNT,
-                maxCodePoints = TodoCategoryHelper.MAX_LENGTH,
+            val rawTags = TodoTagHelper.readTaskTags(v.tags)
+            val projectedTags = TodoTagHelper.normalize(
+                raw = rawTags,
+                maxItems = TodoTagHelper.MAX_COUNT,
+                maxCodePoints = TodoTagHelper.MAX_LENGTH,
             )
-            var taskCategoriesTrimmed = rawCategories != projectedCategories
+            var taskTagsTrimmed = rawTags != projectedTags
 
             var candidate = SharedTaskValue(
                 title = safeTitle,
@@ -476,7 +500,7 @@ object SharedCopyProjection {
                 checklistItems = checklist.takeIf { it.isNotEmpty() },
                 linkedResources = validLinks.takeIf { it.isNotEmpty() },
                 assigneeUid = null,
-                categories = projectedCategories.takeIf { it.isNotEmpty() },
+                tags = projectedTags.takeIf { it.isNotEmpty() },
             )
 
             val initialChecklist = candidate.checklistItems
@@ -492,12 +516,12 @@ object SharedCopyProjection {
                 truncatedChecklistCount += 1
             }
 
-            if (!candidate.categories.isNullOrEmpty() && exceedsPayloadLimit(candidate)) {
-                candidate = candidate.copy(categories = null)
-                taskCategoriesTrimmed = true
+            if (!candidate.tags.isNullOrEmpty() && exceedsPayloadLimit(candidate)) {
+                candidate = candidate.copy(tags = null)
+                taskTagsTrimmed = true
             }
-            if (taskCategoriesTrimmed) {
-                categoriesTrimmedCount += 1
+            if (taskTagsTrimmed) {
+                tagsTrimmedCount += 1
             }
 
             if (exceedsPayloadLimit(candidate)) {
@@ -524,7 +548,7 @@ object SharedCopyProjection {
             droppedInvalidLinkCount = droppedInvalidLinkCount,
             truncatedLinkCount = truncatedLinkCount,
             truncatedChecklistCount = truncatedChecklistCount,
-            categoriesTrimmedCount = categoriesTrimmedCount,
+            tagsTrimmedCount = tagsTrimmedCount,
         )
     }
 
@@ -605,8 +629,20 @@ object SharedListJson {
         return SharedMemberPreview(
             uid = obj.getString("uid"),
             displayName = optNullableString(obj, "displayName"),
+            avatarUrl = optNullableString(obj, "avatarUrl")?.trim()?.takeIf { it.isNotEmpty() },
             role = SharedListRole.fromWire(optNullableString(obj, "role")),
         )
+    }
+
+    private fun parseGroupTagsArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val raw = buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optString(i, "")
+                if (item.isNotBlank()) add(item)
+            }
+        }
+        return TodoTagHelper.normalizeGroupTags(raw)
     }
 
     fun parseListSummary(obj: JSONObject): SharedListSummary {
@@ -627,6 +663,8 @@ object SharedListJson {
             role = SharedListRole.fromWire(obj.getString("role")),
             membershipInstanceId = obj.getString("membershipInstanceId"),
             listRevision = obj.optString("listRevision", "0"),
+            allowCollaboratorDelete = obj.optBoolean("allowCollaboratorDelete", false),
+            groupTags = parseGroupTagsArray(obj.optJSONArray("groupTags")),
             activeTaskCount = obj.optInt("activeTaskCount", 0),
             completedTaskCount = obj.optInt("completedTaskCount", 0),
             memberCount = obj.optInt("memberCount", 1),
@@ -639,6 +677,7 @@ object SharedListJson {
         return SharedListMember(
             uid = obj.getString("uid"),
             displayName = optNullableString(obj, "displayName"),
+            avatarUrl = optNullableString(obj, "avatarUrl")?.trim()?.takeIf { it.isNotEmpty() },
             role = optNullableString(obj, "role")?.let { SharedListRole.fromWire(it) },
             active = obj.optBoolean("active", true),
             joinedAt = optNullableString(obj, "joinedAt"),
@@ -698,15 +737,15 @@ object SharedListJson {
             null
         }
 
-        val catArr = obj.optJSONArray("categories")
-        val categories = if (catArr != null) {
-            val rawCats = buildList<String>(catArr.length()) {
-                for (i in 0 until catArr.length()) {
-                    val item = catArr.opt(i)
+        val tagArr = obj.optJSONArray("tags") ?: obj.optJSONArray("categories")
+        val tags = if (tagArr != null) {
+            val rawTags = buildList<String>(tagArr.length()) {
+                for (i in 0 until tagArr.length()) {
+                    val item = tagArr.opt(i)
                     if (item is String) add(item)
                 }
             }
-            TodoCategoryHelper.readTaskCategories(rawCats).takeIf { it.isNotEmpty() }
+            TodoTagHelper.readTaskTags(rawTags).takeIf { it.isNotEmpty() }
         } else {
             null
         }
@@ -720,7 +759,7 @@ object SharedListJson {
             checklistItems = checklist,
             linkedResources = links,
             assigneeUid = optNullableString(obj, "assigneeUid"),
-            categories = categories,
+            tags = tags,
         )
     }
 
@@ -780,8 +819,8 @@ object SharedListJson {
                 )
             }
             put("assigneeUid", value.assigneeUid ?: JSONObject.NULL)
-            value.categories?.let { cats ->
-                put("categories", JSONArray(cats))
+            value.tags?.let { tagList ->
+                put("tags", JSONArray(tagList))
             }
         }
     }
@@ -811,6 +850,8 @@ object SharedListJson {
             role = SharedListRole.fromWire(listObj.getString("role")),
             membershipInstanceId = listObj.getString("membershipInstanceId"),
             listRevision = listObj.optString("listRevision", "0"),
+            allowCollaboratorDelete = listObj.optBoolean("allowCollaboratorDelete", false),
+            groupTags = parseGroupTagsArray(listObj.optJSONArray("groupTags")),
             updatedAt = listObj.optString("updatedAt", ""),
         )
         val membersArr = obj.optJSONArray("members") ?: JSONArray()
@@ -843,6 +884,7 @@ object SharedListJson {
             listId = obj.getString("listId"),
             listTitle = obj.getString("listTitle"),
             ownerDisplayName = optNullableString(obj, "ownerDisplayName"),
+            ownerAvatarUrl = optNullableString(obj, "ownerAvatarUrl")?.trim()?.takeIf { it.isNotEmpty() },
             memberCount = obj.getInt("memberCount"),
             maxMembers = obj.getInt("maxMembers"),
             alreadyMember = obj.optBoolean("alreadyMember", false),

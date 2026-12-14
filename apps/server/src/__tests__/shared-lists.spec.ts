@@ -18,7 +18,23 @@ const MIGRATION_SHARED_SQL = readFileSync(
   fileURLToPath(new URL('../../migrations/0005_shared_lists.sql', import.meta.url).href),
   'utf8',
 )
-const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}`
+const MIGRATION_SHARED_COLLAB_DELETE_SQL = readFileSync(
+  fileURLToPath(new URL('../../migrations/0006_shared_list_collaborator_delete.sql', import.meta.url).href),
+  'utf8',
+)
+const MIGRATION_SHARED_AVATAR_SQL = readFileSync(
+  fileURLToPath(new URL('../../migrations/0007_shared_profile_avatar.sql', import.meta.url).href),
+  'utf8',
+)
+const MIGRATION_RENAME_TAGS_SQL = readFileSync(
+  fileURLToPath(new URL('../../migrations/0008_rename_categories_to_tags.sql', import.meta.url).href),
+  'utf8',
+)
+const MIGRATION_GROUP_TAGS_SQL = readFileSync(
+  fileURLToPath(new URL('../../migrations/0009_shared_list_group_tags.sql', import.meta.url).href),
+  'utf8',
+)
+const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}\n\n${MIGRATION_RENAME_TAGS_SQL}\n\n${MIGRATION_GROUP_TAGS_SQL}`
 
 interface TestAppOptions {
   driver: 'node-sqlite' | 'd1'
@@ -47,6 +63,10 @@ function makeSharedTestApp(options: TestAppOptions) {
     if (options.driver === 'node-sqlite') {
       db = new DatabaseSync(':memory:')
       initNodeSqliteSchema(db, sql)
+      if (options.includeSharedMigration !== false) {
+        // Verify repeated startup schema runs are idempotent across ALTER TABLE ADD COLUMN migrations.
+        initNodeSqliteSchema(db, sql)
+      }
       return createNodeSqliteStore(db)
     }
     const created = createD1TestDatabase(sql)
@@ -1243,7 +1263,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
     })
   }
 
-  it('supports shared task categories normalization, omitted preserve, explicit [] clear, and strict validation', async () => {
+  it('supports shared task tags normalization, omitted preserve, explicit [] clear, and strict validation', async () => {
     const { app, cleanup } = makeSharedTestApp({ driver })
     try {
       const owner = 'owner-cat-1.rw.token1234'
@@ -1257,7 +1277,25 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
       const { list } = await createListRes.json() as { list: { membershipInstanceId: string } }
 
       const taskId = 'ffffffff-6666-4666-8666-666666666601'
-      // Create with raw categories including ＃ # prefix, NFC/NFD, and case duplicates
+      // Rejects legacy categories field on pure tags endpoint
+      const legacyFieldRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId,
+          membershipInstanceId: list.membershipInstanceId,
+          expectedVersion: 0,
+          value: {
+            title: '旧字段被拒绝',
+            status: 'notStarted',
+            categories: ['Work'],
+          },
+        }),
+      })
+      expect(legacyFieldRes.status).toBe(400)
+
+      // Create with raw tags including ＃ # prefix, NFC/NFD, and case duplicates
       const createRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
@@ -1269,7 +1307,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
           value: {
             title: '共享标签任务',
             status: 'notStarted',
-            categories: [
+            tags: [
               '＃ #Work',
               'work',
               'Cafe\u0301',
@@ -1280,10 +1318,10 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
         }),
       })
       expect(createRes.status).toBe(200)
-      const createdBody = await createRes.json() as { task: { version: number, value: { categories?: string[] } } }
-      expect(createdBody.task.value.categories).toEqual(['Work', 'Café', '蓝色类别'])
+      const createdBody = await createRes.json() as { task: { version: number, value: { tags?: string[] } } }
+      expect(createdBody.task.value.tags).toEqual(['Work', 'Café', '蓝色类别'])
 
-      // Omitting categories on update (legacy client behavior) MUST preserve existing categories!
+      // Omitting tags on update preserves existing tags
       const omitMutId = crypto.randomUUID()
       const omitRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
@@ -1294,16 +1332,16 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
           membershipInstanceId: list.membershipInstanceId,
           expectedVersion: createdBody.task.version,
           value: {
-            title: '旧客户端改标题',
+            title: '省略标签改标题',
             status: 'notStarted',
           },
         }),
       })
       expect(omitRes.status).toBe(200)
-      const omittedBody = await omitRes.json() as { task: { version: number, value: { categories?: string[] } } }
-      expect(omittedBody.task.value.categories).toEqual(['Work', 'Café', '蓝色类别'])
+      const omittedBody = await omitRes.json() as { task: { version: number, value: { tags?: string[] } } }
+      expect(omittedBody.task.value.tags).toEqual(['Work', 'Café', '蓝色类别'])
 
-      // Explicit categories: [] clears tags and omits key from stored/returned value
+      // Explicit tags: [] clears tags and omits key from stored/returned value
       const clearMutId = crypto.randomUUID()
       const clearRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
@@ -1316,15 +1354,15 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
           value: {
             title: '显式清空标签',
             status: 'notStarted',
-            categories: [],
+            tags: [],
           },
         }),
       })
       expect(clearRes.status).toBe(200)
       const clearedBody = await clearRes.json() as { task: { version: number, value: Record<string, unknown> } }
-      expect('categories' in clearedBody.task.value).toBe(false)
+      expect('tags' in clearedBody.task.value).toBe(false)
 
-      // Reusing clearMutId with omitted categories (preserve vs clear) MUST fail with 409 mutation_reused
+      // Reusing clearMutId with omitted tags (preserve vs clear) MUST fail with 409 mutation_reused
       const reusedMismatchRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
@@ -1354,7 +1392,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
           value: {
             title: '显式清空标签',
             status: 'notStarted',
-            categories: [],
+            tags: [],
           },
         }),
       })
@@ -1362,7 +1400,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
       const replayClearBody = await replayClearRes.json() as { task: { version: number } }
 
       // Validation errors: >10, >32 code points, empty normalized, unpaired surrogate, NUL
-      for (const badCats of [
+      for (const badTags of [
         Array.from({ length: 11 }, (_, i) => `t${i}`),
         [
           'a'.repeat(33),
@@ -1382,14 +1420,14 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
             value: {
               title: '校验失败任务',
               status: 'notStarted',
-              categories: badCats,
+              tags: badTags,
             },
           }),
         })
         expect(badRes.status).toBe(400)
       }
 
-      // Replay of a near-limit update without categories returns original receipt
+      // Replay of a near-limit update without tags returns original receipt
       // even if a later edit added tags that would push old-note+new-tags > 32 KiB.
       const replayNearMutId = crypto.randomUUID()
       const nearLimitValue = {
@@ -1431,7 +1469,7 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
             title: '缩减正文并加标签',
             status: 'notStarted',
             body: { content: 'short', contentType: 'text' },
-            categories: Array.from({ length: 10 }, (_, idx) => `${'长'.repeat(28)}${idx}`),
+            tags: Array.from({ length: 10 }, (_, idx) => `${'长'.repeat(28)}${idx}`),
           },
         }),
       })
@@ -1452,6 +1490,537 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
       const replayReceipt = await replayAfterTagRes.json() as { task: { version: number, value: { title: string } } }
       expect(replayReceipt.task.version).toBe(nearBody.task.version)
       expect(replayReceipt.task.value.title).toBe('临界大小旧版写入')
+    }
+    finally {
+      cleanup()
+    }
+  })
+
+  it('migrates legacy categories JSON key to tags idempotently in 0008_rename_categories_to_tags.sql', async () => {
+    const pre0008Sql = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}`
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, pre0008Sql)
+
+    const nowIso = '2026-12-14T00:00:00.000Z'
+    db.prepare(
+      `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq)
+       VALUES (?, ?, 'task', 1, ?, NULL, ?, NULL, 1)`,
+    ).run('u-mig', 'aaaaaaaa-1111-4111-8111-111111111111', JSON.stringify({
+      title: '历史个人任务',
+      status: 'notStarted',
+      categories: ['Work', '重要'],
+    }), nowIso)
+
+    db.prepare(
+      `INSERT INTO shared_lists (id, owner_uid, title, list_revision, created_at, updated_at)
+       VALUES (?, ?, '历史共享清单', 1, ?, ?)`,
+    ).run('bbbbbbbb-1111-4111-8111-111111111111', 'u-mig', nowIso, nowIso)
+
+    db.prepare(
+      `INSERT INTO shared_tasks (list_id, id, version, value_json, created_by_uid, updated_by_uid, created_at, updated_at)
+       VALUES (?, ?, 1, ?, ?, ?, ?, ?)`,
+    ).run(
+      'bbbbbbbb-1111-4111-8111-111111111111',
+      'cccccccc-1111-4111-8111-111111111111',
+      JSON.stringify({
+        title: '历史共享任务',
+        status: 'notStarted',
+        categories: ['Bug', '前端'],
+      }),
+      'u-mig',
+      'u-mig',
+      nowIso,
+      nowIso,
+    )
+
+    // Run 0008 twice to verify idempotency
+    initNodeSqliteSchema(db, MIGRATION_RENAME_TAGS_SQL)
+    initNodeSqliteSchema(db, MIGRATION_RENAME_TAGS_SQL)
+
+    const personalRow = db.prepare(`SELECT value_json FROM todo_records WHERE id = ?`).get('aaaaaaaa-1111-4111-8111-111111111111') as { value_json: string }
+    const personalVal = JSON.parse(personalRow.value_json) as Record<string, unknown>
+    expect(personalVal.tags).toEqual(['Work', '重要'])
+    expect('categories' in personalVal).toBe(false)
+
+    const sharedRow = db.prepare(`SELECT value_json FROM shared_tasks WHERE id = ?`).get('cccccccc-1111-4111-8111-111111111111') as { value_json: string }
+    const sharedVal = JSON.parse(sharedRow.value_json) as Record<string, unknown>
+    expect(sharedVal.tags).toEqual(['Bug', '前端'])
+    expect('categories' in sharedVal).toBe(false)
+
+    db.close()
+  })
+
+  it('supports owner-configurable allowCollaboratorDelete for deleting owner completed tasks', async () => {
+    const { app, cleanup } = makeSharedTestApp({ driver })
+    try {
+      const owner = 'u-owner-del-000001'
+      const editor = 'u-editor-del-000002'
+      const listId = crypto.randomUUID()
+
+      const createRes = await app.request('/v1/shared-lists', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: listId, title: '协作删除权限清单', displayName: 'Owner' }),
+      })
+      expect(createRes.status).toBe(201)
+      const { list } = await createRes.json() as {
+        list: { id: string, membershipInstanceId: string, allowCollaboratorDelete: boolean, listRevision: string }
+      }
+      expect(list.allowCollaboratorDelete).toBe(false)
+
+      const invRes = await app.request(`/v1/shared-lists/${listId}/invites`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxUses: 3 }),
+      })
+      const { token } = await invRes.json() as { token: string }
+      const joinRes = await app.request('/v1/shared-invites/join', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, displayName: 'Editor' }),
+      })
+      expect(joinRes.status).toBe(200)
+      const joined = await joinRes.json() as { list: { membershipInstanceId: string } }
+
+      // Owner creates two completed tasks
+      const t1 = crypto.randomUUID()
+      const t2 = crypto.randomUUID()
+      for (const tid of [t1, t2]) {
+        const r = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mutationId: crypto.randomUUID(),
+            taskId: tid,
+            membershipInstanceId: list.membershipInstanceId,
+            expectedVersion: 0,
+            value: { title: `已完成任务 ${tid.slice(0, 4)}`, status: 'completed' },
+          }),
+        })
+        expect(r.status).toBe(200)
+      }
+
+      // Editor cannot delete owner's task while allowCollaboratorDelete === false
+      const deniedRes = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: t1,
+          membershipInstanceId: joined.list.membershipInstanceId,
+          expectedVersion: 1,
+          value: null,
+        }),
+      })
+      expect(deniedRes.status).toBe(403)
+      expect((await deniedRes.json() as { error: string }).error).toBe('forbidden_delete')
+
+      // Editor cannot toggle allowCollaboratorDelete
+      const editorPatch = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowCollaboratorDelete: true }),
+      })
+      expect(editorPatch.status).toBe(403)
+      expect((await editorPatch.json() as { error: string }).error).toBe('owner_required')
+
+      // Invalid PATCH body returns 400
+      const invalidPatch = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+      expect(invalidPatch.status).toBe(400)
+
+      const badTypePatch = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowCollaboratorDelete: 'yes' }),
+      })
+      expect(badTypePatch.status).toBe(400)
+
+      // Owner enables allowCollaboratorDelete
+      const enablePatch = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowCollaboratorDelete: true }),
+      })
+      expect(enablePatch.status).toBe(200)
+      const enabledBody = await enablePatch.json() as {
+        list: { allowCollaboratorDelete: boolean, listRevision: string, title: string }
+      }
+      expect(enabledBody.list.allowCollaboratorDelete).toBe(true)
+      expect(enabledBody.list.title).toBe('协作删除权限清单')
+      expect(Number(enabledBody.list.listRevision)).toBeGreaterThan(Number(list.listRevision))
+
+      const snapEnabled = await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })
+      expect(snapEnabled.status).toBe(200)
+      const snapEnabledBody = await snapEnabled.json() as { list: { allowCollaboratorDelete: boolean } }
+      expect(snapEnabledBody.list.allowCollaboratorDelete).toBe(true)
+
+      // Editor can now delete t1
+      const allowedDel = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: t1,
+          membershipInstanceId: joined.list.membershipInstanceId,
+          expectedVersion: 1,
+          value: null,
+        }),
+      })
+      expect(allowedDel.status).toBe(200)
+
+      // Owner disables allowCollaboratorDelete again -> editor cannot delete t2
+      const disablePatch = await app.request(`/v1/shared-lists/${listId}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ allowCollaboratorDelete: false }),
+      })
+      expect(disablePatch.status).toBe(200)
+      expect((await disablePatch.json() as { list: { allowCollaboratorDelete: boolean } }).list.allowCollaboratorDelete).toBe(false)
+
+      const deniedAgain = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: t2,
+          membershipInstanceId: joined.list.membershipInstanceId,
+          expectedVersion: 1,
+          value: null,
+        }),
+      })
+      expect(deniedAgain.status).toBe(403)
+      expect((await deniedAgain.json() as { error: string }).error).toBe('forbidden_delete')
+    }
+    finally {
+      cleanup()
+    }
+  })
+
+  it('stores, validates, preserves, clears, and propagates member avatarUrl across profiles, lists, snapshots, and invite previews', async () => {
+    const { app, cleanup } = makeSharedTestApp({ driver })
+    const owner = 'avatar-owner-uid-01'
+    const editor = 'avatar-editor-uid-02'
+    const ownerAvatar = 'https://api.yunle.fun/v1/avatars/owner.webp'
+    const ownerUpdatedAvatar = 'https://api.yunle.fun/v1/avatars/owner-v2.webp'
+    const editorAvatar = 'https://api.yunle.fun/v1/avatars/editor.webp'
+
+    try {
+      // Reject unsafe or oversized avatar URLs
+      const invalidAvatarUrls = [
+        'javascript:alert(1)',
+        'cloud://env.bucket/avatars/a.png',
+        'http://example.com/avatar.png',
+        'https://user:pass@api.yunle.fun/a.png',
+        `https://api.yunle.fun/v1/avatars/${'a'.repeat(500)}.webp`,
+      ]
+      for (const badUrl of invalidAvatarUrls) {
+        const badRes = await app.request('/v1/shared-lists/me/profile', {
+          method: 'PUT',
+          headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ displayName: 'Alice', avatarUrl: badUrl }),
+        })
+        expect(badRes.status).toBe(400)
+        expect((await badRes.json() as { error: string }).error).toBe('invalid_avatar_url')
+      }
+
+      // Create list with owner avatarUrl
+      const createRes = await app.request('/v1/shared-lists', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '头像协作清单',
+          displayName: 'Alice',
+          avatarUrl: ownerAvatar,
+        }),
+      })
+      expect(createRes.status).toBe(201)
+      const created = await createRes.json() as {
+        list: {
+          id: string
+          listRevision: string
+          membersPreview: Array<{ uid: string, displayName: string, avatarUrl: string | null }>
+        }
+      }
+      expect(created.list.membersPreview).toEqual([
+        {
+          uid: owner,
+          displayName: 'Alice',
+          avatarUrl: ownerAvatar,
+          role: 'owner',
+        },
+      ])
+
+      // Create invite & preview exposes ownerAvatarUrl
+      const invRes = await app.request(`/v1/shared-lists/${created.list.id}/invites`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxUses: 5 }),
+      })
+      expect(invRes.status).toBe(201)
+      const { token } = await invRes.json() as { token: string }
+
+      const previewRes = await app.request('/v1/shared-invites/preview', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token }),
+      })
+      expect(previewRes.status).toBe(200)
+      const previewBody = await previewRes.json() as { ownerDisplayName: string, ownerAvatarUrl: string | null }
+      expect(previewBody.ownerDisplayName).toBe('Alice')
+      expect(previewBody.ownerAvatarUrl).toBe(ownerAvatar)
+
+      // Editor joins with avatarUrl -> both list summary and snapshot include both avatars
+      const joinRes = await app.request('/v1/shared-invites/join', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, displayName: 'Bob', avatarUrl: editorAvatar }),
+      })
+      expect(joinRes.status).toBe(200)
+      const joinBody = await joinRes.json() as {
+        list: {
+          listRevision: string
+          membersPreview: Array<{ uid: string, displayName: string, avatarUrl: string | null }>
+        }
+      }
+      expect(joinBody.list.membersPreview).toEqual([
+        {
+          uid: owner,
+          displayName: 'Alice',
+          avatarUrl: ownerAvatar,
+          role: 'owner',
+        },
+        {
+          uid: editor,
+          displayName: 'Bob',
+          avatarUrl: editorAvatar,
+          role: 'editor',
+        },
+      ])
+
+      // Omitting avatarUrl in PUT /me/profile preserves existing avatarUrl
+      const preserveRes = await app.request('/v1/shared-lists/me/profile', {
+        method: 'PUT',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Alice Lin' }),
+      })
+      expect(preserveRes.status).toBe(200)
+      expect(await preserveRes.json()).toEqual({
+        displayName: 'Alice Lin',
+        avatarUrl: ownerAvatar,
+      })
+
+      // Updating avatarUrl bumps listRevision and updates snapshot/preview
+      const snapBefore = await app.request(`/v1/shared-lists/${created.list.id}/snapshot`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })
+      const etagBefore = snapBefore.headers.get('ETag')
+      expect(etagBefore).toBeTruthy()
+
+      const updateAvatarRes = await app.request('/v1/shared-lists/me/profile', {
+        method: 'PUT',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Alice Lin', avatarUrl: ownerUpdatedAvatar }),
+      })
+      expect(updateAvatarRes.status).toBe(200)
+      expect(await updateAvatarRes.json()).toEqual({
+        displayName: 'Alice Lin',
+        avatarUrl: ownerUpdatedAvatar,
+      })
+
+      const snapAfterUpdate = await app.request(`/v1/shared-lists/${created.list.id}/snapshot`, {
+        headers: { 'Authorization': `Bearer ${editor}`, 'If-None-Match': etagBefore! },
+      })
+      expect(snapAfterUpdate.status).toBe(200)
+      const snapAfterUpdateJson = await snapAfterUpdate.json() as {
+        members: Array<{ uid: string, displayName: string, avatarUrl: string | null }>
+      }
+      expect(snapAfterUpdateJson.members.find(m => m.uid === owner)?.avatarUrl).toBe(ownerUpdatedAvatar)
+      expect(snapAfterUpdateJson.members.find(m => m.uid === editor)?.avatarUrl).toBe(editorAvatar)
+
+      // Explicit null clears avatarUrl
+      const clearAvatarRes = await app.request('/v1/shared-lists/me/profile', {
+        method: 'PUT',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ displayName: 'Alice Lin', avatarUrl: null }),
+      })
+      expect(clearAvatarRes.status).toBe(200)
+      expect(await clearAvatarRes.json()).toEqual({
+        displayName: 'Alice Lin',
+        avatarUrl: null,
+      })
+
+      const listsAfterClear = await app.request('/v1/shared-lists', {
+        headers: { Authorization: `Bearer ${editor}` },
+      })
+      expect(listsAfterClear.status).toBe(200)
+      const listsJson = await listsAfterClear.json() as {
+        lists: Array<{ id: string, membersPreview: Array<{ uid: string, avatarUrl: string | null }> }>
+      }
+      const targetList = listsJson.lists.find(l => l.id === created.list.id)
+      expect(targetList?.membersPreview.find(m => m.uid === owner)?.avatarUrl).toBeNull()
+      expect(targetList?.membersPreview.find(m => m.uid === editor)?.avatarUrl).toBe(editorAvatar)
+    }
+    finally {
+      cleanup()
+    }
+  })
+
+  it.each(['node-sqlite', 'd1'] as const)('[%s] supports groupTags updates by editors/owners and atomic tag rename/merge with revision bumps', async (driver) => {
+    const { app, cleanup } = makeSharedTestApp({ driver })
+    try {
+      const owner = 'uid-owner-group-tags'
+      const editor = 'uid-editor-group-tags'
+      const outsider = 'uid-outsider-group-tags'
+
+      const createRes = await app.request('/v1/shared-lists', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: '项目灵感池', displayName: 'Owner' }),
+      })
+      expect(createRes.status).toBe(201)
+      const created = await createRes.json() as {
+        list: { id: string, membershipInstanceId: string, listRevision: string, groupTags: string[] }
+      }
+      expect(created.list.groupTags).toEqual([])
+
+      // Invite and join editor
+      const invRes = await app.request(`/v1/shared-lists/${created.list.id}/invites`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ maxUses: 5 }),
+      })
+      const { token } = await invRes.json() as { token: string }
+      const joinRes = await app.request('/v1/shared-invites/join', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token, displayName: 'Editor' }),
+      })
+      expect(joinRes.status).toBe(200)
+      const joined = await joinRes.json() as { list: { membershipInstanceId: string, listRevision: string } }
+
+      // Editor CAN update groupTags, normalized & case-deduped
+      const editorGroupRes = await app.request(`/v1/shared-lists/${created.list.id}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          groupTags: [' #ios ', 'WEB', 'ios', '桌面'],
+        }),
+      })
+      expect(editorGroupRes.status).toBe(200)
+      const editorGroupBody = await editorGroupRes.json() as { list: { groupTags: string[], listRevision: string } }
+      expect(editorGroupBody.list.groupTags).toEqual(['ios', 'WEB', '桌面'])
+      expect(Number(editorGroupBody.list.listRevision)).toBeGreaterThan(Number(joined.list.listRevision))
+
+      // Editor CANNOT modify title even when also passing groupTags
+      const editorTitleRes = await app.request(`/v1/shared-lists/${created.list.id}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: '非法改名',
+          groupTags: ['WEB'],
+        }),
+      })
+      expect(editorTitleRes.status).toBe(403)
+      expect((await editorTitleRes.json() as { error: string }).error).toBe('owner_required')
+
+      // Create tasks: one with ['ios', '桌面'], one with ['IOS', 'WEB'], one with ['Android']
+      const task1Id = crypto.randomUUID()
+      const task2Id = crypto.randomUUID()
+      const task3Id = crypto.randomUUID()
+      const createTask = async (actor: string, membershipInstanceId: string, taskId: string, title: string, tags: string[]) => {
+        const res = await app.request(`/v1/shared-lists/${created.list.id}/mutations`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${actor}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            mutationId: crypto.randomUUID(),
+            taskId,
+            membershipInstanceId,
+            expectedVersion: 0,
+            value: { title, status: 'notStarted', tags },
+          }),
+        })
+        expect(res.status).toBe(200)
+      }
+      await createTask(owner, created.list.membershipInstanceId, task1Id, 'Task 1', ['ios', '桌面'])
+      await createTask(editor, joined.list.membershipInstanceId, task2Id, 'Task 2', ['IOS', 'WEB'])
+      await createTask(owner, created.list.membershipInstanceId, task3Id, 'Task 3', ['Android'])
+
+      // Case-only rename (`ios` -> `iOS`) allowed and updates both groupTags and affected tasks
+      const caseRenameRes = await app.request(`/v1/shared-lists/${created.list.id}/tags/rename`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromTag: 'ios', toTag: '#iOS' }),
+      })
+      expect(caseRenameRes.status).toBe(200)
+      const caseRenameBody = await caseRenameRes.json() as {
+        list: { groupTags: string[] }
+        updatedTaskCount: number
+        listRevision: string
+      }
+      expect(caseRenameBody.list.groupTags).toEqual(['iOS', 'WEB', '桌面'])
+      expect(caseRenameBody.updatedTaskCount).toBe(2)
+
+      // Merge `#桌面` -> `#WEB` on a list & task where both exist (dedupes task2 if needed and groupTags)
+      // Add `桌面` to task2 first so merge tests deduplication (`['iOS', 'WEB', '桌面']` -> `['iOS', 'WEB']`)
+      const addDesktopToTask2 = await app.request(`/v1/shared-lists/${created.list.id}/mutations`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: task2Id,
+          membershipInstanceId: joined.list.membershipInstanceId,
+          expectedVersion: 2,
+          value: {
+            title: 'Task 2',
+            status: 'notStarted',
+            tags: ['iOS', 'WEB', '桌面'],
+          },
+        }),
+      })
+      expect(addDesktopToTask2.status).toBe(200)
+
+      const mergeRes = await app.request(`/v1/shared-lists/${created.list.id}/tags/rename`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${editor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromTag: '桌面', toTag: 'WEB' }),
+      })
+      expect(mergeRes.status).toBe(200)
+      const mergeBody = await mergeRes.json() as {
+        list: { groupTags: string[] }
+        updatedTaskCount: number
+      }
+      expect(mergeBody.list.groupTags).toEqual(['iOS', 'WEB'])
+      expect(mergeBody.updatedTaskCount).toBe(2)
+
+      const snapRes = await app.request(`/v1/shared-lists/${created.list.id}/snapshot`, {
+        headers: { Authorization: `Bearer ${owner}` },
+      })
+      expect(snapRes.status).toBe(200)
+      const snap = await snapRes.json() as {
+        list: { groupTags: string[] }
+        tasks: Array<{ id: string, version: number, value: { tags?: string[] } }>
+      }
+      expect(snap.list.groupTags).toEqual(['iOS', 'WEB'])
+      expect(snap.tasks.find(t => t.id === task1Id)?.value.tags).toEqual(['iOS', 'WEB'])
+      expect(snap.tasks.find(t => t.id === task1Id)?.version).toBe(3)
+      expect(snap.tasks.find(t => t.id === task2Id)?.value.tags).toEqual(['iOS', 'WEB'])
+      expect(snap.tasks.find(t => t.id === task2Id)?.version).toBe(4)
+      expect(snap.tasks.find(t => t.id === task3Id)?.version).toBe(1)
+
+      // Outsider forbidden
+      const outsiderRes = await app.request(`/v1/shared-lists/${created.list.id}/tags/rename`, {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${outsider}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fromTag: 'Android', toTag: 'Mobile' }),
+      })
+      expect(outsiderRes.status).toBe(403)
+      expect((await outsiderRes.json() as { error: string }).error).toBe('not_a_member')
     }
     finally {
       cleanup()

@@ -97,9 +97,9 @@ export function stripUnsafeCharacters(str: string): string {
 }
 
 /**
- * Idempotently normalize a single category/tag label (NFC + whitespace/hash cleanup).
+ * Idempotently normalize a single tag label (NFC + whitespace/hash cleanup).
  */
-export function normalizeCategoryName(raw: string): string {
+export function normalizeTagName(raw: string): string {
   return raw
     .normalize('NFC')
     .replace(/[\r\n\t]+/g, ' ')
@@ -108,9 +108,9 @@ export function normalizeCategoryName(raw: string): string {
 }
 
 /**
- * Normalize an arbitrary category list (for importers/clients): strips unsafe chars, truncates before deduping, dedupes case-insensitively.
+ * Normalize an arbitrary tag list (for importers/clients): strips unsafe chars, truncates before deduping, dedupes case-insensitively.
  */
-export function normalizeCategoriesList(
+export function normalizeTagsList(
   raw: unknown,
   options: { maxItems: number, maxCodePoints: number },
 ): string[] {
@@ -121,7 +121,7 @@ export function normalizeCategoriesList(
   for (const item of raw) {
     if (typeof item !== 'string')
       continue
-    const clean = normalizeCategoryName(stripUnsafeCharacters(item))
+    const clean = normalizeTagName(stripUnsafeCharacters(item))
     if (!clean)
       continue
     const points = [...clean]
@@ -141,14 +141,14 @@ export function normalizeCategoriesList(
   return result
 }
 
-function validateOptionalPersonalCategories(rawValue: Record<string, unknown>): void {
-  if (!('categories' in rawValue) || rawValue.categories === undefined || rawValue.categories === null)
+function validateOptionalPersonalTags(rawValue: Record<string, unknown>): void {
+  if (!('tags' in rawValue) || rawValue.tags === undefined || rawValue.tags === null)
     return
-  if (!Array.isArray(rawValue.categories))
-    throw new MutationValidationError(400, 'invalid_categories', 'categories 必须是字符串数组')
-  for (const item of rawValue.categories) {
+  if (!Array.isArray(rawValue.tags))
+    throw new MutationValidationError(400, 'invalid_tags', 'tags 必须是字符串数组')
+  for (const item of rawValue.tags) {
     if (typeof item !== 'string' || item.includes('\0') || hasUnpairedSurrogate(item))
-      throw new MutationValidationError(400, 'invalid_categories', 'categories 元素必须是不含空字符或孤立代理项的字符串')
+      throw new MutationValidationError(400, 'invalid_tags', 'tags 元素必须是不含空字符或孤立代理项的字符串')
   }
 }
 
@@ -314,7 +314,7 @@ function normalizeAndValidateValue(
   const status = rawValue.status
   if (typeof status !== 'string' || !VALID_STATUSES.has(status))
     throw new MutationValidationError(400, 'invalid_status', '任务状态值无效')
-  validateOptionalPersonalCategories(rawValue)
+  validateOptionalPersonalTags(rawValue)
 
   const normalized: TodoTaskValue = {
     ...(rawValue as TodoTaskValue),
@@ -529,7 +529,7 @@ export async function validateImportRequest(
     else {
       if (typeof rawValue.status !== 'string' || !VALID_STATUSES.has(rawValue.status))
         throw new MutationValidationError(400, 'invalid_import', '导入任务状态值无效')
-      validateOptionalPersonalCategories(rawValue)
+      validateOptionalPersonalTags(rawValue)
       if (rawValue.listId != null && (typeof rawValue.listId !== 'string' || !UUID_RE.test(rawValue.listId)))
         throw new MutationValidationError(400, 'invalid_import', '导入任务的 listId 必须是有效 UUID')
       const importSortOrder = validateOptionalSortOrder(rawValue)

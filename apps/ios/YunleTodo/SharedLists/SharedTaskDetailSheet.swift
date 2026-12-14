@@ -5,7 +5,7 @@ struct SharedTaskDetailSheet: View {
     let initialTask: SharedTaskRecord
     let snapshot: SharedListSnapshot
     @Bindable var store: SharedListsStore
-    let availableCategories: [String]
+    let availableTags: [String]
     let onDeleted: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -20,9 +20,9 @@ struct SharedTaskDetailSheet: View {
     @State private var originalDueDateTime: SharedTaskDueDate?
     @State private var didEditDueDate: Bool = false
     @State private var assigneeUid: String
-    @State private var categories: [String]
-    @State private var categoriesDirty: Bool = false
-    @State private var newCategoryText: String = ""
+    @State private var tags: [String]
+    @State private var tagsDirty: Bool = false
+    @State private var newTagText: String = ""
     @State private var noteText: String
     @State private var checklistItems: [SharedChecklistItem]
     @State private var linkedResources: [SharedLinkedResource]
@@ -42,9 +42,9 @@ struct SharedTaskDetailSheet: View {
         let importance: String
         let dueDateKey: String?
         let assigneeUid: String
-        let categories: [String]
-        let newCategoryText: String
-        let categoriesDirty: Bool
+        let tags: [String]
+        let newTagText: String
+        let tagsDirty: Bool
         let noteText: String
         let checklistItems: [SharedChecklistItem]
         let linkedResources: [SharedLinkedResource]
@@ -55,14 +55,14 @@ struct SharedTaskDetailSheet: View {
         initialTask: SharedTaskRecord,
         snapshot: SharedListSnapshot,
         store: SharedListsStore,
-        availableCategories: [String] = [],
+        availableTags: [String] = [],
         onDeleted: @escaping () -> Void
     ) {
         self.listId = listId
         self.initialTask = initialTask
         self.snapshot = snapshot
         self.store = store
-        self.availableCategories = availableCategories
+        self.availableTags = availableTags
         self.onDeleted = onDeleted
 
         let val = initialTask.value
@@ -79,7 +79,7 @@ struct SharedTaskDetailSheet: View {
             _dueDate = State(initialValue: Date())
         }
         _assigneeUid = State(initialValue: val?.assigneeUid ?? "")
-        _categories = State(initialValue: TodoCategoryHelper.readTaskCategories(val?.categories ?? []))
+        _tags = State(initialValue: TodoTagHelper.readTaskTags(val?.tags ?? []))
         _noteText = State(initialValue: val?.body?.content ?? "")
         _checklistItems = State(initialValue: val?.checklistItems ?? [])
         _linkedResources = State(initialValue: val?.linkedResources ?? [])
@@ -93,7 +93,7 @@ struct SharedTaskDetailSheet: View {
         let activeConflict = (store.conflictState?.listId == listId && store.conflictState?.taskId == initialTask.id)
             ? store.conflictState
             : nil
-        let canDelete = latestSnapshot.list.role == .owner || latestTask.createdByUid == store.activeUid
+        let canDelete = latestSnapshot.list.canDeleteTask(latestTask, currentUid: store.activeUid)
 
         NavigationStack {
             Form {
@@ -132,8 +132,16 @@ struct SharedTaskDetailSheet: View {
                 }
 
                 Section {
-                    HStack(alignment: .top, spacing: 10) {
-                        Button {
+                    HStack(alignment: .top, spacing: 8) {
+                        TaskCompletionCheckbox(
+                            isCompleted: isCompleted,
+                            accentColor: TodoColors.accent,
+                            size: 24,
+                            hitTargetSize: 44,
+                            isImportant: importance == "high",
+                            celebrationStyle: .firework,
+                            accessibilityLabel: isCompleted ? "标记为未完成" : "标记为已完成"
+                        ) {
                             isCompleted.toggle()
                             didEditStatus = true
                             isDirty = true
@@ -142,16 +150,7 @@ struct SharedTaskDetailSheet: View {
                             } else {
                                 TodoFeedbackEngine.shared.playTaskUncompleted()
                             }
-                        } label: {
-                            Image(systemName: isCompleted ? "checkmark.circle.fill" : "circle")
-                                .font(.title2)
-                                .foregroundStyle(isCompleted ? TodoColors.todayGreen : .secondary)
-                                .contentTransition(.symbolEffect(.replace))
-                                .frame(minWidth: 44, minHeight: 44)
-                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel(isCompleted ? "标记为未完成" : "标记为已完成")
 
                         TextField("待办标题", text: Binding(
                             get: { title },
@@ -214,18 +213,18 @@ struct SharedTaskDetailSheet: View {
                     }
                 }
 
-                Section("标签（\(categories.count)/\(TodoCategoryHelper.maxCount)）") {
-                    if !categories.isEmpty {
+                Section("标签（\(tags.count)/\(TodoTagHelper.maxCount)）") {
+                    if !tags.isEmpty {
                         FlowLayout(spacing: 8, lineSpacing: 6) {
-                            ForEach(categories, id: \.self) { tag in
+                            ForEach(tags, id: \.self) { tag in
                                 HStack(spacing: 5) {
                                     Circle()
-                                        .fill(TodoColors.categoryAccentColor(for: tag))
+                                        .fill(TodoColors.tagAccentColor(for: tag))
                                         .frame(width: 7, height: 7)
                                     Text("#\(tag)")
                                         .font(.caption.weight(.medium))
                                     Button {
-                                        removeCategoryTag(tag)
+                                        removeTag(tag)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
                                             .font(.caption2)
@@ -243,34 +242,34 @@ struct SharedTaskDetailSheet: View {
 
                     HStack(spacing: 8) {
                         TextField(
-                            categories.count >= TodoCategoryHelper.maxCount
-                                ? "已达 \(TodoCategoryHelper.maxCount) 个标签上限"
+                            tags.count >= TodoTagHelper.maxCount
+                                ? "已达 \(TodoTagHelper.maxCount) 个标签上限"
                                 : "添加标签（如 工作 / 红色类别）",
-                            text: $newCategoryText
+                            text: $newTagText
                         )
-                        .disabled(categories.count >= TodoCategoryHelper.maxCount)
+                        .disabled(tags.count >= TodoTagHelper.maxCount)
                         .onSubmit {
-                            addCategoryTag(newCategoryText)
+                            addTag(newTagText)
                         }
 
-                        let canAdd = !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && categories.count < TodoCategoryHelper.maxCount
+                        let canAdd = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && tags.count < TodoTagHelper.maxCount
                         if canAdd {
                             Button("添加") {
-                                addCategoryTag(newCategoryText)
+                                addTag(newTagText)
                             }
                             .buttonStyle(.borderless)
                         }
                     }
 
-                    let existingKeys = Set(categories.map { TodoCategoryHelper.tagKey($0) })
+                    let existingKeys = Set(tags.map { TodoTagHelper.tagKey($0) })
                     let suggestions: [String] = {
                         var seen = existingKeys
                         var list: [String] = []
-                        for tag in availableCategories + TodoCategoryHelper.presets {
-                            let cleaned = TodoCategoryHelper.normalizeSingle(tag, maxCodePoints: TodoCategoryHelper.maxLength)
+                        for tag in availableTags + TodoTagHelper.presets {
+                            let cleaned = TodoTagHelper.normalizeSingle(tag, maxCodePoints: TodoTagHelper.maxLength)
                             guard !cleaned.isEmpty else { continue }
-                            let key = TodoCategoryHelper.canonicalKey(cleaned)
+                            let key = TodoTagHelper.canonicalKey(cleaned)
                             guard !seen.contains(key) else { continue }
                             seen.insert(key)
                             list.append(cleaned)
@@ -278,16 +277,16 @@ struct SharedTaskDetailSheet: View {
                         }
                         return list
                     }()
-                    if !suggestions.isEmpty && categories.count < TodoCategoryHelper.maxCount {
+                    if !suggestions.isEmpty && tags.count < TodoTagHelper.maxCount {
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
                                 ForEach(suggestions, id: \.self) { tag in
                                     Button {
-                                        addCategoryTag(tag, fromSuggestion: true)
+                                        addTag(tag, fromSuggestion: true)
                                     } label: {
                                         HStack(spacing: 5) {
                                             Circle()
-                                                .fill(TodoColors.categoryAccentColor(for: tag))
+                                                .fill(TodoColors.tagAccentColor(for: tag))
                                                 .frame(width: 7, height: 7)
                                             Text("+ \(tag)")
                                                 .font(.caption)
@@ -440,6 +439,7 @@ struct SharedTaskDetailSheet: View {
                 Text(errorMessage ?? "")
             }
         }
+        .completionFireworksHost()
     }
 
     private func currentDraftSnapshot() -> DraftValues {
@@ -449,9 +449,9 @@ struct SharedTaskDetailSheet: View {
             importance: importance,
             dueDateKey: hasDueDate ? Self.formatDateKey(dueDate) : nil,
             assigneeUid: assigneeUid,
-            categories: categories,
-            newCategoryText: newCategoryText,
-            categoriesDirty: categoriesDirty,
+            tags: tags,
+            newTagText: newTagText,
+            tagsDirty: tagsDirty,
             noteText: noteText,
             checklistItems: checklistItems,
             linkedResources: linkedResources
@@ -474,9 +474,9 @@ struct SharedTaskDetailSheet: View {
             hasDueDate = false
         }
         assigneeUid = val?.assigneeUid ?? ""
-        categories = TodoCategoryHelper.readTaskCategories(val?.categories ?? [])
-        categoriesDirty = false
-        newCategoryText = ""
+        tags = TodoTagHelper.readTaskTags(val?.tags ?? [])
+        tagsDirty = false
+        newTagText = ""
         noteText = val?.body?.content ?? ""
         checklistItems = val?.checklistItems ?? []
         linkedResources = val?.linkedResources ?? []
@@ -484,27 +484,27 @@ struct SharedTaskDetailSheet: View {
         isDirty = false
     }
 
-    private func addCategoryTag(_ raw: String, fromSuggestion: Bool = false) {
-        let merged = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: raw)
+    private func addTag(_ raw: String, fromSuggestion: Bool = false) {
+        let merged = TodoTagHelper.mergeNewTag(existing: tags, rawInput: raw)
         if let error = merged.error {
             errorMessage = error
             return
         }
         if !fromSuggestion {
-            newCategoryText = ""
+            newTagText = ""
         }
-        guard merged.next != categories else { return }
-        categories = merged.next
-        categoriesDirty = true
+        guard merged.next != tags else { return }
+        tags = merged.next
+        tagsDirty = true
         isDirty = true
     }
 
-    private func removeCategoryTag(_ tag: String) {
-        let key = TodoCategoryHelper.tagKey(tag)
-        let next = categories.filter { TodoCategoryHelper.tagKey($0) != key }
-        guard next != categories else { return }
-        categories = next
-        categoriesDirty = true
+    private func removeTag(_ tag: String) {
+        let key = TodoTagHelper.tagKey(tag)
+        let next = tags.filter { TodoTagHelper.tagKey($0) != key }
+        guard next != tags else { return }
+        tags = next
+        tagsDirty = true
         isDirty = true
     }
 
@@ -546,18 +546,18 @@ struct SharedTaskDetailSheet: View {
         }
 
         let submittedDraft = currentDraftSnapshot()
-        let pendingCategoryRaw = newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var effectiveCategories = categories
-        var effectiveCategoriesDirty = categoriesDirty
-        if !pendingCategoryRaw.isEmpty {
-            let merged = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: pendingCategoryRaw)
+        let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveTags = tags
+        var effectiveTagsDirty = tagsDirty
+        if !pendingTagRaw.isEmpty {
+            let merged = TodoTagHelper.mergeNewTag(existing: tags, rawInput: pendingTagRaw)
             if let error = merged.error {
                 errorMessage = error
                 return
             }
-            effectiveCategories = merged.next
-            if effectiveCategories != categories {
-                effectiveCategoriesDirty = true
+            effectiveTags = merged.next
+            if effectiveTags != tags {
+                effectiveTagsDirty = true
             }
         }
         let cleanedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -590,9 +590,9 @@ struct SharedTaskDetailSheet: View {
                 : nil)
             : originalDueDateTime
 
-        let resolvedCategories: [String]? = if !effectiveCategories.isEmpty {
-            effectiveCategories
-        } else if effectiveCategoriesDirty {
+        let resolvedTags: [String]? = if !effectiveTags.isEmpty {
+            effectiveTags
+        } else if effectiveTagsDirty {
             []
         } else {
             nil
@@ -607,7 +607,7 @@ struct SharedTaskDetailSheet: View {
             checklistItems: cleanedChecklist.isEmpty ? nil : cleanedChecklist,
             linkedResources: cleanedLinks.isEmpty ? nil : cleanedLinks,
             assigneeUid: assigneeUid.isEmpty ? nil : assigneeUid,
-            categories: resolvedCategories
+            tags: resolvedTags
         )
 
         if SharedCopyProjection.exceedsPayloadLimit(value) {

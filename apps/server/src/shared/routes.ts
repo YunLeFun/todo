@@ -16,10 +16,13 @@ import {
   parseKnownRevisionHeader,
   validateCreateInviteInput,
   validateInviteToken,
+  validateOptionalSharedAvatarUrl,
   validateOptionalSharedDisplayName,
   validateSharedDisplayName,
+  validateSharedListPatchInput,
   validateSharedListTitle,
   validateSharedMutationRequest,
+  validateSharedRenameTagInput,
   validateSharedUuid,
 } from './validation.js'
 
@@ -29,6 +32,7 @@ export interface CreateSharedRoutesOptions {
   authStore?: Partial<AuthStore>
   limits: SharedListLimits
   eventHub?: TodoEventHub
+  allowLoopbackAvatarHttp?: boolean
   now?: () => number
 }
 
@@ -173,8 +177,12 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
       return sendJsonError(c, 400, 'invalid_request', { message: '请求体必须是 JSON 对象' }, uid)
 
     let displayName: string
+    let avatar: { provided: boolean, url: string | null }
     try {
       displayName = validateSharedDisplayName(body.displayName)
+      avatar = validateOptionalSharedAvatarUrl(body.avatarUrl, {
+        allowLoopbackHttp: options.allowLoopbackAvatarHttp,
+      })
     }
     catch (error) {
       if (error instanceof MutationValidationError)
@@ -194,12 +202,20 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
     }
 
     try {
-      const result = await options.store.upsertSharedProfile(uid, displayName, nowIso())
+      const result = await options.store.upsertSharedProfile(
+        uid,
+        displayName,
+        nowIso(),
+        { update: avatar.provided, url: avatar.url },
+      )
       if (result.affectedUids.length > 0)
         options.eventHub?.publishSharedChange(result.affectedUids)
       c.header('Yunle-Todo-Subject', uid)
       c.header('Cache-Control', 'private, no-store')
-      return c.json({ displayName: result.displayName }, 200)
+      return c.json({
+        displayName: result.displayName,
+        avatarUrl: result.avatarUrl,
+      }, 200)
     }
     catch (error) {
       const handled = handleStoreError(c, error, uid)
@@ -246,12 +262,16 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
     let id: string
     let title: string
     let ownerDisplayName: string
+    let ownerAvatar: { provided: boolean, url: string | null }
     try {
       id = body.id !== undefined
         ? validateSharedUuid(body.id, 'invalid_id', 'list.id')
         : crypto.randomUUID()
       title = validateSharedListTitle(body.title)
       ownerDisplayName = await resolveAuthoritativeDisplayName(uid, body.displayName)
+      ownerAvatar = validateOptionalSharedAvatarUrl(body.avatarUrl, {
+        allowLoopbackHttp: options.allowLoopbackAvatarHttp,
+      })
     }
     catch (error) {
       if (error instanceof MutationValidationError)
@@ -265,6 +285,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
         ownerUid: uid,
         title,
         ownerDisplayName,
+        ownerAvatarUrl: ownerAvatar.provided ? ownerAvatar.url : null,
         membershipInstanceId: crypto.randomUUID(),
         nowIso: nowIso(),
         limits: options.limits,
@@ -301,16 +322,14 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
     const uid = principalOrResp.uid
 
     let listId: string
-    let title: string
+    let patch: { title?: string, allowCollaboratorDelete?: boolean, groupTags?: string[] }
     const body = await readJsonBody(c, MAX_SHARED_META_BODY_BYTES, uid)
     if (body instanceof Response)
       return body
-    if (!isPlainObject(body))
-      return sendJsonError(c, 400, 'invalid_request', { message: '请求体必须是 JSON 对象' }, uid)
 
     try {
       listId = validateSharedUuid(c.req.param('listId'), 'invalid_list_id', 'listId')
-      title = validateSharedListTitle(body.title)
+      patch = validateSharedListPatchInput(body)
     }
     catch (error) {
       if (error instanceof MutationValidationError)
@@ -319,10 +338,10 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
     }
 
     try {
-      const result = await options.store.renameSharedList(uid, listId, title, nowIso())
+      const result = await options.store.updateSharedList(uid, listId, patch, nowIso())
       if (result.status === 'forbidden') {
         const message = result.error === 'owner_required'
-          ? '仅清单主人可以重命名共享清单'
+          ? '仅清单主人可以修改共享清单设置'
           : '你已不在该共享清单中'
         return sendJsonError(c, 403, result.error, { message }, uid)
       }
@@ -330,6 +349,57 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
       c.header('Yunle-Todo-Subject', uid)
       c.header('Cache-Control', 'private, no-store')
       return c.json({ list: result.list }, 200)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error, uid)
+      if (handled)
+        return handled
+      throw error
+    }
+  })
+
+  // POST /v1/shared-lists/:listId/tags/rename
+  listRoutes.post('/:listId/tags/rename', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+    const uid = principalOrResp.uid
+
+    let listId: string
+    let input: { fromTag: string, toTag: string }
+    const body = await readJsonBody(c, MAX_SHARED_META_BODY_BYTES, uid)
+    if (body instanceof Response)
+      return body
+
+    try {
+      listId = validateSharedUuid(c.req.param('listId'), 'invalid_list_id', 'listId')
+      input = validateSharedRenameTagInput(body)
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message }, uid)
+      throw error
+    }
+
+    try {
+      const result = await options.store.renameSharedListTag(uid, listId, input, nowIso())
+      if (result.status === 'forbidden')
+        return sendJsonError(c, 403, 'not_a_member', { message: '你已不在该共享清单中' }, uid)
+      if (result.status === 'error')
+        return sendJsonError(c, 413, 'payload_too_large', { message: '部分待办重命名后将超过 32 KiB 体积限制，已取消本次变更' }, uid)
+      if (result.status === 'conflict')
+        return sendJsonError(c, 409, 'list_conflict', { message: '清单同时发生其他修改，请刷新后重试' }, uid)
+
+      if (result.notifyUids.length > 0)
+        options.eventHub?.publishSharedChange(result.notifyUids)
+
+      c.header('Yunle-Todo-Subject', uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        list: result.list,
+        updatedTaskCount: result.updatedTaskCount,
+        listRevision: result.listRevision,
+      }, 200)
     }
     catch (error) {
       const handled = handleStoreError(c, error, uid)
@@ -466,7 +536,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
 
       if (result.status === 'forbidden') {
         const message = result.error === 'forbidden_delete'
-          ? '仅清单主人或该待办的提出人可以删除'
+          ? '仅清单主人或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除权限）'
           : '你已不在该共享清单中'
         return sendJsonError(c, 403, result.error, { message }, uid)
       }
@@ -624,6 +694,57 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
     }
   })
 
+  // POST /v1/shared-lists/:listId/tags/rename
+  listRoutes.post('/:listId/tags/rename', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+    const uid = principalOrResp.uid
+
+    let listId: string
+    let input: { fromTag: string, toTag: string }
+    const body = await readJsonBody(c, MAX_SHARED_META_BODY_BYTES, uid)
+    if (body instanceof Response)
+      return body
+
+    try {
+      listId = validateSharedUuid(c.req.param('listId'), 'invalid_list_id', 'listId')
+      input = validateSharedRenameTagInput(body)
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message }, uid)
+      throw error
+    }
+
+    try {
+      const result = await options.store.renameSharedListTag(uid, listId, input, nowIso())
+      if (result.status === 'forbidden')
+        return sendJsonError(c, 403, 'not_a_member', { message: '你已不在该共享清单中' }, uid)
+      if (result.status === 'error')
+        return sendJsonError(c, 413, 'payload_too_large', { message: '部分待办重命名后将超过 32 KiB 体积限制，已取消本次变更' }, uid)
+      if (result.status === 'conflict')
+        return sendJsonError(c, 409, 'list_conflict', { message: '清单同时发生其他修改，请刷新后重试' }, uid)
+
+      if (result.notifyUids.length > 0)
+        options.eventHub?.publishSharedChange(result.notifyUids)
+
+      c.header('Yunle-Todo-Subject', uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        list: result.list,
+        updatedTaskCount: result.updatedTaskCount,
+        listRevision: result.listRevision,
+      }, 200)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error, uid)
+      if (handled)
+        return handled
+      throw error
+    }
+  })
+
   // DELETE /v1/shared-lists/:listId/invites/:inviteId
   listRoutes.delete('/:listId/invites/:inviteId', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:write')
@@ -657,6 +778,57 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
       c.header('Yunle-Todo-Subject', uid)
       c.header('Cache-Control', 'private, no-store')
       return c.json({ ok: true }, 200)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error, uid)
+      if (handled)
+        return handled
+      throw error
+    }
+  })
+
+  // POST /v1/shared-lists/:listId/tags/rename
+  listRoutes.post('/:listId/tags/rename', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+    const uid = principalOrResp.uid
+
+    let listId: string
+    let input: { fromTag: string, toTag: string }
+    const body = await readJsonBody(c, MAX_SHARED_META_BODY_BYTES, uid)
+    if (body instanceof Response)
+      return body
+
+    try {
+      listId = validateSharedUuid(c.req.param('listId'), 'invalid_list_id', 'listId')
+      input = validateSharedRenameTagInput(body)
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message }, uid)
+      throw error
+    }
+
+    try {
+      const result = await options.store.renameSharedListTag(uid, listId, input, nowIso())
+      if (result.status === 'forbidden')
+        return sendJsonError(c, 403, 'not_a_member', { message: '你已不在该共享清单中' }, uid)
+      if (result.status === 'error')
+        return sendJsonError(c, 413, 'payload_too_large', { message: '部分待办重命名后将超过 32 KiB 体积限制，已取消本次变更' }, uid)
+      if (result.status === 'conflict')
+        return sendJsonError(c, 409, 'list_conflict', { message: '清单同时发生其他修改，请刷新后重试' }, uid)
+
+      if (result.notifyUids.length > 0)
+        options.eventHub?.publishSharedChange(result.notifyUids)
+
+      c.header('Yunle-Todo-Subject', uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({
+        list: result.list,
+        updatedTaskCount: result.updatedTaskCount,
+        listRevision: result.listRevision,
+      }, 200)
     }
     catch (error) {
       const handled = handleStoreError(c, error, uid)
@@ -797,9 +969,13 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
 
     let token: string
     let displayName: string
+    let avatar: { provided: boolean, url: string | null }
     try {
       token = validateInviteToken(body.token)
       displayName = await resolveAuthoritativeDisplayName(uid, body.displayName)
+      avatar = validateOptionalSharedAvatarUrl(body.avatarUrl, {
+        allowLoopbackHttp: options.allowLoopbackAvatarHttp,
+      })
     }
     catch (error) {
       if (error instanceof MutationValidationError)
@@ -813,6 +989,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
         uid,
         tokenHash,
         displayName,
+        avatarUrl: avatar.provided ? avatar.url : null,
         membershipInstanceId: crypto.randomUUID(),
         nowIso: nowIso(),
         limits: options.limits,

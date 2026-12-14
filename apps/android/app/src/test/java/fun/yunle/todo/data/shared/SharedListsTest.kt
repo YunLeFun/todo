@@ -35,14 +35,25 @@ class SharedListsTest {
         var snapshotHandler: (suspend (listId: String, knownRevision: String?) -> SharedSnapshotFetchResult)? = null
         var mutateHandler: (suspend (listId: String, mutationId: String, taskId: String, membershipInstanceId: String, expectedVersion: Int, value: SharedTaskValue?) -> SharedMutationOutcome)? = null
         var lastKnownRevisionSent: String? = null
+        val upsertProfileCalls = mutableListOf<Triple<String, String?, Boolean>>()
 
-        override suspend fun upsertProfile(displayName: String, expectedUid: String?, expectedSessionId: String?): String = displayName
+        override suspend fun upsertProfile(
+            displayName: String,
+            avatarUrl: String?,
+            updateAvatar: Boolean,
+            expectedUid: String?,
+            expectedSessionId: String?,
+        ): SharedProfileSyncResult {
+            upsertProfileCalls.add(Triple(displayName, avatarUrl, updateAvatar))
+            return SharedProfileSyncResult(displayName = displayName, avatarUrl = if (updateAvatar) avatarUrl else null)
+        }
         override suspend fun listSharedLists(expectedUid: String?, expectedSessionId: String?): List<SharedListSummary> = listsToReturn
 
         override suspend fun createSharedList(
             id: String?,
             title: String,
             displayName: String?,
+            avatarUrl: String?,
             expectedUid: String?,
             expectedSessionId: String?,
         ): SharedListSummary = SharedListSummary(
@@ -59,8 +70,64 @@ class SharedListsTest {
             updatedAt = "2026-12-14T00:00:00Z",
         )
 
+        val updateSharedListCalls = mutableListOf<Triple<String, Boolean?, List<String>?>>()
+        var renameTagHandler: ((listId: String, fromTag: String, toTag: String) -> SharedRenameTagResult)? = null
+
+        override suspend fun updateSharedList(
+            listId: String,
+            title: String?,
+            allowCollaboratorDelete: Boolean?,
+            groupTags: List<String>?,
+            expectedUid: String?,
+            expectedSessionId: String?,
+        ): SharedListSummary {
+            updateSharedListCalls.add(Triple(listId, allowCollaboratorDelete, groupTags))
+            return SharedListSummary(
+                id = listId,
+                title = title ?: "项目 A",
+                ownerUid = "u1",
+                role = SharedListRole.OWNER,
+                membershipInstanceId = "m-1",
+                listRevision = "2",
+                allowCollaboratorDelete = allowCollaboratorDelete ?: false,
+                groupTags = groupTags ?: emptyList(),
+                activeTaskCount = 0,
+                completedTaskCount = 0,
+                memberCount = 1,
+                membersPreview = emptyList(),
+                updatedAt = "2026-12-14T00:00:00Z",
+            )
+        }
+
+        override suspend fun renameSharedListTag(
+            listId: String,
+            fromTag: String,
+            toTag: String,
+            expectedUid: String?,
+            expectedSessionId: String?,
+        ): SharedRenameTagResult {
+            renameTagHandler?.let { return it(listId, fromTag, toTag) }
+            val updated = SharedListSummary(
+                id = listId,
+                title = "项目 A",
+                ownerUid = "u1",
+                role = SharedListRole.OWNER,
+                membershipInstanceId = "m-1",
+                listRevision = "3",
+                allowCollaboratorDelete = false,
+                groupTags = listOf(toTag),
+                activeTaskCount = 0,
+                completedTaskCount = 0,
+                memberCount = 1,
+                membersPreview = emptyList(),
+                updatedAt = "2026-12-14T00:00:00Z",
+            )
+            listsToReturn = listOf(updated)
+            return SharedRenameTagResult(list = updated, fromTag = fromTag, toTag = toTag, updatedTaskCount = 1)
+        }
+
         override suspend fun renameSharedList(listId: String, title: String, expectedUid: String?, expectedSessionId: String?): SharedListSummary =
-            error("unused")
+            updateSharedList(listId, title, null, null, expectedUid, expectedSessionId)
 
         override suspend fun dissolveSharedList(listId: String, expectedUid: String?, expectedSessionId: String?) {}
 
@@ -96,7 +163,7 @@ class SharedListsTest {
         override suspend fun revokeInvite(listId: String, inviteId: String, expectedUid: String?, expectedSessionId: String?) {}
         override suspend fun removeMember(listId: String, targetUid: String, expectedUid: String?, expectedSessionId: String?) {}
         override suspend fun previewInvite(token: String, expectedUid: String?, expectedSessionId: String?): SharedInvitePreview = error("unused")
-        override suspend fun joinInvite(token: String, displayName: String?, expectedUid: String?, expectedSessionId: String?): JoinSharedInviteResult =
+        override suspend fun joinInvite(token: String, displayName: String?, avatarUrl: String?, expectedUid: String?, expectedSessionId: String?): JoinSharedInviteResult =
             error("unused")
     }
 
@@ -317,23 +384,29 @@ class SharedListsTest {
         assertNull(parsed.members[1].joinedAt)
 
         val paths = mutableListOf<String>()
+        val connections = mutableListOf<FakeHttpURLConnection>()
         val apiClient = HttpSharedListApiClient(
             apiOrigin = "https://todo-api.yunle.fun",
             tokenProvider = { _, _, _ -> "tok-1" },
             connectionFactory = { url ->
                 paths.add(url.path)
                 val body = when (url.path) {
-                    "/v1/shared-lists/me/profile" -> """{"displayName":"Alice"}"""
-                    "/v1/shared-invites/preview" -> """{"listId":"list-1","listTitle":"项目","ownerDisplayName":"Bob","memberCount":2,"maxMembers":20,"alreadyMember":false,"expiresAt":"2026-12-21T00:00:00Z"}"""
+                    "/v1/shared-lists/me/profile" -> """{"displayName":"Alice","avatarUrl":"https://api.yunle.fun/v1/avatars/alice.webp"}"""
+                    "/v1/shared-invites/preview" -> """{"listId":"list-1","listTitle":"项目","ownerDisplayName":"Bob","ownerAvatarUrl":"https://api.yunle.fun/v1/avatars/bob.webp","memberCount":2,"maxMembers":20,"alreadyMember":false,"expiresAt":"2026-12-21T00:00:00Z"}"""
                     else -> "{}"
                 }
-                FakeHttpURLConnection(url, 200, body, "uid-1")
+                FakeHttpURLConnection(url, 200, body, "uid-1").also { connections.add(it) }
             },
         )
-        assertEquals("Alice", apiClient.upsertProfile("Alice", "uid-1", "s-1"))
+        val saved = apiClient.upsertProfile("Alice", "https://api.yunle.fun/v1/avatars/alice.webp", true, "uid-1", "s-1")
+        assertEquals("Alice", saved.displayName)
+        assertEquals("https://api.yunle.fun/v1/avatars/alice.webp", saved.avatarUrl)
+        val reqJson = JSONObject(connections[0].writtenBody())
+        assertEquals("https://api.yunle.fun/v1/avatars/alice.webp", reqJson.getString("avatarUrl"))
         val preview = apiClient.previewInvite("AbCdEfGhIjKlMnOpQrStUv", "uid-1", "s-1")
         assertEquals("list-1", preview.listId)
         assertEquals("项目", preview.listTitle)
+        assertEquals("https://api.yunle.fun/v1/avatars/bob.webp", preview.ownerAvatarUrl)
         assertEquals(listOf("/v1/shared-lists/me/profile", "/v1/shared-invites/preview"), paths)
     }
 
@@ -383,29 +456,38 @@ class SharedListsTest {
     }
 
     @Test
-    fun sharedListJsonEncodesPreservedOmittedVsExplicitClearAndProjectionDropsOverLimitCategories() {
-        val preserved = SharedTaskValue(title = "保留标签", status = "notStarted", categories = null)
+    fun sharedListJsonEncodesPreservedOmittedVsExplicitClearLegacyDecodeAndProjectionDropsOverLimitTags() {
+        val preserved = SharedTaskValue(title = "保留标签", status = "notStarted", tags = null)
         val preservedJson = SharedListJson.encodeTaskValue(preserved)
+        assertFalse(preservedJson.has("tags"))
         assertFalse(preservedJson.has("categories"))
 
-        val cleared = SharedTaskValue(title = "清空标签", status = "notStarted", categories = emptyList())
+        val cleared = SharedTaskValue(title = "清空标签", status = "notStarted", tags = emptyList())
         val clearedJson = SharedListJson.encodeTaskValue(cleared)
-        assertTrue(clearedJson.has("categories"))
-        assertEquals(0, clearedJson.getJSONArray("categories").length())
+        assertTrue(clearedJson.has("tags"))
+        assertFalse(clearedJson.has("categories"))
+        assertEquals(0, clearedJson.getJSONArray("tags").length())
 
-        val tagged = SharedTaskValue(title = "带标签", status = "notStarted", categories = listOf("工作", "P0"))
+        val tagged = SharedTaskValue(title = "带标签", status = "notStarted", tags = listOf("工作", "P0"))
         val taggedJson = SharedListJson.encodeTaskValue(tagged)
-        assertEquals(listOf("工作", "P0"), SharedListJson.parseTaskValue(taggedJson).categories)
+        assertEquals(listOf("工作", "P0"), SharedListJson.parseTaskValue(taggedJson).tags)
 
-        // Personal -> Shared projection normalizes to 10/32 and drops categories as 32 KiB fallback before skipping.
-        val manyCats = (0 until 12).map { "Tag$it" }
+        val legacyJson = JSONObject("""{"title":"旧共享标签","status":"notStarted","categories":["Legacy","P1"]}""")
+        val decodedLegacy = SharedListJson.parseTaskValue(legacyJson)
+        assertEquals(listOf("Legacy", "P1"), decodedLegacy.tags)
+        val reencodedLegacy = SharedListJson.encodeTaskValue(decodedLegacy)
+        assertEquals(listOf("Legacy", "P1"), SharedListJson.parseTaskValue(reencodedLegacy).tags)
+        assertFalse(reencodedLegacy.has("categories"))
+
+        // Personal -> Shared projection normalizes to 10/32 and drops tags as 32 KiB fallback before skipping.
+        val manyTags = (0 until 12).map { "Tag$it" }
         val normalTask = TodoTaskItem(
-            id = "t-cats",
+            id = "t-tags",
             version = 1,
             value = TodoTaskValue(
                 title = "超多标签任务",
                 status = TodoStatus.NOT_STARTED,
-                categories = manyCats,
+                tags = manyTags,
                 rawJson = "{}",
             ),
             updatedAt = "2026-12-14T00:00:00Z",
@@ -418,7 +500,7 @@ class SharedListsTest {
                 title = "临界体积任务",
                 status = TodoStatus.NOT_STARTED,
                 body = TodoBody(content = bodyJustNearLimit, contentType = "text"),
-                categories = listOf("超长一点的标签名".repeat(2), "第二个标签名很长", "第三个标签名也很长", "第四个标签", "第五个标签", "第六个标签", "第七个标签", "第八个标签", "第九个标签", "第十个标签"),
+                tags = listOf("超长一点的标签名".repeat(2), "第二个标签名很长", "第三个标签名也很长", "第四个标签", "第五个标签", "第六个标签", "第七个标签", "第八个标签", "第九个标签", "第十个标签"),
                 rawJson = "{}",
             ),
             updatedAt = "2026-12-14T00:00:00Z",
@@ -427,11 +509,209 @@ class SharedListsTest {
         val projected = SharedCopyProjection.projectPersonalTasks(listOf(normalTask, nearLimitTask))
         assertEquals(2, projected.included.size)
         assertTrue(projected.skippedTitles.isEmpty())
-        assertEquals(10, projected.included[0].value.categories?.size)
-        // Near-limit task recovers by dropping categories when categories push serialized jsonb > 32768 bytes.
-        assertEquals(2, projected.categoriesTrimmedCount)
-        assertNull(projected.included[1].value.categories)
+        assertEquals(10, projected.included[0].value.tags?.size)
+        // Near-limit task recovers by dropping tags when tags push serialized jsonb > 32768 bytes.
+        assertEquals(2, projected.tagsTrimmedCount)
+        assertNull(projected.included[1].value.tags)
         assertTrue(projected.downgradeSummaryLines.any { it.contains("标签") })
+    }
+
+    @Test
+    fun parsesAllowCollaboratorDeleteDefaultsEvaluatesCanDeleteMatrixAndSyncsUpdate() = runTest {
+        val legacySummaryJson = JSONObject(
+            """
+            {
+              "id": "list-legacy",
+              "title": "旧版清单",
+              "ownerUid": "u-owner",
+              "role": "editor",
+              "membershipInstanceId": "m-1",
+              "listRevision": "1",
+              "activeTaskCount": 1,
+              "completedTaskCount": 0,
+              "memberCount": 2,
+              "membersPreview": [],
+              "updatedAt": "2026-12-14T00:00:00Z"
+            }
+            """.trimIndent(),
+        )
+        val legacySummary = SharedListJson.parseListSummary(legacySummaryJson)
+        assertFalse(legacySummary.allowCollaboratorDelete)
+
+        val enabledSnapJson = JSONObject(
+            """
+            {
+              "list": {
+                "id": "list-new",
+                "title": "新版清单",
+                "ownerUid": "u-owner",
+                "role": "editor",
+                "membershipInstanceId": "m-1",
+                "listRevision": "2",
+                "allowCollaboratorDelete": true,
+                "updatedAt": "2026-12-14T00:00:00Z"
+              },
+              "members": [],
+              "tasks": []
+            }
+            """.trimIndent(),
+        )
+        val enabledHeader = SharedListJson.parseSnapshot(enabledSnapJson).list
+        assertTrue(enabledHeader.allowCollaboratorDelete)
+
+        val ownerTask = SharedTaskRecord(
+            id = "t-owner",
+            version = 1,
+            value = SharedTaskValue(title = "Owner Done", status = "completed"),
+            createdByUid = "u-owner",
+            updatedByUid = "u-owner",
+            completedByUid = "u-owner",
+            completedAt = "2026-12-14T00:00:00Z",
+            createdAt = "2026-12-14T00:00:00Z",
+            updatedAt = "2026-12-14T00:00:00Z",
+            deletedAt = null,
+        )
+        val restrictedHeader = enabledHeader.copy(allowCollaboratorDelete = false)
+        assertFalse(restrictedHeader.canDeleteTask(ownerTask, "u-editor"))
+        assertTrue(restrictedHeader.canDeleteTask(ownerTask, "u-owner"))
+        assertTrue(enabledHeader.canDeleteTask(ownerTask, "u-editor"))
+
+        val fakeClient = FakeSharedListApiClient().apply {
+            listsToReturn = listOf(
+                SharedListSummary(
+                    id = "list-1",
+                    title = "项目 A",
+                    ownerUid = "u1",
+                    role = SharedListRole.OWNER,
+                    membershipInstanceId = "m-1",
+                    listRevision = "1",
+                    allowCollaboratorDelete = false,
+                    activeTaskCount = 0,
+                    completedTaskCount = 0,
+                    memberCount = 1,
+                    membersPreview = emptyList(),
+                    updatedAt = "2026-12-14T00:00:00Z",
+                ),
+            )
+            snapshotHandler = { _, _ ->
+                SharedSnapshotFetchResult.Updated(
+                    snapshot = SharedListSnapshot(
+                        list = SharedListHeader(
+                            id = "list-1",
+                            title = "项目 A",
+                            ownerUid = "u1",
+                            role = SharedListRole.OWNER,
+                            membershipInstanceId = "m-1",
+                            listRevision = "1",
+                            allowCollaboratorDelete = false,
+                            updatedAt = "2026-12-14T00:00:00Z",
+                        ),
+                        members = emptyList(),
+                        tasks = emptyList(),
+                    ),
+                    etag = "1",
+                )
+            }
+        }
+        val repo = SharedListsRepository(fakeClient)
+        repo.setSession(uid = "u1", sessionId = "s1", displayName = "Owner")
+        repo.refreshInventory()
+        repo.refreshSnapshot("list-1", force = true)
+        repo.updateSharedList("list-1", allowCollaboratorDelete = true)
+        assertEquals(true, repo.state.value.lists.first { it.id == "list-1" }.allowCollaboratorDelete)
+        assertEquals(true, repo.state.value.snapshotsByListId["list-1"]?.list?.allowCollaboratorDelete)
+    }
+
+    @Test
+    fun parsesNullableMemberAvatarsAndDeduplicatesProfileSync() = kotlinx.coroutines.test.runTest {
+        val snapObj = org.json.JSONObject(
+            """
+            {
+              "list": {
+                "id": "list-1",
+                "title": "头像测试",
+                "ownerUid": "u1",
+                "role": "owner",
+                "membershipInstanceId": "m-1",
+                "listRevision": "1",
+                "updatedAt": "2026-12-14T00:00:00Z"
+              },
+              "members": [
+                { "uid": "u1", "displayName": "Owner", "avatarUrl": "https://api.yunle.fun/v1/avatars/owner.webp", "role": "owner", "active": true, "joinedAt": "2026-12-14T00:00:00Z" },
+                { "uid": "u2", "displayName": "NoAvatar", "avatarUrl": null, "role": "editor", "active": true, "joinedAt": "2026-12-14T00:00:00Z" }
+              ],
+              "tasks": []
+            }
+            """.trimIndent(),
+        )
+        val parsedSnap = SharedListJson.parseSnapshot(snapObj)
+        assertEquals("https://api.yunle.fun/v1/avatars/owner.webp", parsedSnap.members[0].avatarUrl)
+        assertNull(parsedSnap.members[1].avatarUrl)
+
+        val previewObj = org.json.JSONObject(
+            """
+            {
+              "listId": "list-1",
+              "listTitle": "头像测试",
+              "ownerDisplayName": "Owner",
+              "ownerAvatarUrl": null,
+              "memberCount": 2,
+              "maxMembers": 20,
+              "alreadyMember": false,
+              "expiresAt": "2026-12-21T00:00:00Z"
+            }
+            """.trimIndent(),
+        )
+        assertNull(SharedListJson.parseInvitePreview(previewObj).ownerAvatarUrl)
+
+        val fakeClient = FakeSharedListApiClient()
+        val repo = SharedListsRepository(fakeClient)
+        repo.setSession(uid = "u1", sessionId = "s1", displayName = "Alice", avatarUrl = "https://api.yunle.fun/v1/avatars/a.webp")
+        repo.syncProfileIfNeeded("Alice", "https://api.yunle.fun/v1/avatars/a.webp")
+        repo.syncProfileIfNeeded("Alice", "https://api.yunle.fun/v1/avatars/a.webp")
+        repo.syncProfileIfNeeded("Alice", null)
+        assertEquals(2, fakeClient.upsertProfileCalls.size)
+        assertEquals("https://api.yunle.fun/v1/avatars/a.webp", fakeClient.upsertProfileCalls[0].second)
+        assertNull(fakeClient.upsertProfileCalls[1].second)
+        assertEquals(true, fakeClient.upsertProfileCalls[1].third)
+    }
+
+    @Test
+    fun groupTagsDecodingStoreUpdateAndRenameTagWork() = runTest {
+        val obj = org.json.JSONObject(
+            """
+            {
+              "id": "list-1",
+              "title": "项目",
+              "ownerUid": "u-owner",
+              "role": "editor",
+              "membershipInstanceId": "m-editor",
+              "listRevision": "1",
+              "groupTags": ["Bug", "Feature"],
+              "activeTaskCount": 1,
+              "completedTaskCount": 0,
+              "memberCount": 2,
+              "membersPreview": [],
+              "updatedAt": "2026-12-14T00:00:00Z"
+            }
+            """.trimIndent(),
+        )
+        val parsed = SharedListJson.parseListSummary(obj)
+        assertEquals(listOf("Bug", "Feature"), parsed.groupTags)
+
+        val fakeClient = FakeSharedListApiClient()
+        fakeClient.listsToReturn = listOf(parsed)
+        val repo = SharedListsRepository(fakeClient)
+        repo.setSession(uid = "u-editor", sessionId = "s-1", displayName = "Editor")
+        repo.refreshInventory()
+
+        repo.updateSharedListGroupTags("list-1", listOf(" Feature ", "feature", "Bug"))
+        assertEquals(listOf("Feature", "Bug"), fakeClient.updateSharedListCalls.last().third)
+        assertEquals(listOf("Feature", "Bug"), repo.state.value.lists.first().groupTags)
+
+        val renameRes = repo.renameSharedListTag("list-1", "Bug", "Defect")
+        assertEquals("Defect", renameRes.toTag)
+        assertEquals(listOf("Defect"), repo.state.value.lists.first().groupTags)
     }
 
     private class FakeHttpURLConnection(
@@ -440,11 +720,13 @@ class SharedListsTest {
         private val body: String,
         private val subjectHeader: String?,
     ) : HttpURLConnection(url) {
+        private val outStream = ByteArrayOutputStream()
+        fun writtenBody(): String = outStream.toString(Charsets.UTF_8.name())
         override fun disconnect() {}
         override fun usingProxy(): Boolean = false
         override fun connect() {}
         override fun getResponseCode(): Int = code
-        override fun getOutputStream() = ByteArrayOutputStream()
+        override fun getOutputStream() = outStream
         override fun getInputStream() = ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
         override fun getErrorStream() = ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
         override fun getHeaderField(name: String?): String? =

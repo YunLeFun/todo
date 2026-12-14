@@ -423,7 +423,7 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
     }
 
     @MainActor
-    func testCreateTaskCategoriesRecurringInheritanceAndBackupCategoryValidation() throws {
+    func testCreateTaskTagsRecurringInheritanceAndBackupTagValidation() throws {
         let (repo, _, defaults, suite, url) = try makeRepo()
         defer {
             defaults.removePersistentDomain(forName: suite)
@@ -436,22 +436,31 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
             title: "带标签周报",
             dueDateKey: "2026-12-10",
             recurrence: rec,
-            categories: ["工作", "P0"]
+            tags: ["工作", "P0"]
         ))
-        XCTAssertEqual(created.value.categories, ["工作", "P0"])
+        XCTAssertEqual(created.value.tags, ["工作", "P0"])
 
         let completion = try XCTUnwrap(repo.toggleTaskCompletedWithOutcome(taskId: created.id, today: today))
         let spawnedId = try XCTUnwrap(completion.spawnedNextId)
         let spawned = try XCTUnwrap(repo.getTask(taskId: spawnedId))
-        XCTAssertEqual(spawned.value.categories, ["工作", "P0"])
+        XCTAssertEqual(spawned.value.tags, ["工作", "P0"])
 
-        let badNonString = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-bad","kind":"task","value":{"title":"坏标签","categories":[123]}}]}"#
+        let legacyBackup = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-tag-legacy","kind":"task","value":{"title":"旧备份标签","categories":["历史","工作"]}}]}"#
+        let outcome = try repo.importBackupJson(legacyBackup)
+        XCTAssertEqual(outcome.tasksImported, 1)
+        let importedLegacy = try XCTUnwrap(repo.getTask(taskId: "t-tag-legacy"))
+        XCTAssertEqual(importedLegacy.value.tags, ["历史", "工作"])
+        let importedObj = try XCTUnwrap(TodoJson.jsonObject(from: importedLegacy.value.rawJson))
+        XCTAssertEqual(importedObj["tags"] as? [String], ["历史", "工作"])
+        XCTAssertNil(importedObj["categories"])
+
+        let badNonString = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-tag-bad","kind":"task","value":{"title":"坏标签","tags":[123]}}]}"#
         XCTAssertThrowsError(try repo.importBackupJson(badNonString))
-        XCTAssertNil(repo.getTask(taskId: "t-cat-bad"))
+        XCTAssertNil(repo.getTask(taskId: "t-tag-bad"))
 
-        let badNul = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-nul","kind":"task","value":{"title":"空字符","categories":["bad\u0000tag"]}}]}"#
+        let badNul = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-tag-nul","kind":"task","value":{"title":"空字符","tags":["bad\u0000tag"]}}]}"#
         XCTAssertThrowsError(try repo.importBackupJson(badNul))
-        XCTAssertNil(repo.getTask(taskId: "t-cat-nul"))
+        XCTAssertNil(repo.getTask(taskId: "t-tag-nul"))
     }
 
     @MainActor
@@ -557,5 +566,95 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         let localAfterAttempted = try XCTUnwrap(repo.getTask(taskId: taskId))
         XCTAssertEqual(localAfterAttempted.version, 2)
         XCTAssertEqual(localAfterAttempted.value.attachments.map(\.id), ["att_1", "att_3"])
+    }
+
+    @MainActor
+    func testListGroupCollapseOrderPersistenceUidIsolationAutoExpandAndUngroupCleanup() throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let groupA = TodoListGroupRef(id: "grp-a", name: "A-归档项目")
+        let groupB = TodoListGroupRef(id: "grp-b", name: "B-核心任务")
+        let groupC = TodoListGroupRef(id: "grp-c", name: "C-灵感收集")
+        let listA = try XCTUnwrap(repo.createList(title: "旧项目", group: groupA))
+        _ = try XCTUnwrap(repo.createList(title: "主线任务", group: groupB))
+        _ = try XCTUnwrap(repo.createList(title: "点子", group: groupC))
+
+        repo.toggleListGroupCollapsed(groupId: groupA.id)
+        XCTAssertTrue(repo.snapshot.groupPreferences.collapsedSet.contains(groupA.id))
+
+        repo.moveListGroup(groupId: groupC.id, direction: -1)
+        repo.moveListGroup(groupId: groupA.id, direction: -1) // already at index 0 -> no-op
+        var buckets = ListGroupPreferencesStore.buildBuckets(
+            lists: repo.snapshot.lists,
+            prefs: repo.snapshot.groupPreferences
+        )
+        XCTAssertEqual(buckets.map(\.group.id), ["grp-a", "grp-c", "grp-b"])
+        XCTAssertEqual(buckets.map(\.isCollapsed), [true, false, false])
+
+        repo.reorderListGroups(orderedIds: ["grp-b", "grp-a"])
+        buckets = ListGroupPreferencesStore.buildBuckets(
+            lists: repo.snapshot.lists,
+            prefs: repo.snapshot.groupPreferences
+        )
+        XCTAssertEqual(buckets.map(\.group.id), ["grp-b", "grp-a", "grp-c"])
+
+        // Reload repository -> persisted collapse & order survive.
+        let reloaded = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(
+                localStore: store,
+                apiClient: MockTodoApiClient(
+                    onSync: { cursor, _, _, _ in SyncPageResponse(records: [], cursor: cursor, hasMore: false) },
+                    onApply: { mutation, _, _ in
+                        MutationSuccessResponse(
+                            record: TodoRecord(
+                                id: mutation.id,
+                                kind: mutation.kind,
+                                version: mutation.version + 1,
+                                valueJson: mutation.valueJson,
+                                updatedAt: "2026-12-01T12:00:00Z"
+                            )
+                        )
+                    }
+                )
+            ),
+            activeUidDefaults: defaults
+        )
+        let reloadedBuckets = ListGroupPreferencesStore.buildBuckets(
+            lists: reloaded.snapshot.lists,
+            prefs: reloaded.snapshot.groupPreferences
+        )
+        XCTAssertEqual(reloadedBuckets.map(\.group.id), ["grp-b", "grp-a", "grp-c"])
+        XCTAssertEqual(reloadedBuckets.first { $0.group.id == "grp-a" }?.isCollapsed, true)
+
+        // UID isolation: switching UID loads clean prefs, switching back restores local prefs.
+        reloaded.setActiveSession(uid: "uid-other", sessionId: "sess-other")
+        XCTAssertTrue(reloaded.snapshot.groupPreferences.collapsedGroupIds.isEmpty)
+        XCTAssertTrue(reloaded.snapshot.groupPreferences.groupOrder.isEmpty)
+
+        reloaded.setActiveSession(uid: TodoConfig.localUid, sessionId: nil)
+        XCTAssertTrue(reloaded.snapshot.groupPreferences.collapsedSet.contains(groupA.id))
+
+        // Creating a list inside a collapsed group auto-expands it.
+        _ = try XCTUnwrap(reloaded.createList(title: "新归档项", group: groupA))
+        XCTAssertFalse(reloaded.snapshot.groupPreferences.collapsedSet.contains(groupA.id))
+
+        // Assigning an existing list into a collapsed group auto-expands it.
+        reloaded.setListGroupCollapsed(groupId: groupA.id, collapsed: true)
+        XCTAssertTrue(reloaded.snapshot.groupPreferences.collapsedSet.contains(groupA.id))
+        let orphan = try XCTUnwrap(reloaded.createList(title: "临时清单"))
+        _ = reloaded.setListGroup(listId: orphan.id, group: groupA)
+        XCTAssertFalse(reloaded.snapshot.groupPreferences.collapsedSet.contains(groupA.id))
+
+        // Ungrouping removes groupId from both collapsed & order prefs.
+        reloaded.setListGroupCollapsed(groupId: groupA.id, collapsed: true)
+        XCTAssertGreaterThan(reloaded.ungroupLists(groupId: groupA.id), 0)
+        XCTAssertFalse(reloaded.snapshot.groupPreferences.collapsedSet.contains(groupA.id))
+        XCTAssertFalse(reloaded.snapshot.groupPreferences.groupOrder.contains(groupA.id))
+        _ = listA
     }
 }

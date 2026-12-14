@@ -5,12 +5,14 @@ export type SharedListRole = 'owner' | 'editor'
 export interface SharedMemberPreview {
   uid: string
   displayName: string
+  avatarUrl?: string | null
   role: SharedListRole
 }
 
 export interface SharedMemberView {
   uid: string
   displayName: string
+  avatarUrl?: string | null
   role: SharedListRole | null
   active: boolean
   joinedAt: string | null
@@ -23,6 +25,8 @@ export interface SharedListSummary {
   role: SharedListRole
   membershipInstanceId: string
   listRevision: string
+  allowCollaboratorDelete?: boolean
+  groupTags?: string[]
   activeTaskCount: number
   completedTaskCount: number
   memberCount: number
@@ -62,7 +66,7 @@ export interface SharedTaskValue {
   dueDateTime?: SharedTaskDueDateTime
   checklistItems?: SharedTaskChecklistItem[]
   linkedResources?: SharedTaskLinkedResource[]
-  categories?: string[]
+  tags?: string[]
   assigneeUid?: string | null
 }
 
@@ -86,6 +90,8 @@ export interface SharedListSnapshotHeader {
   role: SharedListRole
   membershipInstanceId: string
   listRevision: string
+  allowCollaboratorDelete?: boolean
+  groupTags?: string[]
   updatedAt: string
 }
 
@@ -107,6 +113,7 @@ export interface SharedInvitePreview {
   listId: string
   listTitle: string
   ownerDisplayName: string
+  ownerAvatarUrl?: string | null
   memberCount: number
   maxMembers: number
   alreadyMember: boolean

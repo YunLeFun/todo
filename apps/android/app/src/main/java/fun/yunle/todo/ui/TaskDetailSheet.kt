@@ -87,7 +87,7 @@ import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.OptionalPatch
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoCloudAttachment
 import `fun`.yunle.todo.data.model.TodoCustomRecurrenceEndMode
@@ -125,11 +125,11 @@ internal data class TaskDetailDraft(
     val isReminderOn: Boolean,
     val recurrence: TodoRecurrence?,
     val myDayDate: String?,
-    val categories: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val noteText: String,
     val checklistItems: List<TodoChecklistItem>,
     val newStepText: String = "",
-    val newCategoryText: String = "",
+    val newTagText: String = "",
     val titleDirty: Boolean = false,
     val completedDirty: Boolean = false,
     val importantDirty: Boolean = false,
@@ -138,7 +138,7 @@ internal data class TaskDetailDraft(
     val reminderDirty: Boolean = false,
     val recurrenceDirty: Boolean = false,
     val myDayDirty: Boolean = false,
-    val categoriesDirty: Boolean = false,
+    val tagsDirty: Boolean = false,
     val noteDirty: Boolean = false,
     val checklistDirty: Boolean = false,
 ) {
@@ -153,7 +153,7 @@ internal data class TaskDetailDraft(
             isReminderOn = task.value.isReminderOn,
             recurrence = task.value.recurrence,
             myDayDate = task.value.myDayDate,
-            categories = TodoCategoryHelper.readTaskCategories(task.value.categories),
+            tags = TodoTagHelper.readTaskTags(task.value.tags),
             noteText = TodoJson.extractPlainTextNote(task.value.body),
             checklistItems = task.value.checklistItems,
         )
@@ -169,7 +169,7 @@ internal data class TaskDetailDraft(
         isReminderOn = if (reminderDirty) isReminderOn else task.value.isReminderOn,
         recurrence = if (recurrenceDirty) recurrence else task.value.recurrence,
         myDayDate = if (myDayDirty) myDayDate else task.value.myDayDate,
-        categories = if (categoriesDirty) categories else TodoCategoryHelper.readTaskCategories(task.value.categories),
+        tags = if (tagsDirty) tags else TodoTagHelper.readTaskTags(task.value.tags),
         noteText = if (noteDirty) noteText else TodoJson.extractPlainTextNote(task.value.body),
         checklistItems = if (checklistDirty) checklistItems else task.value.checklistItems,
     )
@@ -202,7 +202,7 @@ internal object TaskDetailDraftStore {
 fun TaskDetailSheet(
     task: TodoTaskItem,
     lists: List<TodoListItem>,
-    availableCategories: List<String> = emptyList(),
+    availableTags: List<String> = emptyList(),
     onDismiss: () -> Unit,
     onSave: (
         title: String?,
@@ -214,7 +214,7 @@ fun TaskDetailSheet(
         isReminderOn: OptionalPatch<Boolean>,
         recurrence: OptionalPatch<TodoRecurrence?>,
         myDayDate: OptionalPatch<String?>,
-        categories: OptionalPatch<List<String>>,
+        tags: OptionalPatch<List<String>>,
         noteText: OptionalPatch<String?>,
         checklistItems: OptionalPatch<List<TodoChecklistItem>>,
     ) -> String?,
@@ -352,8 +352,8 @@ fun TaskDetailSheet(
     val isReminderOn = draft.isReminderOn
     val recurrence = draft.recurrence
     val myDayDate = draft.myDayDate
-    val categories = draft.categories
-    val newCategoryText = draft.newCategoryText
+    val tags = draft.tags
+    val newTagText = draft.newTagText
     val noteText = draft.noteText
     val checklistItems = draft.checklistItems
     val newStepText = draft.newStepText
@@ -1164,25 +1164,25 @@ fun TaskDetailSheet(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        text = "标签 (${categories.size}/${TodoCategoryHelper.MAX_COUNT})",
+                        text = "标签 (${tags.size}/${TodoTagHelper.MAX_COUNT})",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
 
-                if (categories.isNotEmpty()) {
+                if (tags.isNotEmpty()) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        categories.forEach { tag ->
-                            val key = TodoCategoryHelper.tagKey(tag)
-                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                        tags.forEach { tag ->
+                            val key = TodoTagHelper.tagKey(tag)
+                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
                             FilterChip(
                                 selected = true,
                                 onClick = {
-                                    val next = categories.filter { TodoCategoryHelper.tagKey(it) != key }
-                                    updateDraft { it.copy(categories = next, categoriesDirty = true) }
+                                    val next = tags.filter { TodoTagHelper.tagKey(it) != key }
+                                    updateDraft { it.copy(tags = next, tagsDirty = true) }
                                 },
                                 leadingIcon = {
                                     Box(
@@ -1198,19 +1198,19 @@ fun TaskDetailSheet(
                     }
                 }
 
-                val addDraftCategory: (String, Boolean) -> Unit = { raw, fromSuggestion ->
-                    if (raw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(raw)) {
+                val addDraftTag: (String, Boolean) -> Unit = { raw, fromSuggestion ->
+                    if (raw.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(raw)) {
                         saveError = "标签包含无效字符"
                     } else {
-                        val merged = TodoCategoryHelper.mergeNewCategory(categories, raw)
+                        val merged = TodoTagHelper.mergeNewTag(tags, raw)
                         if (merged.error != null) {
                             saveError = merged.error
                         } else {
                             updateDraft {
                                 it.copy(
-                                    categories = merged.next,
-                                    newCategoryText = if (fromSuggestion) it.newCategoryText else "",
-                                    categoriesDirty = it.categoriesDirty || merged.next != categories,
+                                    tags = merged.next,
+                                    newTagText = if (fromSuggestion) it.newTagText else "",
+                                    tagsDirty = it.tagsDirty || merged.next != tags,
                                 )
                             }
                         }
@@ -1223,15 +1223,15 @@ fun TaskDetailSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
-                        value = newCategoryText,
+                        value = newTagText,
                         onValueChange = { raw ->
-                            updateDraft { it.copy(newCategoryText = raw) }
+                            updateDraft { it.copy(newTagText = raw) }
                         },
-                        enabled = categories.size < TodoCategoryHelper.MAX_COUNT,
+                        enabled = tags.size < TodoTagHelper.MAX_COUNT,
                         label = {
                             Text(
-                                if (categories.size >= TodoCategoryHelper.MAX_COUNT) {
-                                    "已达 ${TodoCategoryHelper.MAX_COUNT} 个标签上限"
+                                if (tags.size >= TodoTagHelper.MAX_COUNT) {
+                                    "已达 ${TodoTagHelper.MAX_COUNT} 个标签上限"
                                 } else {
                                     "添加标签（如 工作 / 红色类别）"
                                 },
@@ -1241,42 +1241,42 @@ fun TaskDetailSheet(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(
                             onDone = {
-                                if (newCategoryText.isNotBlank()) addDraftCategory(newCategoryText, false)
+                                if (newTagText.isNotBlank()) addDraftTag(newTagText, false)
                             },
                         ),
                         modifier = Modifier.weight(1f),
                     )
-                    if (newCategoryText.isNotBlank() && categories.size < TodoCategoryHelper.MAX_COUNT) {
-                        TextButton(onClick = { addDraftCategory(newCategoryText, false) }) {
+                    if (newTagText.isNotBlank() && tags.size < TodoTagHelper.MAX_COUNT) {
+                        TextButton(onClick = { addDraftTag(newTagText, false) }) {
                             Text("添加")
                         }
                     }
                 }
 
-                val existingCategoryKeys = categories.map { TodoCategoryHelper.tagKey(it) }.toSet()
-                val categorySuggestions = remember(availableCategories, categories) {
-                    val seen = HashSet<String>(existingCategoryKeys)
+                val existingTagKeys = tags.map { TodoTagHelper.tagKey(it) }.toSet()
+                val tagSuggestions = remember(availableTags, tags) {
+                    val seen = HashSet<String>(existingTagKeys)
                     val combined = ArrayList<String>()
-                    for (tag in availableCategories + TodoCategoryHelper.PRESETS) {
-                        val cleaned = TodoCategoryHelper.normalizeSingle(tag, TodoCategoryHelper.MAX_LENGTH)
+                    for (tag in availableTags + TodoTagHelper.PRESETS) {
+                        val cleaned = TodoTagHelper.normalizeSingle(tag, TodoTagHelper.MAX_LENGTH)
                         if (cleaned.isEmpty()) continue
-                        val key = TodoCategoryHelper.canonicalKey(cleaned)
+                        val key = TodoTagHelper.canonicalKey(cleaned)
                         if (!seen.add(key)) continue
                         combined.add(cleaned)
                         if (combined.size >= 10) break
                     }
                     combined
                 }
-                if (categorySuggestions.isNotEmpty() && categories.size < TodoCategoryHelper.MAX_COUNT) {
+                if (tagSuggestions.isNotEmpty() && tags.size < TodoTagHelper.MAX_COUNT) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        categorySuggestions.forEach { tag ->
-                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                        tagSuggestions.forEach { tag ->
+                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
                             FilterChip(
                                 selected = false,
-                                onClick = { addDraftCategory(tag, true) },
+                                onClick = { addDraftTag(tag, true) },
                                 leadingIcon = {
                                     Box(
                                         modifier = Modifier
@@ -1594,28 +1594,28 @@ fun TaskDetailSheet(
                         } else {
                             OptionalPatch.Unchanged
                         }
-                        val serverCategories = TodoCategoryHelper.readTaskCategories(task.value.categories)
-                        val pendingCategoryRaw = newCategoryText.trim()
-                        val effectiveCategories: List<String>
-                        val categoriesDirtyOrPending: Boolean
-                        if (pendingCategoryRaw.isNotEmpty()) {
-                            if (pendingCategoryRaw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(pendingCategoryRaw)) {
+                        val serverTags = TodoTagHelper.readTaskTags(task.value.tags)
+                        val pendingTagRaw = newTagText.trim()
+                        val effectiveTags: List<String>
+                        val tagsDirtyOrPending: Boolean
+                        if (pendingTagRaw.isNotEmpty()) {
+                            if (pendingTagRaw.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(pendingTagRaw)) {
                                 saveError = "标签包含无效字符"
                                 return@Button
                             }
-                            val mergeResult = TodoCategoryHelper.mergeNewCategory(categories, pendingCategoryRaw)
+                            val mergeResult = TodoTagHelper.mergeNewTag(tags, pendingTagRaw)
                             if (mergeResult.error != null) {
                                 saveError = mergeResult.error
                                 return@Button
                             }
-                            effectiveCategories = mergeResult.next
-                            categoriesDirtyOrPending = draft.categoriesDirty || effectiveCategories != categories
+                            effectiveTags = mergeResult.next
+                            tagsDirtyOrPending = draft.tagsDirty || effectiveTags != tags
                         } else {
-                            effectiveCategories = categories
-                            categoriesDirtyOrPending = draft.categoriesDirty
+                            effectiveTags = tags
+                            tagsDirtyOrPending = draft.tagsDirty
                         }
-                        val categoriesPatch = if (categoriesDirtyOrPending && effectiveCategories != serverCategories) {
-                            OptionalPatch.Set(effectiveCategories)
+                        val tagsPatch = if (tagsDirtyOrPending && effectiveTags != serverTags) {
+                            OptionalPatch.Set(effectiveTags)
                         } else {
                             OptionalPatch.Unchanged
                         }
@@ -1641,7 +1641,7 @@ fun TaskDetailSheet(
                             reminderOnPatch is OptionalPatch.Unchanged &&
                             recurrencePatch is OptionalPatch.Unchanged &&
                             myDayPatch is OptionalPatch.Unchanged &&
-                            categoriesPatch is OptionalPatch.Unchanged &&
+                            tagsPatch is OptionalPatch.Unchanged &&
                             notePatch is OptionalPatch.Unchanged &&
                             checklistPatch is OptionalPatch.Unchanged
                         ) {
@@ -1657,20 +1657,20 @@ fun TaskDetailSheet(
                                 reminderOnPatch,
                                 recurrencePatch,
                                 myDayPatch,
-                                categoriesPatch,
+                                tagsPatch,
                                 notePatch,
                                 checklistPatch,
                             )
                             if (error != null) {
-                                if (trimmedStep.isNotEmpty() || pendingCategoryRaw.isNotEmpty()) {
+                                if (trimmedStep.isNotEmpty() || pendingTagRaw.isNotEmpty()) {
                                     updateDraft(clearError = false) {
                                         it.copy(
                                             checklistItems = if (trimmedStep.isNotEmpty()) effectiveChecklist else it.checklistItems,
                                             newStepText = if (trimmedStep.isNotEmpty()) "" else it.newStepText,
                                             checklistDirty = it.checklistDirty || trimmedStep.isNotEmpty(),
-                                            categories = if (pendingCategoryRaw.isNotEmpty()) effectiveCategories else it.categories,
-                                            newCategoryText = if (pendingCategoryRaw.isNotEmpty()) "" else it.newCategoryText,
-                                            categoriesDirty = it.categoriesDirty || effectiveCategories != it.categories,
+                                            tags = if (pendingTagRaw.isNotEmpty()) effectiveTags else it.tags,
+                                            newTagText = if (pendingTagRaw.isNotEmpty()) "" else it.newTagText,
+                                            tagsDirty = it.tagsDirty || effectiveTags != it.tags,
                                         )
                                     }
                                 }

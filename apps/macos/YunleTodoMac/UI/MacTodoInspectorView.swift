@@ -14,8 +14,8 @@ struct MacTodoInspectorView: View {
     @State private var noteDraft: String = ""
     @State private var noteDirty: Bool = false
     @State private var newStepTitle: String = ""
-    @State private var newCategoryText: String = ""
-    @State private var categoryErrorMessage: String? = nil
+    @State private var newTagText: String = ""
+    @State private var tagErrorMessage: String? = nil
     @State private var showCustomDuePicker: Bool = false
     @State private var showCustomRecurrenceEditor: Bool = false
     @State private var customRecurrenceUnit: TodoCustomRecurrenceUnit = .weekly
@@ -337,15 +337,15 @@ struct MacTodoInspectorView: View {
                 }
             }
 
-            let taskCategories = TodoCategoryHelper.readTaskCategories(task.value.categories)
-            let existingCategoryKeys = Set(taskCategories.map { TodoCategoryHelper.tagKey($0) })
-            let categorySuggestions: [String] = {
-                var seen = existingCategoryKeys
+            let taskTags = TodoTagHelper.readTaskTags(task.value.tags)
+            let existingTagKeys = Set(taskTags.map { TodoTagHelper.tagKey($0) })
+            let tagSuggestions: [String] = {
+                var seen = existingTagKeys
                 var list: [String] = []
-                for tag in TodoCategoryHelper.availableCategories(from: repo.snapshot.tasks) + TodoCategoryHelper.presets {
-                    let cleaned = TodoCategoryHelper.normalizeSingle(tag, maxCodePoints: TodoCategoryHelper.maxLength)
+                for tag in TodoTagHelper.availableTags(from: repo.snapshot.tasks) + TodoTagHelper.presets {
+                    let cleaned = TodoTagHelper.normalizeSingle(tag, maxCodePoints: TodoTagHelper.maxLength)
                     guard !cleaned.isEmpty else { continue }
-                    let key = TodoCategoryHelper.canonicalKey(cleaned)
+                    let key = TodoTagHelper.canonicalKey(cleaned)
                     guard !seen.contains(key) else { continue }
                     seen.insert(key)
                     list.append(cleaned)
@@ -354,21 +354,21 @@ struct MacTodoInspectorView: View {
                 return list
             }()
 
-            Section("标签（\(taskCategories.count)/\(TodoCategoryHelper.maxCount)）") {
-                if !taskCategories.isEmpty {
+            Section("标签（\(taskTags.count)/\(TodoTagHelper.maxCount)）") {
+                if !taskTags.isEmpty {
                     FlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach(taskCategories, id: \.self) { tag in
+                        ForEach(taskTags, id: \.self) { tag in
                             HStack(spacing: 5) {
                                 Circle()
-                                    .fill(TodoColors.categoryAccentColor(for: tag))
+                                    .fill(TodoColors.tagAccentColor(for: tag))
                                     .frame(width: 7, height: 7)
                                 Text("#\(tag)")
                                     .font(.caption.weight(.medium))
                                 Button {
-                                    let key = TodoCategoryHelper.tagKey(tag)
-                                    let next = taskCategories.filter { TodoCategoryHelper.tagKey($0) != key }
-                                    _ = repo.updateTask(taskId: task.id, categories: .set(next))
-                                    categoryErrorMessage = nil
+                                    let key = TodoTagHelper.tagKey(tag)
+                                    let next = taskTags.filter { TodoTagHelper.tagKey($0) != key }
+                                    _ = repo.updateTask(taskId: task.id, tags: .set(next))
+                                    tagErrorMessage = nil
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption2)
@@ -385,48 +385,48 @@ struct MacTodoInspectorView: View {
 
                 HStack(spacing: 8) {
                     TextField(
-                        taskCategories.count >= TodoCategoryHelper.maxCount
-                            ? "已达 \(TodoCategoryHelper.maxCount) 个标签上限"
+                        taskTags.count >= TodoTagHelper.maxCount
+                            ? "已达 \(TodoTagHelper.maxCount) 个标签上限"
                             : "添加标签（如 工作 / 红色类别）",
-                        text: $newCategoryText
+                        text: $newTagText
                     )
-                    .disabled(taskCategories.count >= TodoCategoryHelper.maxCount)
+                    .disabled(taskTags.count >= TodoTagHelper.maxCount)
                     .onSubmit {
-                        addInspectorCategory(current: taskCategories)
+                        addInspectorTag(current: taskTags)
                     }
 
-                    let canAdd = !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && taskCategories.count < TodoCategoryHelper.maxCount
+                    let canAdd = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && taskTags.count < TodoTagHelper.maxCount
                     if canAdd {
                         Button("添加") {
-                            addInspectorCategory(current: taskCategories)
+                            addInspectorTag(current: taskTags)
                         }
                         .controlSize(.small)
                     }
                 }
 
-                if let categoryErrorMessage {
-                    Text(categoryErrorMessage)
+                if let tagErrorMessage {
+                    Text(tagErrorMessage)
                         .font(.caption2)
                         .foregroundStyle(TodoColors.overdueRed)
                 }
 
-                if !categorySuggestions.isEmpty && taskCategories.count < TodoCategoryHelper.maxCount {
+                if !tagSuggestions.isEmpty && taskTags.count < TodoTagHelper.maxCount {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(categorySuggestions, id: \.self) { tag in
+                            ForEach(tagSuggestions, id: \.self) { tag in
                                 Button {
-                                    let merged = TodoCategoryHelper.mergeNewCategory(existing: taskCategories, rawInput: tag)
+                                    let merged = TodoTagHelper.mergeNewTag(existing: taskTags, rawInput: tag)
                                     if let err = merged.error {
-                                        categoryErrorMessage = err
+                                        tagErrorMessage = err
                                     } else {
-                                        categoryErrorMessage = nil
-                                        _ = repo.updateTask(taskId: task.id, categories: .set(merged.next))
+                                        tagErrorMessage = nil
+                                        _ = repo.updateTask(taskId: task.id, tags: .set(merged.next))
                                     }
                                 } label: {
                                     HStack(spacing: 4) {
                                         Circle()
-                                            .fill(TodoColors.categoryAccentColor(for: tag))
+                                            .fill(TodoColors.tagAccentColor(for: tag))
                                             .frame(width: 6, height: 6)
                                         Text("+ \(tag)")
                                             .font(.caption)
@@ -652,8 +652,8 @@ struct MacTodoInspectorView: View {
             noteDirty = false
             showCustomDuePicker = false
             showCustomRecurrenceEditor = false
-            newCategoryText = ""
-            categoryErrorMessage = nil
+            newTagText = ""
+            tagErrorMessage = nil
             notificationDeniedHint = nil
         }
         if force || !titleDirty {
@@ -672,16 +672,16 @@ struct MacTodoInspectorView: View {
         }
     }
 
-    private func addInspectorCategory(current: [String]) {
-        let merged = TodoCategoryHelper.mergeNewCategory(existing: current, rawInput: newCategoryText)
+    private func addInspectorTag(current: [String]) {
+        let merged = TodoTagHelper.mergeNewTag(existing: current, rawInput: newTagText)
         if let err = merged.error {
-            categoryErrorMessage = err
+            tagErrorMessage = err
             return
         }
-        categoryErrorMessage = nil
-        newCategoryText = ""
+        tagErrorMessage = nil
+        newTagText = ""
         guard merged.next != current else { return }
-        _ = repo.updateTask(taskId: task.id, categories: .set(merged.next))
+        _ = repo.updateTask(taskId: task.id, tags: .set(merged.next))
     }
 
     private func prepareCustomRecurrenceDraft() {

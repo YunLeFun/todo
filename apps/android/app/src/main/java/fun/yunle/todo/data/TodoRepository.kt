@@ -5,10 +5,11 @@ import `fun`.yunle.todo.auth.SessionSwitchedException
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.local.MutationDraft
 import `fun`.yunle.todo.data.local.TodoLocalStore
+import `fun`.yunle.todo.data.model.ListGroupPreferences
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
@@ -29,6 +30,7 @@ import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
 import org.json.JSONObject
 import java.time.LocalDate
 import java.util.UUID
@@ -37,6 +39,7 @@ data class TodoUiSnapshot(
     val activeUid: String = TodoConfig.LOCAL_UID,
     val lists: List<TodoListItem> = emptyList(),
     val tasks: List<TodoTaskItem> = emptyList(),
+    val groupPreferences: ListGroupPreferences = ListGroupPreferences(),
     val pendingMutationCount: Int = 0,
     val deferredTaskErrors: Map<String, String> = emptyMap(),
     val lastSyncedAt: Long? = null,
@@ -450,7 +453,7 @@ class TodoRepository(
         isReminderOn: Boolean = false,
         recurrence: TodoRecurrence? = null,
         myDayDate: String? = null,
-        categories: List<String> = emptyList(),
+        tags: List<String> = emptyList(),
         noteText: String? = null,
     ): TodoTaskItem? {
         val trimmed = title.trim()
@@ -464,7 +467,7 @@ class TodoRepository(
             isReminderOn = isReminderOn,
             recurrence = recurrence,
             myDayDate = myDayDate,
-            categories = categories,
+            tags = tags,
             noteText = noteText,
         )
         if (!TodoJson.fitsMutationPayloadLimit(valueJson)) return null
@@ -786,7 +789,7 @@ class TodoRepository(
         isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
-        categories: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
+        tags: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
         sortOrder: OptionalPatch<Double?> = OptionalPatch.Unchanged,
@@ -812,7 +815,7 @@ class TodoRepository(
                     isReminderOn = isReminderOn,
                     recurrence = recurrence,
                     myDayDate = myDayDate,
-                    categories = categories,
+                    tags = tags,
                     noteText = noteText,
                     checklistItems = checklistItems,
                     sortOrder = sortOrder,
@@ -989,6 +992,9 @@ class TodoRepository(
                 valueJson = valueJson,
                 localOnly = isLocalOnly,
             )
+            if (normalizedGroup != null) {
+                expandGroupIfCollapsedLocked(uid, normalizedGroup.id)
+            }
             _snapshot.value = buildSnapshot(uid)
             created
         }
@@ -1058,6 +1064,9 @@ class TodoRepository(
                 MutationDraft.Apply(nextJson, removeGroup = removeGroup)
             }
             if (updated != null) {
+                if (resolvedGroupPatch is OptionalPatch.Set) {
+                    resolvedGroupPatch.value?.let { expandGroupIfCollapsedLocked(uid, it.id) }
+                }
                 _snapshot.value = buildSnapshot(uid)
                 didMutate = true
             }
@@ -1107,6 +1116,11 @@ class TodoRepository(
                 }
             }
             if (count > 0) {
+                val currentPrefs = loadGroupPreferencesLocked(uid)
+                val updatedPrefs = currentPrefs.removing(groupId)
+                if (updatedPrefs != currentPrefs) {
+                    localStore.putListGroupPrefsJson(uid, updatedPrefs.toJson())
+                }
                 _snapshot.value = buildSnapshot(uid)
             }
             count
@@ -1148,6 +1162,11 @@ class TodoRepository(
                 }
             }
             if (count > 0) {
+                val currentPrefs = loadGroupPreferencesLocked(uid)
+                val updatedPrefs = currentPrefs.removing(groupId)
+                if (updatedPrefs != currentPrefs) {
+                    localStore.putListGroupPrefsJson(uid, updatedPrefs.toJson())
+                }
                 _snapshot.value = buildSnapshot(uid)
             }
             count
@@ -1156,6 +1175,70 @@ class TodoRepository(
             notifyMutated()
         }
         return updatedCount
+    }
+
+    fun toggleListGroupCollapsed(groupId: String) {
+        synchronized(lock) {
+            val uid = activeUid
+            val current = loadGroupPreferencesLocked(uid)
+            val updated = current.togglingCollapsed(groupId)
+            if (updated != current) {
+                localStore.putListGroupPrefsJson(uid, updated.toJson())
+                _snapshot.value = _snapshot.value.copy(groupPreferences = updated)
+            }
+        }
+    }
+
+    fun setListGroupCollapsed(groupId: String, collapsed: Boolean) {
+        synchronized(lock) {
+            val uid = activeUid
+            val current = loadGroupPreferencesLocked(uid)
+            val updated = current.settingCollapsed(groupId, collapsed)
+            if (updated != current) {
+                localStore.putListGroupPrefsJson(uid, updated.toJson())
+                _snapshot.value = _snapshot.value.copy(groupPreferences = updated)
+            }
+        }
+    }
+
+    fun moveListGroup(groupId: String, delta: Int) {
+        synchronized(lock) {
+            val uid = activeUid
+            val current = loadGroupPreferencesLocked(uid)
+            val currentOrderedIds = ListGroupPreferences.buildBuckets(_snapshot.value.lists, current)
+                .map { it.group.id }
+            val updated = current.moving(groupId, delta, currentOrderedIds)
+            if (updated != current) {
+                localStore.putListGroupPrefsJson(uid, updated.toJson())
+                _snapshot.value = _snapshot.value.copy(groupPreferences = updated)
+            }
+        }
+    }
+
+    fun reorderListGroups(orderedIds: List<String>) {
+        synchronized(lock) {
+            val uid = activeUid
+            val current = loadGroupPreferencesLocked(uid)
+            val currentOrderedIds = ListGroupPreferences.buildBuckets(_snapshot.value.lists, current)
+                .map { it.group.id }
+            val incomingSet = orderedIds.toHashSet()
+            val merged = orderedIds + currentOrderedIds.filterNot { incomingSet.contains(it) }
+            val updated = current.reordering(merged)
+            if (updated != current) {
+                localStore.putListGroupPrefsJson(uid, updated.toJson())
+                _snapshot.value = _snapshot.value.copy(groupPreferences = updated)
+            }
+        }
+    }
+
+    private fun loadGroupPreferencesLocked(uid: String): ListGroupPreferences =
+        ListGroupPreferences.fromJson(localStore.getListGroupPrefsJson(uid))
+
+    private fun expandGroupIfCollapsedLocked(uid: String, groupId: String) {
+        val current = loadGroupPreferencesLocked(uid)
+        if (!current.collapsedGroupIds.contains(groupId)) return
+        val updated = current.settingCollapsed(groupId, collapsed = false)
+        localStore.putListGroupPrefsJson(uid, updated.toJson())
     }
 
     fun deleteList(listId: String) {
@@ -1304,24 +1387,34 @@ class TodoRepository(
                         } else {
                             valueObj.put("status", TodoStatus.NOT_STARTED.wireValue)
                         }
-                        if (valueObj.has("categories") && !valueObj.isNull("categories")) {
-                            val rawCats = valueObj.optJSONArray("categories")
-                            if (rawCats == null) {
-                                invalidCount += 1
-                                continue
+                        var invalidTagField = false
+                        var importedTags: JSONArray? = null
+                        for (fieldName in listOf("tags", "categories")) {
+                            if (!valueObj.has(fieldName) || valueObj.isNull(fieldName)) continue
+                            val rawArr = valueObj.optJSONArray(fieldName)
+                            if (rawArr == null) {
+                                invalidTagField = true
+                                break
                             }
-                            var invalidCat = false
-                            for (idx in 0 until rawCats.length()) {
-                                val el = rawCats.opt(idx)
-                                if (el !is String || el.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(el)) {
-                                    invalidCat = true
+                            for (idx in 0 until rawArr.length()) {
+                                val el = rawArr.opt(idx)
+                                if (el !is String || el.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(el)) {
+                                    invalidTagField = true
                                     break
                                 }
                             }
-                            if (invalidCat) {
-                                invalidCount += 1
-                                continue
+                            if (invalidTagField) break
+                            if (fieldName == "tags" || importedTags == null) {
+                                importedTags = rawArr
                             }
+                        }
+                        if (invalidTagField) {
+                            invalidCount += 1
+                            continue
+                        }
+                        valueObj.remove("categories")
+                        if (importedTags != null) {
+                            valueObj.put("tags", importedTags)
                         }
                         val valueJson = valueObj.toString()
                         if (!TodoJson.fitsMutationPayloadLimit(valueJson)) {
@@ -1463,11 +1556,13 @@ class TodoRepository(
             }
         }
         val meta = localStore.getMeta(uid)
+        val groupPreferences = loadGroupPreferencesLocked(uid)
 
         return TodoUiSnapshot(
             activeUid = uid,
             lists = lists,
             tasks = tasks,
+            groupPreferences = groupPreferences,
             pendingMutationCount = mutations.size,
             deferredTaskErrors = deferredTaskErrors,
             lastSyncedAt = meta.lastSyncedAt,
@@ -1521,14 +1616,14 @@ class TodoRepository(
             listId: String? = null,
             important: Boolean = false,
             dueDateKey: String? = null,
-            categories: List<String> = emptyList(),
+            tags: List<String> = emptyList(),
         ): Boolean {
             val payload = TodoJson.buildNewTaskJson(
                 title = title.trim(),
                 listId = listId,
                 importance = if (important) TodoImportance.HIGH else TodoImportance.NORMAL,
                 dueDateKey = dueDateKey,
-                categories = categories,
+                tags = tags,
                 noteText = noteText,
             )
             return !TodoJson.fitsMutationPayloadLimit(payload)

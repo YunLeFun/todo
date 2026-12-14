@@ -11,7 +11,7 @@ const { activeToast, dismissToast, runToastAction } = useToast()
       :key="activeToast.id"
       role="status"
       aria-live="polite"
-      class="px-3.5 py-2 rounded-ylf-pill flex gap-2.5 max-w-[calc(100vw-2rem)] shadow-panel items-center bottom-20 left-1/2 fixed ylf-glass z-ylf-toast -translate-x-1/2 md:bottom-6"
+      class="px-3.5 py-2 rounded-ylf-pill flex gap-2.5 max-w-[calc(100vw-2rem)] shadow-panel items-center bottom-20 left-1/2 fixed z-ylf-toast ylf-glass -translate-x-1/2 md:bottom-6"
     >
       <span
         class="shrink-0 size-4.5"

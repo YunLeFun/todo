@@ -1,11 +1,29 @@
 <script setup lang="ts">
 import type { PlannedHorizonBucket } from './date-utils'
 import type { PlannedTaskGroup, TodoSortMode, TodoTaskItem } from './store'
-import type { TodoStatus } from '@/features/sync'
+import type { TagGroupBucket, TodoStatus } from '@/features/sync'
 import { refDebounced, useOnline, useScroll } from '@vueuse/core'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import {
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogOverlay,
+  DialogPortal,
+  DialogRoot,
+  DialogTitle,
+} from 'reka-ui'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useAuth } from '@/features/auth'
-import { getCategoryColorStyle, isReminderActive, parseReminderDate, tagLookupKey } from '@/features/sync'
+import {
+  getTagColorStyle,
+  groupTasksByTag,
+  isReminderActive,
+  normalizeTags,
+  parseQuickAddTags,
+  parseReminderDate,
+  readTaskValueTags,
+  tagLookupKey,
+} from '@/features/sync'
 import { formatHeaderDate } from './date-utils'
 import { parseListTitle } from './list-title'
 import QuickAddBar from './QuickAddBar.vue'
@@ -47,6 +65,8 @@ const showCompleted = ref(false)
 const mobileSearchOpen = ref(false)
 const mobileQuickAddOpen = ref(false)
 const suggestionsOpen = ref(false)
+const pendingDeleteTask = shallowRef<TodoTaskItem | null>(null)
+const deletingPersonalTask = shallowRef(false)
 const rawSearch = ref(store.searchQuery)
 const debouncedSearch = refDebounced(rawSearch, 120)
 
@@ -211,11 +231,29 @@ const draggedTaskId = ref<string | null>(null)
 const dragOverTaskId = ref<string | null>(null)
 const dragDropPosition = ref<'before' | 'after' | null>(null)
 
+const isTagGrouped = computed(() => {
+  return !isCompletedView.value && !isPlannedGrouped.value && store.currentViewMode === 'byTag'
+})
+
+const displayedTagGroups = computed(() => {
+  if (!isTagGrouped.value)
+    return []
+  return groupTasksByTag(
+    displayedActiveTasks.value,
+    task => readTaskValueTags(task.value),
+    {
+      tagFilter: store.tagFilter,
+      searchQuery: store.searchQuery,
+    },
+  )
+})
+
 const canDragReorder = computed(() => {
   return !isCompletedView.value
     && !isPlannedGrouped.value
+    && !isTagGrouped.value
     && !store.searchQuery.trim()
-    && !store.selectedCategory
+    && store.tagFilter.kind === 'all'
     && store.activeTasks.length > 1
     && lingeringEntries.value.size === 0
 })
@@ -481,6 +519,29 @@ function handleQuickAddBlurEmpty() {
   mobileQuickAddOpen.value = false
 }
 
+async function confirmDeletePersonalTask() {
+  const target = pendingDeleteTask.value
+  if (!target || deletingPersonalTask.value)
+    return
+  deletingPersonalTask.value = true
+  try {
+    const deleted = await store.deleteTask(target.id)
+    pendingDeleteTask.value = null
+    if (deleted)
+      showToast({ message: `已删除「${target.value.title}」`, tone: 'default' })
+  }
+  finally {
+    deletingPersonalTask.value = false
+  }
+}
+
+function requestDeletePersonalTask(taskId: string) {
+  const task = store.tasks.find(t => t.id === taskId)
+  if (!task)
+    return
+  pendingDeleteTask.value = task
+}
+
 async function focusQuickAdd() {
   if (typeof window !== 'undefined' && window.innerWidth < 768 && !mobileQuickAddOpen.value) {
     mobileQuickAddOpen.value = true
@@ -500,30 +561,105 @@ async function focusSearch() {
   }
 }
 
-function toggleCategoryFilter(category: string) {
-  const nextKey = tagLookupKey(category)
-  const currentKey = store.selectedCategory
-    ? tagLookupKey(store.selectedCategory)
+function toggleTagFilter(tag: string) {
+  const nextKey = tagLookupKey(tag)
+  const currentKey = store.tagFilter.kind === 'tag'
+    ? tagLookupKey(store.tagFilter.tag)
     : ''
-  store.selectedCategory = currentKey === nextKey
-    ? null
-    : category
+  store.tagFilter = currentKey === nextKey
+    ? { kind: 'all' }
+    : { kind: 'tag', tag }
+}
+
+function toggleUncategorizedFilter() {
+  store.tagFilter = store.tagFilter.kind === 'uncategorized'
+    ? { kind: 'all' }
+    : { kind: 'uncategorized' }
+}
+
+function toggleViewMode() {
+  store.setViewMode(store.currentViewMode === 'byTag'
+    ? 'flat'
+    : 'byTag')
+}
+
+const activeGroupQuickAddId = ref<string | null>(null)
+const groupQuickAddTitle = ref('')
+const groupQuickAddSubmitting = ref(false)
+
+watch(
+  () => JSON.stringify(store.activeNav),
+  () => {
+    activeGroupQuickAddId.value = null
+    groupQuickAddTitle.value = ''
+  },
+)
+
+function openGroupQuickAdd(groupId: string) {
+  if (activeGroupQuickAddId.value === groupId) {
+    activeGroupQuickAddId.value = null
+    groupQuickAddTitle.value = ''
+    return
+  }
+  activeGroupQuickAddId.value = groupId
+  groupQuickAddTitle.value = ''
+}
+
+async function submitGroupQuickAdd(group: TagGroupBucket<TodoTaskItem>) {
+  if (groupQuickAddSubmitting.value)
+    return
+  const raw = groupQuickAddTitle.value.trim()
+  if (!raw)
+    return
+  const parsed = parseQuickAddTags(raw, group.tag
+    ? [group.tag]
+    : [])
+  const finalTags = normalizeTags(parsed.tags)
+  if (!parsed.title)
+    return
+  groupQuickAddSubmitting.value = true
+  try {
+    store.refreshTodayKey()
+    const nav = store.activeNav
+    const created = await store.createTask({
+      title: parsed.title,
+      important: nav.type === 'smart' && nav.key === 'important',
+      myDayDate: nav.type === 'smart' && nav.key === 'today'
+        ? store.todayKey
+        : null,
+      dueDate: nav.type === 'smart' && (nav.key === 'today' || nav.key === 'planned')
+        ? store.todayKey
+        : undefined,
+      ...(finalTags.length > 0
+        ? { tags: finalTags }
+        : {}),
+    })
+    if (created) {
+      groupQuickAddTitle.value = ''
+    }
+    else {
+      showToast({ message: '保存待办失败，请重试', tone: 'warning' })
+    }
+  }
+  finally {
+    groupQuickAddSubmitting.value = false
+  }
 }
 
 const hasActiveFilterOrSearch = computed(() => {
-  return Boolean(store.searchQuery.trim() || store.selectedCategory)
+  return Boolean(store.searchQuery.trim() || store.tagFilter.kind !== 'all')
 })
 
 const hasActiveTagOutsideList = computed(() => {
-  if (!store.selectedCategory)
+  if (store.tagFilter.kind !== 'tag')
     return false
-  const currentKey = tagLookupKey(store.selectedCategory)
-  return !store.currentViewCategories.some(item => tagLookupKey(item.label) === currentKey)
+  const currentKey = tagLookupKey(store.tagFilter.tag)
+  return !store.currentViewTags.some(item => tagLookupKey(item.label) === currentKey)
 })
 
 function clearAllFilters() {
   clearSearch()
-  store.selectedCategory = null
+  store.tagFilter = { kind: 'all' }
 }
 
 async function toggleMobileSearch() {
@@ -637,6 +773,21 @@ defineExpose({
           >
             <span class="i-lucide-sparkles size-3.5" />
             <span class="hidden sm:inline">今日建议</span>
+          </button>
+
+          <button
+            v-if="!isCompletedView && !isPlannedGrouped"
+            type="button"
+            data-testid="toggle-view-mode-button"
+            :title="store.currentViewMode === 'byTag' ? '切换为平铺视图' : '切换为按标签分组'"
+            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto"
+            :class="store.currentViewMode === 'byTag'
+              ? 'bg-brand-soft text-brand font-medium'
+              : 'text-fg-muted [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5'"
+            @click="toggleViewMode"
+          >
+            <span :class="store.currentViewMode === 'byTag' ? 'i-lucide-layers size-3.5' : 'i-lucide-list size-3.5'" />
+            <span class="hidden sm:inline">{{ store.currentViewMode === 'byTag' ? '按标签分组' : '平铺' }}</span>
           </button>
 
           <button
@@ -796,7 +947,7 @@ defineExpose({
         </div>
 
         <div
-          v-if="store.currentViewCategories.length > 0 || store.selectedCategory"
+          v-if="store.currentViewTags.length > 0 || store.tagFilter.kind !== 'all'"
           role="region"
           aria-label="标签筛选"
           class="pb-0.5 flex flex-wrap gap-1.5 items-center"
@@ -804,35 +955,48 @@ defineExpose({
           <button
             type="button"
             class="text-xs px-2.5 py-1 border rounded-ylf-pill cursor-pointer transition"
-            :class="!store.selectedCategory
+            :class="store.tagFilter.kind === 'all'
               ? 'border-brand/40 bg-brand-soft text-brand font-medium'
               : 'border-border/70 bg-surface text-fg-muted hover:text-fg hover:bg-fg/4'"
-            @click="store.selectedCategory = null"
+            @click="store.tagFilter = { kind: 'all' }"
           >
             全部
           </button>
           <button
-            v-if="hasActiveTagOutsideList && store.selectedCategory"
+            v-if="store.uncategorizedCount > 0 || store.tagFilter.kind === 'uncategorized'"
+            type="button"
+            data-testid="uncategorized-filter-chip"
+            class="text-xs px-2.5 py-1 border rounded-ylf-pill inline-flex gap-1.5 cursor-pointer transition items-center"
+            :class="store.tagFilter.kind === 'uncategorized'
+              ? 'border-brand/40 bg-brand-soft text-brand font-medium'
+              : 'border-border/70 bg-surface text-fg-muted hover:text-fg hover:bg-fg/4'"
+            @click="toggleUncategorizedFilter"
+          >
+            <span>未分类</span>
+            <span class="text-[11px] opacity-70 shrink-0 tabular-nums">{{ store.uncategorizedCount }}</span>
+          </button>
+          <button
+            v-if="hasActiveTagOutsideList && store.tagFilter.kind === 'tag'"
             type="button"
             class="text-xs px-2.5 py-1 border rounded-ylf-pill inline-flex gap-1.5 max-w-180px cursor-pointer transition items-center"
-            :class="getCategoryColorStyle(store.selectedCategory).activePill"
-            @click="store.selectedCategory = null"
+            :class="getTagColorStyle(store.tagFilter.tag).activePill"
+            @click="store.tagFilter = { kind: 'all' }"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(store.selectedCategory).dot" aria-hidden="true" />
-            <span class="truncate">{{ store.selectedCategory }}</span>
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(store.tagFilter.tag).dot" aria-hidden="true" />
+            <span class="truncate">{{ store.tagFilter.tag }}</span>
             <span class="i-lucide-x shrink-0 size-3" />
           </button>
           <button
-            v-for="item in store.currentViewCategories"
+            v-for="item in store.currentViewTags"
             :key="item.label"
             type="button"
             class="text-xs px-2.5 py-1 border rounded-ylf-pill inline-flex gap-1.5 max-w-180px cursor-pointer transition items-center"
-            :class="store.selectedCategory && tagLookupKey(store.selectedCategory) === tagLookupKey(item.label)
-              ? getCategoryColorStyle(item.label).activePill
+            :class="store.tagFilter.kind === 'tag' && tagLookupKey(store.tagFilter.tag) === tagLookupKey(item.label)
+              ? getTagColorStyle(item.label).activePill
               : 'border-border/70 bg-surface text-fg-muted hover:text-fg hover:bg-fg/4'"
-            @click="toggleCategoryFilter(item.label)"
+            @click="toggleTagFilter(item.label)"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(item.label).dot" aria-hidden="true" />
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(item.label).dot" aria-hidden="true" />
             <span class="truncate">{{ item.label }}</span>
             <span class="text-[11px] opacity-70 shrink-0 tabular-nums">{{ item.count }}</span>
           </button>
@@ -887,7 +1051,7 @@ defineExpose({
               class="text-xs text-brand font-medium mt-3 px-3 py-1.5 rounded-ylf-sm bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
               @click="clearAllFilters"
             >
-              {{ store.selectedCategory && !store.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
+              {{ store.tagFilter.kind !== 'all' && !store.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
             </button>
           </div>
 
@@ -928,7 +1092,8 @@ defineExpose({
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
-              @select-category="toggleCategoryFilter"
+              @select-tag="toggleTagFilter"
+              @request-delete="requestDeletePersonalTask"
               @drag-start="handleTaskDragStart"
               @drag-over="handleTaskDragOver"
               @drop-task="handleTaskDrop"
@@ -966,7 +1131,93 @@ defineExpose({
                   @select="id => store.selectedTaskId = id"
                   @toggle-complete="toggleCompleteWithUndo"
                   @toggle-important="store.toggleTaskImportant"
-                  @select-category="toggleCategoryFilter"
+                  @select-tag="toggleTagFilter"
+                  @request-delete="requestDeletePersonalTask"
+                />
+              </div>
+            </section>
+          </div>
+
+          <div
+            v-else-if="isTagGrouped && displayedTagGroups.length"
+            class="space-y-5"
+          >
+            <section v-for="group in displayedTagGroups" :key="group.id" class="space-y-1.5">
+              <div class="px-3 pb-1.5 border-b border-border/50 flex gap-2 items-center justify-between">
+                <div class="flex gap-2 min-w-0 items-center">
+                  <span
+                    v-if="group.tag"
+                    class="rounded-full shrink-0 h-2 w-2"
+                    :class="getTagColorStyle(group.tag).dot"
+                    aria-hidden="true"
+                  />
+                  <span v-else class="i-lucide-tag text-fg-subtle shrink-0 size-3.5" aria-hidden="true" />
+                  <h2 class="text-xs text-fg font-semibold truncate">
+                    {{ group.label }}
+                  </h2>
+                  <span class="text-[11px] text-fg-subtle shrink-0 tabular-nums">{{ group.items.length }}</span>
+                </div>
+                <button
+                  type="button"
+                  class="text-[11px] text-fg-muted px-2 py-0.5 rounded-ylf-xs inline-flex shrink-0 gap-1 cursor-pointer transition items-center hover:text-brand hover:bg-brand-soft"
+                  @click="openGroupQuickAdd(group.id)"
+                >
+                  <span class="i-lucide-plus size-3" />
+                  <span>在此分组新建</span>
+                </button>
+              </div>
+
+              <form
+                v-if="activeGroupQuickAddId === group.id"
+                class="mx-1 px-2.5 py-1.5 border border-brand/35 rounded-ylf-sm bg-surface flex gap-2 items-center"
+                @submit.prevent="submitGroupQuickAdd(group)"
+              >
+                <span class="i-lucide-plus text-brand shrink-0 size-3.5" />
+                <input
+                  v-model="groupQuickAddTitle"
+                  type="text"
+                  maxlength="512"
+                  :disabled="groupQuickAddSubmitting"
+                  :placeholder="group.tag ? `添加到 #${group.tag}…` : '添加未分类待办…'"
+                  class="text-xs text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle"
+                >
+                <button
+                  v-if="groupQuickAddTitle.trim()"
+                  type="submit"
+                  :disabled="groupQuickAddSubmitting"
+                  class="text-[11px] text-fg-onAccent font-medium px-2.5 rounded-ylf-xs bg-brand shrink-0 h-6 cursor-pointer hover:bg-brand-hover"
+                >
+                  添加
+                </button>
+                <button
+                  type="button"
+                  aria-label="取消新建"
+                  class="text-fg-muted rounded-ylf-xs grid h-6 w-6 cursor-pointer place-items-center hover:text-fg hover:bg-fg/6"
+                  @click="activeGroupQuickAddId = null; groupQuickAddTitle = ''"
+                >
+                  <span class="i-lucide-x size-3" />
+                </button>
+              </form>
+
+              <div v-if="group.items.length" class="todo-task-list">
+                <TaskItem
+                  v-for="task in group.items"
+                  :key="task.id"
+                  :task="task"
+                  :selected="store.selectedTaskId === task.id"
+                  :keyboard-focused="keyboardTaskId === task.id"
+                  :lingering-completed="lingeringEntries.has(task.id)"
+                  :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
+                  :today-key="store.todayKey"
+                  :now-ms="store.nowMs"
+                  :list-name="getTaskListName(task.value.listId)"
+                  :show-list-badge="showListBadges"
+                  :show-my-day-badge="showMyDayBadges"
+                  @select="id => store.selectedTaskId = id"
+                  @toggle-complete="toggleCompleteWithUndo"
+                  @toggle-important="store.toggleTaskImportant"
+                  @select-tag="toggleTagFilter"
+                  @request-delete="requestDeletePersonalTask"
                 />
               </div>
             </section>
@@ -1012,7 +1263,8 @@ defineExpose({
               @select="id => store.selectedTaskId = id"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
-              @select-category="toggleCategoryFilter"
+              @select-tag="toggleTagFilter"
+              @request-delete="requestDeletePersonalTask"
               @drag-start="handleTaskDragStart"
               @drag-over="handleTaskDragOver"
               @drop-task="handleTaskDrop"
@@ -1041,7 +1293,7 @@ defineExpose({
                 class="text-xs text-brand font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand-soft cursor-pointer transition hover:text-fg-onAccent hover:bg-brand"
                 @click="clearAllFilters"
               >
-                {{ store.selectedCategory && !store.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
+                {{ store.tagFilter.kind !== 'all' && !store.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
               </button>
               <button
                 v-else
@@ -1103,7 +1355,8 @@ defineExpose({
                 @select="id => store.selectedTaskId = id"
                 @toggle-complete="toggleCompleteWithUndo"
                 @toggle-important="store.toggleTaskImportant"
-                @select-category="toggleCategoryFilter"
+                @select-tag="toggleTagFilter"
+                @request-delete="requestDeletePersonalTask"
               />
             </div>
           </div>
@@ -1115,5 +1368,43 @@ defineExpose({
       v-if="suggestionsOpen"
       v-model:open="suggestionsOpen"
     />
+
+    <DialogRoot
+      :open="Boolean(pendingDeleteTask)"
+      @update:open="val => { if (!val && !deletingPersonalTask) pendingDeleteTask = null }"
+    >
+      <DialogPortal>
+        <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
+        <DialogContent
+          class="p-5 border border-border rounded-ylf-lg bg-surface max-w-400px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        >
+          <DialogTitle class="text-base text-fg font-semibold">
+            删除这条待办？
+          </DialogTitle>
+          <DialogDescription class="text-xs text-fg-muted leading-relaxed mt-1.5">
+            「{{ pendingDeleteTask?.value.title }}」将被标记为已删除并同步到其他设备。
+          </DialogDescription>
+          <div class="mt-4 flex gap-2 justify-end">
+            <DialogClose as-child>
+              <button
+                type="button"
+                :disabled="deletingPersonalTask"
+                class="text-xs text-fg-muted px-3.5 py-1.5 border border-border rounded-ylf-sm cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-50"
+              >
+                取消
+              </button>
+            </DialogClose>
+            <button
+              type="button"
+              :disabled="deletingPersonalTask"
+              class="text-xs text-white font-medium px-3.5 py-1.5 rounded-ylf-sm bg-danger cursor-pointer transition disabled:opacity-50 hover:opacity-90"
+              @click="confirmDeletePersonalTask"
+            >
+              {{ deletingPersonalTask ? '删除中…' : '删除' }}
+            </button>
+          </div>
+        </DialogContent>
+      </DialogPortal>
+    </DialogRoot>
   </section>
 </template>

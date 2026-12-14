@@ -57,7 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.shared.SharedChecklistItem
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedLinkedResource
@@ -84,9 +84,9 @@ private data class SharedTaskDraftValues(
     val noteText: String,
     val checklistItems: List<SharedChecklistItem>,
     val linkedResources: List<SharedLinkedResource>,
-    val categories: List<String>,
-    val newCategoryText: String,
-    val categoriesDirty: Boolean,
+    val tags: List<String>,
+    val newTagText: String,
+    val tagsDirty: Boolean,
 )
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -97,7 +97,7 @@ fun SharedTaskDetailSheet(
     snapshot: SharedListSnapshot,
     sharedState: SharedListsUiState,
     repository: SharedListsRepository,
-    availableCategories: List<String> = emptyList(),
+    availableTags: List<String> = emptyList(),
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -117,15 +117,15 @@ fun SharedTaskDetailSheet(
     var noteText by remember(task.id) { mutableStateOf(initialVal?.body?.content.orEmpty()) }
     var checklistItems by remember(task.id) { mutableStateOf(initialVal?.checklistItems.orEmpty()) }
     var linkedResources by remember(task.id) { mutableStateOf(initialVal?.linkedResources.orEmpty()) }
-    var categories by remember(task.id) {
-        mutableStateOf(TodoCategoryHelper.readTaskCategories(initialVal?.categories.orEmpty()))
+    var tags by remember(task.id) {
+        mutableStateOf(TodoTagHelper.readTaskTags(initialVal?.tags.orEmpty()))
     }
-    var categoriesDirty by remember(task.id) { mutableStateOf(false) }
+    var tagsDirty by remember(task.id) { mutableStateOf(false) }
 
     var draftBaseVersion by remember(task.id) { mutableIntStateOf(task.version) }
     var isDirty by remember(task.id) { mutableStateOf(false) }
 
-    var newCategoryText by remember(task.id) { mutableStateOf("") }
+    var newTagText by remember(task.id) { mutableStateOf("") }
     var newChecklistTitle by remember { mutableStateOf("") }
     var newLinkUrl by remember { mutableStateOf("") }
     var newLinkLabel by remember { mutableStateOf("") }
@@ -143,9 +143,9 @@ fun SharedTaskDetailSheet(
         noteText = noteText,
         checklistItems = checklistItems,
         linkedResources = linkedResources,
-        categories = categories,
-        newCategoryText = newCategoryText,
-        categoriesDirty = categoriesDirty,
+        tags = tags,
+        newTagText = newTagText,
+        tagsDirty = tagsDirty,
     )
 
     fun syncFromServerTask(server: SharedTaskRecord) {
@@ -162,9 +162,9 @@ fun SharedTaskDetailSheet(
         noteText = v?.body?.content.orEmpty()
         checklistItems = v?.checklistItems.orEmpty()
         linkedResources = v?.linkedResources.orEmpty()
-        categories = TodoCategoryHelper.readTaskCategories(v?.categories.orEmpty())
-        categoriesDirty = false
-        newCategoryText = ""
+        tags = TodoTagHelper.readTaskTags(v?.tags.orEmpty())
+        tagsDirty = false
+        newTagText = ""
         draftBaseVersion = server.version
         isDirty = false
     }
@@ -177,7 +177,7 @@ fun SharedTaskDetailSheet(
 
     val activeMembers = remember(snapshot.members) { snapshot.members.filter { it.active } }
     val conflict = sharedState.conflictState?.takeIf { it.listId == listId && it.taskId == task.id }
-    val canDelete = snapshot.list.role == SharedListRole.OWNER || task.createdByUid == sharedState.activeUid
+    val canDelete = snapshot.list.canDeleteTask(task, sharedState.activeUid)
 
     fun submitSave() {
         val trimmedTitle = title.trim()
@@ -196,24 +196,24 @@ fun SharedTaskDetailSheet(
         }
 
         val submittedSnapshot = currentDraft()
-        val pendingCategoryRaw = newCategoryText.trim()
-        val effectiveCategories: List<String>
-        val effectiveCategoriesDirty: Boolean
-        if (pendingCategoryRaw.isNotEmpty()) {
-            if (pendingCategoryRaw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(pendingCategoryRaw)) {
+        val pendingTagRaw = newTagText.trim()
+        val effectiveTags: List<String>
+        val effectiveTagsDirty: Boolean
+        if (pendingTagRaw.isNotEmpty()) {
+            if (pendingTagRaw.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(pendingTagRaw)) {
                 errorMessage = "标签包含无效字符"
                 return
             }
-            val merged = TodoCategoryHelper.mergeNewCategory(categories, pendingCategoryRaw)
+            val merged = TodoTagHelper.mergeNewTag(tags, pendingTagRaw)
             if (merged.error != null) {
                 errorMessage = merged.error
                 return
             }
-            effectiveCategories = merged.next
-            effectiveCategoriesDirty = categoriesDirty || effectiveCategories != categories
+            effectiveTags = merged.next
+            effectiveTagsDirty = tagsDirty || effectiveTags != tags
         } else {
-            effectiveCategories = categories
-            effectiveCategoriesDirty = categoriesDirty
+            effectiveTags = tags
+            effectiveTagsDirty = tagsDirty
         }
         val cleanedNote = noteText.trim()
         val cleanedChecklist = checklistItems.mapNotNull { item ->
@@ -256,9 +256,9 @@ fun SharedTaskDetailSheet(
             checklistItems = cleanedChecklist.takeIf { it.isNotEmpty() },
             linkedResources = cleanedLinks.takeIf { it.isNotEmpty() },
             assigneeUid = assigneeUid.takeIf { it.isNotBlank() },
-            categories = when {
-                effectiveCategories.isNotEmpty() -> effectiveCategories
-                effectiveCategoriesDirty -> emptyList()
+            tags = when {
+                effectiveTags.isNotEmpty() -> effectiveTags
+                effectiveTagsDirty -> emptyList()
                 else -> null
             },
         )
@@ -422,22 +422,22 @@ fun SharedTaskDetailSheet(
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "标签 (${categories.size}/${TodoCategoryHelper.MAX_COUNT})",
+                    text = "标签 (${tags.size}/${TodoTagHelper.MAX_COUNT})",
                     style = MaterialTheme.typography.titleSmall,
                 )
-                if (categories.isNotEmpty()) {
+                if (tags.isNotEmpty()) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        categories.forEach { tag ->
-                            val key = TodoCategoryHelper.tagKey(tag)
-                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                        tags.forEach { tag ->
+                            val key = TodoTagHelper.tagKey(tag)
+                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
                             FilterChip(
                                 selected = true,
                                 onClick = {
-                                    categories = categories.filter { TodoCategoryHelper.tagKey(it) != key }
-                                    categoriesDirty = true
+                                    tags = tags.filter { TodoTagHelper.tagKey(it) != key }
+                                    tagsDirty = true
                                     isDirty = true
                                 },
                                 leadingIcon = {
@@ -453,21 +453,21 @@ fun SharedTaskDetailSheet(
                         }
                     }
                 }
-                val addSharedCategory: (String, Boolean) -> Unit = { raw, fromSuggestion ->
-                    if (raw.contains('\u0000') || TodoCategoryHelper.hasUnpairedSurrogate(raw)) {
+                val addSharedTag: (String, Boolean) -> Unit = { raw, fromSuggestion ->
+                    if (raw.contains('\u0000') || TodoTagHelper.hasUnpairedSurrogate(raw)) {
                         errorMessage = "标签包含无效字符"
                     } else {
-                        val merged = TodoCategoryHelper.mergeNewCategory(categories, raw)
+                        val merged = TodoTagHelper.mergeNewTag(tags, raw)
                         if (merged.error != null) {
                             errorMessage = merged.error
                         } else {
-                            if (merged.next != categories) {
-                                categories = merged.next
-                                categoriesDirty = true
+                            if (merged.next != tags) {
+                                tags = merged.next
+                                tagsDirty = true
                                 isDirty = true
                             }
                             if (!fromSuggestion) {
-                                newCategoryText = ""
+                                newTagText = ""
                             }
                             errorMessage = null
                         }
@@ -479,13 +479,13 @@ fun SharedTaskDetailSheet(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     OutlinedTextField(
-                        value = newCategoryText,
-                        onValueChange = { newCategoryText = it },
-                        enabled = categories.size < TodoCategoryHelper.MAX_COUNT,
+                        value = newTagText,
+                        onValueChange = { newTagText = it },
+                        enabled = tags.size < TodoTagHelper.MAX_COUNT,
                         label = {
                             Text(
-                                if (categories.size >= TodoCategoryHelper.MAX_COUNT) {
-                                    "已达 ${TodoCategoryHelper.MAX_COUNT} 个标签上限"
+                                if (tags.size >= TodoTagHelper.MAX_COUNT) {
+                                    "已达 ${TodoTagHelper.MAX_COUNT} 个标签上限"
                                 } else {
                                     "添加标签（如 工作 / 红色类别）"
                                 },
@@ -495,41 +495,41 @@ fun SharedTaskDetailSheet(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                         keyboardActions = KeyboardActions(
                             onDone = {
-                                if (newCategoryText.isNotBlank()) addSharedCategory(newCategoryText, false)
+                                if (newTagText.isNotBlank()) addSharedTag(newTagText, false)
                             },
                         ),
                         modifier = Modifier.weight(1f),
                     )
-                    if (newCategoryText.isNotBlank() && categories.size < TodoCategoryHelper.MAX_COUNT) {
-                        TextButton(onClick = { addSharedCategory(newCategoryText, false) }) {
+                    if (newTagText.isNotBlank() && tags.size < TodoTagHelper.MAX_COUNT) {
+                        TextButton(onClick = { addSharedTag(newTagText, false) }) {
                             Text("添加")
                         }
                     }
                 }
-                val existingCategoryKeys = categories.map { TodoCategoryHelper.tagKey(it) }.toSet()
-                val categorySuggestions = remember(availableCategories, categories) {
-                    val seen = HashSet<String>(existingCategoryKeys)
+                val existingTagKeys = tags.map { TodoTagHelper.tagKey(it) }.toSet()
+                val tagSuggestions = remember(availableTags, tags) {
+                    val seen = HashSet<String>(existingTagKeys)
                     val combined = ArrayList<String>()
-                    for (tag in availableCategories + TodoCategoryHelper.PRESETS) {
-                        val cleaned = TodoCategoryHelper.normalizeSingle(tag, TodoCategoryHelper.MAX_LENGTH)
+                    for (tag in availableTags + TodoTagHelper.PRESETS) {
+                        val cleaned = TodoTagHelper.normalizeSingle(tag, TodoTagHelper.MAX_LENGTH)
                         if (cleaned.isEmpty()) continue
-                        val key = TodoCategoryHelper.canonicalKey(cleaned)
+                        val key = TodoTagHelper.canonicalKey(cleaned)
                         if (!seen.add(key)) continue
                         combined.add(cleaned)
                         if (combined.size >= 10) break
                     }
                     combined
                 }
-                if (categorySuggestions.isNotEmpty() && categories.size < TodoCategoryHelper.MAX_COUNT) {
+                if (tagSuggestions.isNotEmpty() && tags.size < TodoTagHelper.MAX_COUNT) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        categorySuggestions.forEach { tag ->
-                            val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                        tagSuggestions.forEach { tag ->
+                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
                             FilterChip(
                                 selected = false,
-                                onClick = { addSharedCategory(tag, true) },
+                                onClick = { addSharedTag(tag, true) },
                                 leadingIcon = {
                                     Box(
                                         modifier = Modifier

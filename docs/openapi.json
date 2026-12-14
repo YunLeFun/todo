@@ -2305,7 +2305,7 @@
         "tags": [
           "SharedLists"
         ],
-        "summary": "同步当前账号在共享清单中的展示昵称",
+        "summary": "同步当前账号在共享清单中的展示昵称与可选头像 URL",
         "operationId": "upsertSharedProfile",
         "security": [
           {
@@ -2331,6 +2331,13 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 80
+                  },
+                  "avatarUrl": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
                   }
                 }
               }
@@ -2339,7 +2346,7 @@
         },
         "responses": {
           "200": {
-            "description": "已保存展示昵称",
+            "description": "已保存展示昵称与头像 URL",
             "headers": {
               "Yunle-Todo-Subject": {
                 "$ref": "#/components/headers/YunleTodoSubject"
@@ -2350,11 +2357,18 @@
                 "schema": {
                   "type": "object",
                   "required": [
-                    "displayName"
+                    "displayName",
+                    "avatarUrl"
                   ],
                   "properties": {
                     "displayName": {
                       "type": "string"
+                    },
+                    "avatarUrl": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
                     }
                   }
                 }
@@ -2508,6 +2522,13 @@
                   "displayName": {
                     "type": "string",
                     "maxLength": 80
+                  },
+                  "avatarUrl": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
                   }
                 }
               }
@@ -2593,8 +2614,8 @@
         "tags": [
           "SharedLists"
         ],
-        "summary": "重命名共享清单（仅清单主人）",
-        "operationId": "renameSharedList",
+        "summary": "更新共享清单设置（名称/协作者删除权仅主人可改，groupTags 所有协作者可改）",
+        "operationId": "updateSharedList",
         "security": [
           {
             "bearerAuth": []
@@ -2622,14 +2643,27 @@
             "application/json": {
               "schema": {
                 "type": "object",
-                "required": [
-                  "title"
-                ],
+                "minProperties": 1,
+                "additionalProperties": false,
                 "properties": {
                   "title": {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 200
+                  },
+                  "allowCollaboratorDelete": {
+                    "type": "boolean",
+                    "description": "是否允许协作者删除清单内任意待办（含他人创建与已完成项）"
+                  },
+                  "groupTags": {
+                    "type": "array",
+                    "maxItems": 50,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 32
+                    },
+                    "description": "按顺序置顶展示的分组标签列表（所有活跃成员均可维护）"
                   }
                 }
               }
@@ -2638,7 +2672,7 @@
         },
         "responses": {
           "200": {
-            "description": "重命名成功",
+            "description": "更新成功",
             "headers": {
               "Yunle-Todo-Subject": {
                 "$ref": "#/components/headers/YunleTodoSubject"
@@ -2723,6 +2757,128 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "缺少或无效的 Bearer 访问令牌（或未授权客户端）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Scope 不足或账号未准入/已停用",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "上游 JWKS / 账号状态 / 数据库暂不可用（可退避重试）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shared-lists/{listId}/tags/rename": {
+      "post": {
+        "tags": [
+          "SharedLists"
+        ],
+        "summary": "原子重命名或合并共享清单标签（更新 groupTags 与所有相关待办）",
+        "operationId": "renameSharedListTag",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "oauth2": [
+              "todos:write"
+            ]
+          }
+        ],
+        "parameters": [
+          {
+            "name": "listId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "fromTag",
+                  "toTag"
+                ],
+                "properties": {
+                  "fromTag": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "toTag": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "标签重命名/合并成功",
+            "headers": {
+              "Yunle-Todo-Subject": {
+                "$ref": "#/components/headers/YunleTodoSubject"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "list",
+                    "updatedTaskCount",
+                    "listRevision"
+                  ],
+                  "properties": {
+                    "list": {
+                      "$ref": "#/components/schemas/SharedListSummary"
+                    },
+                    "updatedTaskCount": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "listRevision": {
+                      "type": "string",
+                      "pattern": "^[1-9]\\d{0,18}$"
+                    }
+                  }
                 }
               }
             }
@@ -3592,6 +3748,13 @@
                   "displayName": {
                     "type": "string",
                     "maxLength": 80
+                  },
+                  "avatarUrl": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "maxLength": 512
                   }
                 }
               }
@@ -3859,7 +4022,7 @@
             "type": "number",
             "description": "自定义排序权重（数值越小越靠前，用于跨端自定义排序同步）"
           },
-          "categories": {
+          "tags": {
             "oneOf": [
               {
                 "type": "array",
@@ -3871,7 +4034,7 @@
                 "type": "null"
               }
             ],
-            "description": "任务标签数组（兼容微软 To Do categories；写入/导入时按原值无损同步，空数组或 null 表示清空）"
+            "description": "任务标签数组（写入/导入时按原值无损同步，空数组或 null 表示清空；微软搬家时由源端 categories 映射而来）"
           },
           "attachments": {
             "type": "array",
@@ -3918,7 +4081,7 @@
             ],
             "description": "批量导入时所属清单必须为有效 UUID 或 null（省略表示默认收件箱）"
           },
-          "categories": {
+          "tags": {
             "oneOf": [
               {
                 "type": "array",
@@ -3930,7 +4093,7 @@
                 "type": "null"
               }
             ],
-            "description": "任务标签数组（兼容微软 To Do categories；空数组或 null 表示省略/清空）"
+            "description": "任务标签数组（空数组或 null 表示省略/清空）"
           }
         }
       },
@@ -5186,6 +5349,7 @@
         "required": [
           "uid",
           "displayName",
+          "avatarUrl",
           "role"
         ],
         "properties": {
@@ -5194,6 +5358,12 @@
           },
           "displayName": {
             "type": "string"
+          },
+          "avatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "role": {
             "type": "string",
@@ -5209,6 +5379,7 @@
         "required": [
           "uid",
           "displayName",
+          "avatarUrl",
           "role",
           "active",
           "joinedAt"
@@ -5219,6 +5390,12 @@
           },
           "displayName": {
             "type": "string"
+          },
+          "avatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "role": {
             "type": [
@@ -5252,6 +5429,8 @@
           "role",
           "membershipInstanceId",
           "listRevision",
+          "allowCollaboratorDelete",
+          "groupTags",
           "activeTaskCount",
           "completedTaskCount",
           "memberCount",
@@ -5283,6 +5462,19 @@
           "listRevision": {
             "type": "string",
             "pattern": "^[1-9]\\d{0,18}$"
+          },
+          "allowCollaboratorDelete": {
+            "type": "boolean",
+            "description": "是否允许协作者删除清单内任意待办（默认 false）"
+          },
+          "groupTags": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 32
+            },
+            "description": "按顺序置顶展示的分组标签（最多 50 个）"
           },
           "activeTaskCount": {
             "type": "integer",
@@ -5436,7 +5628,7 @@
               }
             }
           },
-          "categories": {
+          "tags": {
             "type": "array",
             "maxItems": 10,
             "description": "共享任务标签数组（最多 10 个，单个不超过 32 字符；更新时省略表示保留服务端现有标签，显式传入 [] 表示清空并在持久化后省略该字段）",
@@ -5541,6 +5733,8 @@
               "role",
               "membershipInstanceId",
               "listRevision",
+              "allowCollaboratorDelete",
+              "groupTags",
               "updatedAt"
             ],
             "properties": {
@@ -5568,6 +5762,19 @@
               "listRevision": {
                 "type": "string",
                 "pattern": "^[1-9]\\d{0,18}$"
+              },
+              "allowCollaboratorDelete": {
+                "type": "boolean",
+                "description": "是否允许协作者删除清单内任意待办（默认 false）"
+              },
+              "groupTags": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32
+                },
+                "description": "按顺序置顶展示的分组标签（最多 50 个）"
               },
               "updatedAt": {
                 "type": "string",
@@ -5715,6 +5922,7 @@
           "listId",
           "listTitle",
           "ownerDisplayName",
+          "ownerAvatarUrl",
           "memberCount",
           "maxMembers",
           "alreadyMember",
@@ -5730,6 +5938,12 @@
           },
           "ownerDisplayName": {
             "type": "string"
+          },
+          "ownerAvatarUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "memberCount": {
             "type": "integer",

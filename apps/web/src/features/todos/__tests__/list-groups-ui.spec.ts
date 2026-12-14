@@ -3,6 +3,7 @@ import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, defineComponent, nextTick, ref } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
+import AppSidebar from '../AppSidebar.vue'
 import { createMemoryGroupStorage } from '../group-storage'
 import ListDialog from '../ListDialog.vue'
 import QuickAddBar from '../QuickAddBar.vue'
@@ -553,7 +554,7 @@ describe('list group UI components', () => {
     }
   })
 
-  it('supports personal category pills, progressive filter recovery, QuickAddBar tag attachment, and IME-guarded TaskDetailDrawer editing', async () => {
+  it('supports personal tag pills, progressive filter recovery, QuickAddBar tag attachment, and IME-guarded TaskDetailDrawer editing', async () => {
     const storage = createMemoryStorage()
     const apiClient = createTodoApiClient({
       apiOrigin: 'https://todo-api.yunle.fun',
@@ -577,7 +578,7 @@ describe('list group UI components', () => {
     await activeStore.switchPartition(null)
     await activeStore.createTask({
       title: '带标签待办',
-      categories: ['工作'],
+      tags: ['工作'],
     })
     await activeStore.createTask({ title: '普通待办' })
     const taggedTask = activeStore.tasks.find(t => t.value.title === '带标签待办')!
@@ -615,10 +616,10 @@ describe('list group UI components', () => {
       ].find(b => b.textContent?.trim() === '工作')!
       tagBtn.click()
       await nextTick()
-      expect(activeStore.selectedCategory).toBe('工作')
+      expect(activeStore.selectedTag).toBe('工作')
       expect(activeStore.activeTasks).toHaveLength(1)
 
-      // QuickAddBar creates task with active selectedCategory
+      // QuickAddBar creates task with active selectedTag
       const quickInput = container.querySelector<HTMLInputElement>('input[placeholder*="添加待办"]')!
       quickInput.value = '筛选下新建待办'
       quickInput.dispatchEvent(new Event('input'))
@@ -626,11 +627,11 @@ describe('list group UI components', () => {
       await nextTick()
       await new Promise(resolve => setTimeout(resolve, 20))
       const created = activeStore.tasks.find(t => t.value.title === '筛选下新建待办')!
-      expect(created.value.categories).toEqual(['工作'])
+      expect(created.value.tags).toEqual(['工作'])
 
       // Removing the tag from both tasks leaves 0 matches, yet clear button recovers cleanly
-      await activeStore.updateTask(taggedTask.id, { categories: [] })
-      await activeStore.updateTask(created.id, { categories: [] })
+      await activeStore.updateTask(taggedTask.id, { tags: [] })
+      await activeStore.updateTask(created.id, { tags: [] })
       await nextTick()
       expect(container.textContent).toContain('清除标签筛选')
       const clearBtn = [
@@ -638,7 +639,7 @@ describe('list group UI components', () => {
       ].find(b => b.textContent?.includes('清除标签筛选'))!
       clearBtn.click()
       await nextTick()
-      expect(activeStore.selectedCategory).toBeNull()
+      expect(activeStore.selectedTag).toBeNull()
 
       // TaskDetailDrawer: IME composition Enter must NOT submit; normal Enter adds tag
       activeStore.selectedTaskId = taggedTask.id
@@ -653,17 +654,141 @@ describe('list group UI components', () => {
         cancelable: true,
       }))
       await nextTick()
-      expect(activeStore.tasks.find(t => t.id === taggedTask.id)?.value.categories ?? []).toEqual([])
+      expect(activeStore.tasks.find(t => t.id === taggedTask.id)?.value.tags ?? []).toEqual([])
 
       tagInput.value = '#紧急'
       tagInput.dispatchEvent(new Event('input'))
       tagInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
       await nextTick()
       await new Promise(resolve => setTimeout(resolve, 20))
-      expect(activeStore.tasks.find(t => t.id === taggedTask.id)?.value.categories).toEqual(['紧急'])
+      expect(activeStore.tasks.find(t => t.id === taggedTask.id)?.value.tags).toEqual(['紧急'])
     }
     finally {
       app2.unmount()
+      container.remove()
+    }
+  })
+
+  it('supports persisting collapsed groups, overflow move up/down, and drag-and-drop group vs list separation in AppSidebar', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+
+    const g1 = store.createGroup('第一组')!
+    const g2 = store.createGroup('第二组')!
+    await store.createList('清单甲', g1.id)
+    await store.createList('未分组清单')
+
+    const container = document.body.appendChild(document.createElement('div'))
+    const app = createApp(AppSidebar)
+    app.use(pinia)
+    app.mount(container)
+    await nextTick()
+
+    function createMockDragEvent(type: string, clientY = 0, dataMap = new Map<string, string>()): DragEvent {
+      const event = new Event(type, { bubbles: true, cancelable: true }) as DragEvent
+      Object.defineProperty(event, 'clientY', { value: clientY })
+      Object.defineProperty(event, 'dataTransfer', {
+        value: {
+          effectAllowed: 'move',
+          setData: (mime: string, val: string) => {
+            dataMap.set(mime, val)
+          },
+          getData: (mime: string) => dataMap.get(mime) ?? '',
+        },
+      })
+      return event
+    }
+
+    try {
+      // Collapse 第一组 and verify it stays collapsed after partition reload.
+      const firstGroupBtn = [
+        ...container.querySelectorAll('button'),
+      ].find(btn => btn.textContent?.includes('第一组'))!
+      expect(firstGroupBtn.getAttribute('aria-expanded')).toBe('true')
+      firstGroupBtn.click()
+      await nextTick()
+      expect(firstGroupBtn.getAttribute('aria-expanded')).toBe('false')
+
+      await store.switchPartition(null)
+      await nextTick()
+      expect(store.listGroups.find(g => g.id === g1.id)?.isExpanded).toBe(false)
+
+      // Overflow menu on 第二组 moves it up before 第一组.
+      const overflowTriggers = [
+        ...container.querySelectorAll<HTMLButtonElement>('button[aria-label="分组更多操作"]'),
+      ]
+      expect(overflowTriggers).toHaveLength(2)
+      overflowTriggers[1].click()
+      await nextTick()
+      const moveUpMenuItem = [
+        ...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]'),
+      ].find(item => item.textContent?.includes('上移分组'))
+      expect(moveUpMenuItem).toBeDefined()
+      moveUpMenuItem!.click()
+      await nextTick()
+      expect(store.listGroups.map(g => g.id)).toEqual([g2.id, g1.id])
+
+      // Dragging 第一组 header onto 第二组 drops it before 第二组.
+      const groupHeaders = [
+        ...container.querySelectorAll<HTMLElement>('div[draggable="true"]'),
+      ]
+      const g1Header = groupHeaders.find(el => el.textContent?.includes('第一组'))!
+      const g2Li = [
+        ...container.querySelectorAll<HTMLLIElement>('li'),
+      ].find(li => li.textContent?.includes('第二组'))!
+      vi.spyOn(g2Li, 'getBoundingClientRect').mockReturnValue({
+        top: 100,
+        bottom: 140,
+        height: 40,
+        left: 0,
+        right: 200,
+        width: 200,
+        x: 0,
+        y: 100,
+        toJSON: () => ({}),
+      })
+
+      const dragData = new Map<string, string>()
+      g1Header.dispatchEvent(createMockDragEvent('dragstart', 0, dragData))
+      g2Li.dispatchEvent(createMockDragEvent('dragover', 105, dragData))
+      g2Li.dispatchEvent(createMockDragEvent('drop', 105, dragData))
+      await nextTick()
+      expect(store.listGroups.map(g => g.id)).toEqual([g1.id, g2.id])
+
+      // Dragging an ungrouped list onto 第二组 still assigns it to 第二组.
+      const ungroupedLi = [
+        ...container.querySelectorAll<HTMLLIElement>('li[draggable="true"]'),
+      ].find(li => li.textContent?.includes('未分组清单'))!
+      const listDragData = new Map<string, string>()
+      ungroupedLi.dispatchEvent(createMockDragEvent('dragstart', 0, listDragData))
+      g2Li.dispatchEvent(createMockDragEvent('dragover', 120, listDragData))
+      g2Li.dispatchEvent(createMockDragEvent('drop', 120, listDragData))
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      expect(store.lists.find(l => l.title === '未分组清单')?.group?.id).toBe(g2.id)
+    }
+    finally {
+      vi.restoreAllMocks()
+      app.unmount()
       container.remove()
     }
   })

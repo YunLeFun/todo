@@ -18,6 +18,9 @@ struct ListsOverviewView: View {
     let onDeleteList: (_ listId: String) -> Void
     let onRenameGroup: (_ groupId: String, _ newName: String) -> Void
     let onUngroup: (_ groupId: String) -> Void
+    let onToggleGroupCollapsed: (_ groupId: String) -> Void
+    let onMoveGroup: (_ groupId: String, _ direction: Int) -> Void
+    let onReorderGroups: (_ orderedIds: [String]) -> Void
     let onOpenAccountSheet: () -> Void
     let onOpenQuickAdd: () -> Void
     let onToggleComplete: (TodoTaskItem) -> Void
@@ -25,7 +28,9 @@ struct ListsOverviewView: View {
     let onSelectTask: (TodoTaskItem) -> Void
 
     @State private var searchText: String = ""
-    @State private var collapsedGroupIds: Set<String> = []
+
+    @State private var isReorderingGroups: Bool = false
+    @State private var reorderDraftGroups: [TodoListGroupRef] = []
 
     @State private var isCreatingList: Bool = false
     @State private var newListTitle: String = ""
@@ -56,7 +61,10 @@ struct ListsOverviewView: View {
             TodoSearchHelper.matches(task, query: trimmedQuery, listTitles: listTitlesById)
         }
 
-        let groupBuckets = buildGroupBuckets(snapshot.lists)
+        let groupBuckets = ListGroupPreferencesStore.buildBuckets(
+            lists: snapshot.lists,
+            prefs: snapshot.groupPreferences
+        )
         let ungroupedLists = snapshot.lists.filter { $0.value.groupId == nil }
 
         Group {
@@ -247,6 +255,40 @@ struct ListsOverviewView: View {
             .presentationDetents([.medium])
             .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $isReorderingGroups) {
+            NavigationStack {
+                List {
+                    ForEach(reorderDraftGroups) { group in
+                        HStack(spacing: 10) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text(group.name)
+                            Spacer()
+                        }
+                    }
+                    .onMove { source, destination in
+                        reorderDraftGroups.move(fromOffsets: source, toOffset: destination)
+                    }
+                }
+                .environment(\.editMode, .constant(.active))
+                .navigationTitle("调整分组顺序")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { isReorderingGroups = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") {
+                            onReorderGroups(reorderDraftGroups.map(\.id))
+                            isReorderingGroups = false
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
         .confirmationDialog(
             "删除清单「\(deletingList?.value.title ?? "")」？",
             isPresented: Binding(
@@ -278,7 +320,7 @@ struct ListsOverviewView: View {
         )
     }
 
-    private func createListFromSheet(groupBuckets: [GroupBucket]) {
+    private func createListFromSheet(groupBuckets: [TodoListGroupBucket]) {
         let trimmed = newListTitle.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let groupRef = groupBuckets.first { $0.group.id == newListGroupId }?.group
@@ -302,7 +344,7 @@ struct ListsOverviewView: View {
         listTitlesById: [String: String],
         trimmedQuery: String,
         matches: [TodoTaskItem],
-        groupBuckets: [GroupBucket],
+        groupBuckets: [TodoListGroupBucket],
         ungroupedLists: [TodoListItem]
     ) -> some View {
         if !trimmedQuery.isEmpty {
@@ -389,8 +431,9 @@ struct ListsOverviewView: View {
                 )
             }
 
-            ForEach(groupBuckets, id: \.group.id) { bucket in
-                let collapsed = collapsedGroupIds.contains(bucket.group.id)
+            ForEach(Array(groupBuckets.enumerated()), id: \.element.group.id) { index, bucket in
+                let collapsed = bucket.isCollapsed
+                let openCount = collapsed ? bucket.openTaskCount(activeTasks: activeTasks) : 0
                 Section {
                     if !collapsed {
                         ForEach(bucket.lists) { list in
@@ -401,11 +444,7 @@ struct ListsOverviewView: View {
                     HStack {
                         Button {
                             withAnimation(.easeInOut(duration: 0.18)) {
-                                if collapsed {
-                                    collapsedGroupIds.remove(bucket.group.id)
-                                } else {
-                                    collapsedGroupIds.insert(bucket.group.id)
-                                }
+                                onToggleGroupCollapsed(bucket.group.id)
                             }
                         } label: {
                             HStack(spacing: 6) {
@@ -414,6 +453,11 @@ struct ListsOverviewView: View {
                                     .rotationEffect(.degrees(collapsed ? 0 : 90))
                                 Image(systemName: "folder")
                                 Text(bucket.group.name)
+                                if collapsed && openCount > 0 {
+                                    Text("\(openCount)")
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(.tertiary)
+                                }
                             }
                             .foregroundStyle(.secondary)
                             .frame(minHeight: 28)
@@ -424,6 +468,25 @@ struct ListsOverviewView: View {
                         Spacer()
 
                         Menu {
+                            if index > 0 {
+                                Button("上移分组", systemImage: "arrow.up") {
+                                    onMoveGroup(bucket.group.id, -1)
+                                }
+                            }
+                            if index < groupBuckets.count - 1 {
+                                Button("下移分组", systemImage: "arrow.down") {
+                                    onMoveGroup(bucket.group.id, 1)
+                                }
+                            }
+                            if groupBuckets.count > 1 {
+                                Button("调整分组顺序…", systemImage: "arrow.up.arrow.down") {
+                                    reorderDraftGroups = groupBuckets.map(\.group)
+                                    isReorderingGroups = true
+                                }
+                            }
+                            if groupBuckets.count > 1 {
+                                Divider()
+                            }
                             Button("重命名分组", systemImage: "pencil") {
                                 renamingGroup = bucket.group
                                 renameGroupText = bucket.group.name
@@ -440,6 +503,10 @@ struct ListsOverviewView: View {
                         }
                     }
                     .textCase(nil)
+                    .draggable("group:\(bucket.group.id)")
+                    .dropDestination(for: String.self) { items, _ in
+                        handleOverviewDrop(items: items, ontoGroup: bucket, allBuckets: groupBuckets)
+                    }
                 }
             }
 
@@ -693,6 +760,7 @@ struct ListsOverviewView: View {
                         SharedMemberAvatarCircle(
                             displayName: member.displayName ?? String(member.uid.prefix(8)),
                             uid: member.uid,
+                            avatarUrl: member.avatarUrl,
                             size: 20
                         )
                         .overlay(
@@ -722,6 +790,7 @@ struct ListsOverviewView: View {
                 }
             }
         }
+        .draggable("list:\(list.id)")
     }
 
     private var copyToSharedMenuLabel: String {
@@ -769,6 +838,7 @@ struct ListsOverviewView: View {
                 }
             }
         }
+        .draggable("list:\(list.id)")
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button {
                 deletingList = list
@@ -803,28 +873,32 @@ struct ListsOverviewView: View {
         }
     }
 
-    private struct GroupBucket {
-        let group: TodoListGroupRef
-        let lists: [TodoListItem]
-    }
-
-    private func buildGroupBuckets(_ lists: [TodoListItem]) -> [GroupBucket] {
-        var order: [String] = []
-        var names: [String: String] = [:]
-        var grouped: [String: [TodoListItem]] = [:]
-
-        for list in lists {
-            guard let gid = list.value.groupId, let gname = list.value.groupName else { continue }
-            if grouped[gid] == nil {
-                order.append(gid)
-                names[gid] = gname
+    private func handleOverviewDrop(
+        items: [String],
+        ontoGroup targetBucket: TodoListGroupBucket,
+        allBuckets: [TodoListGroupBucket]
+    ) -> Bool {
+        guard let payload = items.first else { return false }
+        if payload.hasPrefix("group:") {
+            let draggedGroupId = String(payload.dropFirst("group:".count))
+            guard draggedGroupId != targetBucket.group.id else { return false }
+            let currentIds = allBuckets.map(\.group.id)
+            guard let sourceIdx = currentIds.firstIndex(of: draggedGroupId),
+                  let targetIdx = currentIds.firstIndex(of: targetBucket.group.id)
+            else {
+                return false
             }
-            grouped[gid, default: []].append(list)
+            var reordered = currentIds
+            let moved = reordered.remove(at: sourceIdx)
+            reordered.insert(moved, at: targetIdx)
+            onReorderGroups(reordered)
+            return true
         }
-
-        return order.compactMap { gid in
-            guard let items = grouped[gid], let name = names[gid] else { return nil }
-            return GroupBucket(group: TodoListGroupRef(id: gid, name: name), lists: items)
+        if payload.hasPrefix("list:") {
+            let listId = String(payload.dropFirst("list:".count))
+            onAssignListGroup(listId, targetBucket.group)
+            return true
         }
+        return false
     }
 }

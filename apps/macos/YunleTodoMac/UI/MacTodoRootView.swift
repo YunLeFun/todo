@@ -15,9 +15,17 @@ struct MacTodoRootView: View {
 
     @State private var isCreateListPresented: Bool = false
     @State private var newListTitle: String = ""
+    @State private var newListTargetGroup: TodoListGroupRef?
     @State private var renamingList: TodoListItem?
     @State private var renameListTitle: String = ""
     @State private var deletingList: TodoListItem?
+    @State private var assigningNewGroupList: TodoListItem?
+    @State private var newGroupNameText: String = ""
+    @State private var renamingGroup: TodoListGroupRef?
+    @State private var renameGroupTitle: String = ""
+    @State private var ungroupingGroup: TodoListGroupRef?
+    @State private var isReorderGroupsPresented: Bool = false
+    @State private var reorderDraftGroups: [TodoListGroupRef] = []
 
     @State private var createSharedRequest: CreateSharedListRequest?
     @State private var isJoinSharedSheetPresented: Bool = false
@@ -31,8 +39,9 @@ struct MacTodoRootView: View {
             MacTodoSidebarView(
                 container: container,
                 activeRoute: $activeRoute,
-                onCreateList: {
+                onCreateList: { targetGroup in
                     newListTitle = ""
+                    newListTargetGroup = targetGroup
                     isCreateListPresented = true
                 },
                 onRenameList: { list in
@@ -50,6 +59,24 @@ struct MacTodoRootView: View {
                         uid: uid,
                         sessionId: container.authSnapshot.sessionId
                     )
+                },
+                onAssignListGroup: { list, group in
+                    _ = repo.setListGroup(listId: list.id, group: group)
+                },
+                onRequestNewGroupForList: { list in
+                    assigningNewGroupList = list
+                    newGroupNameText = ""
+                },
+                onRenameGroup: { group in
+                    renamingGroup = group
+                    renameGroupTitle = group.name
+                },
+                onUngroup: { group in
+                    ungroupingGroup = group
+                },
+                onOpenReorderGroups: { buckets in
+                    reorderDraftGroups = buckets.map(\.group)
+                    isReorderGroupsPresented = true
                 },
                 onCreateSharedList: {
                     guard let uid = container.authSnapshot.uid, !uid.isEmpty else { return }
@@ -103,6 +130,7 @@ struct MacTodoRootView: View {
         }
         .focusedSceneValue(\.macCreateNewList) {
             newListTitle = ""
+            newListTargetGroup = nil
             isCreateListPresented = true
         }
         .focusedSceneValue(\.macSyncNow) {
@@ -145,16 +173,20 @@ struct MacTodoRootView: View {
         } message: {
             Text(container.pendingGuestMigrationPrompt?.alertMessage ?? "")
         }
-        .alert("新建清单", isPresented: $isCreateListPresented) {
-            TextField("清单名称", text: $newListTitle)
-            Button("创建") {
-                let trimmed = newListTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !trimmed.isEmpty, let created = repo.createList(title: trimmed) {
-                    activeRoute = .personal(.customList(created.id))
-                }
-            }
-            Button("取消", role: .cancel) {}
-        }
+        .modifier(MacGroupModalsModifier(
+            repo: repo,
+            isCreateListPresented: $isCreateListPresented,
+            newListTitle: $newListTitle,
+            newListTargetGroup: $newListTargetGroup,
+            activeRoute: $activeRoute,
+            assigningNewGroupList: $assigningNewGroupList,
+            newGroupNameText: $newGroupNameText,
+            renamingGroup: $renamingGroup,
+            renameGroupTitle: $renameGroupTitle,
+            ungroupingGroup: $ungroupingGroup,
+            isReorderGroupsPresented: $isReorderGroupsPresented,
+            reorderDraftGroups: $reorderDraftGroups
+        ))
         .alert("重命名清单", isPresented: Binding(
             get: { renamingList != nil },
             set: { if !$0 { renamingList = nil } }
@@ -382,5 +414,147 @@ struct MacTodoRootView: View {
                 selection = .personalTask(restored.id)
             }
         }
+    }
+}
+
+private struct MacGroupModalsModifier: ViewModifier {
+    let repo: TodoRepository
+    @Binding var isCreateListPresented: Bool
+    @Binding var newListTitle: String
+    @Binding var newListTargetGroup: TodoListGroupRef?
+    @Binding var activeRoute: WorkspaceRoute
+    @Binding var assigningNewGroupList: TodoListItem?
+    @Binding var newGroupNameText: String
+    @Binding var renamingGroup: TodoListGroupRef?
+    @Binding var renameGroupTitle: String
+    @Binding var ungroupingGroup: TodoListGroupRef?
+    @Binding var isReorderGroupsPresented: Bool
+    @Binding var reorderDraftGroups: [TodoListGroupRef]
+
+    func body(content: Content) -> some View {
+        content
+            .alert("新建清单", isPresented: $isCreateListPresented) {
+                TextField("清单名称", text: $newListTitle)
+                Button("创建") {
+                    let trimmed = newListTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty, let created = repo.createList(title: trimmed, group: newListTargetGroup) {
+                        activeRoute = .personal(.customList(created.id))
+                    }
+                    newListTargetGroup = nil
+                }
+                Button("取消", role: .cancel) {
+                    newListTargetGroup = nil
+                }
+            }
+            .alert("新建分组并移入清单", isPresented: Binding(
+                get: { assigningNewGroupList != nil },
+                set: { if !$0 { assigningNewGroupList = nil } }
+            )) {
+                TextField("分组名称", text: $newGroupNameText)
+                Button("确定") {
+                    let trimmed = newGroupNameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let list = assigningNewGroupList, !trimmed.isEmpty {
+                        let ref = TodoListGroupRef(id: UUID().uuidString.lowercased(), name: trimmed)
+                        _ = repo.setListGroup(listId: list.id, group: ref)
+                    }
+                    assigningNewGroupList = nil
+                }
+                Button("取消", role: .cancel) {
+                    assigningNewGroupList = nil
+                }
+            }
+            .alert("重命名分组", isPresented: Binding(
+                get: { renamingGroup != nil },
+                set: { if !$0 { renamingGroup = nil } }
+            )) {
+                TextField("分组名称", text: $renameGroupTitle)
+                Button("保存") {
+                    if let target = renamingGroup {
+                        _ = repo.renameListGroup(groupId: target.id, newName: renameGroupTitle)
+                    }
+                    renamingGroup = nil
+                }
+                Button("取消", role: .cancel) { renamingGroup = nil }
+            }
+            .confirmationDialog(
+                "解散分组「\(ungroupingGroup?.name ?? "")」？",
+                isPresented: Binding(
+                    get: { ungroupingGroup != nil },
+                    set: { if !$0 { ungroupingGroup = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("解散分组（清单保留）", role: .destructive) {
+                    if let target = ungroupingGroup {
+                        _ = repo.ungroupLists(groupId: target.id)
+                    }
+                    ungroupingGroup = nil
+                }
+                Button("取消", role: .cancel) { ungroupingGroup = nil }
+            }
+            .sheet(isPresented: $isReorderGroupsPresented) {
+                MacReorderGroupsSheet(
+                    draftGroups: $reorderDraftGroups,
+                    onCancel: { isReorderGroupsPresented = false },
+                    onConfirm: { orderedIds in
+                        repo.reorderListGroups(orderedIds: orderedIds)
+                        isReorderGroupsPresented = false
+                    }
+                )
+            }
+    }
+}
+
+private struct MacReorderGroupsSheet: View {
+    @Binding var draftGroups: [TodoListGroupRef]
+    let onCancel: () -> Void
+    let onConfirm: ([String]) -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(Array(draftGroups.enumerated()), id: \.element.id) { index, group in
+                    HStack(spacing: 10) {
+                        Image(systemName: "folder")
+                            .foregroundStyle(.secondary)
+                        Text(group.name)
+                        Spacer()
+                        Button {
+                            guard index > 0 else { return }
+                            draftGroups.swapAt(index, index - 1)
+                        } label: {
+                            Image(systemName: "chevron.up")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(index == 0)
+
+                        Button {
+                            guard index < draftGroups.count - 1 else { return }
+                            draftGroups.swapAt(index, index + 1)
+                        } label: {
+                            Image(systemName: "chevron.down")
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(index == draftGroups.count - 1)
+                    }
+                }
+                .onMove { source, destination in
+                    draftGroups.move(fromOffsets: source, toOffset: destination)
+                }
+            }
+            .navigationTitle("调整分组顺序")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消", action: onCancel)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") {
+                        onConfirm(draftGroups.map(\.id))
+                    }
+                    .keyboardShortcut(.defaultAction)
+                }
+            }
+        }
+        .frame(minWidth: 340, minHeight: 280)
     }
 }

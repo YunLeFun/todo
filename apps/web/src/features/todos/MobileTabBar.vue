@@ -23,7 +23,7 @@ function selectTab(key: SmartViewKey) {
 <template>
   <nav
     aria-label="移动端快捷导航"
-    class="safe-bottom px-2 pt-1.5 border-t border-border border-x-0 border-b-0 flex items-center inset-x-0 bottom-0 justify-around fixed ylf-glass z-ylf-sticky md:hidden"
+    class="safe-bottom px-2 pt-1.5 border-t border-border border-x-0 border-b-0 flex items-center inset-x-0 bottom-0 justify-around fixed z-ylf-sticky ylf-glass md:hidden"
   >
     <button
       v-for="tab in tabs"

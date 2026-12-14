@@ -7,6 +7,7 @@ final class SharedListsStore {
     private(set) var activeUid: String?
     private(set) var activeSessionId: String?
     private(set) var activeDisplayName: String?
+    private(set) var activeAvatarUrl: String?
 
     private(set) var lists: [SharedListSummary] = []
     private(set) var snapshotsByListId: [String: SharedListSnapshot] = [:]
@@ -31,16 +32,20 @@ final class SharedListsStore {
     private var inventoryRequestSeq: Int = 0
     private var snapshotRequestSeqByListId: [String: Int] = [:]
     private var sessionEpoch: Int = 0
+    private var lastSyncedProfileKey: String?
 
     init(apiClient: SharedListApiClientProtocol) {
         self.apiClient = apiClient
     }
 
-    func setSession(uid: String?, sessionId: String?, displayName: String?) {
+    func setSession(uid: String?, sessionId: String?, displayName: String?, avatarUrl: String? = nil) {
         let normalizedUid = uid?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveUid = (normalizedUid?.isEmpty == false && normalizedUid != TodoConfig.localUid) ? normalizedUid : nil
+        let normalizedAvatar = avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAvatar = (normalizedAvatar?.isEmpty == false) ? normalizedAvatar : nil
         if effectiveUid == activeUid && sessionId == activeSessionId {
             activeDisplayName = displayName
+            activeAvatarUrl = effectiveAvatar
             return
         }
         reset()
@@ -48,6 +53,7 @@ final class SharedListsStore {
         activeUid = effectiveUid
         activeSessionId = sessionId
         activeDisplayName = displayName
+        activeAvatarUrl = effectiveAvatar
     }
 
     func reset() {
@@ -56,6 +62,8 @@ final class SharedListsStore {
         activeUid = nil
         activeSessionId = nil
         activeDisplayName = nil
+        activeAvatarUrl = nil
+        lastSyncedProfileKey = nil
         lists = []
         snapshotsByListId = [:]
         invitesByListId = [:]
@@ -83,17 +91,31 @@ final class SharedListsStore {
         removedListNotice = nil
     }
 
-    func syncDisplayNameIfNeeded(_ displayName: String?) async {
+    func syncProfileIfNeeded(displayName: String?, avatarUrl: String?) async {
         guard let uid = activeUid,
               let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
               !trimmed.isEmpty
         else { return }
         let sessionId = activeSessionId
-        _ = try? await apiClient.upsertProfile(
+        let normalizedAvatar = avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveAvatar = (normalizedAvatar?.isEmpty == false) ? normalizedAvatar : nil
+        let profileKey = "\(uid)|\(sessionId ?? "")|\(trimmed)|\(effectiveAvatar ?? "__null__")"
+        if lastSyncedProfileKey == profileKey {
+            return
+        }
+        let startEpoch = sessionEpoch
+        guard (try? await apiClient.upsertProfile(
             displayName: trimmed,
+            avatarUrl: effectiveAvatar,
+            updateAvatar: true,
             expectedUid: uid,
             expectedSessionId: sessionId
-        )
+        )) != nil else {
+            return
+        }
+        if activeUid == uid && activeSessionId == sessionId && sessionEpoch == startEpoch {
+            lastSyncedProfileKey = profileKey
+        }
     }
 
     @discardableResult
@@ -228,6 +250,7 @@ final class SharedListsStore {
             id: nil,
             title: title,
             displayName: activeDisplayName,
+            avatarUrl: activeAvatarUrl,
             expectedUid: uid,
             expectedSessionId: sessionId
         )
@@ -255,6 +278,7 @@ final class SharedListsStore {
             id: id,
             title: title,
             displayName: activeDisplayName,
+            avatarUrl: activeAvatarUrl,
             expectedUid: uid,
             expectedSessionId: sessionId
         )
@@ -264,15 +288,22 @@ final class SharedListsStore {
         return summary
     }
 
-    func renameSharedList(listId: String, title: String) async throws -> SharedListSummary {
+    func updateSharedList(
+        listId: String,
+        title: String? = nil,
+        allowCollaboratorDelete: Bool? = nil,
+        groupTags: [String]? = nil
+    ) async throws -> SharedListSummary {
         guard let uid = activeUid else {
             throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
         }
         let sessionId = activeSessionId
         let startEpoch = sessionEpoch
-        let updated = try await apiClient.renameSharedList(
+        let updated = try await apiClient.updateSharedList(
             listId: listId,
             title: title,
+            allowCollaboratorDelete: allowCollaboratorDelete,
+            groupTags: groupTags,
             expectedUid: uid,
             expectedSessionId: sessionId
         )
@@ -281,10 +312,49 @@ final class SharedListsStore {
         upsertSummary(updated)
         if var snap = snapshotsByListId[listId] {
             snap.list.title = updated.title
+            snap.list.allowCollaboratorDelete = updated.allowCollaboratorDelete
+            snap.list.groupTags = updated.groupTags
+            snap.list.listRevision = updated.listRevision
             snap.list.updatedAt = updated.updatedAt
             snapshotsByListId[listId] = snap
         }
         return updated
+    }
+
+    func updateSharedListGroupTags(listId: String, groupTags: [String]) async throws -> SharedListSummary {
+        try await updateSharedList(
+            listId: listId,
+            groupTags: TodoTagHelper.normalizeGroupTags(groupTags)
+        )
+    }
+
+    func renameSharedListTag(
+        listId: String,
+        fromTag: String,
+        toTag: String
+    ) async throws -> SharedRenameTagResult {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        let res = try await apiClient.renameSharedListTag(
+            listId: listId,
+            fromTag: fromTag,
+            toTag: toTag,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        upsertSummary(res.list)
+        await refreshSnapshot(listId: listId, force: true)
+        await refreshInventory()
+        return res
+    }
+
+    func renameSharedList(listId: String, title: String) async throws -> SharedListSummary {
+        try await updateSharedList(listId: listId, title: title, allowCollaboratorDelete: nil, groupTags: nil)
     }
 
     func dissolveSharedList(listId: String) async throws {
@@ -585,6 +655,7 @@ final class SharedListsStore {
         let result = try await apiClient.joinInvite(
             token: token,
             displayName: activeDisplayName,
+            avatarUrl: activeAvatarUrl,
             expectedUid: uid,
             expectedSessionId: sessionId
         )
@@ -759,7 +830,12 @@ final class SharedListsStore {
             item.completedTaskCount = completedCount
             item.memberCount = activeMembers.count
             item.membersPreview = activeMembers.prefix(4).map {
-                SharedMemberPreview(uid: $0.uid, displayName: $0.displayName, role: $0.role ?? .editor)
+                SharedMemberPreview(
+                    uid: $0.uid,
+                    displayName: $0.displayName,
+                    avatarUrl: $0.avatarUrl,
+                    role: $0.role ?? .editor
+                )
             }
             lists[idx] = item
         }

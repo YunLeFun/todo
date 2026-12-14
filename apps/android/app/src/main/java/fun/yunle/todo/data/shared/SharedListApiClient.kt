@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.HttpURLConnection
@@ -23,9 +24,11 @@ class SharedApiException(
 interface SharedListApiClient {
     suspend fun upsertProfile(
         displayName: String,
+        avatarUrl: String? = null,
+        updateAvatar: Boolean = false,
         expectedUid: String?,
         expectedSessionId: String?,
-    ): String
+    ): SharedProfileSyncResult
 
     suspend fun listSharedLists(
         expectedUid: String?,
@@ -36,9 +39,27 @@ interface SharedListApiClient {
         id: String?,
         title: String,
         displayName: String?,
+        avatarUrl: String? = null,
         expectedUid: String?,
         expectedSessionId: String?,
     ): SharedListSummary
+
+    suspend fun updateSharedList(
+        listId: String,
+        title: String? = null,
+        allowCollaboratorDelete: Boolean? = null,
+        groupTags: List<String>? = null,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): SharedListSummary
+
+    suspend fun renameSharedListTag(
+        listId: String,
+        fromTag: String,
+        toTag: String,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): SharedRenameTagResult
 
     suspend fun renameSharedList(
         listId: String,
@@ -108,6 +129,7 @@ interface SharedListApiClient {
     suspend fun joinInvite(
         token: String,
         displayName: String?,
+        avatarUrl: String? = null,
         expectedUid: String?,
         expectedSessionId: String?,
     ): JoinSharedInviteResult
@@ -122,12 +144,26 @@ class HttpSharedListApiClient(
 
     override suspend fun upsertProfile(
         displayName: String,
+        avatarUrl: String?,
+        updateAvatar: Boolean,
         expectedUid: String?,
         expectedSessionId: String?,
-    ): String = withContext(Dispatchers.IO) {
-        val payload = JSONObject().put("displayName", displayName).toString()
+    ): SharedProfileSyncResult = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("displayName", displayName)
+            if (updateAvatar) {
+                put("avatarUrl", avatarUrl?.trim()?.takeIf { it.isNotEmpty() } ?: JSONObject.NULL)
+            }
+        }.toString()
         val res = requestChecked("/v1/shared-lists/me/profile", "PUT", payload, emptyMap(), expectedUid, expectedSessionId)
-        JSONObject(res.body).optString("displayName", displayName)
+        val obj = JSONObject(res.body)
+        val savedName = obj.optString("displayName", displayName)
+        val savedAvatar = if (obj.isNull("avatarUrl")) {
+            null
+        } else {
+            obj.optString("avatarUrl", "").trim().takeIf { it.isNotEmpty() }
+        }
+        SharedProfileSyncResult(displayName = savedName, avatarUrl = savedAvatar)
     }
 
     override suspend fun listSharedLists(
@@ -147,6 +183,7 @@ class HttpSharedListApiClient(
         id: String?,
         title: String,
         displayName: String?,
+        avatarUrl: String?,
         expectedUid: String?,
         expectedSessionId: String?,
     ): SharedListSummary = withContext(Dispatchers.IO) {
@@ -154,9 +191,50 @@ class HttpSharedListApiClient(
             if (!id.isNullOrBlank()) put("id", id)
             put("title", title)
             if (!displayName.isNullOrBlank()) put("displayName", displayName)
+            if (!avatarUrl.isNullOrBlank()) put("avatarUrl", avatarUrl.trim())
         }.toString()
         val res = requestChecked("/v1/shared-lists", "POST", payload, emptyMap(), expectedUid, expectedSessionId)
         SharedListJson.parseListSummary(JSONObject(res.body).getJSONObject("list"))
+    }
+
+    override suspend fun updateSharedList(
+        listId: String,
+        title: String?,
+        allowCollaboratorDelete: Boolean?,
+        groupTags: List<String>?,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): SharedListSummary = withContext(Dispatchers.IO) {
+        val encoded = encodePathSegment(listId)
+        val payload = JSONObject().apply {
+            if (title != null) put("title", title)
+            if (allowCollaboratorDelete != null) put("allowCollaboratorDelete", allowCollaboratorDelete)
+            if (groupTags != null) put("groupTags", JSONArray(groupTags))
+        }.toString()
+        val res = requestChecked("/v1/shared-lists/$encoded", "PATCH", payload, emptyMap(), expectedUid, expectedSessionId)
+        SharedListJson.parseListSummary(JSONObject(res.body).getJSONObject("list"))
+    }
+
+    override suspend fun renameSharedListTag(
+        listId: String,
+        fromTag: String,
+        toTag: String,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): SharedRenameTagResult = withContext(Dispatchers.IO) {
+        val encoded = encodePathSegment(listId)
+        val payload = JSONObject().apply {
+            put("fromTag", fromTag)
+            put("toTag", toTag)
+        }.toString()
+        val res = requestChecked("/v1/shared-lists/$encoded/tags/rename", "POST", payload, emptyMap(), expectedUid, expectedSessionId)
+        val obj = JSONObject(res.body)
+        SharedRenameTagResult(
+            list = SharedListJson.parseListSummary(obj.getJSONObject("list")),
+            fromTag = obj.optString("fromTag", fromTag),
+            toTag = obj.optString("toTag", toTag),
+            updatedTaskCount = obj.optInt("updatedTaskCount", 0),
+        )
     }
 
     override suspend fun renameSharedList(
@@ -164,12 +242,14 @@ class HttpSharedListApiClient(
         title: String,
         expectedUid: String?,
         expectedSessionId: String?,
-    ): SharedListSummary = withContext(Dispatchers.IO) {
-        val encoded = encodePathSegment(listId)
-        val payload = JSONObject().put("title", title).toString()
-        val res = requestChecked("/v1/shared-lists/$encoded", "PATCH", payload, emptyMap(), expectedUid, expectedSessionId)
-        SharedListJson.parseListSummary(JSONObject(res.body).getJSONObject("list"))
-    }
+    ): SharedListSummary = updateSharedList(
+        listId = listId,
+        title = title,
+        allowCollaboratorDelete = null,
+        groupTags = null,
+        expectedUid = expectedUid,
+        expectedSessionId = expectedSessionId,
+    )
 
     override suspend fun dissolveSharedList(
         listId: String,
@@ -308,12 +388,14 @@ class HttpSharedListApiClient(
     override suspend fun joinInvite(
         token: String,
         displayName: String?,
+        avatarUrl: String?,
         expectedUid: String?,
         expectedSessionId: String?,
     ): JoinSharedInviteResult = withContext(Dispatchers.IO) {
         val payload = JSONObject().apply {
             put("token", token)
             if (!displayName.isNullOrBlank()) put("displayName", displayName)
+            if (!avatarUrl.isNullOrBlank()) put("avatarUrl", avatarUrl.trim())
         }.toString()
         val res = requestChecked("/v1/shared-invites/join", "POST", payload, emptyMap(), expectedUid, expectedSessionId)
         val obj = JSONObject(res.body)
@@ -441,7 +523,8 @@ class HttpSharedListApiClient(
         "membership_changed" -> "你的成员资格已变更，请刷新后重试"
         "mutation_reused" -> "同步请求编号重复，请重新提交"
         "invalid_assignee" -> "所选负责人已不在该共享清单中"
-        "forbidden_delete" -> "只有清单创建者或该待办创建者可以删除"
+        "forbidden_delete" -> "只有清单创建者或该待办创建者可以删除（拥有者可在共享设置中开启协作者删除权限）"
+        "owner_required" -> "仅清单拥有者可修改该设置"
         "owned_list_limit_reached" -> "你创建的共享清单数量已达上限"
         "joined_list_limit_reached" -> "你参与的共享清单数量已达上限"
         "list_task_limit_reached" -> "该共享清单待办数量已达上限"
