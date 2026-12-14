@@ -277,7 +277,7 @@ public sealed class TodoRepository : IAsyncDisposable
                     : new TodoListGroup
                     {
                         Id = normalizedGroupId!,
-                        Title = trimmedGroupTitle!,
+                        Name = trimmedGroupTitle!,
                     };
 
                 var next = current with { Group = nextGroup };

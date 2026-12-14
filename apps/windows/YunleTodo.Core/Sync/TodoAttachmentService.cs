@@ -367,9 +367,7 @@ public sealed class HttpTodoAttachmentApiClient : ITodoAttachmentApiClient
         if (!string.Equals(current.Subject, expectedSubject, StringComparison.Ordinal))
             throw new SessionSwitchedException("当前会话主体与附件请求不匹配");
 
-        var accessToken = forceRefresh
-            ? await _authClient.ForceRefreshAccessTokenAsync(cancellationToken).ConfigureAwait(false)
-            : await _authClient.GetValidAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        var accessToken = await _authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
 
         if (string.IsNullOrWhiteSpace(accessToken))
             throw new TodoApiException(401, "unauthenticated", "请先登录云乐坊账号");

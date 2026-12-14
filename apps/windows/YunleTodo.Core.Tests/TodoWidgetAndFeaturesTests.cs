@@ -38,7 +38,7 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
 
         var snapshot = await repo.LoadSnapshotAsync(new DateOnly(2026, 12, 14));
         Assert.Equal("grp-1", snapshot.Lists[0].Group?.Id);
-        Assert.Equal("生活", snapshot.Lists[0].Group?.Title);
+        Assert.Equal("生活", snapshot.Lists[0].Group?.Name);
 
         await repo.SetListGroupAsync(listId, null, null);
         snapshot = await repo.LoadSnapshotAsync(new DateOnly(2026, 12, 14));

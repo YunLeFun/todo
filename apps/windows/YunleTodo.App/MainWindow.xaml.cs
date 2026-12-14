@@ -645,7 +645,7 @@ public sealed partial class MainWindow : Window
         var box = new TextBox
         {
             Header = "清单分组名称（留空则移出分组并提交 removeGroup）",
-            Text = existing?.Group?.Title ?? "",
+            Text = existing?.Group?.Name ?? "",
         };
         var dialog = new ContentDialog
         {
@@ -666,7 +666,7 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                var matched = ViewModel.CustomLists.FirstOrDefault(l => string.Equals(l.Group?.Title, title, StringComparison.OrdinalIgnoreCase))?.Group;
+                var matched = ViewModel.CustomLists.FirstOrDefault(l => string.Equals(l.Group?.Name, title, StringComparison.OrdinalIgnoreCase))?.Group;
                 var groupId = matched?.Id ?? Guid.NewGuid().ToString("D").ToLowerInvariant();
                 await ViewModel.SetListGroupAsync(listId, groupId, title);
             }

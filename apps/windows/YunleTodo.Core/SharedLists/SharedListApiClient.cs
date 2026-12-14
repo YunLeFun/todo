@@ -322,9 +322,7 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
         if (!string.Equals(current.Subject, expectedSubject, StringComparison.Ordinal))
             throw new SessionSwitchedException("当前会话主体与共享清单请求不匹配");
 
-        var accessToken = forceRefresh
-            ? await _authClient.ForceRefreshAccessTokenAsync(cancellationToken).ConfigureAwait(false)
-            : await _authClient.GetValidAccessTokenAsync(cancellationToken).ConfigureAwait(false);
+        var accessToken = await _authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
 
         var after = _authClient.CurrentSnapshot;
         if (!string.Equals(after.Subject, expectedSubject, StringComparison.Ordinal))
