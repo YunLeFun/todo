@@ -527,13 +527,14 @@ public readonly record struct TodoTagFilter(TodoTagFilterKind Kind, string? Tag 
     public bool Matches(IEnumerable<string>? tags)
     {
         var clean = TodoTagHelper.ReadTaskTags(tags);
-        return Kind switch
+        if (Kind == TodoTagFilterKind.Uncategorized)
+            return clean.Count == 0;
+        if (Kind == TodoTagFilterKind.Tag && !string.IsNullOrWhiteSpace(Tag))
         {
-            TodoTagFilterKind.Uncategorized => clean.Count == 0,
-            TodoTagFilterKind.Tag when !string.IsNullOrWhiteSpace(Tag) =>
-                clean.Any(t => string.Equals(TodoTagHelper.TagKey(t), TodoTagHelper.TagKey(Tag!), StringComparison.OrdinalIgnoreCase)),
-            _ => true,
-        };
+            var targetKey = TodoTagHelper.TagKey(Tag);
+            return clean.Any(t => string.Equals(TodoTagHelper.TagKey(t), targetKey, StringComparison.OrdinalIgnoreCase));
+        }
+        return true;
     }
 }
 
