@@ -1,0 +1,78 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - apps/windows/**
+      - apps/server/src/config.ts
+      - .github/workflows/ci-windows.yml
+  pull_request:
+    paths:
+      - apps/windows/**
+      - apps/server/src/config.ts
+      - .github/workflows/ci-windows.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-windows-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows-core:
+    name: YunleTodo.Core Tests (.NET 10)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout todo repository
+        uses: actions/checkout@v4
+        with:
+          path: todo
+
+      - name: Checkout sibling YunLeFun/ylf SDK
+        uses: actions/checkout@v4
+        with:
+          repository: YunLeFun/ylf
+          path: ylf
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Run YunleTodo.Core tests
+        run: dotnet test todo/apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release
+
+  winui-build:
+    name: WinUI 3 Build (${{ matrix.platform }})
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x64, ARM64]
+    steps:
+      - name: Checkout todo repository
+        uses: actions/checkout@v4
+        with:
+          path: todo
+
+      - name: Checkout sibling YunLeFun/ylf SDK
+        uses: actions/checkout@v4
+        with:
+          repository: YunLeFun/ylf
+          path: ylf
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build YunleTodo.App (${{ matrix.platform }})
+        run: dotnet build todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=false
+
+      - name: Run YunleTodo.Core tests on Windows x64
+        if: matrix.platform == 'x64'
+        run: dotnet test todo/apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release

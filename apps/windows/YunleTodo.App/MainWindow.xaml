@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Window
+    x:Class="YunleTodo.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="云待办 · Windows">
+
+    <Window.SystemBackdrop>
+        <MicaBackdrop />
+    </Window.SystemBackdrop>
+
+    <Grid RowDefinitions="Auto,*">
+        <Border Grid.Row="0" Padding="16,10" BorderThickness="0,0,0,1" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+            <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="12">
+                <StackPanel Grid.Column="0" Spacing="2">
+                    <TextBlock Text="云待办 · Windows (Phase 0 骨架)" Style="{ThemeResource BodyStrongTextBlockStyle}" />
+                    <TextBlock x:Name="StatusText" Text="分区: guest (离线)" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                </StackPanel>
+                <Button x:Name="SignInButton" Grid.Column="1" Content="登录云乐坊账号" Click="OnSignInClick" />
+                <Button x:Name="SignOutButton" Grid.Column="2" Content="退出登录" IsEnabled="False" Click="OnSignOutClick" />
+            </Grid>
+        </Border>
+
+        <NavigationView
+            Grid.Row="1"
+            PaneDisplayMode="Left"
+            IsBackButtonVisible="Collapsed"
+            IsSettingsVisible="False">
+            <NavigationView.MenuItems>
+                <NavigationViewItem Content="我的一天" Icon="Home" IsSelected="True" />
+                <NavigationViewItem Content="重要" Icon="Favorite" />
+                <NavigationViewItem Content="计划内" Icon="Calendar" />
+                <NavigationViewItem Content="全部待办" Icon="List" />
+            </NavigationView.MenuItems>
+
+            <Grid ColumnDefinitions="2*,1*" ColumnSpacing="12" Padding="16">
+                <Border Grid.Column="0" CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                    <StackPanel Spacing="10">
+                        <TextBlock Text="任务列表（Phase 1 接入 SQLite 离线分区）" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                        <TextBox x:Name="DeploymentOriginBox" Header="自建部署 Origin（留空使用官方 todo-api.yunle.fun）" PlaceholderText="https://todo.example.com" />
+                        <Button Content="应用部署配置" Click="OnApplyDeploymentClick" />
+                    </StackPanel>
+                </Border>
+
+                <Border Grid.Column="1" CornerRadius="8" Padding="16" Background="{ThemeResource CardBackgroundFillColorDefaultBrush}" BorderThickness="1" BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
+                    <StackPanel Spacing="8">
+                        <TextBlock Text="详情 Inspector" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                        <TextBlock x:Name="DeepLinkText" Text="深链状态：等待激活" TextWrapping="Wrap" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    </StackPanel>
+                </Border>
+            </Grid>
+        </NavigationView>
+    </Grid>
+</Window>

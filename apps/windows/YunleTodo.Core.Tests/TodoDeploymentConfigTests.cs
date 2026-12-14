@@ -1,0 +1,44 @@
+using Xunit;
+using Yunle.Auth;
+using YunleTodo.Core.Config;
+
+namespace YunleTodo.Core.Tests;
+
+public sealed class TodoDeploymentConfigTests
+{
+    [Fact]
+    public void OfficialDefaultsMatchContract()
+    {
+        var official = TodoDeploymentConfig.Official;
+        Assert.Equal("todo-windows", official.ClientId);
+        Assert.Equal("todo.windows.official", official.StorageNamespace);
+        Assert.Equal("https://auth.yunle.fun/api/auth", official.AuthIssuerUrl);
+        Assert.Equal("https://todo-api.yunle.fun", official.TodoResource);
+
+        var authConfig = official.ToYunleAuthConfig();
+        Assert.Equal("fun.yunle.todo.windows:/oauth/callback", authConfig.Redirect.UriString);
+        Assert.Contains("todos:write", authConfig.Scopes);
+        Assert.Contains("account:deletion:write", authConfig.Scopes);
+    }
+
+    [Fact]
+    public void SelfHostedConfigNormalizesOriginsAndIsolatesStorageNamespace()
+    {
+        var selfHosted = TodoDeploymentConfig.CreateSelfHosted("https://todo.example.com/custom-path/");
+        Assert.StartsWith("selfhosted.", selfHosted.DeploymentKey, StringComparison.Ordinal);
+        Assert.NotEqual(TodoDeploymentConfig.Official.StorageNamespace, selfHosted.StorageNamespace);
+        Assert.Equal("https://todo.example.com", selfHosted.ApiOrigin);
+        Assert.Equal("https://todo.example.com/api/auth", selfHosted.AuthIssuerUrl);
+        Assert.Equal("https://todo.example.com", selfHosted.TodoResource);
+    }
+
+    [Fact]
+    public void SelfHostedRejectsInsecureNonLoopbackHttp()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            TodoDeploymentConfig.CreateSelfHosted("http://todo.example.com", allowLocalhostHttp: true));
+
+        var local = TodoDeploymentConfig.CreateSelfHosted("http://127.0.0.1:8787", allowLocalhostHttp: true);
+        Assert.Equal("http://127.0.0.1:8787", local.ApiOrigin);
+    }
+}
