@@ -87,10 +87,12 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             attempts INTEGER NOT NULL DEFAULT 0,
             last_error TEXT,
             remove_group INTEGER NOT NULL DEFAULT 0,
-            depends_on_mutation_id TEXT
+            depends_on_mutation_id TEXT,
+            base_value_json TEXT
         );
         """)
         try ensureColumnExists(table: "queued_mutations", column: "depends_on_mutation_id", definition: "TEXT")
+        try ensureColumnExists(table: "queued_mutations", column: "base_value_json", definition: "TEXT")
         try executeUnprepared("""
         CREATE INDEX IF NOT EXISTS idx_mutations_uid_seq ON queued_mutations(uid, seq, created_at);
         """)
@@ -185,10 +187,143 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         return PulledApplyResult(appliedCount: applied, skippedCount: skipped)
     }
 
+    func applyAuthoritativeAttachmentRecord(uid: String, serverRecord: TodoRecord) throws {
+        let normalizedId = serverRecord.id.lowercased()
+        try withTransaction {
+            var pending: [QueuedMutation] = []
+            let mutStmt = try prepare(
+                """
+                SELECT uid, mutation_id, id, kind, version, value_json, created_at, attempts, last_error, remove_group, depends_on_mutation_id, base_value_json
+                FROM queued_mutations
+                WHERE uid = ? AND id = ?
+                ORDER BY seq ASC, created_at ASC;
+                """
+            )
+            defer { sqlite3_finalize(mutStmt) }
+            bindText(mutStmt, index: 1, value: uid)
+            bindText(mutStmt, index: 2, value: normalizedId)
+            while true {
+                let rc = sqlite3_step(mutStmt)
+                if rc == SQLITE_ROW {
+                    if let mut = readMutationRow(mutStmt) {
+                        pending.append(mut)
+                    }
+                } else if rc == SQLITE_DONE {
+                    break
+                } else {
+                    throw lastSqliteError()
+                }
+            }
+
+            if pending.isEmpty {
+                if let existing = try readRecord(uid: uid, id: normalizedId), serverRecord.version < existing.version {
+                    return
+                }
+                try upsertRecord(uid: uid, record: serverRecord)
+                return
+            }
+
+            let serverAttachments = serverRecord.valueJson
+                .flatMap { TodoJson.jsonObject(from: $0)?["attachments"] as? [Any] }
+
+            func spliceAttachments(into rawJson: String) -> String {
+                var obj = TodoJson.jsonObject(from: rawJson) ?? [:]
+                if let serverAttachments, !serverAttachments.isEmpty {
+                    obj["attachments"] = serverAttachments
+                } else {
+                    obj.removeValue(forKey: "attachments")
+                }
+                return TodoJson.jsonString(from: obj) ?? rawJson
+            }
+
+            func canonicalObjectWithoutAttachments(_ rawJson: String) -> Data? {
+                guard var obj = TodoJson.jsonObject(from: rawJson) else { return nil }
+                obj.removeValue(forKey: "attachments")
+                guard JSONSerialization.isValidJSONObject(obj) else { return nil }
+                return try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
+            }
+
+            let canSafelyRebase: Bool = {
+                guard serverRecord.deletedAt == nil,
+                      let serverValueJson = serverRecord.valueJson,
+                      let serverCanonical = canonicalObjectWithoutAttachments(serverValueJson)
+                else {
+                    return false
+                }
+                return pending.allSatisfy { mut in
+                    guard mut.version > 0,
+                          mut.version + 1 == serverRecord.version,
+                          mut.attempts == 0,
+                          mut.valueJson != nil,
+                          let baseJson = mut.baseValueJson,
+                          let baseCanonical = canonicalObjectWithoutAttachments(baseJson)
+                    else {
+                        return false
+                    }
+                    return baseCanonical == serverCanonical
+                }
+            }()
+
+            if canSafelyRebase {
+                for mut in pending {
+                    guard let mutValueJson = mut.valueJson else { continue }
+                    let newMutationId = UUID().uuidString.lowercased()
+                    let nextValueJson = spliceAttachments(into: mutValueJson)
+
+                    let updMut = try prepare(
+                        """
+                        UPDATE queued_mutations
+                        SET mutation_id = ?, version = ?, value_json = ?, base_value_json = ?
+                        WHERE uid = ? AND mutation_id = ?;
+                        """
+                    )
+                    defer { sqlite3_finalize(updMut) }
+                    bindText(updMut, index: 1, value: newMutationId)
+                    sqlite3_bind_int(updMut, 2, Int32(serverRecord.version))
+                    bindText(updMut, index: 3, value: nextValueJson)
+                    bindOptionalText(updMut, index: 4, value: serverRecord.valueJson)
+                    bindText(updMut, index: 5, value: uid)
+                    bindText(updMut, index: 6, value: mut.mutationId)
+                    try stepDone(updMut)
+
+                    let updDeps = try prepare(
+                        """
+                        UPDATE queued_mutations
+                        SET depends_on_mutation_id = ?
+                        WHERE uid = ? AND depends_on_mutation_id = ?;
+                        """
+                    )
+                    defer { sqlite3_finalize(updDeps) }
+                    bindText(updDeps, index: 1, value: newMutationId)
+                    bindText(updDeps, index: 2, value: uid)
+                    bindText(updDeps, index: 3, value: mut.mutationId)
+                    try stepDone(updDeps)
+                }
+            }
+
+            if let existing = try readRecord(uid: uid, id: normalizedId) {
+                let nextValueJson = (existing.deletedAt == nil)
+                    ? existing.valueJson.map { spliceAttachments(into: $0) }
+                    : existing.valueJson
+                let mergedRecord = TodoRecord(
+                    id: existing.id,
+                    kind: existing.kind,
+                    version: canSafelyRebase ? max(existing.version, serverRecord.version) : existing.version,
+                    valueJson: nextValueJson,
+                    updatedAt: max(existing.updatedAt, serverRecord.updatedAt),
+                    deletedAt: existing.deletedAt
+                )
+                try upsertRecord(uid: uid, record: mergedRecord)
+            } else if canSafelyRebase {
+                try upsertRecord(uid: uid, record: serverRecord)
+            }
+        }
+    }
+
     func tryListMutations(uid: String) throws -> [QueuedMutation] {
         try withLockedDatabase { _ in
             let sql = """
-            SELECT uid, mutation_id, id, kind, version, value_json, created_at, attempts, last_error, remove_group, depends_on_mutation_id
+            SELECT uid, mutation_id, id, kind, version, value_json, created_at, attempts, last_error, remove_group, depends_on_mutation_id, base_value_json
             FROM queued_mutations
             WHERE uid = ?
             ORDER BY seq ASC, created_at ASC;
@@ -232,7 +367,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
     func tryPeekFirstMutation(uid: String) throws -> QueuedMutation? {
         try withLockedDatabase { _ in
             let sql = """
-            SELECT uid, mutation_id, id, kind, version, value_json, created_at, attempts, last_error, remove_group, depends_on_mutation_id
+            SELECT uid, mutation_id, id, kind, version, value_json, created_at, attempts, last_error, remove_group, depends_on_mutation_id, base_value_json
             FROM queued_mutations
             WHERE uid = ?
             ORDER BY seq ASC, created_at ASC
@@ -298,6 +433,11 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             )
 
             if !localOnly {
+                let baseValueJson = try resolveBaseValueJson(
+                    uid: uid,
+                    normalizedId: normalizedId,
+                    fallback: persisted?.valueJson
+                )
                 let mutation = QueuedMutation(
                     uid: uid,
                     mutationId: mutationIdOverride ?? UUID().uuidString.lowercased(),
@@ -308,7 +448,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                     createdAt: createdAt,
                     attempts: 0,
                     lastError: nil,
-                    removeGroup: removeGroup
+                    removeGroup: removeGroup,
+                    baseValueJson: baseValueJson
                 )
                 let nextSeq = try allocateNextSequence(uid: uid)
                 try insertOrReplaceMutation(mutation, seq: nextSeq)
@@ -409,6 +550,11 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             if !localOnly {
                 let mutId = UUID().uuidString.lowercased()
                 parentMutationId = mutId
+                let baseValueJson = try resolveBaseValueJson(
+                    uid: uid,
+                    normalizedId: normalizedId,
+                    fallback: persisted?.valueJson
+                )
                 let parentMutation = QueuedMutation(
                     uid: uid,
                     mutationId: mutId,
@@ -419,7 +565,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                     createdAt: createdAt,
                     attempts: 0,
                     lastError: nil,
-                    removeGroup: removeGroup
+                    removeGroup: removeGroup,
+                    baseValueJson: baseValueJson
                 )
                 let nextSeq = try allocateNextSequence(uid: uid)
                 try insertOrReplaceMutation(parentMutation, seq: nextSeq)
@@ -583,6 +730,11 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 let nextJson = TodoJson.updateTaskJson(existingRawJson: raw, listId: .set(nil), nowIso: nowIso)
                 let taskVer = try effectiveRecordVersion(uid: uid, normalizedId: task.id, persistedVersion: task.version)
                 if !localOnly {
+                    let baseValueJson = try resolveBaseValueJson(
+                        uid: uid,
+                        normalizedId: task.id,
+                        fallback: raw
+                    )
                     let taskMut = QueuedMutation(
                         uid: uid,
                         mutationId: UUID().uuidString.lowercased(),
@@ -593,7 +745,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                         createdAt: nextTimestamp,
                         attempts: 0,
                         lastError: nil,
-                        removeGroup: false
+                        removeGroup: false,
+                        baseValueJson: baseValueJson
                     )
                     nextTimestamp += 1
                     let seq = try allocateNextSequence(uid: uid)
@@ -700,6 +853,23 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         }
     }
 
+    private func resolveBaseValueJson(uid: String, normalizedId: String, fallback: String?) throws -> String? {
+        let stmt = try prepare(
+            "SELECT base_value_json FROM queued_mutations WHERE uid = ? AND id = ? ORDER BY seq ASC, created_at ASC LIMIT 1;"
+        )
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, index: 1, value: uid)
+        bindText(stmt, index: 2, value: normalizedId)
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_ROW {
+            return columnText(stmt, index: 0)
+        }
+        if rc != SQLITE_DONE {
+            throw lastSqliteError()
+        }
+        return fallback
+    }
+
     private func effectiveRecordVersion(uid: String, normalizedId: String, persistedVersion: Int) throws -> Int {
         var maxQueuedVersion = 0
         let verStmt = try prepare("SELECT COALESCE(MAX(version), 0) FROM queued_mutations WHERE uid = ? AND id = ?;")
@@ -737,11 +907,12 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             }
 
             if followupsCount > 0 {
-                let rebaseMut = try prepare("UPDATE queued_mutations SET version = ? WHERE uid = ? AND id = ?;")
+                let rebaseMut = try prepare("UPDATE queued_mutations SET version = ?, base_value_json = ? WHERE uid = ? AND id = ?;")
                 defer { sqlite3_finalize(rebaseMut) }
                 sqlite3_bind_int(rebaseMut, 1, Int32(serverRecord.version))
-                bindText(rebaseMut, index: 2, value: uid)
-                bindText(rebaseMut, index: 3, value: normalizedId)
+                bindOptionalText(rebaseMut, index: 2, value: serverRecord.valueJson)
+                bindText(rebaseMut, index: 3, value: uid)
+                bindText(rebaseMut, index: 4, value: normalizedId)
                 try stepDone(rebaseMut)
 
                 let rebaseRec = try prepare("UPDATE todo_records SET version = ? WHERE uid = ? AND id = ?;")
@@ -756,15 +927,35 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         }
     }
 
+    @discardableResult
     func resolveDroppedMutation(
         uid: String,
         mutationId: String,
         upsertRecord: TodoRecord?,
         deleteRecordId: String?,
         resetCursor: Bool,
-        cancelDependents: Bool
-    ) throws {
+        cancelDependents: Bool,
+        expectedVersion: Int?
+    ) throws -> Bool {
         try withTransaction {
+            if let expectedVersion {
+                let verStmt = try prepare("SELECT version FROM queued_mutations WHERE uid = ? AND mutation_id = ?;")
+                defer { sqlite3_finalize(verStmt) }
+                bindText(verStmt, index: 1, value: uid)
+                bindText(verStmt, index: 2, value: mutationId)
+                let rc = sqlite3_step(verStmt)
+                if rc == SQLITE_ROW {
+                    let currentVersion = Int(sqlite3_column_int64(verStmt, 0))
+                    if currentVersion > expectedVersion {
+                        return false
+                    }
+                } else if rc == SQLITE_DONE {
+                    return false
+                } else {
+                    throw lastSqliteError()
+                }
+            }
+
             let del = try prepare("DELETE FROM queued_mutations WHERE uid = ? AND mutation_id = ?;")
             defer { sqlite3_finalize(del) }
             bindText(del, index: 1, value: uid)
@@ -818,6 +1009,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 let existing = readMeta(uid: uid)
                 try upsertMeta(PartitionMeta(uid: uid, cursor: "0", lastSyncedAt: existing.lastSyncedAt))
             }
+            return true
         }
     }
 
@@ -986,8 +1178,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
     private func insertOrReplaceMutation(_ mutation: QueuedMutation, seq: Int64) throws {
         let sql = """
         INSERT OR REPLACE INTO queued_mutations
-        (uid, mutation_id, id, kind, version, value_json, created_at, seq, attempts, last_error, remove_group, depends_on_mutation_id)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+        (uid, mutation_id, id, kind, version, value_json, created_at, seq, attempts, last_error, remove_group, depends_on_mutation_id, base_value_json)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -1003,6 +1195,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         bindOptionalText(stmt, index: 10, value: mutation.lastError)
         sqlite3_bind_int(stmt, 11, mutation.removeGroup ? 1 : 0)
         bindOptionalText(stmt, index: 12, value: mutation.dependsOnMutationId)
+        bindOptionalText(stmt, index: 13, value: mutation.baseValueJson)
         try stepDone(stmt)
     }
 
@@ -1096,7 +1289,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             attempts: Int(sqlite3_column_int(stmt, 7)),
             lastError: columnText(stmt, index: 8),
             removeGroup: sqlite3_column_int(stmt, 9) != 0,
-            dependsOnMutationId: columnText(stmt, index: 10)
+            dependsOnMutationId: columnText(stmt, index: 10),
+            baseValueJson: columnText(stmt, index: 11)
         )
     }
 

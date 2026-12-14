@@ -1,18 +1,5 @@
 import SwiftUI
 
-enum CreateSharedOrigin: Equatable, Sendable {
-    case new
-    case quickCopy
-}
-
-struct CreateSharedListRequest: Identifiable, Equatable {
-    let id = UUID()
-    let sourceListId: String?
-    let origin: CreateSharedOrigin
-    let uid: String
-    let sessionId: String?
-}
-
 struct CreateSharedListSheet: View {
     @Bindable var store: SharedListsStore
     let personalLists: [TodoListItem]
@@ -92,7 +79,31 @@ struct CreateSharedListSheet: View {
         let projection = SharedCopyProjection.projectPersonalTasks(sourceTasks)
 
         NavigationStack {
-            Form {
+            List {
+                Section {
+                    VStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(TodoColors.accent.opacity(0.14))
+                                .frame(width: 50, height: 50)
+                            Image(systemName: "person.2.badge.plus")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(TodoColors.accent)
+                        }
+
+                        Text(selectedSourceListId.isEmpty ? "新建共享清单" : "复制为共享清单")
+                            .font(.title3.weight(.bold))
+
+                        Text("独立协作空间，原个人清单保持不变")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
+
                 Section("共享清单名称") {
                     TextField("例如：旅行筹备、装修采购、项目冲刺", text: $title)
                         .disabled(inputsLocked)
@@ -187,6 +198,7 @@ struct CreateSharedListSheet: View {
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .scrollDismissesKeyboard(.interactively)
             .interactiveDismissDisabled(inputsLocked)
             .navigationTitle(selectedSourceListId.isEmpty ? "新建共享清单" : "复制为共享清单")

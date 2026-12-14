@@ -140,7 +140,7 @@ nonisolated final class OAuthClient: Sendable {
             redirect: .customScheme(scheme: callbackScheme, path: callbackPath),
             resource: resource,
             scopes: scopeList,
-            storageNamespace: "todo",
+            storageNamespace: TodoConfig.authStorageNamespace,
             requireIss: true,
             allowLocalhostHttp: allowLocalhost
         )

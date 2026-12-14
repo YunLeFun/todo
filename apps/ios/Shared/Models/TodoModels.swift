@@ -80,6 +80,17 @@ nonisolated enum TodoChecklistChange: Sendable, Equatable {
     case removed(id: String)
 }
 
+nonisolated struct TodoCloudAttachment: Codable, Equatable, Hashable, Sendable, Identifiable {
+    var id: String
+    var name: String
+    var contentType: String
+    var size: Int64
+    var sha256: String
+    var width: Int?
+    var height: Int?
+    var createdAt: String?
+}
+
 nonisolated struct TodoLinkedResource: Equatable, Hashable, Sendable {
     var id: String?
     var webUrl: String?
@@ -161,27 +172,95 @@ nonisolated struct TodoRecurrence: Equatable, Hashable, Sendable {
     var range: TodoRecurrenceRange?
     var rawJson: String
 
-    var displayLabel: String {
-        let interval = max(1, pattern.interval)
-        let normalizedDays = Set(pattern.daysOfWeek.map { $0.lowercased() })
-        switch pattern.type.lowercased() {
-        case "daily":
-            return interval == 1 ? "每天" : "每 \(interval) 天"
-        case "weekly":
-            if interval == 1 && normalizedDays == ["monday", "tuesday", "wednesday", "thursday", "friday"] {
-                return "工作日"
-            }
-            return interval == 1 ? "每周" : "每 \(interval) 周"
-        case "absolutemonthly", "relativemonthly":
-            return interval == 1 ? "每月" : "每 \(interval) 个月"
-        case "absoluteyearly", "relativeyearly":
-            return interval == 1 ? "每年" : "每 \(interval) 年"
-        default:
-            return "重复"
+    private static let orderedWeekdays: [(String, String)] = [
+        ("monday", "一"),
+        ("tuesday", "二"),
+        ("wednesday", "三"),
+        ("thursday", "四"),
+        ("friday", "五"),
+        ("saturday", "六"),
+        ("sunday", "日"),
+    ]
+
+    private static let weekdayShortMap: [String: String] = Dictionary(
+        uniqueKeysWithValues: orderedWeekdays
+    )
+
+    private static func formatRelativeIndex(_ index: String?) -> String {
+        switch index?.lowercased() {
+        case "second": return "第 2 个"
+        case "third": return "第 3 个"
+        case "fourth": return "第 4 个"
+        case "last": return "最后一个"
+        default: return "第 1 个"
         }
     }
 
+    var displayLabel: String {
+        let interval = max(1, pattern.interval)
+        let rawDays = pattern.daysOfWeek.map { $0.lowercased() }
+        let normalizedDays = Set(rawDays)
+        let orderedShort = Self.orderedWeekdays
+            .filter { normalizedDays.contains($0.0) }
+            .map(\.1)
+            .joined(separator: "、")
+
+        let base: String
+        switch pattern.type.lowercased() {
+        case "daily":
+            base = interval == 1 ? "每天" : "每 \(interval) 天"
+        case "weekly":
+            if interval == 1 && normalizedDays == ["monday", "tuesday", "wednesday", "thursday", "friday"] {
+                base = "工作日"
+            } else if !orderedShort.isEmpty && (normalizedDays.count > 1 || interval > 1) {
+                base = interval == 1 ? "每周\(orderedShort)" : "每 \(interval) 周的周\(orderedShort)"
+            } else {
+                base = interval == 1 ? "每周" : "每 \(interval) 周"
+            }
+        case "absolutemonthly":
+            base = interval == 1 ? "每月" : "每 \(interval) 个月"
+        case "relativemonthly":
+            let prefix = interval == 1 ? "每月" : "每 \(interval) 个月"
+            if let first = rawDays.first, let short = Self.weekdayShortMap[first] {
+                base = "\(prefix)\(Self.formatRelativeIndex(pattern.index))周\(short)"
+            } else {
+                base = prefix
+            }
+        case "absoluteyearly":
+            base = interval == 1 ? "每年" : "每 \(interval) 年"
+        case "relativeyearly":
+            let prefix = interval == 1 ? "每年" : "每 \(interval) 年"
+            let monthPart = (pattern.month.map { (1...12).contains($0) ? " \($0) 月" : "" }) ?? ""
+            if let first = rawDays.first, let short = Self.weekdayShortMap[first] {
+                base = "\(prefix)\(monthPart)\(Self.formatRelativeIndex(pattern.index))周\(short)"
+            } else {
+                base = prefix
+            }
+        default:
+            base = "重复"
+        }
+
+        if let range {
+            switch range.type.lowercased() {
+            case "enddate":
+                if let end = range.endDate, !end.isEmpty {
+                    return "\(base) · 至 \(end)"
+                }
+            case "numbered":
+                if let count = range.numberOfOccurrences {
+                    return "\(base) · 共 \(count) 次"
+                }
+            default:
+                break
+            }
+        }
+        return base
+    }
+
     var preset: TodoRecurrencePreset {
+        if let range, range.type.lowercased() != "noend" {
+            return .none
+        }
         let interval = max(1, pattern.interval)
         let normalizedDays = Set(pattern.daysOfWeek.map { $0.lowercased() })
         guard interval == 1 else { return .none }
@@ -191,11 +270,18 @@ nonisolated struct TodoRecurrence: Equatable, Hashable, Sendable {
             if normalizedDays == ["monday", "tuesday", "wednesday", "thursday", "friday"] {
                 return .weekdays
             }
-            return .weekly
-        case "absolutemonthly", "relativemonthly": return .monthly
-        case "absoluteyearly", "relativeyearly": return .yearly
+            if normalizedDays.count <= 1 {
+                return .weekly
+            }
+            return .none
+        case "absolutemonthly": return .monthly
+        case "absoluteyearly": return .yearly
         default: return .none
         }
+    }
+
+    var isCustom: Bool {
+        preset == .none
     }
 }
 
@@ -211,6 +297,211 @@ nonisolated struct TodoListValue: Equatable, Hashable, Sendable {
     var rawJson: String
 }
 
+nonisolated struct TodoCategoryMergeResult: Equatable, Sendable {
+    let next: [String]
+    let error: String?
+}
+
+nonisolated struct TodoCategoryCount: Equatable, Hashable, Sendable {
+    let label: String
+    let count: Int
+}
+
+nonisolated enum TodoCategoryHelper {
+    static let maxCount = 10
+    static let maxLength = 32
+    static let presets: [String] = [
+        "红色类别",
+        "橙色类别",
+        "黄色类别",
+        "绿色类别",
+        "蓝色类别",
+        "紫色类别",
+    ]
+
+    private static let presetColorAliases: [String: Int] = [
+        "红色类别": 0,
+        "red category": 0,
+        "red": 0,
+        "红色": 0,
+        "橙色类别": 1,
+        "orange category": 1,
+        "orange": 1,
+        "橙色": 1,
+        "黄色类别": 2,
+        "yellow category": 2,
+        "yellow": 2,
+        "黄色": 2,
+        "绿色类别": 3,
+        "green category": 3,
+        "green": 3,
+        "绿色": 3,
+        "蓝色类别": 4,
+        "blue category": 4,
+        "blue": 4,
+        "蓝色": 4,
+        "紫色类别": 5,
+        "purple category": 5,
+        "purple": 5,
+        "紫色": 5,
+    ]
+
+    static func containsUnsafeCharacters(_ raw: String) -> Bool {
+        raw.unicodeScalars.contains { $0.value == 0 }
+    }
+
+    static func stripUnsafeCharacters(_ raw: String) -> String {
+        guard containsUnsafeCharacters(raw) else { return raw }
+        return String(String.UnicodeScalarView(raw.unicodeScalars.filter { $0.value != 0 }))
+    }
+
+    private static func truncateByCodePoints(_ str: String, maxCodePoints: Int) -> String {
+        let scalars = str.unicodeScalars
+        guard scalars.count > maxCodePoints else { return str }
+        let prefix = String(String.UnicodeScalarView(scalars.prefix(maxCodePoints)))
+        return prefix.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func normalizeSingle(_ raw: String, maxCodePoints: Int? = nil) -> String {
+        let nfc = stripUnsafeCharacters(raw).precomposedStringWithCanonicalMapping
+        let collapsed = nfc.replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
+        let strippedLeading = collapsed.drop(while: { ch in
+            ch == "#" || ch == "＃" || ch.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+        })
+        let cleaned = String(strippedLeading).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+        if let maxCodePoints {
+            return truncateByCodePoints(cleaned, maxCodePoints: maxCodePoints)
+        }
+        return cleaned
+    }
+
+    /// Losslessly read stored/imported categories without truncating legacy lengths.
+    static func readTaskCategories(_ raw: [String]) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for item in raw {
+            let nfc = stripUnsafeCharacters(item).precomposedStringWithCanonicalMapping
+            let cleaned = nfc
+                .replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { continue }
+            let key = cleaned.lowercased()
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            result.append(cleaned)
+        }
+        return result
+    }
+
+    static func normalize(
+        _ raw: [String],
+        maxItems: Int = maxCount,
+        maxCodePoints: Int? = maxLength
+    ) -> [String] {
+        var result: [String] = []
+        var seen: Set<String> = []
+        for item in raw {
+            let cleaned = normalizeSingle(item, maxCodePoints: maxCodePoints)
+            guard !cleaned.isEmpty else { continue }
+            let key = cleaned.lowercased()
+            guard !seen.contains(key) else { continue }
+            seen.insert(key)
+            result.append(cleaned)
+            if result.count >= maxItems {
+                break
+            }
+        }
+        return result
+    }
+
+    /// Exact lowercase key for stored/legacy tags without stripping leading '#'.
+    static func tagKey(_ raw: String) -> String {
+        stripUnsafeCharacters(raw)
+            .precomposedStringWithCanonicalMapping
+            .replacingOccurrences(of: "[\\r\\n\\t]+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
+
+    static func canonicalKey(_ raw: String) -> String {
+        normalizeSingle(raw, maxCodePoints: nil).lowercased()
+    }
+
+    static func mergeNewCategory(existing: [String], rawInput: String) -> TodoCategoryMergeResult {
+        if containsUnsafeCharacters(rawInput) {
+            return TodoCategoryMergeResult(next: existing, error: "标签包含无效字符")
+        }
+        let cleaned = normalizeSingle(rawInput, maxCodePoints: nil)
+        guard !cleaned.isEmpty else {
+            return TodoCategoryMergeResult(next: existing, error: nil)
+        }
+        if cleaned.unicodeScalars.count > maxLength {
+            return TodoCategoryMergeResult(next: existing, error: "单个标签不能超过 \(maxLength) 个字符")
+        }
+        let key = cleaned.lowercased()
+        if existing.contains(where: { tagKey($0) == key }) {
+            return TodoCategoryMergeResult(next: existing, error: nil)
+        }
+        if existing.count >= maxCount {
+            return TodoCategoryMergeResult(next: existing, error: "每条待办最多添加 \(maxCount) 个标签")
+        }
+        return TodoCategoryMergeResult(next: existing + [cleaned], error: nil)
+    }
+
+    static func matchesSearch(categories: [String], query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let nfc = stripUnsafeCharacters(trimmed).precomposedStringWithCanonicalMapping
+        let needle = String(
+            nfc.drop(while: { ch in
+                ch == "#" || ch == "＃" || ch.unicodeScalars.allSatisfy { CharacterSet.whitespacesAndNewlines.contains($0) }
+            })
+        )
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+        guard !needle.isEmpty else { return false }
+        return readTaskCategories(categories).contains { $0.lowercased().contains(needle) }
+    }
+
+    static func categoryCountsFromLists(_ categoryLists: [[String]]) -> [TodoCategoryCount] {
+        var counts: [String: TodoCategoryCount] = [:]
+        for list in categoryLists {
+            for tag in readTaskCategories(list) {
+                let key = tag.lowercased()
+                if let existing = counts[key] {
+                    counts[key] = TodoCategoryCount(label: existing.label, count: existing.count + 1)
+                } else {
+                    counts[key] = TodoCategoryCount(label: tag, count: 1)
+                }
+            }
+        }
+        return counts.values.sorted { lhs, rhs in
+            if lhs.count != rhs.count {
+                return lhs.count > rhs.count
+            }
+            return lhs.label.localizedStandardCompare(rhs.label) == .orderedAscending
+        }
+    }
+
+    static func availableCategories(from tasks: [TodoTaskItem]) -> [String] {
+        categoryCountsFromLists(tasks.map(\.value.categories)).map(\.label)
+    }
+
+    static func colorIndex(for name: String) -> Int {
+        let canonical = canonicalKey(name)
+        let key = canonical.isEmpty ? tagKey(name) : canonical
+        if let presetIndex = presetColorAliases[key] {
+            return presetIndex
+        }
+        var hash: UInt32 = 0
+        for unit in key.utf16 {
+            hash = hash &* 31 &+ UInt32(unit)
+        }
+        return Int(hash % 6)
+    }
+}
+
 nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
     var title: String
     var status: TodoStatus = .notStarted
@@ -223,8 +514,10 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
     var isReminderOn: Bool = false
     var recurrence: TodoRecurrence?
     var myDayDate: String?
+    var categories: [String] = []
     var checklistItems: [TodoChecklistItem] = []
     var linkedResources: [TodoLinkedResource] = []
+    var attachments: [TodoCloudAttachment] = []
     var sortOrder: Double? = nil
     var hasNote: Bool = false
     var rawJson: String
@@ -277,6 +570,7 @@ nonisolated struct QueuedMutation: Equatable, Hashable, Sendable {
     var lastError: String?
     var removeGroup: Bool = false
     var dependsOnMutationId: String? = nil
+    var baseValueJson: String? = nil
 }
 
 nonisolated struct PartitionMeta: Equatable, Hashable, Sendable {

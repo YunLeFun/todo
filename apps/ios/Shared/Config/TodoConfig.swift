@@ -54,11 +54,29 @@ nonisolated enum TodoConfig {
     static let todoScopes = "openid profile offline_access todos:read todos:write"
 
     static var clientId: String {
+        #if os(macOS)
+        requiredInfoString("TodoClientId", default: "todo-macos")
+        #else
         requiredInfoString("TodoClientId", default: "todo-ios")
+        #endif
     }
 
     static var callbackScheme: String {
+        #if os(macOS)
+        requiredInfoString("TodoCallbackScheme", default: "fun.yunle.todo.macos")
+        #else
         requiredInfoString("TodoCallbackScheme", default: "fun.yunle.todo")
+        #endif
+    }
+
+    static let productDeepLinkScheme = "fun.yunle.todo"
+
+    static var authStorageNamespace: String {
+        #if os(macOS)
+        "todo-macos"
+        #else
+        "todo"
+        #endif
     }
 
     static var redirectUri: String {
@@ -95,7 +113,11 @@ nonisolated enum TodoConfig {
     static let backgroundSyncTaskIdentifier = "fun.yunle.todo.sync"
     static let darwinStoreChangedNotification = "fun.yunle.todo.storeChanged"
 
+    #if os(macOS)
+    static let officialDeploymentId = "https://auth.yunle.fun|https://todo-api.yunle.fun|todo-macos|https://todo-api.yunle.fun"
+    #else
     static let officialDeploymentId = "https://auth.yunle.fun|https://todo-api.yunle.fun|todo-ios|https://todo-api.yunle.fun"
+    #endif
     static var deploymentId: String {
         "\(authOrigin)|\(apiOrigin)|\(clientId)|\(todoResource)"
     }
@@ -133,15 +155,22 @@ nonisolated enum TodoConfig {
         {
             return configured
         }
+        #if os(macOS)
+        return ""
+        #else
         #if DEBUG
         return "group.fun.yunle.todo.dev"
         #else
         return "group.fun.yunle.todo"
         #endif
+        #endif
     }
 
     static var sharedDefaults: UserDefaults {
-        UserDefaults(suiteName: appGroupId) ?? .standard
+        if appGroupId.isEmpty {
+            return .standard
+        }
+        return UserDefaults(suiteName: appGroupId) ?? .standard
     }
 
     static func readSharedActiveUidStrict(defaults: UserDefaults? = nil) -> String? {
@@ -188,8 +217,10 @@ nonisolated enum TodoConfig {
         let fileManager = FileManager.default
         let resolvedContainer: URL? = if let containerURLProvider {
             containerURLProvider(appGroupId)
-        } else {
+        } else if !appGroupId.isEmpty {
             fileManager.containerURL(forSecurityApplicationGroupIdentifier: appGroupId)
+        } else {
+            nil
         }
         if let container = resolvedContainer {
             let dir = container.appendingPathComponent("YunleTodo", isDirectory: true)

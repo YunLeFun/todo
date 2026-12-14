@@ -53,10 +53,7 @@ struct ListsOverviewView: View {
         let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let matches: [TodoTaskItem] = trimmedQuery.isEmpty ? [] : snapshot.tasks.filter { task in
-            let titleHit = task.value.title.localizedCaseInsensitiveContains(trimmedQuery)
-            let noteHit = TodoJson.extractPlainTextNote(task.value.body).localizedCaseInsensitiveContains(trimmedQuery)
-            let checklistHit = task.value.checklistItems.contains { $0.displayName.localizedCaseInsensitiveContains(trimmedQuery) }
-            return titleHit || noteHit || checklistHit
+            TodoSearchHelper.matches(task, query: trimmedQuery, listTitles: listTitlesById)
         }
 
         let groupBuckets = buildGroupBuckets(snapshot.lists)
@@ -95,7 +92,7 @@ struct ListsOverviewView: View {
         }
         .listSectionSpacing(.compact)
         .scrollDismissesKeyboard(.interactively)
-        .searchable(text: $searchText, prompt: "搜索待办、备注或子步骤")
+        .searchable(text: $searchText, prompt: "搜索待办、备注、标签或子步骤")
         .navigationTitle("云待办")
         .toolbar {
             ToolbarItemGroup(placement: .bottomBar) {
@@ -689,6 +686,22 @@ struct ListsOverviewView: View {
             }
 
             Spacer()
+
+            if !list.membersPreview.isEmpty {
+                HStack(spacing: -6) {
+                    ForEach(Array(list.membersPreview.prefix(3))) { member in
+                        SharedMemberAvatarCircle(
+                            displayName: member.displayName ?? String(member.uid.prefix(8)),
+                            uid: member.uid,
+                            size: 20
+                        )
+                        .overlay(
+                            Circle()
+                                .stroke(Color(uiColor: .secondarySystemGroupedBackground), lineWidth: 1.5)
+                        )
+                    }
+                }
+            }
 
             if list.activeTaskCount > 0 {
                 Text("\(list.activeTaskCount)")

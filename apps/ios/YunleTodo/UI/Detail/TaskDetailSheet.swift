@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 private struct ChecklistDraftRow: Identifiable, Equatable {
@@ -8,8 +9,14 @@ private struct ChecklistDraftRow: Identifiable, Equatable {
 struct TaskDetailSheet: View {
     let task: TodoTaskItem
     let lists: [TodoListItem]
+    let availableCategories: [String]
     let onRequestNotificationPermission: () async -> Bool
     let onToggleCompleteImmediate: ((_ taskId: String, _ completed: Bool) -> Bool)?
+    var attachmentManager: TodoAttachmentManager? = nil
+    var isAuthenticated: Bool = false
+    var attachmentsEnabled: Bool = false
+    var onUploadAttachment: ((_ taskId: String, _ data: Data, _ filename: String) async -> Bool)? = nil
+    var onDeleteAttachment: ((_ taskId: String, _ attachmentId: String) async -> Bool)? = nil
     let onSave: (
         _ taskId: String,
         _ title: String?,
@@ -23,7 +30,8 @@ struct TaskDetailSheet: View {
         _ recurrence: OptionalPatch<TodoRecurrence?>,
         _ myDayDate: OptionalPatch<String?>,
         _ checklistItems: OptionalPatch<[TodoChecklistItem]>,
-        _ checklistChanges: [TodoChecklistChange]
+        _ checklistChanges: [TodoChecklistChange],
+        _ categories: OptionalPatch<[String]>
     ) -> String?
     let onDelete: (_ taskId: String) -> Void
 
@@ -38,7 +46,9 @@ struct TaskDetailSheet: View {
     @State private var selectedDueDate: String?
     @State private var reminderEnabled: Bool
     @State private var reminderDate: Date
-    @State private var selectedRecurrencePreset: TodoRecurrencePreset
+    @State private var selectedRecurrence: TodoRecurrence?
+    @State private var categories: [String]
+    @State private var newCategoryText: String = ""
     @State private var noteText: String
     @State private var checklistRows: [ChecklistDraftRow]
     @State private var pendingChecklistChanges: [TodoChecklistChange] = []
@@ -53,27 +63,44 @@ struct TaskDetailSheet: View {
     @State private var dueDateDirty = false
     @State private var reminderDirty = false
     @State private var recurrenceDirty = false
+    @State private var categoriesDirty = false
     @State private var noteDirty = false
 
     @State private var showDatePicker = false
     @State private var pickerDate = Date()
+    @State private var showCustomRecurrenceEditor = false
+    @State private var customRecurrenceUnit: TodoCustomRecurrenceUnit = .weekly
+    @State private var customRecurrenceInterval: Int = 1
+    @State private var customRecurrenceDays: Set<String> = ["monday"]
+    @State private var customRecurrenceEndMode: TodoCustomRecurrenceEndMode = .noEnd
+    @State private var customRecurrenceEndDate: Date = Date()
+    @State private var customRecurrenceCount: Int = 5
     @State private var confirmDelete = false
     @State private var confirmDiscardChanges = false
     @State private var saveErrorMessage: String?
     @State private var notificationDeniedHint: String?
     @State private var checklistCelebrationTriggers: [String: Int] = [:]
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var attachmentLoadError: String?
 
     private var hasUnsavedChanges: Bool {
         titleDirty || completedDirty || importantDirty || myDayDirty || listDirty ||
-            dueDateDirty || reminderDirty || recurrenceDirty || noteDirty ||
-            checklistFullArrayDirty || !pendingChecklistChanges.isEmpty
+            dueDateDirty || reminderDirty || recurrenceDirty || categoriesDirty ||
+            !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+            noteDirty || checklistFullArrayDirty || !pendingChecklistChanges.isEmpty
     }
 
     init(
         task: TodoTaskItem,
         lists: [TodoListItem],
+        availableCategories: [String] = [],
         onRequestNotificationPermission: @escaping () async -> Bool = { true },
         onToggleCompleteImmediate: ((_ taskId: String, _ completed: Bool) -> Bool)? = nil,
+        attachmentManager: TodoAttachmentManager? = nil,
+        isAuthenticated: Bool = false,
+        attachmentsEnabled: Bool = false,
+        onUploadAttachment: ((_ taskId: String, _ data: Data, _ filename: String) async -> Bool)? = nil,
+        onDeleteAttachment: ((_ taskId: String, _ attachmentId: String) async -> Bool)? = nil,
         onSave: @escaping (
             _ taskId: String,
             _ title: String?,
@@ -87,14 +114,21 @@ struct TaskDetailSheet: View {
             _ recurrence: OptionalPatch<TodoRecurrence?>,
             _ myDayDate: OptionalPatch<String?>,
             _ checklistItems: OptionalPatch<[TodoChecklistItem]>,
-            _ checklistChanges: [TodoChecklistChange]
+            _ checklistChanges: [TodoChecklistChange],
+            _ categories: OptionalPatch<[String]>
         ) -> String?,
         onDelete: @escaping (_ taskId: String) -> Void
     ) {
         self.task = task
         self.lists = lists
+        self.availableCategories = availableCategories
         self.onRequestNotificationPermission = onRequestNotificationPermission
         self.onToggleCompleteImmediate = onToggleCompleteImmediate
+        self.attachmentManager = attachmentManager
+        self.isAuthenticated = isAuthenticated
+        self.attachmentsEnabled = attachmentsEnabled
+        self.onUploadAttachment = onUploadAttachment
+        self.onDeleteAttachment = onDeleteAttachment
         self.onSave = onSave
         self.onDelete = onDelete
         _title = State(initialValue: task.value.title)
@@ -108,7 +142,8 @@ struct TaskDetailSheet: View {
             ?? Calendar.current.date(byAdding: .hour, value: 1, to: Date())
             ?? Date()
         _reminderDate = State(initialValue: parsedReminder)
-        _selectedRecurrencePreset = State(initialValue: task.value.recurrence?.preset ?? .none)
+        _selectedRecurrence = State(initialValue: task.value.recurrence)
+        _categories = State(initialValue: TodoCategoryHelper.readTaskCategories(task.value.categories))
         _noteText = State(initialValue: TodoJson.extractPlainTextNote(task.value.body))
         _checklistRows = State(initialValue: Self.buildDraftRows(from: task.value.checklistItems, preserving: []))
     }
@@ -340,14 +375,25 @@ struct TaskDetailSheet: View {
                     }
 
                     Picker(selection: Binding(
-                        get: { selectedRecurrencePreset },
+                        get: { selectedRecurrence?.preset ?? .none },
                         set: { next in
-                            selectedRecurrencePreset = next
-                            recurrenceDirty = true
-                            if next != .none && selectedDueDate == nil {
-                                selectedDueDate = TodoDateUtils.todayKey()
-                                dueDateDirty = true
+                            let currentPreset = selectedRecurrence?.preset ?? .none
+                            if next == .none && selectedRecurrence?.isCustom == true && currentPreset == .none {
+                                return
                             }
+                            if next == .none {
+                                selectedRecurrence = nil
+                            } else {
+                                if selectedDueDate == nil {
+                                    selectedDueDate = TodoDateUtils.todayKey()
+                                    dueDateDirty = true
+                                }
+                                selectedRecurrence = TodoRecurrenceEngine.buildRecurrence(
+                                    preset: next,
+                                    baseDateKey: selectedDueDate
+                                )
+                            }
+                            recurrenceDirty = true
                         }
                     )) {
                         ForEach(TodoRecurrencePreset.allCases) { preset in
@@ -357,22 +403,132 @@ struct TaskDetailSheet: View {
                         Label("重复", systemImage: "repeat")
                     }
 
-                    if !recurrenceDirty,
-                       let existingRecurrence = task.value.recurrence,
-                       existingRecurrence.preset == .none
-                    {
+                    if let activeRecurrence = selectedRecurrence, activeRecurrence.isCustom {
                         HStack {
-                            Text("自定义：\(existingRecurrence.displayLabel)")
+                            Text("当前规则：\(activeRecurrence.displayLabel)（保留规则）")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
                             Button("清除重复", role: .destructive) {
-                                selectedRecurrencePreset = .none
+                                selectedRecurrence = nil
                                 recurrenceDirty = true
                             }
                             .buttonStyle(.borderless)
                             .font(.caption)
                         }
+                    }
+
+                    Button {
+                        if showCustomRecurrenceEditor {
+                            showCustomRecurrenceEditor = false
+                        } else {
+                            prepareCustomRecurrenceDraft()
+                            showCustomRecurrenceEditor = true
+                        }
+                    } label: {
+                        HStack {
+                            Label(
+                                showCustomRecurrenceEditor ? "收起自定义规则" : "自定义重复规则…",
+                                systemImage: "slider.horizontal.3"
+                            )
+                            Spacer()
+                            Image(systemName: showCustomRecurrenceEditor ? "chevron.up" : "chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if showCustomRecurrenceEditor {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Stepper("每 \(customRecurrenceInterval) \(customRecurrenceUnit.label)", value: $customRecurrenceInterval, in: 1...99)
+                                .font(.subheadline)
+
+                            Picker("单位", selection: $customRecurrenceUnit) {
+                                ForEach(TodoCustomRecurrenceUnit.allCases) { unit in
+                                    Text(unit.label).tag(unit)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
+                            if customRecurrenceUnit == .weekly {
+                                let weekdays: [(key: String, label: String)] = [
+                                    ("monday", "一"),
+                                    ("tuesday", "二"),
+                                    ("wednesday", "三"),
+                                    ("thursday", "四"),
+                                    ("friday", "五"),
+                                    ("saturday", "六"),
+                                    ("sunday", "日"),
+                                ]
+                                HStack(spacing: 6) {
+                                    ForEach(weekdays, id: \.key) { day in
+                                        let active = customRecurrenceDays.contains(day.key)
+                                        Button {
+                                            if active {
+                                                if customRecurrenceDays.count > 1 {
+                                                    customRecurrenceDays.remove(day.key)
+                                                }
+                                            } else {
+                                                customRecurrenceDays.insert(day.key)
+                                            }
+                                        } label: {
+                                            Text(day.label)
+                                                .font(.caption.weight(.medium))
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    active ? TodoColors.accent : Color(.secondarySystemBackground),
+                                                    in: RoundedRectangle(cornerRadius: 8)
+                                                )
+                                                .foregroundStyle(active ? .white : .primary)
+                                        }
+                                        .buttonStyle(.borderless)
+                                    }
+                                }
+                            }
+
+                            Picker("结束条件", selection: $customRecurrenceEndMode) {
+                                ForEach(TodoCustomRecurrenceEndMode.allCases) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+
+                            if customRecurrenceEndMode == .endDate {
+                                DatePicker("结束日期", selection: $customRecurrenceEndDate, displayedComponents: .date)
+                            } else if customRecurrenceEndMode == .numbered {
+                                Stepper("共 \(customRecurrenceCount) 次", value: $customRecurrenceCount, in: 1...999)
+                                    .font(.subheadline)
+                            }
+
+                            HStack {
+                                Spacer()
+                                Button("应用规则") {
+                                    let effectiveDue = selectedDueDate ?? TodoDateUtils.todayKey()
+                                    if selectedDueDate == nil {
+                                        selectedDueDate = effectiveDue
+                                        dueDateDirty = true
+                                    }
+                                    let cal = TodoDateUtils.gregorianCalendar()
+                                    let endKey = TodoDateUtils.dateKey(from: customRecurrenceEndDate, calendar: cal)
+                                    selectedRecurrence = TodoRecurrenceEngine.buildCustomRecurrence(
+                                        unit: customRecurrenceUnit,
+                                        interval: customRecurrenceInterval,
+                                        daysOfWeek: Array(customRecurrenceDays),
+                                        endMode: customRecurrenceEndMode,
+                                        endDateKey: endKey,
+                                        numberOfOccurrences: customRecurrenceCount,
+                                        baseDateKey: effectiveDue,
+                                        existing: selectedRecurrence
+                                    )
+                                    recurrenceDirty = true
+                                    showCustomRecurrenceEditor = false
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 4)
                     }
                 }
 
@@ -457,6 +613,95 @@ struct TaskDetailSheet: View {
                     }
                 }
 
+                Section("标签（\(categories.count)/\(TodoCategoryHelper.maxCount)）") {
+                    if !categories.isEmpty {
+                        FlowLayout(spacing: 8, lineSpacing: 6) {
+                            ForEach(categories, id: \.self) { tag in
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(TodoColors.categoryAccentColor(for: tag))
+                                        .frame(width: 7, height: 7)
+                                    Text("#\(tag)")
+                                        .font(.caption.weight(.medium))
+                                    Button {
+                                        removeCategoryTag(tag)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("移除标签 \(tag)")
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            categories.count >= TodoCategoryHelper.maxCount
+                                ? "已达 \(TodoCategoryHelper.maxCount) 个标签上限"
+                                : "添加标签（如 工作 / 红色类别）",
+                            text: $newCategoryText
+                        )
+                        .disabled(categories.count >= TodoCategoryHelper.maxCount)
+                        .onSubmit {
+                            addCategoryTag(newCategoryText)
+                        }
+
+                        let canAdd = !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && categories.count < TodoCategoryHelper.maxCount
+                        if canAdd {
+                            Button("添加") {
+                                addCategoryTag(newCategoryText)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+
+                    let existingKeys = Set(categories.map { TodoCategoryHelper.tagKey($0) })
+                    let suggestions: [String] = {
+                        var seen = existingKeys
+                        var list: [String] = []
+                        for tag in availableCategories + TodoCategoryHelper.presets {
+                            let cleaned = TodoCategoryHelper.normalizeSingle(tag, maxCodePoints: TodoCategoryHelper.maxLength)
+                            guard !cleaned.isEmpty else { continue }
+                            let key = TodoCategoryHelper.canonicalKey(cleaned)
+                            guard !seen.contains(key) else { continue }
+                            seen.insert(key)
+                            list.append(cleaned)
+                            if list.count >= 10 { break }
+                        }
+                        return list
+                    }()
+                    if !suggestions.isEmpty && categories.count < TodoCategoryHelper.maxCount {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(suggestions, id: \.self) { tag in
+                                    Button {
+                                        addCategoryTag(tag, fromSuggestion: true)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Circle()
+                                                .fill(TodoColors.categoryAccentColor(for: tag))
+                                                .frame(width: 7, height: 7)
+                                            Text("+ \(tag)")
+                                                .font(.caption)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color(.secondarySystemBackground), in: Capsule())
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Section("备注") {
                     TextEditor(text: $noteText)
                         .scrollContentBackground(.hidden)
@@ -474,6 +719,36 @@ struct TaskDetailSheet: View {
                             noteDirty = true
                             saveErrorMessage = nil
                         }
+                }
+
+                if let attachmentManager {
+                    Section("图片附件（\(task.value.attachments.count)/20）") {
+                        TodoAttachmentStripView(
+                            task: task,
+                            isAuthenticated: isAuthenticated,
+                            attachmentsEnabled: attachmentsEnabled,
+                            attachmentManager: attachmentManager
+                        ) { attachment in
+                            _ = await onDeleteAttachment?(task.id, attachment.id)
+                        }
+
+                        if let attachmentLoadError {
+                            Text(attachmentLoadError)
+                                .font(.caption)
+                                .foregroundStyle(TodoColors.overdueRed)
+                        }
+
+                        if isAuthenticated && attachmentsEnabled {
+                            PhotosPicker(
+                                selection: $selectedPhotoItem,
+                                matching: .images,
+                                photoLibrary: .shared()
+                            ) {
+                                Label("从相册添加图片", systemImage: "photo.badge.plus")
+                            }
+                            .disabled(attachmentManager.uploadingTaskIds.contains(task.id.lowercased()))
+                        }
+                    }
                 }
 
                 if !task.value.safeLinkedResources.isEmpty {
@@ -544,13 +819,34 @@ struct TaskDetailSheet: View {
                     }
                 }
                 if !recurrenceDirty {
-                    selectedRecurrencePreset = latest.value.recurrence?.preset ?? .none
+                    selectedRecurrence = latest.value.recurrence
+                }
+                if !categoriesDirty {
+                    categories = TodoCategoryHelper.readTaskCategories(latest.value.categories)
                 }
                 if !noteDirty { noteText = TodoJson.extractPlainTextNote(latest.value.body) }
                 // Merge pending local checklist edits on top of latest server/local checklist unless full array draft is active
                 if !checklistFullArrayDirty {
                     let merged = TodoRepository.applyChecklistChanges(pendingChecklistChanges, to: latest.value.checklistItems)
                     checklistRows = Self.buildDraftRows(from: merged, preserving: checklistRows)
+                }
+            }
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                guard let newItem else { return }
+                selectedPhotoItem = nil
+                attachmentLoadError = nil
+                let targetTaskId = task.id
+                Task {
+                    do {
+                        guard let data = try await newItem.loadTransferable(type: Data.self) else {
+                            attachmentLoadError = "无法读取所选图片。"
+                            return
+                        }
+                        let filename = "photo.\(TodoAttachmentImageInspector.extensionForContentType(TodoAttachmentImageInspector.detectContentType(from: data) ?? "image/jpeg"))"
+                        _ = await onUploadAttachment?(targetTaskId, data, filename)
+                    } catch {
+                        attachmentLoadError = "读取相册图片失败：\(error.localizedDescription)"
+                    }
                 }
             }
             .confirmationDialog("确定删除这条待办？", isPresented: $confirmDelete, titleVisibility: .visible) {
@@ -704,7 +1000,7 @@ struct TaskDetailSheet: View {
         }
         let isReminderOnPatch: OptionalPatch<Bool> = reminderDirty ? .set(reminderEnabled) : .unchanged
         let recurrencePatch: OptionalPatch<TodoRecurrence?> = if recurrenceDirty {
-            .set(TodoRecurrenceEngine.buildRecurrence(preset: selectedRecurrencePreset, baseDateKey: selectedDueDate))
+            .set(selectedRecurrence)
         } else {
             .unchanged
         }
@@ -712,6 +1008,21 @@ struct TaskDetailSheet: View {
             .set(inMyDay ? TodoDateUtils.todayKey() : nil)
         } else {
             .unchanged
+        }
+
+        let pendingCategoryRaw = newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveCategories = categories
+        var effectiveCategoriesDirty = categoriesDirty
+        if !pendingCategoryRaw.isEmpty {
+            let mergeResult = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: pendingCategoryRaw)
+            if let error = mergeResult.error {
+                saveErrorMessage = error
+                return
+            }
+            effectiveCategories = mergeResult.next
+            if effectiveCategories != categories {
+                effectiveCategoriesDirty = true
+            }
         }
 
         let fullChecklistPatch: OptionalPatch<[TodoChecklistItem]> = checklistFullArrayDirty ? .set(checklistRows.map(\.item)) : .unchanged
@@ -730,8 +1041,14 @@ struct TaskDetailSheet: View {
             recurrencePatch,
             myDayPatch,
             fullChecklistPatch,
-            deltaChanges
+            deltaChanges,
+            effectiveCategoriesDirty ? .set(effectiveCategories) : .unchanged
         ) {
+            if !pendingCategoryRaw.isEmpty {
+                categories = effectiveCategories
+                newCategoryText = ""
+                categoriesDirty = effectiveCategoriesDirty
+            }
             saveErrorMessage = error
             return
         }
@@ -743,5 +1060,70 @@ struct TaskDetailSheet: View {
             }
         }
         dismiss()
+    }
+
+    private func addCategoryTag(_ raw: String, fromSuggestion: Bool = false) {
+        let merged = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: raw)
+        if let error = merged.error {
+            saveErrorMessage = error
+            return
+        }
+        saveErrorMessage = nil
+        if !fromSuggestion {
+            newCategoryText = ""
+        }
+        guard merged.next != categories else { return }
+        categories = merged.next
+        categoriesDirty = true
+    }
+
+    private func removeCategoryTag(_ tag: String) {
+        let key = TodoCategoryHelper.tagKey(tag)
+        let next = categories.filter { TodoCategoryHelper.tagKey($0) != key }
+        guard next != categories else { return }
+        categories = next
+        categoriesDirty = true
+        saveErrorMessage = nil
+    }
+
+    private func prepareCustomRecurrenceDraft() {
+        let patternType = selectedRecurrence?.pattern.type.lowercased() ?? ""
+        switch patternType {
+        case "daily":
+            customRecurrenceUnit = .daily
+        case "absolutemonthly", "relativemonthly":
+            customRecurrenceUnit = .monthly
+        case "absoluteyearly", "relativeyearly":
+            customRecurrenceUnit = .yearly
+        default:
+            customRecurrenceUnit = .weekly
+        }
+        customRecurrenceInterval = min(99, max(1, selectedRecurrence?.pattern.interval ?? 1))
+        let existingDays = Set((selectedRecurrence?.pattern.daysOfWeek ?? []).map { $0.lowercased() })
+        if !existingDays.isEmpty {
+            customRecurrenceDays = existingDays
+        } else {
+            let cal = TodoDateUtils.gregorianCalendar()
+            let anchorDate = selectedDueDate.flatMap { TodoDateUtils.date(fromKey: $0, calendar: cal) } ?? Date()
+            let weekday = cal.component(.weekday, from: anchorDate)
+            let names = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
+            customRecurrenceDays = [names[max(0, min(6, weekday - 1))]]
+        }
+        let rangeType = selectedRecurrence?.range?.type.lowercased() ?? ""
+        let cal = TodoDateUtils.gregorianCalendar()
+        if rangeType == "enddate",
+           let endStr = selectedRecurrence?.range?.endDate,
+           let parsedEnd = TodoDateUtils.date(fromKey: endStr, calendar: cal)
+        {
+            customRecurrenceEndMode = .endDate
+            customRecurrenceEndDate = parsedEnd
+        } else if rangeType == "numbered", let count = selectedRecurrence?.range?.numberOfOccurrences {
+            customRecurrenceEndMode = .numbered
+            customRecurrenceCount = min(999, max(1, count))
+        } else {
+            customRecurrenceEndMode = .noEnd
+            customRecurrenceEndDate = cal.date(byAdding: .day, value: 30, to: Date()) ?? Date()
+            customRecurrenceCount = 5
+        }
     }
 }

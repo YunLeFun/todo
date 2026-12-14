@@ -10,17 +10,32 @@ struct SharedHelpSheet: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("核心优势") {
-                    VStack(alignment: .leading, spacing: 6) {
+            List {
+                Section {
+                    VStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(TodoColors.accent.opacity(0.14))
+                                .frame(width: 54, height: 54)
+                            Image(systemName: "person.2.fill")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(TodoColors.accent)
+                        }
+
                         Text("不用学 GitHub Issue，发个链接就能一起用")
-                            .font(.subheadline.weight(.semibold))
-                        Text("把某个项目拆成共享清单发给朋友、同事或客户，对方打开链接或在本 App 输入口令，就能一起补充待办、拆分子步骤并勾选完成。")
+                            .font(.headline.weight(.bold))
+                            .multilineTextAlignment(.center)
+
+                        Text("把项目拆成共享清单发给朋友、同事或客户，对方打开链接或输入口令即可共同补充待办与勾选完成。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
                     }
-                    .padding(.vertical, 2)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
                 }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
 
                 Section("三步开始协作") {
                     stepRow(
@@ -41,21 +56,41 @@ struct SharedHelpSheet: View {
                 }
 
                 Section("分工权限与隐私边界") {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("拥有者与协作者权限清晰", systemImage: "person.2.badge.key")
-                            .font(.caption.weight(.semibold))
-                        Text("所有人均可增改待办、完成与指派负责人；删除待办仅限清单拥有者或该待办创建者；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(TodoColors.accent.opacity(0.14))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "person.2.badge.key.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(TodoColors.accent)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("拥有者与协作者权限清晰")
+                                .font(.subheadline.weight(.semibold))
+                            Text("所有人均可增改待办、完成与指派负责人；删除待办仅限清单拥有者或该待办创建者；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.vertical, 2)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        Label("个人隐私数据严格隔离", systemImage: "lock.shield")
-                            .font(.caption.weight(.semibold))
-                        Text("共享待办仅包含标题、状态、重要度、纯文本备注、截止日期、子步骤与 HTTP(S) 链接；不会混入你的「我的一天」、重复规则、本地闹钟提醒、小组件、COS 附件或 JSON 个人备份。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                    HStack(alignment: .top, spacing: 12) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(TodoColors.inboxTeal.opacity(0.14))
+                                .frame(width: 30, height: 30)
+                            Image(systemName: "lock.shield.fill")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(TodoColors.inboxTeal)
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("个人隐私数据严格隔离")
+                                .font(.subheadline.weight(.semibold))
+                            Text("共享待办仅包含标题、状态、重要度、纯文本备注、截止日期、子步骤与 HTTP(S) 链接；不会混入你的「我的一天」、重复规则、本地闹钟提醒、小组件、COS 附件或 JSON 个人备份。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .padding(.vertical, 2)
                 }
@@ -66,31 +101,62 @@ struct SharedHelpSheet: View {
                             dismiss()
                             onOpenCreate()
                         } label: {
-                            Label("立即新建共享清单", systemImage: "person.2.badge.plus")
-                                .fontWeight(.semibold)
+                            HStack(spacing: 6) {
+                                Image(systemName: "person.2.badge.plus")
+                                Text("立即新建共享清单")
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TodoColors.accent)
+                        .controlSize(.large)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 8, trailing: 14))
+
                         Button {
                             dismiss()
                             onOpenJoin()
                         } label: {
-                            Label("我有链接，立即加入", systemImage: "link.badge.plus")
+                            HStack(spacing: 6) {
+                                Image(systemName: "link.badge.plus")
+                                Text("我有链接，立即加入")
+                            }
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(.bordered)
+                        .tint(TodoColors.accent)
+                        .controlSize(.large)
+                        .listRowInsets(EdgeInsets(top: 4, leading: 14, bottom: 10, trailing: 14))
                     } else {
                         Button {
                             dismiss()
                             onOpenSignIn()
                         } label: {
-                            Label("登录云乐坊账号以开启", systemImage: "person.crop.circle.badge.checkmark")
-                                .fontWeight(.semibold)
+                            HStack(spacing: 6) {
+                                Image(systemName: "person.crop.circle.badge.checkmark")
+                                Text("登录云乐坊账号以开启")
+                            }
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
                         }
+                        .buttonStyle(.borderedProminent)
+                        .tint(TodoColors.accent)
+                        .controlSize(.large)
+                        .listRowInsets(EdgeInsets(top: 10, leading: 14, bottom: 10, trailing: 14))
                     }
                 }
+                .listRowBackground(Color.clear)
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("共享清单使用指南")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
                 }
             }
         }
@@ -101,7 +167,7 @@ struct SharedHelpSheet: View {
             Text(number)
                 .font(.caption.weight(.bold))
                 .foregroundStyle(.white)
-                .frame(width: 20, height: 20)
+                .frame(width: 22, height: 22)
                 .background(TodoColors.accent, in: Circle())
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)

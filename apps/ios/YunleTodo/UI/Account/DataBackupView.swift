@@ -7,6 +7,8 @@ struct DataBackupView: View {
     let snapshot: TodoUiSnapshot
     let onExportBackupJson: () -> String
     let onImportBackupJson: (_ rawJson: String, _ expectedUid: String, _ expectedSessionId: String?) throws -> BackupImportOutcome
+    var microsoftSyncStore: MicrosoftTodoSyncStore? = nil
+    var onCloudTodosSynced: (() async -> Void)? = nil
 
     @Environment(\.openURL) private var openURL
 
@@ -86,10 +88,12 @@ struct DataBackupView: View {
                 Text("仅导出或恢复当前分区（\(partitionLabel)）的清单与待办，导入时自动跳过已存在记录。")
             }
 
-            if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
-                Section("从其他应用迁移") {
+            if !TodoConfig.webOrigin.isEmpty,
+               let migrationUrl = URL(string: "\(TodoConfig.webOrigin)/?action=microsoft-import")
+            {
+                Section {
                     Button {
-                        openURL(webUrl)
+                        openURL(migrationUrl)
                     } label: {
                         HStack(spacing: 12) {
                             SettingsIconBadge(
@@ -97,15 +101,40 @@ struct DataBackupView: View {
                                 color: TodoColors.plannedPurple
                             )
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("从微软 To Do 一键导入")
+                                Text("在网页版打开搬家向导")
                                     .foregroundStyle(.primary)
-                                Text("通过网页版授权并迁移清单与任务")
+                                Text("支持按清单预览、去重补录与导出迁移报告")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
                             SettingsExternalLinkTrailing()
                         }
+                    }
+
+                    if authSnapshot.status == .authenticated,
+                       let microsoftSyncStore,
+                       microsoftSyncStore.status?.connected == true
+                    {
+                        Button("断开并清理旧版云端授权", role: .destructive) {
+                            Task { await microsoftSyncStore.disconnect() }
+                        }
+                        .disabled(microsoftSyncStore.isDisconnecting)
+
+                        if let err = microsoftSyncStore.lastError {
+                            Text(err)
+                                .font(.caption)
+                                .foregroundStyle(TodoColors.overdueRed)
+                        }
+                    }
+                } header: {
+                    Text("从微软 To Do 搬家")
+                } footer: {
+                    Text("通过网页版发起短时只读授权进行单向搬家，不会改动微软侧原有任务；完成后自动同步到本机。")
+                }
+                .task(id: "\(authSnapshot.uid ?? "")|\(authSnapshot.sessionId ?? "")") {
+                    if authSnapshot.status == .authenticated, let microsoftSyncStore {
+                        await microsoftSyncStore.refreshStatus()
                     }
                 }
             }

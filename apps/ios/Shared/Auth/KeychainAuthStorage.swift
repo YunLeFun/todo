@@ -25,6 +25,20 @@ nonisolated final class KeychainAuthStorage: AuthSessionStorage, @unchecked Send
     private let nowMs: @Sendable () -> Int64
     private let lock = NSLock()
 
+    #if os(macOS)
+    private let sessionAccount = "todo-macos-session"
+    private let pendingFlowAccount = "todo-macos-pending-flow"
+
+    init(
+        service: String = Bundle.main.bundleIdentifier ?? "fun.yunle.todo.macos",
+        accessGroup: String? = nil,
+        nowMs: @escaping @Sendable () -> Int64 = { TodoDateUtils.currentEpochMillis() }
+    ) {
+        self.service = service
+        self.accessGroup = accessGroup
+        self.nowMs = nowMs
+    }
+    #else
     private let sessionAccount = "todo-ios-session"
     private let pendingFlowAccount = "todo-ios-pending-flow"
 
@@ -37,6 +51,7 @@ nonisolated final class KeychainAuthStorage: AuthSessionStorage, @unchecked Send
         self.accessGroup = accessGroup
         self.nowMs = nowMs
     }
+    #endif
 
     func readSession() throws -> PersistedAuthSession? {
         lock.lock()
@@ -101,6 +116,9 @@ nonisolated final class KeychainAuthStorage: AuthSessionStorage, @unchecked Send
         ]
         if let accessGroup, !accessGroup.isEmpty {
             query[kSecAttrAccessGroup as String] = accessGroup
+            #if os(macOS)
+            query[kSecUseDataProtectionKeychain as String] = true
+            #endif
         }
         return query
     }

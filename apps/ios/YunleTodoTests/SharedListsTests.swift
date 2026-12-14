@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import YunleTodo
+@testable import YunTodo
 
 nonisolated final class SharedListsTests: XCTestCase {
     private final class MockSharedListApiClient: SharedListApiClientProtocol, @unchecked Sendable {
@@ -402,6 +402,88 @@ nonisolated final class SharedListsTests: XCTestCase {
             result.included[0].value.linkedResources?.first?.displayName?.unicodeScalars.count,
             SharedCopyProjection.maxLinkDisplayNameCodePoints
         )
+    }
+
+    func testSharedPresentationFormatterFormatsDatesUrlsAndAvatars() throws {
+        let tz = try XCTUnwrap(TimeZone(identifier: "Asia/Shanghai"))
+        let now = try XCTUnwrap(SharedPresentationFormatter.parseISODate("2026-12-14T15:05:37.000+08:00"))
+
+        XCTAssertEqual(
+            SharedPresentationFormatter.formatExpiryShort("2026-12-21T15:05:37.514+08:00", now: now, timeZone: tz),
+            "12月21日 15:05"
+        )
+        XCTAssertEqual(
+            SharedPresentationFormatter.formatExpiryDetail("2026-12-21T15:05:37.514+08:00", now: now, timeZone: tz),
+            "剩余 7 天 · 12月21日 15:05 到期"
+        )
+        XCTAssertEqual(
+            SharedPresentationFormatter.formatExpiryDetail("2026-12-14T20:05:37Z", now: now, timeZone: tz),
+            "剩余 13 小时 · 12月15日 04:05 到期"
+        )
+        XCTAssertEqual(
+            SharedPresentationFormatter.formatExpiryDetail("2026-12-14T15:30:00+08:00", now: now, timeZone: tz),
+            "即将过期（不足 1 小时）"
+        )
+        XCTAssertEqual(
+            SharedPresentationFormatter.formatExpiryDetail("2026-12-14T14:00:00+08:00", now: now, timeZone: tz),
+            "已过期"
+        )
+        XCTAssertEqual(
+            SharedPresentationFormatter.compactInviteURL("https://todo.yunle.fun/join#token=8Gn0fOzSRtVngHWf65LyWikNO6mlQGHC"),
+            "todo.yunle.fun/join#token=8Gn0…QGHC"
+        )
+        XCTAssertEqual(SharedPresentationFormatter.avatarInitial(displayName: "云游君", uid: "u-1"), "云")
+        XCTAssertEqual(SharedPresentationFormatter.avatarInitial(displayName: "  ", uid: "abc123"), "A")
+        let tone1 = SharedPresentationFormatter.avatarToneIndex(uid: "owner-uid", displayName: "Alice")
+        let tone2 = SharedPresentationFormatter.avatarToneIndex(uid: "owner-uid", displayName: "Alice")
+        XCTAssertEqual(tone1, tone2)
+        XCTAssertTrue((0..<6).contains(tone1))
+    }
+
+    func testSharedTaskValueCategoriesEncodingAndProjectionFallbackDrop() throws {
+        let encoder = JSONEncoder()
+        let preservedData = try encoder.encode(SharedTaskValue(title: "保留标签", status: "notStarted", categories: nil))
+        let preservedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: preservedData) as? [String: Any])
+        XCTAssertNil(preservedObj["categories"])
+
+        let clearedData = try encoder.encode(SharedTaskValue(title: "清空标签", status: "notStarted", categories: []))
+        let clearedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: clearedData) as? [String: Any])
+        XCTAssertEqual(clearedObj["categories"] as? [String], [])
+
+        let taggedData = try encoder.encode(SharedTaskValue(title: "带标签", status: "notStarted", categories: ["工作", "P0"]))
+        let decodedTagged = try JSONDecoder().decode(SharedTaskValue.self, from: taggedData)
+        XCTAssertEqual(decodedTagged.categories, ["工作", "P0"])
+
+        let manyCats = (0..<12).map { "Tag\($0)" }
+        let normalTask = TodoTaskItem(
+            id: "t-cats",
+            version: 1,
+            value: TodoTaskValue(title: "超多标签", status: .notStarted, categories: manyCats, rawJson: "{}"),
+            updatedAt: "2026-12-14T00:00:00Z"
+        )
+        let nearLimitTask = TodoTaskItem(
+            id: "t-near-limit",
+            version: 1,
+            value: TodoTaskValue(
+                title: "临界体积",
+                status: .notStarted,
+                body: TodoBody(content: String(repeating: "x", count: 32580), contentType: "text"),
+                categories: [
+                    "超长标签一二三四五六", "第二个标签名字很长", "第三个标签名字很长", "第四个标签",
+                    "第五个标签", "第六个标签", "第七个标签", "第八个标签", "第九个标签", "第十个标签",
+                ],
+                rawJson: "{}"
+            ),
+            updatedAt: "2026-12-14T00:00:00Z"
+        )
+
+        let projected = SharedCopyProjection.projectPersonalTasks([normalTask, nearLimitTask])
+        XCTAssertEqual(projected.included.count, 2)
+        XCTAssertTrue(projected.skippedTitles.isEmpty)
+        XCTAssertEqual(projected.included[0].value.categories?.count, TodoCategoryHelper.maxCount)
+        XCTAssertNil(projected.included[1].value.categories)
+        XCTAssertEqual(projected.categoriesTrimmedCount, 2)
+        XCTAssertTrue(projected.downgradeSummaryLines.contains { $0.contains("标签") })
     }
 }
 

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct JoinSharedListSheet: View {
     @Bindable var store: SharedListsStore
@@ -37,9 +38,35 @@ struct JoinSharedListSheet: View {
             previewForSessionId == store.activeSessionId
 
         NavigationStack {
-            Form {
-                Section("粘贴邀请链接或口令") {
+            List {
+                Section {
+                    VStack(spacing: 10) {
+                        ZStack {
+                            Circle()
+                                .fill(TodoColors.accent.opacity(0.14))
+                                .frame(width: 52, height: 52)
+                            Image(systemName: "link.badge.plus")
+                                .font(.title2.weight(.semibold))
+                                .foregroundStyle(TodoColors.accent)
+                        }
+
+                        Text("加入共享清单")
+                            .font(.title3.weight(.bold))
+
+                        Text("粘贴伙伴发来的邀请链接或口令，核验后即可协作")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 4)
+                }
+                .listRowBackground(Color.clear)
+                .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 4, trailing: 16))
+
+                Section("邀请链接或口令") {
                     TextField("https://.../join#token=...", text: $rawInput, axis: .vertical)
+                        .lineLimit(2...4)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .onChange(of: rawInput) { _, _ in
@@ -53,55 +80,129 @@ struct JoinSharedListSheet: View {
                             invalidatePreview()
                         }
 
-                    Button {
-                        Task { await loadPreview(token: extractedToken) }
-                    } label: {
-                        if isLoadingPreview {
-                            HStack {
-                                ProgressView().controlSize(.small)
-                                Text("正在核验邀请…")
+                    HStack(spacing: 10) {
+                        Button {
+                            if let pasted = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+                               !pasted.isEmpty
+                            {
+                                rawInput = pasted
+                                errorMessage = nil
+                                if let token = SharedInviteTokenParser.extractToken(from: pasted) {
+                                    Task { await loadPreview(token: token) }
+                                }
                             }
-                        } else {
-                            Label("核验邀请详情", systemImage: "magnifyingglass")
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "doc.on.clipboard")
+                                Text("从剪贴板粘贴")
+                            }
+                            .font(.subheadline)
                         }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(TodoColors.accent)
+                        .disabled(isLoadingPreview || isJoining)
+
+                        Spacer()
+
+                        Button {
+                            Task { await loadPreview(token: extractedToken) }
+                        } label: {
+                            if isLoadingPreview {
+                                HStack(spacing: 6) {
+                                    ProgressView().controlSize(.small)
+                                    Text("核验中…")
+                                }
+                            } else {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "magnifyingglass")
+                                    Text("核验详情")
+                                }
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(extractedToken == nil || isLoadingPreview || isJoining)
                     }
-                    .disabled(extractedToken == nil || isLoadingPreview || isJoining)
                 }
 
                 if previewMatchesCurrent, let preview {
                     Section("邀请详情") {
-                        LabeledContent("共享清单", value: preview.listTitle)
-                        if let owner = preview.ownerDisplayName {
-                            LabeledContent("创建者", value: owner)
-                        }
-                        LabeledContent("当前成员", value: "\(preview.memberCount)/\(preview.maxMembers)")
-                        LabeledContent("过期时间", value: preview.expiresAt)
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                SharedMemberAvatarCircle(
+                                    displayName: preview.ownerDisplayName ?? "协作者",
+                                    uid: preview.listId,
+                                    size: 42
+                                )
 
-                        Button {
-                            Task { await join(token: extractedToken) }
-                        } label: {
-                            if isJoining {
-                                HStack {
-                                    ProgressView().controlSize(.small)
-                                    Text("加入中…")
+                                VStack(alignment: .leading, spacing: 3) {
+                                    if let owner = preview.ownerDisplayName, !owner.isEmpty {
+                                        Text("\(owner) 邀请你加入")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(preview.listTitle)
+                                        .font(.headline.weight(.semibold))
+                                        .lineLimit(2)
                                 }
-                            } else {
-                                Text(preview.alreadyMember ? "进入共享清单" : "确认加入共享清单")
-                                    .fontWeight(.semibold)
                             }
+
+                            HStack(spacing: 8) {
+                                Text("成员 \(preview.memberCount)/\(preview.maxMembers)")
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(TodoColors.accent.opacity(0.12), in: Capsule())
+                                    .foregroundStyle(TodoColors.accent)
+
+                                Text(SharedPresentationFormatter.formatExpiryDetail(preview.expiresAt))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            Button {
+                                Task { await join(token: extractedToken) }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if isJoining {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                            .tint(.white)
+                                    } else {
+                                        Image(systemName: preview.alreadyMember ? "arrow.right.circle.fill" : "checkmark.circle.fill")
+                                    }
+                                    Text(
+                                        isJoining
+                                            ? "加入中…"
+                                            : (preview.alreadyMember ? "进入共享清单" : "确认加入共享清单")
+                                    )
+                                    .fontWeight(.semibold)
+                                }
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(TodoColors.accent)
+                            .controlSize(.large)
+                            .disabled(isJoining || !previewMatchesCurrent)
                         }
-                        .disabled(isJoining || !previewMatchesCurrent)
+                        .padding(.vertical, 4)
                     }
                 }
 
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(TodoColors.overdueRed)
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(TodoColors.overdueRed)
+                            Text(errorMessage)
+                                .font(.caption)
+                                .foregroundStyle(TodoColors.overdueRed)
+                        }
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .scrollDismissesKeyboard(.interactively)
             .navigationTitle("加入共享清单")
             .navigationBarTitleDisplayMode(.inline)

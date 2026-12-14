@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import YunleTodo
+@testable import YunTodo
 
 nonisolated final class TodoRepositoryTests: XCTestCase {
     @MainActor
@@ -420,5 +420,142 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         XCTAssertEqual(repo.getTask(taskId: t1.id)?.version, versionsBefore[1])
         XCTAssertEqual(repo.getTask(taskId: t2.id)?.version, versionsBefore[2])
         XCTAssertGreaterThan(repo.getTask(taskId: t3.id)?.version ?? 0, versionsBefore[0])
+    }
+
+    @MainActor
+    func testCreateTaskCategoriesRecurringInheritanceAndBackupCategoryValidation() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let today = Calendar(identifier: .gregorian).date(from: DateComponents(year: 2026, month: 12, day: 10))!
+        let rec = TodoRecurrenceEngine.buildRecurrence(preset: .weekly, baseDateKey: "2026-12-10", today: today)
+        let created = try XCTUnwrap(repo.createTask(
+            title: "带标签周报",
+            dueDateKey: "2026-12-10",
+            recurrence: rec,
+            categories: ["工作", "P0"]
+        ))
+        XCTAssertEqual(created.value.categories, ["工作", "P0"])
+
+        let completion = try XCTUnwrap(repo.toggleTaskCompletedWithOutcome(taskId: created.id, today: today))
+        let spawnedId = try XCTUnwrap(completion.spawnedNextId)
+        let spawned = try XCTUnwrap(repo.getTask(taskId: spawnedId))
+        XCTAssertEqual(spawned.value.categories, ["工作", "P0"])
+
+        let badNonString = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-bad","kind":"task","value":{"title":"坏标签","categories":[123]}}]}"#
+        XCTAssertThrowsError(try repo.importBackupJson(badNonString))
+        XCTAssertNil(repo.getTask(taskId: "t-cat-bad"))
+
+        let badNul = #"{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-nul","kind":"task","value":{"title":"空字符","categories":["bad\u0000tag"]}}]}"#
+        XCTAssertThrowsError(try repo.importBackupJson(badNul))
+        XCTAssertNil(repo.getTask(taskId: "t-cat-nul"))
+    }
+
+    @MainActor
+    func testApplyAuthoritativeServerRecordPreservesPendingEditsMergesAttachmentsAndRebasesVersion() throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let uid = "uid-att-rebase"
+        repo.setActiveSession(uid: uid, sessionId: "sess-1")
+        let taskId = "11111111-1111-4111-8111-111111111111"
+        let initialRecord = TodoRecord(
+            id: taskId,
+            kind: .task,
+            version: 1,
+            valueJson: #"{"title":"原始标题","status":"notStarted","importance":"normal"}"#,
+            updatedAt: "2026-12-14T00:00:00Z"
+        )
+        try store.putRecords(uid: uid, records: [initialRecord])
+        repo.refreshSnapshot()
+
+        // User edits title locally (enqueues queued mutation at version 1)
+        _ = repo.updateTask(taskId: taskId, title: "用户本地新标题")
+        let pendingBefore = store.listMutations(uid: uid)
+        XCTAssertEqual(pendingBefore.count, 1)
+        XCTAssertEqual(pendingBefore[0].version, 1)
+
+        // Meanwhile server commits an attachment and returns authoritative record at version 2 (with old title)
+        let serverAttRecord = TodoRecord(
+            id: taskId,
+            kind: .task,
+            version: 2,
+            valueJson: #"{"title":"原始标题","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"}]}"#,
+            updatedAt: "2026-12-14T00:01:00Z"
+        )
+        XCTAssertTrue(repo.applyAuthoritativeServerRecord(uid: uid, record: serverAttRecord))
+
+        // Local record must preserve user's unsynced title AND adopt server's attachment + bumped version
+        let mergedTask = try XCTUnwrap(repo.getTask(taskId: taskId))
+        XCTAssertEqual(mergedTask.version, 2)
+        XCTAssertEqual(mergedTask.value.title, "用户本地新标题")
+        XCTAssertEqual(mergedTask.value.attachments.map(\.id), ["att_1"])
+
+        // Pending mutation must carry rotated mutationId, version=2, updated baseValueJson AND merged attachments while keeping new title
+        let pendingAfter = store.listMutations(uid: uid)
+        XCTAssertEqual(pendingAfter.count, 1)
+        XCTAssertNotEqual(pendingAfter[0].mutationId, pendingBefore[0].mutationId)
+        XCTAssertEqual(pendingAfter[0].version, 2)
+        XCTAssertEqual(pendingAfter[0].baseValueJson, serverAttRecord.valueJson)
+        let mutParsed = try XCTUnwrap(pendingAfter[0].valueJson.flatMap { TodoJson.parseTaskValue($0) })
+        XCTAssertEqual(mutParsed.title, "用户本地新标题")
+        XCTAssertEqual(mutParsed.attachments.map(\.id), ["att_1"])
+
+        // 1) When another device modified a non-attachment field before attachment commit (even if version == +1),
+        // queued_mutations MUST stay completely immutable (same mutationId, version, valueJson, baseValueJson).
+        let remoteConflictAtNextVersion = TodoRecord(
+            id: taskId,
+            kind: .task,
+            version: 3,
+            valueJson: #"{"title":"另一台设备同版本修改","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"},{"id":"att_2","name":"pic2.png","contentType":"image/png","size":456,"sha256":"def"}]}"#,
+            updatedAt: "2026-12-14T00:02:00Z"
+        )
+        XCTAssertTrue(repo.applyAuthoritativeServerRecord(uid: uid, record: remoteConflictAtNextVersion))
+        let pendingAfterConflict = store.listMutations(uid: uid)
+        XCTAssertEqual(pendingAfterConflict, pendingAfter)
+        let localAfterConflict = try XCTUnwrap(repo.getTask(taskId: taskId))
+        XCTAssertEqual(localAfterConflict.version, 2)
+        XCTAssertEqual(localAfterConflict.value.title, "用户本地新标题")
+        XCTAssertEqual(localAfterConflict.value.attachments.map(\.id), ["att_1", "att_2"])
+
+        // 2) When another device modified the task before attachment commit (serverRecord.version > pending.version + 1),
+        // version must NOT be promoted so the pending edit still triggers 409 conflict checks instead of overwriting remote edits.
+        let skippedVerRecord = TodoRecord(
+            id: taskId,
+            kind: .task,
+            version: 5,
+            valueJson: #"{"title":"另一台设备的更新","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"},{"id":"att_2","name":"pic2.png","contentType":"image/png","size":456,"sha256":"def"}]}"#,
+            updatedAt: "2026-12-14T00:05:00Z"
+        )
+        XCTAssertTrue(repo.applyAuthoritativeServerRecord(uid: uid, record: skippedVerRecord))
+        let stillPending = store.listMutations(uid: uid)
+        XCTAssertEqual(stillPending, pendingAfter)
+        let localAfterSkip = try XCTUnwrap(repo.getTask(taskId: taskId))
+        XCTAssertEqual(localAfterSkip.version, 2)
+        XCTAssertEqual(localAfterSkip.value.title, "用户本地新标题")
+        XCTAssertEqual(localAfterSkip.value.attachments.map(\.id), ["att_1", "att_2"])
+
+        // 3) Already-attempted pending mutation (attempts > 0) must stay completely immutable even on attachment-only +1
+        var attemptedMut = pendingAfter[0]
+        attemptedMut.attempts = 1
+        try store.putMutation(attemptedMut)
+        let nextAttachmentOnlyRecord = TodoRecord(
+            id: taskId,
+            kind: .task,
+            version: 3,
+            valueJson: #"{"title":"原始标题","status":"notStarted","importance":"normal","attachments":[{"id":"att_1","name":"pic.png","contentType":"image/png","size":123,"sha256":"abc"},{"id":"att_3","name":"pic3.png","contentType":"image/png","size":789,"sha256":"ghi"}]}"#,
+            updatedAt: "2026-12-14T00:06:00Z"
+        )
+        XCTAssertTrue(repo.applyAuthoritativeServerRecord(uid: uid, record: nextAttachmentOnlyRecord))
+        XCTAssertEqual(store.listMutations(uid: uid), [attemptedMut])
+        let localAfterAttempted = try XCTUnwrap(repo.getTask(taskId: taskId))
+        XCTAssertEqual(localAfterAttempted.version, 2)
+        XCTAssertEqual(localAfterAttempted.value.attachments.map(\.id), ["att_1", "att_3"])
     }
 }

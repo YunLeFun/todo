@@ -1,7 +1,7 @@
 import Foundation
 import SwiftUI
 import XCTest
-@testable import YunleTodo
+@testable import YunTodo
 
 nonisolated final class TodoCompletionFeedbackTests: XCTestCase {
     private func makeTask(

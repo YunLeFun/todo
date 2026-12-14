@@ -174,6 +174,7 @@ struct TodoRootView: View {
             TaskDetailSheet(
                 task: latest,
                 lists: snapshot.lists,
+                availableCategories: TodoCategoryHelper.availableCategories(from: snapshot.tasks),
                 onRequestNotificationPermission: {
                     await container.notificationScheduler.requestAuthorizationIfNeeded()
                 },
@@ -184,7 +185,18 @@ struct TodoRootView: View {
                         status: isCompleted ? .completed : .notStarted
                     ) != nil
                 },
-                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, recurrence, myDayDate, checklistItems, checklistChanges in
+                attachmentManager: container.attachmentManager,
+                isAuthenticated: authSnapshot.status == .authenticated,
+                attachmentsEnabled: container.entitlements?.attachments.enabled ?? true,
+                onUploadAttachment: { taskId, data, filename in
+                    guard repo.activeUid == sheetUid else { return false }
+                    return await container.uploadTaskAttachment(taskId: taskId, data: data, filename: filename)
+                },
+                onDeleteAttachment: { taskId, attachmentId in
+                    guard repo.activeUid == sheetUid else { return false }
+                    return await container.deleteTaskAttachment(taskId: taskId, attachmentId: attachmentId)
+                },
+                onSave: { taskId, title, completed, important, listId, dueDateKey, noteText, reminderDateTime, isReminderOn, recurrence, myDayDate, checklistItems, checklistChanges, categories in
                     guard repo.activeUid == sheetUid else {
                         return "账号已切换，已取消保存以免写入错误账号"
                     }
@@ -200,6 +212,7 @@ struct TodoRootView: View {
                         isReminderOn: isReminderOn,
                         recurrence: recurrence,
                         myDayDate: myDayDate,
+                        categories: categories,
                         checklistItems: checklistItems,
                         checklistChanges: checklistChanges
                     )
@@ -269,6 +282,10 @@ struct TodoRootView: View {
                 },
                 onImportBackupJson: { rawJson, expectedUid, expectedSessionId in
                     try repo.importBackupJson(rawJson, expectedUid: expectedUid, expectedSessionId: expectedSessionId)
+                },
+                microsoftSyncStore: container.microsoftSyncStore,
+                onCloudTodosSynced: {
+                    await container.syncNow()
                 },
                 accountClient: container.makeAccountClient(),
                 onAccountDeletionSubmitted: {
@@ -608,13 +625,14 @@ struct TodoRootView: View {
             onSelectTask: { task in
                 selectedTaskForDetail = task
             },
-            onQuickAdd: { title, listId, important, dueDateKey, myDayDate in
+            onQuickAdd: { title, listId, important, dueDateKey, myDayDate, categories in
                 repo.createTask(
                     title: title,
                     listId: listId,
                     important: important,
                     dueDateKey: dueDateKey,
-                    myDayDate: myDayDate
+                    myDayDate: myDayDate,
+                    categories: categories
                 ) != nil
             },
             onRenameCustomList: { listId in

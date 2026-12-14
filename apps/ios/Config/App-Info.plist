@@ -24,6 +24,8 @@
   <string>$(TODO_PRIVACY_POLICY_URL)</string>
   <key>TodoAccountManagementUrl</key>
   <string>$(TODO_ACCOUNT_MANAGEMENT_URL)</string>
+  <key>LSHasLocalizedDisplayName</key>
+  <true/>
   <key>ITSAppUsesNonExemptEncryption</key>
   <false/>
   <key>BGTaskSchedulerPermittedIdentifiers</key>

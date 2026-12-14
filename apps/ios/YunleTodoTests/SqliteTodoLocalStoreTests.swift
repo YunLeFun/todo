@@ -1,7 +1,7 @@
 import Foundation
 import SQLite3
 import XCTest
-@testable import YunleTodo
+@testable import YunTodo
 
 nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
     private func makeTempDBURL() -> URL {
@@ -344,5 +344,51 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
             }
         )
         XCTAssertNil(TodoJson.parseTaskValue(try XCTUnwrap(shared.valueJson))?.listId)
+    }
+
+    func testResolveDroppedMutationSkipsWhenVersionRebasedInQueue() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let uid = "u-rebase-drop"
+        let valueJson = TodoJson.buildNewTaskJson(title: "附件并发")
+        let mut = QueuedMutation(
+            uid: uid,
+            mutationId: "mut-rebase",
+            id: "task-rebase",
+            kind: .task,
+            version: 2,
+            valueJson: valueJson,
+            createdAt: 100
+        )
+        let localRec = TodoRecord(
+            id: "task-rebase",
+            kind: .task,
+            version: 2,
+            valueJson: valueJson,
+            updatedAt: "2026-12-01T08:05:00Z"
+        )
+        try store.enqueueMutationAndRecord(uid: uid, mutation: mut, record: localRec)
+
+        let conflictServerRec = TodoRecord(
+            id: "task-rebase",
+            kind: .task,
+            version: 1,
+            valueJson: TodoJson.buildNewTaskJson(title: "旧版冲突"),
+            updatedAt: "2026-12-01T08:01:00Z"
+        )
+        let dropped = try store.resolveDroppedMutation(
+            uid: uid,
+            mutationId: "mut-rebase",
+            upsertRecord: conflictServerRec,
+            deleteRecordId: nil,
+            resetCursor: false,
+            cancelDependents: true,
+            expectedVersion: 1
+        )
+        XCTAssertFalse(dropped)
+        XCTAssertEqual(store.listMutations(uid: uid).map(\.version), [2])
+        XCTAssertEqual(store.getRecord(uid: uid, id: "task-rebase")?.version, 2)
     }
 }

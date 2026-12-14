@@ -5,6 +5,19 @@ nonisolated enum WorkspaceRoute: Hashable, Sendable {
     case shared(String)
 }
 
+nonisolated enum CreateSharedOrigin: Equatable, Sendable {
+    case new
+    case quickCopy
+}
+
+nonisolated struct CreateSharedListRequest: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let sourceListId: String?
+    let origin: CreateSharedOrigin
+    let uid: String
+    let sessionId: String?
+}
+
 nonisolated enum SharedListRole: String, Codable, Hashable, Sendable {
     case owner
     case editor
@@ -96,6 +109,7 @@ nonisolated struct SharedTaskValue: Codable, Equatable, Hashable, Sendable {
     var checklistItems: [SharedChecklistItem]?
     var linkedResources: [SharedLinkedResource]?
     var assigneeUid: String?
+    var categories: [String]? = nil
 
     var isCompleted: Bool { status == "completed" }
     var isImportant: Bool { importance == "high" }
@@ -194,6 +208,7 @@ nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
     var droppedInvalidLinkCount: Int
     var truncatedLinkCount: Int = 0
     var truncatedChecklistCount: Int
+    var categoriesTrimmedCount: Int = 0
 
     var downgradeSummaryLines: [String] {
         var lines: [String] = []
@@ -217,6 +232,9 @@ nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
         }
         if truncatedChecklistCount > 0 {
             lines.append("\(truncatedChecklistCount) 项任务的超长或超出 \(SharedCopyProjection.maxChecklistItems) 条上限的子步骤已裁剪")
+        }
+        if categoriesTrimmedCount > 0 {
+            lines.append("\(categoriesTrimmedCount) 条待办的超限标签已按共享规范裁剪或略过")
         }
         if !skippedTitles.isEmpty {
             lines.append("\(skippedTitles.count) 项任务超过 32 KB 单条体积限制，未纳入复制")
@@ -351,6 +369,7 @@ nonisolated enum SharedCopyProjection {
         var droppedInvalidLinkCount = 0
         var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
+        var categoriesTrimmedCount = 0
 
         for task in batch {
             let v = task.value
@@ -431,6 +450,14 @@ nonisolated enum SharedCopyProjection {
                 )
             }
 
+            let rawCategories = TodoCategoryHelper.readTaskCategories(v.categories)
+            let projectedCategories = TodoCategoryHelper.normalize(
+                rawCategories,
+                maxItems: TodoCategoryHelper.maxCount,
+                maxCodePoints: TodoCategoryHelper.maxLength
+            )
+            var taskCategoriesTrimmed = rawCategories != projectedCategories
+
             var value = SharedTaskValue(
                 title: safeTitle,
                 status: status,
@@ -439,7 +466,8 @@ nonisolated enum SharedCopyProjection {
                 dueDateTime: dueValue,
                 checklistItems: checklist.isEmpty ? nil : checklist,
                 linkedResources: validLinks.isEmpty ? nil : validLinks,
-                assigneeUid: nil
+                assigneeUid: nil,
+                categories: projectedCategories.isEmpty ? nil : projectedCategories
             )
 
             if let initialChecklist = value.checklistItems, !initialChecklist.isEmpty, exceedsPayloadLimit(value) {
@@ -452,6 +480,14 @@ nonisolated enum SharedCopyProjection {
             }
             if checklistWasTrimmed {
                 truncatedChecklistCount += 1
+            }
+
+            if let currentCats = value.categories, !currentCats.isEmpty, exceedsPayloadLimit(value) {
+                value.categories = nil
+                taskCategoriesTrimmed = true
+            }
+            if taskCategoriesTrimmed {
+                categoriesTrimmedCount += 1
             }
 
             if exceedsPayloadLimit(value) {
@@ -477,7 +513,8 @@ nonisolated enum SharedCopyProjection {
             droppedHtmlBodyCount: droppedHtmlBodyCount,
             droppedInvalidLinkCount: droppedInvalidLinkCount,
             truncatedLinkCount: truncatedLinkCount,
-            truncatedChecklistCount: truncatedChecklistCount
+            truncatedChecklistCount: truncatedChecklistCount,
+            categoriesTrimmedCount: categoriesTrimmedCount
         )
     }
 
@@ -563,5 +600,112 @@ nonisolated enum SharedCopyProjection {
         text = text.replacingOccurrences(of: "\r\n", with: "\n")
         text = text.replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+nonisolated enum SharedPresentationFormatter {
+    static func parseISODate(_ iso: String) -> Date? {
+        let trimmed = iso.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let parsed = fractional.date(from: trimmed) {
+            return parsed
+        }
+
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: trimmed)
+    }
+
+    static func formatExpiryShort(
+        _ iso: String,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> String {
+        guard let date = parseISODate(iso) else { return iso }
+        let cal = TodoDateUtils.gregorianCalendar(timeZone: timeZone)
+        let nowYear = cal.component(.year, from: now)
+        let targetComps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: date)
+        let year = targetComps.year ?? nowYear
+        let month = targetComps.month ?? 1
+        let day = targetComps.day ?? 1
+        let hour = targetComps.hour ?? 0
+        let minute = targetComps.minute ?? 0
+        if year == nowYear {
+            return String(format: "%d月%d日 %02d:%02d", month, day, hour, minute)
+        }
+        return String(format: "%d年%d月%d日 %02d:%02d", year, month, day, hour, minute)
+    }
+
+    static func formatExpiryDetail(
+        _ iso: String,
+        now: Date = Date(),
+        timeZone: TimeZone = .current
+    ) -> String {
+        guard let date = parseISODate(iso) else { return iso }
+        let wholeSeconds = floor(date.timeIntervalSince(now))
+        if wholeSeconds <= 0 {
+            return "已过期"
+        }
+        if wholeSeconds < 3600 {
+            return "即将过期（不足 1 小时）"
+        }
+        let shortDate = formatExpiryShort(iso, now: now, timeZone: timeZone)
+        if wholeSeconds < 86400 {
+            let hours = max(1, Int(ceil(wholeSeconds / 3600.0)))
+            return "剩余 \(hours) 小时 · \(shortDate) 到期"
+        }
+        let days = max(1, Int(ceil(wholeSeconds / 86400.0)))
+        return "剩余 \(days) 天 · \(shortDate) 到期"
+    }
+
+    static func compactInviteURL(_ url: String) -> String {
+        var stripped = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        if stripped.hasPrefix("https://") {
+            stripped = String(stripped.dropFirst("https://".count))
+        } else if stripped.hasPrefix("http://") {
+            stripped = String(stripped.dropFirst("http://".count))
+        }
+        guard let range = stripped.range(of: "#token=") else {
+            return stripped
+        }
+        let prefixPart = String(stripped[..<range.upperBound])
+        let tokenPart = String(stripped[range.upperBound...])
+        guard tokenPart.count > 10 else {
+            return stripped
+        }
+        return "\(prefixPart)\(tokenPart.prefix(4))…\(tokenPart.suffix(4))"
+    }
+
+    static func avatarInitial(displayName: String?, uid: String) -> String {
+        let trimmedName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let first = trimmedName.first {
+            return String(first).uppercased()
+        }
+        let trimmedUid = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let first = trimmedUid.first {
+            return String(first).uppercased()
+        }
+        return "协"
+    }
+
+    static func avatarToneIndex(uid: String, displayName: String?) -> Int {
+        let trimmedUid = uid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let seed: String
+        if !trimmedUid.isEmpty {
+            seed = trimmedUid
+        } else if !trimmedName.isEmpty {
+            seed = trimmedName
+        } else {
+            seed = "default"
+        }
+        var hash: UInt32 = 0
+        for codeUnit in seed.utf16 {
+            hash = hash &* 31 &+ UInt32(codeUnit)
+        }
+        return Int(hash % 6)
     }
 }

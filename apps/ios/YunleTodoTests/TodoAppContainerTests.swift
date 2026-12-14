@@ -3,7 +3,7 @@ import Foundation
 import XCTest
 import class YunleAuth.InMemorySharedAccountHintStorage
 import struct YunleAuth.YunleSharedAccountHint
-@testable import YunleTodo
+@testable import YunTodo
 
 nonisolated final class TodoAppContainerTests: XCTestCase {
     @MainActor

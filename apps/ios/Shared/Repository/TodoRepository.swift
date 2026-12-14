@@ -146,6 +146,20 @@ final class TodoRepository {
         }
     }
 
+    @discardableResult
+    func applyAuthoritativeServerRecord(uid: String, record: TodoRecord) -> Bool {
+        guard activeUid == uid else { return false }
+        do {
+            try localStore.applyAuthoritativeAttachmentRecord(uid: uid, serverRecord: record)
+            snapshot = buildSnapshot(uid: uid)
+            onDataChanged()
+            return true
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            return false
+        }
+    }
+
     func clearSyncNotices() {
         syncState.lastError = nil
         syncState.notices = []
@@ -357,8 +371,18 @@ final class TodoRepository {
         isReminderOn: Bool = false,
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
-        linkedResources: [TodoLinkedResource] = []
+        categories: [String] = [],
+        linkedResources: [TodoLinkedResource] = [],
+        explicitId: String? = nil
     ) -> TodoTaskItem? {
+        if let rawExplicit = explicitId?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !rawExplicit.isEmpty,
+           let existing = getTask(taskId: rawExplicit)
+        {
+            lastActionError = nil
+            return existing
+        }
+
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             lastActionError = "待办标题不能为空"
@@ -378,6 +402,7 @@ final class TodoRepository {
             isReminderOn: isReminderOn,
             recurrence: recurrence,
             myDayDate: myDayDate,
+            categories: categories,
             linkedResources: linkedResources
         )
         guard TodoJson.fitsMutationPayloadLimit(valueJson) else {
@@ -386,7 +411,12 @@ final class TodoRepository {
         }
 
         do {
-            let id = UUID().uuidString.lowercased()
+            let normalizedExplicit = explicitId?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            let id = (normalizedExplicit?.isEmpty == false)
+                ? normalizedExplicit!
+                : UUID().uuidString.lowercased()
             let record = try syncEngine.enqueueMutation(
                 uid: activeUid,
                 id: id,
@@ -539,6 +569,7 @@ final class TodoRepository {
         isReminderOn: OptionalPatch<Bool> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
+        categories: OptionalPatch<[String]> = .unchanged,
         checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
         checklistChanges: [TodoChecklistChange] = [],
         sortOrder: OptionalPatch<Double?> = .unchanged,
@@ -590,6 +621,7 @@ final class TodoRepository {
                     isReminderOn: isReminderOn,
                     recurrence: recurrence,
                     myDayDate: myDayDate,
+                    categories: categories,
                     checklistItems: resolvedChecklistPatch,
                     sortOrder: sortOrder
                 )
@@ -1152,6 +1184,17 @@ final class TodoRepository {
                     }
                 } else {
                     valueObj["status"] = TodoStatus.notStarted.rawValue
+                }
+                if let rawCategories = valueObj["categories"], !(rawCategories is NSNull) {
+                    guard let catArr = rawCategories as? [Any],
+                          catArr.allSatisfy({ item in
+                              guard let str = item as? String else { return false }
+                              return !TodoCategoryHelper.containsUnsafeCharacters(str)
+                          })
+                    else {
+                        invalidCount += 1
+                        continue
+                    }
                 }
                 guard let valueJson = TodoJson.jsonString(from: valueObj),
                       TodoJson.fitsMutationPayloadLimit(valueJson)

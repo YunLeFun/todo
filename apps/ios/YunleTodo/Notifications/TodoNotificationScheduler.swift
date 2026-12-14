@@ -28,8 +28,13 @@ final class TodoNotificationScheduler: NSObject, UNUserNotificationCenterDelegat
         let center = UNUserNotificationCenter.current()
         let settings = await center.notificationSettings()
         switch settings.authorizationStatus {
+        #if os(iOS)
         case .authorized, .provisional, .ephemeral:
             return true
+        #else
+        case .authorized, .provisional:
+            return true
+        #endif
         case .notDetermined:
             return (try? await center.requestAuthorization(options: [.alert, .sound, .badge])) ?? false
         case .denied:

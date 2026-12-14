@@ -5,6 +5,7 @@ struct SharedTaskDetailSheet: View {
     let initialTask: SharedTaskRecord
     let snapshot: SharedListSnapshot
     @Bindable var store: SharedListsStore
+    let availableCategories: [String]
     let onDeleted: () -> Void
 
     @Environment(\.dismiss) private var dismiss
@@ -19,6 +20,9 @@ struct SharedTaskDetailSheet: View {
     @State private var originalDueDateTime: SharedTaskDueDate?
     @State private var didEditDueDate: Bool = false
     @State private var assigneeUid: String
+    @State private var categories: [String]
+    @State private var categoriesDirty: Bool = false
+    @State private var newCategoryText: String = ""
     @State private var noteText: String
     @State private var checklistItems: [SharedChecklistItem]
     @State private var linkedResources: [SharedLinkedResource]
@@ -38,6 +42,9 @@ struct SharedTaskDetailSheet: View {
         let importance: String
         let dueDateKey: String?
         let assigneeUid: String
+        let categories: [String]
+        let newCategoryText: String
+        let categoriesDirty: Bool
         let noteText: String
         let checklistItems: [SharedChecklistItem]
         let linkedResources: [SharedLinkedResource]
@@ -48,12 +55,14 @@ struct SharedTaskDetailSheet: View {
         initialTask: SharedTaskRecord,
         snapshot: SharedListSnapshot,
         store: SharedListsStore,
+        availableCategories: [String] = [],
         onDeleted: @escaping () -> Void
     ) {
         self.listId = listId
         self.initialTask = initialTask
         self.snapshot = snapshot
         self.store = store
+        self.availableCategories = availableCategories
         self.onDeleted = onDeleted
 
         let val = initialTask.value
@@ -70,6 +79,7 @@ struct SharedTaskDetailSheet: View {
             _dueDate = State(initialValue: Date())
         }
         _assigneeUid = State(initialValue: val?.assigneeUid ?? "")
+        _categories = State(initialValue: TodoCategoryHelper.readTaskCategories(val?.categories ?? []))
         _noteText = State(initialValue: val?.body?.content ?? "")
         _checklistItems = State(initialValue: val?.checklistItems ?? [])
         _linkedResources = State(initialValue: val?.linkedResources ?? [])
@@ -121,23 +131,56 @@ struct SharedTaskDetailSheet: View {
                     }
                 }
 
-                Section("基本信息") {
-                    Toggle("已完成", isOn: Binding(
-                        get: { isCompleted },
-                        set: { isCompleted = $0; didEditStatus = true; isDirty = true }
-                    ))
-                    TextField("待办标题", text: Binding(
-                        get: { title },
-                        set: { title = $0; isDirty = true }
-                    ), axis: .vertical)
-                    Picker("重要程度", selection: Binding(
-                        get: { importance },
-                        set: { importance = $0; isDirty = true }
-                    )) {
-                        Text("低").tag("low")
-                        Text("普通").tag("normal")
-                        Text("重要").tag("high")
+                Section {
+                    HStack(alignment: .top, spacing: 10) {
+                        Button {
+                            isCompleted.toggle()
+                            didEditStatus = true
+                            isDirty = true
+                            if isCompleted {
+                                TodoFeedbackEngine.shared.playTaskCompleted()
+                            } else {
+                                TodoFeedbackEngine.shared.playTaskUncompleted()
+                            }
+                        } label: {
+                            Image(systemName: isCompleted ? "checkmark.circle.fill" : "circle")
+                                .font(.title2)
+                                .foregroundStyle(isCompleted ? TodoColors.todayGreen : .secondary)
+                                .contentTransition(.symbolEffect(.replace))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(isCompleted ? "标记为未完成" : "标记为已完成")
+
+                        TextField("待办标题", text: Binding(
+                            get: { title },
+                            set: { title = $0; isDirty = true }
+                        ), axis: .vertical)
+                        .font(.headline)
+                        .strikethrough(isCompleted)
+                        .foregroundStyle(isCompleted ? .secondary : .primary)
+                        .padding(.vertical, 10)
+
+                        Button {
+                            TodoFeedbackEngine.shared.playLightTap()
+                            importance = (importance == "high") ? "normal" : "high"
+                            isDirty = true
+                        } label: {
+                            Image(systemName: importance == "high" ? "star.fill" : "star")
+                                .font(.title3)
+                                .foregroundStyle(importance == "high" ? TodoColors.importantAmber : .secondary)
+                                .contentTransition(.symbolEffect(.replace))
+                                .frame(minWidth: 44, minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel(importance == "high" ? "取消重要" : "设为重要")
                     }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 4, trailing: 8))
+                }
+
+                Section("协作与排期") {
                     Picker("指派成员", selection: Binding(
                         get: { assigneeUid },
                         set: { assigneeUid = $0; isDirty = true }
@@ -147,9 +190,14 @@ struct SharedTaskDetailSheet: View {
                             Text(displayName(for: member)).tag(member.uid)
                         }
                     }
-                }
-
-                Section("截止日期") {
+                    Picker("重要程度", selection: Binding(
+                        get: { importance },
+                        set: { importance = $0; isDirty = true }
+                    )) {
+                        Text("低").tag("low")
+                        Text("普通").tag("normal")
+                        Text("重要").tag("high")
+                    }
                     Toggle("设置截止日期", isOn: Binding(
                         get: { hasDueDate },
                         set: { hasDueDate = $0; didEditDueDate = true; isDirty = true }
@@ -163,6 +211,95 @@ struct SharedTaskDetailSheet: View {
                             ),
                             displayedComponents: .date
                         )
+                    }
+                }
+
+                Section("标签（\(categories.count)/\(TodoCategoryHelper.maxCount)）") {
+                    if !categories.isEmpty {
+                        FlowLayout(spacing: 8, lineSpacing: 6) {
+                            ForEach(categories, id: \.self) { tag in
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(TodoColors.categoryAccentColor(for: tag))
+                                        .frame(width: 7, height: 7)
+                                    Text("#\(tag)")
+                                        .font(.caption.weight(.medium))
+                                    Button {
+                                        removeCategoryTag(tag)
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption2)
+                                    }
+                                    .buttonStyle(.borderless)
+                                    .accessibilityLabel("移除标签 \(tag)")
+                                }
+                                .foregroundStyle(.primary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                            }
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            categories.count >= TodoCategoryHelper.maxCount
+                                ? "已达 \(TodoCategoryHelper.maxCount) 个标签上限"
+                                : "添加标签（如 工作 / 红色类别）",
+                            text: $newCategoryText
+                        )
+                        .disabled(categories.count >= TodoCategoryHelper.maxCount)
+                        .onSubmit {
+                            addCategoryTag(newCategoryText)
+                        }
+
+                        let canAdd = !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && categories.count < TodoCategoryHelper.maxCount
+                        if canAdd {
+                            Button("添加") {
+                                addCategoryTag(newCategoryText)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+
+                    let existingKeys = Set(categories.map { TodoCategoryHelper.tagKey($0) })
+                    let suggestions: [String] = {
+                        var seen = existingKeys
+                        var list: [String] = []
+                        for tag in availableCategories + TodoCategoryHelper.presets {
+                            let cleaned = TodoCategoryHelper.normalizeSingle(tag, maxCodePoints: TodoCategoryHelper.maxLength)
+                            guard !cleaned.isEmpty else { continue }
+                            let key = TodoCategoryHelper.canonicalKey(cleaned)
+                            guard !seen.contains(key) else { continue }
+                            seen.insert(key)
+                            list.append(cleaned)
+                            if list.count >= 10 { break }
+                        }
+                        return list
+                    }()
+                    if !suggestions.isEmpty && categories.count < TodoCategoryHelper.maxCount {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(suggestions, id: \.self) { tag in
+                                    Button {
+                                        addCategoryTag(tag, fromSuggestion: true)
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Circle()
+                                                .fill(TodoColors.categoryAccentColor(for: tag))
+                                                .frame(width: 7, height: 7)
+                                            Text("+ \(tag)")
+                                                .font(.caption)
+                                        }
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color(.secondarySystemBackground), in: Capsule())
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -312,6 +449,9 @@ struct SharedTaskDetailSheet: View {
             importance: importance,
             dueDateKey: hasDueDate ? Self.formatDateKey(dueDate) : nil,
             assigneeUid: assigneeUid,
+            categories: categories,
+            newCategoryText: newCategoryText,
+            categoriesDirty: categoriesDirty,
             noteText: noteText,
             checklistItems: checklistItems,
             linkedResources: linkedResources
@@ -334,11 +474,38 @@ struct SharedTaskDetailSheet: View {
             hasDueDate = false
         }
         assigneeUid = val?.assigneeUid ?? ""
+        categories = TodoCategoryHelper.readTaskCategories(val?.categories ?? [])
+        categoriesDirty = false
+        newCategoryText = ""
         noteText = val?.body?.content ?? ""
         checklistItems = val?.checklistItems ?? []
         linkedResources = val?.linkedResources ?? []
         draftBaseVersion = task.version
         isDirty = false
+    }
+
+    private func addCategoryTag(_ raw: String, fromSuggestion: Bool = false) {
+        let merged = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: raw)
+        if let error = merged.error {
+            errorMessage = error
+            return
+        }
+        if !fromSuggestion {
+            newCategoryText = ""
+        }
+        guard merged.next != categories else { return }
+        categories = merged.next
+        categoriesDirty = true
+        isDirty = true
+    }
+
+    private func removeCategoryTag(_ tag: String) {
+        let key = TodoCategoryHelper.tagKey(tag)
+        let next = categories.filter { TodoCategoryHelper.tagKey($0) != key }
+        guard next != categories else { return }
+        categories = next
+        categoriesDirty = true
+        isDirty = true
     }
 
     private func appendChecklistItem() {
@@ -379,6 +546,20 @@ struct SharedTaskDetailSheet: View {
         }
 
         let submittedDraft = currentDraftSnapshot()
+        let pendingCategoryRaw = newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveCategories = categories
+        var effectiveCategoriesDirty = categoriesDirty
+        if !pendingCategoryRaw.isEmpty {
+            let merged = TodoCategoryHelper.mergeNewCategory(existing: categories, rawInput: pendingCategoryRaw)
+            if let error = merged.error {
+                errorMessage = error
+                return
+            }
+            effectiveCategories = merged.next
+            if effectiveCategories != categories {
+                effectiveCategoriesDirty = true
+            }
+        }
         let cleanedNote = noteText.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedChecklist = checklistItems.compactMap { item -> SharedChecklistItem? in
             let name = item.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -409,6 +590,14 @@ struct SharedTaskDetailSheet: View {
                 : nil)
             : originalDueDateTime
 
+        let resolvedCategories: [String]? = if !effectiveCategories.isEmpty {
+            effectiveCategories
+        } else if effectiveCategoriesDirty {
+            []
+        } else {
+            nil
+        }
+
         let value = SharedTaskValue(
             title: String(trimmedTitle.prefix(500)),
             status: resolvedStatus,
@@ -417,7 +606,8 @@ struct SharedTaskDetailSheet: View {
             dueDateTime: resolvedDueDateTime,
             checklistItems: cleanedChecklist.isEmpty ? nil : cleanedChecklist,
             linkedResources: cleanedLinks.isEmpty ? nil : cleanedLinks,
-            assigneeUid: assigneeUid.isEmpty ? nil : assigneeUid
+            assigneeUid: assigneeUid.isEmpty ? nil : assigneeUid,
+            categories: resolvedCategories
         )
 
         if SharedCopyProjection.exceedsPayloadLimit(value) {

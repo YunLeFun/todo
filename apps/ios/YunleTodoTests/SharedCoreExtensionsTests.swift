@@ -1,0 +1,276 @@
+import Foundation
+import XCTest
+@testable import YunTodo
+
+nonisolated final class SharedCoreExtensionsTests: XCTestCase {
+    private actor MockAttachmentApi: TodoAttachmentApiProtocol {
+        var uploadedBytesCount = 0
+        var deletedIds: [String] = []
+        let updatedRecordJson: String
+
+        init(updatedRecordJson: String) {
+            self.updatedRecordJson = updatedRecordJson
+        }
+
+        func getUploadedBytesCount() -> Int { uploadedBytesCount }
+        func getDeletedIds() -> [String] { deletedIds }
+
+        func presignUpload(
+            taskId: String,
+            mutationId: String,
+            filename: String,
+            contentType: String,
+            size: Int,
+            sha256: String,
+            width: Int?,
+            height: Int?,
+            expectedUid: String?,
+            expectedSessionId: String?
+        ) async throws -> TodoAttachmentPresignResponse {
+            TodoAttachmentPresignResponse(
+                attachmentId: "att_test_1",
+                uploadUrl: URL(string: "https://cos.example/staging/att_test_1.png")!,
+                method: "PUT",
+                headers: ["Content-Type": contentType],
+                expiresAt: "2026-12-14T15:00:00Z"
+            )
+        }
+
+        func uploadBytes(to uploadUrl: URL, method: String, headers: [String: String], data: Data) async throws {
+            uploadedBytesCount = data.count
+        }
+
+        func commitUpload(
+            taskId: String,
+            attachmentId: String,
+            mutationId: String,
+            expectedUid: String?,
+            expectedSessionId: String?
+        ) async throws -> TodoAttachmentCommitResponse {
+            let att = TodoCloudAttachment(
+                id: attachmentId,
+                name: "sample.png",
+                contentType: "image/png",
+                size: Int64(uploadedBytesCount),
+                sha256: String(repeating: "a", count: 64),
+                width: 1,
+                height: 1,
+                createdAt: "2026-12-14T14:50:00Z"
+            )
+            let rec = TodoRecord(
+                id: taskId,
+                kind: .task,
+                version: 2,
+                valueJson: updatedRecordJson,
+                updatedAt: "2026-12-14T14:50:00Z",
+                deletedAt: nil
+            )
+            return TodoAttachmentCommitResponse(attachment: att, record: rec)
+        }
+
+        func getDownloadUrl(attachmentId: String, expectedUid: String?, expectedSessionId: String?) async throws -> TodoAttachmentDownloadResponse {
+            TodoAttachmentDownloadResponse(
+                downloadUrl: URL(string: "https://cos.example/todo/\(attachmentId).png")!,
+                expiresAt: "2026-12-14T15:00:00Z"
+            )
+        }
+
+        func downloadBytes(from downloadUrl: URL) async throws -> Data {
+            Data()
+        }
+
+        func deleteAttachment(taskId: String, attachmentId: String, expectedUid: String?, expectedSessionId: String?) async throws -> TodoAttachmentDeleteResponse {
+            deletedIds.append(attachmentId)
+            return TodoAttachmentDeleteResponse(
+                record: TodoRecord(
+                    id: taskId,
+                    kind: .task,
+                    version: 3,
+                    valueJson: #"{"title":"带附件任务"}"#,
+                    updatedAt: "2026-12-14T14:51:00Z",
+                    deletedAt: nil
+                )
+            )
+        }
+    }
+
+    private actor MockMicrosoftApi: MicrosoftTodoSyncApiProtocol {
+        var connected = false
+        var includeCompleted = false
+        var syncCallCount = 0
+
+        func getSyncCallCount() -> Int { syncCallCount }
+
+        func getStatus(expectedUid: String?, expectedSessionId: String?) async throws -> MicrosoftTodoStatusSnapshot {
+            MicrosoftTodoStatusSnapshot(
+                enabled: true,
+                connected: connected,
+                includeCompleted: includeCompleted,
+                managedSyncAllowed: true
+            )
+        }
+
+        func connect(includeCompleted: Bool, switchAccount: Bool, expectedUid: String?, expectedSessionId: String?) async throws -> URL {
+            URL(string: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?state=ms1")!
+        }
+
+        func syncNow(includeCompleted: Bool?, expectedUid: String?, expectedSessionId: String?) async throws -> MicrosoftTodoSyncSummary {
+            syncCallCount += 1
+            connected = true
+            return MicrosoftTodoSyncSummary(
+                syncedAt: "2026-12-14T14:55:00Z",
+                newLists: 1,
+                newTasks: 3,
+                skippedDuplicates: 0,
+                filteredCompleted: 0,
+                oversizedTasks: 0
+            )
+        }
+
+        func updatePreferences(includeCompleted: Bool, expectedUid: String?, expectedSessionId: String?) async throws -> MicrosoftTodoStatusSnapshot {
+            self.includeCompleted = includeCompleted
+            return MicrosoftTodoStatusSnapshot(
+                enabled: true,
+                connected: connected,
+                includeCompleted: includeCompleted,
+                managedSyncAllowed: true
+            )
+        }
+
+        func disconnect(expectedUid: String?, expectedSessionId: String?) async throws {
+            connected = false
+        }
+    }
+
+    // 1x1 transparent PNG
+    private static let samplePngData = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")!
+
+    func testPresentationHelpersFilterSortSearchAndSuggestions() {
+        let today = TodoDateUtils.date(fromKey: "2026-12-14")!
+        let list = TodoListItem(id: "l1", version: 1, value: TodoListValue(title: "工作", groupId: nil, groupName: nil, rawJson: "{}"), updatedAt: "2026-12-14T00:00:00Z")
+        let t1 = TodoTaskItem(
+            id: "t1",
+            version: 1,
+            value: TodoTaskValue(title: "买咖啡", status: .notStarted, listId: "l1", importance: .high, myDayDate: "2026-12-14", rawJson: "{}"),
+            updatedAt: "2026-12-14T01:00:00Z"
+        )
+        let t2 = TodoTaskItem(
+            id: "t2",
+            version: 1,
+            value: TodoTaskValue(
+                title: "看设计图",
+                status: .notStarted,
+                listId: nil,
+                importance: .normal,
+                dueDateTime: TodoDateTime(dateTime: "2026-12-15T00:00:00", timeZone: "UTC"),
+                attachments: [TodoCloudAttachment(id: "att_1", name: "mockup-v2.png", contentType: "image/png", size: 2048, sha256: String(repeating: "b", count: 64))],
+                rawJson: "{}"
+            ),
+            updatedAt: "2026-12-14T02:00:00Z"
+        )
+
+        XCTAssertEqual(TodoFilter.today.filterTasks([t1, t2], today: today).map(\.id), ["t1"])
+        XCTAssertEqual(TodoFilter.customList("l1").displayTitle(lists: [list]), "工作")
+        XCTAssertEqual(TodoSortMode.default.sortTasks([t2, t1]).map(\.id), ["t1", "t2"])
+        XCTAssertTrue(TodoSearchHelper.matches(t2, query: "mockup", listTitles: ["l1": "工作"]))
+
+        let suggestions = MyDaySuggestionsBuilder.build(tasks: [t1, t2], today: today)
+        XCTAssertEqual(suggestions.upcoming.map(\.id), ["t2"])
+        XCTAssertFalse(TodoFormatting.formatByteCount(2048).isEmpty)
+    }
+
+    @MainActor
+    func testAttachmentInspectorManagerAndAuthoritativeRecordApplication() async throws {
+        let png = Self.samplePngData
+        XCTAssertEqual(TodoAttachmentImageInspector.detectContentType(from: png), "image/png")
+        let dims = try XCTUnwrap(TodoAttachmentImageInspector.detectDimensions(from: png))
+        XCTAssertEqual(dims.width, 1)
+        XCTAssertEqual(dims.height, 1)
+
+        let tempDB = FileManager.default.temporaryDirectory.appendingPathComponent("shared-ext-att-\(UUID().uuidString).sqlite")
+        let store = try SqliteTodoLocalStore(databaseURL: tempDB)
+        let apiClient = URLSessionTodoApiClient(tokenProvider: { _, _, _ in nil })
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: apiClient),
+            activeUidDefaults: UserDefaults(suiteName: "test.\(UUID().uuidString)")
+        )
+        repo.setActiveSession(uid: "uid-att-1", sessionId: "sess-1")
+        let task = try XCTUnwrap(repo.createTask(title: "带附件任务"))
+
+        let updatedJson = #"{"title":"带附件任务","attachments":[{"id":"att_test_1","name":"sample.png","contentType":"image/png","size":\#(png.count),"sha256":"\#(String(repeating: "a", count: 64))","width":1,"height":1}]}"#
+        let mockApi = MockAttachmentApi(updatedRecordJson: updatedJson)
+        let cacheDir = FileManager.default.temporaryDirectory.appendingPathComponent("att-cache-\(UUID().uuidString)", isDirectory: true)
+        let manager = TodoAttachmentManager(api: mockApi, cacheRootURL: cacheDir)
+        manager.setSession(uid: "uid-att-1", sessionId: "sess-1")
+
+        let committed = await manager.uploadImage(data: png, filename: "sample.png", taskId: task.id)
+        let rec = try XCTUnwrap(committed)
+        XCTAssertTrue(repo.applyAuthoritativeServerRecord(uid: "uid-att-1", record: rec))
+        XCTAssertEqual(repo.getTask(taskId: task.id)?.value.attachments.first?.id, "att_test_1")
+
+        let firstAttachment = try XCTUnwrap(repo.getTask(taskId: task.id)?.value.attachments.first)
+        let cachedURL = await manager.loadImageFileURL(for: firstAttachment)
+        XCTAssertNotNil(cachedURL)
+
+        let deletedRaw = await manager.deleteAttachment(taskId: task.id, attachmentId: "att_test_1")
+        let deletedRec = try XCTUnwrap(deletedRaw)
+        XCTAssertTrue(repo.applyAuthoritativeServerRecord(uid: "uid-att-1", record: deletedRec))
+        XCTAssertTrue(repo.getTask(taskId: task.id)?.value.attachments.isEmpty == true)
+    }
+
+    @MainActor
+    func testMicrosoftTodoSyncStoreLifecycleAndSessionReset() async throws {
+        let mockApi = MockMicrosoftApi()
+        let store = MicrosoftTodoSyncStore(api: mockApi)
+        store.setSession(uid: "uid-ms-1", sessionId: "sess-ms-1")
+
+        await store.refreshStatus()
+        XCTAssertEqual(store.status?.enabled, true)
+        XCTAssertEqual(store.status?.connected, false)
+
+        let authUrl = await store.requestConnectURL(includeCompleted: false)
+        XCTAssertNotNil(authUrl)
+
+        var syncedCallbackRan = false
+        await store.syncNow {
+            syncedCallbackRan = true
+        }
+        XCTAssertTrue(syncedCallbackRan)
+        let count = await mockApi.getSyncCallCount()
+        XCTAssertEqual(count, 1)
+        XCTAssertTrue(store.lastSyncBanner?.contains("3 条新增待办") == true)
+
+        await store.setIncludeCompleted(true)
+        XCTAssertEqual(store.status?.includeCompleted, true)
+
+        store.reset()
+        XCTAssertNil(store.status)
+        XCTAssertNil(store.lastSyncBanner)
+    }
+
+    func testURLSessionAttachmentApiParsesUrlFieldOnDownloadUrl() async throws {
+        let api = URLSessionTodoAttachmentApi(
+            apiOrigin: "https://todo-api.example",
+            tokenProvider: { _, _, _ in "test-jwt" },
+            transport: { request in
+                let url = request.url!
+                let http = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: nil,
+                    headerFields: ["Yunle-Todo-Subject": "uid-dl-1"]
+                )!
+                let payload = #"{"url":"https://cos.example/signed-image.png","expiresAt":"2026-12-14T16:00:00Z"}"#
+                return (Data(payload.utf8), http)
+            }
+        )
+        let res = try await api.getDownloadUrl(
+            attachmentId: "att_12345678",
+            expectedUid: "uid-dl-1",
+            expectedSessionId: "sess-1"
+        )
+        XCTAssertEqual(res.downloadUrl.absoluteString, "https://cos.example/signed-image.png")
+        XCTAssertEqual(res.expiresAt, "2026-12-14T16:00:00Z")
+    }
+}

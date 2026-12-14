@@ -11,6 +11,7 @@ struct TaskRowView: View {
     let onToggleComplete: () -> Void
     let onToggleImportant: () -> Void
     let onTap: () -> Void
+    var onSelectCategory: ((String) -> Void)? = nil
 
     @ScaledMetric(relativeTo: .body) private var starIconSize: CGFloat = 18
 
@@ -24,7 +25,8 @@ struct TaskRowView: View {
         celebrationTrigger: Int = 0,
         onToggleComplete: @escaping () -> Void,
         onToggleImportant: @escaping () -> Void,
-        onTap: @escaping () -> Void
+        onTap: @escaping () -> Void,
+        onSelectCategory: ((String) -> Void)? = nil
     ) {
         self.task = task
         self.listTitle = listTitle
@@ -36,6 +38,7 @@ struct TaskRowView: View {
         self.onToggleComplete = onToggleComplete
         self.onToggleImportant = onToggleImportant
         self.onTap = onTap
+        self.onSelectCategory = onSelectCategory
     }
 
     var body: some View {
@@ -49,6 +52,7 @@ struct TaskRowView: View {
         let checklistTotal = task.value.checklistTotal
         let checklistDone = task.value.checklistDone
         let linkCount = task.value.safeLinkedResources.count
+        let categories = TodoCategoryHelper.readTaskCategories(task.value.categories)
 
         HStack(alignment: .top, spacing: 4) {
             TaskCompletionCheckbox(
@@ -82,6 +86,7 @@ struct TaskRowView: View {
                         || checklistTotal > 0
                         || hasNote
                         || linkCount > 0
+                        || !categories.isEmpty
                         || hasDeferredError
                     if hasMeta {
                         FlowMetaRow(
@@ -95,7 +100,9 @@ struct TaskRowView: View {
                             checklistTotal: checklistTotal,
                             hasNote: hasNote,
                             linkCount: linkCount,
-                            isDeferredDraft: hasDeferredError
+                            categories: categories,
+                            isDeferredDraft: hasDeferredError,
+                            onSelectCategory: onSelectCategory
                         )
                     }
                 }
@@ -128,63 +135,6 @@ struct TaskRowView: View {
     }
 }
 
-nonisolated private struct FlowLayout: Layout {
-    var spacing: CGFloat = 8
-    var lineSpacing: CGFloat = 4
-
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        let childProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var measuredWidth: CGFloat = 0
-
-        for subview in subviews {
-            let rawSize = subview.sizeThatFits(childProposal)
-            let itemWidth = maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width
-            if currentX > 0 && currentX + itemWidth > maxWidth {
-                measuredWidth = max(measuredWidth, currentX - spacing)
-                currentX = 0
-                currentY += lineHeight + lineSpacing
-                lineHeight = 0
-            }
-            currentX += itemWidth + spacing
-            lineHeight = max(lineHeight, rawSize.height)
-        }
-        measuredWidth = max(measuredWidth, max(0, currentX - spacing))
-        return CGSize(
-            width: proposal.width ?? measuredWidth,
-            height: currentY + lineHeight
-        )
-    }
-
-    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
-        let availableWidth = bounds.width
-        let childProposal = ProposedViewSize(width: availableWidth, height: nil)
-        var currentX = bounds.minX
-        var currentY = bounds.minY
-        var lineHeight: CGFloat = 0
-
-        for subview in subviews {
-            let rawSize = subview.sizeThatFits(childProposal)
-            let itemWidth = min(rawSize.width, availableWidth)
-            if currentX > bounds.minX && currentX + itemWidth > bounds.maxX {
-                currentX = bounds.minX
-                currentY += lineHeight + lineSpacing
-                lineHeight = 0
-            }
-            subview.place(
-                at: CGPoint(x: currentX, y: currentY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: itemWidth, height: rawSize.height)
-            )
-            currentX += itemWidth + spacing
-            lineHeight = max(lineHeight, rawSize.height)
-        }
-    }
-}
-
 private struct FlowMetaRow: View {
     let dueDisplay: DueDisplay?
     let reminderDisplay: String?
@@ -196,7 +146,9 @@ private struct FlowMetaRow: View {
     let checklistTotal: Int
     let hasNote: Bool
     let linkCount: Int
+    let categories: [String]
     let isDeferredDraft: Bool
+    var onSelectCategory: ((String) -> Void)? = nil
 
     var body: some View {
         FlowLayout(spacing: 8, lineSpacing: 4) {
@@ -232,6 +184,32 @@ private struct FlowMetaRow: View {
 
             if linkCount > 0 {
                 metaTag("\(linkCount)", systemImage: "link", tint: .secondary)
+            }
+
+            ForEach(Array(categories.prefix(3)), id: \.self) { tag in
+                let dotColor = TodoColors.categoryAccentColor(for: tag)
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6, height: 6)
+                    Text("#\(tag)")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 2)
+                .background(Color(.secondarySystemBackground), in: Capsule())
+                .contentShape(Capsule())
+                .onTapGesture {
+                    onSelectCategory?(tag)
+                }
+            }
+
+            if categories.count > 3 {
+                Text("+\(categories.count - 3)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
 
             if isDeferredDraft {

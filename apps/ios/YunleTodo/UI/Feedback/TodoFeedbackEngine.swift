@@ -1,7 +1,11 @@
 import AVFoundation
 import Foundation
 import os
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 
 nonisolated private let feedbackLogger = Logger(subsystem: "fun.yunle.todo", category: "Feedback")
 
@@ -134,9 +138,12 @@ nonisolated private final class ChimeAudioPlayer: @unchecked Sendable {
     private var chimePlayers: [AVAudioPlayer] = []
     private var nextPlayerIndex = 0
     private var audioSessionConfigured = false
+    #if os(iOS)
     private var mediaResetObserver: NSObjectProtocol?
+    #endif
 
     init() {
+        #if os(iOS)
         mediaResetObserver = NotificationCenter.default.addObserver(
             forName: AVAudioSession.mediaServicesWereResetNotification,
             object: nil,
@@ -149,12 +156,15 @@ nonisolated private final class ChimeAudioPlayer: @unchecked Sendable {
                 self.nextPlayerIndex = 0
             }
         }
+        #endif
     }
 
     deinit {
+        #if os(iOS)
         if let mediaResetObserver {
             NotificationCenter.default.removeObserver(mediaResetObserver)
         }
+        #endif
     }
 
     func prepareAsync() {
@@ -183,12 +193,16 @@ nonisolated private final class ChimeAudioPlayer: @unchecked Sendable {
 
     private func ensureReady() {
         if !audioSessionConfigured {
+            #if os(iOS)
             do {
                 try AVAudioSession.sharedInstance().setCategory(.ambient, mode: .default)
                 audioSessionConfigured = true
             } catch {
                 feedbackLogger.error("Failed to configure ambient audio session: \(error.localizedDescription, privacy: .public)")
             }
+            #else
+            audioSessionConfigured = true
+            #endif
         }
         guard chimePlayers.isEmpty else { return }
         let wavData = CompletionChimeSynthesizer.makeChimeWavData()
@@ -210,17 +224,21 @@ nonisolated private final class ChimeAudioPlayer: @unchecked Sendable {
 final class TodoFeedbackEngine {
     static let shared = TodoFeedbackEngine()
 
+    #if os(iOS)
     private let notificationGenerator = UINotificationFeedbackGenerator()
     private let lightImpactGenerator = UIImpactFeedbackGenerator(style: .light)
     private let mediumImpactGenerator = UIImpactFeedbackGenerator(style: .medium)
+    #endif
     private let chimeAudioPlayer = ChimeAudioPlayer()
 
     private init() {}
 
     func prepare() {
+        #if os(iOS)
         notificationGenerator.prepare()
         lightImpactGenerator.prepare()
         mediumImpactGenerator.prepare()
+        #endif
 
         guard !TodoConfig.isRunningUnderXCTest else { return }
         chimeAudioPlayer.prepareAsync()
@@ -228,8 +246,12 @@ final class TodoFeedbackEngine {
 
     func playTaskCompleted() {
         if TodoFeedbackPreferences.isHapticsEnabled() {
+            #if os(iOS)
             notificationGenerator.notificationOccurred(.success)
             notificationGenerator.prepare()
+            #elseif os(macOS)
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+            #endif
         }
         if TodoFeedbackPreferences.isSoundEnabled() {
             playChime()
@@ -238,32 +260,52 @@ final class TodoFeedbackEngine {
 
     func playTaskUncompleted() {
         guard TodoFeedbackPreferences.isHapticsEnabled() else { return }
+        #if os(iOS)
         lightImpactGenerator.impactOccurred(intensity: 0.85)
         lightImpactGenerator.prepare()
+        #elseif os(macOS)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+        #endif
     }
 
     func playSubtaskCompleted() {
         guard TodoFeedbackPreferences.isHapticsEnabled() else { return }
+        #if os(iOS)
         mediumImpactGenerator.impactOccurred(intensity: 0.65)
         mediumImpactGenerator.prepare()
+        #elseif os(macOS)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+        #endif
     }
 
     func playSubtaskUncompleted() {
         guard TodoFeedbackPreferences.isHapticsEnabled() else { return }
+        #if os(iOS)
         lightImpactGenerator.impactOccurred(intensity: 0.7)
         lightImpactGenerator.prepare()
+        #elseif os(macOS)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+        #endif
     }
 
     func playLightTap() {
         guard TodoFeedbackPreferences.isHapticsEnabled() else { return }
+        #if os(iOS)
         lightImpactGenerator.impactOccurred()
         lightImpactGenerator.prepare()
+        #elseif os(macOS)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+        #endif
     }
 
     func playMediumTap() {
         guard TodoFeedbackPreferences.isHapticsEnabled() else { return }
+        #if os(iOS)
         mediumImpactGenerator.impactOccurred()
         mediumImpactGenerator.prepare()
+        #elseif os(macOS)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+        #endif
     }
 
     func playCompletionSoundPreview() {
@@ -272,8 +314,12 @@ final class TodoFeedbackEngine {
     }
 
     func playHapticPreview() {
+        #if os(iOS)
         notificationGenerator.notificationOccurred(.success)
         notificationGenerator.prepare()
+        #elseif os(macOS)
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .default)
+        #endif
     }
 
     private func playChime() {

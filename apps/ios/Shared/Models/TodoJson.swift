@@ -129,8 +129,10 @@ nonisolated enum TodoJson {
         let myDayDate = (obj["myDayDate"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .nonEmpty
+        let categories = (obj["categories"] as? [Any])?.compactMap { $0 as? String } ?? []
         let checklistItems = parseChecklistItems(obj["checklistItems"] as? [Any])
         let linkedResources = parseLinkedResources(obj["linkedResources"] as? [Any])
+        let attachments = parseAttachments(obj["attachments"] as? [Any])
         let sortOrder = parseSortOrder(obj["sortOrder"])
         let hasNote = !extractPlainTextNote(body).isEmpty
         return TodoTaskValue(
@@ -145,8 +147,10 @@ nonisolated enum TodoJson {
             isReminderOn: isReminderOn,
             recurrence: recurrence,
             myDayDate: myDayDate,
+            categories: categories,
             checklistItems: checklistItems,
             linkedResources: linkedResources,
+            attachments: attachments,
             sortOrder: sortOrder,
             hasNote: hasNote,
             rawJson: rawJson
@@ -205,6 +209,7 @@ nonisolated enum TodoJson {
         isReminderOn: Bool = false,
         recurrence: TodoRecurrence? = nil,
         myDayDate: String? = nil,
+        categories: [String] = [],
         checklistItems: [TodoChecklistItem] = [],
         linkedResources: [TodoLinkedResource] = [],
         sortOrder: Double? = nil
@@ -234,6 +239,10 @@ nonisolated enum TodoJson {
         }
         if let myDayDate = myDayDate?.trimmingCharacters(in: .whitespacesAndNewlines), !myDayDate.isEmpty {
             obj["myDayDate"] = myDayDate
+        }
+        let normalizedCategories = TodoCategoryHelper.readTaskCategories(categories)
+        if !normalizedCategories.isEmpty {
+            obj["categories"] = normalizedCategories
         }
         if !checklistItems.isEmpty {
             let encoded = encodeChecklistArray(checklistItems, existingRawChecklist: nil)
@@ -265,6 +274,7 @@ nonisolated enum TodoJson {
         isReminderOn: OptionalPatch<Bool> = .unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = .unchanged,
         myDayDate: OptionalPatch<String?> = .unchanged,
+        categories: OptionalPatch<[String]> = .unchanged,
         checklistItems: OptionalPatch<[TodoChecklistItem]> = .unchanged,
         sortOrder: OptionalPatch<Double?> = .unchanged,
         nowIso: String = TodoDateUtils.iso8601NowString()
@@ -367,6 +377,18 @@ nonisolated enum TodoJson {
                 obj["myDayDate"] = nextMyDay
             } else {
                 obj.removeValue(forKey: "myDayDate")
+            }
+        case .unchanged:
+            break
+        }
+
+        switch categories {
+        case .set(let nextCategories):
+            let normalized = TodoCategoryHelper.readTaskCategories(nextCategories)
+            if normalized.isEmpty {
+                obj.removeValue(forKey: "categories")
+            } else {
+                obj["categories"] = normalized
             }
         case .unchanged:
             break
@@ -559,8 +581,10 @@ nonisolated enum TodoJson {
         else {
             return nil
         }
-        let interval = max(1, (patternDict["interval"] as? NSNumber)?.intValue ?? 1)
-        let days = (patternDict["daysOfWeek"] as? [String]) ?? []
+        let interval = min(10_000, max(1, (patternDict["interval"] as? NSNumber)?.intValue ?? 1))
+        let days = (patternDict["daysOfWeek"] as? [Any])?.compactMap {
+            ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+        } ?? []
         let dayOfMonth = (patternDict["dayOfMonth"] as? NSNumber)?.intValue
         let month = (patternDict["month"] as? NSNumber)?.intValue
         let index = (patternDict["index"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
@@ -581,8 +605,8 @@ nonisolated enum TodoJson {
         {
             range = TodoRecurrenceRange(
                 type: rangeType,
-                startDate: (rangeDict["startDate"] as? String)?.nonEmpty,
-                endDate: (rangeDict["endDate"] as? String)?.nonEmpty,
+                startDate: (rangeDict["startDate"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
+                endDate: (rangeDict["endDate"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
                 numberOfOccurrences: (rangeDict["numberOfOccurrences"] as? NSNumber)?.intValue
             )
         }
@@ -617,6 +641,31 @@ nonisolated enum TodoJson {
                 applicationName: (dict["applicationName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
                 displayName: (dict["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
                 externalId: (dict["externalId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
+            )
+        }
+    }
+
+    static func parseAttachments(_ arr: [Any]?) -> [TodoCloudAttachment] {
+        guard let arr, !arr.isEmpty else { return [] }
+        return arr.compactMap { el in
+            guard let dict = el as? [String: Any],
+                  let id = (dict["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
+                  let name = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
+                  let contentType = (dict["contentType"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
+                  let sha256 = (dict["sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty,
+                  let size = (dict["size"] as? NSNumber)?.int64Value
+            else {
+                return nil
+            }
+            return TodoCloudAttachment(
+                id: id,
+                name: name,
+                contentType: contentType,
+                size: size,
+                sha256: sha256,
+                width: (dict["width"] as? NSNumber)?.intValue,
+                height: (dict["height"] as? NSNumber)?.intValue,
+                createdAt: (dict["createdAt"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty
             )
         }
     }

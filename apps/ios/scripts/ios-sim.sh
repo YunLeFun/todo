@@ -14,7 +14,7 @@ needs_xcodegen() {
   fi
   if find "$IOS_DIR" \
     \( -path "$IOS_DIR/build" -o -path "$PROJECT_PATH" \) -prune -o \
-    -type f \( -name "*.swift" -o -name "*.yml" -o -name "*.plist" -o -name "*.xcprivacy" -o -name "*.xcconfig" -o -name "*.entitlements" \) \
+    -type f \( -name "*.swift" -o -name "*.yml" -o -name "*.plist" -o -name "*.strings" -o -name "*.xcprivacy" -o -name "*.xcconfig" -o -name "*.entitlements" \) \
     -newer "$PBXPROJ_PATH" -print -quit | grep -q .; then
     return 0
   fi

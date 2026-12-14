@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import YunleTodo
+@testable import YunTodo
 
 nonisolated final class TodoSyncEngineTests: XCTestCase {
     private func makeTempStore() throws -> (SqliteTodoLocalStore, URL) {

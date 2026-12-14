@@ -16,11 +16,13 @@ struct SharedListView: View {
     @State private var selectedTaskForDetail: SharedTaskRecord?
     @State private var isManageSheetPresented: Bool = false
     @State private var showCompleted: Bool = true
+    @State private var selectedCategory: String? = nil
     @State private var localActionError: String?
 
     private struct PendingQuickAdd: Equatable {
         let listId: String
         let title: String
+        let categories: [String]
         let taskId: String
         let mutationId: String
         let uid: String
@@ -32,8 +34,18 @@ struct SharedListView: View {
         let snapshot = store.snapshotsByListId[listId]
         let isLoading = store.loadingSnapshotIds.contains(listId) && snapshot == nil
         let tasks = (snapshot?.tasks ?? []).filter { $0.deletedAt == nil && $0.value != nil }
-        let activeTasks = tasks.filter { $0.value?.isCompleted == false }
-        let completedTasks = tasks.filter { $0.value?.isCompleted == true }
+        let currentListCategories = TodoCategoryHelper.categoryCountsFromLists(tasks.compactMap { $0.value?.categories })
+        let selectedCategoryKey = selectedCategory.map { TodoCategoryHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let filteredTasks: [SharedTaskRecord] = {
+            guard let categoryKey = selectedCategoryKey else { return tasks }
+            return tasks.filter { task in
+                TodoCategoryHelper.readTaskCategories(task.value?.categories ?? []).contains {
+                    TodoCategoryHelper.tagKey($0) == categoryKey
+                }
+            }
+        }()
+        let activeTasks = filteredTasks.filter { $0.value?.isCompleted == false }
+        let completedTasks = filteredTasks.filter { $0.value?.isCompleted == true }
         let membersByUid = Dictionary(
             (snapshot?.members ?? []).map { ($0.uid, $0) },
             uniquingKeysWith: { _, latest in latest }
@@ -91,8 +103,11 @@ struct SharedListView: View {
                                     onDismissQuickCopyInviteBanner()
                                     isManageSheetPresented = true
                                 } label: {
-                                    Label("邀请成员", systemImage: "person.badge.plus")
-                                        .font(.caption.weight(.semibold))
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "person.badge.plus")
+                                        Text("邀请成员")
+                                    }
+                                    .font(.caption.weight(.semibold))
                                 }
                                 .buttonStyle(.borderedProminent)
                                 .controlSize(.small)
@@ -102,55 +117,124 @@ struct SharedListView: View {
                     }
 
                     Section {
-                        HStack(spacing: 10) {
-                            Image(systemName: "plus.circle.fill")
-                                .foregroundStyle(TodoColors.inboxTeal)
-                                .font(.title3)
-                            TextField("添加共享待办…", text: $quickAddTitle)
-                                .submitLabel(.done)
-                                .disabled(isSubmittingQuickAdd)
-                                .onSubmit {
-                                    Task { await submitQuickAdd() }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "plus.circle.fill")
+                                    .foregroundStyle(TodoColors.inboxTeal)
+                                    .font(.title3)
+                                TextField("添加共享待办…", text: $quickAddTitle)
+                                    .submitLabel(.done)
+                                    .disabled(isSubmittingQuickAdd)
+                                    .onSubmit {
+                                        Task { await submitQuickAdd() }
+                                    }
+                                if !quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Button {
+                                        Task { await submitQuickAdd() }
+                                    } label: {
+                                        if isSubmittingQuickAdd {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Text("添加")
+                                                .fontWeight(.semibold)
+                                        }
+                                    }
+                                    .disabled(isSubmittingQuickAdd)
                                 }
-                            if !quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Button {
-                                    Task { await submitQuickAdd() }
-                                } label: {
-                                    if isSubmittingQuickAdd {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Text("添加")
-                                            .fontWeight(.semibold)
+                            }
+                            if let selectedCategory {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(TodoColors.categoryAccentColor(for: selectedCategory))
+                                        .frame(width: 7, height: 7)
+                                    Text("新建待办将自动附带 #\(selectedCategory)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .padding(.leading, 32)
+                            }
+                        }
+                    }
+
+                    if !currentListCategories.isEmpty || selectedCategoryKey != nil {
+                        let chipsToRender: [TodoCategoryCount] = {
+                            if let selectedCategory,
+                               let selectedCategoryKey,
+                               !currentListCategories.contains(where: { TodoCategoryHelper.tagKey($0.label) == selectedCategoryKey })
+                            {
+                                return [TodoCategoryCount(label: selectedCategory, count: 0)] + currentListCategories
+                            }
+                            return currentListCategories
+                        }()
+                        Section {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 8) {
+                                    sharedCategoryChip(title: "全部", dotColor: nil, isSelected: selectedCategoryKey == nil) {
+                                        selectedCategory = nil
+                                    }
+                                    ForEach(chipsToRender, id: \.label) { item in
+                                        let isSelected = selectedCategoryKey == TodoCategoryHelper.tagKey(item.label)
+                                        sharedCategoryChip(
+                                            title: "#\(item.label) \(item.count)",
+                                            dotColor: TodoColors.categoryAccentColor(for: item.label),
+                                            isSelected: isSelected
+                                        ) {
+                                            selectedCategory = isSelected ? nil : item.label
+                                        }
                                     }
                                 }
-                                .disabled(isSubmittingQuickAdd)
+                                .padding(.vertical, 2)
                             }
                         }
                     }
 
                     if activeTasks.isEmpty && completedTasks.isEmpty {
                         Section {
-                            VStack(spacing: 10) {
-                                Image(systemName: "checklist")
-                                    .font(.largeTitle)
-                                    .foregroundStyle(.tertiary)
-                                Text("共享清单已就绪")
-                                    .font(.subheadline.weight(.medium))
-                                Text("① 在上方输入框添加待办 · ② 点击「分享」复制链接给伙伴 · ③ 对方打开链接加入即可一起记录和勾选。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                                Button {
-                                    isManageSheetPresented = true
-                                } label: {
-                                    Label("生成邀请链接", systemImage: "link.badge.plus")
-                                        .font(.caption.weight(.semibold))
+                            if let selectedCategory {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "tag")
+                                        .font(.largeTitle)
+                                        .foregroundStyle(.tertiary)
+                                    Text("标签「#\(selectedCategory)」下暂无待办")
+                                        .font(.subheadline.weight(.medium))
+                                    Text("清除标签筛选，或在上方直接添加带该标签的共享待办。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                    Button("清除标签筛选") {
+                                        self.selectedCategory = nil
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 20)
+                            } else {
+                                VStack(spacing: 10) {
+                                    Image(systemName: "checklist")
+                                        .font(.largeTitle)
+                                        .foregroundStyle(.tertiary)
+                                    Text("共享清单已就绪")
+                                        .font(.subheadline.weight(.medium))
+                                    Text("① 在上方输入框添加待办 · ② 点击「分享」复制链接给伙伴 · ③ 对方打开链接加入即可一起记录和勾选。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                    Button {
+                                        isManageSheetPresented = true
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "link.badge.plus")
+                                            Text("生成邀请链接")
+                                        }
+                                        .font(.caption.weight(.semibold))
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 20)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 20)
                         }
                     } else {
                         Section("待办（\(activeTasks.count)）") {
@@ -166,6 +250,11 @@ struct SharedListView: View {
                                     },
                                     onSelect: {
                                         selectedTaskForDetail = task
+                                    },
+                                    onSelectCategory: { tag in
+                                        let same = selectedCategory != nil
+                                            && TodoCategoryHelper.tagKey(selectedCategory!) == TodoCategoryHelper.tagKey(tag)
+                                        selectedCategory = same ? nil : tag
                                     }
                                 )
                             }
@@ -186,6 +275,11 @@ struct SharedListView: View {
                                             },
                                             onSelect: {
                                                 selectedTaskForDetail = task
+                                            },
+                                            onSelectCategory: { tag in
+                                                let same = selectedCategory != nil
+                                                    && TodoCategoryHelper.tagKey(selectedCategory!) == TodoCategoryHelper.tagKey(tag)
+                                                selectedCategory = same ? nil : tag
                                             }
                                         )
                                     }
@@ -247,6 +341,7 @@ struct SharedListView: View {
         .task(id: listId) {
             quickAddTitle = ""
             pendingQuickAdd = nil
+            selectedCategory = nil
             selectedTaskForDetail = nil
             isManageSheetPresented = false
             localActionError = nil
@@ -255,6 +350,7 @@ struct SharedListView: View {
         .onChange(of: store.activeUid) { _, _ in
             quickAddTitle = ""
             pendingQuickAdd = nil
+            selectedCategory = nil
             selectedTaskForDetail = nil
             isManageSheetPresented = false
             localActionError = nil
@@ -262,6 +358,7 @@ struct SharedListView: View {
         .onChange(of: store.activeSessionId) { _, _ in
             quickAddTitle = ""
             pendingQuickAdd = nil
+            selectedCategory = nil
             selectedTaskForDetail = nil
             isManageSheetPresented = false
             localActionError = nil
@@ -269,11 +366,15 @@ struct SharedListView: View {
         .sheet(item: $selectedTaskForDetail) { task in
             if let snapshot = store.snapshotsByListId[listId] {
                 let latest = snapshot.tasks.first(where: { $0.id == task.id }) ?? task
+                let listCats = TodoCategoryHelper.categoryCountsFromLists(
+                    snapshot.tasks.filter { $0.deletedAt == nil }.compactMap { $0.value?.categories }
+                ).map(\.label)
                 SharedTaskDetailSheet(
                     listId: listId,
                     initialTask: latest,
                     snapshot: snapshot,
                     store: store,
+                    availableCategories: listCats,
                     onDeleted: {
                         selectedTaskForDetail = nil
                     }
@@ -313,13 +414,45 @@ struct SharedListView: View {
     @ViewBuilder
     private func headerCard(snapshot: SharedListSnapshot, summary: SharedListSummary?) -> some View {
         let activeMembers = snapshot.members.filter(\.active)
+        let visibleMembers = Array(activeMembers.prefix(4))
+        let extraCount = max(0, activeMembers.count - visibleMembers.count)
+
         HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: -8) {
+                ForEach(visibleMembers) { member in
+                    let name = member.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    SharedMemberAvatarCircle(
+                        displayName: (name?.isEmpty == false ? name : nil) ?? String(member.uid.prefix(8)),
+                        uid: member.uid,
+                        size: 30
+                    )
+                    .overlay(
+                        Circle()
+                            .stroke(Color(uiColor: .systemGroupedBackground), lineWidth: 2)
+                    )
+                }
+                if extraCount > 0 {
+                    ZStack {
+                        Circle()
+                            .fill(Color(uiColor: .secondarySystemGroupedBackground))
+                            .frame(width: 30, height: 30)
+                        Text("+\(extraCount)")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .overlay(
+                        Circle()
+                            .stroke(Color(uiColor: .systemGroupedBackground), lineWidth: 2)
+                    )
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(snapshot.list.role == .owner ? "拥有者" : "协作者")
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
+                        .padding(.vertical, 2.5)
                         .background(
                             (snapshot.list.role == .owner ? TodoColors.accent : TodoColors.inboxTeal).opacity(0.14),
                             in: Capsule()
@@ -327,13 +460,9 @@ struct SharedListView: View {
                         .foregroundStyle(snapshot.list.role == .owner ? TodoColors.accent : TodoColors.inboxTeal)
 
                     Text("\(activeMembers.count) 位成员")
-                        .font(.caption)
+                        .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
-
-                Text("项目共享仅包含基础待办属性，不同步至个人提醒与本地备份")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
 
             Spacer()
@@ -341,8 +470,11 @@ struct SharedListView: View {
             Button {
                 isManageSheetPresented = true
             } label: {
-                Label("共享", systemImage: "square.and.arrow.up")
-                    .font(.caption.weight(.semibold))
+                HStack(spacing: 5) {
+                    Image(systemName: "square.and.arrow.up")
+                    Text("共享")
+                }
+                .font(.caption.weight(.semibold))
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
@@ -363,9 +495,13 @@ struct SharedListView: View {
         {
             candidate = existing
         } else {
+            let initialCats = selectedCategory.map {
+                TodoCategoryHelper.normalize([$0], maxItems: TodoCategoryHelper.maxCount, maxCodePoints: TodoCategoryHelper.maxLength)
+            } ?? []
             candidate = PendingQuickAdd(
                 listId: listId,
                 title: trimmed,
+                categories: initialCats,
                 taskId: UUID().uuidString.lowercased(),
                 mutationId: UUID().uuidString.lowercased(),
                 uid: uid,
@@ -382,7 +518,8 @@ struct SharedListView: View {
             dueDateTime: nil,
             checklistItems: nil,
             linkedResources: nil,
-            assigneeUid: nil
+            assigneeUid: nil,
+            categories: candidate.categories.isEmpty ? nil : candidate.categories
         )
         if SharedCopyProjection.exceedsPayloadLimit(value) {
             localActionError = "待办内容超过 32 KB 上限"
@@ -445,6 +582,29 @@ struct SharedListView: View {
             localActionError = error.localizedDescription
         }
     }
+
+    @ViewBuilder
+    private func sharedCategoryChip(title: String, dotColor: Color?, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                }
+                Text(title)
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? TodoColors.accent.opacity(0.16) : Color(.secondarySystemBackground),
+                in: Capsule()
+            )
+            .foregroundStyle(isSelected ? TodoColors.accent : .primary)
+        }
+        .buttonStyle(.borderless)
+    }
 }
 
 private struct SharedTaskRow: View {
@@ -453,6 +613,7 @@ private struct SharedTaskRow: View {
     let onToggleComplete: () -> Void
     let onToggleImportant: () -> Void
     let onSelect: () -> Void
+    var onSelectCategory: ((String) -> Void)? = nil
 
     var body: some View {
         let value = task.value
@@ -460,9 +621,10 @@ private struct SharedTaskRow: View {
         let isImportant = value?.isImportant ?? false
         let checklistTotal = value?.checklistItems?.count ?? 0
         let checklistDone = value?.checklistItems?.filter(\.isChecked).count ?? 0
-        let assigneeName = value?.assigneeUid.flatMap { uid in
+        let taskCategories = TodoCategoryHelper.readTaskCategories(value?.categories ?? [])
+        let assigneeMember = value?.assigneeUid.flatMap { uid in
             let name = membersByUid[uid]?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (name?.isEmpty == false ? name : nil) ?? String(uid.prefix(8))
+            return (uid: uid, name: (name?.isEmpty == false ? name : nil) ?? String(uid.prefix(8)))
         }
         let actorUid = isCompleted ? (task.completedByUid ?? task.updatedByUid) : task.updatedByUid
         let actorName = membersByUid[actorUid]?.displayName ?? String(actorUid.prefix(8))
@@ -485,16 +647,36 @@ private struct SharedTaskRow: View {
                         .foregroundStyle(isCompleted ? .secondary : .primary)
                         .lineLimit(2)
 
-                    HStack(spacing: 8) {
-                        if let assigneeName {
-                            Label(assigneeName, systemImage: "person.fill")
-                                .font(.caption2)
-                                .foregroundStyle(TodoColors.accent)
+                    FlowLayout(spacing: 8, lineSpacing: 4) {
+                        if let assigneeMember {
+                            HStack(spacing: 4) {
+                                SharedMemberAvatarCircle(
+                                    displayName: assigneeMember.name,
+                                    uid: assigneeMember.uid,
+                                    size: 16
+                                )
+                                Text(assigneeMember.name)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(TodoColors.accent)
+                            }
+                            .padding(.trailing, 6)
+                            .padding(.leading, 2)
+                            .padding(.vertical, 1.5)
+                            .background(TodoColors.accent.opacity(0.1), in: Capsule())
                         }
-                        if let dueKey = value?.dueDateKey {
-                            Label(dueKey, systemImage: "calendar")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
+                        if let dueKey = value?.dueDateKey,
+                           let due = TodoDateUtils.formatDueDisplay(dueKey)
+                        {
+                            HStack(spacing: 3) {
+                                Image(systemName: "calendar")
+                                Text(due.label)
+                            }
+                            .font(.caption2)
+                            .foregroundStyle(
+                                due.tone == .overdue
+                                    ? TodoColors.overdueRed
+                                    : (due.tone == .today ? TodoColors.accent : .secondary)
+                            )
                         }
                         if checklistTotal > 0 {
                             Label("\(checklistDone)/\(checklistTotal)", systemImage: "checklist")
@@ -504,6 +686,29 @@ private struct SharedTaskRow: View {
                         if let note = value?.body?.content, !note.isEmpty {
                             Image(systemName: "note.text")
                                 .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        ForEach(Array(taskCategories.prefix(3)), id: \.self) { tag in
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(TodoColors.categoryAccentColor(for: tag))
+                                    .frame(width: 6, height: 6)
+                                Text("#\(tag)")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(.secondarySystemBackground), in: Capsule())
+                            .contentShape(Capsule())
+                            .onTapGesture {
+                                onSelectCategory?(tag)
+                            }
+                        }
+                        if taskCategories.count > 3 {
+                            Text("+\(taskCategories.count - 3)")
+                                .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
                         Text(isCompleted ? "\(actorName) 完成" : "\(actorName) 更新")

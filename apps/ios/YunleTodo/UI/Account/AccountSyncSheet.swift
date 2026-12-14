@@ -23,6 +23,8 @@ struct AccountSyncSheet: View {
     var onDismissGuestMigration: (() -> Void)? = nil
     let onExportBackupJson: () -> String
     let onImportBackupJson: (_ rawJson: String, _ expectedUid: String, _ expectedSessionId: String?) throws -> BackupImportOutcome
+    var microsoftSyncStore: MicrosoftTodoSyncStore? = nil
+    var onCloudTodosSynced: (() async -> Void)? = nil
     let accountClient: YunleAccountClient
     let onAccountDeletionSubmitted: () -> Void
     let onSignOut: () -> Void
@@ -120,7 +122,9 @@ struct AccountSyncSheet: View {
                             authSnapshot: authSnapshot,
                             snapshot: snapshot,
                             onExportBackupJson: onExportBackupJson,
-                            onImportBackupJson: onImportBackupJson
+                            onImportBackupJson: onImportBackupJson,
+                            microsoftSyncStore: microsoftSyncStore,
+                            onCloudTodosSynced: onCloudTodosSynced
                         )
                     } label: {
                         HStack(spacing: 12) {
@@ -193,70 +197,28 @@ struct AccountSyncSheet: View {
                     Text("完成音效遵循设备静音键设置，并会与正在播放的音乐或播客自然混音。")
                 }
 
-                Section("关于") {
-                    if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
-                        Button {
-                            openURL(webUrl)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsIconBadge(
-                                    systemImage: "globe",
-                                    color: TodoColors.inboxTeal
-                                )
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("访问网页版")
-                                        .foregroundStyle(.primary)
-                                    Text(webUrl.host ?? TodoConfig.webOrigin)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                SettingsExternalLinkTrailing()
-                            }
-                        }
-                    }
-
-                    Button {
-                        if let url = URL(string: TodoConfig.privacyPolicyUrl) {
-                            openURL(url)
-                        }
+                Section {
+                    NavigationLink {
+                        AboutView()
                     } label: {
                         HStack(spacing: 12) {
                             SettingsIconBadge(
-                                systemImage: "hand.raised.fill",
-                                color: TodoColors.accent
+                                systemImage: "info.circle.fill",
+                                color: Color(.systemGray)
                             )
-                            Text("隐私政策")
+                            Text("关于")
                                 .foregroundStyle(.primary)
                             Spacer()
-                            SettingsExternalLinkTrailing()
-                        }
-                    }
-
-                    if let appVersion = appVersionText {
-                        LabeledContent {
-                            Text(appVersion)
-                                .monospacedDigit()
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsIconBadge(
-                                    systemImage: "info.circle.fill",
-                                    color: Color(.systemGray)
-                                )
-                                Text("版本")
+                            if let appVersion = AboutView.appVersionText {
+                                Text(appVersion)
+                                    .font(.subheadline)
+                                    .monospacedDigit()
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }
+                    .accessibilityIdentifier("settings_about_link")
                 }
-
-                SupportAppsSection(currentProductID: "todo") { url in
-                    openURL(url)
-                }
-
-                SupportSocialSection(
-                    openWebsite: { url in openURL(url) },
-                    copyOfficialAccount: { UIPasteboard.general.string = $0 }
-                )
             }
             .listStyle(.insetGrouped)
             .listSectionSpacing(.compact)
@@ -677,20 +639,6 @@ struct AccountSyncSheet: View {
         }
         let gb = mb / 1024.0
         return String(format: "%.1f GB", gb)
-    }
-
-    private var appVersionText: String? {
-        let info = Bundle.main.infoDictionary
-        let short = info?["CFBundleShortVersionString"] as? String
-        let build = info?["CFBundleVersion"] as? String
-        switch (short, build) {
-        case let (s?, b?) where !s.isEmpty && !b.isEmpty:
-            return "\(s) (\(b))"
-        case let (s?, _) where !s.isEmpty:
-            return s
-        default:
-            return nil
-        }
     }
 }
 

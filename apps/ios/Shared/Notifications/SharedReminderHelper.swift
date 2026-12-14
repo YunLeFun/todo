@@ -33,7 +33,11 @@ nonisolated enum SharedReminderHelper {
     }
 
     static func isNotificationAuthorized(_ status: UNAuthorizationStatus) -> Bool {
+        #if os(iOS)
         status == .authorized || status == .provisional || status == .ephemeral
+        #else
+        status == .authorized || status == .provisional
+        #endif
     }
 
     static func makeRequest(

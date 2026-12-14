@@ -1,6 +1,10 @@
 import AuthenticationServices
 import Foundation
+#if os(iOS)
 import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
 import YunleAuth
 import YunleAuthBrowser
 
@@ -39,6 +43,7 @@ final class WebAuthSessionPresenter {
     }
 
     private func currentAnchor() -> ASPresentationAnchor? {
+        #if os(iOS)
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         for scene in scenes {
             if let keyWindow = scene.windows.first(where: \.isKeyWindow) {
@@ -52,5 +57,11 @@ final class WebAuthSessionPresenter {
             return ASPresentationAnchor(windowScene: firstScene)
         }
         return nil
+        #elseif os(macOS)
+        return NSApp.keyWindow
+            ?? NSApp.mainWindow
+            ?? NSApp.windows.first(where: \.isVisible)
+            ?? NSApp.windows.first
+        #endif
     }
 }

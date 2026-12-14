@@ -9,7 +9,8 @@ struct QuickAddBar: View {
 
     let activeFilter: TodoFilter
     let lists: [TodoListItem]
-    let onSubmit: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?) -> Bool
+    var selectedCategory: String? = nil
+    let onSubmit: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ categories: [String]) -> Bool
 
     @State private var title: String = ""
     @State private var dueDateKey: String?
@@ -172,6 +173,21 @@ struct QuickAddBar: View {
                             .buttonStyle(.plain)
                             .foregroundStyle(resolvedListId != nil ? TodoColors.accent : .secondary)
                         }
+
+                        if let selectedCategory {
+                            HStack(spacing: 4) {
+                                Circle()
+                                    .fill(TodoColors.categoryAccentColor(for: selectedCategory))
+                                    .frame(width: 7, height: 7)
+                                Text("将附带 #\(selectedCategory)")
+                                    .font(.caption.weight(.medium))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(TodoColors.accent)
+                            .padding(.horizontal, 10)
+                            .frame(minHeight: 30)
+                            .background(TodoColors.accent.opacity(0.14), in: Capsule())
+                        }
                     }
                     .padding(.horizontal, 16)
                 }
@@ -247,7 +263,8 @@ struct QuickAddBar: View {
         guard canSubmit else { return }
         TodoFeedbackEngine.shared.playMediumTap()
         let myDayDate = myDay ? TodoDateUtils.todayKey() : nil
-        if onSubmit(trimmed, resolvedListId, important, dueDateKey, myDayDate) {
+        let initialCategories = selectedCategory.map { TodoCategoryHelper.readTaskCategories([$0]) } ?? []
+        if onSubmit(trimmed, resolvedListId, important, dueDateKey, myDayDate, initialCategories) {
             title = ""
         }
     }

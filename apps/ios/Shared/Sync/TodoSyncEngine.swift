@@ -299,6 +299,10 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
                 }
                 break
             }
+            var inFlightMutation = mutation
+            inFlightMutation.attempts += 1
+            try? localStore.putMutation(inFlightMutation)
+
             do {
                 let response = try await apiClient.applyMutation(
                     mutation,
@@ -316,10 +320,8 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
                 throw wrapWithNoticesIfNeeded(error, notices: notices)
             } catch {
                 if isRetriable(error) {
-                    var updated = mutation
-                    updated.attempts += 1
-                    updated.lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
-                    try? localStore.putMutation(updated)
+                    inFlightMutation.lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                    try? localStore.putMutation(inFlightMutation)
                     throw wrapWithNoticesIfNeeded(error, notices: notices)
                 }
 
@@ -332,9 +334,8 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
                         let msg = apiError.message.isEmpty
                             ? "普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。"
                             : apiError.message
-                        var updated = mutation
-                        updated.lastError = msg
-                        try? localStore.putMutation(updated)
+                        inFlightMutation.lastError = msg
+                        try? localStore.putMutation(inFlightMutation)
                         deferredRecordIds.insert(mutation.id)
                         if !emittedLimitNotice {
                             emittedLimitNotice = true
@@ -354,21 +355,24 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
                             let serverCompleted = apiError.conflictRecord.flatMap { rec in
                                 rec.valueJson.flatMap { TodoJson.parseTaskValue($0)?.isCompleted }
                             } ?? false
-                            try localStore.resolveDroppedMutation(
+                            let dropped = try localStore.resolveDroppedMutation(
                                 uid: uid,
                                 mutationId: mutation.mutationId,
                                 upsertRecord: apiError.conflictRecord,
                                 deleteRecordId: apiError.conflictRecord == nil ? mutation.id : nil,
                                 resetCursor: false,
-                                cancelDependents: !serverCompleted
+                                cancelDependents: !serverCompleted,
+                                expectedVersion: mutation.version
                             )
-                            notices.append(
-                                SyncNotice(
-                                    id: UUID().uuidString.lowercased(),
-                                    kind: .conflict,
-                                    message: "检测到多端并发修改冲突，已按云端最新版本合并。"
+                            if dropped {
+                                notices.append(
+                                    SyncNotice(
+                                        id: UUID().uuidString.lowercased(),
+                                        kind: .conflict,
+                                        message: "检测到多端并发修改冲突，已按云端最新版本合并。"
+                                    )
                                 )
-                            )
+                            }
                         } else {
                             let shouldReset = mutation.version > 0
                                 || apiError.code == "list_not_empty"

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import YunleTodo
+@testable import YunTodo
 
 nonisolated final class TodoJsonAndDateTests: XCTestCase {
     func testParsesAndUpdatesChecklistItemsWhilePreservingUnknownFields() throws {
@@ -214,6 +214,46 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
             rawJson: #"{"pattern":{"type":"weekly","interval":2,"daysOfWeek":["sunday","wednesday"],"firstDayOfWeek":"monday"}}"#
         )
         XCTAssertEqual(TodoRecurrenceEngine.nextDueDateKey(from: "2026-12-06", recurrence: biweeklyMon), "2026-12-16")
+        XCTAssertTrue(biweeklyMon.isCustom)
+        XCTAssertEqual(biweeklyMon.preset, .none)
+        XCTAssertEqual(biweeklyMon.displayLabel, "每 2 周的周三、日")
+
+        XCTAssertTrue(endDateRec.isCustom)
+        XCTAssertEqual(endDateRec.preset, .none)
+        XCTAssertEqual(endDateRec.displayLabel, "每 2 天 · 至 2026-12-05")
+
+        XCTAssertTrue(numberedRec.isCustom)
+        XCTAssertEqual(numberedRec.preset, .none)
+        XCTAssertEqual(numberedRec.displayLabel, "每天 · 共 3 次")
+
+        XCTAssertTrue(relMonthly.isCustom)
+        XCTAssertEqual(relMonthly.preset, .none)
+        XCTAssertEqual(relMonthly.displayLabel, "每月第 2 个周一")
+
+        XCTAssertTrue(relYearly.isCustom)
+        XCTAssertEqual(relYearly.preset, .none)
+        XCTAssertEqual(relYearly.displayLabel, "每年 11 月最后一个周五")
+
+        let multiDayWeekly = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "weekly", interval: 1, daysOfWeek: ["monday", "wednesday", "friday"]),
+            range: nil,
+            rawJson: #"{"pattern":{"type":"weekly","interval":1,"daysOfWeek":["monday","wednesday","friday"]}}"#
+        )
+        XCTAssertTrue(multiDayWeekly.isCustom)
+        XCTAssertEqual(multiDayWeekly.preset, .none)
+        XCTAssertEqual(multiDayWeekly.displayLabel, "每周一、三、五")
+
+        // Verify updatingRange preserves unknown keys on range when decrementing occurrences without startDate
+        let numberedWithExtra = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "daily", interval: 1),
+            range: TodoRecurrenceRange(type: "numbered", startDate: nil, endDate: nil, numberOfOccurrences: 3),
+            rawJson: #"{"pattern":{"type":"daily","interval":1},"range":{"type":"numbered","numberOfOccurrences":3,"recurrenceTimeZone":"Asia/Shanghai"}}"#
+        )
+        let advancedNumbered = try XCTUnwrap(TodoRecurrenceEngine.nextOccurrence(from: "2026-12-01", recurrence: numberedWithExtra))
+        let advancedObj = try XCTUnwrap(TodoJson.jsonObject(from: advancedNumbered.nextRecurrence.rawJson))
+        let advancedRange = try XCTUnwrap(advancedObj["range"] as? [String: Any])
+        XCTAssertEqual(advancedRange["recurrenceTimeZone"] as? String, "Asia/Shanghai")
+        XCTAssertEqual((advancedRange["numberOfOccurrences"] as? NSNumber)?.intValue, 2)
 
         // 6) reminder lead time (-1 day) preserved + Windows time zone resolution
         let leadReminder = TodoDateTime(dateTime: "2026-12-06T09:00:00", timeZone: "China Standard Time")
@@ -317,5 +357,199 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
         )
         XCTAssertEqual(customRecurrence.preset, .none)
         XCTAssertEqual(customRecurrence.displayLabel, "每 2 天")
+    }
+
+    func testCategoriesNormalizationJsonRoundTripSearchAndCustomRecurrenceBuilder() throws {
+        let longTag = String(repeating: "a", count: 40)
+        let normalized = TodoCategoryHelper.normalize(["  工作 ", "", "Work", "work", longTag, "采购"])
+        XCTAssertEqual(normalized, ["工作", "Work", String(repeating: "a", count: 32), "采购"])
+
+        let tooMany = (1...25).map { "tag-\($0)" }
+        XCTAssertEqual(TodoCategoryHelper.normalize(tooMany).count, TodoCategoryHelper.maxCount)
+
+        let rawTask = #"{"title":"标签测试","status":"notStarted","customTagExtra":9,"categories":[" Work ","work","买菜"]}"#
+        let parsedTask = try XCTUnwrap(TodoJson.parseTaskValue(rawTask))
+        XCTAssertEqual(parsedTask.categories, [" Work ", "work", "买菜"])
+        XCTAssertEqual(TodoCategoryHelper.readTaskCategories(parsedTask.categories), ["Work", "买菜"])
+
+        let updatedRaw = TodoJson.updateTaskJson(existingRawJson: rawTask, categories: .set(["  ", "生活", "LIFE"]))
+        let updatedObj = try XCTUnwrap(TodoJson.jsonObject(from: updatedRaw))
+        XCTAssertEqual(updatedObj["customTagExtra"] as? Int, 9)
+        XCTAssertEqual(updatedObj["categories"] as? [String], ["生活", "LIFE"])
+
+        let clearedRaw = TodoJson.updateTaskJson(existingRawJson: updatedRaw, categories: .set([]))
+        let clearedObj = try XCTUnwrap(TodoJson.jsonObject(from: clearedRaw))
+        XCTAssertNil(clearedObj["categories"])
+        XCTAssertEqual(clearedObj["customTagExtra"] as? Int, 9)
+
+        let taskItem = TodoTaskItem(
+            id: "task-cat",
+            version: 1,
+            value: parsedTask,
+            updatedAt: "2026-12-10T00:00:00Z"
+        )
+        XCTAssertTrue(TodoSearchHelper.matches(taskItem, query: "买菜", listTitles: [:]))
+        XCTAssertFalse(TodoSearchHelper.matches(taskItem, query: "不存在", listTitles: [:]))
+
+        let prev = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "relativeMonthly", interval: 1, daysOfWeek: ["monday"], index: "second"),
+            range: TodoRecurrenceRange(type: "numbered", startDate: "2026-12-01", numberOfOccurrences: 5),
+            rawJson: #"{"rootExtra":1,"pattern":{"type":"relativeMonthly","interval":1,"daysOfWeek":["monday"],"index":"second","patternExtra":"keep"},"range":{"type":"numbered","startDate":"2026-12-01","numberOfOccurrences":5,"rangeExtra":"tz"}}"#
+        )
+        let customWeekly = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit: .weekly,
+            interval: 2,
+            daysOfWeek: ["friday", "monday"],
+            endMode: .endDate,
+            endDateKey: "2027-01-31",
+            baseDateKey: "2026-12-01",
+            existing: prev
+        )
+        XCTAssertEqual(customWeekly.pattern.type, "weekly")
+        XCTAssertEqual(customWeekly.pattern.interval, 2)
+        XCTAssertEqual(customWeekly.pattern.daysOfWeek, ["monday", "friday"])
+        XCTAssertTrue(customWeekly.isCustom)
+        XCTAssertEqual(customWeekly.displayLabel, "每 2 周的周一、五 · 至 2027-01-31")
+        let customObj = try XCTUnwrap(TodoJson.jsonObject(from: customWeekly.rawJson))
+        XCTAssertEqual(customObj["rootExtra"] as? Int, 1)
+        let customPattern = try XCTUnwrap(customObj["pattern"] as? [String: Any])
+        XCTAssertEqual(customPattern["patternExtra"] as? String, "keep")
+        XCTAssertNil(customPattern["index"])
+        let customRange = try XCTUnwrap(customObj["range"] as? [String: Any])
+        XCTAssertEqual(customRange["rangeExtra"] as? String, "tz")
+        XCTAssertNil(customRange["numberOfOccurrences"])
+        XCTAssertEqual(customRange["endDate"] as? String, "2027-01-31")
+
+        let customNumbered = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit: .monthly,
+            interval: 150,
+            endMode: .numbered,
+            numberOfOccurrences: 1200,
+            baseDateKey: "2026-12-15",
+            existing: customWeekly
+        )
+        XCTAssertEqual(customNumbered.pattern.interval, 99)
+        XCTAssertEqual(customNumbered.pattern.dayOfMonth, 15)
+        XCTAssertEqual(customNumbered.pattern.daysOfWeek, [])
+        XCTAssertEqual(customNumbered.range?.type, "numbered")
+        XCTAssertEqual(customNumbered.range?.numberOfOccurrences, 999)
+        XCTAssertEqual(customNumbered.displayLabel, "每 99 个月 · 共 999 次")
+
+        // Editing a 31st-of-month recurrence on Feb 28 preserves dayOfMonth=31
+        let monthly31 = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "absoluteMonthly", interval: 1, dayOfMonth: 31),
+            range: TodoRecurrenceRange(type: "noEnd", startDate: "2026-01-31"),
+            rawJson: #"{"pattern":{"type":"absoluteMonthly","interval":1,"dayOfMonth":31},"range":{"type":"noEnd","startDate":"2026-01-31"}}"#
+        )
+        let editedFeb28 = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit: .monthly,
+            interval: 2,
+            endMode: .noEnd,
+            baseDateKey: "2026-02-28",
+            existing: monthly31
+        )
+        XCTAssertEqual(editedFeb28.pattern.type, "absoluteMonthly")
+        XCTAssertEqual(editedFeb28.pattern.dayOfMonth, 31)
+        XCTAssertEqual(editedFeb28.pattern.interval, 2)
+
+        // Editing end condition on a relativeMonthly recurrence preserves relativeMonthly pattern
+        let relPrev = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "relativeMonthly", interval: 1, daysOfWeek: ["monday"], index: "second"),
+            range: TodoRecurrenceRange(type: "noEnd", startDate: "2026-12-01"),
+            rawJson: #"{"pattern":{"type":"relativeMonthly","interval":1,"daysOfWeek":["monday"],"index":"second"},"range":{"type":"noEnd","startDate":"2026-12-01"}}"#
+        )
+        let relEdited = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit: .monthly,
+            interval: 1,
+            endMode: .endDate,
+            endDateKey: "2027-06-30",
+            baseDateKey: "2026-12-01",
+            existing: relPrev
+        )
+        XCTAssertEqual(relEdited.pattern.type, "relativeMonthly")
+        XCTAssertEqual(relEdited.pattern.index, "second")
+        XCTAssertEqual(relEdited.pattern.daysOfWeek, ["monday"])
+        XCTAssertEqual(relEdited.range?.endDate, "2027-06-30")
+
+        // Editing end condition on a Sunday-anchored weekly recurrence preserves firstDayOfWeek: "sunday"
+        let sundayWeekly = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "weekly", interval: 2, daysOfWeek: ["sunday", "monday"], firstDayOfWeek: "sunday"),
+            range: TodoRecurrenceRange(type: "noEnd", startDate: "2026-12-01"),
+            rawJson: #"{"pattern":{"type":"weekly","interval":2,"daysOfWeek":["sunday","monday"],"firstDayOfWeek":"sunday"},"range":{"type":"noEnd","startDate":"2026-12-01"}}"#
+        )
+        let sundayEdited = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit: .weekly,
+            interval: 2,
+            daysOfWeek: ["sunday", "monday"],
+            endMode: .endDate,
+            endDateKey: "2027-02-01",
+            baseDateKey: "2026-12-06",
+            existing: sundayWeekly
+        )
+        XCTAssertEqual(sundayEdited.pattern.firstDayOfWeek, "sunday")
+        XCTAssertEqual(sundayEdited.pattern.daysOfWeek, ["monday", "sunday"])
+
+        // Editing end condition when existing weekly recurrence omits firstDayOfWeek preserves absence & Sunday-week semantics
+        let noFirstDayWeekly = TodoRecurrence(
+            pattern: TodoRecurrencePattern(type: "weekly", interval: 2, daysOfWeek: ["monday"], firstDayOfWeek: nil),
+            range: TodoRecurrenceRange(type: "noEnd", startDate: "2026-12-01"),
+            rawJson: #"{"pattern":{"type":"weekly","interval":2,"daysOfWeek":["monday"]},"range":{"type":"noEnd","startDate":"2026-12-01"}}"#
+        )
+        let noFirstDayEdited = TodoRecurrenceEngine.buildCustomRecurrence(
+            unit: .weekly,
+            interval: 2,
+            daysOfWeek: ["monday"],
+            endMode: .endDate,
+            endDateKey: "2027-02-01",
+            baseDateKey: "2026-12-13",
+            existing: noFirstDayWeekly
+        )
+        XCTAssertNil(noFirstDayEdited.pattern.firstDayOfWeek)
+        let noFirstDayObj = try XCTUnwrap(TodoJson.jsonObject(from: noFirstDayEdited.rawJson))
+        let noFirstDayPattern = try XCTUnwrap(noFirstDayObj["pattern"] as? [String: Any])
+        XCTAssertNil(noFirstDayPattern["firstDayOfWeek"])
+        XCTAssertEqual(
+            TodoRecurrenceEngine.nextOccurrence(from: "2026-12-13", recurrence: noFirstDayEdited)?.dueDateKey,
+            "2026-12-14"
+        )
+    }
+
+    func testCategoryHelperHashPrefixesUnicodeNfcLegacyReadAndColors() throws {
+        XCTAssertEqual(
+            TodoCategoryHelper.normalize([" ＃ #Work ", "Work", "Cafe\u{0301}", "Caf\u{00E9}", "#  "]),
+            ["Work", "Caf\u{00E9}"]
+        )
+
+        let p32 = String(repeating: "a", count: 32)
+        XCTAssertEqual(TodoCategoryHelper.normalize(["\(p32)1", "\(p32)2"]), [p32])
+
+        XCTAssertFalse(TodoCategoryHelper.matchesSearch(categories: ["Work"], query: "#"))
+        XCTAssertFalse(TodoCategoryHelper.matchesSearch(categories: ["Work"], query: "  ＃ "))
+        XCTAssertTrue(TodoCategoryHelper.matchesSearch(categories: ["Work"], query: "#wor"))
+
+        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "红色类别"), 0)
+        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "Red category"), 0)
+        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "blue"), 4)
+        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "工作"), TodoCategoryHelper.colorIndex(for: "#工作"))
+
+        let legacyLong = String(repeating: "旧", count: 40)
+        let parsedLegacy = try XCTUnwrap(TodoJson.parseTaskValue(
+            #"{"title":"旧标签","status":"notStarted","categories":["\#(legacyLong)","Work"]}"#
+        ))
+        XCTAssertEqual(parsedLegacy.categories, [legacyLong, "Work"])
+
+        let tooLongAdd = TodoCategoryHelper.mergeNewCategory(
+            existing: parsedLegacy.categories,
+            rawInput: String(repeating: "新", count: 33)
+        )
+        XCTAssertNotNil(tooLongAdd.error)
+        XCTAssertEqual(tooLongAdd.next, parsedLegacy.categories)
+
+        let validAdd = TodoCategoryHelper.mergeNewCategory(
+            existing: parsedLegacy.categories,
+            rawInput: " #P0 "
+        )
+        XCTAssertNil(validAdd.error)
+        XCTAssertEqual(validAdd.next, [legacyLong, "Work", "P0"])
     }
 }

@@ -1,6 +1,40 @@
 import CryptoKit
 import Foundation
 
+nonisolated enum TodoCustomRecurrenceUnit: String, CaseIterable, Identifiable, Sendable {
+    case daily
+    case weekly
+    case monthly
+    case yearly
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .daily: "天"
+        case .weekly: "周"
+        case .monthly: "月"
+        case .yearly: "年"
+        }
+    }
+}
+
+nonisolated enum TodoCustomRecurrenceEndMode: String, CaseIterable, Identifiable, Sendable {
+    case noEnd
+    case endDate
+    case numbered
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .noEnd: "永不"
+        case .endDate: "指定日期"
+        case .numbered: "固定次数"
+        }
+    }
+}
+
 nonisolated enum TodoRecurrenceEngine {
     private static let weekdayMap: [String: Int] = [
         "sunday": 1,
@@ -45,11 +79,25 @@ nonisolated enum TodoRecurrenceEngine {
             patternDict = ["type": "daily", "interval": 1]
         case .weekdays:
             let days = ["monday", "tuesday", "wednesday", "thursday", "friday"]
-            pattern = TodoRecurrencePattern(type: "weekly", interval: 1, daysOfWeek: days, dayOfMonth: nil, month: nil)
+            pattern = TodoRecurrencePattern(
+                type: "weekly",
+                interval: 1,
+                daysOfWeek: days,
+                dayOfMonth: nil,
+                month: nil,
+                firstDayOfWeek: "monday"
+            )
             patternDict = ["type": "weekly", "interval": 1, "daysOfWeek": days, "firstDayOfWeek": "monday"]
         case .weekly:
             let days = [weekdayName]
-            pattern = TodoRecurrencePattern(type: "weekly", interval: 1, daysOfWeek: days, dayOfMonth: nil, month: nil)
+            pattern = TodoRecurrencePattern(
+                type: "weekly",
+                interval: 1,
+                daysOfWeek: days,
+                dayOfMonth: nil,
+                month: nil,
+                firstDayOfWeek: "monday"
+            )
             patternDict = ["type": "weekly", "interval": 1, "daysOfWeek": days, "firstDayOfWeek": "monday"]
         case .monthly:
             let dayOfMonth = comps.day ?? 1
@@ -65,6 +113,231 @@ nonisolated enum TodoRecurrenceEngine {
         let range = TodoRecurrenceRange(type: "noEnd", startDate: anchorKey, endDate: nil, numberOfOccurrences: nil)
         let rangeDict: [String: Any] = ["type": "noEnd", "startDate": anchorKey]
         let rawObj: [String: Any] = ["pattern": patternDict, "range": rangeDict]
+        let rawJson = TodoJson.jsonString(from: rawObj) ?? "{}"
+        return TodoRecurrence(pattern: pattern, range: range, rawJson: rawJson)
+    }
+
+    private static let validWeekIndexes: Set<String> = [
+        "first",
+        "second",
+        "third",
+        "fourth",
+        "last",
+    ]
+
+    private static let mondayFirstWeekdayOrder = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ]
+
+    static func buildCustomRecurrence(
+        unit: TodoCustomRecurrenceUnit,
+        interval: Int,
+        daysOfWeek: [String] = [],
+        endMode: TodoCustomRecurrenceEndMode = .noEnd,
+        endDateKey: String? = nil,
+        numberOfOccurrences: Int? = nil,
+        baseDateKey: String?,
+        existing: TodoRecurrence? = nil,
+        today: Date = Date()
+    ) -> TodoRecurrence {
+        let cal = TodoDateUtils.gregorianCalendar()
+        let anchorDate = baseDateKey.flatMap { TodoDateUtils.date(fromKey: $0, calendar: cal) }
+            ?? TodoDateUtils.startOfLocalDay(for: today, calendar: cal)
+        let anchorKey = TodoDateUtils.dateKey(from: anchorDate, calendar: cal)
+        let comps = cal.dateComponents([.year, .month, .day, .weekday], from: anchorDate)
+        let anchorWeekday = weekdayNameByNumber[comps.weekday ?? 2] ?? "monday"
+        let dayOfMonth = comps.day ?? 1
+        let month = comps.month ?? 1
+        let clampedInterval = min(99, max(1, interval))
+
+        var rawObj = existing.flatMap { TodoJson.jsonObject(from: $0.rawJson) } ?? [:]
+        var patternDict = (rawObj["pattern"] as? [String: Any]) ?? [:]
+        let prevType = (patternDict["type"] as? String) ?? ""
+        let prevDayOfMonth: Int? = if let rawDom = (patternDict["dayOfMonth"] as? NSNumber)?.intValue, (1 ... 31).contains(rawDom) {
+            rawDom
+        } else {
+            nil
+        }
+        let prevMonth: Int? = if let rawMonth = (patternDict["month"] as? NSNumber)?.intValue, (1 ... 12).contains(rawMonth) {
+            rawMonth
+        } else {
+            nil
+        }
+        let prevDaysOfWeek = ((patternDict["daysOfWeek"] as? [Any]) ?? [])
+            .compactMap { ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { weekdayMap[$0] != nil }
+        let prevIndex: String? = if let rawIdx = (patternDict["index"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                                      validWeekIndexes.contains(rawIdx)
+        {
+            rawIdx
+        } else {
+            nil
+        }
+        let prevFirstDayOfWeek: String? = if let rawFirst = (patternDict["firstDayOfWeek"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                                               weekdayMap[rawFirst] != nil
+        {
+            rawFirst
+        } else {
+            nil
+        }
+
+        patternDict.removeValue(forKey: "daysOfWeek")
+        patternDict.removeValue(forKey: "dayOfMonth")
+        patternDict.removeValue(forKey: "month")
+        patternDict.removeValue(forKey: "index")
+
+        let pattern: TodoRecurrencePattern
+        switch unit {
+        case .daily:
+            pattern = TodoRecurrencePattern(
+                type: "daily",
+                interval: clampedInterval,
+                daysOfWeek: [],
+                dayOfMonth: nil,
+                month: nil,
+                index: nil,
+                firstDayOfWeek: nil
+            )
+            patternDict["type"] = "daily"
+            patternDict["interval"] = clampedInterval
+            patternDict.removeValue(forKey: "firstDayOfWeek")
+        case .weekly:
+            let validDays = Set(
+                daysOfWeek
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                    .filter { weekdayMap[$0] != nil }
+            )
+            let ordered = mondayFirstWeekdayOrder.filter { validDays.contains($0) }
+            let resolvedDays = ordered.isEmpty ? [anchorWeekday] : ordered
+            let resolvedFirstDay: String? = prevFirstDayOfWeek ?? (prevType == "weekly" ? nil : "monday")
+            pattern = TodoRecurrencePattern(
+                type: "weekly",
+                interval: clampedInterval,
+                daysOfWeek: resolvedDays,
+                dayOfMonth: nil,
+                month: nil,
+                index: nil,
+                firstDayOfWeek: resolvedFirstDay
+            )
+            patternDict["type"] = "weekly"
+            patternDict["interval"] = clampedInterval
+            patternDict["daysOfWeek"] = resolvedDays
+            if let resolvedFirstDay {
+                patternDict["firstDayOfWeek"] = resolvedFirstDay
+            } else {
+                patternDict.removeValue(forKey: "firstDayOfWeek")
+            }
+        case .monthly:
+            if prevType == "relativeMonthly", let prevIndex, !prevDaysOfWeek.isEmpty {
+                pattern = TodoRecurrencePattern(
+                    type: "relativeMonthly",
+                    interval: clampedInterval,
+                    daysOfWeek: prevDaysOfWeek,
+                    dayOfMonth: nil,
+                    month: nil,
+                    index: prevIndex,
+                    firstDayOfWeek: nil
+                )
+                patternDict["type"] = "relativeMonthly"
+                patternDict["interval"] = clampedInterval
+                patternDict["daysOfWeek"] = prevDaysOfWeek
+                patternDict["index"] = prevIndex
+                patternDict.removeValue(forKey: "firstDayOfWeek")
+            } else {
+                let resolvedDayOfMonth = (prevType == "absoluteMonthly" ? prevDayOfMonth : nil) ?? dayOfMonth
+                pattern = TodoRecurrencePattern(
+                    type: "absoluteMonthly",
+                    interval: clampedInterval,
+                    daysOfWeek: [],
+                    dayOfMonth: resolvedDayOfMonth,
+                    month: nil,
+                    index: nil,
+                    firstDayOfWeek: nil
+                )
+                patternDict["type"] = "absoluteMonthly"
+                patternDict["interval"] = clampedInterval
+                patternDict["dayOfMonth"] = resolvedDayOfMonth
+                patternDict.removeValue(forKey: "firstDayOfWeek")
+            }
+        case .yearly:
+            if prevType == "relativeYearly", let prevIndex, let prevMonth, !prevDaysOfWeek.isEmpty {
+                pattern = TodoRecurrencePattern(
+                    type: "relativeYearly",
+                    interval: clampedInterval,
+                    daysOfWeek: prevDaysOfWeek,
+                    dayOfMonth: nil,
+                    month: prevMonth,
+                    index: prevIndex,
+                    firstDayOfWeek: nil
+                )
+                patternDict["type"] = "relativeYearly"
+                patternDict["interval"] = clampedInterval
+                patternDict["daysOfWeek"] = prevDaysOfWeek
+                patternDict["index"] = prevIndex
+                patternDict["month"] = prevMonth
+                patternDict.removeValue(forKey: "firstDayOfWeek")
+            } else {
+                let resolvedDayOfMonth = (prevType == "absoluteYearly" ? prevDayOfMonth : nil) ?? dayOfMonth
+                let resolvedMonth = (prevType == "absoluteYearly" ? prevMonth : nil) ?? month
+                pattern = TodoRecurrencePattern(
+                    type: "absoluteYearly",
+                    interval: clampedInterval,
+                    daysOfWeek: [],
+                    dayOfMonth: resolvedDayOfMonth,
+                    month: resolvedMonth,
+                    index: nil,
+                    firstDayOfWeek: nil
+                )
+                patternDict["type"] = "absoluteYearly"
+                patternDict["interval"] = clampedInterval
+                patternDict["dayOfMonth"] = resolvedDayOfMonth
+                patternDict["month"] = resolvedMonth
+                patternDict.removeValue(forKey: "firstDayOfWeek")
+            }
+        }
+
+        var rangeDict = (rawObj["range"] as? [String: Any]) ?? [:]
+        rangeDict.removeValue(forKey: "endDate")
+        rangeDict.removeValue(forKey: "numberOfOccurrences")
+        let startDate: String = if let rawStart = (rangeDict["startDate"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                                    TodoDateUtils.date(fromKey: rawStart, calendar: cal) != nil
+        {
+            rawStart
+        } else {
+            anchorKey
+        }
+        rangeDict["startDate"] = startDate
+
+        let parsedEndDate = endMode == .endDate
+            ? endDateKey.flatMap { key -> String? in
+                let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+                return TodoDateUtils.date(fromKey: trimmed, calendar: cal) != nil ? trimmed : nil
+            }
+            : nil
+
+        let range: TodoRecurrenceRange
+        if endMode == .endDate, let parsedEndDate {
+            range = TodoRecurrenceRange(type: "endDate", startDate: startDate, endDate: parsedEndDate, numberOfOccurrences: nil)
+            rangeDict["type"] = "endDate"
+            rangeDict["endDate"] = parsedEndDate
+        } else if endMode == .numbered {
+            let count = min(999, max(1, numberOfOccurrences ?? 1))
+            range = TodoRecurrenceRange(type: "numbered", startDate: startDate, endDate: nil, numberOfOccurrences: count)
+            rangeDict["type"] = "numbered"
+            rangeDict["numberOfOccurrences"] = count
+        } else {
+            range = TodoRecurrenceRange(type: "noEnd", startDate: startDate, endDate: nil, numberOfOccurrences: nil)
+            rangeDict["type"] = "noEnd"
+        }
+
+        rawObj["pattern"] = patternDict
+        rawObj["range"] = rangeDict
         let rawJson = TodoJson.jsonString(from: rawObj) ?? "{}"
         return TodoRecurrence(pattern: pattern, range: range, rawJson: rawJson)
     }
@@ -281,10 +554,11 @@ nonisolated enum TodoRecurrenceEngine {
 
     private static func updatingRange(_ recurrence: TodoRecurrence, range: TodoRecurrenceRange) -> TodoRecurrence {
         var rawObj = TodoJson.jsonObject(from: recurrence.rawJson) ?? [:]
-        var rangeDict: [String: Any] = ["type": range.type]
-        if let startDate = range.startDate { rangeDict["startDate"] = startDate }
-        if let endDate = range.endDate { rangeDict["endDate"] = endDate }
-        if let count = range.numberOfOccurrences { rangeDict["numberOfOccurrences"] = count }
+        var rangeDict = (rawObj["range"] as? [String: Any]) ?? [:]
+        rangeDict["type"] = range.type
+        if let startDate = range.startDate { rangeDict["startDate"] = startDate } else { rangeDict.removeValue(forKey: "startDate") }
+        if let endDate = range.endDate { rangeDict["endDate"] = endDate } else { rangeDict.removeValue(forKey: "endDate") }
+        if let count = range.numberOfOccurrences { rangeDict["numberOfOccurrences"] = count } else { rangeDict.removeValue(forKey: "numberOfOccurrences") }
         rawObj["range"] = rangeDict
         let rawJson = TodoJson.jsonString(from: rawObj) ?? recurrence.rawJson
         return TodoRecurrence(pattern: recurrence.pattern, range: range, rawJson: rawJson)

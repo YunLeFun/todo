@@ -21,6 +21,7 @@ nonisolated protocol TodoLocalStore: Sendable {
     func getRecord(uid: String, id: String) -> TodoRecord?
     func putRecords(uid: String, records: [TodoRecord]) throws
     func putPulledRecordsSkippingPending(uid: String, records: [TodoRecord]) throws -> PulledApplyResult
+    func applyAuthoritativeAttachmentRecord(uid: String, serverRecord: TodoRecord) throws
 
     func tryListMutations(uid: String) throws -> [QueuedMutation]
     func listMutations(uid: String) -> [QueuedMutation]
@@ -79,14 +80,16 @@ nonisolated protocol TodoLocalStore: Sendable {
     ) throws -> TodoRecord?
 
     func confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord) throws
+    @discardableResult
     func resolveDroppedMutation(
         uid: String,
         mutationId: String,
         upsertRecord: TodoRecord?,
         deleteRecordId: String?,
         resetCursor: Bool,
-        cancelDependents: Bool
-    ) throws
+        cancelDependents: Bool,
+        expectedVersion: Int?
+    ) throws -> Bool
 
     func getMeta(uid: String) -> PartitionMeta
     func putMeta(_ meta: PartitionMeta) throws
@@ -116,20 +119,23 @@ nonisolated extension TodoLocalStore {
         )
     }
 
+    @discardableResult
     func resolveDroppedMutation(
         uid: String,
         mutationId: String,
         upsertRecord: TodoRecord? = nil,
         deleteRecordId: String? = nil,
-        resetCursor: Bool = false
-    ) throws {
+        resetCursor: Bool = false,
+        cancelDependents: Bool = false
+    ) throws -> Bool {
         try resolveDroppedMutation(
             uid: uid,
             mutationId: mutationId,
             upsertRecord: upsertRecord,
             deleteRecordId: deleteRecordId,
             resetCursor: resetCursor,
-            cancelDependents: false
+            cancelDependents: cancelDependents,
+            expectedVersion: nil
         )
     }
 }

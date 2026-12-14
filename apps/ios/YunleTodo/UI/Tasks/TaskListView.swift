@@ -1,17 +1,5 @@
 import SwiftUI
 
-struct UndoBannerPayload: Equatable, Identifiable {
-    let id = UUID()
-    let originatingUid: String
-    let message: String
-    let restoreAction: UndoKind
-
-    enum UndoKind: Equatable {
-        case status(taskId: String, previousStatus: TodoStatus, spawnedChildId: String?)
-        case deletedTask(TodoTaskItem)
-    }
-}
-
 struct TaskListView: View {
     let filter: TodoFilter
     let snapshot: TodoUiSnapshot
@@ -30,13 +18,14 @@ struct TaskListView: View {
     let onToggleMyDay: (TodoTaskItem) -> Void
     let onDeleteTask: (TodoTaskItem) -> Void
     let onSelectTask: (TodoTaskItem) -> Void
-    let onQuickAdd: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?) -> Bool
+    let onQuickAdd: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ categories: [String]) -> Bool
     let onRenameCustomList: ((_ listId: String) -> Void)?
     let onDeleteCustomList: ((_ listId: String) -> Void)?
     var onCopyCustomListToShared: ((_ listId: String) -> Void)? = nil
     var onMoveTasks: ((_ orderedTasks: [TodoTaskItem], _ fromOffsets: IndexSet, _ toOffset: Int) -> Void)? = nil
 
     @State private var showCompleted: Bool = false
+    @State private var selectedCategory: String? = nil
     @State private var editMode: EditMode = .inactive
     @State private var coordinator = TaskCompletionCoordinator()
     @State private var externalCelebrationTriggers: [String: Int] = [:]
@@ -45,9 +34,20 @@ struct TaskListView: View {
 
     var body: some View {
         let today = Date()
-        let todayKey = TodoDateUtils.todayKey(today: today)
-        let filtered = filterTasks(snapshot.tasks, filter: filter, todayKey: todayKey, today: today)
-        let activeTasks = sortTasks(filtered.filter { !$0.value.isCompleted }, mode: sortMode)
+        let routeFiltered = filter.filterTasks(snapshot.tasks, today: today)
+        let currentViewCategories = TodoCategoryHelper.categoryCountsFromLists(routeFiltered.map(\.value.categories))
+        let selectedCategoryKey = selectedCategory.map { TodoCategoryHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let filtered: [TodoTaskItem] = {
+            guard let categoryKey = selectedCategoryKey else {
+                return routeFiltered
+            }
+            return routeFiltered.filter { task in
+                TodoCategoryHelper.readTaskCategories(task.value.categories).contains {
+                    TodoCategoryHelper.tagKey($0) == categoryKey
+                }
+            }
+        }()
+        let activeTasks = sortMode.sortTasks(filtered.filter { !$0.value.isCompleted })
         let completedTasks = filtered.filter(\.value.isCompleted)
         let allTasksById = Dictionary(snapshot.tasks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         let displayedActiveTasks = coordinator.lingerStore.displayedActiveTasks(
@@ -118,12 +118,67 @@ struct TaskListView: View {
                 }
             }
 
+            if !currentViewCategories.isEmpty || selectedCategoryKey != nil {
+                let chipsToRender: [TodoCategoryCount] = {
+                    if let selectedCategory,
+                       let selectedCategoryKey,
+                       !currentViewCategories.contains(where: { TodoCategoryHelper.tagKey($0.label) == selectedCategoryKey })
+                    {
+                        return [TodoCategoryCount(label: selectedCategory, count: 0)] + currentViewCategories
+                    }
+                    return currentViewCategories
+                }()
+                Section {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            categoryFilterChip(title: "全部", dotColor: nil, isSelected: selectedCategoryKey == nil) {
+                                selectedCategory = nil
+                            }
+                            ForEach(chipsToRender, id: \.label) { item in
+                                let isSelected = selectedCategoryKey == TodoCategoryHelper.tagKey(item.label)
+                                categoryFilterChip(
+                                    title: "#\(item.label) \(item.count)",
+                                    dotColor: TodoColors.categoryAccentColor(for: item.label),
+                                    isSelected: isSelected
+                                ) {
+                                    if isSelected {
+                                        selectedCategory = nil
+                                    } else {
+                                        selectedCategory = item.label
+                                        if editMode == .active {
+                                            editMode = .inactive
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                    }
+                    .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                    .moveDisabled(true)
+                    .deleteDisabled(true)
+                }
+            }
+
             if !hasVisibleActiveTasks && displayedCompletedTasks.isEmpty {
                 Section {
                     ContentUnavailableView {
-                        Label(emptyTitle, systemImage: emptySymbol)
+                        Label(
+                            selectedCategory != nil ? "标签「#\(selectedCategory!)」下暂无待办" : emptyTitle,
+                            systemImage: selectedCategory != nil ? "tag" : emptySymbol
+                        )
                     } description: {
-                        Text(emptyDescription)
+                        Text(selectedCategory != nil ? "清除标签筛选，或在下方新建带该标签的待办。" : emptyDescription)
+                    } actions: {
+                        if selectedCategory != nil {
+                            Button("清除标签筛选") {
+                                selectedCategory = nil
+                            }
+                            .buttonStyle(.bordered)
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 32)
@@ -169,7 +224,7 @@ struct TaskListView: View {
                             displayedSlice: displayedActiveTasks,
                             plannedHorizon: nil
                         )
-                        .moveDisabled(sortMode != .manual || !coordinator.lingerStore.isEmpty)
+                        .moveDisabled(sortMode != .manual || !coordinator.lingerStore.isEmpty || selectedCategory != nil)
                     }
                     .onMove { offsets, destination in
                         sortMode = .manual
@@ -215,7 +270,12 @@ struct TaskListView: View {
             await onSyncNow()
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            QuickAddBar(activeFilter: filter, lists: snapshot.lists, onSubmit: onQuickAdd)
+            QuickAddBar(
+                activeFilter: filter,
+                lists: snapshot.lists,
+                selectedCategory: selectedCategory,
+                onSubmit: onQuickAdd
+            )
         }
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.large)
@@ -227,11 +287,13 @@ struct TaskListView: View {
             externalCelebrationTriggers.removeAll()
         }
         .onChange(of: filter) { _, _ in
+            selectedCategory = nil
             editMode = .inactive
             coordinator.clearAll()
             externalCelebrationTriggers.removeAll()
         }
         .onChange(of: snapshot.activeUid) { _, _ in
+            selectedCategory = nil
             coordinator.clearAll()
             externalCelebrationTriggers.removeAll()
         }
@@ -282,7 +344,7 @@ struct TaskListView: View {
                             }
                         }
 
-                        if filter != .planned && activeTasks.count > 1 {
+                        if filter != .planned && activeTasks.count > 1 && selectedCategory == nil {
                             Button("调整顺序", systemImage: "arrow.up.arrow.down.square") {
                                 withAnimation(.snappy) {
                                     sortMode = .manual
@@ -354,7 +416,15 @@ struct TaskListView: View {
                 handleToggleComplete(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)
             },
             onToggleImportant: { onToggleImportant(task) },
-            onTap: { onSelectTask(task) }
+            onTap: { onSelectTask(task) },
+            onSelectCategory: { tag in
+                let same = selectedCategory != nil
+                    && TodoCategoryHelper.tagKey(selectedCategory!) == TodoCategoryHelper.tagKey(tag)
+                selectedCategory = same ? nil : tag
+                if selectedCategory != nil && editMode == .active {
+                    editMode = .inactive
+                }
+            }
         )
         .swipeActions(edge: .leading, allowsFullSwipe: true) {
             Button {
@@ -562,70 +632,27 @@ struct TaskListView: View {
         }
     }
 
-    private func filterTasks(
-        _ tasks: [TodoTaskItem],
-        filter: TodoFilter,
-        todayKey _: String,
-        today: Date
-    ) -> [TodoTaskItem] {
-        switch filter {
-        case .today:
-            return tasks.filter { $0.value.isTodayOrMyDay(today: today) }
-        case .important:
-            return tasks.filter { $0.value.isImportant }
-        case .planned:
-            return tasks.filter { $0.value.dueDateKey != nil }
-        case .inbox:
-            return tasks.filter { $0.value.listId == nil }
-        case .all:
-            return tasks
-        case .customList(let id):
-            let normalized = id.lowercased()
-            return tasks.filter { $0.value.listId == normalized }
+    @ViewBuilder
+    private func categoryFilterChip(title: String, dotColor: Color?, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                }
+                Text(title)
+                    .font(.caption.weight(isSelected ? .semibold : .regular))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(
+                isSelected ? TodoColors.accent.opacity(0.16) : Color(.secondarySystemBackground),
+                in: Capsule()
+            )
+            .foregroundStyle(isSelected ? TodoColors.accent : .primary)
         }
-    }
-
-    private func sortTasks(_ tasks: [TodoTaskItem], mode: TodoSortMode) -> [TodoTaskItem] {
-        switch mode {
-        case .default:
-            return tasks.sorted { lhs, rhs in
-                if lhs.value.isImportant != rhs.value.isImportant {
-                    return lhs.value.isImportant
-                }
-                let lDate = lhs.value.dueDateKey ?? "9999-99-99"
-                let rDate = rhs.value.dueDateKey ?? "9999-99-99"
-                if lDate != rDate { return lDate < rDate }
-                return lhs.updatedAt > rhs.updatedAt
-            }
-        case .manual:
-            return tasks.sorted { lhs, rhs in
-                let lOrder = lhs.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? Double.infinity
-                let rOrder = rhs.value.sortOrder.flatMap { $0.isFinite ? $0 : nil } ?? Double.infinity
-                if lOrder != rOrder {
-                    return lOrder < rOrder
-                }
-                return lhs.updatedAt > rhs.updatedAt
-            }
-        case .dueDate:
-            return tasks.sorted { lhs, rhs in
-                let lDate = lhs.value.dueDateKey ?? "9999-99-99"
-                let rDate = rhs.value.dueDateKey ?? "9999-99-99"
-                if lDate != rDate { return lDate < rDate }
-                if lhs.value.isImportant != rhs.value.isImportant {
-                    return lhs.value.isImportant
-                }
-                return lhs.updatedAt > rhs.updatedAt
-            }
-        case .importance:
-            return tasks.sorted { lhs, rhs in
-                if lhs.value.isImportant != rhs.value.isImportant {
-                    return lhs.value.isImportant
-                }
-                return lhs.updatedAt > rhs.updatedAt
-            }
-        case .updated:
-            return tasks.sorted { $0.updatedAt > $1.updatedAt }
-        }
+        .buttonStyle(.borderless)
     }
 }
 

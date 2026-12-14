@@ -10,15 +10,14 @@ struct MyDaySuggestionsSheet: View {
     var body: some View {
         let today = Date()
         let listTitles = Dictionary(lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
-        let candidates = tasks.filter { !$0.value.isCompleted && !$0.value.isTodayOrMyDay(today: today) }
-        let importantSuggestions = candidates.filter(\.value.isImportant)
-        let upcomingSuggestions = candidates.filter { !$0.value.isImportant && $0.value.dueDateKey != nil }
-            .sorted { ($0.value.dueDateKey ?? "9999-99-99") < ($1.value.dueDateKey ?? "9999-99-99") }
-        let otherSuggestions = candidates.filter { !$0.value.isImportant && $0.value.dueDateKey == nil }
+        let bundle = MyDaySuggestionsBuilder.build(tasks: tasks, today: today)
+        let importantSuggestions = bundle.important
+        let upcomingSuggestions = bundle.upcoming
+        let otherSuggestions = bundle.other
 
         NavigationStack {
             Group {
-                if candidates.isEmpty {
+                if bundle.isEmpty {
                     ContentUnavailableView {
                         Label("暂时没有更多建议", systemImage: "sun.max")
                     } description: {
