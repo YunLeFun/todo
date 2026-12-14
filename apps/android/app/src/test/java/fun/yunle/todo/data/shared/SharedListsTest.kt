@@ -337,6 +337,51 @@ class SharedListsTest {
         assertEquals(listOf("/v1/shared-lists/me/profile", "/v1/shared-invites/preview"), paths)
     }
 
+    @Test
+    fun copyTitleUnicodeSafeAndBatchChecklistLinkCaps() {
+        val emojiTitle = "🚀".repeat(210)
+        val built = SharedCopyProjection.buildSharedCopyTitle(emojiTitle)
+        assertEquals(SharedCopyProjection.MAX_LIST_TITLE_CODE_POINTS, built.codePointCount(0, built.length))
+        assertTrue(built.endsWith("（共享）"))
+        assertEquals("我的清单（共享）", SharedCopyProjection.buildSharedCopyTitle("  我的清单  "))
+
+        val longChecklist = (0 until 110).map { i ->
+            TodoChecklistItem(id = "s-$i", displayName = "步骤 $i", isChecked = false)
+        }
+        val manyLinks = (0 until 25).map { i ->
+            TodoLinkedResource(
+                id = "l-$i",
+                webUrl = "https://example.com/$i",
+                displayName = "链".repeat(280),
+            )
+        }
+        val tasks = (0 until 55).map { i ->
+            TodoTaskItem(
+                id = "task-$i",
+                version = 1,
+                value = TodoTaskValue(
+                    title = "任务 $i",
+                    status = TodoStatus.NOT_STARTED,
+                    listId = "l1",
+                    checklistItems = if (i == 0) longChecklist else emptyList(),
+                    linkedResources = if (i == 0) manyLinks else emptyList(),
+                    rawJson = "{}",
+                ),
+                updatedAt = "2026-12-14T00:00:00Z",
+            )
+        }
+
+        val result = SharedCopyProjection.projectPersonalTasks(tasks, timeZoneId = "Asia/Shanghai")
+        assertEquals(SharedCopyProjection.MAX_COPY_TASKS, result.included.size)
+        assertEquals(5, result.truncatedTaskCount)
+        assertEquals(1, result.truncatedChecklistCount)
+        assertEquals(5, result.truncatedLinkCount)
+        assertEquals(SharedCopyProjection.MAX_CHECKLIST_ITEMS, result.included[0].value.checklistItems?.size)
+        assertEquals(SharedCopyProjection.MAX_LINKED_RESOURCES, result.included[0].value.linkedResources?.size)
+        val firstLabel = result.included[0].value.linkedResources?.first()?.displayName.orEmpty()
+        assertEquals(SharedCopyProjection.MAX_LINK_DISPLAY_NAME_CODE_POINTS, firstLabel.codePointCount(0, firstLabel.length))
+    }
+
     private class FakeHttpURLConnection(
         url: URL,
         private val code: Int,

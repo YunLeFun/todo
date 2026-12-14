@@ -14,13 +14,17 @@ interface Props {
   list: TodoListItem
   active: boolean
   taskCount?: number
+  shareActionLabel?: string
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), {
+  shareActionLabel: '复制为共享清单',
+})
 
 const emit = defineEmits<{
   select: [listId: string]
   edit: [list: TodoListItem]
+  copyToShared: [list: TodoListItem]
   delete: [list: TodoListItem]
   dragstart: [event: DragEvent, listId: string]
   dragend: []
@@ -105,6 +109,13 @@ const parsedTitle = computed(() => parseListTitle(props.list.title))
             :side-offset="4"
             class="p-1 border border-border rounded-ylf bg-surface min-w-128px shadow-panel z-ylf-popover"
           >
+            <DropdownMenuItem
+              class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
+              @select="emit('copyToShared', list)"
+            >
+              <span class="i-lucide-users size-3.5" />
+              <span>{{ shareActionLabel }}</span>
+            </DropdownMenuItem>
             <DropdownMenuItem
               class="text-xs text-fg px-2.5 py-2 outline-none rounded-ylf-xs flex gap-2 cursor-pointer items-center data-[highlighted]:text-brand data-[highlighted]:bg-brand-soft"
               @select="emit('edit', list)"

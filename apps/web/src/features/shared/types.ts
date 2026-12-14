@@ -119,3 +119,11 @@ export interface SharedMutationConflictState {
   draftValue: SharedTaskValue
   isDeletedOnServer: boolean
 }
+
+export interface CreateSharedListRequest {
+  requestId: number
+  sourceListId?: string
+  origin: 'quick_copy' | 'new'
+  uid: string
+  sessionId: string | null
+}

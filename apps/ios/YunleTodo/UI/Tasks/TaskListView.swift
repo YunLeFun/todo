@@ -33,6 +33,7 @@ struct TaskListView: View {
     let onQuickAdd: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?) -> Bool
     let onRenameCustomList: ((_ listId: String) -> Void)?
     let onDeleteCustomList: ((_ listId: String) -> Void)?
+    var onCopyCustomListToShared: ((_ listId: String) -> Void)? = nil
     var onMoveTasks: ((_ orderedTasks: [TodoTaskItem], _ fromOffsets: IndexSet, _ toOffset: Int) -> Void)? = nil
 
     @State private var showCompleted: Bool = false
@@ -292,6 +293,16 @@ struct TaskListView: View {
 
                         if case let .customList(listId) = filter {
                             Divider()
+                            if let onCopyCustomListToShared {
+                                let copyLabel: String = switch authSnapshot.status {
+                                case .authenticated: "复制为共享清单"
+                                case .reauthRequired: "重新授权后可复制"
+                                case .guest: "登录后可复制为共享清单"
+                                }
+                                Button(copyLabel, systemImage: "person.2") {
+                                    onCopyCustomListToShared(listId)
+                                }
+                            }
                             if let onRenameCustomList {
                                 Button("重命名清单", systemImage: "pencil") {
                                     onRenameCustomList(listId)

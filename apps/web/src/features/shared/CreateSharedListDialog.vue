@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { SharedTaskValue } from './types'
+import type { CreateSharedListRequest, SharedTaskValue } from './types'
 import {
   DialogClose,
   DialogContent,
@@ -13,7 +13,13 @@ import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
-import { MAX_SHARED_COPY_TASKS, projectPersonalTasksForSharedCopy } from './copy-projection'
+import {
+  buildSharedCopyTitle,
+  codePointLength,
+  MAX_SHARED_COPY_TASKS,
+  MAX_SHARED_LIST_TITLE_CODE_POINTS,
+  projectPersonalTasksForSharedCopy,
+} from './copy-projection'
 import { useSharedListsStore } from './store'
 
 interface FrozenCopyTaskItem {
@@ -26,6 +32,7 @@ interface FrozenCopyTaskItem {
 interface CopySubmissionPlan {
   uid: string
   sessionId: string
+  origin: 'quick_copy' | 'new'
   listId: string
   title: string
   displayName?: string
@@ -34,8 +41,15 @@ interface CopySubmissionPlan {
   items: FrozenCopyTaskItem[]
 }
 
+const props = withDefaults(defineProps<{
+  request?: CreateSharedListRequest | null
+}>(), {
+  request: null,
+})
+
 const emit = defineEmits<{
-  created: [listId: string]
+  created: [payload: { listId: string, fromQuickCopy: boolean }]
+  openedPartial: [listId: string]
 }>()
 
 const open = defineModel<boolean>('open', { required: true })
@@ -51,12 +65,30 @@ const sourceListId = shallowRef('')
 const includeCompleted = shallowRef(false)
 const submitting = shallowRef(false)
 const errorMessage = shallowRef<string | null>(null)
+const missingSourceWarning = shallowRef(false)
 const pendingCreateId = shallowRef<string | null>(null)
 const activePlan = ref<CopySubmissionPlan | null>(null)
 const inputRef = shallowRef<HTMLInputElement | null>(null)
+let lastAutoPrefilledTitle = ''
+let seededRequestKey: string | null = null
 
 const personalLists = computed(() => todoStore.lists)
 const inputsLocked = computed(() => submitting.value || Boolean(activePlan.value?.listCreated))
+
+const partialProgress = computed(() => {
+  const plan = activePlan.value
+  if (!plan?.listCreated || !plan.items.length)
+    return null
+  const doneCount = plan.items.filter(item => item.done).length
+  const failedCount = plan.items.length - doneCount
+  if (failedCount <= 0)
+    return null
+  return {
+    doneCount,
+    failedCount,
+    total: plan.items.length,
+  }
+})
 
 const sourceTasks = computed(() => {
   if (!copyFromPersonal.value || !sourceListId.value)
@@ -73,35 +105,140 @@ const copyPreview = computed(() => {
   })
 })
 
-watch(
-  open,
-  async (isOpen) => {
-    if (isOpen) {
-      title.value = ''
-      copyFromPersonal.value = false
-      sourceListId.value = personalLists.value[0]?.id ?? ''
-      includeCompleted.value = false
-      errorMessage.value = null
-      pendingCreateId.value = crypto.randomUUID()
-      activePlan.value = null
-      await nextTick()
-      inputRef.value?.focus()
+const submitButtonLabel = computed(() => {
+  if (submitting.value)
+    return '正在创建…'
+  if (activePlan.value?.listCreated)
+    return '重试未完成复制'
+  if (copyFromPersonal.value)
+    return '复制并创建'
+  return '创建共享清单'
+})
+
+function isExpectedSessionValid(expectedUid?: string, expectedSessionId?: string | null): boolean {
+  const currentScope = sharedStore.currentSessionScope()
+  if (!currentScope)
+    return false
+  if (todoStore.activeUid !== currentScope.uid)
+    return false
+  if (expectedUid && currentScope.uid !== expectedUid)
+    return false
+  if (expectedSessionId !== undefined && expectedSessionId !== null && currentScope.sessionId !== expectedSessionId)
+    return false
+  return true
+}
+
+function seedFromState() {
+  const req = props.request
+  const requestKey = req
+    ? `${req.requestId}`
+    : 'default-open'
+  if (seededRequestKey === requestKey)
+    return
+  seededRequestKey = requestKey
+
+  includeCompleted.value = false
+  errorMessage.value = null
+  missingSourceWarning.value = false
+  pendingCreateId.value = crypto.randomUUID()
+  activePlan.value = null
+  lastAutoPrefilledTitle = ''
+
+  if (req && !isExpectedSessionValid(req.uid, req.sessionId)) {
+    copyFromPersonal.value = false
+    sourceListId.value = ''
+    title.value = ''
+    errorMessage.value = '当前登录状态已变更，请重新发起操作'
+    return
+  }
+
+  if (req?.sourceListId) {
+    const found = personalLists.value.find(l => l.id === req.sourceListId)
+    copyFromPersonal.value = true
+    if (found) {
+      sourceListId.value = found.id
+      const prefilled = buildSharedCopyTitle(found.title)
+      title.value = prefilled
+      lastAutoPrefilledTitle = prefilled
     }
+    else {
+      sourceListId.value = ''
+      title.value = ''
+      missingSourceWarning.value = true
+    }
+  }
+  else {
+    copyFromPersonal.value = false
+    sourceListId.value = personalLists.value[0]?.id ?? ''
+    title.value = ''
+  }
+}
+
+watch(
+  [
+    open,
+    () => props.request?.requestId ?? null,
+  ],
+  async ([isOpen]) => {
+    if (!isOpen) {
+      seededRequestKey = null
+      return
+    }
+    seedFromState()
+    await nextTick()
+    inputRef.value?.focus()
   },
   { immediate: true },
 )
 
+watch(personalLists, (lists) => {
+  if (!open.value || inputsLocked.value)
+    return
+  if (copyFromPersonal.value && sourceListId.value && !lists.some(l => l.id === sourceListId.value)) {
+    sourceListId.value = ''
+    missingSourceWarning.value = true
+    if (title.value === lastAutoPrefilledTitle) {
+      title.value = ''
+      lastAutoPrefilledTitle = ''
+    }
+  }
+})
+
 watch(sourceListId, (nextId) => {
-  if (!copyFromPersonal.value || title.value.trim())
+  if (nextId)
+    missingSourceWarning.value = false
+  if (!copyFromPersonal.value || inputsLocked.value)
+    return
+  if (title.value.trim() && title.value !== lastAutoPrefilledTitle)
     return
   const found = personalLists.value.find(l => l.id === nextId)
-  if (found)
-    title.value = `${found.title}（共享）`
+  if (found) {
+    const prefilled = buildSharedCopyTitle(found.title)
+    title.value = prefilled
+    lastAutoPrefilledTitle = prefilled
+  }
+})
+
+watch(copyFromPersonal, (enabled) => {
+  if (!open.value || inputsLocked.value)
+    return
+  if (enabled && !sourceListId.value && !missingSourceWarning.value) {
+    sourceListId.value = personalLists.value[0]?.id ?? ''
+  }
+  else if (!enabled) {
+    missingSourceWarning.value = false
+    if (title.value === lastAutoPrefilledTitle) {
+      title.value = ''
+      lastAutoPrefilledTitle = ''
+    }
+  }
 })
 
 function resetUncommittedPlanIfNeeded() {
-  if (activePlan.value && !activePlan.value.listCreated)
+  if (activePlan.value && !activePlan.value.listCreated) {
     activePlan.value = null
+    pendingCreateId.value = crypto.randomUUID()
+  }
 }
 
 watch([
@@ -113,12 +250,26 @@ watch([
   resetUncommittedPlanIfNeeded()
 })
 
+function handleDialogOpenChange(nextOpen: boolean) {
+  if (!nextOpen && submitting.value)
+    return
+  open.value = nextOpen
+}
+
 async function handleOpenPartiallyCreated() {
   const plan = activePlan.value
-  if (!plan?.listCreated)
+  if (!plan?.listCreated || submitting.value)
     return
+  if (!isExpectedSessionValid(plan.uid, plan.sessionId)) {
+    errorMessage.value = '当前登录账号已变更，无法打开原账号刚创建的共享清单'
+    return
+  }
   await sharedStore.selectSharedList(plan.listId)
-  emit('created', plan.listId)
+  if (!isExpectedSessionValid(plan.uid, plan.sessionId)) {
+    errorMessage.value = '当前登录账号已变更，已取消跳转'
+    return
+  }
+  emit('openedPartial', plan.listId)
   open.value = false
 }
 
@@ -134,21 +285,43 @@ async function handleSubmit() {
 
   let plan = activePlan.value
   if (plan) {
-    if (currentScope.uid !== plan.uid || currentScope.sessionId !== plan.sessionId) {
+    if (currentScope.uid !== plan.uid || currentScope.sessionId !== plan.sessionId || todoStore.activeUid !== plan.uid) {
       errorMessage.value = '当前登录账号已变更，已中止操作以避免跨账号写入原待办'
       return
     }
   }
   else {
-    const cleanTitle = title.value.trim()
+    if (props.request && !isExpectedSessionValid(props.request.uid, props.request.sessionId)) {
+      errorMessage.value = '当前登录账号或个人数据分区已变更，请关闭弹窗后重试'
+      return
+    }
+    if (todoStore.activeUid !== currentScope.uid) {
+      errorMessage.value = '当前登录账号或个人数据分区已变更，请重试'
+      return
+    }
+    if (copyFromPersonal.value) {
+      if (!sourceListId.value || !personalLists.value.some(l => l.id === sourceListId.value)) {
+        missingSourceWarning.value = true
+        errorMessage.value = '来源清单已不存在，请重新选择或取消勾选以创建空白共享清单'
+        return
+      }
+    }
+    const cleanTitle = title.value.replaceAll('\u0000', '').trim()
     if (!cleanTitle)
       return
+    if (codePointLength(cleanTitle) > MAX_SHARED_LIST_TITLE_CODE_POINTS) {
+      errorMessage.value = `共享清单名称不能超过 ${MAX_SHARED_LIST_TITLE_CODE_POINTS} 个字符`
+      return
+    }
     const listId = pendingCreateId.value ?? crypto.randomUUID()
     pendingCreateId.value = listId
     const projected = copyPreview.value?.projectedTasks ?? []
     plan = {
       uid: currentScope.uid,
       sessionId: currentScope.sessionId,
+      origin: (props.request?.origin === 'quick_copy' && copyFromPersonal.value && Boolean(sourceListId.value))
+        ? 'quick_copy'
+        : 'new',
       listId,
       title: cleanTitle,
       displayName: displayName.value || undefined,
@@ -215,12 +388,20 @@ async function handleSubmit() {
     }
 
     if (failedCount > 0) {
-      errorMessage.value = `共享清单已创建，但有 ${failedCount} 条待办未能复制成功。请检查网络后点击“重试未完成复制”，或先打开清单。`
+      const doneCount = plan.items.length - failedCount
+      errorMessage.value = `共享清单已创建（已复制 ${doneCount}/${plan.items.length} 条，剩余 ${failedCount} 条失败）。请检查网络后点击“重试未完成复制”，或先打开已创建的清单。`
       return
     }
 
     await sharedStore.selectSharedList(plan.listId)
-    emit('created', plan.listId)
+    if (!isExpectedSessionValid(plan.uid, plan.sessionId)) {
+      errorMessage.value = '当前登录账号已变更，已取消切换至原账号的共享清单'
+      return
+    }
+    emit('created', {
+      listId: plan.listId,
+      fromQuickCopy: plan.origin === 'quick_copy',
+    })
     open.value = false
     showToast({
       message: plan.items.length > 0
@@ -241,14 +422,16 @@ async function handleSubmit() {
 </script>
 
 <template>
-  <DialogRoot v-model:open="open">
+  <DialogRoot :open="open" @update:open="handleDialogOpenChange">
     <DialogPortal>
       <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
       <DialogContent
-        class="p-6 border border-border rounded-ylf-lg bg-surface max-w-460px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        class="p-6 border border-border rounded-ylf-lg bg-surface max-h-[calc(100svh-2rem)] max-w-460px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed overflow-y-auto z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        @interact-outside="e => { if (submitting) e.preventDefault() }"
+        @escape-key-down="e => { if (submitting) e.preventDefault() }"
       >
         <DialogTitle class="text-base text-fg font-semibold">
-          新建共享项目清单
+          {{ copyFromPersonal ? '复制为共享项目清单' : '新建共享项目清单' }}
         </DialogTitle>
         <DialogDescription class="text-xs text-fg-muted mt-1">
           生成邀请链接发给合作伙伴，打开链接即可一起记录和推进项目待办。
@@ -261,31 +444,42 @@ async function handleSubmit() {
               ref="inputRef"
               v-model="title"
               type="text"
-              maxlength="200"
+              data-testid="shared-list-title-input"
               :disabled="inputsLocked"
               placeholder="例如：官网改版上线、装修验收清单"
               class="text-sm text-fg px-3.5 py-2.5 outline-none border border-border rounded-ylf-sm bg-[var(--todo-well-bg)] w-full transition focus:border-brand focus:bg-surface disabled:opacity-60"
             >
           </label>
 
-          <div v-if="personalLists.length > 0" class="p-3 border border-border/75 rounded-ylf-sm bg-bg-soft/60 space-y-2.5">
-            <label class="text-xs text-fg flex gap-2 cursor-pointer select-none items-center">
-              <input v-model="copyFromPersonal" type="checkbox" :disabled="inputsLocked" class="accent-brand">
-              <span>从现有个人清单复制待办到新共享清单（原个人清单保持不变）</span>
+          <div v-if="personalLists.length > 0 || missingSourceWarning" class="p-3 border border-border/75 rounded-ylf-sm bg-bg-soft/60 space-y-2.5">
+            <label class="text-xs text-fg flex gap-2 cursor-pointer select-none items-start">
+              <input v-model="copyFromPersonal" type="checkbox" :disabled="inputsLocked" class="mt-0.5 accent-brand">
+              <span class="space-y-0.5">
+                <span class="block">从现有个人清单复制待办到新共享清单</span>
+                <span class="text-[11px] text-fg-muted block">原个人清单会保留，两份清单各自更新。</span>
+              </span>
             </label>
 
             <div v-if="copyFromPersonal" class="pl-5 space-y-2.5">
+              <p v-if="missingSourceWarning" class="text-xs text-warning-text px-2.5 py-2 border border-warning/30 rounded-ylf-xs bg-warning-soft/70">
+                来源清单已不存在，请重新选择或取消勾选以创建空白共享清单
+              </p>
+
               <select
+                v-if="personalLists.length > 0"
                 v-model="sourceListId"
                 :disabled="inputsLocked"
                 class="text-xs text-fg px-2.5 py-2 outline-none border border-border rounded-ylf-xs bg-surface w-full focus:border-brand disabled:opacity-60"
               >
+                <option v-if="missingSourceWarning" value="" disabled>
+                  请选择来源个人清单…
+                </option>
                 <option v-for="list in personalLists" :key="list.id" :value="list.id">
                   {{ list.title }}
                 </option>
               </select>
 
-              <label class="text-xs text-fg-muted flex gap-2 cursor-pointer select-none items-center">
+              <label v-if="sourceListId" class="text-xs text-fg-muted flex gap-2 cursor-pointer select-none items-center">
                 <input v-model="includeCompleted" type="checkbox" :disabled="inputsLocked" class="accent-brand">
                 <span>同时复制已完成待办（复制后将记为由你完成）</span>
               </label>
@@ -311,6 +505,9 @@ async function handleSubmit() {
                   <li v-if="copyPreview.omittedSummary.remindersStripped > 0 || copyPreview.omittedSummary.myDayStripped > 0">
                     个人提醒时间与「我的一天」标记不会带入共享清单
                   </li>
+                  <li v-if="copyPreview.omittedSummary.invalidLinksDropped > 0">
+                    {{ copyPreview.omittedSummary.invalidLinksDropped }} 条非 http/https 或超限链接不会复制
+                  </li>
                   <li v-if="copyPreview.omittedSummary.oversizedTrimmed > 0">
                     {{ copyPreview.omittedSummary.oversizedTrimmed }} 条待办备注过长，已自动截断至 32 KiB 限制内
                   </li>
@@ -321,6 +518,10 @@ async function handleSubmit() {
               </div>
             </div>
           </div>
+
+          <p v-if="partialProgress && !errorMessage" class="text-xs text-warning-text px-3 py-2 border border-warning/25 rounded-ylf-xs bg-warning-soft">
+            已复制 {{ partialProgress.doneCount }}/{{ partialProgress.total }} 条，剩余 {{ partialProgress.failedCount }} 条待重试。
+          </p>
 
           <p v-if="errorMessage" class="text-xs text-danger-text px-3 py-2 border border-danger/25 rounded-ylf-xs bg-danger-soft">
             {{ errorMessage }}
@@ -334,22 +535,23 @@ async function handleSubmit() {
               class="text-xs text-fg px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer hover:bg-bg-soft disabled:opacity-50"
               @click="handleOpenPartiallyCreated"
             >
-              直接打开清单
+              打开已创建的清单
             </button>
             <DialogClose as-child>
               <button
                 type="button"
-                class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer hover:bg-bg-soft"
+                :disabled="submitting"
+                class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer hover:bg-bg-soft disabled:opacity-50"
               >
                 取消
               </button>
             </DialogClose>
             <button
               type="submit"
-              :disabled="(!title.trim() && !activePlan) || submitting"
+              :disabled="(!title.trim() && !activePlan?.listCreated) || submitting || (copyFromPersonal && !sourceListId && !activePlan?.listCreated)"
               class="text-xs text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand cursor-pointer transition hover:bg-brand-hover disabled:opacity-50"
             >
-              {{ submitting ? '正在创建…' : (activePlan?.listCreated ? '重试未完成复制' : '创建共享清单') }}
+              {{ submitButtonLabel }}
             </button>
           </div>
         </form>

@@ -187,14 +187,19 @@ nonisolated struct SharedProjectedTask: Equatable, Sendable {
 nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
     var included: [SharedProjectedTask]
     var skippedTitles: [String]
+    var truncatedTaskCount: Int = 0
     var droppedRecurrenceCount: Int
     var droppedMyDayCount: Int
     var droppedHtmlBodyCount: Int
     var droppedInvalidLinkCount: Int
+    var truncatedLinkCount: Int = 0
     var truncatedChecklistCount: Int
 
     var downgradeSummaryLines: [String] {
         var lines: [String] = []
+        if truncatedTaskCount > 0 {
+            lines.append("超出单次 \(SharedCopyProjection.maxCopyTasks) 项复制上限，剩余 \(truncatedTaskCount) 项未纳入本次复制")
+        }
         if droppedRecurrenceCount > 0 {
             lines.append("\(droppedRecurrenceCount) 项任务的重复规则与本地提醒不会带入共享清单")
         }
@@ -207,8 +212,11 @@ nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
         if droppedInvalidLinkCount > 0 {
             lines.append("\(droppedInvalidLinkCount) 个非 HTTP(S) 链接或不支持的资源已过滤")
         }
+        if truncatedLinkCount > 0 {
+            lines.append("\(truncatedLinkCount) 个超出单任务 \(SharedCopyProjection.maxLinkedResources) 条上限的链接未带入")
+        }
         if truncatedChecklistCount > 0 {
-            lines.append("\(truncatedChecklistCount) 项任务的超长子步骤已按体积上限裁剪")
+            lines.append("\(truncatedChecklistCount) 项任务的超长或超出 \(SharedCopyProjection.maxChecklistItems) 条上限的子步骤已裁剪")
         }
         if !skippedTitles.isEmpty {
             lines.append("\(skippedTitles.count) 项任务超过 32 KB 单条体积限制，未纳入复制")
@@ -305,20 +313,46 @@ nonisolated enum SharedInviteTokenParser {
 
 nonisolated enum SharedCopyProjection {
     static let maxPayloadBytes = 32 * 1024
+    static let maxCopyTasks = 50
+    static let maxChecklistItems = 100
+    static let maxLinkedResources = 20
+    static let maxListTitleCodePoints = 200
+    static let maxLinkDisplayNameCodePoints = 256
+
+    static func prefixCodePoints(_ raw: String, limit: Int) -> String {
+        guard limit > 0 else { return "" }
+        return String(raw.unicodeScalars.prefix(limit))
+    }
+
+    static func buildSharedCopyTitle(_ sourceTitle: String, suffix: String = "（共享）") -> String {
+        let cleanSource = sanitizeControlFree(sourceTitle).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSource.isEmpty else { return "" }
+        let suffixCount = suffix.unicodeScalars.count
+        let maxBaseCount = max(1, maxListTitleCodePoints - suffixCount)
+        if cleanSource.unicodeScalars.count <= maxBaseCount {
+            return "\(cleanSource)\(suffix)"
+        }
+        let base = prefixCodePoints(cleanSource, limit: maxBaseCount)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(base)\(suffix)"
+    }
 
     static func projectPersonalTasks(
         _ tasks: [TodoTaskItem],
         timeZoneIdentifier: String = TimeZone.current.identifier
     ) -> SharedCopyProjectionResult {
+        let batch = Array(tasks.prefix(maxCopyTasks))
+        let truncatedTaskCount = max(0, tasks.count - batch.count)
         var included: [SharedProjectedTask] = []
         var skippedTitles: [String] = []
         var droppedRecurrenceCount = 0
         var droppedMyDayCount = 0
         var droppedHtmlBodyCount = 0
         var droppedInvalidLinkCount = 0
+        var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
 
-        for task in tasks {
+        for task in batch {
             let v = task.value
             if v.recurrence != nil || v.isReminderOn || v.reminderDateTime != nil {
                 droppedRecurrenceCount += 1
@@ -328,7 +362,7 @@ nonisolated enum SharedCopyProjection {
             }
 
             let rawTitle = sanitizeControlFree(v.title).trimmingCharacters(in: .whitespacesAndNewlines)
-            let safeTitle = rawTitle.isEmpty ? "未命名待办" : String(rawTitle.prefix(500))
+            let safeTitle = rawTitle.isEmpty ? "未命名待办" : prefixCodePoints(rawTitle, limit: 512)
             let status = v.status == .completed ? "completed" : "notStarted"
             let importance: String = switch v.importance {
             case .low: "low"
@@ -355,9 +389,14 @@ nonisolated enum SharedCopyProjection {
 
             var seenChecklistIds = Set<String>()
             var checklist: [SharedChecklistItem] = []
+            var checklistWasTrimmed = false
             for item in v.checklistItems {
                 let displayName = sanitizeControlFree(item.displayName).trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !displayName.isEmpty else { continue }
+                if checklist.count >= maxChecklistItems {
+                    checklistWasTrimmed = true
+                    break
+                }
                 var candidateId = sanitizeControlFree(item.id ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 if candidateId.isEmpty || seenChecklistIds.contains(candidateId) {
                     candidateId = UUID().uuidString.lowercased()
@@ -366,7 +405,7 @@ nonisolated enum SharedCopyProjection {
                 checklist.append(
                     SharedChecklistItem(
                         id: candidateId,
-                        displayName: String(displayName.prefix(500)),
+                        displayName: prefixCodePoints(displayName, limit: 512),
                         isChecked: item.isChecked
                     )
                 )
@@ -378,12 +417,16 @@ nonisolated enum SharedCopyProjection {
                     droppedInvalidLinkCount += 1
                     continue
                 }
+                if validLinks.count >= maxLinkedResources {
+                    truncatedLinkCount += 1
+                    continue
+                }
                 let rawName = sanitizeControlFree(link.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 validLinks.append(
                     SharedLinkedResource(
                         id: link.id.map { sanitizeControlFree($0) },
                         webUrl: safeUrl.absoluteString,
-                        displayName: rawName.isEmpty ? nil : String(rawName.prefix(300))
+                        displayName: rawName.isEmpty ? nil : prefixCodePoints(rawName, limit: maxLinkDisplayNameCodePoints)
                     )
                 )
             }
@@ -405,6 +448,9 @@ nonisolated enum SharedCopyProjection {
                     trimmedChecklist.removeLast()
                     value.checklistItems = trimmedChecklist.isEmpty ? nil : trimmedChecklist
                 }
+                checklistWasTrimmed = true
+            }
+            if checklistWasTrimmed {
                 truncatedChecklistCount += 1
             }
 
@@ -425,10 +471,12 @@ nonisolated enum SharedCopyProjection {
         return SharedCopyProjectionResult(
             included: included,
             skippedTitles: skippedTitles,
+            truncatedTaskCount: truncatedTaskCount,
             droppedRecurrenceCount: droppedRecurrenceCount,
             droppedMyDayCount: droppedMyDayCount,
             droppedHtmlBodyCount: droppedHtmlBodyCount,
             droppedInvalidLinkCount: droppedInvalidLinkCount,
+            truncatedLinkCount: truncatedLinkCount,
             truncatedChecklistCount: truncatedChecklistCount
         )
     }

@@ -190,14 +190,19 @@ data class SharedProjectedTask(
 data class SharedCopyProjectionResult(
     val included: List<SharedProjectedTask>,
     val skippedTitles: List<String>,
+    val truncatedTaskCount: Int = 0,
     val droppedRecurrenceCount: Int,
     val droppedMyDayCount: Int,
     val droppedHtmlBodyCount: Int,
     val droppedInvalidLinkCount: Int,
+    val truncatedLinkCount: Int = 0,
     val truncatedChecklistCount: Int,
 ) {
     val downgradeSummaryLines: List<String>
         get() = buildList {
+            if (truncatedTaskCount > 0) {
+                add("超出单次 ${SharedCopyProjection.MAX_COPY_TASKS} 项复制上限，剩余 $truncatedTaskCount 项未纳入本次复制")
+            }
             if (droppedRecurrenceCount > 0) {
                 add("${droppedRecurrenceCount} 项任务的重复规则与本地提醒不会带入共享清单")
             }
@@ -210,8 +215,11 @@ data class SharedCopyProjectionResult(
             if (droppedInvalidLinkCount > 0) {
                 add("${droppedInvalidLinkCount} 个非 HTTP(S) 链接或不支持的资源已过滤")
             }
+            if (truncatedLinkCount > 0) {
+                add("${truncatedLinkCount} 个超出单任务 ${SharedCopyProjection.MAX_LINKED_RESOURCES} 条上限的链接未带入")
+            }
             if (truncatedChecklistCount > 0) {
-                add("${truncatedChecklistCount} 项任务的超长子步骤已按体积上限裁剪")
+                add("${truncatedChecklistCount} 项任务的超长或超出 ${SharedCopyProjection.MAX_CHECKLIST_ITEMS} 条上限的子步骤已裁剪")
             }
             if (skippedTitles.isNotEmpty()) {
                 add("${skippedTitles.size} 项任务超过 32 KB 单条体积限制，未纳入复制")
@@ -318,20 +326,48 @@ fun safeSharedHttpUrl(raw: String?): String? {
 
 object SharedCopyProjection {
     const val MAX_PAYLOAD_BYTES = 32 * 1024
+    const val MAX_COPY_TASKS = 50
+    const val MAX_CHECKLIST_ITEMS = 100
+    const val MAX_LINKED_RESOURCES = 20
+    const val MAX_LIST_TITLE_CODE_POINTS = 200
+    const val MAX_LINK_DISPLAY_NAME_CODE_POINTS = 256
+
+    fun prefixCodePoints(raw: String, limit: Int): String {
+        if (limit <= 0 || raw.isEmpty()) return ""
+        val total = raw.codePointCount(0, raw.length)
+        if (total <= limit) return raw
+        val endIndex = raw.offsetByCodePoints(0, limit)
+        return raw.substring(0, endIndex)
+    }
+
+    fun buildSharedCopyTitle(sourceTitle: String, suffix: String = "（共享）"): String {
+        val cleanSource = sourceTitle.replace("\u0000", "").trim()
+        if (cleanSource.isEmpty()) return ""
+        val suffixCount = suffix.codePointCount(0, suffix.length)
+        val maxBaseCount = maxOf(1, MAX_LIST_TITLE_CODE_POINTS - suffixCount)
+        if (cleanSource.codePointCount(0, cleanSource.length) <= maxBaseCount) {
+            return "$cleanSource$suffix"
+        }
+        val base = prefixCodePoints(cleanSource, maxBaseCount).trimEnd()
+        return "$base$suffix"
+    }
 
     fun projectPersonalTasks(
         tasks: List<TodoTaskItem>,
         timeZoneId: String = ZoneId.systemDefault().id,
     ): SharedCopyProjectionResult {
+        val batch = tasks.take(MAX_COPY_TASKS)
+        val truncatedTaskCount = (tasks.size - batch.size).coerceAtLeast(0)
         val included = mutableListOf<SharedProjectedTask>()
         val skippedTitles = mutableListOf<String>()
         var droppedRecurrenceCount = 0
         var droppedMyDayCount = 0
         var droppedHtmlBodyCount = 0
         var droppedInvalidLinkCount = 0
+        var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
 
-        for (task in tasks) {
+        for (task in batch) {
             val v = task.value
             if (v.recurrence != null || v.isReminderOn || v.reminderDateTime != null) {
                 droppedRecurrenceCount += 1
@@ -341,7 +377,7 @@ object SharedCopyProjection {
             }
 
             val rawTitle = v.title.replace("\u0000", "").trim()
-            val safeTitle = if (rawTitle.isEmpty()) "未命名待办" else rawTitle.take(500)
+            val safeTitle = if (rawTitle.isEmpty()) "未命名待办" else prefixCodePoints(rawTitle, 512)
             val status = if (v.status == TodoStatus.COMPLETED) "completed" else "notStarted"
             val importance = when (v.importance) {
                 TodoImportance.LOW -> "low"
@@ -366,9 +402,14 @@ object SharedCopyProjection {
 
             val seenChecklistIds = HashSet<String>()
             val checklist = mutableListOf<SharedChecklistItem>()
+            var checklistWasTrimmed = false
             for (item in v.checklistItems) {
                 val displayName = item.displayName.replace("\u0000", "").trim()
                 if (displayName.isEmpty()) continue
+                if (checklist.size >= MAX_CHECKLIST_ITEMS) {
+                    checklistWasTrimmed = true
+                    break
+                }
                 var cid = (item.id ?: "").replace("\u0000", "").trim()
                 if (cid.isEmpty() || !seenChecklistIds.add(cid)) {
                     cid = UUID.randomUUID().toString().lowercase()
@@ -377,7 +418,7 @@ object SharedCopyProjection {
                 checklist.add(
                     SharedChecklistItem(
                         id = cid,
-                        displayName = displayName.take(500),
+                        displayName = prefixCodePoints(displayName, 512),
                         isChecked = item.isChecked,
                     ),
                 )
@@ -390,7 +431,15 @@ object SharedCopyProjection {
                     droppedInvalidLinkCount += 1
                     continue
                 }
-                val label = link.displayName?.replace("\u0000", "")?.trim()?.takeIf { it.isNotEmpty() }?.take(300)
+                if (validLinks.size >= MAX_LINKED_RESOURCES) {
+                    truncatedLinkCount += 1
+                    continue
+                }
+                val label = link.displayName
+                    ?.replace("\u0000", "")
+                    ?.trim()
+                    ?.takeIf { it.isNotEmpty() }
+                    ?.let { prefixCodePoints(it, MAX_LINK_DISPLAY_NAME_CODE_POINTS) }
                 validLinks.add(
                     SharedLinkedResource(
                         id = link.id?.replace("\u0000", ""),
@@ -418,6 +467,9 @@ object SharedCopyProjection {
                     mutableChecklist.removeAt(mutableChecklist.lastIndex)
                     candidate = candidate.copy(checklistItems = mutableChecklist.takeIf { it.isNotEmpty() })
                 }
+                checklistWasTrimmed = true
+            }
+            if (checklistWasTrimmed) {
                 truncatedChecklistCount += 1
             }
 
@@ -438,10 +490,12 @@ object SharedCopyProjection {
         return SharedCopyProjectionResult(
             included = included,
             skippedTitles = skippedTitles,
+            truncatedTaskCount = truncatedTaskCount,
             droppedRecurrenceCount = droppedRecurrenceCount,
             droppedMyDayCount = droppedMyDayCount,
             droppedHtmlBodyCount = droppedHtmlBodyCount,
             droppedInvalidLinkCount = droppedInvalidLinkCount,
+            truncatedLinkCount = truncatedLinkCount,
             truncatedChecklistCount = truncatedChecklistCount,
         )
     }

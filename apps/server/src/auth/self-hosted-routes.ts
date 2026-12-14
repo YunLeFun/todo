@@ -19,6 +19,8 @@ import { AuthVerificationError } from './types.js'
 
 const AUTH_SESSION_COOKIE = 'yunle_todo_auth_sid'
 const ACCOUNT_CSRF_COOKIE = 'yunle_todo_acc_csrf'
+const PROFILE_VERSION_COOKIE = 'ylf_profile_v'
+const PROFILE_VERSION_TTL_SECONDS = 30 * 24 * 3600
 const SESSION_TTL_MS = 14 * 24 * 3600 * 1000
 const TX_TTL_MS = 10 * 60 * 1000
 const CODE_TTL_MS = 120 * 1000
@@ -158,6 +160,17 @@ export function createSelfHostedAuthRoutes(options: {
       secure: isSecure,
       path: '/api/auth',
       maxAge: 0,
+    })
+  }
+
+  function setProfileVersionCookie(c: Context, versionMs: number): void {
+    const isSecure = config.authOrigin.startsWith('https://')
+    setCookie(c, PROFILE_VERSION_COOKIE, String(versionMs), {
+      httpOnly: false,
+      sameSite: 'Lax',
+      secure: isSecure,
+      path: '/',
+      maxAge: PROFILE_VERSION_TTL_SECONDS,
     })
   }
 
@@ -1010,12 +1023,14 @@ export function createSelfHostedAuthRoutes(options: {
           error: '显示名称不能为空',
         }), 400)
       }
+      const ts = now()
       const updated = await store.updateUserProfileAndPassword({
         uid: user.id,
         displayName,
-        nowIso: new Date(now()).toISOString(),
-        nowMs: now(),
+        nowIso: new Date(ts).toISOString(),
+        nowMs: ts,
       })
+      setProfileVersionCookie(c, ts)
       return c.html(renderAccountPage({
         user: updated ?? user,
         csrfToken: csrfCookie,

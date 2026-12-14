@@ -22,6 +22,7 @@ withDefaults(defineProps<Props>(), {
 const emit = defineEmits<{
   openSidebar: []
   openMicrosoftImport: []
+  copyCurrentListToShared: [listId: string]
 }>()
 
 const MyDaySuggestionsDialog = defineAsyncComponent(() => import('./MyDaySuggestionsDialog.vue'))
@@ -33,7 +34,7 @@ interface Props {
 const COMPLETE_LINGER_MS = 650
 
 const store = useTodoStore()
-const { uid, sessionId, needsReauth, startLogin } = useAuth()
+const { uid, sessionId, isAuthenticated, needsReauth, startLogin } = useAuth()
 const msSync = useMicrosoftSync()
 const { showToast, dismissToast } = useToast()
 const isOnline = useOnline()
@@ -110,6 +111,13 @@ const parsedCurrentListTitle = computed(() => {
   if (store.activeNav.type !== 'list')
     return null
   return parseListTitle(store.currentHeading)
+})
+
+const currentCustomList = computed(() => {
+  const nav = store.activeNav
+  if (nav.type !== 'list')
+    return null
+  return store.lists.find(l => l.id === nav.listId) ?? null
 })
 
 const headerTitle = computed(() => {
@@ -634,6 +642,19 @@ defineExpose({
           >
             <span class="i-lucide-arrow-up-down size-3.5" />
             <span class="hidden sm:inline">{{ sortLabels[store.sortMode] }}</span>
+          </button>
+
+          <button
+            v-if="currentCustomList"
+            type="button"
+            data-testid="copy-list-to-shared-button"
+            :title="isAuthenticated ? '复制为共享清单' : needsReauth ? '重新授权后可复制' : '登录后可复制为共享清单'"
+            :aria-label="isAuthenticated ? '复制为共享清单' : needsReauth ? '重新授权后可复制' : '登录后可复制为共享清单'"
+            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto [@media(hover:hover)]:hover:text-brand [@media(hover:hover)]:hover:bg-brand-soft"
+            @click="isAuthenticated ? emit('copyCurrentListToShared', currentCustomList.id) : startLogin()"
+          >
+            <span class="i-lucide-users size-3.5" />
+            <span class="hidden sm:inline">{{ isAuthenticated ? '复制为共享清单' : needsReauth ? '重新授权后可复制' : '登录后可复制为共享清单' }}</span>
           </button>
 
           <button

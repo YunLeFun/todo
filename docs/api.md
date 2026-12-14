@@ -51,6 +51,8 @@ pnpm docs:openapi
    - 登录后先调用一次 `GET /v1/todos/sync?cursor=0&limit=1`，读取响应头 **`Yunle-Todo-Subject`**，以服务端验签确认后的 UID 作为本地存储分区键与离线队列归属键。
 4. **用户信息（昵称 / 头像）**：
    - 当令牌包含 `profile` Scope 时，请求 `GET ${authOrigin}/api/auth/oauth2/userinfo` 可读取主体信息：官方 `auth.yunle.fun` 返回 `sub`、`name` / `nickname`、`preferred_username` 与 `picture`；自建模式仅在包含 `profile` Scope 时返回 `name` 与 `preferred_username`（不含 `picture`）。
+   - **按需失效版本号 Cookie（`ylf_profile_v`）**：主站或自建账号中心（`/api/auth/account`）在修改显示名称/头像后写入非 `HttpOnly` 的版本 Cookie（`Path=/; SameSite=Lax`，官方写入 `.yunle.fun`，值可为时间戳或任意满足 `/^[\w.-]{1,64}$/` 的不透明版本串）。若为独立双域名自建部署（`authOrigin` 与 `webOrigin` 不共享父域），该 Cookie 不会跨域名传递，Web 端将自动回退至 15 分钟 TTL 与手动刷新。
+   - **客户端零冗余刷新策略**：Web 端将 `ylf_profile_v` 与本地已同步版本号做字符串等值比对（免疫客户端/服务端时钟偏移）——版本号变化时立即拉取 `/oauth2/userinfo`，一致时稳态 TTL 自动放宽至 6 小时；未提供该 Cookie 时回退 15 分钟 TTL。三端（Web / iOS / Android）均复用账号面板现有刷新按钮及手动同步作为即时强刷入口。
 
 ---
 

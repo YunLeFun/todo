@@ -14,7 +14,8 @@ struct TodoRootView: View {
     @State private var deletingListId: String?
     @State private var undoPayload: UndoBannerPayload?
     @State private var undoDismissTask: Task<Void, Never>?
-    @State private var isCreateSharedSheetPresented: Bool = false
+    @State private var createSharedRequest: CreateSharedListRequest?
+    @State private var quickCopyBannerListId: String?
     @State private var isJoinSharedSheetPresented: Bool = false
     @State private var isSharedHelpSheetPresented: Bool = false
     @State private var joinSharedInitialInput: String = ""
@@ -96,19 +97,41 @@ struct TodoRootView: View {
             isSuggestionsPresented = false
             renamingListId = nil
             deletingListId = nil
-            isCreateSharedSheetPresented = false
+            createSharedRequest = nil
+            quickCopyBannerListId = nil
             isJoinSharedSheetPresented = false
             container.isQuickAddPresented = false
             if case .shared = activeRoute {
                 selectRoute(.personal(.today))
             }
         }
-        .sheet(isPresented: $isCreateSharedSheetPresented) {
+        .onChange(of: authSnapshot.status) { _, status in
+            if status != .authenticated {
+                createSharedRequest = nil
+                quickCopyBannerListId = nil
+            }
+        }
+        .onChange(of: authSnapshot.sessionId) { _, _ in
+            createSharedRequest = nil
+            quickCopyBannerListId = nil
+        }
+        .onChange(of: activeRoute) { _, route in
+            if case let .shared(listId) = route {
+                if quickCopyBannerListId != listId {
+                    quickCopyBannerListId = nil
+                }
+            } else {
+                quickCopyBannerListId = nil
+            }
+        }
+        .sheet(item: $createSharedRequest) { req in
             CreateSharedListSheet(
                 store: container.sharedListsStore,
                 personalLists: snapshot.lists,
                 personalTasks: snapshot.tasks,
-                onCreated: { listId in
+                request: req,
+                onCreated: { listId, fromQuickCopy, isPartial in
+                    quickCopyBannerListId = (!isPartial && fromQuickCopy) ? listId : nil
                     selectRoute(.shared(listId))
                 }
             )
@@ -129,7 +152,7 @@ struct TodoRootView: View {
                     container.isAccountSheetPresented = true
                 },
                 onOpenCreate: {
-                    isCreateSharedSheetPresented = true
+                    openCreateSharedList()
                 },
                 onOpenJoin: {
                     joinSharedInitialInput = ""
@@ -448,7 +471,10 @@ struct TodoRootView: View {
                 selectRoute(route)
             },
             onOpenCreateSharedList: {
-                isCreateSharedSheetPresented = true
+                openCreateSharedList()
+            },
+            onCopyListToShared: { listId in
+                openCreateSharedList(sourceListId: listId)
             },
             onOpenJoinSharedList: {
                 joinSharedInitialInput = ""
@@ -515,6 +541,12 @@ struct TodoRootView: View {
                 },
                 onOpenSharedHelp: {
                     isSharedHelpSheetPresented = true
+                },
+                showQuickCopyInviteBanner: quickCopyBannerListId == listId,
+                onDismissQuickCopyInviteBanner: {
+                    if quickCopyBannerListId == listId {
+                        quickCopyBannerListId = nil
+                    }
                 }
             )
             .id(listId)
@@ -592,6 +624,9 @@ struct TodoRootView: View {
             onDeleteCustomList: { listId in
                 deletingListId = listId
             },
+            onCopyCustomListToShared: { listId in
+                openCreateSharedList(sourceListId: listId)
+            },
             onMoveTasks: { orderedTasks, fromOffsets, toOffset in
                 repo.reorderTasks(orderedTasks: orderedTasks, fromOffsets: fromOffsets, toOffset: toOffset)
             }
@@ -662,6 +697,22 @@ struct TodoRootView: View {
                 }
             }
         }
+    }
+
+    private func openCreateSharedList(sourceListId: String? = nil) {
+        guard container.authSnapshot.status == .authenticated,
+              let uid = container.authSnapshot.uid,
+              container.repository.activeUid == uid
+        else {
+            container.isAccountSheetPresented = true
+            return
+        }
+        createSharedRequest = CreateSharedListRequest(
+            sourceListId: sourceListId,
+            origin: sourceListId == nil ? .new : .quickCopy,
+            uid: uid,
+            sessionId: container.authSnapshot.sessionId
+        )
     }
 
     private func selectRoute(_ route: WorkspaceRoute) {

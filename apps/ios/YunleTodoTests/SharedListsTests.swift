@@ -357,6 +357,52 @@ nonisolated final class SharedListsTests: XCTestCase {
         XCTAssertEqual(preview.listTitle, "项目")
         XCTAssertEqual(capturedPaths, ["/v1/shared-lists/me/profile", "/v1/shared-invites/preview"])
     }
+
+    func testCopyTitleUnicodeSafeAndBatchChecklistLinkCaps() {
+        let emojiTitle = String(repeating: "🚀", count: 210)
+        let built = SharedCopyProjection.buildSharedCopyTitle(emojiTitle)
+        XCTAssertEqual(built.unicodeScalars.count, SharedCopyProjection.maxListTitleCodePoints)
+        XCTAssertTrue(built.hasSuffix("（共享）"))
+        XCTAssertEqual(SharedCopyProjection.buildSharedCopyTitle("  我的清单  "), "我的清单（共享）")
+
+        let longChecklist = (0..<110).map { i in
+            TodoChecklistItem(id: "s-\(i)", displayName: "步骤 \(i)", isChecked: false)
+        }
+        let manyLinks = (0..<25).map { i in
+            TodoLinkedResource(
+                id: "l-\(i)",
+                webUrl: "https://example.com/\(i)",
+                displayName: String(repeating: "链", count: 280)
+            )
+        }
+        let tasks = (0..<55).map { i in
+            TodoTaskItem(
+                id: "task-\(i)",
+                version: 1,
+                value: TodoTaskValue(
+                    title: "任务 \(i)",
+                    status: .notStarted,
+                    listId: "l1",
+                    checklistItems: i == 0 ? longChecklist : [],
+                    linkedResources: i == 0 ? manyLinks : [],
+                    rawJson: "{}"
+                ),
+                updatedAt: "2026-12-14T00:00:00Z"
+            )
+        }
+
+        let result = SharedCopyProjection.projectPersonalTasks(tasks, timeZoneIdentifier: "Asia/Shanghai")
+        XCTAssertEqual(result.included.count, SharedCopyProjection.maxCopyTasks)
+        XCTAssertEqual(result.truncatedTaskCount, 5)
+        XCTAssertEqual(result.truncatedChecklistCount, 1)
+        XCTAssertEqual(result.truncatedLinkCount, 5)
+        XCTAssertEqual(result.included[0].value.checklistItems?.count, SharedCopyProjection.maxChecklistItems)
+        XCTAssertEqual(result.included[0].value.linkedResources?.count, SharedCopyProjection.maxLinkedResources)
+        XCTAssertEqual(
+            result.included[0].value.linkedResources?.first?.displayName?.unicodeScalars.count,
+            SharedCopyProjection.maxLinkDisplayNameCodePoints
+        )
+    }
 }
 
 nonisolated private final class StubURLProtocol: URLProtocol, @unchecked Sendable {

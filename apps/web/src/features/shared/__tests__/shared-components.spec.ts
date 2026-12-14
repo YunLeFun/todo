@@ -1,12 +1,13 @@
 // @vitest-environment happy-dom
 import type { SharedApiClient } from '../api-client'
-import type { SharedInviteMeta, SharedListSnapshot, SharedListSummary, SharedTaskRecord } from '../types'
+import type { CreateSharedListRequest, SharedInviteMeta, SharedListSnapshot, SharedListSummary, SharedTaskRecord } from '../types'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { createApp, nextTick } from 'vue'
+import { createApp, h, nextTick, ref } from 'vue'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import { createMemoryGroupStorage } from '@/features/todos/group-storage'
 import { useTodoStore } from '@/features/todos/store'
+import { buildSharedCopyTitle, codePointLength } from '../copy-projection'
 import CreateSharedListDialog from '../CreateSharedListDialog.vue'
 import SharedHelpDialog from '../SharedHelpDialog.vue'
 import SharedListPane from '../SharedListPane.vue'
@@ -28,7 +29,13 @@ describe('shared project list UI components', () => {
 
   beforeEach(() => {
     setActivePinia(createPinia())
-    authState = { status: 'authenticated', uid: 'owner-uid', sessionId: 'sess-1' } as typeof authState
+    authState = {
+      status: 'authenticated',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+      profile: null,
+      profileScopeGranted: true,
+    } as typeof authState
   })
 
   afterEach(() => {
@@ -389,7 +396,7 @@ describe('shared project list UI components', () => {
     await flushUi()
 
     // Enter title and enable copyFromPersonal
-    const titleInput = document.body.querySelector('input[maxlength="200"]') as HTMLInputElement
+    const titleInput = document.body.querySelector('[data-testid="shared-list-title-input"]') as HTMLInputElement
     titleInput.value = 'Copied List'
     titleInput.dispatchEvent(new Event('input'))
     const copyCheckbox = document.body.querySelector('input[type="checkbox"]') as HTMLInputElement
@@ -408,14 +415,26 @@ describe('shared project list UI components', () => {
     const failedTask2Call = mutateTask.mock.calls[1]!
 
     // Switch account mid-retry -> must abort immediately without sending Task 2!
-    authState = { status: 'authenticated', uid: 'other-uid', sessionId: 'sess-2' } as typeof authState
+    authState = {
+      status: 'authenticated',
+      uid: 'other-uid',
+      sessionId: 'sess-2',
+      profile: null,
+      profileScopeGranted: true,
+    } as typeof authState
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushUi()
     expect(mutateTask).toHaveBeenCalledTimes(2)
     expect(document.body.textContent).toContain('当前登录账号已变更')
 
     // Restore initiating session -> retries ONLY unfinished Task 2 with exact same taskId & mutationId!
-    authState = { status: 'authenticated', uid: 'owner-uid', sessionId: 'sess-1' } as typeof authState
+    authState = {
+      status: 'authenticated',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+      profile: null,
+      profileScopeGranted: true,
+    } as typeof authState
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushUi()
 
@@ -665,5 +684,354 @@ describe('shared project list UI components', () => {
     form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushUi()
     expect(receivedTokens).toEqual(['AbCdEfGhIjKlMnOpQrStUvWx'])
+  })
+
+  it('buildSharedCopyTitle truncates CJK and emoji titles within 200 Unicode code points', () => {
+    const emojiTitle = '🚀'.repeat(210)
+    const built = buildSharedCopyTitle(emojiTitle)
+    expect(codePointLength(built)).toBe(200)
+    expect(built.endsWith('（共享）')).toBe(true)
+    expect(buildSharedCopyTitle('  项目待办  ')).toBe('项目待办（共享）')
+    expect(buildSharedCopyTitle('   ')).toBe('')
+  })
+
+  it('CreateSharedListDialog supports prefilled quick copy, missing source warning, reset on normal open, and partial open separation without auto-inviting', async () => {
+    const createdEvents: Array<{ listId: string, fromQuickCopy: boolean }> = []
+    const openedPartialEvents: string[] = []
+    const createInvite = vi.fn()
+    const createSharedList = vi.fn(async (input: { id?: string, title: string }) => ({
+      id: input.id ?? listId,
+      title: input.title,
+      ownerUid: 'owner-uid',
+      role: 'owner' as const,
+      membershipInstanceId,
+      listRevision: '1',
+      activeTaskCount: 0,
+      completedTaskCount: 0,
+      memberCount: 1,
+      membersPreview: [],
+      updatedAt: '2026-12-14T00:00:00.000Z',
+    }))
+    const mutateTask = vi.fn()
+      .mockRejectedValueOnce(new Error('Network error'))
+      .mockResolvedValue({
+        task: {
+          id: 'task-ok',
+          version: 1,
+          value: { title: 'Task 1', status: 'notStarted' },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+        listRevision: '2',
+      })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([]),
+      createSharedList,
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({
+        status: 'updated',
+        snapshot: {
+          list: {
+            id: listId,
+            title: '个人项目（共享）',
+            ownerUid: 'owner-uid',
+            role: 'owner',
+            membershipInstanceId,
+            listRevision: '1',
+            updatedAt: '2026-12-14T00:00:00.000Z',
+          },
+          members: [],
+          tasks: [],
+        },
+      }),
+      mutateTask,
+      createInvite,
+      listInvites: vi.fn().mockResolvedValue([]),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    let authState = {
+      status: 'authenticated' as const,
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+      profile: null,
+      profileScopeGranted: true,
+    }
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const syncApiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'tok-1',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient: syncApiClient })
+    const todoStore = useTodoStore()
+    todoStore.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => authState,
+    })
+    await todoStore.switchPartition(authState.uid)
+    await todoStore.createList('个人项目')
+    const personalId = todoStore.lists[0]!.id
+    await todoStore.createTask({ title: 'Task 1', listId: personalId })
+
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-quick-copy',
+      isOnline: () => true,
+    })
+
+    const requestProp = ref<CreateSharedListRequest | null>({
+      requestId: 1,
+      sourceListId: 'missing-list-id',
+      origin: 'quick_copy',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+    })
+    const openState = ref(true)
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp({
+      render() {
+        return h(CreateSharedListDialog, {
+          'open': openState.value,
+          'request': requestProp.value,
+          'onUpdate:open': (v: boolean) => {
+            openState.value = v
+          },
+          'onCreated': (payload: { listId: string, fromQuickCopy: boolean }) => {
+            createdEvents.push(payload)
+          },
+          'onOpenedPartial': (id: string) => {
+            openedPartialEvents.push(id)
+          },
+        })
+      },
+    })
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // Missing source warns user & blocks submit until valid selection
+    expect(document.body.textContent).toContain('来源清单已不存在')
+
+    // Reopen via normal '+' request -> resets cleanly without copy checkbox checked
+    openState.value = false
+    await flushUi()
+    requestProp.value = {
+      requestId: 2,
+      origin: 'new',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+    }
+    openState.value = true
+    await flushUi()
+    const checkboxNormal = document.body.querySelector('input[type="checkbox"]') as HTMLInputElement
+    expect(checkboxNormal.checked).toBe(false)
+
+    // Reopen via quick copy with valid personalId -> prefilled title & checked
+    openState.value = false
+    await flushUi()
+    requestProp.value = {
+      requestId: 3,
+      sourceListId: personalId,
+      origin: 'quick_copy',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+    }
+    openState.value = true
+    await flushUi()
+
+    const titleInput = document.body.querySelector('[data-testid="shared-list-title-input"]') as HTMLInputElement
+    expect(titleInput.value).toBe('个人项目（共享）')
+    expect(document.body.textContent).toContain('复制并创建')
+    expect(document.body.textContent).toContain('原个人清单会保留')
+
+    // First submit fails on task -> partial failure; clicking "打开已创建的清单" after account switch must block!
+    const form = document.body.querySelector('form')!
+    form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(createdEvents).toHaveLength(0)
+    expect(document.body.textContent).toContain('打开已创建的清单')
+
+    const partialOpenBtn = [
+      ...document.body.querySelectorAll('button'),
+    ].find(b => b.textContent?.includes('打开已创建的清单'))!
+    authState = {
+      status: 'authenticated',
+      uid: 'other-uid',
+      sessionId: 'sess-2',
+      profile: null,
+      profileScopeGranted: true,
+    } as typeof authState
+    partialOpenBtn.click()
+    await flushUi()
+    expect(openedPartialEvents).toHaveLength(0)
+
+    // Restore session and open partial -> emits openedPartial (NOT created)
+    authState = {
+      status: 'authenticated',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+      profile: null,
+      profileScopeGranted: true,
+    }
+    partialOpenBtn.click()
+    await flushUi()
+    expect(openedPartialEvents).toHaveLength(1)
+    expect(createdEvents).toHaveLength(0)
+
+    // New quick copy succeeds completely -> emits created { fromQuickCopy: true } and NEVER calls createInvite
+    requestProp.value = {
+      requestId: 4,
+      sourceListId: personalId,
+      origin: 'quick_copy',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+    }
+    openState.value = true
+    await flushUi()
+    const form2 = document.body.querySelector('form')!
+    form2.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(createdEvents).toHaveLength(1)
+    expect(createdEvents[0]?.fromQuickCopy).toBe(true)
+    expect(createInvite).not.toHaveBeenCalled()
+
+    // Quick-copy shortcut where user explicitly unchecks copy-from-personal -> blank list emits fromQuickCopy: false
+    requestProp.value = {
+      requestId: 5,
+      sourceListId: personalId,
+      origin: 'quick_copy',
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+    }
+    openState.value = true
+    await flushUi()
+    const copyToggle5 = document.body.querySelector('input[type="checkbox"]') as HTMLInputElement
+    copyToggle5.click()
+    await flushUi()
+    const titleInput5 = document.body.querySelector('[data-testid="shared-list-title-input"]') as HTMLInputElement
+    titleInput5.value = '改为新建空白清单'
+    titleInput5.dispatchEvent(new Event('input'))
+    await flushUi()
+    const form5 = document.body.querySelector('form')!
+    form5.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(createdEvents).toHaveLength(2)
+    expect(createdEvents[1]?.fromQuickCopy).toBe(false)
+    expect(createInvite).not.toHaveBeenCalled()
+  })
+
+  it('SharedListPane renders quick-copy inline invite banner and opens share management on click', async () => {
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([]),
+      createSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({
+        status: 'updated',
+        snapshot: {
+          list: {
+            id: listId,
+            title: 'Copied Shared',
+            ownerUid: 'owner-uid',
+            role: 'owner',
+            membershipInstanceId,
+            listRevision: '1',
+            updatedAt: '2026-12-14T00:00:00.000Z',
+          },
+          members: [
+            {
+              uid: 'owner-uid',
+              displayName: 'Owner',
+              role: 'owner',
+              active: true,
+              joinedAt: '2026-12-14T00:00:00.000Z',
+            },
+          ],
+          tasks: [],
+        },
+      }),
+      mutateTask: vi.fn(),
+      createInvite: vi.fn(),
+      listInvites: vi.fn().mockResolvedValue([]),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const authState = {
+      status: 'authenticated' as const,
+      uid: 'owner-uid',
+      sessionId: 'sess-1',
+      profile: null,
+      profileScopeGranted: true,
+    }
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => authState,
+      getDeploymentId: () => 'dep-banner',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    todoStore.activeNav = { type: 'shared', listId }
+
+    let openManageCount = 0
+    let dismissCount = 0
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedListPane, {
+      showQuickCopyBanner: true,
+      onOpenShareManage: () => {
+        openManageCount += 1
+      },
+      onDismissQuickCopyBanner: () => {
+        dismissCount += 1
+      },
+    })
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    expect(el.textContent).toContain('已从个人清单复制创建')
+    const inviteBtn = [
+      ...el.querySelectorAll('button'),
+    ].find(b => b.textContent?.includes('邀请成员'))!
+    inviteBtn.click()
+    await flushUi()
+    expect(openManageCount).toBe(1)
+    expect(dismissCount).toBe(1)
   })
 })

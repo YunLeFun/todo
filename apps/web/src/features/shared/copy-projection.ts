@@ -20,6 +20,29 @@ export interface CopyProjectionResult {
 
 export const MAX_SHARED_COPY_TASKS = 50
 export const MAX_SHARED_TASK_VALUE_BYTES = 32 * 1024
+export const MAX_SHARED_LIST_TITLE_CODE_POINTS = 200
+
+/**
+ * Count Unicode code points in a string (matching server-side validation).
+ */
+export function codePointLength(value: string): number {
+  return Array.from(value).length
+}
+
+/**
+ * Build a Unicode-safe prefilled title for a shared copy within the 200-code-point server limit.
+ */
+export function buildSharedCopyTitle(sourceTitle: string, suffix = '（共享）'): string {
+  const cleanSource = sourceTitle.replaceAll('\u0000', '').trim()
+  if (!cleanSource)
+    return ''
+  const suffixPoints = Array.from(suffix)
+  const maxBasePoints = Math.max(1, MAX_SHARED_LIST_TITLE_CODE_POINTS - suffixPoints.length)
+  const sourcePoints = Array.from(cleanSource)
+  if (sourcePoints.length <= maxBasePoints)
+    return `${cleanSource}${suffix}`
+  return `${sourcePoints.slice(0, maxBasePoints).join('').trimEnd()}${suffix}`
+}
 
 const textEncoder = new TextEncoder()
 
@@ -228,8 +251,10 @@ export function projectPersonalTasksForSharedCopy(
           omittedSummary.invalidLinksDropped += 1
           continue
         }
-        if (links.length >= 20)
-          break
+        if (links.length >= 20) {
+          omittedSummary.invalidLinksDropped += 1
+          continue
+        }
         links.push({
           ...(link.id?.trim()
             ? {

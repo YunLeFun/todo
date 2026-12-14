@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { SmartViewKey, TodoTaskItem } from './store'
+import type { CreateSharedListRequest } from '@/features/shared/types'
 import { useEventListener, useIntervalFn, useStorage } from '@vueuse/core'
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -40,7 +41,7 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
 const router = useRouter()
 const store = useTodoStore()
 const sharedStore = useSharedListsStore()
-const { status: authStatus, uid, sessionId, displayName, isAuthenticated, needsReauth, refreshProfile, trySilentLogin } = useAuth()
+const { status: authStatus, uid, sessionId, displayName, isAuthenticated, needsReauth, refreshProfile, trySilentLogin, startLogin } = useAuth()
 const msSync = useMicrosoftSync()
 const { showToast, dismissToast } = useToast()
 
@@ -106,8 +107,42 @@ const shortcutsOpen = ref(false)
 const downloadsOpen = ref(false)
 const microsoftImportOpen = ref(false)
 const integrationsOpen = ref(false)
-const createSharedListOpen = ref(false)
+const createSharedRequest = ref<CreateSharedListRequest | null>(null)
+const quickCopyBannerListId = ref<string | null>(null)
 const shareManageOpen = ref(false)
+let createSharedSeq = 0
+
+function openCreateSharedList(sourceListId?: string) {
+  if (!isAuthenticated.value || !uid.value) {
+    void startLogin()
+    return
+  }
+  if (store.activeUid !== uid.value)
+    return
+  createSharedRequest.value = {
+    requestId: ++createSharedSeq,
+    ...(sourceListId
+      ? { sourceListId }
+      : {}),
+    origin: sourceListId
+      ? 'quick_copy'
+      : 'new',
+    uid: uid.value,
+    sessionId: sessionId.value,
+  }
+}
+
+function handleSharedListCreated(payload: { listId: string, fromQuickCopy: boolean }) {
+  createSharedRequest.value = null
+  quickCopyBannerListId.value = payload.fromQuickCopy
+    ? payload.listId
+    : null
+}
+
+function handleSharedListOpenedPartial() {
+  createSharedRequest.value = null
+  quickCopyBannerListId.value = null
+}
 const guestMigrationPrompt = ref<{
   uid: string
   sessionId: string | null
@@ -326,6 +361,18 @@ watch(() => store.guestMigratableCount, (count) => {
   if (count <= 0)
     guestMigrationPrompt.value = null
 })
+
+watch([isAuthenticated, uid, sessionId], ([authed, nextUid, nextSessionId], [prevAuthed, prevUid, prevSessionId]) => {
+  if (!authed || nextUid !== prevUid || nextSessionId !== prevSessionId || authed !== prevAuthed) {
+    createSharedRequest.value = null
+    quickCopyBannerListId.value = null
+  }
+})
+
+watch(() => store.activeNav, (nav) => {
+  if (nav.type !== 'shared' || nav.listId !== quickCopyBannerListId.value)
+    quickCopyBannerListId.value = null
+}, { deep: true })
 
 watch(isAuthenticated, (authed) => {
   if (authed) {
@@ -594,7 +641,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
         @open-microsoft-import="microsoftImportOpen = true"
         @open-integrations="integrationsOpen = true"
         @open-downloads="downloadsOpen = true"
-        @open-create-shared-list="createSharedListOpen = true"
+        @open-create-shared-list="openCreateSharedList"
         @open-shared-help="sharedHelpOpen = true"
       />
     </div>
@@ -618,7 +665,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
           @open-microsoft-import="mobileSidebarOpen = false; microsoftImportOpen = true"
           @open-integrations="mobileSidebarOpen = false; integrationsOpen = true"
           @open-downloads="mobileSidebarOpen = false; downloadsOpen = true"
-          @open-create-shared-list="mobileSidebarOpen = false; createSharedListOpen = true"
+          @open-create-shared-list="sourceId => { mobileSidebarOpen = false; openCreateSharedList(sourceId) }"
           @open-shared-help="mobileSidebarOpen = false; sharedHelpOpen = true"
         />
       </div>
@@ -627,9 +674,11 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <SharedListPane
       v-if="store.activeNav.type === 'shared'"
       :key="sharedStore.activeSharedListId ?? 'shared-none'"
+      :show-quick-copy-banner="Boolean(quickCopyBannerListId && quickCopyBannerListId === sharedStore.activeSharedListId)"
       @open-sidebar="mobileSidebarOpen = true"
       @open-share-manage="shareManageOpen = true"
       @open-shared-help="sharedHelpOpen = true"
+      @dismiss-quick-copy-banner="quickCopyBannerListId = null"
     />
     <TaskListPane
       v-else
@@ -637,6 +686,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       :keyboard-task-id="keyboardTaskId"
       @open-sidebar="mobileSidebarOpen = true"
       @open-microsoft-import="microsoftImportOpen = true"
+      @copy-current-list-to-shared="openCreateSharedList"
     />
 
     <MobileTabBar @open-lists="mobileSidebarOpen = true" />
@@ -664,8 +714,12 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <TodoToast />
 
     <CreateSharedListDialog
-      v-if="createSharedListOpen"
-      v-model:open="createSharedListOpen"
+      v-if="createSharedRequest"
+      :open="Boolean(createSharedRequest)"
+      :request="createSharedRequest"
+      @update:open="next => { if (!next) createSharedRequest = null }"
+      @created="handleSharedListCreated"
+      @opened-partial="handleSharedListOpenedPartial"
     />
 
     <ShareManageDialog
@@ -677,7 +731,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     <SharedHelpDialog
       v-if="sharedHelpOpen"
       v-model:open="sharedHelpOpen"
-      @open-create="createSharedListOpen = true"
+      @open-create="openCreateSharedList()"
       @open-join="handleJoinTokenFromHelp"
     />
 

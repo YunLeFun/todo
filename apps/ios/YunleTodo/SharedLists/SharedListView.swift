@@ -7,6 +7,8 @@ struct SharedListView: View {
     let onOpenOverview: () -> Void
     let onOpenAccountSheet: () -> Void
     var onOpenSharedHelp: () -> Void = {}
+    var showQuickCopyInviteBanner: Bool = false
+    var onDismissQuickCopyInviteBanner: () -> Void = {}
 
     @State private var quickAddTitle: String = ""
     @State private var isSubmittingQuickAdd: Bool = false
@@ -64,6 +66,38 @@ struct SharedListView: View {
                             headerCard(snapshot: snapshot, summary: summary)
                                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
                                 .listRowBackground(Color.clear)
+                        }
+                    }
+
+                    if showQuickCopyInviteBanner {
+                        Section {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(alignment: .top, spacing: 8) {
+                                    Text("已从个人清单复制创建，原个人清单保持不变，两份清单各自更新")
+                                        .font(.caption)
+                                        .foregroundStyle(.primary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    Button {
+                                        onDismissQuickCopyInviteBanner()
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("关闭提示")
+                                }
+                                Button {
+                                    onDismissQuickCopyInviteBanner()
+                                    isManageSheetPresented = true
+                                } label: {
+                                    Label("邀请成员", systemImage: "person.badge.plus")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                            .padding(.vertical, 4)
                         }
                     }
 

@@ -23,7 +23,7 @@ const emit = defineEmits<{
   openMicrosoftImport: []
   openIntegrations: []
   openDownloads: []
-  openCreateSharedList: []
+  openCreateSharedList: [sourceListId?: string]
   openSharedHelp: []
 }>()
 
@@ -34,7 +34,23 @@ const UngroupDialog = defineAsyncComponent(() => import('./UngroupDialog.vue'))
 
 const store = useTodoStore()
 const sharedStore = useSharedListsStore()
-const { isAuthenticated } = useAuth()
+const { isAuthenticated, needsReauth, startLogin } = useAuth()
+
+const shareListActionLabel = computed(() => {
+  if (isAuthenticated.value)
+    return '复制为共享清单'
+  return needsReauth.value
+    ? '重新授权后可复制'
+    : '登录后可复制为共享清单'
+})
+
+function handleCopyListToShared(list: TodoListItem) {
+  if (!isAuthenticated.value) {
+    void startLogin()
+    return
+  }
+  emit('openCreateSharedList', list.id)
+}
 
 const visibleSubtitle = computed(() => {
   if (!isAuthenticated.value)
@@ -429,8 +445,10 @@ async function onUngroupedDrop(event: DragEvent) {
                     :list="list"
                     :active="store.activeNav.type === 'list' && store.activeNav.listId === list.id"
                     :task-count="store.listTaskCounts.get(list.id)"
+                    :share-action-label="shareListActionLabel"
                     @select="selectList"
                     @edit="openEditList"
+                    @copy-to-shared="handleCopyListToShared"
                     @delete="pendingDeleteList = $event"
                     @dragstart="onListDragStart"
                     @dragend="onListDragEnd"
@@ -459,8 +477,10 @@ async function onUngroupedDrop(event: DragEvent) {
               :list="list"
               :active="store.activeNav.type === 'list' && store.activeNav.listId === list.id"
               :task-count="store.listTaskCounts.get(list.id)"
+              :share-action-label="shareListActionLabel"
               @select="selectList"
               @edit="openEditList"
+              @copy-to-shared="handleCopyListToShared"
               @delete="pendingDeleteList = $event"
               @dragstart="onListDragStart"
               @dragend="onListDragEnd"

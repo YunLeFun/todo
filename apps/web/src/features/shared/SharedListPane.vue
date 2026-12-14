@@ -7,10 +7,17 @@ import MemberAvatar from './MemberAvatar.vue'
 import SharedTaskItem from './SharedTaskItem.vue'
 import { useSharedListsStore } from './store'
 
+withDefaults(defineProps<{
+  showQuickCopyBanner?: boolean
+}>(), {
+  showQuickCopyBanner: false,
+})
+
 const emit = defineEmits<{
   openSidebar: []
   openShareManage: []
   openSharedHelp: []
+  dismissQuickCopyBanner: []
 }>()
 
 const todoStore = useTodoStore()
@@ -286,6 +293,33 @@ async function handleManualRefresh() {
 
     <div class="px-4 pb-24 pt-5 flex-1 overflow-y-auto sm:px-6 md:pb-8">
       <div class="mx-auto max-w-780px space-y-4">
+        <div
+          v-if="showQuickCopyBanner"
+          class="px-3.5 py-2.5 border border-brand/25 rounded-ylf bg-brand-soft/65 flex flex-wrap gap-2.5 items-center justify-between"
+        >
+          <p class="text-xs text-fg leading-relaxed flex-1 min-w-180px">
+            已从个人清单复制创建 · 原个人清单保持不变，两份清单各自更新
+          </p>
+          <div class="flex shrink-0 gap-1.5 items-center">
+            <button
+              type="button"
+              class="text-xs text-fg-onAccent font-medium px-3 rounded-ylf-xs bg-brand inline-flex gap-1.5 h-7 cursor-pointer transition items-center hover:bg-brand-hover"
+              @click="emit('dismissQuickCopyBanner'); emit('openShareManage')"
+            >
+              <span class="i-lucide-user-plus size-3.5" />
+              <span>邀请成员</span>
+            </button>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              class="text-fg-muted rounded-ylf-xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/8"
+              @click="emit('dismissQuickCopyBanner')"
+            >
+              <span class="i-lucide-x size-3.5" />
+            </button>
+          </div>
+        </div>
+
         <div
           v-if="!isOnline"
           class="text-xs text-warning-text px-3.5 py-2.5 border border-warning/35 rounded-ylf bg-warning-soft flex gap-2 items-center"

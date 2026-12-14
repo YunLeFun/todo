@@ -9,6 +9,7 @@ struct ListsOverviewView: View {
     let isSidebarMode: Bool
     let onSelectRoute: (WorkspaceRoute) -> Void
     let onOpenCreateSharedList: () -> Void
+    let onCopyListToShared: (_ listId: String) -> Void
     let onOpenJoinSharedList: () -> Void
     let onOpenSharedHelp: () -> Void
     let onCreateList: (_ title: String, _ group: TodoListGroupRef?) -> Void
@@ -710,6 +711,14 @@ struct ListsOverviewView: View {
         }
     }
 
+    private var copyToSharedMenuLabel: String {
+        switch authSnapshot.status {
+        case .authenticated: "复制为共享清单"
+        case .reauthRequired: "重新授权后可复制"
+        case .guest: "登录后可复制为共享清单"
+        }
+    }
+
     private func customListRow(_ list: TodoListItem, activeTasks: [TodoTaskItem]) -> some View {
         let filter = TodoFilter.customList(list.id)
         let count = activeTasks.filter { $0.value.listId == list.id }.count
@@ -770,6 +779,9 @@ struct ListsOverviewView: View {
             Button("移动分组", systemImage: "folder") {
                 newGroupNameText = ""
                 groupingList = list
+            }
+            Button(copyToSharedMenuLabel, systemImage: "person.2") {
+                onCopyListToShared(list.id)
             }
             Divider()
             Button("删除清单", systemImage: "trash", role: .destructive) {

@@ -84,6 +84,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -245,10 +246,46 @@ fun TodoHomeScreen(
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSyncSheet by rememberSaveable { mutableStateOf(false) }
     var showMyDaySuggestions by rememberSaveable { mutableStateOf(false) }
-    var showCreateSharedDialog by rememberSaveable { mutableStateOf(false) }
+    var createSharedSeq by remember { mutableStateOf(0L) }
+    var createSharedRequest by remember { mutableStateOf<AndroidCreateSharedRequest?>(null) }
+    var quickCopyBannerListId by remember { mutableStateOf<String?>(null) }
     var showJoinSharedDialog by rememberSaveable { mutableStateOf(false) }
     var showSharedHelpDialog by rememberSaveable { mutableStateOf(false) }
     var joinSharedInitialInput by rememberSaveable { mutableStateOf("") }
+
+    fun openCreateSharedList(sourceListId: String? = null) {
+        val uid = authSnapshot.uid
+        if (authSnapshot.status != AuthStatus.AUTHENTICATED || uid.isNullOrBlank() || snapshot.activeUid != uid) {
+            showSyncSheet = true
+            return
+        }
+        createSharedSeq += 1
+        createSharedRequest = AndroidCreateSharedRequest(
+            requestId = createSharedSeq,
+            sourceListId = sourceListId,
+            origin = if (sourceListId != null) "quick_copy" else "new",
+            uid = uid,
+            sessionId = authSnapshot.sessionId,
+        )
+    }
+
+    LaunchedEffect(authSnapshot.status, authSnapshot.uid, authSnapshot.sessionId, snapshot.activeUid) {
+        val activeReq = createSharedRequest
+        if (
+            authSnapshot.status != AuthStatus.AUTHENTICATED ||
+            (activeReq != null && (activeReq.uid != authSnapshot.uid || activeReq.sessionId != authSnapshot.sessionId || snapshot.activeUid != activeReq.uid))
+        ) {
+            createSharedRequest = null
+            quickCopyBannerListId = null
+        }
+    }
+
+    LaunchedEffect(filterKey) {
+        val activeShared = if (filterKey.startsWith("shared:")) filterKey.removePrefix("shared:") else null
+        if (quickCopyBannerListId != null && quickCopyBannerListId != activeShared) {
+            quickCopyBannerListId = null
+        }
+    }
 
     LaunchedEffect(initialSharedInviteInput) {
         val raw = initialSharedInviteInput ?: return@LaunchedEffect
@@ -496,7 +533,7 @@ fun TodoHomeScreen(
                         onClickTask = { taskId -> editingTaskId = taskId },
                         sharedLists = sharedState.lists,
                         isLoadingSharedLists = sharedState.isLoadingInventory,
-                        onOpenCreateSharedList = { showCreateSharedDialog = true },
+                        onOpenCreateSharedList = { openCreateSharedList() },
                         onOpenJoinSharedList = {
                             joinSharedInitialInput = ""
                             showJoinSharedDialog = true
@@ -519,6 +556,12 @@ fun TodoHomeScreen(
                             showBackArrow = false,
                             onNavigateBack = ::navigateBackToOverview,
                             onOpenSharedHelp = { showSharedHelpDialog = true },
+                            showQuickCopyInviteBanner = quickCopyBannerListId == activeFilter.listId,
+                            onDismissQuickCopyInviteBanner = {
+                                if (quickCopyBannerListId == activeFilter.listId) {
+                                    quickCopyBannerListId = null
+                                }
+                            },
                         )
                     } else {
                         TaskListPane(
@@ -620,7 +663,7 @@ fun TodoHomeScreen(
                         onClickTask = { taskId -> editingTaskId = taskId },
                         sharedLists = sharedState.lists,
                         isLoadingSharedLists = sharedState.isLoadingInventory,
-                        onOpenCreateSharedList = { showCreateSharedDialog = true },
+                        onOpenCreateSharedList = { openCreateSharedList() },
                         onOpenJoinSharedList = {
                             joinSharedInitialInput = ""
                             showJoinSharedDialog = true
@@ -636,6 +679,12 @@ fun TodoHomeScreen(
                         showBackArrow = true,
                         onNavigateBack = ::navigateBackToOverview,
                         onOpenSharedHelp = { showSharedHelpDialog = true },
+                        showQuickCopyInviteBanner = quickCopyBannerListId == activeFilter.listId,
+                        onDismissQuickCopyInviteBanner = {
+                            if (quickCopyBannerListId == activeFilter.listId) {
+                                quickCopyBannerListId = null
+                            }
+                        },
                     )
                 } else {
                     TaskListPane(
@@ -760,7 +809,14 @@ fun TodoHomeScreen(
             ManageListDialog(
                 list = managingList,
                 existingGroups = existingGroups,
+                authStatus = authSnapshot.status,
+                showCopyToShared = sharedListsRepository != null,
                 onDismiss = { managingListId = null },
+                onCopyToShared = {
+                    val targetId = managingList.id
+                    managingListId = null
+                    openCreateSharedList(sourceListId = targetId)
+                },
                 onSave = { titlePatch, groupPatch ->
                     val saved = repository.updateList(
                         listId = managingList.id,
@@ -809,7 +865,10 @@ fun TodoHomeScreen(
                     authManager.clearError()
                     onStartLogin(switchAccount)
                 },
-                onSyncNow = onSyncNow,
+                onSyncNow = {
+                    scope.launch { authManager.refreshProfileIfNeeded(force = true) }
+                    onSyncNow()
+                },
                 onRefreshEntitlements = { force ->
                     if (force) {
                         scope.launch { authManager.refreshProfileIfNeeded(force = true) }
@@ -840,18 +899,26 @@ fun TodoHomeScreen(
             )
         }
 
-        if (showCreateSharedDialog && sharedListsRepository != null) {
-            CreateSharedListDialog(
-                sharedState = sharedState,
-                repository = sharedListsRepository,
-                personalLists = snapshot.lists,
-                personalTasks = snapshot.tasks,
-                onDismiss = { showCreateSharedDialog = false },
-                onCreated = { createdListId ->
-                    showCreateSharedDialog = false
-                    selectFilter("shared:$createdListId")
-                },
-            )
+        val activeCreateReq = createSharedRequest
+        if (activeCreateReq != null && sharedListsRepository != null) {
+            key(activeCreateReq.requestId) {
+                CreateSharedListDialog(
+                    sharedState = sharedState,
+                    repository = sharedListsRepository,
+                    personalLists = snapshot.lists,
+                    personalTasks = snapshot.tasks,
+                    initialSourceListId = activeCreateReq.sourceListId,
+                    origin = activeCreateReq.origin,
+                    expectedUid = activeCreateReq.uid,
+                    expectedSessionId = activeCreateReq.sessionId,
+                    onDismiss = { createSharedRequest = null },
+                    onCreated = { createdListId, fromQuickCopy, isPartial ->
+                        createSharedRequest = null
+                        quickCopyBannerListId = if (!isPartial && fromQuickCopy) createdListId else null
+                        selectFilter("shared:$createdListId")
+                    },
+                )
+            }
         }
 
         if (showJoinSharedDialog && sharedListsRepository != null) {
@@ -871,7 +938,7 @@ fun TodoHomeScreen(
                 isAuthenticated = authSnapshot.status == `fun`.yunle.todo.auth.AuthStatus.AUTHENTICATED,
                 onDismiss = { showSharedHelpDialog = false },
                 onOpenSignIn = { showSyncSheet = true },
-                onOpenCreate = { showCreateSharedDialog = true },
+                onOpenCreate = { openCreateSharedList() },
                 onOpenJoin = {
                     joinSharedInitialInput = ""
                     showJoinSharedDialog = true
@@ -1949,11 +2016,22 @@ private fun CreateListDialog(
     )
 }
 
+private data class AndroidCreateSharedRequest(
+    val requestId: Long,
+    val sourceListId: String?,
+    val origin: String,
+    val uid: String,
+    val sessionId: String?,
+)
+
 @Composable
 private fun ManageListDialog(
     list: TodoListItem,
     existingGroups: List<TodoListGroupRef>,
+    authStatus: AuthStatus,
+    showCopyToShared: Boolean,
     onDismiss: () -> Unit,
+    onCopyToShared: () -> Unit,
     onSave: (titlePatch: String?, groupPatch: `fun`.yunle.todo.data.model.OptionalPatch<TodoListGroupRef?>) -> String?,
     onDelete: () -> Unit,
 ) {
@@ -2028,6 +2106,21 @@ private fun ManageListDialog(
                         saveError = null
                     },
                 )
+
+                if (showCopyToShared) {
+                    HorizontalDivider()
+                    val copyLabel = when (authStatus) {
+                        AuthStatus.AUTHENTICATED -> "复制为共享清单"
+                        AuthStatus.REAUTH_REQUIRED -> "重新授权后可复制"
+                        AuthStatus.GUEST -> "登录后可复制为共享清单"
+                    }
+                    OutlinedButton(
+                        onClick = onCopyToShared,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(copyLabel)
+                    }
+                }
 
                 if (!saveError.isNullOrBlank()) {
                     Text(

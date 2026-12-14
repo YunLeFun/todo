@@ -29,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -57,6 +58,7 @@ import java.util.UUID
 private class AndroidCreateRetryPlan(
     val uid: String,
     val sessionId: String?,
+    val origin: String,
     val listId: String,
     var listCreated: Boolean,
     val title: String,
@@ -70,23 +72,56 @@ fun CreateSharedListDialog(
     repository: SharedListsRepository,
     personalLists: List<TodoListItem>,
     personalTasks: List<TodoTaskItem>,
+    initialSourceListId: String? = null,
+    origin: String = "new",
+    expectedUid: String? = sharedState.activeUid,
+    expectedSessionId: String? = sharedState.activeSessionId,
     onDismiss: () -> Unit,
-    onCreated: (listId: String) -> Unit,
+    onCreated: (listId: String, fromQuickCopy: Boolean, isPartial: Boolean) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    val initialUid = remember { sharedState.activeUid }
-    val initialSessionId = remember { sharedState.activeSessionId }
-    var title by remember { mutableStateOf("") }
-    var selectedSourceListId by remember { mutableStateOf("") }
+    val initialUid = remember { expectedUid ?: sharedState.activeUid }
+    val initialSessionId = remember { expectedSessionId ?: sharedState.activeSessionId }
+    val initialFoundList = remember(initialSourceListId) {
+        initialSourceListId?.let { id -> personalLists.firstOrNull { it.id == id } }
+    }
+    val initialPrefilledTitle = remember(initialFoundList?.id) {
+        initialFoundList?.let { SharedCopyProjection.buildSharedCopyTitle(it.value.title) }.orEmpty()
+    }
+    var title by remember { mutableStateOf(initialPrefilledTitle) }
+    var lastAutoPrefilledTitle by remember { mutableStateOf(initialPrefilledTitle) }
+    var selectedSourceListId by remember { mutableStateOf(initialFoundList?.id.orEmpty()) }
+    var missingSourceWarning by remember {
+        mutableStateOf(initialSourceListId != null && initialFoundList == null)
+    }
     var includeCompleted by remember { mutableStateOf(false) }
     var showSourceMenu by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var pendingCreateId by remember { mutableStateOf(UUID.randomUUID().toString().lowercase()) }
     var retryPlan by remember { mutableStateOf<AndroidCreateRetryPlan?>(null) }
+    var dialogActive by remember { mutableStateOf(true) }
+
+    DisposableEffect(Unit) {
+        onDispose { dialogActive = false }
+    }
+
+    val inputsLocked = isSubmitting || retryPlan?.listCreated == true
 
     LaunchedEffect(sharedState.activeUid, sharedState.activeSessionId) {
         if (sharedState.activeUid != initialUid || sharedState.activeSessionId != initialSessionId) {
             onDismiss()
+        }
+    }
+
+    LaunchedEffect(personalLists) {
+        if (!inputsLocked && selectedSourceListId.isNotEmpty() && personalLists.none { it.id == selectedSourceListId }) {
+            selectedSourceListId = ""
+            missingSourceWarning = true
+            if (title == lastAutoPrefilledTitle) {
+                title = ""
+                lastAutoPrefilledTitle = ""
+            }
         }
     }
 
@@ -104,8 +139,8 @@ fun CreateSharedListDialog(
     }
 
     AlertDialog(
-        onDismissRequest = { if (!isSubmitting) onDismiss() },
-        title = { Text("新建共享清单") },
+        onDismissRequest = { if (!inputsLocked) onDismiss() },
+        title = { Text(if (selectedSourceListId.isEmpty()) "新建共享清单" else "复制为共享清单") },
         text = {
             Column(
                 modifier = Modifier
@@ -116,48 +151,92 @@ fun CreateSharedListDialog(
             ) {
                 OutlinedTextField(
                     value = title,
-                    onValueChange = { title = it },
+                    onValueChange = {
+                        title = it
+                        if (!inputsLocked && retryPlan?.listCreated != true) {
+                            retryPlan = null
+                            pendingCreateId = UUID.randomUUID().toString().lowercase()
+                        }
+                    },
                     label = { Text("共享清单名称") },
                     singleLine = true,
-                    enabled = !isSubmitting,
+                    enabled = !inputsLocked,
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (personalLists.isNotEmpty()) {
-                    Box {
-                        val selectedTitle = personalLists.firstOrNull { it.id == selectedSourceListId }?.value?.title
-                            ?: "创建空白共享清单"
-                        OutlinedButton(
-                            onClick = { showSourceMenu = true },
-                            enabled = !isSubmitting,
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text("复制来源：$selectedTitle")
-                        }
-                        DropdownMenu(expanded = showSourceMenu, onDismissRequest = { showSourceMenu = false }) {
-                            DropdownMenuItem(
-                                text = { Text("创建空白共享清单") },
+                if (personalLists.isNotEmpty() || missingSourceWarning) {
+                    if (missingSourceWarning) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "来源清单已不存在，请重新选择或改为创建空白共享清单。",
+                                color = MaterialTheme.colorScheme.tertiary,
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            TextButton(
+                                enabled = !inputsLocked,
                                 onClick = {
                                     selectedSourceListId = ""
+                                    missingSourceWarning = false
                                     retryPlan = null
-                                    showSourceMenu = false
+                                    pendingCreateId = UUID.randomUUID().toString().lowercase()
                                 },
-                            )
-                            personalLists.forEach { list ->
+                            ) {
+                                Text("改为创建空白共享清单")
+                            }
+                        }
+                    }
+                    if (personalLists.isNotEmpty()) {
+                        Box {
+                            val selectedTitle = personalLists.firstOrNull { it.id == selectedSourceListId }?.value?.title
+                                ?: "创建空白共享清单"
+                            OutlinedButton(
+                                onClick = { showSourceMenu = true },
+                                enabled = !inputsLocked,
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("复制来源：$selectedTitle")
+                            }
+                            DropdownMenu(expanded = showSourceMenu, onDismissRequest = { showSourceMenu = false }) {
                                 DropdownMenuItem(
-                                    text = { Text(list.value.title) },
+                                    text = { Text("创建空白共享清单") },
                                     onClick = {
-                                        selectedSourceListId = list.id
+                                        selectedSourceListId = ""
+                                        missingSourceWarning = false
                                         retryPlan = null
-                                        if (title.isBlank()) {
-                                            title = "${list.value.title}（共享）"
+                                        pendingCreateId = UUID.randomUUID().toString().lowercase()
+                                        if (title == lastAutoPrefilledTitle) {
+                                            title = ""
+                                            lastAutoPrefilledTitle = ""
                                         }
                                         showSourceMenu = false
                                     },
                                 )
+                                personalLists.forEach { list ->
+                                    DropdownMenuItem(
+                                        text = { Text(list.value.title) },
+                                        onClick = {
+                                            selectedSourceListId = list.id
+                                            missingSourceWarning = false
+                                            retryPlan = null
+                                            pendingCreateId = UUID.randomUUID().toString().lowercase()
+                                            if (title.isBlank() || title == lastAutoPrefilledTitle) {
+                                                val prefilled = SharedCopyProjection.buildSharedCopyTitle(list.value.title)
+                                                title = prefilled
+                                                lastAutoPrefilledTitle = prefilled
+                                            }
+                                            showSourceMenu = false
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
+
+                    Text(
+                        text = "原个人清单会保留，两份清单各自更新。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
 
                     if (selectedSourceListId.isNotEmpty()) {
                         Row(
@@ -169,8 +248,9 @@ fun CreateSharedListDialog(
                                 onCheckedChange = {
                                     includeCompleted = it
                                     retryPlan = null
+                                    pendingCreateId = UUID.randomUUID().toString().lowercase()
                                 },
-                                enabled = !isSubmitting,
+                                enabled = !inputsLocked,
                             )
                             Text("包含已完成待办", style = MaterialTheme.typography.bodyMedium)
                         }
@@ -189,6 +269,49 @@ fun CreateSharedListDialog(
                     }
                 }
 
+                val activeRetry = retryPlan
+                if (activeRetry != null && activeRetry.listCreated && activeRetry.nextTaskIndex < activeRetry.tasks.size) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f),
+                        shape = MaterialTheme.shapes.small,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "已复制 ${activeRetry.nextTaskIndex}/${activeRetry.tasks.size} 项，剩余 ${activeRetry.tasks.size - activeRetry.nextTaskIndex} 项待重试",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            OutlinedButton(
+                                enabled = !isSubmitting,
+                                onClick = {
+                                    scope.launch {
+                                        val liveBefore = repository.state.value
+                                        if (!dialogActive || liveBefore.activeUid != activeRetry.uid || liveBefore.activeSessionId != activeRetry.sessionId) {
+                                            errorMessage = "当前登录账号已变更，无法打开原账号清单"
+                                            return@launch
+                                        }
+                                        isSubmitting = true
+                                        try {
+                                            repository.refreshSnapshot(activeRetry.listId, force = true)
+                                            val liveAfter = repository.state.value
+                                            if (dialogActive && liveAfter.activeUid == activeRetry.uid && liveAfter.activeSessionId == activeRetry.sessionId) {
+                                                onCreated(activeRetry.listId, false, true)
+                                            }
+                                        } catch (e: Exception) {
+                                            errorMessage = e.message ?: "刷新清单失败"
+                                        } finally {
+                                            isSubmitting = false
+                                        }
+                                    }
+                                },
+                            ) {
+                                Text("打开已创建的清单")
+                            }
+                        }
+                    }
+                }
+
                 errorMessage?.let { msg ->
                     Text(msg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                 }
@@ -196,28 +319,59 @@ fun CreateSharedListDialog(
         },
         confirmButton = {
             Button(
-                enabled = !isSubmitting && title.trim().isNotEmpty(),
+                enabled = !isSubmitting &&
+                    (!missingSourceWarning || retryPlan?.listCreated == true) &&
+                    (title.trim().isNotEmpty() || retryPlan?.listCreated == true),
                 onClick = {
-                    val trimmed = title.trim()
-                    val uid = sharedState.activeUid ?: return@Button
-                    val sessionId = sharedState.activeSessionId
-                    val plan = retryPlan?.takeIf {
-                        it.uid == uid && it.sessionId == sessionId && it.title == trimmed
-                    } ?: AndroidCreateRetryPlan(
-                        uid = uid,
-                        sessionId = sessionId,
-                        listId = UUID.randomUUID().toString().lowercase(),
-                        listCreated = false,
-                        title = trimmed,
-                        tasks = projection.included,
-                        nextTaskIndex = 0,
-                    ).also { retryPlan = it }
+                    val liveInitial = repository.state.value
+                    val uid = liveInitial.activeUid ?: return@Button
+                    val sessionId = liveInitial.activeSessionId
+                    if (uid != initialUid || sessionId != initialSessionId) {
+                        errorMessage = "当前登录账号已变更，请重新发起操作"
+                        return@Button
+                    }
+
+                    val existing = retryPlan
+                    val plan = if (existing != null && existing.listCreated) {
+                        if (existing.uid != uid || existing.sessionId != sessionId) {
+                            errorMessage = "当前登录账号已变更，已中止重试"
+                            return@Button
+                        }
+                        existing
+                    } else {
+                        val trimmed = title.replace("\u0000", "").trim()
+                        if (trimmed.isEmpty()) return@Button
+                        if (trimmed.codePointCount(0, trimmed.length) > SharedCopyProjection.MAX_LIST_TITLE_CODE_POINTS) {
+                            errorMessage = "共享清单名称不能超过 ${SharedCopyProjection.MAX_LIST_TITLE_CODE_POINTS} 个字符"
+                            return@Button
+                        }
+                        if (selectedSourceListId.isNotEmpty() && personalLists.none { it.id == selectedSourceListId }) {
+                            missingSourceWarning = true
+                            errorMessage = "来源清单已不存在，请重新选择或改为创建空白共享清单"
+                            return@Button
+                        }
+                        AndroidCreateRetryPlan(
+                            uid = uid,
+                            sessionId = sessionId,
+                            origin = if (origin == "quick_copy" && selectedSourceListId.isNotEmpty()) "quick_copy" else "new",
+                            listId = pendingCreateId,
+                            listCreated = false,
+                            title = trimmed,
+                            tasks = projection.included,
+                            nextTaskIndex = 0,
+                        ).also { retryPlan = it }
+                    }
 
                     scope.launch {
                         isSubmitting = true
                         errorMessage = null
                         try {
                             if (!plan.listCreated) {
+                                val liveBeforeCreate = repository.state.value
+                                if (!dialogActive || liveBeforeCreate.activeUid != plan.uid || liveBeforeCreate.activeSessionId != plan.sessionId) {
+                                    errorMessage = "当前登录账号已变更，已中止创建"
+                                    return@launch
+                                }
                                 repository.createSharedListIdempotent(
                                     id = plan.listId,
                                     title = plan.title,
@@ -227,6 +381,11 @@ fun CreateSharedListDialog(
                                 plan.listCreated = true
                             }
                             while (plan.nextTaskIndex < plan.tasks.size) {
+                                val liveBeforeTask = repository.state.value
+                                if (!dialogActive || liveBeforeTask.activeUid != plan.uid || liveBeforeTask.activeSessionId != plan.sessionId) {
+                                    errorMessage = "当前登录账号已变更，已中止复制以免写入其他账号"
+                                    return@launch
+                                }
                                 val item = plan.tasks[plan.nextTaskIndex]
                                 repository.mutateTask(
                                     listId = plan.listId,
@@ -240,16 +399,32 @@ fun CreateSharedListDialog(
                                 plan.nextTaskIndex += 1
                             }
                             repository.refreshSnapshot(plan.listId, force = true)
-                            onCreated(plan.listId)
+                            val liveAfter = repository.state.value
+                            if (!dialogActive || liveAfter.activeUid != plan.uid || liveAfter.activeSessionId != plan.sessionId) {
+                                errorMessage = "当前登录账号已变更，已取消跳转"
+                                return@launch
+                            }
+                            onCreated(plan.listId, plan.origin == "quick_copy", false)
                         } catch (e: Exception) {
-                            errorMessage = e.message ?: "创建失败"
+                            errorMessage = if (plan.listCreated && plan.nextTaskIndex < plan.tasks.size) {
+                                "共享清单已创建（已复制 ${plan.nextTaskIndex}/${plan.tasks.size} 项），失败原因：${e.message ?: "请重试"}"
+                            } else {
+                                e.message ?: "创建失败"
+                            }
                         } finally {
                             isSubmitting = false
                         }
                     }
                 },
             ) {
-                Text(if (isSubmitting) "创建中…" else "创建")
+                Text(
+                    when {
+                        isSubmitting -> "创建中…"
+                        retryPlan?.listCreated == true -> "重试未完成复制"
+                        selectedSourceListId.isNotEmpty() -> "复制并创建"
+                        else -> "创建"
+                    },
+                )
             }
         },
         dismissButton = {

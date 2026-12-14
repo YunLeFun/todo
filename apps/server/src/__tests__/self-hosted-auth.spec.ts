@@ -354,6 +354,30 @@ describe.each(['node-sqlite', 'd1'] as const)('self-hosted OAuth2 PKCE & family 
       expect(loginAcc.status).toBe(200)
       const loggedCookie = `${accCookie}; ${extractCookieHeader(loginAcc.headers.getSetCookie())}`
 
+      // Update display name -> emits readable ylf_profile_v cookie for child SPA invalidation
+      const profileRes = await app.request('/api/auth/account', {
+        method: 'POST',
+        headers: {
+          'Origin': 'https://todo.home.arpa',
+          'Cookie': loggedCookie,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          csrf_token: accFields.csrf_token,
+          action: 'update_profile',
+          display_name: '家庭管理员',
+        }).toString(),
+      })
+      expect(profileRes.status).toBe(200)
+      expect(await profileRes.text()).toContain('显示名称已更新')
+      const profileSetCookie = profileRes.headers.getSetCookie().find(c => c.startsWith('ylf_profile_v='))
+      expect(profileSetCookie).toBeDefined()
+      expect(profileSetCookie).toMatch(/^ylf_profile_v=\d+;/)
+      expect(profileSetCookie).toContain('Path=/')
+      expect(profileSetCookie).toContain('SameSite=Lax')
+      expect(profileSetCookie).toContain('Secure')
+      expect(profileSetCookie).not.toContain('HttpOnly')
+
       // Change admin password
       const changeRes = await app.request('/api/auth/account', {
         method: 'POST',
@@ -514,6 +538,81 @@ describe.each(['node-sqlite', 'd1'] as const)('self-hosted OAuth2 PKCE & family 
       expect(await store.checkOrBindIssuer?.('self-hosted:https://todo.home.arpa/api/auth', false)).toBe(true)
       expect(await store.checkOrBindIssuer?.('self-hosted:https://other.home.arpa/api/auth', false)).toBe(false)
       expect(await store.checkOrBindIssuer?.('self-hosted:https://other.home.arpa/api/auth', true)).toBe(true)
+    }
+    finally {
+      cleanup()
+    }
+  })
+
+  it('supports todo-macos native OAuth PKCE authorization and token exchange with fun.yunle.todo.macos:/oauth/callback', async () => {
+    const { app, cleanup } = makeSelfHostedHarness(driver)
+    try {
+      const verifier = 'macos-pkce-verifier-string-at-least-43-characters-long'
+      const challenge = await sha256Base64Url(verifier)
+      const redirectUri = 'fun.yunle.todo.macos:/oauth/callback'
+      const authRes = await app.request(
+        `/api/auth/oauth2/authorize?response_type=code&client_id=todo-macos&redirect_uri=${encodeURIComponent(redirectUri)}&resource=https://todo.home.arpa&scope=openid+profile+offline_access+todos:read+todos:write&state=macos-st&code_challenge=${challenge}&code_challenge_method=S256&prompt=consent`,
+      )
+      expect(authRes.status).toBe(200)
+      const cookie = extractCookieHeader(authRes.headers.getSetCookie())
+      const fields = extractHiddenFields(await authRes.text())
+
+      const loginRes = await app.request('/api/auth/oauth2/authorize', {
+        method: 'POST',
+        headers: {
+          'Origin': 'https://todo.home.arpa',
+          'Cookie': cookie,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          tx_id: fields.tx_id,
+          csrf_token: fields.csrf_token,
+          action: 'login',
+          username: 'admin',
+          password: 'admin-password-123',
+        }).toString(),
+      })
+      expect(loginRes.status).toBe(200)
+      const consentCookie = extractCookieHeader(loginRes.headers.getSetCookie())
+      const consentFields = extractHiddenFields(await loginRes.text())
+
+      const consentRes = await app.request('/api/auth/oauth2/authorize', {
+        method: 'POST',
+        headers: {
+          'Origin': 'https://todo.home.arpa',
+          'Cookie': consentCookie,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          tx_id: consentFields.tx_id,
+          csrf_token: consentFields.csrf_token,
+          action: 'consent_approve',
+        }).toString(),
+      })
+      expect(consentRes.status).toBe(302)
+      const location = new URL(consentRes.headers.get('Location')!)
+      expect(consentRes.headers.get('Location')).toMatch(/^fun\.yunle\.todo\.macos:\/oauth\/callback\?/)
+      expect(location.searchParams.get('state')).toBe('macos-st')
+
+      const code = location.searchParams.get('code')!
+      const tokenRes = await app.request('/api/auth/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: 'todo-macos',
+          resource: 'https://todo.home.arpa',
+          redirect_uri: redirectUri,
+          code,
+          code_verifier: verifier,
+        }).toString(),
+      })
+      expect(tokenRes.status).toBe(200)
+      const tokens = await tokenRes.json() as { access_token: string, refresh_token: string }
+      const syncRes = await app.request('/v1/todos/sync?cursor=0&limit=1', {
+        headers: { Authorization: `Bearer ${tokens.access_token}` },
+      })
+      expect(syncRes.status).toBe(200)
     }
     finally {
       cleanup()
