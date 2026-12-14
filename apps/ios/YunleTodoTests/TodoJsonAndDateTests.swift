@@ -359,26 +359,50 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
         XCTAssertEqual(customRecurrence.displayLabel, "每 2 天")
     }
 
-    func testCategoriesNormalizationJsonRoundTripSearchAndCustomRecurrenceBuilder() throws {
+    func testTagsNormalizationJsonRoundTripSearchAndCustomRecurrenceBuilder() throws {
         let longTag = String(repeating: "a", count: 40)
-        let normalized = TodoCategoryHelper.normalize(["  工作 ", "", "Work", "work", longTag, "采购"])
+        let normalized = TodoTagHelper.normalize(["  工作 ", "", "Work", "work", longTag, "采购"])
         XCTAssertEqual(normalized, ["工作", "Work", String(repeating: "a", count: 32), "采购"])
 
         let tooMany = (1...25).map { "tag-\($0)" }
-        XCTAssertEqual(TodoCategoryHelper.normalize(tooMany).count, TodoCategoryHelper.maxCount)
+        XCTAssertEqual(TodoTagHelper.normalize(tooMany).count, TodoTagHelper.maxCount)
 
-        let rawTask = #"{"title":"标签测试","status":"notStarted","customTagExtra":9,"categories":[" Work ","work","买菜"]}"#
+        let rawTask = #"{"title":"标签测试","status":"notStarted","customTagExtra":9,"tags":[" Work ","work","买菜"]}"#
         let parsedTask = try XCTUnwrap(TodoJson.parseTaskValue(rawTask))
-        XCTAssertEqual(parsedTask.categories, [" Work ", "work", "买菜"])
-        XCTAssertEqual(TodoCategoryHelper.readTaskCategories(parsedTask.categories), ["Work", "买菜"])
+        XCTAssertEqual(parsedTask.tags, [" Work ", "work", "买菜"])
+        XCTAssertEqual(TodoTagHelper.readTaskTags(parsedTask.tags), ["Work", "买菜"])
 
-        let updatedRaw = TodoJson.updateTaskJson(existingRawJson: rawTask, categories: .set(["  ", "生活", "LIFE"]))
+        let legacyRawTask = #"{"title":"旧标签","status":"notStarted","categories":["Legacy","work"]}"#
+        let parsedLegacyTask = try XCTUnwrap(TodoJson.parseTaskValue(legacyRawTask))
+        XCTAssertEqual(parsedLegacyTask.tags, ["Legacy", "work"])
+        let migratedUnchangedRaw = TodoJson.updateTaskJson(existingRawJson: legacyRawTask, title: "新标题")
+        let migratedUnchangedObj = try XCTUnwrap(TodoJson.jsonObject(from: migratedUnchangedRaw))
+        XCTAssertEqual(migratedUnchangedObj["tags"] as? [String], ["Legacy", "work"])
+        XCTAssertNil(migratedUnchangedObj["categories"])
+
+        let exportedLegacyObj = TodoJson.recordToJsonObject(
+            TodoRecord(
+                id: "legacy-rec",
+                kind: .task,
+                version: 1,
+                valueJson: legacyRawTask,
+                updatedAt: "2026-12-10T00:00:00Z",
+                deletedAt: nil
+            )
+        )
+        let exportedValue = try XCTUnwrap(exportedLegacyObj["value"] as? [String: Any])
+        XCTAssertEqual(exportedValue["tags"] as? [String], ["Legacy", "work"])
+        XCTAssertNil(exportedValue["categories"])
+
+        let updatedRaw = TodoJson.updateTaskJson(existingRawJson: rawTask, tags: .set(["  ", "生活", "LIFE"]))
         let updatedObj = try XCTUnwrap(TodoJson.jsonObject(from: updatedRaw))
         XCTAssertEqual(updatedObj["customTagExtra"] as? Int, 9)
-        XCTAssertEqual(updatedObj["categories"] as? [String], ["生活", "LIFE"])
+        XCTAssertEqual(updatedObj["tags"] as? [String], ["生活", "LIFE"])
+        XCTAssertNil(updatedObj["categories"])
 
-        let clearedRaw = TodoJson.updateTaskJson(existingRawJson: updatedRaw, categories: .set([]))
+        let clearedRaw = TodoJson.updateTaskJson(existingRawJson: updatedRaw, tags: .set([]))
         let clearedObj = try XCTUnwrap(TodoJson.jsonObject(from: clearedRaw))
+        XCTAssertNil(clearedObj["tags"])
         XCTAssertNil(clearedObj["categories"])
         XCTAssertEqual(clearedObj["customTagExtra"] as? Int, 9)
 
@@ -514,42 +538,94 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
         )
     }
 
-    func testCategoryHelperHashPrefixesUnicodeNfcLegacyReadAndColors() throws {
+    func testTagHelperHashPrefixesUnicodeNfcLegacyReadAndColors() throws {
         XCTAssertEqual(
-            TodoCategoryHelper.normalize([" ＃ #Work ", "Work", "Cafe\u{0301}", "Caf\u{00E9}", "#  "]),
+            TodoTagHelper.normalize([" ＃ #Work ", "Work", "Cafe\u{0301}", "Caf\u{00E9}", "#  "]),
             ["Work", "Caf\u{00E9}"]
         )
 
         let p32 = String(repeating: "a", count: 32)
-        XCTAssertEqual(TodoCategoryHelper.normalize(["\(p32)1", "\(p32)2"]), [p32])
+        XCTAssertEqual(TodoTagHelper.normalize(["\(p32)1", "\(p32)2"]), [p32])
 
-        XCTAssertFalse(TodoCategoryHelper.matchesSearch(categories: ["Work"], query: "#"))
-        XCTAssertFalse(TodoCategoryHelper.matchesSearch(categories: ["Work"], query: "  ＃ "))
-        XCTAssertTrue(TodoCategoryHelper.matchesSearch(categories: ["Work"], query: "#wor"))
+        XCTAssertFalse(TodoTagHelper.matchesSearch(tags: ["Work"], query: "#"))
+        XCTAssertFalse(TodoTagHelper.matchesSearch(tags: ["Work"], query: "  ＃ "))
+        XCTAssertTrue(TodoTagHelper.matchesSearch(tags: ["Work"], query: "#wor"))
 
-        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "红色类别"), 0)
-        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "Red category"), 0)
-        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "blue"), 4)
-        XCTAssertEqual(TodoCategoryHelper.colorIndex(for: "工作"), TodoCategoryHelper.colorIndex(for: "#工作"))
+        XCTAssertEqual(TodoTagHelper.colorIndex(for: "红色类别"), 0)
+        XCTAssertEqual(TodoTagHelper.colorIndex(for: "Red category"), 0)
+        XCTAssertEqual(TodoTagHelper.colorIndex(for: "blue"), 4)
+        XCTAssertEqual(TodoTagHelper.colorIndex(for: "工作"), TodoTagHelper.colorIndex(for: "#工作"))
 
         let legacyLong = String(repeating: "旧", count: 40)
         let parsedLegacy = try XCTUnwrap(TodoJson.parseTaskValue(
             #"{"title":"旧标签","status":"notStarted","categories":["\#(legacyLong)","Work"]}"#
         ))
-        XCTAssertEqual(parsedLegacy.categories, [legacyLong, "Work"])
+        XCTAssertEqual(parsedLegacy.tags, [legacyLong, "Work"])
 
-        let tooLongAdd = TodoCategoryHelper.mergeNewCategory(
-            existing: parsedLegacy.categories,
+        let tooLongAdd = TodoTagHelper.mergeNewTag(
+            existing: parsedLegacy.tags,
             rawInput: String(repeating: "新", count: 33)
         )
         XCTAssertNotNil(tooLongAdd.error)
-        XCTAssertEqual(tooLongAdd.next, parsedLegacy.categories)
+        XCTAssertEqual(tooLongAdd.next, parsedLegacy.tags)
 
-        let validAdd = TodoCategoryHelper.mergeNewCategory(
-            existing: parsedLegacy.categories,
+        let validAdd = TodoTagHelper.mergeNewTag(
+            existing: parsedLegacy.tags,
             rawInput: " #P0 "
         )
         XCTAssertNil(validAdd.error)
         XCTAssertEqual(validAdd.next, [legacyLong, "Work", "P0"])
+    }
+
+    func testQuickAddTagParsingAutocompleteAndGroupTasksByTag() {
+        XCTAssertEqual(
+            TodoTagHelper.parseQuickAddTags("修复崩溃 #iOS #后端"),
+            TodoQuickAddParseResult(title: "修复崩溃", tags: ["iOS", "后端"])
+        )
+        XCTAssertEqual(
+            TodoTagHelper.parseQuickAddTags("准备发布 ＃iOS #Release", presetTags: ["ios"]),
+            TodoQuickAddParseResult(title: "准备发布", tags: ["ios", "Release"])
+        )
+        XCTAssertEqual(
+            TodoTagHelper.parseQuickAddTags("看 https://a.com#x 与 C# 文档 #Dev"),
+            TodoQuickAddParseResult(title: "看 https://a.com#x 与 C# 文档", tags: ["Dev"])
+        )
+        XCTAssertEqual(
+            TodoTagHelper.parseQuickAddTags("  #工作  ", presetTags: ["P0"]),
+            TodoQuickAddParseResult(title: "#工作", tags: ["P0"])
+        )
+
+        let trailing = TodoTagHelper.detectTrailingTagQuery("Task #io")
+        XCTAssertEqual(trailing?.query, "io")
+        XCTAssertNil(TodoTagHelper.detectTrailingTagQuery("Check https://a.com#io"))
+        XCTAssertEqual(
+            TodoTagHelper.autocompleteCandidates(
+                query: "io",
+                groupTags: ["Android", "iOS"],
+                existingTags: ["iOS", "ios-ci", "Work"],
+                excludeTags: ["Android"]
+            ),
+            ["iOS", "ios-ci"]
+        )
+        XCTAssertEqual(TodoTagHelper.applyTagAutocomplete("Task #io", selectedTag: "iOS"), "Task #iOS ")
+
+        struct Item {
+            let id: String
+            let tags: [String]
+        }
+        let buckets = TodoTagHelper.groupTasksByTag(
+            [
+                Item(id: "1", tags: ["Work", "iOS"]),
+                Item(id: "2", tags: ["Frontend"]),
+                Item(id: "3", tags: []),
+            ],
+            tagsForItem: \.tags,
+            groupTags: ["iOS", "P1"],
+            tagFilter: .all
+        )
+        XCTAssertEqual(buckets.map(\.label), ["iOS", "P1", "Frontend", "未分类"])
+        XCTAssertEqual(buckets.map { $0.items.map(\.id) }, [["1"], [], ["2"], ["3"]])
+        XCTAssertEqual(buckets.map(\.isPinned), [true, true, false, false])
+        XCTAssertEqual(buckets.map(\.isUncategorized), [false, false, false, true])
     }
 }

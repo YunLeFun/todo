@@ -471,6 +471,58 @@ describe('useTodoStore', () => {
     expect(store.listGroups.some(g => g.id === groupA.id)).toBe(true)
   })
 
+  it('persists group collapse state and custom order across reload and isolates per UID', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+
+    await store.switchPartition(null)
+    const g1 = store.createGroup('归档分组')!
+    const g2 = store.createGroup('常用分组')!
+    const g3 = store.createGroup('紧急分组')!
+
+    store.toggleGroupExpanded(g1.id)
+    expect(store.moveGroup(g1.id, 'up')).toBe(false)
+    expect(store.moveGroup(g3.id, 'down')).toBe(false)
+    expect(store.moveGroup(g3.id, 'up')).toBe(true)
+    expect(store.listGroups.map(g => g.id)).toEqual([g1.id, g3.id, g2.id])
+
+    expect(store.reorderGroups([g2.id, g1.id])).toBe(true)
+    expect(store.listGroups.map(g => g.id)).toEqual([g2.id, g1.id, g3.id])
+    expect(store.listGroups.find(g => g.id === g1.id)?.isExpanded).toBe(false)
+
+    // Reload same partition -> collapse state & order persist.
+    await store.switchPartition(null)
+    expect(store.listGroups.map(g => g.id)).toEqual([g2.id, g1.id, g3.id])
+    expect(store.listGroups.find(g => g.id === g1.id)?.isExpanded).toBe(false)
+    expect(store.listGroups.find(g => g.id === g2.id)?.isExpanded).toBe(true)
+
+    // Another UID partition has independent group state.
+    await store.switchPartition('uid-another')
+    expect(store.listGroups).toHaveLength(0)
+    const u1 = store.createGroup('其他账号分组')!
+    expect(u1.isExpanded).toBe(true)
+
+    await store.switchPartition(null)
+    expect(store.listGroups.map(g => g.id)).toEqual([g2.id, g1.id, g3.id])
+    expect(store.listGroups.find(g => g.id === g1.id)?.isExpanded).toBe(false)
+  })
+
   it('guards group rename/ungroup against concurrent moves and partition switches, and reconciles remote groups safely', async () => {
     const baseStorage = createMemoryStorage()
     const groupStorage = createMemoryGroupStorage()
@@ -1421,7 +1473,7 @@ describe('useTodoStore', () => {
     expect(store.tasks).toHaveLength(2)
   })
 
-  it('filters personal tasks by category, resets filter on navigation, and preserves legacy tags on backup/quick-add', async () => {
+  it('filters personal tasks by tag, resets filter on navigation, and preserves legacy tags on backup/quick-add', async () => {
     const storage = createMemoryStorage()
     const apiClient = createTodoApiClient({
       apiOrigin: 'https://todo-api.yunle.fun',
@@ -1444,13 +1496,13 @@ describe('useTodoStore', () => {
     const legacyLongTag = '微软历史导入超长分类标签名称保持原样超过三十二个字符不会被截断'
     await store.createTask({
       title: '长标签任务',
-      categories: [legacyLongTag, '工作'],
+      tags: [legacyLongTag, '工作'],
     })
     await store.createTask({ title: '无标签任务' })
 
     store.activeNav = { type: 'smart', key: 'all' }
     await nextTick()
-    expect(store.currentViewCategories.map(c => c.label)).toEqual(['工作', legacyLongTag])
+    expect(store.currentViewTags.map(c => c.label)).toEqual(['工作', legacyLongTag])
 
     // Search with "#" alone does not match tagged tasks; "#工" matches
     store.searchQuery = '#'
@@ -1459,38 +1511,38 @@ describe('useTodoStore', () => {
     expect(store.activeTasks.map(t => t.value.title)).toEqual(['长标签任务'])
     store.searchQuery = ''
 
-    // Active category filter keeps exact legacy tag on quick-add
-    store.selectedCategory = legacyLongTag
+    // Active tag filter keeps exact legacy tag on quick-add
+    store.selectedTag = legacyLongTag
     expect(store.activeTasks.map(t => t.value.title)).toEqual(['长标签任务'])
     await store.createTask({
       title: '在筛选下新建',
-      categories: [store.selectedCategory],
+      tags: [store.selectedTag],
     })
     expect(store.activeTasks.map(t => t.value.title)).toContain('在筛选下新建')
 
     // Selecting legacy '#Work' vs 'Work' preserves exact distinction matching counts
     await store.createTask({
       title: '带井号任务',
-      categories: ['#Work'],
+      tags: ['#Work'],
     })
     await store.createTask({
       title: '普通标签任务',
-      categories: ['Work'],
+      tags: ['Work'],
     })
     store.activeNav = { type: 'smart', key: 'all' }
     await nextTick()
-    store.selectedCategory = '#Work'
+    store.selectedTag = '#Work'
     expect(store.activeTasks.map(t => t.value.title)).toEqual(['带井号任务'])
-    store.selectedCategory = 'Work'
+    store.selectedTag = 'Work'
     expect(store.activeTasks.map(t => t.value.title)).toEqual(['普通标签任务'])
-    store.selectedCategory = null
+    store.selectedTag = null
 
-    // Changing navigation resets selectedCategory automatically
+    // Changing navigation resets selectedTag automatically
     store.activeNav = { type: 'smart', key: 'inbox' }
     await nextTick()
-    expect(store.selectedCategory).toBeNull()
+    expect(store.selectedTag).toBeNull()
 
-    // Backup import rejects unpaired surrogate categories
+    // Backup import rejects unpaired surrogate tags
     await expect(store.importBackupJson(JSON.stringify({
       format: 'yunlefun/todo-backup',
       records: [
@@ -1501,12 +1553,44 @@ describe('useTodoStore', () => {
           value: {
             title: '坏代理',
             status: 'notStarted',
-            categories: ['\uD800'],
+            tags: ['\uD800'],
           },
           updatedAt: '2026-12-04T09:00:00Z',
           deletedAt: null,
         },
       ],
     }))).rejects.toThrow('格式无效')
+  })
+
+  it('supports uncategorized filter and per-view viewMode persistence without conflating string tags', async () => {
+    const store = useTodoStore()
+    await store.switchPartition(null)
+    store.activeNav = { type: 'smart', key: 'inbox' }
+    await nextTick()
+
+    await store.createTask({ title: '无标签任务' })
+    await store.createTask({
+      title: '同名文本标签任务',
+      tags: ['未分类'],
+    })
+
+    expect(store.uncategorizedCount).toBe(1)
+
+    // Selecting explicit string tag '未分类' MUST NOT match genuinely untagged tasks
+    store.tagFilter = { kind: 'tag', tag: '未分类' }
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['同名文本标签任务'])
+
+    // Selecting discriminated 'uncategorized' filter MUST only match untagged tasks
+    store.tagFilter = { kind: 'uncategorized' }
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['无标签任务'])
+
+    // Per-view viewMode persists per nav key
+    expect(store.currentViewMode).toBe('flat')
+    store.setViewMode('byTag')
+    expect(store.currentViewMode).toBe('byTag')
+    store.activeNav = { type: 'smart', key: 'all' }
+    await nextTick()
+    expect(store.currentViewMode).toBe('flat')
+    expect(store.tagFilter).toEqual({ kind: 'all' })
   })
 })

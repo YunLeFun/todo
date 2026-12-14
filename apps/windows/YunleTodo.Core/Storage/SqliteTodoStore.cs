@@ -1104,6 +1104,36 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<string?> GetMetaValueAsync(string key, CancellationToken cancellationToken = default)
+    {
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            return await GetMetaLockedAsync(conn, null, key, cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task SetMetaValueAsync(string key, string value, CancellationToken cancellationToken = default)
+    {
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            await SetMetaLockedAsync(conn, tx, key, value, cancellationToken).ConfigureAwait(false);
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
     public async ValueTask DisposeAsync()
     {
         var conn = _connection;

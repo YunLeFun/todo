@@ -9,6 +9,7 @@ import { createMemoryGroupStorage } from '@/features/todos/group-storage'
 import { useTodoStore } from '@/features/todos/store'
 import { buildSharedCopyTitle, codePointLength } from '../copy-projection'
 import CreateSharedListDialog from '../CreateSharedListDialog.vue'
+import MemberAvatar from '../MemberAvatar.vue'
 import SharedHelpDialog from '../SharedHelpDialog.vue'
 import SharedListPane from '../SharedListPane.vue'
 import SharedTaskDetailDrawer from '../SharedTaskDetailDrawer.vue'
@@ -1035,7 +1036,7 @@ describe('shared project list UI components', () => {
     expect(dismissCount).toBe(1)
   })
 
-  it('supports shared task category filtering, frozen quick-add retry payload, and explicit [] clear in SharedTaskDetailDrawer', async () => {
+  it('supports shared task tag filtering, frozen quick-add retry payload, and explicit [] clear in SharedTaskDetailDrawer', async () => {
     const listId = 'aaaaaaaa-7777-4777-8777-777777777777'
     const taskId = 'bbbbbbbb-7777-4777-8777-777777777777'
     const m1 = 'cccccccc-7777-4777-8777-777777777777'
@@ -1067,7 +1068,7 @@ describe('shared project list UI components', () => {
           value: {
             title: '现有共享任务',
             status: 'notStarted',
-            categories: ['阻塞'],
+            tags: ['阻塞'],
           },
           createdByUid: 'owner-uid',
           updatedByUid: 'owner-uid',
@@ -1088,8 +1089,8 @@ describe('shared project list UI components', () => {
       const nextVal = req.value
         ? { ...req.value }
         : null
-      if (nextVal && Array.isArray(nextVal.categories) && nextVal.categories.length === 0)
-        delete nextVal.categories
+      if (nextVal && Array.isArray(nextVal.tags) && nextVal.tags.length === 0)
+        delete nextVal.tags
       return {
         task: {
           id: req.taskId,
@@ -1175,7 +1176,7 @@ describe('shared project list UI components', () => {
     ].find(b => b.textContent?.trim() === '阻塞')!
     tagBtn.click()
     await flushUi()
-    expect(sharedStore.selectedCategory).toBe('阻塞')
+    expect(sharedStore.selectedTag).toBe('阻塞')
 
     // Quick-add fails once, user clears filter, then retries -> retry MUST still send frozen ['阻塞'] and same taskId/mutationId!
     const quickInput = el.querySelector<HTMLInputElement>('input[placeholder*="输入项目待办"]')!
@@ -1184,7 +1185,7 @@ describe('shared project list UI components', () => {
     quickInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushUi()
 
-    sharedStore.selectedCategory = null
+    sharedStore.selectedTag = null
     await flushUi()
     quickInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     await flushUi()
@@ -1192,14 +1193,594 @@ describe('shared project list UI components', () => {
     expect(mutateTask).toHaveBeenCalledTimes(2)
     expect(mutateTask.mock.calls[0]![1].taskId).toBe(mutateTask.mock.calls[1]![1].taskId)
     expect(mutateTask.mock.calls[0]![1].mutationId).toBe(mutateTask.mock.calls[1]![1].mutationId)
-    expect(mutateTask.mock.calls[1]![1].value?.categories).toEqual(['阻塞'])
+    expect(mutateTask.mock.calls[1]![1].value?.tags).toEqual(['阻塞'])
 
-    // Remove the only tag in SharedTaskDetailDrawer -> sends explicit categories: []
+    // Remove the only tag in SharedTaskDetailDrawer -> sends explicit tags: []
     const removeBtn = el.querySelector<HTMLButtonElement>('button[aria-label="移除标签 阻塞"]')!
     removeBtn.click()
     await flushUi()
     const lastPayload = mutateTask.mock.calls.at(-1)![1].value!
-    expect(Object.hasOwn(lastPayload, 'categories')).toBe(true)
-    expect(lastPayload.categories).toEqual([])
+    expect(Object.hasOwn(lastPayload, 'tags')).toBe(true)
+    expect(lastPayload.tags).toEqual([])
+  })
+
+  it('gates quick delete on completed shared tasks by allowCollaboratorDelete and confirms before deleting', async () => {
+    const listId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const ownerDoneId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const selfDoneId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    const snapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: '权限测试共享清单',
+        ownerUid: 'owner-uid',
+        role: 'editor',
+        membershipInstanceId: 'm-editor',
+        listRevision: '1',
+        allowCollaboratorDelete: false,
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [
+        {
+          uid: 'owner-uid',
+          displayName: 'Owner',
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-14T00:00:00.000Z',
+        },
+        {
+          uid: 'editor-uid',
+          displayName: 'Editor',
+          role: 'editor',
+          active: true,
+          joinedAt: '2026-12-14T00:01:00.000Z',
+        },
+      ],
+      tasks: [
+        {
+          id: ownerDoneId,
+          version: 1,
+          value: { title: '主人完成的任务', status: 'completed' },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: 'owner-uid',
+          completedAt: '2026-12-14T00:01:00.000Z',
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:01:00.000Z',
+          deletedAt: null,
+        },
+        {
+          id: selfDoneId,
+          version: 2,
+          value: { title: '协作者自己完成的任务', status: 'completed' },
+          createdByUid: 'editor-uid',
+          updatedByUid: 'editor-uid',
+          completedByUid: 'editor-uid',
+          completedAt: '2026-12-14T00:02:00.000Z',
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:02:00.000Z',
+          deletedAt: null,
+        },
+      ],
+    }
+
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>().mockResolvedValue({
+      task: {
+        id: selfDoneId,
+        version: 3,
+        value: null,
+        createdByUid: 'editor-uid',
+        updatedByUid: 'editor-uid',
+        completedByUid: null,
+        completedAt: null,
+        createdAt: '2026-12-14T00:00:00.000Z',
+        updatedAt: '2026-12-14T00:03:00.000Z',
+        deletedAt: '2026-12-14T00:03:00.000Z',
+      },
+      listRevision: '2',
+    })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([
+        {
+          ...snapshot.list,
+          activeTaskCount: 0,
+          completedTaskCount: 2,
+          memberCount: 2,
+          membersPreview: [],
+        },
+      ]),
+      createSharedList: vi.fn(),
+      updateSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({ status: 'ok' as const, snapshot }),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'editor-uid',
+        sessionId: 'sess-editor',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-quick-del',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    todoStore.activeNav = { type: 'shared', listId }
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedListPane)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // Collaborator cannot quick-delete owner's completed task when allowCollaboratorDelete === false
+    const ownerRow = el.querySelector(`[data-shared-task-id="${ownerDoneId}"]`)!
+    expect(ownerRow.querySelector('button[aria-label="删除待办"]')).toBeNull()
+
+    // Collaborator can quick-delete their own completed task, with confirmation dialog
+    const selfRow = el.querySelector(`[data-shared-task-id="${selfDoneId}"]`)!
+    const delBtn = selfRow.querySelector<HTMLButtonElement>('button[aria-label="删除待办"]')
+    expect(delBtn).not.toBeNull()
+    delBtn!.click()
+    await flushUi()
+
+    expect(mutateTask).not.toHaveBeenCalled()
+    expect(document.body.textContent).toContain('删除这条共享待办？')
+
+    const confirmBtn = [
+      ...document.body.querySelectorAll('button'),
+    ].find(b => b.textContent?.trim() === '删除')
+    expect(confirmBtn).toBeDefined()
+    confirmBtn!.click()
+    await flushUi()
+
+    expect(mutateTask).toHaveBeenCalledWith(
+      listId,
+      expect.objectContaining({
+        taskId: selfDoneId,
+        expectedVersion: 2,
+        value: null,
+      }),
+      expect.any(Object),
+    )
+
+    // When allowCollaboratorDelete becomes true, collaborator sees delete button on owner's completed task too
+    const currentSnap = sharedStore.snapshotsByListId.get(listId)!
+    const nextSnaps = new Map(sharedStore.snapshotsByListId)
+    nextSnaps.set(listId, {
+      ...currentSnap,
+      list: { ...currentSnap.list, allowCollaboratorDelete: true },
+    })
+    sharedStore.snapshotsByListId = nextSnaps
+    await flushUi()
+    expect(el.querySelector(`[data-shared-task-id="${ownerDoneId}"] button[aria-label="删除待办"]`)).not.toBeNull()
+  })
+
+  it('aligns tactile task row chrome and lingers completed shared tasks before moving to completed section', async () => {
+    const listId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    const taskId = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+    const snapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: '动画对齐测试清单',
+        ownerUid: 'owner-uid',
+        role: 'owner',
+        membershipInstanceId: 'm-owner',
+        listRevision: '1',
+        allowCollaboratorDelete: false,
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [
+        {
+          uid: 'owner-uid',
+          displayName: 'Owner',
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-14T00:00:00.000Z',
+        },
+      ],
+      tasks: [
+        {
+          id: taskId,
+          version: 1,
+          value: { title: '触发滞留特效', status: 'notStarted' },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+      ],
+    }
+
+    const mutateTask = vi.fn<SharedApiClient['mutateTask']>().mockResolvedValue({
+      task: {
+        ...snapshot.tasks[0]!,
+        version: 2,
+        value: { title: '触发滞留特效', status: 'completed' },
+        completedByUid: 'owner-uid',
+        completedAt: '2026-12-14T00:01:00.000Z',
+      },
+      listRevision: '2',
+    })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([
+        {
+          ...snapshot.list,
+          activeTaskCount: 1,
+          completedTaskCount: 0,
+          memberCount: 1,
+          membersPreview: [],
+        },
+      ]),
+      createSharedList: vi.fn(),
+      updateSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({ status: 'ok' as const, snapshot }),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'owner-uid',
+        sessionId: 'sess-owner',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-linger',
+      isOnline: () => true,
+    })
+    await sharedStore.selectSharedList(listId)
+    todoStore.activeNav = { type: 'shared', listId }
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedListPane)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    const row = el.querySelector<HTMLElement>(`[data-shared-task-id="${taskId}"]`)!
+    expect(row.classList.contains('todo-task-row')).toBe(true)
+    const checkBtn = row.querySelector<HTMLButtonElement>('.todo-check-btn')!
+    expect(checkBtn).not.toBeNull()
+
+    checkBtn.click()
+    await flushUi()
+
+    // Immediately after click: visually checked + lingering in active list with todo-check-pop animation
+    const lingeringRow = el.querySelector<HTMLElement>(`[data-shared-task-id="${taskId}"]`)!
+    expect(lingeringRow.classList.contains('opacity-65')).toBe(true)
+    expect(lingeringRow.querySelector('.todo-check-pop')).not.toBeNull()
+    expect(lingeringRow.querySelector('.todo-check-stroke')).not.toBeNull()
+
+    await new Promise(resolve => setTimeout(resolve, 720))
+    await flushUi()
+
+    // After 650ms linger: settles into completed section without lingering opacity-65
+    const settledRow = el.querySelector<HTMLElement>(`[data-shared-task-id="${taskId}"]`)!
+    expect(settledRow.classList.contains('opacity-65')).toBe(false)
+    expect(el.textContent).toContain('已完成')
+  })
+
+  it('MemberAvatar renders validated image URLs, rejects unsafe schemes, and falls back to initial on load error', async () => {
+    const el = document.body.appendChild(document.createElement('div'))
+    const avatarUrl = ref<string | null>('https://api.yunle.fun/v1/avatars/member.webp')
+    const app = createApp({
+      render: () => h(MemberAvatar, {
+        name: 'Alice',
+        uid: 'u-avatar-1',
+        avatarUrl: avatarUrl.value,
+        size: 'md',
+      }),
+    })
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    const img = el.querySelector('img')
+    expect(img).not.toBeNull()
+    expect(img?.getAttribute('src')).toBe('https://api.yunle.fun/v1/avatars/member.webp')
+    expect(img?.getAttribute('referrerpolicy')).toBe('no-referrer')
+
+    // Error event falls back to initial letter
+    img!.dispatchEvent(new Event('error'))
+    await flushUi()
+    expect(el.querySelector('img')).toBeNull()
+    expect(el.textContent?.trim()).toBe('A')
+
+    // Updating to a new valid URL resets loadFailed and renders image again
+    avatarUrl.value = 'https://api.yunle.fun/v1/avatars/member-v2.webp'
+    await flushUi()
+    expect(el.querySelector('img')?.getAttribute('src')).toBe('https://api.yunle.fun/v1/avatars/member-v2.webp')
+
+    // Unsafe URLs are stripped and fall back to initial
+    avatarUrl.value = 'javascript:alert(1)'
+    await flushUi()
+    expect(el.querySelector('img')).toBeNull()
+    expect(el.textContent?.trim()).toBe('A')
+
+    avatarUrl.value = 'cloud://env.bucket/avatars/a.png'
+    await flushUi()
+    expect(el.querySelector('img')).toBeNull()
+    expect(el.textContent?.trim()).toBe('A')
+  })
+
+  it('SharedListPane supports grouped-by-tag view, empty pinned group quick-add, #tag autocomplete, and collaborator group tag dialog', async () => {
+    const listId = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    const task1Id = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+    const task2Id = '11111111-ffff-4fff-8fff-ffffffffffff'
+
+    const snapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: '产品需求池',
+        ownerUid: 'owner-uid',
+        role: 'editor',
+        membershipInstanceId: 'm-editor',
+        listRevision: '1',
+        allowCollaboratorDelete: false,
+        groupTags: ['iOS', 'Android'],
+        updatedAt: '2026-12-14T00:00:00.000Z',
+      },
+      members: [
+        {
+          uid: 'owner-uid',
+          displayName: 'Alice',
+          avatarUrl: null,
+          role: 'owner',
+          active: true,
+          joinedAt: '2026-12-14T00:00:00.000Z',
+        },
+        {
+          uid: 'editor-uid',
+          displayName: 'Bob',
+          avatarUrl: null,
+          role: 'editor',
+          active: true,
+          joinedAt: '2026-12-14T00:00:00.000Z',
+        },
+      ],
+      tasks: [
+        {
+          id: task1Id,
+          version: 1,
+          value: {
+            title: '适配灵动岛',
+            status: 'notStarted',
+            tags: ['iOS'],
+          },
+          createdByUid: 'owner-uid',
+          updatedByUid: 'owner-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+        {
+          id: task2Id,
+          version: 1,
+          value: { title: '临时备忘', status: 'notStarted' },
+          createdByUid: 'editor-uid',
+          updatedByUid: 'editor-uid',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T00:00:00.000Z',
+          updatedAt: '2026-12-14T00:00:00.000Z',
+          deletedAt: null,
+        },
+      ],
+    }
+
+    const mutateTask = vi.fn(async (_id: string, body: any) => ({
+      task: {
+        id: body.taskId,
+        listId,
+        version: 1,
+        value: body.value,
+        createdBy: 'editor-uid',
+        updatedBy: 'editor-uid',
+        createdAt: '2026-12-14T00:01:00.000Z',
+        updatedAt: '2026-12-14T00:01:00.000Z',
+        deletedAt: null,
+      },
+      listRevision: '2',
+    }))
+    const updateSharedList = vi.fn(async (_id: string, patch: any) => ({
+      id: listId,
+      title: '产品需求池',
+      ownerUid: 'owner-uid',
+      role: 'editor' as const,
+      membershipInstanceId: 'm-editor',
+      listRevision: '3',
+      allowCollaboratorDelete: false,
+      groupTags: patch.groupTags ?? ['Android', 'iOS'],
+      activeTaskCount: 2,
+      completedTaskCount: 0,
+      memberCount: 2,
+      membersPreview: [],
+      updatedAt: '2026-12-14T00:02:00.000Z',
+    }))
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([
+        {
+          id: listId,
+          title: '产品需求池',
+          ownerUid: 'owner-uid',
+          role: 'editor',
+          membershipInstanceId: 'm-editor',
+          listRevision: '1',
+          groupTags: ['iOS', 'Android'],
+          activeTaskCount: 2,
+          completedTaskCount: 0,
+          memberCount: 2,
+          membersPreview: [],
+          updatedAt: '2026-12-14T00:00:00.000Z',
+        },
+      ]),
+      createSharedList: vi.fn(),
+      updateSharedList,
+      renameSharedList: vi.fn(),
+      renameSharedListTag: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({ status: 'ok', snapshot }),
+      mutateTask,
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'editor-uid',
+        sessionId: 'sess-editor',
+        profile: { displayName: 'Bob', updatedAt: 0 },
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-test',
+      isOnline: () => true,
+    })
+
+    await sharedStore.refreshInventory()
+    await sharedStore.refreshSnapshot(listId, { force: true })
+    todoStore.activeNav = { type: 'shared', listId }
+
+    const el = document.body.appendChild(document.createElement('div'))
+    const app = createApp(SharedListPane)
+    app.use(pinia)
+    app.mount(el)
+    mountedApps.push({
+      unmount: () => app.unmount(),
+      el,
+    })
+    await flushUi()
+
+    // Uncategorized chip shows count 1 and filters cleanly
+    const uncatBtn = el.querySelector<HTMLButtonElement>('[data-testid="shared-uncategorized-filter-chip"]')!
+    expect(uncatBtn.textContent).toContain('未分类')
+    expect(uncatBtn.textContent).toContain('1')
+    uncatBtn.click()
+    await flushUi()
+    expect(sharedStore.tagFilter).toEqual({ kind: 'uncategorized' })
+    expect(el.querySelectorAll('[data-shared-task-id]').length).toBe(1)
+    uncatBtn.click()
+    await flushUi()
+
+    // Switch to grouped-by-tag view: shows empty pinned Android bucket and allows quick-add inside Android group
+    const viewToggleBtn = el.querySelector<HTMLButtonElement>('[data-testid="toggle-shared-view-mode-button"]')!
+    viewToggleBtn.click()
+    await flushUi()
+    expect(el.textContent).toContain('Android')
+    expect(el.textContent).toContain('未分类')
+
+    // Click `+ 在此分组新建` on Android section
+    const sections = [
+      ...el.querySelectorAll('section'),
+    ]
+    const androidSection = sections.find(s => s.textContent?.includes('Android'))!
+    const inGroupAddBtn = androidSection.querySelector<HTMLButtonElement>('button')!
+    inGroupAddBtn.click()
+    await flushUi()
+    const inGroupInput = androidSection.querySelector<HTMLInputElement>('input')!
+    inGroupInput.value = '支持深色模式 #P0'
+    inGroupInput.dispatchEvent(new Event('input'))
+    inGroupInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(1)
+    expect(mutateTask.mock.calls[0]![1].value).toEqual({
+      title: '支持深色模式',
+      status: 'notStarted',
+      tags: ['Android', 'P0'],
+    })
+
+    // Main quick-add supports #tag autocomplete and inline tag parsing
+    const quickInput = el.querySelector<HTMLInputElement>('input[placeholder*="输入项目待办"]')!
+    quickInput.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+    quickInput.value = '排查登录 #an'
+    quickInput.dispatchEvent(new Event('input'))
+    await flushUi()
+    const option = document.body.querySelector<HTMLButtonElement>('[role="option"]')!
+    expect(option.textContent).toContain('#Android')
+    option.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(quickInput.value).toBe('排查登录 #Android ')
+    quickInput.closest('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flushUi()
+    expect(mutateTask).toHaveBeenCalledTimes(2)
+    expect(mutateTask.mock.calls[1]![1].value.title).toBe('排查登录')
+    expect(mutateTask.mock.calls[1]![1].value.tags).toEqual(['Android'])
+
+    // Collaborator (editor) can open 管理分组标签 dialog and save reordered groupTags
+    el.querySelector<HTMLButtonElement>('[data-testid="manage-group-tags-button"]')!.click()
+    await flushUi()
+    const moveDownBtns = [
+      ...document.body.querySelectorAll<HTMLButtonElement>('button[aria-label="下移"]'),
+    ]
+    moveDownBtns[0]!.click()
+    await flushUi()
+    document.body.querySelector<HTMLButtonElement>('[data-testid="save-group-tags-button"]')!.click()
+    await flushUi()
+    expect(updateSharedList).toHaveBeenCalledWith(
+      listId,
+      {
+        groupTags: ['Android', 'iOS'],
+      },
+      { expectedUid: 'editor-uid', expectedSessionId: 'sess-editor' },
+    )
   })
 })

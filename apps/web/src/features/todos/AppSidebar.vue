@@ -91,8 +91,13 @@ const ungroupDialogOpen = computed({
 })
 
 const draggingListId = ref<string | null>(null)
+const draggingGroupId = ref<string | null>(null)
 const dropTargetGroupId = ref<string | null>(null)
 const dropTargetUngrouped = ref(false)
+const dropGroupIndicator = ref<{ groupId: string, position: 'before' | 'after' } | null>(null)
+
+const LIST_DRAG_MIME = 'application/x-yunle-list-id'
+const GROUP_DRAG_MIME = 'application/x-yunle-group-id'
 
 const draggingListHasGroup = computed(() => {
   if (!draggingListId.value)
@@ -178,47 +183,135 @@ async function confirmUngroup() {
   pendingUngroup.value = null
 }
 
-const groupOverflowItems: SidebarOverflowMenuItem[] = [
-  { id: 'createList', label: '在此分组新建清单', icon: 'i-lucide-plus' },
-  { id: 'rename', label: '重命名分组', icon: 'i-lucide-pencil' },
-  {
-    id: 'ungroup',
-    label: '解散分组',
-    icon: 'i-lucide-folder-x',
-    danger: true,
-  },
-]
+function getGroupOverflowItems(index: number, total: number): SidebarOverflowMenuItem[] {
+  const items: SidebarOverflowMenuItem[] = [
+    { id: 'createList', label: '在此分组新建清单', icon: 'i-lucide-plus' },
+  ]
+  if (index > 0)
+    items.push({ id: 'moveUp', label: '上移分组', icon: 'i-lucide-arrow-up' })
+  if (index < total - 1)
+    items.push({ id: 'moveDown', label: '下移分组', icon: 'i-lucide-arrow-down' })
+  items.push(
+    { id: 'rename', label: '重命名分组', icon: 'i-lucide-pencil' },
+    {
+      id: 'ungroup',
+      label: '解散分组',
+      icon: 'i-lucide-folder-x',
+      danger: true,
+    },
+  )
+  return items
+}
 
 function handleGroupOverflowSelect(group: TodoListGroupView, actionId: string) {
   if (actionId === 'createList')
     openCreateList(group.id)
+  else if (actionId === 'moveUp')
+    store.moveGroup(group.id, 'up')
+  else if (actionId === 'moveDown')
+    store.moveGroup(group.id, 'down')
   else if (actionId === 'rename')
     openRenameGroup(group)
   else if (actionId === 'ungroup')
     pendingUngroup.value = group
 }
 
+function resetDragState() {
+  draggingListId.value = null
+  draggingGroupId.value = null
+  dropTargetGroupId.value = null
+  dropTargetUngrouped.value = false
+  dropGroupIndicator.value = null
+}
+
 function onListDragStart(event: DragEvent, listId: string) {
+  draggingGroupId.value = null
+  dropGroupIndicator.value = null
   draggingListId.value = listId
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData('text/plain', listId)
+    event.dataTransfer.setData(LIST_DRAG_MIME, listId)
+    event.dataTransfer.setData('text/plain', `list:${listId}`)
   }
 }
 
 function onListDragEnd() {
+  resetDragState()
+}
+
+function onGroupDragStart(event: DragEvent, groupId: string) {
   draggingListId.value = null
   dropTargetGroupId.value = null
   dropTargetUngrouped.value = false
+  draggingGroupId.value = groupId
+  if (event.dataTransfer) {
+    event.dataTransfer.effectAllowed = 'move'
+    event.dataTransfer.setData(GROUP_DRAG_MIME, groupId)
+    event.dataTransfer.setData('text/plain', `group:${groupId}`)
+  }
+}
+
+function onGroupDragEnd() {
+  resetDragState()
 }
 
 function readDraggedListId(event: DragEvent): string | null {
-  return draggingListId.value || event.dataTransfer?.getData('text/plain') || null
+  if (draggingListId.value)
+    return draggingListId.value
+  const mimeId = event.dataTransfer?.getData(LIST_DRAG_MIME)
+  if (mimeId)
+    return mimeId
+  const plain = event.dataTransfer?.getData('text/plain') || ''
+  if (plain.startsWith('list:'))
+    return plain.slice('list:'.length)
+  return plain && !plain.startsWith('group:')
+    ? plain
+    : null
 }
 
-function onGroupDragOver(groupId: string) {
-  if (!draggingListId.value)
+function readDraggedGroupId(event: DragEvent): string | null {
+  if (draggingGroupId.value)
+    return draggingGroupId.value
+  const mimeId = event.dataTransfer?.getData(GROUP_DRAG_MIME)
+  if (mimeId)
+    return mimeId
+  const plain = event.dataTransfer?.getData('text/plain') || ''
+  if (plain.startsWith('group:'))
+    return plain.slice('group:'.length)
+  return null
+}
+
+function computeGroupDropPosition(event: DragEvent): 'before' | 'after' {
+  const el = event.currentTarget as HTMLElement | null
+  if (!el)
+    return 'before'
+  const rect = el.getBoundingClientRect()
+  if (rect.height <= 0)
+    return 'before'
+  return event.clientY < rect.top + rect.height / 2
+    ? 'before'
+    : 'after'
+}
+
+function onGroupDragOver(event: DragEvent, groupId: string) {
+  const activeGroupId = readDraggedGroupId(event)
+  if (activeGroupId) {
+    dropTargetGroupId.value = null
+    dropTargetUngrouped.value = false
+    if (activeGroupId === groupId) {
+      dropGroupIndicator.value = null
+      return
+    }
+    dropGroupIndicator.value = {
+      groupId,
+      position: computeGroupDropPosition(event),
+    }
     return
+  }
+
+  if (!readDraggedListId(event))
+    return
+  dropGroupIndicator.value = null
   dropTargetGroupId.value = groupId
   dropTargetUngrouped.value = false
 }
@@ -226,18 +319,41 @@ function onGroupDragOver(groupId: string) {
 function onGroupDragLeave(groupId: string) {
   if (dropTargetGroupId.value === groupId)
     dropTargetGroupId.value = null
+  if (dropGroupIndicator.value?.groupId === groupId)
+    dropGroupIndicator.value = null
 }
 
 async function onGroupDrop(event: DragEvent, groupId: string) {
+  const draggedGroupId = readDraggedGroupId(event)
+  if (draggedGroupId) {
+    const position = dropGroupIndicator.value?.groupId === groupId
+      ? dropGroupIndicator.value.position
+      : computeGroupDropPosition(event)
+    resetDragState()
+    if (draggedGroupId === groupId)
+      return
+    const currentIds = store.listGroups.map(group => group.id)
+    const remaining = currentIds.filter(id => id !== draggedGroupId)
+    const targetIndex = remaining.indexOf(groupId)
+    if (targetIndex === -1)
+      return
+    const insertAt = position === 'after'
+      ? targetIndex + 1
+      : targetIndex
+    remaining.splice(insertAt, 0, draggedGroupId)
+    store.reorderGroups(remaining)
+    return
+  }
+
   const listId = readDraggedListId(event)
-  onListDragEnd()
+  resetDragState()
   if (listId)
     await store.assignListToGroup(listId, groupId)
 }
 
 async function onUngroupedDrop(event: DragEvent) {
   const listId = readDraggedListId(event)
-  onListDragEnd()
+  resetDragState()
   if (listId)
     await store.assignListToGroup(listId, null)
 }
@@ -345,15 +461,28 @@ async function onUngroupedDrop(event: DragEvent) {
         <div v-else class="space-y-1">
           <ul v-if="store.listGroups.length" class="space-y-0.5">
             <li
-              v-for="group in store.listGroups"
+              v-for="(group, groupIndex) in store.listGroups"
               :key="group.id"
               class="rounded-ylf-sm transition-colors"
-              :class="dropTargetGroupId === group.id ? 'bg-brand-soft/60 ring-1 ring-brand/40' : ''"
-              @dragover.prevent="onGroupDragOver(group.id)"
+              :class="[
+                dropTargetGroupId === group.id ? 'bg-brand-soft/60 ring-1 ring-brand/40' : '',
+                dropGroupIndicator?.groupId === group.id && dropGroupIndicator.position === 'before'
+                  ? 'shadow-[inset_0_2px_0_0_var(--color-brand)]'
+                  : '',
+                dropGroupIndicator?.groupId === group.id && dropGroupIndicator.position === 'after'
+                  ? 'shadow-[inset_0_-2px_0_0_var(--color-brand)]'
+                  : '',
+              ]"
+              @dragover.prevent="onGroupDragOver($event, group.id)"
               @dragleave="onGroupDragLeave(group.id)"
               @drop.prevent="onGroupDrop($event, group.id)"
             >
-              <div class="group flex items-center relative">
+              <div
+                draggable="true"
+                class="group flex items-center relative"
+                @dragstart="onGroupDragStart($event, group.id)"
+                @dragend="onGroupDragEnd"
+              >
                 <button
                   type="button"
                   :aria-expanded="group.isExpanded"
@@ -409,7 +538,7 @@ async function onUngroupedDrop(event: DragEvent) {
                   <SidebarOverflowMenu
                     menu-label="分组更多操作"
                     min-width-class="min-w-140px"
-                    :items="groupOverflowItems"
+                    :items="getGroupOverflowItems(groupIndex, store.listGroups.length)"
                     @select="action => handleGroupOverflowSelect(group, action)"
                   />
                 </div>

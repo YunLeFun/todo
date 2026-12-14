@@ -226,4 +226,271 @@ public sealed class SharedListsTests : IAsyncLifetime
         // Subject mismatch header throws SessionSwitchedException.
         await Assert.ThrowsAsync<SessionSwitchedException>(() => client.ListSharedListsAsync("uid-shared-1"));
     }
+
+    [Fact]
+    public async Task EvaluatesAllowCollaboratorDeleteDefaultsCanDeleteMatrixAndUpdatePatch()
+    {
+        const string legacySummaryJson = """
+            {"id":"l1","title":"旧清单","role":"editor","listRevision":"1","memberCount":2,"createdAt":"2026-12-14T00:00:00Z","updatedAt":"2026-12-14T00:00:00Z"}
+            """;
+        var legacySummary = JsonSerializer.Deserialize<SharedListSummary>(legacySummaryJson, TodoJson.CamelCaseOptions)!;
+        Assert.False(legacySummary.AllowCollaboratorDelete);
+
+        const string enabledHeaderJson = """
+            {"id":"l2","title":"新清单","ownerUid":"u-owner","role":"editor","listRevision":"2","membershipInstanceId":"m-1","allowCollaboratorDelete":true}
+            """;
+        var enabledHeader = JsonSerializer.Deserialize<SharedListHeader>(enabledHeaderJson, TodoJson.CamelCaseOptions)!;
+        Assert.True(enabledHeader.AllowCollaboratorDelete);
+
+        var ownerDoneTask = new SharedTaskRecord
+        {
+            Id = "t-owner",
+            Version = 1,
+            Value = new SharedTaskValue { Title = "Owner Done", Status = TodoStatus.Completed },
+            CreatedByUid = "u-owner",
+            UpdatedByUid = "u-owner",
+        };
+        var restrictedHeader = enabledHeader with { AllowCollaboratorDelete = false };
+        Assert.False(restrictedHeader.CanDeleteTask(ownerDoneTask, "u-editor"));
+        Assert.True(restrictedHeader.CanDeleteTask(ownerDoneTask, "u-owner"));
+        Assert.True(enabledHeader.CanDeleteTask(ownerDoneTask, "u-editor"));
+
+        string? capturedPatchBody = null;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/oauth2/token", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"at-1","refresh_token":"rt-1","expires_in":300}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (path.EndsWith("/oauth2/userinfo", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"sub":"uid-shared-1","name":"Tester"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (path.EndsWith("/v1/todos/sync", StringComparison.Ordinal))
+            {
+                var probeRes = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"records":[],"cursor":"0","hasMore":false}""", Encoding.UTF8, "application/json"),
+                };
+                probeRes.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-1");
+                return probeRes;
+            }
+            if (path == "/v1/shared-lists/list-1" && req.Method == HttpMethod.Patch)
+            {
+                capturedPatchBody = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                var res = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"list":{"id":"list-1","title":"协作清单","role":"owner","listRevision":"2","allowCollaboratorDelete":true,"memberCount":2,"createdAt":"2026-12-14T00:00:00Z","updatedAt":"2026-12-14T01:00:00Z"}}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+                res.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-1");
+                return res;
+            }
+            throw new InvalidOperationException($"Unexpected URI: {req.RequestUri}");
+        });
+
+        using var coordinator = await CreateSignedInCoordinatorAsync(handler);
+        var client = new HttpSharedListApiClient(TodoDeploymentConfig.Official, coordinator.AuthClient, new HttpClient(handler));
+        var updated = await client.UpdateSharedListAsync("list-1", title: null, allowCollaboratorDelete: true, "uid-shared-1");
+        Assert.True(updated.AllowCollaboratorDelete);
+        Assert.NotNull(capturedPatchBody);
+        Assert.Contains("\"allowCollaboratorDelete\":true", capturedPatchBody);
+        Assert.DoesNotContain("\"title\"", capturedPatchBody);
+    }
+
+    [Fact]
+    public async Task SyncsAndDeserializesMemberAvatarsAcrossSharedEndpoints()
+    {
+        var capturedBodies = new List<string>();
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/oauth2/token", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"at-1","refresh_token":"rt-1","expires_in":300}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (path.EndsWith("/oauth2/userinfo", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"sub":"uid-shared-1","name":"Tester"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (path.EndsWith("/v1/todos/sync", StringComparison.Ordinal))
+            {
+                var probeRes = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"records":[],"cursor":"0","hasMore":false}""", Encoding.UTF8, "application/json"),
+                };
+                probeRes.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-1");
+                return probeRes;
+            }
+            if (path == "/v1/shared-lists/me/profile" && req.Method == HttpMethod.Put)
+            {
+                var bodyText = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                capturedBodies.Add(bodyText);
+                var respBody = bodyText.Contains("avatarUrl", StringComparison.Ordinal) && !bodyText.Contains("\"avatarUrl\":null", StringComparison.Ordinal)
+                    ? """{"displayName":"Alice","avatarUrl":"https://api.yunle.fun/v1/avatars/alice.webp"}"""
+                    : """{"displayName":"Alice","avatarUrl":null}""";
+                var res = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(respBody, Encoding.UTF8, "application/json"),
+                };
+                res.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-1");
+                return res;
+            }
+            if (path == "/v1/shared-lists" && req.Method == HttpMethod.Get)
+            {
+                var res = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"lists":[{"id":"l1","title":"头像清单","role":"owner","listRevision":"1","memberCount":1,"membersPreview":[{"uid":"uid-shared-1","displayName":"Alice","avatarUrl":"https://api.yunle.fun/v1/avatars/alice.webp","role":"owner"}],"createdAt":"2026-12-14T00:00:00Z","updatedAt":"2026-12-14T00:00:00Z"}]}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+                res.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-1");
+                return res;
+            }
+            if (path == "/v1/shared-invites/preview" && req.Method == HttpMethod.Post)
+            {
+                var res = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"listId":"l1","listTitle":"头像清单","ownerDisplayName":"Alice","ownerAvatarUrl":"https://api.yunle.fun/v1/avatars/alice.webp","memberCount":1,"maxMembers":20,"alreadyMember":false,"expiresAt":"2026-12-21T00:00:00Z"}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+                res.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-1");
+                return res;
+            }
+            throw new InvalidOperationException($"Unexpected URI: {req.RequestUri}");
+        });
+
+        using var coordinator = await CreateSignedInCoordinatorAsync(handler);
+        var client = new HttpSharedListApiClient(TodoDeploymentConfig.Official, coordinator.AuthClient, new HttpClient(handler));
+
+        var preserved = await client.UpsertProfileAsync("Alice", "uid-shared-1");
+        Assert.Equal("Alice", preserved.DisplayName);
+        Assert.DoesNotContain("avatarUrl", capturedBodies[0]);
+
+        var updated = await client.UpsertProfileAsync("Alice", "uid-shared-1", "https://api.yunle.fun/v1/avatars/alice.webp", updateAvatar: true);
+        Assert.Equal("https://api.yunle.fun/v1/avatars/alice.webp", updated.AvatarUrl);
+        Assert.Contains("\"avatarUrl\":\"https://api.yunle.fun/v1/avatars/alice.webp\"", capturedBodies[1]);
+
+        var cleared = await client.UpsertProfileAsync("Alice", "uid-shared-1", avatarUrl: null, updateAvatar: true);
+        Assert.Null(cleared.AvatarUrl);
+        Assert.Contains("\"avatarUrl\":null", capturedBodies[2]);
+
+        var lists = await client.ListSharedListsAsync("uid-shared-1");
+        Assert.Single(lists);
+        Assert.Single(lists[0].MembersPreview);
+        Assert.Equal("https://api.yunle.fun/v1/avatars/alice.webp", lists[0].MembersPreview[0].AvatarUrl);
+
+        var preview = await client.PreviewInviteAsync("AbCdEfGhIjKlMnOpQrStUv", "uid-shared-1");
+        Assert.Equal("https://api.yunle.fun/v1/avatars/alice.webp", preview.OwnerAvatarUrl);
+    }
+
+    [Fact]
+    public async Task UpdatesSharedListGroupTagsAndRenamesTagsAtomically()
+    {
+        var summaryWithGroupTags = JsonSerializer.Deserialize<SharedListSummary>(
+            """{"id":"l1","title":"团队项目","role":"member","listRevision":"1","groupTags":["前端","#后端","前端"],"memberCount":2,"createdAt":"2026-12-14T00:00:00Z","updatedAt":"2026-12-14T00:00:00Z"}""",
+            TodoJson.CamelCaseOptions);
+        Assert.NotNull(summaryWithGroupTags);
+        Assert.Equal(["前端", "后端"], summaryWithGroupTags!.GroupTags);
+
+        string? capturedPatchBody = null;
+        string? capturedRenameBody = null;
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/oauth2/token", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"access_token":"at-1","refresh_token":"rt-1","expires_in":300}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (path.EndsWith("/oauth2/userinfo", StringComparison.Ordinal))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"sub":"uid-shared-editor","name":"Editor"}""", Encoding.UTF8, "application/json"),
+                };
+            }
+            if (path.EndsWith("/v1/todos/sync", StringComparison.Ordinal))
+            {
+                var probeRes = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"records":[],"cursor":"0","hasMore":false}""", Encoding.UTF8, "application/json"),
+                };
+                probeRes.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-editor");
+                return probeRes;
+            }
+            if (path == "/v1/shared-lists/list-1" && req.Method == HttpMethod.Patch)
+            {
+                capturedPatchBody = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                var res = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"list":{"id":"list-1","title":"团队项目","role":"member","listRevision":"4","groupTags":["需求","前端"],"memberCount":2,"createdAt":"2026-12-14T00:00:00Z","updatedAt":"2026-12-14T02:00:00Z"}}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+                res.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-editor");
+                return res;
+            }
+            if (path == "/v1/shared-lists/list-1/tags/rename" && req.Method == HttpMethod.Post)
+            {
+                capturedRenameBody = req.Content!.ReadAsStringAsync().GetAwaiter().GetResult();
+                var res = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        """{"list":{"id":"list-1","title":"团队项目","role":"member","listRevision":"5","groupTags":["产品需求","前端"],"memberCount":2,"createdAt":"2026-12-14T00:00:00Z","updatedAt":"2026-12-14T03:00:00Z"},"fromTag":"需求","toTag":"产品需求","updatedTaskCount":3}""",
+                        Encoding.UTF8,
+                        "application/json"),
+                };
+                res.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "uid-shared-editor");
+                return res;
+            }
+            throw new InvalidOperationException($"Unexpected URI: {req.RequestUri}");
+        });
+
+        using var coordinator = await CreateSignedInCoordinatorAsync(handler);
+        var client = new HttpSharedListApiClient(TodoDeploymentConfig.Official, coordinator.AuthClient, new HttpClient(handler));
+
+        var patched = await client.UpdateSharedListGroupTagsAsync("list-1", ["需求", "#前端", "需求"], "uid-shared-editor");
+        Assert.Equal(["需求", "前端"], patched.GroupTags);
+        Assert.NotNull(capturedPatchBody);
+        using (var patchDoc = JsonDocument.Parse(capturedPatchBody!))
+        {
+            var tagsArray = patchDoc.RootElement.GetProperty("groupTags").EnumerateArray().Select(e => e.GetString() ?? "").ToArray();
+            Assert.Equal(["需求", "前端"], tagsArray);
+        }
+
+        var renamed = await client.RenameSharedListTagAsync("list-1", "需求", "产品需求", "uid-shared-editor");
+        Assert.Equal("需求", renamed.FromTag);
+        Assert.Equal("产品需求", renamed.ToTag);
+        Assert.Equal(3, renamed.UpdatedTaskCount);
+        Assert.Equal(["产品需求", "前端"], renamed.List.GroupTags);
+        Assert.NotNull(capturedRenameBody);
+        using (var renameDoc = JsonDocument.Parse(capturedRenameBody!))
+        {
+            Assert.Equal("需求", renameDoc.RootElement.GetProperty("fromTag").GetString());
+            Assert.Equal("产品需求", renameDoc.RootElement.GetProperty("toTag").GetString());
+        }
+    }
 }

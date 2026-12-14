@@ -3,17 +3,19 @@ import type {
   SharedInviteMeta,
   SharedInvitePreview,
   SharedListSnapshot,
+  SharedListSnapshotHeader,
   SharedListSummary,
   SharedMemberView,
   SharedMutationConflictState,
   SharedTaskRecord,
   SharedTaskValue,
 } from './types'
+import type { TagFilter, TaskViewMode } from '@/features/sync'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef, watch } from 'vue'
 import { getDeploymentId, getTodoConfig } from '@/config/env'
 import { sharedTokenManager } from '@/features/auth'
-import { extractCategoryCounts, matchesCategorySearch, readTaskCategories, tagLookupKey } from '@/features/sync'
+import { extractTagCounts, matchesTagSearch, normalizeGroupTags, readTaskValueTags, tagLookupKey } from '@/features/sync'
 import { useTodoStore } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
 import { createSharedApiClient, SharedApiError } from './api-client'
@@ -40,6 +42,18 @@ function parseRevisionBigInt(rev: string | null | undefined): bigint {
   catch {
     return 0n
   }
+}
+
+export function canDeleteSharedTask(
+  list: Pick<SharedListSummary | SharedListSnapshotHeader, 'role' | 'allowCollaboratorDelete'> | null | undefined,
+  task: Pick<SharedTaskRecord, 'createdByUid'> | null | undefined,
+  currentUid: string | null | undefined,
+): boolean {
+  if (!list || !task)
+    return false
+  if (list.role === 'owner' || Boolean(list.allowCollaboratorDelete))
+    return true
+  return Boolean(currentUid && task.createdByUid === currentUid)
 }
 
 export const useSharedListsStore = defineStore('shared-lists', () => {
@@ -97,7 +111,52 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   const loadingListId = ref<string | null>(null)
   const conflictState = shallowRef<SharedMutationConflictState | null>(null)
   const searchQuery = ref('')
-  const selectedCategory = ref<string | null>(null)
+  const tagFilter = ref<TagFilter>({ kind: 'all' })
+  const selectedTag = computed<string | null>({
+    get: () => (tagFilter.value.kind === 'tag'
+      ? tagFilter.value.tag
+      : null),
+    set: (val) => {
+      const clean = val?.trim() ?? ''
+      tagFilter.value = clean
+        ? { kind: 'tag', tag: clean }
+        : { kind: 'all' }
+    },
+  })
+  const SHARED_VIEW_MODE_STORAGE_KEY = 'yunle:todo:shared-view-mode'
+
+  function loadViewModeMap(): Record<string, TaskViewMode> {
+    if (typeof window === 'undefined')
+      return {}
+    try {
+      const raw = window.localStorage.getItem(SHARED_VIEW_MODE_STORAGE_KEY)
+      if (!raw)
+        return {}
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const out: Record<string, TaskViewMode> = {}
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v === 'flat' || v === 'byTag')
+          out[k] = v
+      }
+      return out
+    }
+    catch {
+      return {}
+    }
+  }
+
+  const viewModeByListId = ref<Record<string, TaskViewMode>>(loadViewModeMap())
+
+  function persistViewModeMap(next: Record<string, TaskViewMode>) {
+    if (typeof window === 'undefined')
+      return
+    try {
+      window.localStorage.setItem(SHARED_VIEW_MODE_STORAGE_KEY, JSON.stringify(next))
+    }
+    catch {
+      // Ignore storage quota / private mode failures
+    }
+  }
   let syncedProfileKey: string | null = null
   let inventoryMutationEpoch = 0
   let inventoryRequestSeq = 0
@@ -140,7 +199,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     snapshotRevisionByListId.value = new Map()
     invitesByListId.value = new Map()
     selectedTaskId.value = null
-    selectedCategory.value = null
+    tagFilter.value = { kind: 'all' }
     if (options.clearPendingSelect)
       pendingSelectListId.value = null
     loadingInventory.value = false
@@ -179,7 +238,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   watch(
     [activeSharedListId, boundScopeKey],
     () => {
-      selectedCategory.value = null
+      tagFilter.value = { kind: 'all' }
     },
   )
 
@@ -205,27 +264,74 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     const titleHit = task.value.title.toLowerCase().includes(q)
     const noteHit = (task.value.body?.content ?? '').toLowerCase().includes(q)
     const stepHit = Boolean(task.value.checklistItems?.some(s => s.displayName.toLowerCase().includes(q)))
-    const categoryHit = matchesCategorySearch(task.value.categories, q)
-    return titleHit || noteHit || stepHit || categoryHit
+    const tagHit = matchesTagSearch(readTaskValueTags(task.value as { tags?: unknown, categories?: unknown }), q)
+    return titleHit || noteHit || stepHit || tagHit
   }
 
-  function matchesSelectedSharedCategory(task: SharedTaskRecord): boolean {
-    const categoryKey = selectedCategory.value
-      ? tagLookupKey(selectedCategory.value)
-      : ''
-    if (!categoryKey)
+  function matchesSelectedSharedTag(task: SharedTaskRecord): boolean {
+    const filter = tagFilter.value
+    const taskTags = readTaskValueTags(task.value as { tags?: unknown, categories?: unknown })
+    if (filter.kind === 'all')
       return true
-    return readTaskCategories(task.value?.categories).some(tag => tagLookupKey(tag) === categoryKey)
+    if (filter.kind === 'uncategorized')
+      return taskTags.length === 0
+    const tagKey = tagLookupKey(filter.tag)
+    if (!tagKey)
+      return true
+    return taskTags.some(tag => tagLookupKey(tag) === tagKey)
   }
 
-  const currentListCategories = computed(() => {
+  const currentListTags = computed(() => {
     const snap = activeSnapshot.value
     if (!snap)
       return []
     const q = searchQuery.value.trim().toLowerCase()
     const matchingTasks = snap.tasks.filter(task => !task.deletedAt && task.value && matchesSharedTaskSearch(task, q))
-    return extractCategoryCounts(matchingTasks.map(task => task.value!))
+    return extractTagCounts(matchingTasks.map(task => task.value!))
   })
+
+  const uncategorizedCount = computed(() => {
+    const snap = activeSnapshot.value
+    if (!snap)
+      return 0
+    const q = searchQuery.value.trim().toLowerCase()
+    return snap.tasks.filter((task) => {
+      if (task.deletedAt || !task.value || task.value.status === 'completed')
+        return false
+      if (!matchesSharedTaskSearch(task, q))
+        return false
+      return readTaskValueTags(task.value as { tags?: unknown, categories?: unknown }).length === 0
+    }).length
+  })
+
+  const currentGroupTags = computed(() => {
+    const raw = activeSnapshot.value?.list.groupTags ?? activeListSummary.value?.groupTags ?? []
+    return normalizeGroupTags(raw)
+  })
+
+  const currentViewMode = computed<TaskViewMode>(() => {
+    const id = activeSharedListId.value
+    if (!id)
+      return 'flat'
+    return viewModeByListId.value[id] ?? 'flat'
+  })
+
+  function getListViewMode(listId: string): TaskViewMode {
+    return viewModeByListId.value[listId] ?? 'flat'
+  }
+
+  function setListViewMode(listId: string, mode: TaskViewMode) {
+    const next = { ...viewModeByListId.value, [listId]: mode }
+    viewModeByListId.value = next
+    persistViewModeMap(next)
+  }
+
+  function setCurrentViewMode(mode: TaskViewMode) {
+    const id = activeSharedListId.value
+    if (!id)
+      return
+    setListViewMode(id, mode)
+  }
 
   const activeTasks = computed(() => {
     const snap = activeSnapshot.value
@@ -235,7 +341,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return snap.tasks.filter((task) => {
       if (task.deletedAt || !task.value || task.value.status === 'completed')
         return false
-      return matchesSharedTaskSearch(task, q) && matchesSelectedSharedCategory(task)
+      return matchesSharedTaskSearch(task, q) && matchesSelectedSharedTag(task)
     })
   })
 
@@ -247,7 +353,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return snap.tasks.filter((task) => {
       if (task.deletedAt || !task.value || task.value.status !== 'completed')
         return false
-      return matchesSharedTaskSearch(task, q) && matchesSelectedSharedCategory(task)
+      return matchesSharedTaskSearch(task, q) && matchesSelectedSharedTag(task)
     })
   })
 
@@ -296,18 +402,27 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
   }
 
-  async function syncProfileIfNeeded(displayNameRaw?: string | null): Promise<void> {
+  async function syncProfileIfNeeded(displayNameRaw?: string | null, avatarUrlRaw?: string | null): Promise<void> {
     const scope = ensureScopeMatches()
     const cleanName = displayNameRaw?.trim()
     if (!scope || !cleanName || !checkOnline())
       return
-    const key = `${scope.key}:${cleanName}`
+    const normalizedAvatar = avatarUrlRaw === undefined
+      ? undefined
+      : (avatarUrlRaw?.trim() || null)
+    const avatarKey = normalizedAvatar === undefined
+      ? '__omit__'
+      : (normalizedAvatar ?? '__null__')
+    const key = `${scope.key}:${cleanName}:${avatarKey}`
     if (syncedProfileKey === key)
       return
     try {
       await getClient().upsertProfile(cleanName, {
         expectedUid: scope.uid,
         expectedSessionId: scope.sessionId,
+        ...(normalizedAvatar !== undefined
+          ? { avatarUrl: normalizedAvatar }
+          : {}),
       })
       if (currentScope()?.key === scope.key)
         syncedProfileKey = key
@@ -488,13 +603,19 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           role: result.snapshot.list.role,
           membershipInstanceId: result.snapshot.list.membershipInstanceId,
           listRevision: result.snapshot.list.listRevision,
+          allowCollaboratorDelete: Boolean(result.snapshot.list.allowCollaboratorDelete),
           activeTaskCount: activeCount,
           completedTaskCount: completedCount,
           memberCount: activeMembers.length,
           membersPreview: activeMembers
             .filter((m): m is SharedMemberView & { role: 'owner' | 'editor' } => m.role !== null)
             .slice(0, 5)
-            .map(m => ({ uid: m.uid, displayName: m.displayName, role: m.role })),
+            .map(m => ({
+              uid: m.uid,
+              displayName: m.displayName,
+              avatarUrl: m.avatarUrl ?? null,
+              role: m.role,
+            })),
           updatedAt: result.snapshot.list.updatedAt,
         }
       })
@@ -537,6 +658,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     id?: string
     title: string
     displayName?: string
+    avatarUrl?: string | null
     sessionScope?: { uid: string, sessionId: string }
   }): Promise<SharedListSummary | null> {
     const scope = ensureScopeMatches()
@@ -558,6 +680,9 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
         id: input.id,
         title: input.title,
         displayName: input.displayName,
+        ...(input.avatarUrl !== undefined
+          ? { avatarUrl: input.avatarUrl }
+          : {}),
       },
       {
         expectedUid: scope.uid,
@@ -575,7 +700,10 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return created
   }
 
-  async function renameSharedList(listId: string, title: string): Promise<SharedListSummary | null> {
+  async function updateSharedList(
+    listId: string,
+    patch: { title?: string, allowCollaboratorDelete?: boolean, groupTags?: string[] },
+  ): Promise<SharedListSummary | null> {
     const scope = ensureScopeMatches()
     if (!scope)
       return null
@@ -583,7 +711,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       showToast({ message: '共享清单需要联网保存', tone: 'warning' })
       return null
     }
-    const updated = await getClient().renameSharedList(listId, title, {
+    const updated = await getClient().updateSharedList(listId, patch, {
       expectedUid: scope.uid,
       expectedSessionId: scope.sessionId,
     })
@@ -592,8 +720,66 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     lists.value = lists.value.map(item => (item.id === listId
       ? updated
       : item))
+    const existingSnap = snapshotsByListId.value.get(listId)
+    if (existingSnap) {
+      const nextSnaps = new Map(snapshotsByListId.value)
+      nextSnaps.set(listId, {
+        ...existingSnap,
+        list: {
+          ...existingSnap.list,
+          title: updated.title,
+          allowCollaboratorDelete: Boolean(updated.allowCollaboratorDelete),
+          groupTags: normalizeGroupTags(updated.groupTags ?? patch.groupTags ?? existingSnap.list.groupTags ?? []),
+          listRevision: updated.listRevision,
+          updatedAt: updated.updatedAt,
+        },
+      })
+      snapshotsByListId.value = nextSnaps
+      const nextRevs = new Map(snapshotRevisionByListId.value)
+      nextRevs.set(listId, updated.listRevision)
+      snapshotRevisionByListId.value = nextRevs
+    }
     await refreshSnapshot(listId, { force: true }).catch(() => null)
     return updated
+  }
+
+  async function updateSharedListGroupTags(listId: string, groupTags: string[]): Promise<SharedListSummary | null> {
+    return updateSharedList(listId, {
+      groupTags: normalizeGroupTags(groupTags),
+    })
+  }
+
+  async function renameSharedListTag(
+    listId: string,
+    input: { fromTag: string, toTag: string },
+  ): Promise<{ list: SharedListSummary, fromTag: string, toTag: string, updatedTaskCount: number } | null> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      return null
+    if (!checkOnline()) {
+      showToast({ message: '共享清单需要联网保存', tone: 'warning' })
+      return null
+    }
+    const result = await getClient().renameSharedListTag(listId, input, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key !== scope.key)
+      return null
+    lists.value = lists.value.map(item => (item.id === listId
+      ? result.list
+      : item))
+    if (tagFilter.value.kind === 'tag' && tagLookupKey(tagFilter.value.tag) === tagLookupKey(result.fromTag))
+      tagFilter.value = { kind: 'tag', tag: result.toTag }
+    await Promise.all([
+      refreshSnapshot(listId, { force: true }).catch(() => null),
+      refreshInventory().catch(() => null),
+    ])
+    return result
+  }
+
+  async function renameSharedList(listId: string, title: string): Promise<SharedListSummary | null> {
+    return updateSharedList(listId, { title })
   }
 
   async function deleteSharedList(listId: string): Promise<boolean> {
@@ -802,7 +988,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           return null
         }
         if (error.code === 'forbidden_delete') {
-          showToast({ message: '仅清单主人或该待办的提出人可以删除', tone: 'warning' })
+          showToast({ message: '仅清单主人或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除权限）', tone: 'warning' })
           return null
         }
         if (error.code === 'membership_changed') {
@@ -885,13 +1071,20 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     })
   }
 
-  async function joinInvite(token: string, displayName?: string): Promise<{ status: 'joined' | 'already_member', list: SharedListSummary }> {
+  async function joinInvite(
+    token: string,
+    displayName?: string,
+    avatarUrl?: string | null,
+  ): Promise<{ status: 'joined' | 'already_member', list: SharedListSummary }> {
     const scope = ensureScopeMatches()
     if (!scope)
       throw new SharedApiError(401, 'unauthorized', '请先登录云乐坊账号')
     const res = await getClient().joinInvite(token, displayName, {
       expectedUid: scope.uid,
       expectedSessionId: scope.sessionId,
+      ...(avatarUrl !== undefined
+        ? { avatarUrl }
+        : {}),
     })
     if (currentScope()?.key === scope.key) {
       bumpInventoryEpoch(res.list.id)
@@ -954,6 +1147,12 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     }
   }
 
+  function canDeleteTask(task: SharedTaskRecord): boolean {
+    const listHeader = activeSnapshot.value?.list ?? activeListSummary.value
+    const currentUid = getAuth().uid
+    return canDeleteSharedTask(listHeader, task, currentUid)
+  }
+
   function dismissConflict() {
     conflictState.value = null
   }
@@ -969,8 +1168,15 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     loadingListId,
     conflictState,
     searchQuery,
-    selectedCategory,
-    currentListCategories,
+    tagFilter,
+    selectedTag,
+    currentListTags,
+    uncategorizedCount,
+    currentGroupTags,
+    currentViewMode,
+    getListViewMode,
+    setListViewMode,
+    setCurrentViewMode,
     activeSharedListId,
     activeListSummary,
     activeSnapshot,
@@ -986,10 +1192,14 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     refreshSnapshot,
     selectSharedList,
     createSharedList,
+    updateSharedList,
+    updateSharedListGroupTags,
+    renameSharedListTag,
     renameSharedList,
     deleteSharedList,
     leaveOrRemoveMember,
     mutateTask,
+    canDeleteTask,
     previewInvite,
     joinInvite,
     loadInvites,

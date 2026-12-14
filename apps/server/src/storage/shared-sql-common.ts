@@ -13,6 +13,8 @@ export interface RawSharedListRow {
   owner_uid: string
   title: string
   list_revision: string | number
+  allow_collaborator_delete?: number | boolean
+  group_tags_json?: string | null
   created_at: string
   updated_at: string
   deleted_at: string | null
@@ -36,6 +38,7 @@ export interface RawSharedMemberRow {
   removed_at: string | null
   updated_at: string
   display_name?: string | null
+  avatar_url?: string | null
 }
 
 export interface RawSharedInviteRow {
@@ -105,6 +108,20 @@ export function mapSharedInviteRow(row: RawSharedInviteRow): SharedInviteMeta {
   }
 }
 
+export function parseGroupTagsJson(raw: string | null | undefined): string[] {
+  if (!raw || !raw.trim())
+    return []
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed))
+      return []
+    return parsed.filter((item): item is string => typeof item === 'string')
+  }
+  catch {
+    return []
+  }
+}
+
 export function mapSharedListInventoryRow(
   row: RawSharedListInventoryRow,
   membersPreview: SharedMemberPreview[],
@@ -118,6 +135,8 @@ export function mapSharedListInventoryRow(
       : 'editor',
     membershipInstanceId: row.membership_instance_id,
     listRevision: String(row.list_revision),
+    allowCollaboratorDelete: Boolean(row.allow_collaborator_delete),
+    groupTags: parseGroupTagsJson(row.group_tags_json),
     activeTaskCount: Number(row.active_task_count ?? 0),
     completedTaskCount: Number(row.completed_task_count ?? 0),
     memberCount: Number(row.member_count ?? 0),
@@ -130,7 +149,7 @@ export function isSharedStorageMissingError(error: unknown): boolean {
   const msg = error instanceof Error
     ? error.message
     : String(error)
-  return /no such table:\s*(?:main\.)?shared_(?:user_profiles|lists|list_members|list_invites|tasks|mutations)/i.test(msg)
+  return /no such table:\s*(?:main\.)?shared_(?:user_profiles|lists|list_members|list_invites|tasks|mutations)|no such column:.*group_tags_json/i.test(msg)
 }
 
 export function subtractDaysIso(nowIso: string, days: number): string {
@@ -167,7 +186,7 @@ export function matchesKnownRevision(revisionStr: string, knownRevision: string 
 }
 
 export function mapPreviewMembers(
-  rows: Array<{ list_id: string, uid: string, role: string, display_name: string | null }>,
+  rows: Array<{ list_id: string, uid: string, role: string, display_name: string | null, avatar_url?: string | null }>,
 ): Map<string, SharedMemberPreview[]> {
   const byList = new Map<string, SharedMemberPreview[]>()
   for (const row of rows) {
@@ -180,6 +199,7 @@ export function mapPreviewMembers(
       arr.push({
         uid: row.uid,
         displayName: row.display_name?.trim() || '协作者',
+        avatarUrl: row.avatar_url?.trim() || null,
         role: (row.role === 'owner'
           ? 'owner'
           : 'editor') as SharedListRole,
@@ -189,10 +209,15 @@ export function mapPreviewMembers(
   return byList
 }
 
+export interface ExtraSharedProfileRow {
+  displayName: string
+  avatarUrl: string | null
+}
+
 export function buildSnapshotMembers(
   neededUids: Set<string>,
   memberMap: Map<string, RawSharedMemberRow>,
-  extraProfiles: Map<string, string>,
+  extraProfiles: Map<string, ExtraSharedProfileRow>,
 ): SharedMemberView[] {
   const rank = (m: SharedMemberView) => (m.active && m.role === 'owner'
     ? 0
@@ -204,7 +229,9 @@ export function buildSnapshotMembers(
     .map((candidateUid): SharedMemberView => {
       const m = memberMap.get(candidateUid)
       const active = Boolean(m && m.removed_at === null)
-      const displayName = m?.display_name?.trim() || extraProfiles.get(candidateUid)?.trim() || '协作者'
+      const extra = extraProfiles.get(candidateUid)
+      const displayName = m?.display_name?.trim() || extra?.displayName.trim() || '协作者'
+      const avatarUrl = m?.avatar_url?.trim() || extra?.avatarUrl?.trim() || null
       const role: SharedListRole | null = active
         ? (m!.role === 'owner'
             ? 'owner'
@@ -213,6 +240,7 @@ export function buildSnapshotMembers(
       return {
         uid: candidateUid,
         displayName,
+        avatarUrl,
         role,
         active,
         joinedAt: active
@@ -233,30 +261,30 @@ export function buildSnapshotMembers(
     })
 }
 
-export function hasExplicitSharedCategories(value: SharedTaskValue): boolean {
-  return Object.hasOwn(value, 'categories') && value.categories !== undefined
+export function hasExplicitSharedTags(value: SharedTaskValue): boolean {
+  return Object.hasOwn(value, 'tags') && value.tags !== undefined
 }
 
 /**
  * Resolve stored shared task value:
- * - explicit `categories: []` clears and omits the key
- * - explicit non-empty `categories` sets the array
- * - omitted `categories` preserves existing non-empty `categories` on update
+ * - explicit `tags: []` clears and omits the key
+ * - explicit non-empty `tags` sets the array
+ * - omitted `tags` preserves existing non-empty `tags` on update
  */
 export function resolveEffectiveSharedTaskValue(
   inputValue: SharedTaskValue,
-  prevCategories?: unknown,
+  prevTags?: unknown,
 ): SharedTaskValue {
   const copy: SharedTaskValue = { ...inputValue }
-  if (hasExplicitSharedCategories(inputValue)) {
-    if (!inputValue.categories || inputValue.categories.length === 0)
-      delete copy.categories
+  if (hasExplicitSharedTags(inputValue)) {
+    if (!inputValue.tags || inputValue.tags.length === 0)
+      delete copy.tags
     return copy
   }
 
-  if (Array.isArray(prevCategories) && prevCategories.length > 0)
-    copy.categories = prevCategories.filter((item): item is string => typeof item === 'string')
+  if (Array.isArray(prevTags) && prevTags.length > 0)
+    copy.tags = prevTags.filter((item): item is string => typeof item === 'string')
   else
-    delete copy.categories
+    delete copy.tags
   return copy
 }

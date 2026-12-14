@@ -26,6 +26,7 @@ import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.
 import { createIntegrationRoutes } from './integrations/routes.js'
 import { buildOpenApiSpec, renderScalarDocsHtml, SCALAR_SCRIPT_URL } from './openapi.js'
 import { createSharedRoutes } from './shared/routes.js'
+import { isLoopbackOrigin } from './shared/validation.js'
 import { createTodoEventHub } from './todo/events.js'
 import { createTodoRoutes } from './todo/routes.js'
 
@@ -478,6 +479,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
         maxActiveInvitesPerList: config.sharedListsMaxActiveInvitesPerList,
       },
       eventHub,
+      allowLoopbackAvatarHttp: isLoopbackOrigin(config.publicOrigin) || isLoopbackOrigin(config.externalAuthIssuer),
       now: options.now,
     })
     app.route('/v1/shared-lists', sharedRoutes.listRoutes)

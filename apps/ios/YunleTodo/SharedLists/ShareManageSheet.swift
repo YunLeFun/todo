@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import YunleAccountUI
 
 struct ShareManageSheet: View {
     let listId: String
@@ -75,7 +76,29 @@ struct ShareManageSheet: View {
                     }
                 }
 
-                membersSection(activeMembers: activeMembers, isOwner: isOwner)
+                membersSection(
+                    activeMembers: activeMembers,
+                    isOwner: isOwner,
+                    allowCollaboratorDelete: currentSnapshot.list.allowCollaboratorDelete
+                )
+
+                permissionsSection(
+                    isOwner: isOwner,
+                    allowCollaboratorDelete: currentSnapshot.list.allowCollaboratorDelete
+                )
+
+                Section("分组与标签") {
+                    NavigationLink {
+                        SharedGroupTagsManagerView(listId: listId, store: store)
+                    } label: {
+                        LabeledContent(
+                            "管理分组标签",
+                            value: currentSnapshot.list.groupTags.isEmpty
+                                ? "未置顶"
+                                : "已置顶 \(currentSnapshot.list.groupTags.count) 个"
+                        )
+                    }
+                }
 
                 dangerSection(isOwner: isOwner, listTitle: currentSnapshot.list.title)
             }
@@ -268,6 +291,7 @@ struct ShareManageSheet: View {
                 SharedMemberAvatarCircle(
                     displayName: memberDisplayName(member),
                     uid: member.uid,
+                    avatarUrl: member.avatarUrl,
                     size: 48
                 )
                 .overlay(
@@ -531,7 +555,40 @@ struct ShareManageSheet: View {
     }
 
     @ViewBuilder
-    private func membersSection(activeMembers: [SharedListMember], isOwner: Bool) -> some View {
+    private func permissionsSection(isOwner: Bool, allowCollaboratorDelete: Bool) -> some View {
+        Section {
+            if isOwner {
+                Toggle("允许协作者删除任意待办", isOn: Binding(
+                    get: { allowCollaboratorDelete },
+                    set: { nextValue in
+                        Task { await updateCollaboratorDelete(nextValue) }
+                    }
+                ))
+                .tint(TodoColors.accent)
+                .disabled(isBusy)
+            } else {
+                LabeledContent(
+                    "协作者删除权限",
+                    value: allowCollaboratorDelete ? "可删任意待办" : "仅可删自己创建"
+                )
+            }
+        } header: {
+            Text("协作权限")
+        } footer: {
+            Text(
+                allowCollaboratorDelete
+                    ? "已开启：所有协作者都可删除清单内的任意待办（含他人创建与已完成项）。"
+                    : "默认关闭：协作者仅可删除自己创建的待办，清单拥有者可随时调整。"
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func membersSection(
+        activeMembers: [SharedListMember],
+        isOwner: Bool,
+        allowCollaboratorDelete: Bool
+    ) -> some View {
         Section("成员（\(activeMembers.count)）") {
             ForEach(activeMembers) { member in
                 let displayName = memberDisplayName(member)
@@ -539,6 +596,7 @@ struct ShareManageSheet: View {
                     SharedMemberAvatarCircle(
                         displayName: displayName,
                         uid: member.uid,
+                        avatarUrl: member.avatarUrl,
                         size: 36
                     )
 
@@ -557,7 +615,13 @@ struct ShareManageSheet: View {
                             }
                         }
 
-                        Text(member.role == .owner ? "拥有者 · 可管理成员与邀请" : "协作者 · 可共同增改与完成待办")
+                        Text(
+                            member.role == .owner
+                                ? "拥有者 · 可管理成员与删除任意待办"
+                                : (allowCollaboratorDelete
+                                    ? "协作者 · 可增改完成与删除任意待办"
+                                    : "协作者 · 可增改完成与删除自己创建")
+                        )
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -635,6 +699,16 @@ struct ShareManageSheet: View {
             withAnimation(.snappy) {
                 copiedBanner = false
             }
+        }
+    }
+
+    private func updateCollaboratorDelete(_ allow: Bool) async {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            _ = try await store.updateSharedList(listId: listId, allowCollaboratorDelete: allow)
+        } catch {
+            errorMessage = error.localizedDescription
         }
     }
 
@@ -719,25 +793,297 @@ struct ShareManageSheet: View {
     }
 }
 
+struct SharedGroupTagsManagerView: View {
+    let listId: String
+    @Bindable var store: SharedListsStore
+    var showsDismissButton: Bool = false
+
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var draftGroupTags: [String] = []
+    @State private var newGroupTagText: String = ""
+    @State private var renameFromTag: String = ""
+    @State private var renameToTag: String = ""
+    @State private var isSavingGroupTags: Bool = false
+    @State private var isRenamingTag: Bool = false
+    @State private var errorMessage: String?
+    @State private var statusMessage: String?
+
+    var body: some View {
+        let snapshot = store.snapshotsByListId[listId]
+        let listTags = TodoTagHelper.tagCountsFromLists(
+            (snapshot?.tasks ?? []).filter { $0.deletedAt == nil }.compactMap { $0.value?.tags }
+        ).map(\.label)
+        let knownTags = TodoTagHelper.normalizeGroupTags((snapshot?.list.groupTags ?? []) + listTags)
+        let pinnedKeys = Set(draftGroupTags.map { TodoTagHelper.tagKey($0) })
+        let unpinnedSuggestions = listTags.filter { !pinnedKeys.contains(TodoTagHelper.tagKey($0)) }
+        let normalizedTarget = TodoTagHelper.normalizeSingle(renameToTag, maxCodePoints: TodoTagHelper.maxLength)
+        let willMerge: Bool = {
+            guard !renameFromTag.isEmpty, !normalizedTarget.isEmpty else { return false }
+            let toKey = TodoTagHelper.tagKey(normalizedTarget)
+            let fromKey = TodoTagHelper.tagKey(renameFromTag)
+            return toKey != fromKey && knownTags.contains { TodoTagHelper.tagKey($0) == toKey }
+        }()
+
+        List {
+            if let errorMessage {
+                Section {
+                    Text(errorMessage)
+                        .font(.caption)
+                        .foregroundStyle(TodoColors.overdueRed)
+                }
+            } else if let statusMessage {
+                Section {
+                    Text(statusMessage)
+                        .font(.caption)
+                        .foregroundStyle(TodoColors.accent)
+                }
+            }
+
+            Section {
+                HStack(spacing: 8) {
+                    TextField("输入分组标签名，如：前端、iOS…", text: $newGroupTagText)
+                        .textInputAutocapitalization(.never)
+                        .onSubmit {
+                            addGroupTag(newGroupTagText)
+                        }
+                    Button("添加") {
+                        addGroupTag(newGroupTagText)
+                    }
+                    .disabled(TodoTagHelper.normalizeSingle(newGroupTagText, maxCodePoints: TodoTagHelper.maxLength).isEmpty)
+                }
+
+                if !unpinnedSuggestions.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(unpinnedSuggestions, id: \.self) { tag in
+                                Button {
+                                    addGroupTag(tag)
+                                } label: {
+                                    Text("+ \(tag)")
+                                        .font(.caption.weight(.medium))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color(.secondarySystemBackground), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+
+                if draftGroupTags.isEmpty {
+                    Text("暂无置顶分组标签；在「按标签分组」视图下将按待办首个标签自动归组。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(Array(draftGroupTags.enumerated()), id: \.element) { idx, tag in
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(TodoColors.tagAccentColor(for: tag))
+                                .frame(width: 8, height: 8)
+                            Text(tag)
+                                .font(.subheadline)
+                            Spacer()
+                            Button {
+                                moveGroupTag(from: idx, delta: -1)
+                            } label: {
+                                Image(systemName: "arrow.up")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(idx == 0)
+
+                            Button {
+                                moveGroupTag(from: idx, delta: 1)
+                            } label: {
+                                Image(systemName: "arrow.down")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(idx == draftGroupTags.count - 1)
+
+                            Button(role: .destructive) {
+                                draftGroupTags.remove(at: idx)
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+
+                Button {
+                    Task { await saveGroupTags() }
+                } label: {
+                    HStack {
+                        Spacer()
+                        if isSavingGroupTags {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text("保存分组顺序")
+                                .fontWeight(.semibold)
+                        }
+                        Spacer()
+                    }
+                }
+                .disabled(isSavingGroupTags || isRenamingTag)
+            } header: {
+                Text("置顶分组标签（\(draftGroupTags.count)/\(TodoTagHelper.maxGroupTags)）")
+            } footer: {
+                Text("所有成员均可增删或调整置顶分组顺序；「平铺 / 按标签分组」视图偏好仅保存在各自设备本地。")
+            }
+
+            if !knownTags.isEmpty {
+                Section {
+                    Picker("原标签", selection: $renameFromTag) {
+                        ForEach(knownTags, id: \.self) { tag in
+                            Text(tag).tag(tag)
+                        }
+                    }
+                    TextField("新标签名（输入已有名称可合并）", text: $renameToTag)
+                        .textInputAutocapitalization(.never)
+                    if willMerge {
+                        Text("将把「\(renameFromTag)」合并到已有标签「\(normalizedTarget)」并自动去重。")
+                            .font(.caption)
+                            .foregroundStyle(TodoColors.accent)
+                    }
+                    Button {
+                        Task { await renameTag(target: normalizedTarget) }
+                    } label: {
+                        HStack {
+                            Spacer()
+                            if isRenamingTag {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("应用重命名 / 合并")
+                                    .fontWeight(.semibold)
+                            }
+                            Spacer()
+                        }
+                    }
+                    .disabled(
+                        isRenamingTag
+                            || isSavingGroupTags
+                            || renameFromTag.isEmpty
+                            || normalizedTarget.isEmpty
+                            || renameFromTag == normalizedTarget
+                    )
+                } header: {
+                    Text("重命名 / 合并标签（全清单原子生效）")
+                }
+            }
+        }
+        .navigationTitle("管理分组标签")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if showsDismissButton {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("完成") { dismiss() }
+                        .fontWeight(.semibold)
+                }
+            }
+        }
+        .onAppear {
+            syncDraftsFromStore()
+        }
+    }
+
+    private func syncDraftsFromStore() {
+        let current = store.snapshotsByListId[listId]
+        draftGroupTags = TodoTagHelper.normalizeGroupTags(current?.list.groupTags ?? [])
+        let listTags = TodoTagHelper.tagCountsFromLists(
+            (current?.tasks ?? []).filter { $0.deletedAt == nil }.compactMap { $0.value?.tags }
+        ).map(\.label)
+        let known = TodoTagHelper.normalizeGroupTags(draftGroupTags + listTags)
+        if renameFromTag.isEmpty || !known.contains(renameFromTag) {
+            renameFromTag = known.first ?? ""
+        }
+    }
+
+    private func addGroupTag(_ raw: String) {
+        let clean = TodoTagHelper.normalizeSingle(raw, maxCodePoints: TodoTagHelper.maxLength)
+        guard !clean.isEmpty else { return }
+        if draftGroupTags.contains(where: { TodoTagHelper.tagKey($0) == TodoTagHelper.tagKey(clean) }) {
+            if raw == newGroupTagText { newGroupTagText = "" }
+            return
+        }
+        guard draftGroupTags.count < TodoTagHelper.maxGroupTags else {
+            errorMessage = "最多支持置顶 \(TodoTagHelper.maxGroupTags) 个分组标签"
+            return
+        }
+        draftGroupTags.append(clean)
+        if raw == newGroupTagText { newGroupTagText = "" }
+        errorMessage = nil
+    }
+
+    private func moveGroupTag(from index: Int, delta: Int) {
+        let nextIndex = index + delta
+        guard nextIndex >= 0, nextIndex < draftGroupTags.count else { return }
+        let item = draftGroupTags.remove(at: index)
+        draftGroupTags.insert(item, at: nextIndex)
+    }
+
+    private func saveGroupTags() async {
+        isSavingGroupTags = true
+        defer { isSavingGroupTags = false }
+        errorMessage = nil
+        statusMessage = nil
+        do {
+            let updated = try await store.updateSharedListGroupTags(listId: listId, groupTags: draftGroupTags)
+            draftGroupTags = TodoTagHelper.normalizeGroupTags(updated.groupTags)
+            statusMessage = "已保存分组标签"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    private func renameTag(target: String) async {
+        guard !renameFromTag.isEmpty, !target.isEmpty, renameFromTag != target else { return }
+        isRenamingTag = true
+        defer { isRenamingTag = false }
+        errorMessage = nil
+        statusMessage = nil
+        do {
+            let res = try await store.renameSharedListTag(listId: listId, fromTag: renameFromTag, toTag: target)
+            syncDraftsFromStore()
+            renameFromTag = res.toTag
+            renameToTag = ""
+            statusMessage = "已将「\(res.fromTag)」更新为「\(res.toTag)」（影响 \(res.updatedTaskCount) 项）"
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+}
+
 struct SharedMemberAvatarCircle: View {
     let displayName: String?
     let uid: String
+    var avatarUrl: String? = nil
     let size: CGFloat
+
+    private static var allowsLoopbackAvatar: Bool {
+        guard let host = URL(string: TodoConfig.authOrigin)?.host?.lowercased() else { return false }
+        return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.hasSuffix(".localhost")
+    }
 
     var body: some View {
         let color = TodoColors.memberAvatarColor(for: uid, displayName: displayName)
         let initial = SharedPresentationFormatter.avatarInitial(displayName: displayName, uid: uid)
+        let validURL = YunleAccountAvatar.validatedAvatarURL(avatarUrl, allowLoopbackHTTP: Self.allowsLoopbackAvatar)
 
-        ZStack {
+        YunleAccountAvatar(
+            url: validURL,
+            size: size,
+            isAuthenticated: true,
+            fallbackSymbol: "person.fill",
+            fallbackText: initial,
+            fallbackColor: color
+        )
+        .overlay(
             Circle()
-                .fill(color.opacity(0.16))
-                .frame(width: size, height: size)
-            Circle()
-                .strokeBorder(color.opacity(0.28), lineWidth: 1)
-                .frame(width: size, height: size)
-            Text(initial)
-                .font(.system(size: size * 0.4, weight: .semibold, design: .rounded))
-                .foregroundStyle(color)
-        }
+                .strokeBorder(validURL != nil ? Color.primary.opacity(0.08) : color.opacity(0.28), lineWidth: 1)
+        )
     }
 }

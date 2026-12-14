@@ -11,9 +11,7 @@ struct TaskRowView: View {
     let onToggleComplete: () -> Void
     let onToggleImportant: () -> Void
     let onTap: () -> Void
-    var onSelectCategory: ((String) -> Void)? = nil
-
-    @ScaledMetric(relativeTo: .body) private var starIconSize: CGFloat = 18
+    var onSelectTag: ((String) -> Void)? = nil
 
     init(
         task: TodoTaskItem,
@@ -26,7 +24,7 @@ struct TaskRowView: View {
         onToggleComplete: @escaping () -> Void,
         onToggleImportant: @escaping () -> Void,
         onTap: @escaping () -> Void,
-        onSelectCategory: ((String) -> Void)? = nil
+        onSelectTag: ((String) -> Void)? = nil
     ) {
         self.task = task
         self.listTitle = listTitle
@@ -38,7 +36,7 @@ struct TaskRowView: View {
         self.onToggleComplete = onToggleComplete
         self.onToggleImportant = onToggleImportant
         self.onTap = onTap
-        self.onSelectCategory = onSelectCategory
+        self.onSelectTag = onSelectTag
     }
 
     var body: some View {
@@ -52,86 +50,47 @@ struct TaskRowView: View {
         let checklistTotal = task.value.checklistTotal
         let checklistDone = task.value.checklistDone
         let linkCount = task.value.safeLinkedResources.count
-        let categories = TodoCategoryHelper.readTaskCategories(task.value.categories)
+        let tags = TodoTagHelper.readTaskTags(task.value.tags)
 
-        HStack(alignment: .top, spacing: 4) {
-            TaskCompletionCheckbox(
+        let hasDeferredError = !(deferredError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+        let hasMeta = dueDisplay != nil
+            || reminderDisplay != nil
+            || recurrenceLabel != nil
+            || inMyDay
+            || (showListChip && listTitle != nil)
+            || checklistTotal > 0
+            || hasNote
+            || linkCount > 0
+            || !tags.isEmpty
+            || hasDeferredError
+
+        TaskRowChrome(
+            title: task.value.title,
+            isCompleted: isCompleted,
+            isImportant: task.value.isImportant,
+            isLingeringCompleted: isLingeringCompleted,
+            hasMeta: hasMeta,
+            celebrationTrigger: celebrationTrigger,
+            onToggleComplete: onToggleComplete,
+            onToggleImportant: onToggleImportant,
+            onTap: onTap
+        ) {
+            FlowMetaRow(
+                dueDisplay: dueDisplay,
+                reminderDisplay: reminderDisplay,
+                recurrenceLabel: recurrenceLabel,
+                inMyDay: inMyDay,
                 isCompleted: isVisuallyCompleted,
-                accentColor: TodoColors.accent,
-                size: 22,
-                hitTargetSize: 44,
-                isImportant: task.value.isImportant,
-                celebrationStyle: .firework,
-                celebrationTrigger: celebrationTrigger,
-                accessibilityLabel: task.value.title,
-                action: onToggleComplete
+                listTitle: showListChip ? listTitle : nil,
+                checklistDone: checklistDone,
+                checklistTotal: checklistTotal,
+                hasNote: hasNote,
+                linkCount: linkCount,
+                tags: tags,
+                isDeferredDraft: hasDeferredError,
+                onSelectTag: onSelectTag
             )
-
-            Button(action: onTap) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text(task.value.title)
-                        .font(.body)
-                        .foregroundStyle(isVisuallyCompleted ? .secondary : .primary)
-                        .strikethrough(isVisuallyCompleted, color: .secondary)
-                        .lineLimit(3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .animation(.easeInOut(duration: 0.22), value: isVisuallyCompleted)
-
-                    let hasDeferredError = !(deferredError?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                    let hasMeta = dueDisplay != nil
-                        || reminderDisplay != nil
-                        || recurrenceLabel != nil
-                        || inMyDay
-                        || (showListChip && listTitle != nil)
-                        || checklistTotal > 0
-                        || hasNote
-                        || linkCount > 0
-                        || !categories.isEmpty
-                        || hasDeferredError
-                    if hasMeta {
-                        FlowMetaRow(
-                            dueDisplay: dueDisplay,
-                            reminderDisplay: reminderDisplay,
-                            recurrenceLabel: recurrenceLabel,
-                            inMyDay: inMyDay,
-                            isCompleted: isVisuallyCompleted,
-                            listTitle: showListChip ? listTitle : nil,
-                            checklistDone: checklistDone,
-                            checklistTotal: checklistTotal,
-                            hasNote: hasNote,
-                            linkCount: linkCount,
-                            categories: categories,
-                            isDeferredDraft: hasDeferredError,
-                            onSelectCategory: onSelectCategory
-                        )
-                    }
-                }
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .foregroundStyle(.primary)
-            .opacity(isLingeringCompleted ? 0.62 : 1.0)
-            .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
-            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
-
-            Button {
-                TodoFeedbackEngine.shared.playLightTap()
-                onToggleImportant()
-            } label: {
-                Image(systemName: task.value.isImportant ? "star.fill" : "star")
-                    .font(.system(size: min(starIconSize, 26)))
-                    .foregroundStyle(task.value.isImportant ? TodoColors.importantAmber : Color.secondary.opacity(0.65))
-                    .contentTransition(.symbolEffect(.replace))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.borderless)
-            .opacity(isLingeringCompleted ? 0.62 : 1.0)
-            .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
-            .accessibilityLabel(task.value.isImportant ? "取消「\(task.value.title)」重要标记" : "将「\(task.value.title)」标为重要")
         }
-        .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))
     }
 }
 
@@ -146,9 +105,9 @@ private struct FlowMetaRow: View {
     let checklistTotal: Int
     let hasNote: Bool
     let linkCount: Int
-    let categories: [String]
+    let tags: [String]
     let isDeferredDraft: Bool
-    var onSelectCategory: ((String) -> Void)? = nil
+    var onSelectTag: ((String) -> Void)? = nil
 
     var body: some View {
         FlowLayout(spacing: 8, lineSpacing: 4) {
@@ -186,8 +145,8 @@ private struct FlowMetaRow: View {
                 metaTag("\(linkCount)", systemImage: "link", tint: .secondary)
             }
 
-            ForEach(Array(categories.prefix(3)), id: \.self) { tag in
-                let dotColor = TodoColors.categoryAccentColor(for: tag)
+            ForEach(Array(tags.prefix(3)), id: \.self) { tag in
+                let dotColor = TodoColors.tagAccentColor(for: tag)
                 HStack(spacing: 4) {
                     Circle()
                         .fill(dotColor)
@@ -202,12 +161,12 @@ private struct FlowMetaRow: View {
                 .background(Color(.secondarySystemBackground), in: Capsule())
                 .contentShape(Capsule())
                 .onTapGesture {
-                    onSelectCategory?(tag)
+                    onSelectTag?(tag)
                 }
             }
 
-            if categories.count > 3 {
-                Text("+\(categories.count - 3)")
+            if tags.count > 3 {
+                Text("+\(tags.count - 3)")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
             }

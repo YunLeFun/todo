@@ -27,13 +27,8 @@ function collectSourceFiles(dir: string): string[] {
 
 describe('web radius token consistency', () => {
   it('uses only registered rounded-ylf tokens and avoids hardcoded or bare rounded classes', () => {
-    const presetTheme = presetYunlefun().theme as {
-      radius?: Record<string, string>
-      borderRadius?: Record<string, string>
-    }
-    const radiusTokens = presetTheme.radius ?? presetTheme.borderRadius ?? {}
     const allowedYlfRadiusClasses = new Set(
-      Object.keys(radiusTokens).map(key => `rounded-${key}`),
+      Object.keys(presetYunlefun().theme.radius).map(key => `rounded-${key}`),
     )
 
     const violations: string[] = []

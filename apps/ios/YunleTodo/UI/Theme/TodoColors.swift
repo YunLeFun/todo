@@ -86,7 +86,7 @@ nonisolated enum TodoColors {
         highContrastDark: 0xFDA4AF
     )
 
-    static let categoryPalette: [Color] = [
+    static let tagPalette: [Color] = [
         adaptiveColor(light: 0xE11D48, dark: 0xFB7185, highContrastLight: 0xBE123C, highContrastDark: 0xFDA4AF),
         adaptiveColor(light: 0xEA580C, dark: 0xFB923C, highContrastLight: 0xC2410C, highContrastDark: 0xFDBA74),
         adaptiveColor(light: 0xCA8A04, dark: 0xFACC15, highContrastLight: 0xA16207, highContrastDark: 0xFDE047),
@@ -95,8 +95,8 @@ nonisolated enum TodoColors {
         adaptiveColor(light: 0x7C3AED, dark: 0xA78BFA, highContrastLight: 0x5B21B6, highContrastDark: 0xC4B5FD),
     ]
 
-    static func categoryAccentColor(for name: String) -> Color {
-        categoryPalette[TodoCategoryHelper.colorIndex(for: name)]
+    static func tagAccentColor(for name: String) -> Color {
+        tagPalette[TodoTagHelper.colorIndex(for: name)]
     }
 
     static let memberAvatarPalette: [Color] = [

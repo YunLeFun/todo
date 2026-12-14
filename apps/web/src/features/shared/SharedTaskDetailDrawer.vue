@@ -4,19 +4,19 @@ import type { TodoStatus } from '@/features/sync'
 import { computed, shallowRef, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import {
-  categoriesEqual,
   extractDueDateInput,
-  getCategoryColorStyle,
-  MAX_TASK_CATEGORIES,
-  mergeNewCategory,
-  PRESET_CATEGORIES,
-  readTaskCategories,
+  getTagColorStyle,
+  MAX_TASK_TAGS,
+  mergeNewTag,
+  PRESET_TAGS,
+  readTaskValueTags,
+  tagsEqual,
   TODO_STATUSES,
 } from '@/features/sync'
 import { STATUS_LABELS } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
 import MemberAvatar from './MemberAvatar.vue'
-import { useSharedListsStore } from './store'
+import { canDeleteSharedTask, useSharedListsStore } from './store'
 
 const sharedStore = useSharedListsStore()
 const { uid } = useAuth()
@@ -24,21 +24,20 @@ const { showToast } = useToast()
 
 const task = computed(() => sharedStore.selectedTask)
 const listId = computed(() => sharedStore.activeSharedListId)
-const listRole = computed(() => sharedStore.activeSnapshot?.list.role ?? sharedStore.activeListSummary?.role ?? 'editor')
 const activeMembers = computed(() => (sharedStore.activeSnapshot?.members ?? []).filter(m => m.active))
 
 const titleDraft = shallowRef('')
 const noteDraft = shallowRef('')
 const dueDateDraft = shallowRef('')
-const categoriesDraft = shallowRef<string[]>([])
+const tagsDraft = shallowRef<string[]>([])
 const editingTaskId = shallowRef<string | null>(null)
 const draftBaseVersion = shallowRef<number | null>(null)
 const titleDirty = shallowRef(false)
 const noteDirty = shallowRef(false)
 const dueDateDirty = shallowRef(false)
-const categoriesDirty = shallowRef(false)
+const tagsDirty = shallowRef(false)
 const newStepTitle = shallowRef('')
-const newCategoryInput = shallowRef('')
+const newTagInput = shallowRef('')
 const newLinkUrl = shallowRef('')
 const newLinkTitle = shallowRef('')
 const saving = shallowRef(false)
@@ -55,9 +54,9 @@ watch(
       titleDirty.value = false
       noteDirty.value = false
       dueDateDirty.value = false
-      categoriesDirty.value = false
-      categoriesDraft.value = []
-      newCategoryInput.value = ''
+      tagsDirty.value = false
+      tagsDraft.value = []
+      newTagInput.value = ''
       return
     }
     if (next.id !== editingTaskId.value) {
@@ -66,12 +65,12 @@ watch(
       titleDirty.value = false
       noteDirty.value = false
       dueDateDirty.value = false
-      categoriesDirty.value = false
+      tagsDirty.value = false
       titleDraft.value = next.value.title
       noteDraft.value = next.value.body?.content ?? ''
       dueDateDraft.value = extractDueDateInput(next.value) ?? ''
-      categoriesDraft.value = readTaskCategories(next.value.categories)
-      newCategoryInput.value = ''
+      tagsDraft.value = readTaskValueTags(next.value as { tags?: unknown, categories?: unknown })
+      newTagInput.value = ''
       return
     }
     if (!titleDirty.value)
@@ -80,16 +79,16 @@ watch(
       noteDraft.value = next.value.body?.content ?? ''
     if (!dueDateDirty.value)
       dueDateDraft.value = extractDueDateInput(next.value) ?? ''
-    if (!categoriesDirty.value)
-      categoriesDraft.value = readTaskCategories(next.value.categories)
-    if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value && !categoriesDirty.value)
+    if (!tagsDirty.value)
+      tagsDraft.value = readTaskValueTags(next.value as { tags?: unknown, categories?: unknown })
+    if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value && !tagsDirty.value)
       draftBaseVersion.value = next.version
   },
   { immediate: true },
 )
 
-function markFieldDirty(field: 'title' | 'note' | 'dueDate' | 'categories') {
-  if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value && !categoriesDirty.value && task.value)
+function markFieldDirty(field: 'title' | 'note' | 'dueDate' | 'tags') {
+  if (!titleDirty.value && !noteDirty.value && !dueDateDirty.value && !tagsDirty.value && task.value)
     draftBaseVersion.value = task.value.version
   if (field === 'title')
     titleDirty.value = true
@@ -98,7 +97,7 @@ function markFieldDirty(field: 'title' | 'note' | 'dueDate' | 'categories') {
   else if (field === 'dueDate')
     dueDateDirty.value = true
   else
-    categoriesDirty.value = true
+    tagsDirty.value = true
 }
 
 const activeConflict = computed(() => {
@@ -111,18 +110,17 @@ const activeConflict = computed(() => {
 })
 
 const canDelete = computed(() => {
-  if (!task.value)
-    return false
-  if (listRole.value === 'owner')
-    return true
-  return task.value.createdByUid === uid.value
+  const listHeader = sharedStore.activeSnapshot?.list ?? sharedStore.activeListSummary
+  return canDeleteSharedTask(listHeader, task.value, uid.value)
 })
 
-const creatorName = computed(() => (
+const creatorMember = computed(() => (
   task.value
-    ? (sharedStore.activeMembersMap.get(task.value.createdByUid)?.displayName ?? '协作者')
-    : ''
+    ? sharedStore.activeMembersMap.get(task.value.createdByUid) ?? null
+    : null
 ))
+const creatorName = computed(() => creatorMember.value?.displayName ?? '协作者')
+const creatorAvatarUrl = computed(() => creatorMember.value?.avatarUrl ?? null)
 const updaterName = computed(() => (
   task.value
     ? (sharedStore.activeMembersMap.get(task.value.updatedByUid)?.displayName ?? '协作者')
@@ -152,22 +150,24 @@ function buildCleanValueFrom(base: SharedTaskValue, overrides: Partial<SharedTas
   if (!merged.assigneeUid)
     delete merged.assigneeUid
 
-  const hasExplicitCategoriesOverride = Object.hasOwn(overrides, 'categories')
-  if (hasExplicitCategoriesOverride) {
-    if (overrides.categories === undefined)
-      delete merged.categories
+  const hasExplicitTagsOverride = Object.hasOwn(overrides, 'tags')
+  if (hasExplicitTagsOverride) {
+    if (overrides.tags === undefined)
+      delete merged.tags
     else
-      merged.categories = readTaskCategories(overrides.categories)
+      merged.tags = readTaskValueTags({ tags: overrides.tags })
   }
-  else if (categoriesDirty.value) {
-    merged.categories = readTaskCategories(categoriesDraft.value)
-  }
-  else if (merged.categories?.length) {
-    merged.categories = readTaskCategories(merged.categories)
+  else if (tagsDirty.value) {
+    merged.tags = readTaskValueTags({ tags: tagsDraft.value })
   }
   else {
-    delete merged.categories
+    const existingTags = readTaskValueTags(merged as { tags?: unknown, categories?: unknown })
+    if (existingTags.length)
+      merged.tags = existingTags
+    else
+      delete merged.tags
   }
+  delete (merged as unknown as Record<string, unknown>).categories
   return merged
 }
 
@@ -389,30 +389,31 @@ async function handleAddLink() {
   }
 }
 
-const suggestedCategories = computed(() => {
-  const existingKeys = new Set(categoriesDraft.value.map(c => c.toLowerCase()))
+const suggestedTags = computed(() => {
+  const existingKeys = new Set(tagsDraft.value.map(c => c.toLowerCase()))
   const merged: string[] = []
   const seen = new Set<string>()
   const pool = [
-    ...sharedStore.currentListCategories.map(c => c.label),
-    ...PRESET_CATEGORIES,
+    ...sharedStore.currentListTags.map(c => c.label),
+    ...PRESET_TAGS,
   ]
-  for (const cat of pool) {
-    const key = cat.toLowerCase()
+  for (const tag of pool) {
+    const key = tag.toLowerCase()
     if (existingKeys.has(key) || seen.has(key))
       continue
     seen.add(key)
-    merged.push(cat)
+    merged.push(tag)
   }
   return merged.slice(0, 10)
 })
 
-async function commitSharedCategories(nextCategories: string[], baseVersion: number) {
+async function commitSharedTags(nextTags: string[], baseVersion: number) {
   const saved = await saveMutation((latest) => {
     const base = {
       ...latest.value!,
-      categories: nextCategories,
+      tags: nextTags,
     }
+    delete (base as unknown as Record<string, unknown>).categories
     if (!base.body?.content?.trim())
       delete base.body
     if (!base.dueDateTime?.dateTime)
@@ -426,51 +427,51 @@ async function commitSharedCategories(nextCategories: string[], baseVersion: num
     return base
   }, baseVersion)
   if (saved?.value) {
-    if (categoriesEqual(categoriesDraft.value, nextCategories)) {
-      categoriesDirty.value = false
-      categoriesDraft.value = readTaskCategories(saved.value.categories)
+    if (tagsEqual(tagsDraft.value, nextTags)) {
+      tagsDirty.value = false
+      tagsDraft.value = readTaskValueTags(saved.value as { tags?: unknown, categories?: unknown })
     }
     draftBaseVersion.value = saved.version
   }
 }
 
-async function handleAddCategory(rawTag?: string) {
+async function handleAddTag(rawTag?: string) {
   if (!task.value?.value)
     return
-  const rawCandidate = rawTag ?? newCategoryInput.value
+  const rawCandidate = rawTag ?? newTagInput.value
   if (!rawCandidate.trim())
     return
-  const merged = mergeNewCategory(categoriesDraft.value, rawCandidate)
+  const merged = mergeNewTag(tagsDraft.value, rawCandidate)
   if (merged.error) {
     showToast({ message: merged.error, tone: 'warning' })
     return
   }
   if (rawTag === undefined)
-    newCategoryInput.value = ''
-  if (categoriesEqual(merged.next, categoriesDraft.value))
+    newTagInput.value = ''
+  if (tagsEqual(merged.next, tagsDraft.value))
     return
-  markFieldDirty('categories')
+  markFieldDirty('tags')
   const baseVersion = draftBaseVersion.value ?? task.value.version
-  categoriesDraft.value = merged.next
-  await commitSharedCategories(merged.next, baseVersion)
+  tagsDraft.value = merged.next
+  await commitSharedTags(merged.next, baseVersion)
 }
 
-function handleCategoryEnter(event: KeyboardEvent) {
+function handleTagEnter(event: KeyboardEvent) {
   if (event.isComposing || event.keyCode === 229)
     return
   event.preventDefault()
-  void handleAddCategory()
+  void handleAddTag()
 }
 
-async function handleRemoveCategory(tagToRemove: string) {
+async function handleRemoveTag(tagToRemove: string) {
   if (!task.value?.value)
     return
   const key = tagToRemove.toLowerCase()
-  const next = categoriesDraft.value.filter(tag => tag.toLowerCase() !== key)
-  markFieldDirty('categories')
+  const next = tagsDraft.value.filter(tag => tag.toLowerCase() !== key)
+  markFieldDirty('tags')
   const baseVersion = draftBaseVersion.value ?? task.value.version
-  categoriesDraft.value = next
-  await commitSharedCategories(next, baseVersion)
+  tagsDraft.value = next
+  await commitSharedTags(next, baseVersion)
 }
 
 async function handleRemoveLink(targetLink: SharedTaskLinkedResource) {
@@ -520,13 +521,13 @@ async function handleUseLatestFromConflict() {
   titleDirty.value = false
   noteDirty.value = false
   dueDateDirty.value = false
-  categoriesDirty.value = false
+  tagsDirty.value = false
   if (c?.serverTask?.value) {
     draftBaseVersion.value = c.serverTask.version
     titleDraft.value = c.serverTask.value.title
     noteDraft.value = c.serverTask.value.body?.content ?? ''
     dueDateDraft.value = extractDueDateInput(c.serverTask.value) ?? ''
-    categoriesDraft.value = readTaskCategories(c.serverTask.value.categories)
+    tagsDraft.value = readTaskValueTags(c.serverTask.value as { tags?: unknown, categories?: unknown })
   }
   if (listId.value)
     await sharedStore.refreshSnapshot(listId.value, { force: true }).catch(() => null)
@@ -542,12 +543,12 @@ async function handleOverwriteFromConflict() {
     titleDirty.value = false
     noteDirty.value = false
     dueDateDirty.value = false
-    categoriesDirty.value = false
+    tagsDirty.value = false
     draftBaseVersion.value = saved.version
     titleDraft.value = saved.value.title
     noteDraft.value = saved.value.body?.content ?? ''
     dueDateDraft.value = extractDueDateInput(saved.value) ?? ''
-    categoriesDraft.value = readTaskCategories(saved.value.categories)
+    tagsDraft.value = readTaskValueTags(saved.value as { tags?: unknown, categories?: unknown })
   }
 }
 </script>
@@ -664,60 +665,60 @@ async function handleOverwriteFromConflict() {
         <div class="flex items-center justify-between">
           <span class="text-xs text-fg-muted font-medium">标签</span>
           <span class="text-[11px] text-fg-subtle tabular-nums">
-            {{ categoriesDraft.length }}/{{ MAX_TASK_CATEGORIES }}
+            {{ tagsDraft.length }}/{{ MAX_TASK_TAGS }}
           </span>
         </div>
 
-        <div v-if="categoriesDraft.length" class="flex flex-wrap gap-1.5">
+        <div v-if="tagsDraft.length" class="flex flex-wrap gap-1.5">
           <span
-            v-for="tag in categoriesDraft"
+            v-for="tag in tagsDraft"
             :key="tag"
             class="text-xs px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1.5 max-w-full items-center"
-            :class="getCategoryColorStyle(tag).pill"
+            :class="getTagColorStyle(tag).pill"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
             <span class="truncate">{{ tag }}</span>
             <button
               type="button"
               :aria-label="`移除标签 ${tag}`"
               class="rounded-ylf-pill opacity-75 shrink-0 grid h-4 w-4 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft/80 hover:opacity-100"
-              @click="handleRemoveCategory(tag)"
+              @click="handleRemoveTag(tag)"
             >
               <span class="i-lucide-x size-3" />
             </button>
           </span>
         </div>
 
-        <form class="flex gap-1.5" @submit.prevent="handleAddCategory()">
+        <form class="flex gap-1.5" @submit.prevent="handleAddTag()">
           <input
-            v-model="newCategoryInput"
+            v-model="newTagInput"
             type="text"
             maxlength="64"
-            :disabled="categoriesDraft.length >= MAX_TASK_CATEGORIES"
-            :placeholder="categoriesDraft.length >= MAX_TASK_CATEGORIES ? `已达 ${MAX_TASK_CATEGORIES} 个标签上限` : '添加标签（如 工作、红色类别）…'"
+            :disabled="tagsDraft.length >= MAX_TASK_TAGS"
+            :placeholder="tagsDraft.length >= MAX_TASK_TAGS ? `已达 ${MAX_TASK_TAGS} 个标签上限` : '添加标签（如 工作、红色类别）…'"
             class="text-xs text-fg px-2.5 py-1.5 outline-none border border-border rounded-ylf-xs bg-[var(--todo-well-bg)] flex-1 min-w-0 focus:border-brand focus:bg-surface disabled:opacity-55"
-            @keydown.enter="handleCategoryEnter"
+            @keydown.enter="handleTagEnter"
           >
           <button
             type="submit"
-            :disabled="!newCategoryInput.trim() || categoriesDraft.length >= MAX_TASK_CATEGORIES"
+            :disabled="!newTagInput.trim() || tagsDraft.length >= MAX_TASK_TAGS"
             class="text-xs text-brand font-medium px-2.5 rounded-ylf-xs bg-brand-soft cursor-pointer disabled:opacity-45"
           >
             添加
           </button>
         </form>
 
-        <div v-if="suggestedCategories.length && categoriesDraft.length < MAX_TASK_CATEGORIES" class="pt-1 flex flex-wrap gap-1.5 items-center">
+        <div v-if="suggestedTags.length && tagsDraft.length < MAX_TASK_TAGS" class="pt-1 flex flex-wrap gap-1.5 items-center">
           <span class="text-[11px] text-fg-subtle">推荐：</span>
           <button
-            v-for="tag in suggestedCategories"
+            v-for="tag in suggestedTags"
             :key="tag"
             type="button"
             class="text-[11px] px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1 cursor-pointer transition items-center hover:opacity-85"
-            :class="getCategoryColorStyle(tag).pill"
-            @click="handleAddCategory(tag)"
+            :class="getTagColorStyle(tag).pill"
+            @click="handleAddTag(tag)"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getCategoryColorStyle(tag).dot" aria-hidden="true" />
+            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
             <span>+ {{ tag }}</span>
           </button>
         </div>
@@ -835,7 +836,7 @@ async function handleOverwriteFromConflict() {
 
       <div class="text-[11px] text-fg-muted p-3 border border-border/60 rounded-ylf-sm bg-surface/70 space-y-1.5">
         <div class="flex gap-2 items-center">
-          <MemberAvatar :name="creatorName" :uid="task.createdByUid" size="xs" />
+          <MemberAvatar :name="creatorName" :uid="task.createdByUid" :avatar-url="creatorAvatarUrl" size="xs" />
           <span>由 {{ creatorName }} 提出</span>
         </div>
         <div>最近由 {{ updaterName }} 更新</div>
@@ -849,13 +850,13 @@ async function handleOverwriteFromConflict() {
       <button
         type="button"
         :disabled="!canDelete || deleting"
-        :title="canDelete ? '删除此待办' : '仅清单主人或该待办的提出人可删除'"
+        :title="canDelete ? '删除此待办' : '仅清单主人或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除）'"
         class="text-xs px-3 py-1.5 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center disabled:opacity-50 disabled:cursor-not-allowed"
         :class="canDelete ? 'text-danger-text bg-danger-soft hover:bg-danger/15' : 'text-fg-subtle bg-fg/5'"
         @click="handleDeleteTask"
       >
         <span class="i-lucide-trash-2 size-3.5" />
-        <span>{{ canDelete ? (deleting ? '删除中…' : '删除待办') : '仅主人/提出人可删' }}</span>
+        <span>{{ canDelete ? (deleting ? '删除中…' : '删除待办') : '暂无删除权限' }}</span>
       </button>
       <span class="text-[11px] text-fg-subtle">v{{ task.version }}</span>
     </footer>

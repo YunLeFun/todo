@@ -475,8 +475,8 @@ describe('microsoft-import mapper & deduplication', () => {
       },
       undefined,
     )
-    expect(taggedTask.categories).toHaveLength(20)
-    expect(taggedTask.categories?.slice(0, 3)).toEqual([
+    expect(taggedTask.tags).toHaveLength(20)
+    expect(taggedTask.tags?.slice(0, 3)).toEqual([
       'Work',
       'Café',
       'x'.repeat(64),

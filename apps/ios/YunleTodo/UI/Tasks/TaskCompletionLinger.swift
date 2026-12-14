@@ -118,35 +118,53 @@ nonisolated struct TaskCompletionLingerStore: Equatable, Sendable {
         plannedHorizon: PlannedHorizon? = nil,
         matchAnyHorizon: Bool = true
     ) -> [TodoTaskItem] {
+        displayedActiveItems(
+            baseActive: baseActive,
+            allItemsById: allTasksById,
+            plannedHorizon: plannedHorizon,
+            matchAnyHorizon: matchAnyHorizon
+        )
+    }
+
+    func displayedCompletedTasks(baseCompleted: [TodoTaskItem]) -> [TodoTaskItem] {
+        displayedCompletedItems(baseCompleted: baseCompleted)
+    }
+
+    func displayedActiveItems<Item: Identifiable>(
+        baseActive: [Item],
+        allItemsById: [String: Item],
+        plannedHorizon: PlannedHorizon? = nil,
+        matchAnyHorizon: Bool = true
+    ) -> [Item] where Item.ID == String {
         let spawnedIds = spawnedChildIds
         var result = baseActive.filter { !entries.keys.contains($0.id) && !spawnedIds.contains($0.id) }
 
-        var pending: [(entry: TaskCompletionLingerEntry, task: TodoTaskItem)] = entries.values
+        var pending: [(entry: TaskCompletionLingerEntry, item: Item)] = entries.values
             .sorted { $0.seq < $1.seq }
             .compactMap { entry in
                 if !matchAnyHorizon && entry.plannedHorizon != plannedHorizon {
                     return nil
                 }
-                guard let task = allTasksById[entry.taskId] else {
+                guard let item = allItemsById[entry.taskId] else {
                     return nil
                 }
-                return (entry, task)
+                return (entry, item)
             }
 
         var madeProgress = true
         while madeProgress && !pending.isEmpty {
             madeProgress = false
-            var remaining: [(entry: TaskCompletionLingerEntry, task: TodoTaskItem)] = []
+            var remaining: [(entry: TaskCompletionLingerEntry, item: Item)] = []
             for item in pending {
                 if let afterId = item.entry.insertAfterId {
                     if let afterIndex = result.firstIndex(where: { $0.id == afterId }) {
-                        result.insert(item.task, at: afterIndex + 1)
+                        result.insert(item.item, at: afterIndex + 1)
                         madeProgress = true
                     } else {
                         remaining.append(item)
                     }
                 } else {
-                    result.insert(item.task, at: 0)
+                    result.insert(item.item, at: 0)
                     madeProgress = true
                 }
             }
@@ -154,13 +172,13 @@ nonisolated struct TaskCompletionLingerStore: Equatable, Sendable {
         }
 
         for item in pending {
-            result.insert(item.task, at: 0)
+            result.insert(item.item, at: 0)
         }
 
         return result
     }
 
-    func displayedCompletedTasks(baseCompleted: [TodoTaskItem]) -> [TodoTaskItem] {
+    func displayedCompletedItems<Item: Identifiable>(baseCompleted: [Item]) -> [Item] where Item.ID == String {
         guard !entries.isEmpty else { return baseCompleted }
         return baseCompleted.filter { entries[$0.id] == nil }
     }

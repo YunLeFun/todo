@@ -47,11 +47,25 @@ export interface SessionScope {
   expectedSessionId?: string
 }
 
+export interface ProfileSyncScope extends SessionScope {
+  avatarUrl?: string | null
+}
+
 export interface SharedApiClient {
-  upsertProfile: (displayName: string, scope?: SessionScope) => Promise<{ displayName: string }>
+  upsertProfile: (displayName: string, scope?: ProfileSyncScope) => Promise<{ displayName: string, avatarUrl?: string | null }>
   listSharedLists: (scope?: SessionScope) => Promise<SharedListSummary[]>
-  createSharedList: (input: { id?: string, title: string, displayName?: string }, scope?: SessionScope) => Promise<SharedListSummary>
+  createSharedList: (input: { id?: string, title: string, displayName?: string, avatarUrl?: string | null }, scope?: SessionScope) => Promise<SharedListSummary>
+  updateSharedList: (
+    listId: string,
+    patch: { title?: string, allowCollaboratorDelete?: boolean, groupTags?: string[] },
+    scope?: SessionScope,
+  ) => Promise<SharedListSummary>
   renameSharedList: (listId: string, title: string, scope?: SessionScope) => Promise<SharedListSummary>
+  renameSharedListTag: (
+    listId: string,
+    input: { fromTag: string, toTag: string },
+    scope?: SessionScope,
+  ) => Promise<{ list: SharedListSummary, fromTag: string, toTag: string, updatedTaskCount: number }>
   deleteSharedList: (listId: string, scope?: SessionScope) => Promise<void>
   getSnapshot: (
     listId: string,
@@ -76,7 +90,7 @@ export interface SharedApiClient {
   listInvites: (listId: string, scope?: SessionScope) => Promise<SharedInviteMeta[]>
   revokeInvite: (listId: string, inviteId: string, scope?: SessionScope) => Promise<void>
   previewInvite: (token: string, scope?: SessionScope) => Promise<SharedInvitePreview>
-  joinInvite: (token: string, displayName?: string, scope?: SessionScope) => Promise<{ status: 'joined' | 'already_member', list: SharedListSummary }>
+  joinInvite: (token: string, displayName?: string, scope?: ProfileSyncScope) => Promise<{ status: 'joined' | 'already_member', list: SharedListSummary }>
   removeMember: (listId: string, targetUid: string, scope?: SessionScope) => Promise<void>
 }
 
@@ -164,10 +178,13 @@ export function createSharedApiClient(options: SharedApiClientOptions): SharedAp
 
   return {
     async upsertProfile(displayName, scope) {
-      return jsonRequest<{ displayName: string }>('/v1/shared-lists/me/profile', {
+      const payload: { displayName: string, avatarUrl?: string | null } = { displayName }
+      if (scope && Object.hasOwn(scope, 'avatarUrl') && scope.avatarUrl !== undefined)
+        payload.avatarUrl = scope.avatarUrl
+      return jsonRequest<{ displayName: string, avatarUrl?: string | null }>('/v1/shared-lists/me/profile', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ displayName }),
+        body: JSON.stringify(payload),
       }, scope)
     },
 
@@ -185,13 +202,29 @@ export function createSharedApiClient(options: SharedApiClientOptions): SharedAp
       return data.list
     },
 
-    async renameSharedList(listId, title, scope) {
+    async updateSharedList(listId, patch, scope) {
       const data = await jsonRequest<{ list: SharedListSummary }>(`/v1/shared-lists/${encodeURIComponent(listId)}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title }),
+        body: JSON.stringify(patch),
       }, scope)
       return data.list
+    },
+
+    async renameSharedList(listId, title, scope) {
+      return this.updateSharedList(listId, { title }, scope)
+    },
+
+    async renameSharedListTag(listId, input, scope) {
+      return jsonRequest<{ list: SharedListSummary, fromTag: string, toTag: string, updatedTaskCount: number }>(
+        `/v1/shared-lists/${encodeURIComponent(listId)}/tags/rename`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(input),
+        },
+        scope,
+      )
     },
 
     async deleteSharedList(listId, scope) {
@@ -280,6 +313,11 @@ export function createSharedApiClient(options: SharedApiClientOptions): SharedAp
           ...(displayName?.trim()
             ? {
                 displayName: displayName.trim(),
+              }
+            : {}),
+          ...(scope && Object.hasOwn(scope, 'avatarUrl') && scope.avatarUrl
+            ? {
+                avatarUrl: scope.avatarUrl,
               }
             : {}),
         }),

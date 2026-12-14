@@ -100,7 +100,7 @@ async function handleSignIn() {
                 <span>分工与权限边界</span>
               </h4>
               <p class="text-[11px] text-fg-muted leading-relaxed">
-                拥有者与协作者都可新建、编辑、完成、指派负责人；仅清单拥有者或待办创建者可删除对应待办；仅拥有者可重命名清单、管理/撤销邀请、移除成员或解散清单。
+                拥有者与协作者都可新建、编辑、完成、指派负责人；默认仅清单拥有者或待办创建者可删除对应待办（拥有者可在「分享与成员」中开启允许协作者删除任意待办）；仅拥有者可重命名清单、管理/撤销邀请、移除成员或解散清单。
               </p>
             </div>
             <div class="p-3 border border-border/80 rounded-ylf bg-bg-soft/40 space-y-1.5">

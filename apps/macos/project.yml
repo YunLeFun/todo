@@ -40,6 +40,7 @@ targets:
       - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCheckbox.swift
       - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCoordinator.swift
       - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionLinger.swift
+      - path: ../ios/YunleTodo/UI/Tasks/TaskRowChrome.swift
       - path: ../ios/YunleTodo/UI/Detail/TodoAttachmentStripView.swift
       - path: ../ios/YunleTodo/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources

@@ -1,6 +1,8 @@
 using System.Globalization;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 
 namespace YunleTodo.Core.Models;
 
@@ -233,8 +235,10 @@ public sealed record TodoCloudAttachment
     public string DisplayLabel => $"{Name} ({Math.Max(1, Size / 1024)} KB)";
 }
 
-public sealed record TodoTaskValue
+public sealed record TodoTaskValue : IJsonOnDeserialized
 {
+    private IReadOnlyList<string>? _tags;
+
     [JsonPropertyName("title")]
     public required string Title { get; init; }
 
@@ -277,9 +281,13 @@ public sealed record TodoTaskValue
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? MyDayDate { get; init; }
 
-    [JsonPropertyName("categories")]
+    [JsonPropertyName("tags")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public IReadOnlyList<string>? Categories { get; init; }
+    public IReadOnlyList<string>? Tags
+    {
+        get => _tags;
+        init => _tags = value;
+    }
 
     [JsonPropertyName("checklistItems")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -299,6 +307,24 @@ public sealed record TodoTaskValue
 
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? AdditionalProperties { get; init; }
+
+    void IJsonOnDeserialized.OnDeserialized()
+    {
+        if (AdditionalProperties is null || !AdditionalProperties.Remove("categories", out var legacyCategories))
+            return;
+
+        if (_tags is null && legacyCategories.ValueKind == JsonValueKind.Array)
+        {
+            var extracted = new List<string>();
+            foreach (var item in legacyCategories.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { } s)
+                    extracted.Add(s);
+            }
+            if (extracted.Count > 0)
+                _tags = extracted;
+        }
+    }
 
     [JsonIgnore]
     public bool IsCompleted => Status == TodoStatus.Completed;
@@ -480,4 +506,365 @@ public static class TodoJson
 
     public static string Iso8601NowString(DateTimeOffset? now = null) =>
         (now ?? DateTimeOffset.UtcNow).UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+}
+
+public enum TodoTagFilterKind
+{
+    All,
+    Uncategorized,
+    Tag,
+}
+
+public readonly record struct TodoTagFilter(TodoTagFilterKind Kind, string? Tag = null)
+{
+    public static TodoTagFilter All => new(TodoTagFilterKind.All, null);
+    public static TodoTagFilter Uncategorized => new(TodoTagFilterKind.Uncategorized, null);
+    public static TodoTagFilter ForTag(string tag) => new(TodoTagFilterKind.Tag, tag);
+
+    public bool IsAll => Kind == TodoTagFilterKind.All;
+    public string? SelectedTagString => Kind == TodoTagFilterKind.Tag ? Tag : null;
+
+    public bool Matches(IEnumerable<string>? tags)
+    {
+        var clean = TodoTagHelper.ReadTaskTags(tags);
+        if (Kind == TodoTagFilterKind.Uncategorized)
+            return clean.Count == 0;
+        if (Kind == TodoTagFilterKind.Tag && !string.IsNullOrWhiteSpace(Tag))
+        {
+            var targetKey = TodoTagHelper.TagKey(Tag);
+            return clean.Any(t => string.Equals(TodoTagHelper.TagKey(t), targetKey, StringComparison.OrdinalIgnoreCase));
+        }
+        return true;
+    }
+}
+
+public enum TodoTaskViewMode
+{
+    Flat,
+    ByTag,
+}
+
+public sealed record TodoTagCountItem(string Label, int Count);
+
+public sealed record QuickAddParseResult(string Title, IReadOnlyList<string> Tags);
+
+public sealed record TrailingTagQuery(string Query, int RangeStart, int RangeEnd);
+
+public sealed record TagGroupBucket<T>(
+    string Id,
+    string Label,
+    string? Tag,
+    bool IsPinned,
+    bool IsUncategorized,
+    IReadOnlyList<T> Items);
+
+public static class TodoTagHelper
+{
+    public const int MaxCount = 10;
+    public const int MaxLength = 32;
+    public const int MaxGroupTags = 50;
+    public const string UncategorizedLabel = "未分类";
+
+    public static readonly IReadOnlyList<string> Presets =
+    [
+        "红色类别",
+        "橙色类别",
+        "黄色类别",
+        "绿色类别",
+        "蓝色类别",
+        "紫色类别",
+    ];
+
+    private static readonly Regex QuickAddTagTokenRegex = new(@"(?:^|\s)([#＃][^\s#＃]+)", RegexOptions.Compiled);
+    private static readonly Regex TrailingTagQueryRegex = new(@"(?:^|\s)([#＃]([^\s#＃]*))$", RegexOptions.Compiled);
+    private static readonly Regex MultiSpaceRegex = new(@"[ \t]{2,}", RegexOptions.Compiled);
+    private static readonly Regex ControlSpaceRegex = new(@"[\r\n\t]+", RegexOptions.Compiled);
+
+    public static string StripUnsafeCharacters(string raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            return "";
+        var sb = new StringBuilder(raw.Length);
+        foreach (var ch in raw)
+        {
+            if (ch != '\0')
+                sb.Append(ch);
+        }
+        return sb.ToString();
+    }
+
+    public static string NormalizeSingle(string raw, int? maxLength = MaxLength)
+    {
+        var safe = StripUnsafeCharacters(raw).Normalize(NormalizationForm.FormC);
+        var collapsed = ControlSpaceRegex.Replace(safe, " ").Trim();
+        var cleaned = collapsed.TrimStart('#', '＃', ' ', '\t').Trim();
+        if (string.IsNullOrEmpty(cleaned))
+            return "";
+        if (maxLength.HasValue && cleaned.Length > maxLength.Value)
+            cleaned = cleaned[..maxLength.Value].TrimEnd();
+        return cleaned;
+    }
+
+    public static IReadOnlyList<string> ReadTaskTags(IEnumerable<string>? raw)
+    {
+        if (raw is null)
+            return [];
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in raw)
+        {
+            if (string.IsNullOrWhiteSpace(item))
+                continue;
+            var cleaned = ControlSpaceRegex.Replace(StripUnsafeCharacters(item).Normalize(NormalizationForm.FormC), " ").Trim();
+            if (string.IsNullOrEmpty(cleaned))
+                continue;
+            if (seen.Add(cleaned))
+                result.Add(cleaned);
+        }
+        return result;
+    }
+
+    public static IReadOnlyList<string> Normalize(IEnumerable<string>? raw, int maxItems = MaxCount, int? maxLength = MaxLength)
+    {
+        if (raw is null)
+            return [];
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in raw)
+        {
+            var cleaned = NormalizeSingle(item, maxLength);
+            if (string.IsNullOrEmpty(cleaned))
+                continue;
+            if (seen.Add(cleaned))
+            {
+                result.Add(cleaned);
+                if (result.Count >= maxItems)
+                    break;
+            }
+        }
+        return result;
+    }
+
+    public static IReadOnlyList<string> NormalizeGroupTags(IEnumerable<string>? rawTags) =>
+        Normalize(rawTags, MaxGroupTags, MaxLength);
+
+    public static string TagKey(string raw)
+    {
+        var safe = StripUnsafeCharacters(raw).Normalize(NormalizationForm.FormC);
+        return ControlSpaceRegex.Replace(safe, " ").Trim().ToLowerInvariant();
+    }
+
+    public static IReadOnlyList<TodoTagCountItem> TagCountsFromLists(IEnumerable<IEnumerable<string>> tagLists)
+    {
+        var counts = new Dictionary<string, (string Label, int Count)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var list in tagLists)
+        {
+            foreach (var tag in ReadTaskTags(list))
+            {
+                if (counts.TryGetValue(tag, out var existing))
+                    counts[tag] = (existing.Label, existing.Count + 1);
+                else
+                    counts[tag] = (tag, 1);
+            }
+        }
+        return counts.Values
+            .OrderByDescending(v => v.Count)
+            .ThenBy(v => v.Label, StringComparer.OrdinalIgnoreCase)
+            .Select(v => new TodoTagCountItem(v.Label, v.Count))
+            .ToList();
+    }
+
+    public static QuickAddParseResult ParseQuickAddTags(string rawInput, IEnumerable<string>? presetTags = null)
+    {
+        var trimmed = rawInput.Trim();
+        var presetList = ReadTaskTags(presetTags);
+        if (string.IsNullOrEmpty(trimmed))
+            return new QuickAddParseResult("", presetList);
+
+        var matches = QuickAddTagTokenRegex.Matches(trimmed);
+        if (matches.Count == 0)
+            return new QuickAddParseResult(trimmed, presetList);
+
+        var extracted = new List<string>();
+        var sb = new StringBuilder(trimmed);
+        for (var i = matches.Count - 1; i >= 0; i--)
+        {
+            var group = matches[i].Groups[1];
+            if (!group.Success)
+                continue;
+            var clean = NormalizeSingle(group.Value, MaxLength);
+            if (!string.IsNullOrEmpty(clean))
+            {
+                extracted.Insert(0, clean);
+                sb.Remove(group.Index, group.Length);
+            }
+        }
+
+        var strippedTitle = MultiSpaceRegex.Replace(sb.ToString(), " ").Trim();
+        if (string.IsNullOrEmpty(strippedTitle))
+            return new QuickAddParseResult(trimmed, presetList);
+
+        var normalizedExtracted = Normalize(extracted, MaxCount, MaxLength);
+        var resultTags = new List<string>(presetList);
+        var seen = new HashSet<string>(resultTags, StringComparer.OrdinalIgnoreCase);
+        foreach (var tag in normalizedExtracted)
+        {
+            if (seen.Add(tag))
+            {
+                resultTags.Add(tag);
+                if (resultTags.Count >= MaxCount)
+                    break;
+            }
+        }
+        return new QuickAddParseResult(strippedTitle, resultTags);
+    }
+
+    public static TrailingTagQuery? DetectTrailingTagQuery(string rawInput)
+    {
+        if (string.IsNullOrEmpty(rawInput))
+            return null;
+        var match = TrailingTagQueryRegex.Match(rawInput);
+        if (!match.Success)
+            return null;
+        var tokenGroup = match.Groups[1];
+        var queryGroup = match.Groups[2];
+        if (!tokenGroup.Success)
+            return null;
+        var query = NormalizeSingle(queryGroup.Success ? queryGroup.Value : "", maxLength: null);
+        return new TrailingTagQuery(query, tokenGroup.Index, tokenGroup.Index + tokenGroup.Length);
+    }
+
+    public static IReadOnlyList<string> AutocompleteCandidates(
+        string query,
+        IEnumerable<string>? groupTags = null,
+        IEnumerable<string>? existingTags = null,
+        IEnumerable<string>? excludeTags = null,
+        int limit = 8)
+    {
+        var needle = NormalizeSingle(query, maxLength: null).ToLowerInvariant();
+        var excluded = new HashSet<string>(
+            (excludeTags ?? []).Select(TagKey).Where(k => !string.IsNullOrEmpty(k)),
+            StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<string>();
+        var ordered = (groupTags ?? []).Concat(existingTags ?? []).Concat(Presets);
+        foreach (var raw in ordered)
+        {
+            var clean = NormalizeSingle(raw, maxLength: null);
+            if (string.IsNullOrEmpty(clean))
+                continue;
+            var key = clean.ToLowerInvariant();
+            if (excluded.Contains(key) || !seen.Add(key))
+                continue;
+            if (!string.IsNullOrEmpty(needle) && !key.Contains(needle, StringComparison.OrdinalIgnoreCase))
+                continue;
+            result.Add(clean);
+            if (result.Count >= limit)
+                break;
+        }
+        return result;
+    }
+
+    public static string ApplyTagAutocomplete(string rawInput, string selectedTag)
+    {
+        var cleanTag = NormalizeSingle(selectedTag, MaxLength);
+        if (string.IsNullOrEmpty(cleanTag))
+            return rawInput;
+        var trailing = DetectTrailingTagQuery(rawInput);
+        if (trailing is null)
+        {
+            var prefix = rawInput.TrimEnd();
+            return string.IsNullOrEmpty(prefix) ? $"#{cleanTag} " : $"{prefix} #{cleanTag} ";
+        }
+        return string.Concat(rawInput.AsSpan(0, trailing.RangeStart), $"#{cleanTag} ");
+    }
+
+    public static IReadOnlyList<TagGroupBucket<T>> GroupTasksByTag<T>(
+        IEnumerable<T> items,
+        Func<T, IEnumerable<string>> tagsForItem,
+        IEnumerable<string>? groupTags = null,
+        TodoTagFilter? tagFilter = null,
+        string? searchQuery = null)
+    {
+        var pinned = NormalizeGroupTags(groupTags);
+        var pinnedKeys = new List<string>();
+        var bucketOrder = new List<string>();
+        var bucketMap = new Dictionary<string, List<T>>(StringComparer.OrdinalIgnoreCase);
+        var bucketMeta = new Dictionary<string, (string Label, bool IsPinned)>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var tag in pinned)
+        {
+            var key = TagKey(tag);
+            if (string.IsNullOrEmpty(key) || bucketMap.ContainsKey(key))
+                continue;
+            pinnedKeys.Add(key);
+            bucketOrder.Add(key);
+            bucketMap[key] = [];
+            bucketMeta[key] = (tag, true);
+        }
+
+        var uncategorized = new List<T>();
+        foreach (var item in items)
+        {
+            var cleanTags = ReadTaskTags(tagsForItem(item));
+            if (cleanTags.Count == 0)
+            {
+                uncategorized.Add(item);
+                continue;
+            }
+            var matchedPinned = pinnedKeys.FirstOrDefault(pKey => cleanTags.Any(t => string.Equals(TagKey(t), pKey, StringComparison.OrdinalIgnoreCase)));
+            if (matchedPinned is not null)
+            {
+                bucketMap[matchedPinned].Add(item);
+                continue;
+            }
+            var firstTag = cleanTags[0];
+            var firstKey = TagKey(firstTag);
+            if (!bucketMap.TryGetValue(firstKey, out var list))
+            {
+                list = [];
+                bucketMap[firstKey] = list;
+                bucketOrder.Add(firstKey);
+                bucketMeta[firstKey] = (firstTag, false);
+            }
+            list.Add(item);
+        }
+
+        var filter = tagFilter ?? TodoTagFilter.All;
+        var hasSearch = !string.IsNullOrWhiteSpace(searchQuery);
+        var filterKey = filter.SelectedTagString is { } ft ? TagKey(ft) : null;
+        var result = new List<TagGroupBucket<T>>();
+
+        foreach (var key in bucketOrder)
+        {
+            var bucketItems = bucketMap[key];
+            var meta = bucketMeta[key];
+            var include = filter.Kind == TodoTagFilterKind.All && !hasSearch
+                ? (meta.IsPinned || bucketItems.Count > 0)
+                : (bucketItems.Count > 0 || (!hasSearch && meta.IsPinned && filter.Kind == TodoTagFilterKind.Tag && filterKey is not null && string.Equals(TagKey(meta.Label), filterKey, StringComparison.OrdinalIgnoreCase)));
+            if (include)
+            {
+                result.Add(new TagGroupBucket<T>(
+                    Id: $"tag:{key}",
+                    Label: meta.Label,
+                    Tag: meta.Label,
+                    IsPinned: meta.IsPinned,
+                    IsUncategorized: false,
+                    Items: bucketItems));
+            }
+        }
+
+        if (uncategorized.Count > 0)
+        {
+            result.Add(new TagGroupBucket<T>(
+                Id: "uncategorized",
+                Label: UncategorizedLabel,
+                Tag: null,
+                IsPinned: false,
+                IsUncategorized: true,
+                Items: uncategorized));
+        }
+
+        return result;
+    }
 }

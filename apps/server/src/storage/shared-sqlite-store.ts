@@ -7,6 +7,7 @@ import type {
   SharedTaskRecord,
 } from '../shared/types.js'
 import type {
+  ExtraSharedProfileRow,
   RawSharedInviteRow,
   RawSharedListInventoryRow,
   RawSharedListRow,
@@ -15,7 +16,7 @@ import type {
   RawSharedTaskRow,
 } from './shared-sql-common.js'
 import { SharedStorageNotReadyError } from '../shared/types.js'
-import { MAX_SHARED_TASK_VALUE_BYTES } from '../shared/validation.js'
+import { MAX_SHARED_TASK_VALUE_BYTES, rewriteTagArray } from '../shared/validation.js'
 import { StoreBadRequestError } from '../todo/store.js'
 import { measurePgJsonbTextBytes } from '../todo/validation.js'
 import {
@@ -26,6 +27,7 @@ import {
   mapSharedListInventoryRow,
   mapSharedTaskRow,
   matchesKnownRevision,
+  parseGroupTagsJson,
   resolveEffectiveSharedTaskValue,
   subtractDaysIso,
 } from './shared-sql-common.js'
@@ -85,6 +87,7 @@ export function createNodeSqliteSharedStore(
     const row = db.prepare(
       `SELECT
          l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
+         l.allow_collaborator_delete, l.group_tags_json,
          l.created_at, l.updated_at, l.deleted_at,
          m.role, m.membership_instance_id,
          (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
@@ -99,17 +102,18 @@ export function createNodeSqliteSharedStore(
       return null
 
     const previewRows = db.prepare(
-      `SELECT m.list_id, m.uid, m.role, p.display_name
+      `SELECT m.list_id, m.uid, m.role, p.display_name, p.avatar_url
        FROM shared_list_members m
        LEFT JOIN shared_user_profiles p ON p.uid = m.uid
        WHERE m.list_id = ? AND m.removed_at IS NULL
        ORDER BY CASE WHEN m.role = 'owner' THEN 0 ELSE 1 END, m.joined_at ASC, m.uid ASC
        LIMIT 5`,
-    ).all(listId) as Array<{ list_id: string, uid: string, role: string, display_name: string | null }>
+    ).all(listId) as Array<{ list_id: string, uid: string, role: string, display_name: string | null, avatar_url: string | null }>
 
     const preview: SharedMemberPreview[] = previewRows.map(r => ({
       uid: r.uid,
       displayName: r.display_name?.trim() || '协作者',
+      avatarUrl: r.avatar_url?.trim() || null,
       role: r.role === 'owner'
         ? 'owner'
         : 'editor',
@@ -127,23 +131,33 @@ export function createNodeSqliteSharedStore(
   }
 
   return {
-    async upsertSharedProfile(uid, displayName, nowIso) {
+    async upsertSharedProfile(uid, displayName, nowIso, avatar) {
       return immediate(() => {
         const cleanName = displayName.trim()
+        const updateAvatar = Boolean(avatar?.update)
         const existing = db.prepare(
-          `SELECT display_name FROM shared_user_profiles WHERE uid = ?`,
-        ).get(uid) as { display_name: string } | undefined
+          `SELECT display_name, avatar_url FROM shared_user_profiles WHERE uid = ?`,
+        ).get(uid) as { display_name: string, avatar_url: string | null } | undefined
+
+        const nextAvatarUrl = updateAvatar
+          ? (avatar?.url ?? null)
+          : (existing?.avatar_url ?? null)
 
         db.prepare(
-          `INSERT INTO shared_user_profiles (uid, display_name, updated_at)
-           VALUES (?, ?, ?)
+          `INSERT INTO shared_user_profiles (uid, display_name, avatar_url, updated_at)
+           VALUES (?, ?, ?, ?)
            ON CONFLICT(uid) DO UPDATE SET
              display_name = excluded.display_name,
+             avatar_url = CASE
+               WHEN ? = 1 THEN excluded.avatar_url
+               ELSE shared_user_profiles.avatar_url
+             END,
              updated_at = excluded.updated_at`,
-        ).run(uid, cleanName, nowIso)
+        ).run(uid, cleanName, nextAvatarUrl, nowIso, updateAvatar ? 1 : 0)
 
         const affectedUids = new Set<string>()
-        if (!existing || existing.display_name !== cleanName) {
+        const prevAvatarUrl = existing?.avatar_url ?? null
+        if (!existing || existing.display_name !== cleanName || prevAvatarUrl !== nextAvatarUrl) {
           const listRows = db.prepare(
             `SELECT l.id
              FROM shared_lists l
@@ -179,6 +193,7 @@ export function createNodeSqliteSharedStore(
 
         return {
           displayName: cleanName,
+          avatarUrl: nextAvatarUrl,
           affectedUids: [...affectedUids],
         }
       })
@@ -189,6 +204,7 @@ export function createNodeSqliteSharedStore(
         const rows = db.prepare(
           `SELECT
              l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
+             l.allow_collaborator_delete, l.group_tags_json,
              l.created_at, l.updated_at, l.deleted_at,
              m.role, m.membership_instance_id,
              (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
@@ -206,12 +222,12 @@ export function createNodeSqliteSharedStore(
 
         const placeholders = rows.map(() => '?').join(', ')
         const previewRows = db.prepare(
-          `SELECT m.list_id, m.uid, m.role, p.display_name
+          `SELECT m.list_id, m.uid, m.role, p.display_name, p.avatar_url
            FROM shared_list_members m
            LEFT JOIN shared_user_profiles p ON p.uid = m.uid
            WHERE m.list_id IN (${placeholders}) AND m.removed_at IS NULL
            ORDER BY CASE WHEN m.role = 'owner' THEN 0 ELSE 1 END, m.joined_at ASC, m.uid ASC`,
-        ).all(...rows.map(r => r.id)) as Array<{ list_id: string, uid: string, role: string, display_name: string | null }>
+        ).all(...rows.map(r => r.id)) as Array<{ list_id: string, uid: string, role: string, display_name: string | null, avatar_url: string | null }>
 
         const previewsByList = mapPreviewMembers(previewRows)
         return rows.map(row => mapSharedListInventoryRow(row, previewsByList.get(row.id) ?? []))
@@ -221,15 +237,19 @@ export function createNodeSqliteSharedStore(
     async createSharedList(input) {
       return immediate(() => {
         db.prepare(
-          `INSERT INTO shared_user_profiles (uid, display_name, updated_at)
-           VALUES (?, ?, ?)
+          `INSERT INTO shared_user_profiles (uid, display_name, avatar_url, updated_at)
+           VALUES (?, ?, ?, ?)
            ON CONFLICT(uid) DO UPDATE SET
              display_name = CASE
                WHEN TRIM(shared_user_profiles.display_name) = '' THEN excluded.display_name
                ELSE shared_user_profiles.display_name
              END,
+             avatar_url = CASE
+               WHEN COALESCE(TRIM(shared_user_profiles.avatar_url), '') = '' THEN excluded.avatar_url
+               ELSE shared_user_profiles.avatar_url
+             END,
              updated_at = excluded.updated_at`,
-        ).run(input.ownerUid, input.ownerDisplayName.trim(), input.nowIso)
+        ).run(input.ownerUid, input.ownerDisplayName.trim(), input.ownerAvatarUrl ?? null, input.nowIso)
 
         const existing = db.prepare(
           `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, created_at, updated_at, deleted_at
@@ -279,10 +299,10 @@ export function createNodeSqliteSharedStore(
       })
     },
 
-    async renameSharedList(uid, listId, title, nowIso) {
+    async updateSharedList(uid, listId, patch, nowIso) {
       return immediate(() => {
         const listRow = db.prepare(
-          `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, created_at, updated_at, deleted_at
+          `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, allow_collaborator_delete, group_tags_json, created_at, updated_at, deleted_at
            FROM shared_lists WHERE id = ?`,
         ).get(listId) as RawSharedListRow | undefined
         if (!listRow || listRow.deleted_at !== null)
@@ -293,16 +313,112 @@ export function createNodeSqliteSharedStore(
         ).get(listId, uid) as RawSharedMemberRow | undefined
         if (!member)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (member.role !== 'owner')
+
+        const needsOwner = patch.title !== undefined || patch.allowCollaboratorDelete !== undefined
+        if (needsOwner && member.role !== 'owner')
           return { status: 'forbidden', error: 'owner_required' }
 
+        const nextTitle = patch.title ?? listRow.title
+        const nextAllow = patch.allowCollaboratorDelete !== undefined
+          ? (patch.allowCollaboratorDelete ? 1 : 0)
+          : Number(Boolean(listRow.allow_collaborator_delete))
+        const nextGroupTagsJson = patch.groupTags !== undefined
+          ? JSON.stringify(patch.groupTags)
+          : (listRow.group_tags_json ?? '[]')
+
         db.prepare(
-          `UPDATE shared_lists SET title = ?, list_revision = list_revision + 1, updated_at = ? WHERE id = ?`,
-        ).run(title, nowIso, listId)
+          `UPDATE shared_lists
+           SET title = ?, allow_collaborator_delete = ?, group_tags_json = ?, list_revision = list_revision + 1, updated_at = ?
+           WHERE id = ?`,
+        ).run(nextTitle, nextAllow, nextGroupTagsJson, nowIso, listId)
 
         return {
           status: 'ok',
           list: readListSummary(listId, uid)!,
+          notifyUids: readActiveMemberUids(listId),
+        }
+      })
+    },
+
+    async renameSharedListTag(uid, listId, input, nowIso) {
+      return immediate(() => {
+        const listRow = db.prepare(
+          `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, allow_collaborator_delete, group_tags_json, created_at, updated_at, deleted_at
+           FROM shared_lists WHERE id = ?`,
+        ).get(listId) as RawSharedListRow | undefined
+        if (!listRow || listRow.deleted_at !== null)
+          return { status: 'forbidden', error: 'not_a_member' }
+
+        const member = db.prepare(
+          `SELECT * FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`,
+        ).get(listId, uid) as RawSharedMemberRow | undefined
+        if (!member)
+          return { status: 'forbidden', error: 'not_a_member' }
+
+        const currentGroupTags = parseGroupTagsJson(listRow.group_tags_json)
+        const groupRewrite = rewriteTagArray(currentGroupTags, input.fromTag, input.toTag)
+
+        const taskRows = db.prepare(
+          `SELECT list_id, id, version, value_json, created_by_uid, updated_by_uid, completed_by_uid, completed_at, created_at, updated_at, deleted_at
+           FROM shared_tasks WHERE list_id = ? AND deleted_at IS NULL`,
+        ).all(listId) as unknown as RawSharedTaskRow[]
+
+        const pendingTaskUpdates: Array<{ id: string, valueJson: string }> = []
+        const textEncoder = new TextEncoder()
+        for (const row of taskRows) {
+          if (!row.value_json)
+            continue
+          const parsed = JSON.parse(row.value_json) as Record<string, unknown>
+          const rawTags = Array.isArray(parsed.tags)
+            ? parsed.tags.filter((item): item is string => typeof item === 'string')
+            : []
+          if (rawTags.length === 0)
+            continue
+          const rewritten = rewriteTagArray(rawTags, input.fromTag, input.toTag)
+          if (!rewritten.changed)
+            continue
+
+          const nextValue = { ...parsed, tags: rewritten.next }
+          const serialized = JSON.stringify(nextValue)
+          if (
+            textEncoder.encode(serialized).byteLength > MAX_SHARED_TASK_VALUE_BYTES
+            || measurePgJsonbTextBytes(nextValue) > MAX_SHARED_TASK_VALUE_BYTES
+          ) {
+            return { status: 'error', error: 'payload_too_large' }
+          }
+          pendingTaskUpdates.push({ id: row.id, valueJson: serialized })
+        }
+
+        if (!groupRewrite.changed && pendingTaskUpdates.length === 0) {
+          return {
+            status: 'ok',
+            list: readListSummary(listId, uid)!,
+            updatedTaskCount: 0,
+            listRevision: String(listRow.list_revision),
+            notifyUids: [],
+          }
+        }
+
+        const updateTaskStmt = db.prepare(
+          `UPDATE shared_tasks
+           SET value_json = ?, version = version + 1, updated_by_uid = ?, updated_at = ?
+           WHERE list_id = ? AND id = ? AND deleted_at IS NULL`,
+        )
+        for (const update of pendingTaskUpdates)
+          updateTaskStmt.run(update.valueJson, uid, nowIso, listId, update.id)
+
+        db.prepare(
+          `UPDATE shared_lists
+           SET group_tags_json = ?, list_revision = list_revision + 1, updated_at = ?
+           WHERE id = ?`,
+        ).run(JSON.stringify(groupRewrite.next), nowIso, listId)
+
+        const updatedList = readListSummary(listId, uid)!
+        return {
+          status: 'ok',
+          list: updatedList,
+          updatedTaskCount: pendingTaskUpdates.length,
+          listRevision: updatedList.listRevision,
           notifyUids: readActiveMemberUids(listId),
         }
       })
@@ -339,7 +455,7 @@ export function createNodeSqliteSharedStore(
     async getSharedListSnapshot(uid, listId, knownRevision) {
       return readTx(() => {
         const listRow = db.prepare(
-          `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, created_at, updated_at, deleted_at
+          `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, allow_collaborator_delete, group_tags_json, created_at, updated_at, deleted_at
            FROM shared_lists WHERE id = ?`,
         ).get(listId) as RawSharedListRow | undefined
         if (!listRow || listRow.deleted_at !== null)
@@ -362,7 +478,7 @@ export function createNodeSqliteSharedStore(
         ).all(listId) as unknown as RawSharedTaskRow[]
 
         const memberRows = db.prepare(
-          `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.joined_at, m.removed_at, m.updated_at, p.display_name
+          `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.joined_at, m.removed_at, m.updated_at, p.display_name, p.avatar_url
            FROM shared_list_members m
            LEFT JOIN shared_user_profiles p ON p.uid = m.uid
            WHERE m.list_id = ?`,
@@ -388,14 +504,18 @@ export function createNodeSqliteSharedStore(
         }
 
         const missingProfileUids = [...neededUids].filter(u => !memberMap.has(u))
-        const extraProfiles = new Map<string, string>()
+        const extraProfiles = new Map<string, ExtraSharedProfileRow>()
         if (missingProfileUids.length > 0) {
           const placeholders = missingProfileUids.map(() => '?').join(', ')
           const profileRows = db.prepare(
-            `SELECT uid, display_name FROM shared_user_profiles WHERE uid IN (${placeholders})`,
-          ).all(...missingProfileUids) as Array<{ uid: string, display_name: string }>
-          for (const p of profileRows)
-            extraProfiles.set(p.uid, p.display_name)
+            `SELECT uid, display_name, avatar_url FROM shared_user_profiles WHERE uid IN (${placeholders})`,
+          ).all(...missingProfileUids) as Array<{ uid: string, display_name: string, avatar_url: string | null }>
+          for (const p of profileRows) {
+            extraProfiles.set(p.uid, {
+              displayName: p.display_name,
+              avatarUrl: p.avatar_url ?? null,
+            })
+          }
         }
 
         const members = buildSnapshotMembers(neededUids, memberMap, extraProfiles)
@@ -410,6 +530,8 @@ export function createNodeSqliteSharedStore(
               : 'editor',
             membershipInstanceId: member.membership_instance_id,
             listRevision: revisionStr,
+            allowCollaboratorDelete: Boolean(listRow.allow_collaborator_delete),
+            groupTags: parseGroupTagsJson(listRow.group_tags_json),
             updatedAt: listRow.updated_at,
           },
           members,
@@ -422,7 +544,7 @@ export function createNodeSqliteSharedStore(
     async applySharedTaskMutation(input) {
       return immediate(() => {
         const listRow = db.prepare(
-          `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, created_at, updated_at, deleted_at
+          `SELECT id, owner_uid, title, CAST(list_revision AS TEXT) AS list_revision, allow_collaborator_delete, created_at, updated_at, deleted_at
            FROM shared_lists WHERE id = ?`,
         ).get(input.listId) as RawSharedListRow | undefined
         if (!listRow || listRow.deleted_at !== null)
@@ -478,8 +600,13 @@ export function createNodeSqliteSharedStore(
         }
 
         if (input.value === null) {
-          if (member.role !== 'owner' && taskRow!.created_by_uid !== input.actorUid)
+          if (
+            member.role !== 'owner'
+            && !listRow.allow_collaborator_delete
+            && taskRow!.created_by_uid !== input.actorUid
+          ) {
             return { status: 'forbidden', error: 'forbidden_delete' }
+          }
 
           db.prepare(
             `UPDATE shared_lists SET list_revision = list_revision + 1, updated_at = ? WHERE id = ?`,
@@ -500,7 +627,7 @@ export function createNodeSqliteSharedStore(
         else {
           const nextAssignee = input.value.assigneeUid?.trim() || null
           const prevValue = taskRow?.value_json
-            ? (JSON.parse(taskRow.value_json) as { assigneeUid?: string | null, status?: string, categories?: unknown })
+            ? (JSON.parse(taskRow.value_json) as { assigneeUid?: string | null, status?: string, tags?: unknown })
             : null
           const prevAssignee = prevValue?.assigneeUid?.trim() || null
 
@@ -546,7 +673,7 @@ export function createNodeSqliteSharedStore(
 
           const effectiveValue = resolveEffectiveSharedTaskValue(
             input.value,
-            taskRow ? prevValue?.categories : undefined,
+            taskRow ? prevValue?.tags : undefined,
           )
           const valueJson = JSON.stringify(effectiveValue)
           if (
@@ -815,8 +942,8 @@ export function createNodeSqliteSharedStore(
           ).get(listRow.id) as { cnt: number }).cnt,
         )
         const ownerProfile = db.prepare(
-          `SELECT display_name FROM shared_user_profiles WHERE uid = ?`,
-        ).get(listRow.owner_uid) as { display_name: string } | undefined
+          `SELECT display_name, avatar_url FROM shared_user_profiles WHERE uid = ?`,
+        ).get(listRow.owner_uid) as { display_name: string, avatar_url: string | null } | undefined
 
         return {
           status: 'ok',
@@ -824,6 +951,7 @@ export function createNodeSqliteSharedStore(
             listId: listRow.id,
             listTitle: listRow.title,
             ownerDisplayName: ownerProfile?.display_name?.trim() || '清单发起人',
+            ownerAvatarUrl: ownerProfile?.avatar_url?.trim() || null,
             memberCount,
             maxMembers: maxMembersPerList,
             alreadyMember,
@@ -853,15 +981,19 @@ export function createNodeSqliteSharedStore(
           return { status: 'error', error: 'invite_expired' }
 
         db.prepare(
-          `INSERT INTO shared_user_profiles (uid, display_name, updated_at)
-           VALUES (?, ?, ?)
+          `INSERT INTO shared_user_profiles (uid, display_name, avatar_url, updated_at)
+           VALUES (?, ?, ?, ?)
            ON CONFLICT(uid) DO UPDATE SET
              display_name = CASE
                WHEN TRIM(shared_user_profiles.display_name) = '' THEN excluded.display_name
                ELSE shared_user_profiles.display_name
              END,
+             avatar_url = CASE
+               WHEN COALESCE(TRIM(shared_user_profiles.avatar_url), '') = '' THEN excluded.avatar_url
+               ELSE shared_user_profiles.avatar_url
+             END,
              updated_at = excluded.updated_at`,
-        ).run(input.uid, input.displayName.trim(), input.nowIso)
+        ).run(input.uid, input.displayName.trim(), input.avatarUrl ?? null, input.nowIso)
 
         const existingMember = db.prepare(
           `SELECT * FROM shared_list_members WHERE list_id = ? AND uid = ?`,

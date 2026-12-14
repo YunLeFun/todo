@@ -3,10 +3,15 @@ import SwiftUI
 struct MacTodoSidebarView: View {
     @Bindable var container: TodoAppContainer
     @Binding var activeRoute: WorkspaceRoute
-    let onCreateList: () -> Void
+    let onCreateList: (TodoListGroupRef?) -> Void
     let onRenameList: (TodoListItem) -> Void
     let onDeleteList: (TodoListItem) -> Void
     let onCopyListToShared: (TodoListItem) -> Void
+    let onAssignListGroup: (TodoListItem, TodoListGroupRef?) -> Void
+    let onRequestNewGroupForList: (TodoListItem) -> Void
+    let onRenameGroup: (TodoListGroupRef) -> Void
+    let onUngroup: (TodoListGroupRef) -> Void
+    let onOpenReorderGroups: ([TodoListGroupBucket]) -> Void
     let onCreateSharedList: () -> Void
     let onJoinSharedList: () -> Void
 
@@ -26,6 +31,11 @@ struct MacTodoSidebarView: View {
         }
         let inboxCount = activeTasks.count { $0.value.listId == nil }
         let allCount = activeTasks.count
+        let groupBuckets = ListGroupPreferencesStore.buildBuckets(
+            lists: snapshot.lists,
+            prefs: snapshot.groupPreferences
+        )
+        let ungroupedLists = snapshot.lists.filter { $0.value.groupId == nil }
         let guestPendingCount = authSnapshot.status == .authenticated
             ? container.repository.localGuestMigratableCount()
             : 0
@@ -73,35 +83,42 @@ struct MacTodoSidebarView: View {
             }
 
             Section {
-                ForEach(snapshot.lists) { list in
-                    let count = activeTasks.count { $0.value.listId == list.id }
-                    sidebarPersonalRow(
-                        filter: .customList(list.id),
-                        titleOverride: list.value.title,
-                        count: count,
-                        badgeTone: .secondary
+                ForEach(Array(groupBuckets.enumerated()), id: \.element.group.id) { index, bucket in
+                    groupHeaderRow(
+                        bucket: bucket,
+                        index: index,
+                        total: groupBuckets.count,
+                        allBuckets: groupBuckets,
+                        activeTasks: activeTasks
                     )
-                    .contextMenu {
-                        Button("重命名清单") {
-                            onRenameList(list)
-                        }
-                        if authSnapshot.status == .authenticated {
-                            Button("复制为共享清单…") {
-                                onCopyListToShared(list)
-                            }
-                        }
-                        Divider()
-                        Button("删除清单", role: .destructive) {
-                            onDeleteList(list)
+                    if !bucket.isCollapsed {
+                        ForEach(bucket.lists) { list in
+                            customListSidebarRow(
+                                list: list,
+                                activeTasks: activeTasks,
+                                authSnapshot: authSnapshot,
+                                groupBuckets: groupBuckets,
+                                indented: true
+                            )
                         }
                     }
+                }
+
+                ForEach(ungroupedLists) { list in
+                    customListSidebarRow(
+                        list: list,
+                        activeTasks: activeTasks,
+                        authSnapshot: authSnapshot,
+                        groupBuckets: groupBuckets,
+                        indented: false
+                    )
                 }
             } header: {
                 HStack {
                     Text("我的清单")
                     Spacer()
                     Button {
-                        onCreateList()
+                        onCreateList(nil)
                     } label: {
                         Image(systemName: "plus")
                             .font(.caption.weight(.semibold))
@@ -174,6 +191,159 @@ struct MacTodoSidebarView: View {
             }
         }
         .listStyle(.sidebar)
+    }
+
+    @ViewBuilder
+    private func groupHeaderRow(
+        bucket: TodoListGroupBucket,
+        index: Int,
+        total: Int,
+        allBuckets: [TodoListGroupBucket],
+        activeTasks: [TodoTaskItem]
+    ) -> some View {
+        let collapsed = bucket.isCollapsed
+        let openCount = collapsed ? bucket.openTaskCount(activeTasks: activeTasks) : 0
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                container.repository.toggleListGroupCollapsed(groupId: bucket.group.id)
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(collapsed ? 0 : 90))
+                    .frame(width: 12)
+                Image(systemName: "folder")
+                    .foregroundStyle(.secondary)
+                Text(bucket.group.name)
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
+                Spacer()
+                if collapsed && openCount > 0 {
+                    Text("\(openCount)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .draggable("group:\(bucket.group.id)")
+        .dropDestination(for: String.self) { items, _ in
+            handleDrop(items: items, ontoGroup: bucket, allBuckets: allBuckets)
+        }
+        .contextMenu {
+            Button("在此分组新建清单") {
+                onCreateList(bucket.group)
+            }
+            if index > 0 {
+                Button("上移分组") {
+                    container.repository.moveListGroup(groupId: bucket.group.id, direction: -1)
+                }
+            }
+            if index < total - 1 {
+                Button("下移分组") {
+                    container.repository.moveListGroup(groupId: bucket.group.id, direction: 1)
+                }
+            }
+            if total > 1 {
+                Button("调整分组顺序…") {
+                    onOpenReorderGroups(allBuckets)
+                }
+            }
+            Divider()
+            Button("重命名分组") {
+                onRenameGroup(bucket.group)
+            }
+            Button("解散分组", role: .destructive) {
+                onUngroup(bucket.group)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func customListSidebarRow(
+        list: TodoListItem,
+        activeTasks: [TodoTaskItem],
+        authSnapshot: AuthSnapshot,
+        groupBuckets: [TodoListGroupBucket],
+        indented: Bool
+    ) -> some View {
+        let count = activeTasks.count { $0.value.listId == list.id }
+        sidebarPersonalRow(
+            filter: .customList(list.id),
+            titleOverride: list.value.title,
+            count: count,
+            badgeTone: .secondary
+        )
+        .padding(.leading, indented ? 10 : 0)
+        .draggable("list:\(list.id)")
+        .contextMenu {
+            Button("重命名清单") {
+                onRenameList(list)
+            }
+            Menu("移动到分组") {
+                if list.value.groupId != nil {
+                    Button("移出分组") {
+                        onAssignListGroup(list, nil)
+                    }
+                    Divider()
+                }
+                ForEach(groupBuckets) { bucket in
+                    Button {
+                        onAssignListGroup(list, bucket.group)
+                    } label: {
+                        HStack {
+                            Text(bucket.group.name)
+                            if list.value.groupId == bucket.group.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                if !groupBuckets.isEmpty {
+                    Divider()
+                }
+                Button("新建分组…") {
+                    onRequestNewGroupForList(list)
+                }
+            }
+            if authSnapshot.status == .authenticated {
+                Button("复制为共享清单…") {
+                    onCopyListToShared(list)
+                }
+            }
+            Divider()
+            Button("删除清单", role: .destructive) {
+                onDeleteList(list)
+            }
+        }
+    }
+
+    private func handleDrop(items: [String], ontoGroup targetBucket: TodoListGroupBucket, allBuckets: [TodoListGroupBucket]) -> Bool {
+        guard let payload = items.first else { return false }
+        if payload.hasPrefix("group:") {
+            let draggedGroupId = String(payload.dropFirst("group:".count))
+            guard draggedGroupId != targetBucket.group.id else { return false }
+            let currentIds = allBuckets.map(\.group.id)
+            guard let sourceIdx = currentIds.firstIndex(of: draggedGroupId),
+                  let targetIdx = currentIds.firstIndex(of: targetBucket.group.id)
+            else {
+                return false
+            }
+            var reordered = currentIds
+            let moved = reordered.remove(at: sourceIdx)
+            reordered.insert(moved, at: targetIdx)
+            container.repository.reorderListGroups(orderedIds: reordered)
+            return true
+        }
+        if payload.hasPrefix("list:") {
+            let listId = String(payload.dropFirst("list:".count))
+            _ = container.repository.setListGroup(listId: listId, group: targetBucket.group)
+            return true
+        }
+        return false
     }
 
     @ViewBuilder

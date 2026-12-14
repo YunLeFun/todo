@@ -55,7 +55,18 @@ public static class TodoBackupService
             if (rec.DeletedAt is not null || string.IsNullOrWhiteSpace(rec.ValueJson))
                 continue;
 
-            using var doc = JsonDocument.Parse(rec.ValueJson);
+            var effectiveValueJson = rec.ValueJson;
+            if (rec.Kind == TodoRecordKind.Task)
+            {
+                using var checkDoc = JsonDocument.Parse(effectiveValueJson);
+                if (checkDoc.RootElement.ValueKind == JsonValueKind.Object && checkDoc.RootElement.TryGetProperty("categories", out _))
+                {
+                    if (TodoJson.ParseTaskValue(effectiveValueJson) is { } parsedTask)
+                        effectiveValueJson = TodoJson.SerializeTaskValue(parsedTask);
+                }
+            }
+
+            using var doc = JsonDocument.Parse(effectiveValueJson);
             exportRecords.Add(new TodoBackupRecord
             {
                 Id = rec.Id,

@@ -27,6 +27,7 @@ const { showToast } = useToast()
 
 const renameTitle = shallowRef('')
 const renaming = shallowRef(false)
+const updatingPolicy = shallowRef(false)
 const deletingList = shallowRef(false)
 const confirmDeleteList = shallowRef(false)
 const creatingInvite = shallowRef(false)
@@ -51,6 +52,7 @@ const snapshot = computed(() => (
 ))
 const currentTitle = computed(() => snapshot.value?.list.title ?? summary.value?.title ?? '')
 const isOwner = computed(() => (snapshot.value?.list.role ?? summary.value?.role) === 'owner')
+const allowCollaboratorDelete = computed(() => Boolean(snapshot.value?.list.allowCollaboratorDelete ?? summary.value?.allowCollaboratorDelete))
 const activeMembers = computed(() => (snapshot.value?.members ?? []).filter(m => m.active))
 const visibleHeroMembers = computed(() => activeMembers.value.slice(0, 4))
 const extraHeroMembersCount = computed(() => Math.max(0, activeMembers.value.length - visibleHeroMembers.value.length))
@@ -126,6 +128,37 @@ async function handleRename() {
   }
   finally {
     renaming.value = false
+  }
+}
+
+async function handleToggleCollaboratorDelete() {
+  if (!props.listId || !isOwner.value || updatingPolicy.value)
+    return
+  const nextValue = !allowCollaboratorDelete.value
+  updatingPolicy.value = true
+  try {
+    const updated = await sharedStore.updateSharedList(props.listId, {
+      allowCollaboratorDelete: nextValue,
+    })
+    if (updated) {
+      showToast({
+        message: nextValue
+          ? '已允许协作者删除任意待办'
+          : '已恢复仅拥有者或提出人可删除',
+        tone: 'success',
+      })
+    }
+  }
+  catch (error) {
+    showToast({
+      message: error instanceof Error
+        ? error.message
+        : '更新协作权限失败，请稍后重试',
+      tone: 'warning',
+    })
+  }
+  finally {
+    updatingPolicy.value = false
   }
 }
 
@@ -306,6 +339,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
                   :key="member.uid"
                   :name="memberDisplayName(member.displayName, member.uid)"
                   :uid="member.uid"
+                  :avatar-url="member.avatarUrl"
                   size="md"
                   class="ring-2 ring-surface"
                 />
@@ -508,6 +542,45 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
             </ul>
           </section>
 
+          <!-- Collaboration Permissions -->
+          <section class="p-3.5 border border-border rounded-ylf bg-bg-soft/40 flex gap-3 items-center justify-between">
+            <div class="min-w-0">
+              <h3 class="text-xs text-fg font-semibold">
+                协作权限 · 允许协作者删除任意待办
+              </h3>
+              <p class="text-[11px] text-fg-muted leading-relaxed mt-0.5">
+                {{ allowCollaboratorDelete
+                  ? '已开启：所有协作者均可删除任意待办（含他人创建与已完成项）'
+                  : '默认关闭：协作者仅可删除自己创建的待办，拥有者可随时调整' }}
+              </p>
+            </div>
+            <button
+              v-if="isOwner"
+              type="button"
+              role="switch"
+              :aria-checked="allowCollaboratorDelete"
+              aria-label="允许协作者删除任意待办"
+              :disabled="updatingPolicy"
+              class="rounded-full shrink-0 h-6 w-10.5 cursor-pointer transition-colors relative disabled:opacity-55"
+              :class="allowCollaboratorDelete ? 'bg-brand' : 'bg-fg/20'"
+              @click="handleToggleCollaboratorDelete"
+            >
+              <span
+                class="rounded-full bg-white h-4.5 w-4.5 shadow-xs transition-transform left-0.75 top-0.75 absolute"
+                :class="allowCollaboratorDelete ? 'translate-x-4.5' : 'translate-x-0'"
+              />
+            </button>
+            <span
+              v-else
+              class="text-[11px] font-medium px-2 py-0.5 rounded-full shrink-0"
+              :class="allowCollaboratorDelete
+                ? 'bg-brand/12 text-brand'
+                : 'bg-fg/8 text-fg-muted'"
+            >
+              {{ allowCollaboratorDelete ? '已开启' : '未开启' }}
+            </span>
+          </section>
+
           <!-- Members Section -->
           <section class="space-y-2">
             <h3 class="text-xs text-fg font-semibold">
@@ -520,7 +593,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
                 class="px-3 py-2.5 bg-surface flex gap-2.5 items-center justify-between"
               >
                 <div class="flex gap-2.5 min-w-0 items-center">
-                  <MemberAvatar :name="memberDisplayName(member.displayName, member.uid)" :uid="member.uid" size="md" />
+                  <MemberAvatar :name="memberDisplayName(member.displayName, member.uid)" :uid="member.uid" :avatar-url="member.avatarUrl" size="md" />
                   <div class="min-w-0">
                     <div class="text-xs text-fg font-medium flex gap-1.5 items-center">
                       <span class="truncate">{{ memberDisplayName(member.displayName, member.uid) }}</span>
@@ -532,7 +605,11 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
                       </span>
                     </div>
                     <div class="text-[11px] text-fg-muted">
-                      {{ member.role === 'owner' ? '拥有者 · 可管理成员与删除任意待办' : '协作者 · 可新增编辑与删除自己提出的待办' }}
+                      {{ member.role === 'owner'
+                        ? '拥有者 · 可管理成员与删除任意待办'
+                        : (allowCollaboratorDelete
+                          ? '协作者 · 可新增编辑与删除任意待办'
+                          : '协作者 · 可新增编辑与删除自己提出的待办') }}
                     </div>
                   </div>
                 </div>

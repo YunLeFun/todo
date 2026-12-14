@@ -5,12 +5,12 @@ import { createTodoApiClient, SubjectMismatchError } from '../api-client'
 import {
   buildUpdatedTaskValue,
   extractPlainTextNote,
-  getCategoryColorStyle,
-  matchesCategorySearch,
-  mergeNewCategory,
-  normalizeCategories,
-  normalizeCategoryName,
-  PRESET_CATEGORIES,
+  getTagColorStyle,
+  matchesTagSearch,
+  mergeNewTag,
+  normalizeTagName,
+  normalizeTags,
+  PRESET_TAGS,
 } from '../index'
 import { createMemoryStorage } from '../storage'
 import { createSyncEngine } from '../sync-engine'
@@ -1022,12 +1022,12 @@ describe('notes & syncEngine', () => {
     expect((await storage.getRecord?.('uid-cap', thirdTaskId))?.value).toMatchObject({ title: '保留在本地的草稿' })
   })
 
-  it('normalizes categories idempotently, preserves legacy tags on merge, and guards # search', () => {
-    expect(normalizeCategoryName('  ＃ #Work\t')).toBe('Work')
-    expect(normalizeCategoryName(normalizeCategoryName('  ＃ #Work\t'))).toBe('Work')
+  it('normalizes tags idempotently, preserves legacy tags on merge, and guards # search', () => {
+    expect(normalizeTagName('  ＃ #Work\t')).toBe('Work')
+    expect(normalizeTagName(normalizeTagName('  ＃ #Work\t'))).toBe('Work')
 
     // NFC vs NFD deduplication and truncation before dedupe
-    const normalized = normalizeCategories([
+    const normalized = normalizeTags([
       'Cafe\u0301',
       'café',
       '  #重点工作  ',
@@ -1045,33 +1045,44 @@ describe('notes & syncEngine', () => {
 
     // Existing legacy >32-char tags stay intact when adding a valid new tag
     const legacy = ['这是一个超过三十二个字符的微软历史导入标签名称需要保留原样不被截断']
-    const added = mergeNewCategory(legacy, '#紧急')
+    const added = mergeNewTag(legacy, '#紧急')
     expect(added.error).toBeNull()
     expect(added.next).toEqual([...legacy, '紧急'])
 
     // New tag >32 chars or >10 items rejected with message
-    expect(mergeNewCategory([], 'x'.repeat(33)).error).toContain('32')
-    expect(mergeNewCategory(Array.from({ length: 10 }, (_, i) => `t${i}`), 't10').error).toContain('10')
+    expect(mergeNewTag([], 'x'.repeat(33)).error).toContain('32')
+    expect(mergeNewTag(Array.from({ length: 10 }, (_, i) => `t${i}`), 't10').error).toContain('10')
 
     // Search guard: "#" alone must NOT match every tagged task
-    expect(matchesCategorySearch(['工作'], '#')).toBe(false)
-    expect(matchesCategorySearch(['工作'], '＃')).toBe(false)
-    expect(matchesCategorySearch(['工作'], '#工')).toBe(true)
+    expect(matchesTagSearch(['工作'], '#')).toBe(false)
+    expect(matchesTagSearch(['工作'], '＃')).toBe(false)
+    expect(matchesTagSearch(['工作'], '#工')).toBe(true)
 
     // All 6 presets resolve to distinct static color styles
-    const colorIndices = new Set(PRESET_CATEGORIES.map(name => getCategoryColorStyle(name).index))
+    const colorIndices = new Set(PRESET_TAGS.map(name => getTagColorStyle(name).index))
     expect(colorIndices.size).toBe(6)
-    expect(getCategoryColorStyle('Red category').index).toBe(getCategoryColorStyle('红色类别').index)
+    expect(getTagColorStyle('Red category').index).toBe(getTagColorStyle('红色类别').index)
 
-    // buildUpdatedTaskValue supports explicit null clear and non-empty preservation
+    // buildUpdatedTaskValue migrates legacy `categories` -> `tags` on write and supports explicit null clear
+    const migratedFromLegacy = buildUpdatedTaskValue(
+      {
+        title: 'Legacy',
+        status: 'notStarted',
+        categories: ['工作'],
+      },
+      { title: 'Updated' },
+    )
+    expect(migratedFromLegacy.tags).toEqual(['工作'])
+    expect('categories' in migratedFromLegacy).toBe(false)
+
     const cleared = buildUpdatedTaskValue(
       {
         title: 'T',
         status: 'notStarted',
-        categories: ['工作'],
+        tags: ['工作'],
       },
-      { categories: null },
+      { tags: null },
     )
-    expect('categories' in cleared).toBe(false)
+    expect('tags' in cleared).toBe(false)
   })
 })

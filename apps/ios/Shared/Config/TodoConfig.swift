@@ -127,6 +127,14 @@ nonisolated enum TodoConfig {
         return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
     }
 
+    static var deploymentStorageScope: String {
+        let current = deploymentId
+        if current == officialDeploymentId {
+            return ""
+        }
+        return deploymentShortHash(current)
+    }
+
     static var defaultDatabaseFileName: String {
         let current = deploymentId
         if current == officialDeploymentId {

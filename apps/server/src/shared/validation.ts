@@ -13,7 +13,7 @@ import {
   MAX_INT32_VERSION,
   measurePgJsonbTextBytes,
   MutationValidationError,
-  normalizeCategoryName,
+  normalizeTagName,
   parseUuidToCanonical,
   VALID_STATUSES,
 } from '../todo/validation.js'
@@ -23,8 +23,10 @@ export const MAX_SHARED_TASK_VALUE_BYTES = 32 * 1024
 export const MAX_SHARED_META_BODY_BYTES = 4 * 1024
 export const MAX_SHARED_CHECKLIST_ITEMS = 100
 export const MAX_SHARED_LINKED_RESOURCES = 20
-export const MAX_SHARED_CATEGORIES = 10
-export const MAX_SHARED_CATEGORY_LENGTH = 32
+export const MAX_SHARED_TAGS = 10
+export const MAX_SHARED_GROUP_TAGS = 50
+export const MAX_SHARED_TAG_LENGTH = 32
+export const MAX_SHARED_AVATAR_URL_LENGTH = 512
 
 const ALLOWED_TASK_KEYS = new Set([
   'title',
@@ -34,7 +36,7 @@ const ALLOWED_TASK_KEYS = new Set([
   'dueDateTime',
   'checklistItems',
   'linkedResources',
-  'categories',
+  'tags',
   'assigneeUid',
 ])
 
@@ -76,6 +78,131 @@ export function validateSharedListTitle(raw: unknown): string {
   return trimmed
 }
 
+export function validateSharedGroupTags(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_SHARED_GROUP_TAGS)
+    throw new MutationValidationError(400, 'invalid_group_tags', `分组标签数量不能超过 ${MAX_SHARED_GROUP_TAGS} 个`)
+  if (raw.length === 0)
+    return []
+
+  const deduped: string[] = []
+  const seen = new Set<string>()
+  for (const item of raw) {
+    if (typeof item !== 'string')
+      throw new MutationValidationError(400, 'invalid_group_tags', '分组标签必须是字符串')
+    assertNoNul(item, 'invalid_group_tags', '分组标签')
+    if (hasUnpairedSurrogate(item))
+      throw new MutationValidationError(400, 'invalid_group_tags', '分组标签包含无效的 Unicode 代理项')
+    const clean = normalizeTagName(item)
+    if (!clean || codePointLength(clean) > MAX_SHARED_TAG_LENGTH)
+      throw new MutationValidationError(400, 'invalid_group_tags', `分组标签长度必须在 1-${MAX_SHARED_TAG_LENGTH} 个字符之间`)
+    const key = clean.toLowerCase()
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    deduped.push(clean)
+  }
+  return deduped
+}
+
+export function validateSharedListPatchInput(rawBody: unknown): {
+  title?: string
+  allowCollaboratorDelete?: boolean
+  groupTags?: string[]
+} {
+  if (!isPlainObject(rawBody))
+    throw new MutationValidationError(400, 'invalid_request', '请求体必须是 JSON 对象')
+  for (const key of Object.keys(rawBody)) {
+    if (key !== 'title' && key !== 'allowCollaboratorDelete' && key !== 'groupTags')
+      throw new MutationValidationError(400, 'invalid_request', `不支持的共享清单字段: ${key}`)
+  }
+
+  const patch: { title?: string, allowCollaboratorDelete?: boolean, groupTags?: string[] } = {}
+  if (rawBody.title !== undefined)
+    patch.title = validateSharedListTitle(rawBody.title)
+
+  if (rawBody.allowCollaboratorDelete !== undefined) {
+    if (typeof rawBody.allowCollaboratorDelete !== 'boolean')
+      throw new MutationValidationError(400, 'invalid_request', 'allowCollaboratorDelete 必须是布尔值')
+    patch.allowCollaboratorDelete = rawBody.allowCollaboratorDelete
+  }
+
+  if (rawBody.groupTags !== undefined)
+    patch.groupTags = validateSharedGroupTags(rawBody.groupTags)
+
+  if (patch.title === undefined && patch.allowCollaboratorDelete === undefined && patch.groupTags === undefined)
+    throw new MutationValidationError(400, 'invalid_request', '至少需要提供 title、allowCollaboratorDelete 或 groupTags')
+
+  return patch
+}
+
+export function validateSharedRenameTagInput(rawBody: unknown): {
+  fromTag: string
+  toTag: string
+} {
+  if (!isPlainObject(rawBody))
+    throw new MutationValidationError(400, 'invalid_request', '请求体必须是 JSON 对象')
+  for (const key of Object.keys(rawBody)) {
+    if (key !== 'fromTag' && key !== 'toTag')
+      throw new MutationValidationError(400, 'invalid_request', `不支持的标签重命名字段: ${key}`)
+  }
+
+  if (typeof rawBody.fromTag !== 'string')
+    throw new MutationValidationError(400, 'invalid_tag', 'fromTag 不能为空')
+  assertNoNul(rawBody.fromTag, 'invalid_tag', 'fromTag')
+  if (hasUnpairedSurrogate(rawBody.fromTag))
+    throw new MutationValidationError(400, 'invalid_tag', 'fromTag 包含无效的 Unicode 代理项')
+  const fromTag = rawBody.fromTag.trim().replace(/[\r\n\t]+/g, ' ').replace(/^#+\s*/, '').trim()
+  if (!fromTag || codePointLength(fromTag) > 64)
+    throw new MutationValidationError(400, 'invalid_tag', '原标签名称无效')
+
+  if (typeof rawBody.toTag !== 'string')
+    throw new MutationValidationError(400, 'invalid_tag', 'toTag 不能为空')
+  assertNoNul(rawBody.toTag, 'invalid_tag', 'toTag')
+  if (hasUnpairedSurrogate(rawBody.toTag))
+    throw new MutationValidationError(400, 'invalid_tag', 'toTag 包含无效的 Unicode 代理项')
+  const toTag = normalizeTagName(rawBody.toTag)
+  if (!toTag || codePointLength(toTag) > MAX_SHARED_TAG_LENGTH)
+    throw new MutationValidationError(400, 'invalid_tag', `目标标签长度必须在 1-${MAX_SHARED_TAG_LENGTH} 个字符之间`)
+
+  if (fromTag === toTag)
+    throw new MutationValidationError(400, 'invalid_tag', '新旧标签名称完全相同，无需修改')
+
+  return { fromTag, toTag }
+}
+
+export function rewriteTagArray(
+  tags: string[],
+  fromTag: string,
+  toTag: string,
+): { changed: boolean, next: string[] } {
+  const fromKey = fromTag.toLowerCase()
+  let hasMatch = false
+  for (const tag of tags) {
+    if (tag.toLowerCase() === fromKey) {
+      hasMatch = true
+      break
+    }
+  }
+  if (!hasMatch)
+    return { changed: false, next: tags }
+
+  const next: string[] = []
+  const seen = new Set<string>()
+  for (const tag of tags) {
+    const mapped = tag.toLowerCase() === fromKey
+      ? toTag
+      : tag
+    const key = mapped.toLowerCase()
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    next.push(mapped)
+  }
+
+  const changed = next.length !== tags.length || next.some((item, idx) => item !== tags[idx])
+  return { changed, next }
+}
+
 export function validateSharedDisplayName(raw: unknown): string {
   if (typeof raw !== 'string')
     throw new MutationValidationError(400, 'invalid_display_name', '昵称不能为空且不超过 80 个字符')
@@ -98,6 +225,80 @@ export function validateOptionalSharedDisplayName(raw: unknown, fallback = '协�
   if (codePointLength(trimmed) > 80)
     throw new MutationValidationError(400, 'invalid_display_name', '昵称长度不能超过 80 个字符')
   return trimmed
+}
+
+export function isLoopbackHost(host: string): boolean {
+  const lower = host.trim().toLowerCase()
+  return lower === 'localhost'
+    || lower === '127.0.0.1'
+    || lower === '::1'
+    || lower === '[::1]'
+    || lower.endsWith('.localhost')
+}
+
+export function isLoopbackOrigin(origin: string | undefined | null): boolean {
+  if (!origin)
+    return false
+  try {
+    return isLoopbackHost(new URL(origin).hostname)
+  }
+  catch {
+    return false
+  }
+}
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x1F || code === 0x7F)
+      return true
+  }
+  return false
+}
+
+export function validateOptionalSharedAvatarUrl(
+  raw: unknown,
+  options?: { allowLoopbackHttp?: boolean },
+): { provided: boolean, url: string | null } {
+  if (raw === undefined)
+    return { provided: false, url: null }
+  if (raw === null)
+    return { provided: true, url: null }
+  if (typeof raw !== 'string')
+    throw new MutationValidationError(400, 'invalid_avatar_url', '头像链接格式无效')
+  if (hasControlChar(raw))
+    throw new MutationValidationError(400, 'invalid_avatar_url', '头像链接不能包含控制字符')
+
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return { provided: true, url: null }
+  if (trimmed.length > MAX_SHARED_AVATAR_URL_LENGTH)
+    throw new MutationValidationError(400, 'invalid_avatar_url', '头像链接长度不能超过 512 个字符')
+
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  }
+  catch {
+    throw new MutationValidationError(400, 'invalid_avatar_url', '头像链接不是有效的 URL')
+  }
+
+  if (parsed.username || parsed.password || !parsed.hostname)
+    throw new MutationValidationError(400, 'invalid_avatar_url', '头像链接不能包含认证信息')
+
+  const isHttps = parsed.protocol === 'https:'
+  const isAllowedLoopbackHttp = parsed.protocol === 'http:'
+    && Boolean(options?.allowLoopbackHttp)
+    && isLoopbackHost(parsed.hostname)
+
+  if (!isHttps && !isAllowedLoopbackHttp)
+    throw new MutationValidationError(400, 'invalid_avatar_url', '头像链接仅支持 HTTPS 协议')
+
+  const normalized = parsed.href
+  if (normalized.length > MAX_SHARED_AVATAR_URL_LENGTH)
+    throw new MutationValidationError(400, 'invalid_avatar_url', '头像链接长度不能超过 512 个字符')
+
+  return { provided: true, url: normalized }
 }
 
 export function validateInviteToken(raw: unknown): string {
@@ -280,9 +481,9 @@ function validateSharedLinkedResources(raw: unknown): SharedTaskLinkedResource[]
   })
 }
 
-function validateSharedCategories(raw: unknown): string[] {
-  if (!Array.isArray(raw) || raw.length > MAX_SHARED_CATEGORIES)
-    throw new MutationValidationError(400, 'invalid_value', `标签数量不能超过 ${MAX_SHARED_CATEGORIES} 个`)
+function validateSharedTags(raw: unknown): string[] {
+  if (!Array.isArray(raw) || raw.length > MAX_SHARED_TAGS)
+    throw new MutationValidationError(400, 'invalid_value', `标签数量不能超过 ${MAX_SHARED_TAGS} 个`)
   if (raw.length === 0)
     return []
 
@@ -294,9 +495,9 @@ function validateSharedCategories(raw: unknown): string[] {
     assertNoNul(item, 'invalid_value', '标签')
     if (hasUnpairedSurrogate(item))
       throw new MutationValidationError(400, 'invalid_value', '标签包含无效的 Unicode 代理项')
-    const clean = normalizeCategoryName(item)
-    if (!clean || codePointLength(clean) > MAX_SHARED_CATEGORY_LENGTH)
-      throw new MutationValidationError(400, 'invalid_value', `标签长度必须在 1-${MAX_SHARED_CATEGORY_LENGTH} 个字符之间`)
+    const clean = normalizeTagName(item)
+    if (!clean || codePointLength(clean) > MAX_SHARED_TAG_LENGTH)
+      throw new MutationValidationError(400, 'invalid_value', `标签长度必须在 1-${MAX_SHARED_TAG_LENGTH} 个字符之间`)
     const key = clean.toLowerCase()
     if (seen.has(key))
       continue
@@ -362,8 +563,8 @@ export function validateSharedTaskValue(rawValue: unknown): SharedTaskValue {
   if (rawValue.linkedResources !== undefined)
     normalized.linkedResources = validateSharedLinkedResources(rawValue.linkedResources)
 
-  if ('categories' in rawValue && rawValue.categories !== undefined)
-    normalized.categories = validateSharedCategories(rawValue.categories)
+  if ('tags' in rawValue && rawValue.tags !== undefined)
+    normalized.tags = validateSharedTags(rawValue.tags)
 
   if (rawValue.assigneeUid !== undefined) {
     if (rawValue.assigneeUid === null) {

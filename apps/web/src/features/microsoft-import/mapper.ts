@@ -18,9 +18,9 @@ import type {
 } from '@/features/sync'
 import {
   extractPlainTextNote,
-  MAX_PERSONAL_IMPORT_CATEGORIES,
-  MAX_PERSONAL_IMPORT_CATEGORY_LENGTH,
-  normalizeCategories,
+  MAX_PERSONAL_IMPORT_TAG_LENGTH,
+  MAX_PERSONAL_IMPORT_TAGS,
+  normalizeTags,
   TODO_STATUSES,
 } from '@/features/sync'
 
@@ -223,12 +223,12 @@ export async function mapMicrosoftTaskToValue(
   if (typeof msTask.isReminderOn === 'boolean')
     value.isReminderOn = msTask.isReminderOn
 
-  const categories = normalizeCategories(msTask.categories, {
-    maxItems: MAX_PERSONAL_IMPORT_CATEGORIES,
-    maxCodePoints: MAX_PERSONAL_IMPORT_CATEGORY_LENGTH,
+  const tags = normalizeTags(msTask.categories, {
+    maxItems: MAX_PERSONAL_IMPORT_TAGS,
+    maxCodePoints: MAX_PERSONAL_IMPORT_TAG_LENGTH,
   })
-  if (categories.length)
-    value.categories = categories
+  if (tags.length)
+    value.tags = tags
 
   if (msTask.recurrence !== undefined && msTask.recurrence !== null && typeof msTask.recurrence === 'object' && !Array.isArray(msTask.recurrence))
     value.recurrence = msTask.recurrence as Record<string, unknown>

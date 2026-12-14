@@ -16,6 +16,71 @@ public sealed record TodoListItem(
     public string ActiveTaskCountText => ActiveTaskCount.ToString();
 }
 
+public sealed record TodoListGroupBucket(
+    string GroupId,
+    string Name,
+    bool IsCollapsed,
+    IReadOnlyList<TodoListItem> Lists,
+    int OpenTaskCount
+)
+{
+    public static IReadOnlyList<TodoListGroupBucket> BuildBuckets(
+        IReadOnlyList<TodoListItem> lists,
+        ListGroupPreferences prefs,
+        IReadOnlyDictionary<string, string>? updatedAtByListId = null)
+    {
+        var grouped = new Dictionary<string, (string Name, string UpdatedAt, string SourceListId, List<TodoListItem> Lists)>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var list in lists)
+        {
+            var gid = list.Group?.Id?.Trim();
+            var gname = list.Group?.Name?.Trim();
+            if (string.IsNullOrEmpty(gid) || string.IsNullOrEmpty(gname))
+                continue;
+
+            var updatedAt = updatedAtByListId is not null && updatedAtByListId.TryGetValue(list.Id, out var ts) ? ts : "";
+            if (!grouped.TryGetValue(gid, out var existing))
+            {
+                grouped[gid] = (gname, updatedAt, list.Id, [list]);
+            }
+            else
+            {
+                existing.Lists.Add(list);
+                var isNewer = string.CompareOrdinal(updatedAt, existing.UpdatedAt) > 0
+                    || (string.Equals(updatedAt, existing.UpdatedAt, StringComparison.Ordinal)
+                        && string.CompareOrdinal(list.Id, existing.SourceListId) < 0);
+                if (isNewer)
+                {
+                    grouped[gid] = (gname, updatedAt, list.Id, existing.Lists);
+                }
+            }
+        }
+
+        var orderIndex = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var i = 0; i < prefs.GroupOrder.Count; i++)
+            orderIndex[prefs.GroupOrder[i]] = i;
+
+        return grouped
+            .Select(kvp =>
+            {
+                var sortedLists = kvp.Value.Lists
+                    .OrderBy(l => l.Title, StringComparer.CurrentCultureIgnoreCase)
+                    .ToList();
+                var openCount = sortedLists.Sum(l => l.ActiveTaskCount);
+                return new TodoListGroupBucket(
+                    GroupId: kvp.Key,
+                    Name: kvp.Value.Name,
+                    IsCollapsed: prefs.IsCollapsed(kvp.Key),
+                    Lists: sortedLists,
+                    OpenTaskCount: openCount);
+            })
+            .OrderBy(b => orderIndex.TryGetValue(b.GroupId, out var idx) ? idx : int.MaxValue)
+            .ThenBy(b => b.Name, StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(b => b.GroupId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+}
+
 public sealed record TodoTaskItem(
     string Id,
     TodoTaskValue Value,
@@ -32,7 +97,7 @@ public sealed record TodoTaskItem(
     public string NoteText => Value.Body?.Content ?? "";
     public IReadOnlyList<TodoChecklistItem> ChecklistItems => Value.ChecklistItems ?? [];
     public TodoRecurrence? Recurrence => Value.Recurrence;
-    public IReadOnlyList<string> Categories => Value.Categories ?? [];
+    public IReadOnlyList<string> Tags => Value.Tags ?? [];
     public IReadOnlyList<TodoCloudAttachment> Attachments => Value.Attachments ?? [];
     public TodoDateTime? ReminderDateTime => Value.ReminderDateTime;
     public bool IsReminderOn => Value.IsReminderOn == true;
@@ -49,8 +114,8 @@ public sealed record TodoTaskItem(
                 parts.Add("提醒");
             if (Recurrence is not null)
                 parts.Add("重复");
-            if (Categories.Count > 0)
-                parts.Add(string.Join(", ", Categories.Take(3).Select(c => $"#{c}")));
+            if (Tags.Count > 0)
+                parts.Add(string.Join(", ", Tags.Take(3).Select(t => $"#{t}")));
             if (Attachments.Count > 0)
                 parts.Add($"图片 {Attachments.Count}");
             if (ChecklistItems.Count > 0)
@@ -77,8 +142,12 @@ public sealed record TodoWorkspaceSnapshot(
     int PendingOutboxCount,
     string Cursor,
     long? LastSyncedAtMs,
-    int MigratableGuestCount
-);
+    int MigratableGuestCount,
+    ListGroupPreferences? GroupPreferences = null
+)
+{
+    public ListGroupPreferences ResolvedGroupPreferences => GroupPreferences ?? ListGroupPreferences.Empty;
+}
 
 /// <summary>
 /// Offline-first repository managing partitioned SQLite persistence,
@@ -86,6 +155,8 @@ public sealed record TodoWorkspaceSnapshot(
 /// </summary>
 public sealed class TodoRepository : IAsyncDisposable
 {
+    private const string ListGroupPrefsMetaKey = "list_group_prefs";
+
     private readonly string _storageRoot;
     private readonly Func<long> _nowMs;
     private readonly Lock _stampLock = new();
@@ -181,6 +252,7 @@ public sealed class TodoRepository : IAsyncDisposable
         var inboxCount = activeTasks.Count(t => string.IsNullOrWhiteSpace(t.ListId));
 
         var migratableGuestCount = await GetMigratableGuestCountAsync(cancellationToken).ConfigureAwait(false);
+        var groupPrefs = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
 
         return new TodoWorkspaceSnapshot(
             Partition: _activePartition,
@@ -194,7 +266,8 @@ public sealed class TodoRepository : IAsyncDisposable
             PendingOutboxCount: outbox.Count,
             Cursor: cursor,
             LastSyncedAtMs: lastSyncedAt,
-            MigratableGuestCount: migratableGuestCount);
+            MigratableGuestCount: migratableGuestCount,
+            GroupPreferences: groupPrefs);
     }
 
     public async Task<string> CreateListAsync(string title, CancellationToken cancellationToken = default)
@@ -284,6 +357,174 @@ public sealed class TodoRepository : IAsyncDisposable
                 return new MutationDraft(TodoJson.SerializeListValue(next), RemoveGroup: removeGroup);
             },
             cancellationToken: cancellationToken).ConfigureAwait(false);
+
+        if (!removeGroup && normalizedGroupId is not null)
+            await ExpandGroupIfCollapsedAsync(normalizedGroupId, cancellationToken).ConfigureAwait(false);
+    }
+
+    public async Task<ListGroupPreferences> GetListGroupPreferencesAsync(CancellationToken cancellationToken = default)
+    {
+        var raw = await _activeStore.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+        return ListGroupPreferences.Parse(raw);
+    }
+
+    public async Task<ListGroupPreferences> ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)
+    {
+        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
+        var updated = current.WithToggledCollapsed(groupId);
+        if (!updated.ValueEquals(current))
+            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<ListGroupPreferences> SetListGroupCollapsedAsync(string groupId, bool collapsed, CancellationToken cancellationToken = default)
+    {
+        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
+        var updated = current.WithCollapsed(groupId, collapsed);
+        if (!updated.ValueEquals(current))
+            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<ListGroupPreferences> MoveListGroupAsync(string groupId, int delta, CancellationToken cancellationToken = default)
+    {
+        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
+        var orderedIds = await GetCurrentBucketIdsAsync(current, cancellationToken).ConfigureAwait(false);
+        var updated = current.WithMovedGroup(groupId, delta, orderedIds);
+        if (!updated.ValueEquals(current))
+            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<ListGroupPreferences> ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default)
+    {
+        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
+        var currentBucketIds = await GetCurrentBucketIdsAsync(current, cancellationToken).ConfigureAwait(false);
+        var incomingSet = new HashSet<string>(orderedIds.Select(id => id.Trim()), StringComparer.OrdinalIgnoreCase);
+        var merged = orderedIds.Concat(currentBucketIds.Where(id => !incomingSet.Contains(id))).ToList();
+        var updated = current.WithReorderedGroups(merged);
+        if (!updated.ValueEquals(current))
+            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+        return updated;
+    }
+
+    public async Task<int> RenameListGroupAsync(string groupId, string newName, CancellationToken cancellationToken = default)
+    {
+        var normalizedGroupId = string.IsNullOrWhiteSpace(groupId) ? null : groupId.Trim();
+        var trimmedName = newName.Trim();
+        if (string.IsNullOrEmpty(normalizedGroupId) || string.IsNullOrEmpty(trimmedName))
+            return 0;
+
+        var records = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+        var count = 0;
+        foreach (var rec in records)
+        {
+            if (rec.Kind != TodoRecordKind.List || rec.DeletedAt is not null)
+                continue;
+            var parsed = TodoJson.ParseListValue(rec.ValueJson);
+            if (parsed?.Group is null || !string.Equals(parsed.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var (createdAtMs, nowIso) = AllocateStamp();
+            await _activeStore.MutateRecordAndEnqueueAsync(
+                rec.Id,
+                TodoRecordKind.List,
+                IsLocalOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    if (existing is null || existing.DeletedAt is not null)
+                        return null;
+                    var currentVal = TodoJson.ParseListValue(existing.ValueJson);
+                    if (currentVal?.Group is null || !string.Equals(currentVal.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                        return null;
+                    var next = currentVal with
+                    {
+                        Group = new TodoListGroup { Id = currentVal.Group.Id, Name = trimmedName },
+                    };
+                    return new MutationDraft(TodoJson.SerializeListValue(next));
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            count++;
+        }
+        return count;
+    }
+
+    public async Task<int> UngroupListsAsync(string groupId, CancellationToken cancellationToken = default)
+    {
+        var normalizedGroupId = string.IsNullOrWhiteSpace(groupId) ? null : groupId.Trim();
+        if (string.IsNullOrEmpty(normalizedGroupId))
+            return 0;
+
+        var records = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+        var count = 0;
+        foreach (var rec in records)
+        {
+            if (rec.Kind != TodoRecordKind.List || rec.DeletedAt is not null)
+                continue;
+            var parsed = TodoJson.ParseListValue(rec.ValueJson);
+            if (parsed?.Group is null || !string.Equals(parsed.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            var (createdAtMs, nowIso) = AllocateStamp();
+            await _activeStore.MutateRecordAndEnqueueAsync(
+                rec.Id,
+                TodoRecordKind.List,
+                IsLocalOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    if (existing is null || existing.DeletedAt is not null)
+                        return null;
+                    var currentVal = TodoJson.ParseListValue(existing.ValueJson);
+                    if (currentVal?.Group is null || !string.Equals(currentVal.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                        return null;
+                    var next = currentVal with { Group = null };
+                    return new MutationDraft(TodoJson.SerializeListValue(next), RemoveGroup: true);
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            count++;
+        }
+
+        if (count > 0)
+        {
+            var currentPrefs = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
+            var updatedPrefs = currentPrefs.WithRemovedGroup(normalizedGroupId);
+            if (!updatedPrefs.ValueEquals(currentPrefs))
+                await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updatedPrefs.ToJson(), cancellationToken).ConfigureAwait(false);
+        }
+        return count;
+    }
+
+    private async Task ExpandGroupIfCollapsedAsync(string groupId, CancellationToken cancellationToken)
+    {
+        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
+        if (!current.IsCollapsed(groupId))
+            return;
+        var updated = current.WithCollapsed(groupId, false);
+        await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<IReadOnlyList<string>> GetCurrentBucketIdsAsync(ListGroupPreferences prefs, CancellationToken cancellationToken)
+    {
+        var records = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+        var listItems = new List<TodoListItem>();
+        var updatedAtById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rec in records)
+        {
+            if (rec.Kind != TodoRecordKind.List || rec.DeletedAt is not null)
+                continue;
+            var parsed = TodoJson.ParseListValue(rec.ValueJson);
+            if (parsed is null)
+                continue;
+            listItems.Add(new TodoListItem(rec.Id, parsed.Title, parsed.Group, rec.Version, 0));
+            updatedAtById[rec.Id] = rec.UpdatedAt;
+        }
+        return TodoListGroupBucket.BuildBuckets(listItems, prefs, updatedAtById)
+            .Select(b => b.GroupId)
+            .ToList();
     }
 
     public Task<bool> DeleteListAsync(string listId, CancellationToken cancellationToken = default)
@@ -416,7 +657,7 @@ public sealed class TodoRepository : IAsyncDisposable
         string? moveToListId = null,
         bool moveToInbox = false,
         IReadOnlyList<TodoChecklistItem>? checklistItems = null,
-        IReadOnlyList<string>? categories = null,
+        IReadOnlyList<string>? tags = null,
         TodoDateTime? reminderDateTime = null,
         bool? isReminderOn = null,
         bool clearReminder = false,
@@ -469,9 +710,9 @@ public sealed class TodoRepository : IAsyncDisposable
                         : current.ListId;
 
                 var nextChecklist = checklistItems ?? current.ChecklistItems;
-                var nextCategories = categories is not null
-                    ? NormalizeCategories(categories)
-                    : current.Categories;
+                var nextTags = tags is not null
+                    ? NormalizeTags(tags)
+                    : current.Tags;
 
                 var nextReminderDateTime = clearReminder
                     ? null
@@ -488,7 +729,7 @@ public sealed class TodoRepository : IAsyncDisposable
                     Recurrence = nextRecurrence,
                     ListId = nextListId,
                     ChecklistItems = nextChecklist,
-                    Categories = nextCategories is { Count: > 0 } ? nextCategories : null,
+                    Tags = nextTags is { Count: > 0 } ? nextTags : null,
                     ReminderDateTime = nextReminderDateTime,
                     IsReminderOn = nextIsReminderOn,
                 };
@@ -515,14 +756,14 @@ public sealed class TodoRepository : IAsyncDisposable
             cancellationToken: cancellationToken);
     }
 
-    public static IReadOnlyList<string> NormalizeCategories(IEnumerable<string>? rawCategories)
+    public static IReadOnlyList<string> NormalizeTags(IEnumerable<string>? rawTags)
     {
-        if (rawCategories is null)
+        if (rawTags is null)
             return [];
 
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var result = new List<string>();
-        foreach (var raw in rawCategories)
+        foreach (var raw in rawTags)
         {
             var cleaned = raw.Trim().TrimStart('#').Trim();
             if (string.IsNullOrEmpty(cleaned))

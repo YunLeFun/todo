@@ -313,4 +313,52 @@ nonisolated final class YunleTodoMacTests: XCTestCase {
         XCTAssertEqual(cleared.overdueCount, 0)
         XCTAssertEqual(cleared.totalOpenCount, 1)
     }
+
+    @MainActor
+    func testMacListGroupCollapseAndOrderPersistPerUid() throws {
+        let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-mac-groups-\(UUID().uuidString.lowercased()).sqlite")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dbUrl)
+        }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbUrl)
+        let api = MockTodoApiClient()
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: api),
+            activeUidDefaults: defaults
+        )
+
+        let g1 = TodoListGroupRef(id: "grp-a", name: "Alpha")
+        let g2 = TodoListGroupRef(id: "grp-b", name: "Beta")
+        _ = try XCTUnwrap(repo.createList(title: "清单 A", group: g1))
+        _ = try XCTUnwrap(repo.createList(title: "清单 B", group: g2))
+
+        repo.toggleListGroupCollapsed(groupId: g1.id)
+        repo.moveListGroup(groupId: g2.id, direction: -1)
+
+        let buckets = ListGroupPreferencesStore.buildBuckets(
+            lists: repo.snapshot.lists,
+            prefs: repo.snapshot.groupPreferences
+        )
+        XCTAssertEqual(buckets.map(\.group.id), ["grp-b", "grp-a"])
+        XCTAssertEqual(buckets.first { $0.group.id == "grp-a" }?.isCollapsed, true)
+
+        // Recreate repository with same UserDefaults & DB to verify persistence across relaunch.
+        let reloadedRepo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: api),
+            activeUidDefaults: defaults
+        )
+        let reloadedBuckets = ListGroupPreferencesStore.buildBuckets(
+            lists: reloadedRepo.snapshot.lists,
+            prefs: reloadedRepo.snapshot.groupPreferences
+        )
+        XCTAssertEqual(reloadedBuckets.map(\.group.id), ["grp-b", "grp-a"])
+        XCTAssertEqual(reloadedBuckets.first { $0.group.id == "grp-a" }?.isCollapsed, true)
+    }
 }

@@ -47,9 +47,9 @@ public sealed class TodoBackupAndAttachmentsTests : IAsyncLifetime
         await sourceRepo.UpdateTaskDetailsAsync(
             taskId,
             note: "附上图表",
-            categories: ["Q4", "汇报"]);
+            tags: ["Q4", "汇报"]);
 
-        // Seed an environment-bound cloud attachment to verify import strips it safely.
+        // Seed an environment-bound cloud attachment + legacy "categories" key to verify migration & stripping.
         await sourceRepo.ApplyServerRecordAsync(new SyncRecord
         {
             Id = taskId,
@@ -72,6 +72,8 @@ public sealed class TodoBackupAndAttachmentsTests : IAsyncLifetime
         });
 
         var exportedJson = await sourceRepo.ExportBackupJsonAsync();
+        Assert.DoesNotContain("\"categories\"", exportedJson, StringComparison.Ordinal);
+        Assert.Contains("\"tags\"", exportedJson, StringComparison.Ordinal);
         var parsed = TodoBackupService.ParseBackupJson(exportedJson);
         Assert.Equal(TodoBackupService.FormatId, parsed.Format);
         Assert.Equal(TodoBackupService.CurrentVersion, parsed.Version);
@@ -90,8 +92,18 @@ public sealed class TodoBackupAndAttachmentsTests : IAsyncLifetime
         Assert.Single(snapshot.Tasks);
         Assert.Equal("工作清单", snapshot.Lists[0].Title);
         Assert.Equal(snapshot.Lists[0].Id, snapshot.Tasks[0].ListId);
-        Assert.Equal(["Q4", "汇报"], snapshot.Tasks[0].Categories);
+        Assert.Equal(["Q4", "汇报"], snapshot.Tasks[0].Tags);
         Assert.Empty(snapshot.Tasks[0].Attachments);
+
+        // SharedTaskValue also supports legacy "categories" deserialization and writes pure "tags".
+        var legacyShared = JsonSerializer.Deserialize<YunleTodo.Core.SharedLists.SharedTaskValue>(
+            """{"title":"旧共享标签","status":"notStarted","categories":["历史","P0"]}""",
+            TodoJson.CamelCaseOptions);
+        Assert.NotNull(legacyShared);
+        Assert.Equal(["历史", "P0"], legacyShared!.Tags);
+        var encodedShared = JsonSerializer.Serialize(legacyShared, TodoJson.CamelCaseOptions);
+        Assert.DoesNotContain("\"categories\"", encodedShared, StringComparison.Ordinal);
+        Assert.Contains("\"tags\"", encodedShared, StringComparison.Ordinal);
 
         // Re-importing the exact same backup must be idempotent and skip duplicates.
         var secondOutcome = await targetRepo.ImportBackupJsonAsync(exportedJson);

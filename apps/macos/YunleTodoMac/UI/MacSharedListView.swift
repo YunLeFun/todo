@@ -9,16 +9,34 @@ struct MacSharedListView: View {
     @State private var quickAddTitle: String = ""
     @State private var isSubmittingQuickAdd: Bool = false
     @State private var showCompleted: Bool = true
-    @State private var selectedCategory: String? = nil
+    @State private var tagFilter: TodoTagFilter = .all
+    @State private var viewMode: TodoTaskViewMode = .flat
+    @State private var activeGroupQuickAddId: String? = nil
+    @State private var groupQuickAddTitle: String = ""
     @State private var pendingCreateDraft: PendingMacSharedQuickAdd? = nil
     @State private var isManageSheetPresented: Bool = false
+    @State private var isGroupTagsSheetPresented: Bool = false
     @State private var isHelpSheetPresented: Bool = false
+    @State private var taskPendingDelete: SharedTaskRecord? = nil
     @State private var localActionError: String?
+    @State private var completionCoordinator = TaskCompletionCoordinator()
+    @State private var optimisticCompletedIds: Set<String> = []
+    @State private var externalCelebrationTriggers: [String: Int] = [:]
+    @FocusState private var isQuickAddFocused: Bool
+    @FocusState private var focusedGroupQuickAdd: Bool
+
+    private var selectedTag: String? { tagFilter.selectedTagString }
+
+    private var viewModeStorageKey: String {
+        "shared:\(listId)"
+    }
 
     private struct PendingMacSharedQuickAdd: Equatable {
         let listId: String
+        let sourceKey: String
+        let rawInput: String
         let title: String
-        let categories: [String]
+        let tags: [String]
         let taskId: String
         let mutationId: String
         let uid: String
@@ -31,18 +49,47 @@ struct MacSharedListView: View {
         let snapshot = store.snapshotsByListId[listId]
         let isLoading = store.loadingSnapshotIds.contains(listId) && snapshot == nil
         let tasks = (snapshot?.tasks ?? []).filter { $0.deletedAt == nil && $0.value != nil }
-        let currentListCategories = TodoCategoryHelper.categoryCountsFromLists(tasks.compactMap { $0.value?.categories })
-        let selectedCategoryKey = selectedCategory.map { TodoCategoryHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let currentListTags = TodoTagHelper.tagCountsFromLists(tasks.compactMap { $0.value?.tags })
+        let currentGroupTags = TodoTagHelper.normalizeGroupTags(snapshot?.list.groupTags ?? summary?.groupTags ?? [])
+        let uncategorizedCount = tasks.filter {
+            ($0.value?.isCompleted == false)
+                && !optimisticCompletedIds.contains($0.id)
+                && TodoTagHelper.readTaskTags($0.value?.tags ?? []).isEmpty
+        }.count
         let filteredTasks: [SharedTaskRecord] = {
-            guard let categoryKey = selectedCategoryKey else { return tasks }
-            return tasks.filter { task in
-                TodoCategoryHelper.readTaskCategories(task.value?.categories ?? []).contains {
-                    TodoCategoryHelper.tagKey($0) == categoryKey
+            switch tagFilter {
+            case .all:
+                return tasks
+            case .uncategorized:
+                return tasks.filter { TodoTagHelper.readTaskTags($0.value?.tags ?? []).isEmpty }
+            case .tag(let raw):
+                let tagKey = TodoTagHelper.tagKey(raw)
+                guard !tagKey.isEmpty else { return tasks }
+                return tasks.filter { task in
+                    TodoTagHelper.readTaskTags(task.value?.tags ?? []).contains {
+                        TodoTagHelper.tagKey($0) == tagKey
+                    }
                 }
             }
         }()
-        let activeTasks = filteredTasks.filter { $0.value?.isCompleted == false }
-        let completedTasks = filteredTasks.filter { $0.value?.isCompleted == true }
+        let filteredTasksById = Dictionary(filteredTasks.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        let activeTasks = filteredTasks.filter { $0.value?.isCompleted == false && !optimisticCompletedIds.contains($0.id) }
+        let completedTasks = filteredTasks.filter { $0.value?.isCompleted == true || optimisticCompletedIds.contains($0.id) }
+        let displayedActiveTasks = completionCoordinator.lingerStore.displayedActiveItems(
+            baseActive: activeTasks,
+            allItemsById: filteredTasksById
+        )
+        let displayedCompletedTasks = completionCoordinator.lingerStore.displayedCompletedItems(
+            baseCompleted: completedTasks
+        )
+        let groupedTagBuckets: [TodoTagGroupBucket<SharedTaskRecord>] = viewMode == .byTag
+            ? TodoTagHelper.groupTasksByTag(
+                displayedActiveTasks,
+                tagsForItem: { $0.value?.tags ?? [] },
+                groupTags: currentGroupTags,
+                tagFilter: tagFilter
+            )
+            : []
         let membersByUid = Dictionary(
             (snapshot?.members ?? []).map { ($0.uid, $0) },
             uniquingKeysWith: { _, latest in latest }
@@ -70,29 +117,41 @@ struct MacSharedListView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    if !currentListCategories.isEmpty || selectedCategoryKey != nil {
-                        let chipsToRender: [TodoCategoryCount] = {
-                            if let selectedCategory,
-                               let selectedCategoryKey,
-                               !currentListCategories.contains(where: { TodoCategoryHelper.tagKey($0.label) == selectedCategoryKey })
+                    if !currentListTags.isEmpty || !currentGroupTags.isEmpty || tagFilter != .all {
+                        let selectedTagKey = selectedTag.map { TodoTagHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
+                        let chipsToRender: [TodoTagCount] = {
+                            if let selectedTag,
+                               let selectedTagKey,
+                               !currentListTags.contains(where: { TodoTagHelper.tagKey($0.label) == selectedTagKey })
                             {
-                                return [TodoCategoryCount(label: selectedCategory, count: 0)] + currentListCategories
+                                return [TodoTagCount(label: selectedTag, count: 0)] + currentListTags
                             }
-                            return currentListCategories
+                            return currentListTags
                         }()
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 6) {
-                                macSharedCategoryChip(title: "全部", dotColor: nil, isSelected: selectedCategoryKey == nil) {
-                                    selectedCategory = nil
+                                TaskTagFilterChip(title: "全部", dotColor: nil, isSelected: tagFilter == .all, compact: true) {
+                                    tagFilter = .all
+                                }
+                                if uncategorizedCount > 0 || tagFilter == .uncategorized {
+                                    TaskTagFilterChip(
+                                        title: "未分类 \(uncategorizedCount)",
+                                        dotColor: nil,
+                                        isSelected: tagFilter == .uncategorized,
+                                        compact: true
+                                    ) {
+                                        tagFilter = tagFilter == .uncategorized ? .all : .uncategorized
+                                    }
                                 }
                                 ForEach(chipsToRender, id: \.label) { item in
-                                    let isSelected = selectedCategoryKey == TodoCategoryHelper.tagKey(item.label)
-                                    macSharedCategoryChip(
+                                    let isSelected = selectedTagKey == TodoTagHelper.tagKey(item.label)
+                                    TaskTagFilterChip(
                                         title: "#\(item.label) \(item.count)",
-                                        dotColor: TodoColors.categoryAccentColor(for: item.label),
-                                        isSelected: isSelected
+                                        dotColor: TodoColors.tagAccentColor(for: item.label),
+                                        isSelected: isSelected,
+                                        compact: true
                                     ) {
-                                        selectedCategory = isSelected ? nil : item.label
+                                        tagFilter = isSelected ? .all : .tag(item.label)
                                     }
                                 }
                             }
@@ -119,16 +178,21 @@ struct MacSharedListView: View {
                             }
                         }
 
-                        if activeTasks.isEmpty && completedTasks.isEmpty {
+                        if groupedTagBuckets.isEmpty && displayedActiveTasks.isEmpty && displayedCompletedTasks.isEmpty {
                             Section {
-                                if let selectedCategory {
+                                if tagFilter != .all {
                                     ContentUnavailableView {
-                                        Label("标签「#\(selectedCategory)」下暂无待办", systemImage: "tag")
+                                        Label(
+                                            tagFilter == .uncategorized
+                                                ? "「未分类」下暂无待办"
+                                                : "标签「#\(selectedTag ?? "")」下暂无待办",
+                                            systemImage: "tag"
+                                        )
                                     } description: {
                                         Text("清除标签筛选，或在下方直接添加带该标签的共享待办。")
                                     } actions: {
                                         Button("清除标签筛选") {
-                                            self.selectedCategory = nil
+                                            tagFilter = .all
                                         }
                                         .buttonStyle(.bordered)
                                     }
@@ -147,35 +211,125 @@ struct MacSharedListView: View {
                                 }
                             }
                         } else {
-                            Section {
-                                ForEach(activeTasks) { task in
-                                    sharedTaskRow(task, membersByUid: membersByUid, snapshot: snapshot!)
+                            if viewMode == .byTag && !groupedTagBuckets.isEmpty {
+                                ForEach(groupedTagBuckets) { bucket in
+                                    Section {
+                                        if activeGroupQuickAddId == bucket.id {
+                                            HStack(spacing: 8) {
+                                                TextField(
+                                                    bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类共享待办…",
+                                                    text: $groupQuickAddTitle
+                                                )
+                                                .textFieldStyle(.plain)
+                                                .focused($focusedGroupQuickAdd)
+                                                .disabled(isSubmittingQuickAdd)
+                                                .onSubmit {
+                                                    Task { await submitGroupQuickAdd(bucket) }
+                                                }
+                                                Button("添加") {
+                                                    Task { await submitGroupQuickAdd(bucket) }
+                                                }
+                                                .buttonStyle(.borderedProminent)
+                                                .controlSize(.small)
+                                                .disabled(isSubmittingQuickAdd || groupQuickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                                Button {
+                                                    activeGroupQuickAddId = nil
+                                                    groupQuickAddTitle = ""
+                                                } label: {
+                                                    Image(systemName: "xmark")
+                                                        .font(.caption.weight(.semibold))
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                                .buttonStyle(.plain)
+                                            }
+                                        }
+
+                                        if bucket.items.isEmpty {
+                                            Text("暂无进行中待办，点击「在此分组新建」直接归档到此分组。")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        } else {
+                                            ForEach(bucket.items) { task in
+                                                sharedTaskRow(
+                                                    task,
+                                                    membersByUid: membersByUid,
+                                                    snapshot: snapshot!,
+                                                    displayedActiveSlice: bucket.items
+                                                )
+                                            }
+                                        }
+                                    } header: {
+                                        HStack(spacing: 6) {
+                                            if let tag = bucket.tag {
+                                                Circle()
+                                                    .fill(TodoColors.tagAccentColor(for: tag))
+                                                    .frame(width: 7, height: 7)
+                                            }
+                                            Text(bucket.label)
+                                                .foregroundStyle(.primary)
+                                            Text("\(bucket.items.count)")
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.secondary)
+                                            if bucket.isPinned {
+                                                Text("置顶")
+                                                    .font(.caption2.weight(.medium))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 1)
+                                                    .background(TodoColors.accent.opacity(0.12), in: Capsule())
+                                                    .foregroundStyle(TodoColors.accent)
+                                            }
+                                            Spacer()
+                                            Button {
+                                                if activeGroupQuickAddId == bucket.id {
+                                                    activeGroupQuickAddId = nil
+                                                    groupQuickAddTitle = ""
+                                                } else {
+                                                    activeGroupQuickAddId = bucket.id
+                                                    groupQuickAddTitle = ""
+                                                    focusedGroupQuickAdd = true
+                                                }
+                                            } label: {
+                                                Label("在此分组新建", systemImage: "plus")
+                                                    .font(.caption.weight(.medium))
+                                            }
+                                            .buttonStyle(.plain)
+                                            .foregroundStyle(TodoColors.accent)
+                                        }
+                                    }
+                                }
+                            } else if !displayedActiveTasks.isEmpty {
+                                Section {
+                                    ForEach(displayedActiveTasks) { task in
+                                        sharedTaskRow(
+                                            task,
+                                            membersByUid: membersByUid,
+                                            snapshot: snapshot!,
+                                            displayedActiveSlice: displayedActiveTasks
+                                        )
+                                    }
                                 }
                             }
 
                             if !completedTasks.isEmpty {
                                 Section {
                                     if showCompleted {
-                                        ForEach(completedTasks) { task in
-                                            sharedTaskRow(task, membersByUid: membersByUid, snapshot: snapshot!)
+                                        ForEach(displayedCompletedTasks) { task in
+                                            sharedTaskRow(
+                                                task,
+                                                membersByUid: membersByUid,
+                                                snapshot: snapshot!,
+                                                displayedActiveSlice: displayedActiveTasks
+                                            )
                                         }
                                     }
                                 } header: {
-                                    Button {
+                                    TaskCompletedSectionHeaderView(
+                                        coordinator: completionCoordinator,
+                                        count: completedTasks.count,
+                                        showCompleted: showCompleted
+                                    ) {
                                         withAnimation(.snappy) { showCompleted.toggle() }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption2.weight(.semibold))
-                                                .rotationEffect(.degrees(showCompleted ? 90 : 0))
-                                            Text("已完成")
-                                            Text("\(completedTasks.count)")
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                            Spacer()
-                                        }
                                     }
-                                    .buttonStyle(.plain)
                                 }
                             }
                         }
@@ -183,42 +337,95 @@ struct MacSharedListView: View {
                     .listStyle(.inset)
                 }
                 .macBottomSafeAreaBar {
-                    HStack(spacing: 10) {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.title3)
-                            .foregroundStyle(TodoColors.inboxTeal)
-                        TextField("添加共享待办…", text: $quickAddTitle)
-                            .textFieldStyle(.plain)
-                            .disabled(isSubmittingQuickAdd)
-                            .onSubmit {
-                                Task { await submitQuickAdd() }
+                    let parsedPreview = TodoTagHelper.parseQuickAddTags(
+                        quickAddTitle,
+                        presetTags: selectedTag.map { [$0] } ?? []
+                    )
+                    let listTags = currentListTags.map(\.label)
+                    let trailingQuery = TodoTagHelper.detectTrailingTagQuery(quickAddTitle)
+                    let prefixTags = trailingQuery.map {
+                        TodoTagHelper.parseQuickAddTags(String(quickAddTitle[..<$0.tokenRange.lowerBound])).tags
+                    } ?? []
+                    let autocompleteTags: [String] = {
+                        guard isQuickAddFocused, let trailingQuery else { return [] }
+                        return TodoTagHelper.autocompleteCandidates(
+                            query: trailingQuery.query,
+                            groupTags: currentGroupTags,
+                            existingTags: listTags,
+                            excludeTags: prefixTags
+                        )
+                    }()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        if !autocompleteTags.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(autocompleteTags, id: \.self) { candidate in
+                                        Button {
+                                            quickAddTitle = TodoTagHelper.applyTagAutocomplete(quickAddTitle, selectedTag: candidate)
+                                            isQuickAddFocused = true
+                                        } label: {
+                                            HStack(spacing: 4) {
+                                                Circle()
+                                                    .fill(TodoColors.tagAccentColor(for: candidate))
+                                                    .frame(width: 6, height: 6)
+                                                Text("#\(candidate)")
+                                                    .font(.caption.weight(.medium))
+                                            }
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 3)
+                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 4)
                             }
-                        if let selectedCategory {
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(TodoColors.categoryAccentColor(for: selectedCategory))
-                                    .frame(width: 6, height: 6)
-                                Text("#\(selectedCategory)")
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                            }
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(TodoColors.accent.opacity(0.14), in: Capsule())
-                            .foregroundStyle(TodoColors.accent)
                         }
-                        if !quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                            Button("添加") {
-                                Task { await submitQuickAdd() }
+
+                        HStack(spacing: 10) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.title3)
+                                .foregroundStyle(TodoColors.inboxTeal)
+                            TextField("添加共享待办（支持 #标签）…", text: $quickAddTitle)
+                                .textFieldStyle(.plain)
+                                .focused($isQuickAddFocused)
+                                .disabled(isSubmittingQuickAdd)
+                                .onSubmit {
+                                    Task { await submitQuickAdd() }
+                                }
+                            ForEach(Array(parsedPreview.tags.prefix(3)), id: \.self) { tag in
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(TodoColors.tagAccentColor(for: tag))
+                                        .frame(width: 6, height: 6)
+                                    Text("#\(tag)")
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(TodoColors.accent.opacity(0.14), in: Capsule())
+                                .foregroundStyle(TodoColors.accent)
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(isSubmittingQuickAdd)
+                            if parsedPreview.tags.count > 3 {
+                                Text("+\(parsedPreview.tags.count - 3)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Button("添加") {
+                                    Task { await submitQuickAdd() }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(isSubmittingQuickAdd)
+                            }
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .macGlassSurface(cornerRadius: 12)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 9)
-                    .macGlassSurface(cornerRadius: 12)
                     .padding(.horizontal, 14)
                     .padding(.bottom, 10)
                 }
@@ -228,6 +435,27 @@ struct MacSharedListView: View {
         .navigationSubtitle(snapshot.map { "\($0.members.filter(\.active).count) 位成员 · \(activeTasks.count) 项未完成" } ?? "")
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
+                    viewMode = next
+                    TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
+                } label: {
+                    Label(
+                        viewMode == .byTag ? "按标签分组" : "平铺视图",
+                        systemImage: viewMode == .byTag ? "rectangle.3.group.fill" : "rectangle.3.group"
+                    )
+                }
+                .help(viewMode == .byTag ? "当前按标签分组展示，点击切换为平铺视图" : "切换为按标签分组展示")
+
+                if snapshot != nil {
+                    Button {
+                        isGroupTagsSheetPresented = true
+                    } label: {
+                        Label("管理分组标签", systemImage: "tag")
+                    }
+                    .help("管理置顶分组标签或重命名/合并标签")
+                }
+
                 Button {
                     isHelpSheetPresented = true
                 } label: {
@@ -256,17 +484,56 @@ struct MacSharedListView: View {
             }
         }
         .task(id: listId) {
-            selectedCategory = nil
+            tagFilter = .all
+            viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
+            activeGroupQuickAddId = nil
+            groupQuickAddTitle = ""
             pendingCreateDraft = nil
+            taskPendingDelete = nil
+            optimisticCompletedIds.removeAll()
+            externalCelebrationTriggers.removeAll()
+            completionCoordinator.clearAll()
             await store.refreshSnapshot(listId: listId, force: false)
         }
         .onChange(of: store.activeUid) { _, _ in
-            selectedCategory = nil
+            tagFilter = .all
+            activeGroupQuickAddId = nil
+            groupQuickAddTitle = ""
             pendingCreateDraft = nil
+            taskPendingDelete = nil
+            optimisticCompletedIds.removeAll()
+            externalCelebrationTriggers.removeAll()
+            completionCoordinator.clearAll()
         }
         .onChange(of: store.activeSessionId) { _, _ in
-            selectedCategory = nil
+            tagFilter = .all
+            activeGroupQuickAddId = nil
+            groupQuickAddTitle = ""
             pendingCreateDraft = nil
+            taskPendingDelete = nil
+            optimisticCompletedIds.removeAll()
+            externalCelebrationTriggers.removeAll()
+            completionCoordinator.clearAll()
+        }
+        .confirmationDialog(
+            "删除这条共享待办？",
+            isPresented: Binding(
+                get: { taskPendingDelete != nil },
+                set: { if !$0 { taskPendingDelete = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: taskPendingDelete
+        ) { target in
+            Button("删除", role: .destructive) {
+                taskPendingDelete = nil
+                Task { await deleteSharedTask(target) }
+            }
+            Button("取消", role: .cancel) {
+                taskPendingDelete = nil
+            }
+        } message: { target in
+            let title = target.value?.title ?? "这条待办"
+            Text("删除「\(title)」后，所有成员都将同步移除且无法撤销。")
         }
         .sheet(isPresented: $isManageSheetPresented) {
             if let snapshot = store.snapshotsByListId[listId] ?? snapshot {
@@ -280,6 +547,9 @@ struct MacSharedListView: View {
                 )
             }
         }
+        .sheet(isPresented: $isGroupTagsSheetPresented) {
+            MacSharedGroupTagsSheet(listId: listId, store: store)
+        }
         .sheet(isPresented: $isHelpSheetPresented) {
             MacSharedHelpSheet()
         }
@@ -289,148 +559,174 @@ struct MacSharedListView: View {
     private func sharedTaskRow(
         _ task: SharedTaskRecord,
         membersByUid: [String: SharedListMember],
-        snapshot: SharedListSnapshot
+        snapshot: SharedListSnapshot,
+        displayedActiveSlice: [SharedTaskRecord]
     ) -> some View {
         let value = task.value
-        let isCompleted = value?.isCompleted ?? false
+        let isLingeringCompleted = completionCoordinator.lingerStore.contains(task.id)
+        let isOptimisticCompleted = optimisticCompletedIds.contains(task.id)
+        let isCompleted = (value?.isCompleted ?? false) || isOptimisticCompleted
+        let isVisuallyCompleted = isCompleted || isLingeringCompleted
         let isImportant = value?.isImportant ?? false
         let assigneeMember = value?.assigneeUid.flatMap { uid in
-            (uid: uid, name: {
-                let member = membersByUid[uid]
-                let display = member?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (display?.isEmpty == false) ? display! : String(uid.prefix(8))
-            }())
-        }
-
-        HStack(spacing: 10) {
-            Button {
-                Task { await toggleComplete(task) }
-            } label: {
-                Image(systemName: isCompleted ? "checkmark.circle.fill" : "circle")
-                    .font(.title3)
-                    .foregroundStyle(isCompleted ? TodoColors.inboxTeal : .secondary)
-            }
-            .buttonStyle(.borderless)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(value?.title ?? "")
-                    .strikethrough(isCompleted)
-                    .foregroundStyle(isCompleted ? .secondary : .primary)
-                    .lineLimit(2)
-
-                let taskCategories = TodoCategoryHelper.readTaskCategories(value?.categories ?? [])
-                HStack(spacing: 8) {
-                    if let dueKey = value?.dueDateKey,
-                       let due = TodoDateUtils.formatDueDisplay(dueKey)
-                    {
-                        Label(due.label, systemImage: "calendar")
-                            .foregroundStyle(due.tone == .overdue ? TodoColors.overdueRed : .secondary)
-                    }
-                    if let assigneeMember {
-                        HStack(spacing: 4) {
-                            MacSharedMemberAvatar(
-                                displayName: assigneeMember.name,
-                                uid: assigneeMember.uid,
-                                size: 15
-                            )
-                            Text(assigneeMember.name)
-                        }
-                    }
-                    if let items = value?.checklistItems, !items.isEmpty {
-                        let done = items.count { $0.isChecked }
-                        Label("\(done)/\(items.count)", systemImage: "checklist")
-                    }
-                    ForEach(Array(taskCategories.prefix(3)), id: \.self) { tag in
-                        Button {
-                            let same = selectedCategory != nil
-                                && TodoCategoryHelper.tagKey(selectedCategory!) == TodoCategoryHelper.tagKey(tag)
-                            selectedCategory = same ? nil : tag
-                        } label: {
-                            HStack(spacing: 4) {
-                                Circle()
-                                    .fill(TodoColors.categoryAccentColor(for: tag))
-                                    .frame(width: 6, height: 6)
-                                Text("#\(tag)")
-                                    .font(.caption2.weight(.medium))
-                            }
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .background(Color.secondary.opacity(0.12), in: Capsule())
-                            .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    if taskCategories.count > 3 {
-                        Text("+\(taskCategories.count - 3)")
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-
-            Spacer(minLength: 4)
-
-            Button {
-                Task { await toggleImportant(task) }
-            } label: {
-                Image(systemName: isImportant ? "star.fill" : "star")
-                    .foregroundStyle(isImportant ? TodoColors.importantAmber : .secondary)
-            }
-            .buttonStyle(.borderless)
-        }
-        .padding(.vertical, 3)
-        .tag(MacTodoSelection.sharedTask(listId: snapshot.list.id, taskId: task.id))
-    }
-
-    @ViewBuilder
-    private func macSharedCategoryChip(title: String, dotColor: Color?, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let dotColor {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                }
-                Text(title)
-                    .font(.caption.weight(isSelected ? .semibold : .regular))
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 4)
-            .background(
-                isSelected ? TodoColors.accent.opacity(0.16) : Color.secondary.opacity(0.12),
-                in: Capsule()
+            let member = membersByUid[uid]
+            let display = member?.displayName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (
+                uid: uid,
+                name: (display?.isEmpty == false) ? display! : String(uid.prefix(8)),
+                avatarUrl: member?.avatarUrl
             )
-            .foregroundStyle(isSelected ? TodoColors.accent : .primary)
         }
-        .buttonStyle(.plain)
+        let taskTags = TodoTagHelper.readTaskTags(value?.tags ?? [])
+        let hasMeta = value?.dueDateKey != nil
+            || assigneeMember != nil
+            || (value?.checklistItems?.isEmpty == false)
+            || !taskTags.isEmpty
+
+        TaskRowChrome(
+            title: value?.title ?? "",
+            isCompleted: isCompleted,
+            isImportant: isImportant,
+            isLingeringCompleted: isLingeringCompleted,
+            hasMeta: hasMeta,
+            celebrationTrigger: externalCelebrationTriggers[task.id, default: 0],
+            onToggleComplete: {
+                Task {
+                    await toggleComplete(
+                        task,
+                        displayedActiveSlice: displayedActiveSlice,
+                        triggerExternalCelebration: false
+                    )
+                }
+            },
+            onToggleImportant: {
+                Task { await toggleImportant(task) }
+            }
+        ) {
+            HStack(spacing: 8) {
+                if let dueKey = value?.dueDateKey,
+                   let due = TodoDateUtils.formatDueDisplay(dueKey)
+                {
+                    Label(due.label, systemImage: "calendar")
+                        .foregroundStyle(isVisuallyCompleted ? .secondary : (due.tone == .overdue ? TodoColors.overdueRed : .secondary))
+                }
+                if let assigneeMember {
+                    HStack(spacing: 4) {
+                        MacSharedMemberAvatar(
+                            displayName: assigneeMember.name,
+                            uid: assigneeMember.uid,
+                            avatarUrl: assigneeMember.avatarUrl,
+                            size: 15
+                        )
+                        Text(assigneeMember.name)
+                    }
+                }
+                if let items = value?.checklistItems, !items.isEmpty {
+                    let done = items.count { $0.isChecked }
+                    Label("\(done)/\(items.count)", systemImage: "checklist")
+                }
+                ForEach(Array(taskTags.prefix(3)), id: \.self) { tag in
+                    Button {
+                        let same = selectedTag != nil
+                            && TodoTagHelper.tagKey(selectedTag!) == TodoTagHelper.tagKey(tag)
+                        tagFilter = same ? .all : .tag(tag)
+                    } label: {
+                        HStack(spacing: 4) {
+                            Circle()
+                                .fill(TodoColors.tagAccentColor(for: tag))
+                                .frame(width: 6, height: 6)
+                            Text("#\(tag)")
+                                .font(.caption2.weight(.medium))
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                        .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if taskTags.count > 3 {
+                    Text("+\(taskTags.count - 3)")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+        }
+        .tag(MacTodoSelection.sharedTask(listId: snapshot.list.id, taskId: task.id))
+        .contextMenu {
+            Button(isVisuallyCompleted ? "标为未完成" : "标记完成") {
+                Task {
+                    await toggleComplete(
+                        task,
+                        displayedActiveSlice: displayedActiveSlice,
+                        triggerExternalCelebration: true
+                    )
+                }
+            }
+            Button(isImportant ? "取消重要" : "标为重要") {
+                Task { await toggleImportant(task) }
+            }
+            if snapshot.list.canDeleteTask(task, currentUid: store.activeUid) {
+                Divider()
+                Button("删除共享待办", role: .destructive) {
+                    taskPendingDelete = task
+                }
+            }
+        }
     }
 
-    private func submitQuickAdd() async {
-        let trimmed = quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSubmittingQuickAdd, let uid = store.activeUid else { return }
+    private func deleteSharedTask(_ task: SharedTaskRecord) async {
+        do {
+            _ = try await store.mutateTask(
+                listId: listId,
+                taskId: task.id,
+                expectedVersion: task.version,
+                value: nil
+            )
+            optimisticCompletedIds.remove(task.id)
+            completionCoordinator.discardLinger(taskId: task.id)
+            if selection == .sharedTask(listId: listId, taskId: task.id) {
+                selection = nil
+            }
+        } catch {
+            localActionError = error.localizedDescription
+        }
+    }
+
+    private func submitSharedQuickAddInput(
+        rawInput: String,
+        presetTags: [String],
+        sourceKey: String
+    ) async -> Bool {
+        guard !isSubmittingQuickAdd, let uid = store.activeUid else { return false }
+        let parsed = TodoTagHelper.parseQuickAddTags(rawInput, presetTags: presetTags)
+        let title = parsed.title
+        guard !title.isEmpty else { return false }
+
         let membershipInstanceId = store.lists.first(where: { $0.id == listId })?.membershipInstanceId ?? ""
         let sessionId = store.activeSessionId
 
         let candidate: PendingMacSharedQuickAdd
         if let existing = pendingCreateDraft,
            existing.listId == listId,
-           existing.title == trimmed,
+           existing.sourceKey == sourceKey,
+           existing.rawInput == rawInput,
+           existing.title == title,
            existing.uid == uid,
            existing.sessionId == sessionId,
            existing.membershipInstanceId == membershipInstanceId
         {
             candidate = existing
         } else {
-            let initialCats = selectedCategory.map {
-                TodoCategoryHelper.normalize([$0], maxItems: TodoCategoryHelper.maxCount, maxCodePoints: TodoCategoryHelper.maxLength)
-            } ?? []
             candidate = PendingMacSharedQuickAdd(
                 listId: listId,
-                title: trimmed,
-                categories: initialCats,
+                sourceKey: sourceKey,
+                rawInput: rawInput,
+                title: title,
+                tags: parsed.tags,
                 taskId: UUID().uuidString.lowercased(),
                 mutationId: UUID().uuidString.lowercased(),
                 uid: uid,
@@ -441,14 +737,14 @@ struct MacSharedListView: View {
         }
 
         let value = SharedTaskValue(
-            title: String(trimmed.prefix(500)),
+            title: String(candidate.title.prefix(500)),
             status: "notStarted",
             importance: "normal",
-            categories: candidate.categories.isEmpty ? nil : candidate.categories
+            tags: candidate.tags.isEmpty ? nil : candidate.tags
         )
         if SharedCopyProjection.exceedsPayloadLimit(value) {
             localActionError = "待办内容超过 32 KB 上限"
-            return
+            return false
         }
 
         isSubmittingQuickAdd = true
@@ -466,18 +762,85 @@ struct MacSharedListView: View {
             TodoFeedbackEngine.shared.playLightTap()
             if pendingCreateDraft == candidate {
                 pendingCreateDraft = nil
-                quickAddTitle = ""
             }
             selection = .sharedTask(listId: listId, taskId: candidate.taskId)
+            return true
         } catch {
             localActionError = error.localizedDescription
+            return false
         }
     }
 
-    private func toggleComplete(_ task: SharedTaskRecord) async {
+    private func submitQuickAdd() async {
+        let trimmed = quickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let ok = await submitSharedQuickAddInput(
+            rawInput: trimmed,
+            presetTags: selectedTag.map { [$0] } ?? [],
+            sourceKey: "main"
+        )
+        if ok {
+            quickAddTitle = ""
+        }
+    }
+
+    private func submitGroupQuickAdd(_ bucket: TodoTagGroupBucket<SharedTaskRecord>) async {
+        let trimmed = groupQuickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let ok = await submitSharedQuickAddInput(
+            rawInput: trimmed,
+            presetTags: bucket.tag.map { [$0] } ?? [],
+            sourceKey: "group:\(bucket.id)"
+        )
+        if ok {
+            groupQuickAddTitle = ""
+        }
+    }
+
+    private func toggleComplete(
+        _ task: SharedTaskRecord,
+        displayedActiveSlice: [SharedTaskRecord],
+        triggerExternalCelebration: Bool
+    ) async {
         guard var value = task.value else { return }
+
+        if completionCoordinator.lingerStore.contains(task.id) {
+            completionCoordinator.cancelExternalLinger(taskId: task.id)
+            optimisticCompletedIds.remove(task.id)
+            TodoFeedbackEngine.shared.playTaskUncompleted()
+            if value.isCompleted {
+                value.status = "notStarted"
+                do {
+                    _ = try await store.mutateTask(
+                        listId: listId,
+                        taskId: task.id,
+                        expectedVersion: task.version,
+                        value: value,
+                        allowVersionConflictQuickRetry: true
+                    )
+                } catch {
+                    localActionError = error.localizedDescription
+                }
+            }
+            return
+        }
+
         let nextCompleted = !value.isCompleted
         value.status = nextCompleted ? "completed" : "notStarted"
+        if nextCompleted {
+            let idx = displayedActiveSlice.firstIndex { $0.id == task.id }
+            let insertAfterId: String? = if let idx, idx > 0 { displayedActiveSlice[idx - 1].id } else { nil }
+            optimisticCompletedIds.insert(task.id)
+            completionCoordinator.beginExternalLinger(taskId: task.id, insertAfterId: insertAfterId)
+            TodoFeedbackEngine.shared.playTaskCompleted()
+            if triggerExternalCelebration {
+                externalCelebrationTriggers[task.id, default: 0] += 1
+            }
+        } else {
+            optimisticCompletedIds.remove(task.id)
+            TodoFeedbackEngine.shared.playTaskUncompleted()
+        }
+
         do {
             _ = try await store.mutateTask(
                 listId: listId,
@@ -486,12 +849,12 @@ struct MacSharedListView: View {
                 value: value,
                 allowVersionConflictQuickRetry: true
             )
-            if nextCompleted {
-                TodoFeedbackEngine.shared.playTaskCompleted()
-            } else {
-                TodoFeedbackEngine.shared.playTaskUncompleted()
-            }
+            optimisticCompletedIds.remove(task.id)
         } catch {
+            optimisticCompletedIds.remove(task.id)
+            if nextCompleted {
+                completionCoordinator.cancelExternalLinger(taskId: task.id)
+            }
             localActionError = error.localizedDescription
         }
     }
@@ -536,9 +899,9 @@ struct MacSharedTaskInspectorView: View {
     @State private var didEditDueDate: Bool = false
     @State private var assigneeUidDraft: String = ""
     @State private var assigneeDirty: Bool = false
-    @State private var categoriesDraft: [String] = []
-    @State private var categoriesDirty: Bool = false
-    @State private var newCategoryText: String = ""
+    @State private var tagsDraft: [String] = []
+    @State private var tagsDirty: Bool = false
+    @State private var newTagText: String = ""
     @State private var noteDraft: String = ""
     @State private var noteDirty: Bool = false
     @State private var checklistDraft: [SharedChecklistItem] = []
@@ -554,7 +917,7 @@ struct MacSharedTaskInspectorView: View {
 
     var body: some View {
         let activeMembers = snapshot.members.filter(\.active)
-        let canDelete = snapshot.list.role == .owner || task.createdByUid == store.activeUid
+        let canDelete = snapshot.list.canDeleteTask(task, currentUid: store.activeUid)
         let conflict = (store.conflictState?.listId == listId && store.conflictState?.taskId == task.id)
             ? store.conflictState
             : nil
@@ -644,17 +1007,17 @@ struct MacSharedTaskInspectorView: View {
                 }
             }
 
-            let existingCategoryKeys = Set(categoriesDraft.map { TodoCategoryHelper.tagKey($0) })
-            let categorySuggestions: [String] = {
-                var seen = existingCategoryKeys
+            let existingTagKeys = Set(tagsDraft.map { TodoTagHelper.tagKey($0) })
+            let tagSuggestions: [String] = {
+                var seen = existingTagKeys
                 var list: [String] = []
-                let listCats = TodoCategoryHelper.categoryCountsFromLists(
-                    snapshot.tasks.filter { $0.deletedAt == nil }.compactMap { $0.value?.categories }
+                let listTags = TodoTagHelper.tagCountsFromLists(
+                    snapshot.tasks.filter { $0.deletedAt == nil }.compactMap { $0.value?.tags }
                 ).map(\.label)
-                for tag in listCats + TodoCategoryHelper.presets {
-                    let cleaned = TodoCategoryHelper.normalizeSingle(tag, maxCodePoints: TodoCategoryHelper.maxLength)
+                for tag in listTags + TodoTagHelper.presets {
+                    let cleaned = TodoTagHelper.normalizeSingle(tag, maxCodePoints: TodoTagHelper.maxLength)
                     guard !cleaned.isEmpty else { continue }
-                    let key = TodoCategoryHelper.canonicalKey(cleaned)
+                    let key = TodoTagHelper.canonicalKey(cleaned)
                     guard !seen.contains(key) else { continue }
                     seen.insert(key)
                     list.append(cleaned)
@@ -663,22 +1026,22 @@ struct MacSharedTaskInspectorView: View {
                 return list
             }()
 
-            Section("标签（\(categoriesDraft.count)/\(TodoCategoryHelper.maxCount)）") {
-                if !categoriesDraft.isEmpty {
+            Section("标签（\(tagsDraft.count)/\(TodoTagHelper.maxCount)）") {
+                if !tagsDraft.isEmpty {
                     FlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach(categoriesDraft, id: \.self) { tag in
+                        ForEach(tagsDraft, id: \.self) { tag in
                             HStack(spacing: 5) {
                                 Circle()
-                                    .fill(TodoColors.categoryAccentColor(for: tag))
+                                    .fill(TodoColors.tagAccentColor(for: tag))
                                     .frame(width: 7, height: 7)
                                 Text("#\(tag)")
                                     .font(.caption.weight(.medium))
                                 Button {
-                                    let key = TodoCategoryHelper.tagKey(tag)
-                                    let next = categoriesDraft.filter { TodoCategoryHelper.tagKey($0) != key }
-                                    guard next != categoriesDraft else { return }
-                                    categoriesDraft = next
-                                    categoriesDirty = true
+                                    let key = TodoTagHelper.tagKey(tag)
+                                    let next = tagsDraft.filter { TodoTagHelper.tagKey($0) != key }
+                                    guard next != tagsDraft else { return }
+                                    tagsDraft = next
+                                    tagsDirty = true
                                 } label: {
                                     Image(systemName: "xmark.circle.fill")
                                         .font(.caption2)
@@ -695,36 +1058,36 @@ struct MacSharedTaskInspectorView: View {
 
                 HStack(spacing: 8) {
                     TextField(
-                        categoriesDraft.count >= TodoCategoryHelper.maxCount
-                            ? "已达 \(TodoCategoryHelper.maxCount) 个标签上限"
+                        tagsDraft.count >= TodoTagHelper.maxCount
+                            ? "已达 \(TodoTagHelper.maxCount) 个标签上限"
                             : "添加标签（如 工作 / 红色类别）",
-                        text: $newCategoryText
+                        text: $newTagText
                     )
-                    .disabled(categoriesDraft.count >= TodoCategoryHelper.maxCount)
+                    .disabled(tagsDraft.count >= TodoTagHelper.maxCount)
                     .onSubmit {
-                        addSharedCategory(newCategoryText)
+                        addSharedTag(newTagText)
                     }
 
-                    let canAdd = !newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && categoriesDraft.count < TodoCategoryHelper.maxCount
+                    let canAdd = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        && tagsDraft.count < TodoTagHelper.maxCount
                     if canAdd {
                         Button("添加") {
-                            addSharedCategory(newCategoryText)
+                            addSharedTag(newTagText)
                         }
                         .controlSize(.small)
                     }
                 }
 
-                if !categorySuggestions.isEmpty && categoriesDraft.count < TodoCategoryHelper.maxCount {
+                if !tagSuggestions.isEmpty && tagsDraft.count < TodoTagHelper.maxCount {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 6) {
-                            ForEach(categorySuggestions, id: \.self) { tag in
+                            ForEach(tagSuggestions, id: \.self) { tag in
                                 Button {
-                                    addSharedCategory(tag, fromSuggestion: true)
+                                    addSharedTag(tag, fromSuggestion: true)
                                 } label: {
                                     HStack(spacing: 4) {
                                         Circle()
-                                            .fill(TodoColors.categoryAccentColor(for: tag))
+                                            .fill(TodoColors.tagAccentColor(for: tag))
                                             .frame(width: 6, height: 6)
                                         Text("+ \(tag)")
                                             .font(.caption)
@@ -892,12 +1255,12 @@ struct MacSharedTaskInspectorView: View {
             assigneeUidDraft = val?.assigneeUid ?? ""
             assigneeDirty = false
         }
-        if force || !categoriesDirty {
-            categoriesDraft = TodoCategoryHelper.readTaskCategories(val?.categories ?? [])
-            categoriesDirty = false
+        if force || !tagsDirty {
+            tagsDraft = TodoTagHelper.readTaskTags(val?.tags ?? [])
+            tagsDirty = false
         }
         if force {
-            newCategoryText = ""
+            newTagText = ""
             errorMessage = nil
         }
         if force || !noteDirty {
@@ -914,19 +1277,19 @@ struct MacSharedTaskInspectorView: View {
         }
     }
 
-    private func addSharedCategory(_ raw: String, fromSuggestion: Bool = false) {
-        let merged = TodoCategoryHelper.mergeNewCategory(existing: categoriesDraft, rawInput: raw)
+    private func addSharedTag(_ raw: String, fromSuggestion: Bool = false) {
+        let merged = TodoTagHelper.mergeNewTag(existing: tagsDraft, rawInput: raw)
         if let err = merged.error {
             errorMessage = err
             return
         }
         errorMessage = nil
         if !fromSuggestion {
-            newCategoryText = ""
+            newTagText = ""
         }
-        guard merged.next != categoriesDraft else { return }
-        categoriesDraft = merged.next
-        categoriesDirty = true
+        guard merged.next != tagsDraft else { return }
+        tagsDraft = merged.next
+        tagsDirty = true
     }
 
     private func addStep() {
@@ -958,24 +1321,24 @@ struct MacSharedTaskInspectorView: View {
             return
         }
 
-        let pendingCategoryRaw = newCategoryText.trimmingCharacters(in: .whitespacesAndNewlines)
-        var effectiveCategories = categoriesDraft
-        var effectiveCategoriesDirty = categoriesDirty
-        if !pendingCategoryRaw.isEmpty {
-            let merged = TodoCategoryHelper.mergeNewCategory(existing: categoriesDraft, rawInput: pendingCategoryRaw)
+        let pendingTagRaw = newTagText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveTags = tagsDraft
+        var effectiveTagsDirty = tagsDirty
+        if !pendingTagRaw.isEmpty {
+            let merged = TodoTagHelper.mergeNewTag(existing: tagsDraft, rawInput: pendingTagRaw)
             if let err = merged.error {
                 errorMessage = err
                 return
             }
-            effectiveCategories = merged.next
-            if effectiveCategories != categoriesDraft {
-                effectiveCategoriesDirty = true
+            effectiveTags = merged.next
+            if effectiveTags != tagsDraft {
+                effectiveTagsDirty = true
             }
         }
 
-        let resolvedCategories: [String]? = if !effectiveCategories.isEmpty {
-            effectiveCategories
-        } else if effectiveCategoriesDirty {
+        let resolvedTags: [String]? = if !effectiveTags.isEmpty {
+            effectiveTags
+        } else if effectiveTagsDirty {
             []
         } else {
             nil
@@ -1007,7 +1370,7 @@ struct MacSharedTaskInspectorView: View {
             checklistItems: checklistDraft.isEmpty ? nil : checklistDraft,
             linkedResources: linkedResourcesDraft.isEmpty ? nil : linkedResourcesDraft,
             assigneeUid: assigneeUidDraft.isEmpty ? nil : assigneeUidDraft,
-            categories: resolvedCategories
+            tags: resolvedTags
         )
 
         if SharedCopyProjection.exceedsPayloadLimit(nextValue) {
@@ -1023,8 +1386,8 @@ struct MacSharedTaskInspectorView: View {
         let submittedDueDate = dueDateDraft
         let submittedDidEditDueDate = didEditDueDate
         let submittedAssignee = assigneeUidDraft
-        let submittedCategories = categoriesDraft
-        let submittedNewCategoryText = newCategoryText
+        let submittedTags = tagsDraft
+        let submittedNewTagText = newTagText
         let submittedNote = noteDraft
         let submittedChecklist = checklistDraft
         let submittedLinks = linkedResourcesDraft
@@ -1060,25 +1423,25 @@ struct MacSharedTaskInspectorView: View {
             if assigneeUidDraft == submittedAssignee {
                 assigneeDirty = false
             }
-            if categoriesDraft == submittedCategories {
-                categoriesDraft = effectiveCategories
-                categoriesDirty = false
-                if newCategoryText == submittedNewCategoryText {
-                    newCategoryText = ""
+            if tagsDraft == submittedTags {
+                tagsDraft = effectiveTags
+                tagsDirty = false
+                if newTagText == submittedNewTagText {
+                    newTagText = ""
                 }
-            } else if !pendingCategoryRaw.isEmpty, effectiveCategories != submittedCategories {
-                let mergedPending = TodoCategoryHelper.mergeNewCategory(
-                    existing: categoriesDraft,
-                    rawInput: pendingCategoryRaw
+            } else if !pendingTagRaw.isEmpty, effectiveTags != submittedTags {
+                let mergedPending = TodoTagHelper.mergeNewTag(
+                    existing: tagsDraft,
+                    rawInput: pendingTagRaw
                 )
                 if mergedPending.error == nil {
-                    categoriesDraft = mergedPending.next
+                    tagsDraft = mergedPending.next
                 }
-                if newCategoryText == submittedNewCategoryText {
-                    newCategoryText = ""
+                if newTagText == submittedNewTagText {
+                    newTagText = ""
                 }
-            } else if newCategoryText == submittedNewCategoryText {
-                newCategoryText = ""
+            } else if newTagText == submittedNewTagText {
+                newTagText = ""
             }
             if noteDraft == submittedNote {
                 noteDirty = false

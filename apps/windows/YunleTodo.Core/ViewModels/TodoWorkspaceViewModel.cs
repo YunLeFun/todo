@@ -19,7 +19,7 @@ public enum TodoSmartFilter
     All,
     Inbox,
     CustomList,
-    Category,
+    Tag,
 }
 
 public sealed class TodoWorkspaceViewModel : ObservableObject
@@ -30,20 +30,24 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
     private string? _selectedListId;
-    private string? _selectedCategoryFilter;
+    private string? _selectedTagFilter;
+    private TodoTagFilter _inViewTagFilter = TodoTagFilter.All;
+    private readonly Dictionary<string, TodoTaskViewMode> _viewModeByKey = new(StringComparer.OrdinalIgnoreCase);
+    private int _uncategorizedCount;
     private TodoTaskItem? _selectedTask;
     private string _draftTitle = "";
     private string _draftNote = "";
     private DateTimeOffset? _draftDueDate;
     private TodoRecurrencePreset _draftRecurrencePreset = TodoRecurrencePreset.None;
     private string? _draftListId;
-    private string _draftCategoriesText = "";
+    private string _draftTagsText = "";
     private bool _draftReminderEnabled;
     private DateTimeOffset? _draftReminderDate;
     private TimeSpan _draftReminderTime = new(9, 0, 0);
 
     private AuthSessionStatus _authStatus = AuthSessionStatus.Guest;
     private string _accountDisplayName = "离线访客";
+    private string? _accountAvatarUrl;
     private string _partitionLabel = "guest";
     private string _deploymentOriginDisplay = TodoDeploymentConfig.OfficialApiOrigin;
     private bool _isSyncing;
@@ -61,12 +65,75 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private List<TodoTaskItem> _allTasks = [];
 
     public ObservableCollection<TodoListItem> CustomLists { get; } = [];
+    public ObservableCollection<TodoListGroupBucket> ListGroupBuckets { get; } = [];
+    public ObservableCollection<TodoListItem> UngroupedLists { get; } = [];
     public ObservableCollection<TodoTaskItem> ActiveTasks { get; } = [];
     public ObservableCollection<TodoTaskItem> CompletedTasks { get; } = [];
     public ObservableCollection<TodoChecklistItem> SelectedChecklistItems { get; } = [];
     public ObservableCollection<TodoCloudAttachment> SelectedAttachments { get; } = [];
-    public ObservableCollection<string> Categories { get; } = [];
+    public ObservableCollection<string> Tags { get; } = [];
+    public ObservableCollection<TodoTagCountItem> CurrentViewTags { get; } = [];
     public ObservableCollection<SyncNotice> Notices { get; } = [];
+
+    public TodoTagFilter InViewTagFilter
+    {
+        get => _inViewTagFilter;
+        private set
+        {
+            if (SetProperty(ref _inViewTagFilter, value))
+                OnPropertyChanged(nameof(SelectedTagFilter));
+        }
+    }
+
+    public int UncategorizedCount
+    {
+        get => _uncategorizedCount;
+        private set => SetProperty(ref _uncategorizedCount, value);
+    }
+
+    public string CurrentViewModeStorageKey => _currentFilter switch
+    {
+        TodoSmartFilter.CustomList when !string.IsNullOrWhiteSpace(_selectedListId) => $"personal:list:{_selectedListId}",
+        TodoSmartFilter.Tag when !string.IsNullOrWhiteSpace(_selectedTagFilter) => $"personal:tag:{_selectedTagFilter}",
+        _ => $"personal:{_currentFilter.ToString().ToLowerInvariant()}",
+    };
+
+    public TodoTaskViewMode CurrentViewMode =>
+        _viewModeByKey.TryGetValue(CurrentViewModeStorageKey, out var mode) ? mode : TodoTaskViewMode.Flat;
+
+    public void LoadViewModes(IReadOnlyDictionary<string, string>? saved)
+    {
+        if (saved is null)
+            return;
+        foreach (var kvp in saved)
+        {
+            if (Enum.TryParse<TodoTaskViewMode>(kvp.Value, ignoreCase: true, out var mode))
+                _viewModeByKey[kvp.Key] = mode;
+        }
+        OnPropertyChanged(nameof(CurrentViewMode));
+    }
+
+    public IReadOnlyDictionary<string, string> ExportViewModes() =>
+        _viewModeByKey.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(), StringComparer.OrdinalIgnoreCase);
+
+    public void SetViewMode(TodoTaskViewMode mode)
+    {
+        _viewModeByKey[CurrentViewModeStorageKey] = mode;
+        OnPropertyChanged(nameof(CurrentViewMode));
+    }
+
+    public void SetInViewTagFilter(TodoTagFilter filter)
+    {
+        if (SetProperty(ref _inViewTagFilter, filter))
+            ApplyCurrentFilter();
+    }
+
+    public IReadOnlyList<TagGroupBucket<TodoTaskItem>> GetActiveTagGroups(string? searchQuery = null) =>
+        TodoTagHelper.GroupTasksByTag(
+            ActiveTasks,
+            t => t.Tags,
+            tagFilter: _inViewTagFilter,
+            searchQuery: searchQuery);
 
     public TodoSmartFilter CurrentFilter
     {
@@ -80,10 +147,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         private set => SetProperty(ref _selectedListId, value);
     }
 
-    public string? SelectedCategoryFilter
+    public string? SelectedTagFilter
     {
-        get => _selectedCategoryFilter;
-        private set => SetProperty(ref _selectedCategoryFilter, value);
+        get => _selectedTagFilter;
+        private set => SetProperty(ref _selectedTagFilter, value);
     }
 
     public TodoTaskItem? SelectedTask
@@ -139,10 +206,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         set => SetProperty(ref _draftListId, value);
     }
 
-    public string DraftCategoriesText
+    public string DraftTagsText
     {
-        get => _draftCategoriesText;
-        set => SetProperty(ref _draftCategoriesText, value);
+        get => _draftTagsText;
+        set => SetProperty(ref _draftTagsText, value);
     }
 
     public bool DraftReminderEnabled
@@ -173,6 +240,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         get => _accountDisplayName;
         private set => SetProperty(ref _accountDisplayName, value);
+    }
+
+    public string? AccountAvatarUrl
+    {
+        get => _accountAvatarUrl;
+        private set => SetProperty(ref _accountAvatarUrl, value);
     }
 
     public string PartitionLabel
@@ -320,6 +393,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         foreach (var list in snapshot.Lists)
             CustomLists.Add(list);
 
+        ListGroupBuckets.Clear();
+        foreach (var bucket in TodoListGroupBucket.BuildBuckets(snapshot.Lists, snapshot.ResolvedGroupPreferences))
+            ListGroupBuckets.Add(bucket);
+
+        UngroupedLists.Clear();
+        foreach (var list in snapshot.Lists.Where(l => l.Group is null || string.IsNullOrWhiteSpace(l.Group.Id) || string.IsNullOrWhiteSpace(l.Group.Name)))
+            UngroupedLists.Add(list);
+
         if (CurrentFilter == TodoSmartFilter.CustomList
             && !string.IsNullOrWhiteSpace(SelectedListId)
             && !CustomLists.Any(l => string.Equals(l.Id, SelectedListId, StringComparison.OrdinalIgnoreCase)))
@@ -330,21 +411,21 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
         _allTasks = [.. snapshot.Tasks];
 
-        Categories.Clear();
-        foreach (var cat in _allTasks
-            .SelectMany(t => t.Categories)
+        Tags.Clear();
+        foreach (var tag in _allTasks
+            .SelectMany(t => t.Tags)
             .Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(c => c, StringComparer.OrdinalIgnoreCase))
+            .OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
         {
-            Categories.Add(cat);
+            Tags.Add(tag);
         }
 
-        if (CurrentFilter == TodoSmartFilter.Category
-            && !string.IsNullOrWhiteSpace(SelectedCategoryFilter)
-            && !Categories.Any(c => string.Equals(c, SelectedCategoryFilter, StringComparison.OrdinalIgnoreCase)))
+        if (CurrentFilter == TodoSmartFilter.Tag
+            && !string.IsNullOrWhiteSpace(SelectedTagFilter)
+            && !Tags.Any(t => string.Equals(t, SelectedTagFilter, StringComparison.OrdinalIgnoreCase)))
         {
             CurrentFilter = TodoSmartFilter.MyDay;
-            SelectedCategoryFilter = null;
+            SelectedTagFilter = null;
         }
 
         ApplyCurrentFilter();
@@ -358,12 +439,15 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public void SelectSmartFilter(TodoSmartFilter filter)
     {
-        if (filter is TodoSmartFilter.CustomList or TodoSmartFilter.Category)
+        if (filter is TodoSmartFilter.CustomList or TodoSmartFilter.Tag)
             return;
 
         CurrentFilter = filter;
         SelectedListId = null;
-        SelectedCategoryFilter = null;
+        SelectedTagFilter = null;
+        _inViewTagFilter = TodoTagFilter.All;
+        OnPropertyChanged(nameof(InViewTagFilter));
+        OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
     }
 
@@ -371,17 +455,23 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         CurrentFilter = TodoSmartFilter.CustomList;
         SelectedListId = listId;
-        SelectedCategoryFilter = null;
+        SelectedTagFilter = null;
+        _inViewTagFilter = TodoTagFilter.All;
+        OnPropertyChanged(nameof(InViewTagFilter));
+        OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
     }
 
-    public void SelectCategoryFilter(string category)
+    public void SelectTagFilter(string tag)
     {
-        if (string.IsNullOrWhiteSpace(category))
+        if (string.IsNullOrWhiteSpace(tag))
             return;
-        CurrentFilter = TodoSmartFilter.Category;
+        CurrentFilter = TodoSmartFilter.Tag;
         SelectedListId = null;
-        SelectedCategoryFilter = category.Trim().TrimStart('#');
+        SelectedTagFilter = tag.Trim().TrimStart('#');
+        _inViewTagFilter = TodoTagFilter.All;
+        OnPropertyChanged(nameof(InViewTagFilter));
+        OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
     }
 
@@ -401,7 +491,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             DraftDueDate = null;
             DraftRecurrencePreset = TodoRecurrencePreset.None;
             DraftListId = null;
-            DraftCategoriesText = "";
+            DraftTagsText = "";
             DraftReminderEnabled = false;
             DraftReminderDate = null;
             DraftReminderTime = new TimeSpan(9, 0, 0);
@@ -415,7 +505,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             : null;
         DraftRecurrencePreset = TodoRecurrenceEngine.DetectPreset(task.Recurrence);
         DraftListId = task.ListId;
-        DraftCategoriesText = string.Join(", ", task.Categories);
+        DraftTagsText = string.Join(", ", task.Tags);
         DraftReminderEnabled = task.IsReminderOn && task.ReminderDateTime is not null;
         if (task.ReminderDateTime is { } rem
             && DateTimeOffset.TryParse(rem.DateTime, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedRem))
@@ -436,10 +526,24 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             SelectedAttachments.Add(att);
     }
 
-    public async Task<string?> QuickAddTaskAsync(string rawTitle, CancellationToken cancellationToken = default)
+    public Task<string?> QuickAddTaskAsync(string rawTitle, CancellationToken cancellationToken = default) =>
+        QuickAddTaskAsync(rawTitle, presetTags: null, cancellationToken);
+
+    public async Task<string?> QuickAddTaskAsync(
+        string rawTitle,
+        IReadOnlyList<string>? presetTags,
+        CancellationToken cancellationToken = default)
     {
-        var trimmed = rawTitle.Trim();
-        if (string.IsNullOrEmpty(trimmed))
+        IReadOnlyList<string> resolvedPreset = presetTags is { Count: > 0 }
+            ? presetTags
+            : (_inViewTagFilter.SelectedTagString is { } inViewTag
+                ? [inViewTag]
+                : (CurrentFilter == TodoSmartFilter.Tag && !string.IsNullOrWhiteSpace(SelectedTagFilter)
+                    ? [SelectedTagFilter]
+                    : []));
+
+        var parsed = TodoTagHelper.ParseQuickAddTags(rawTitle, resolvedPreset);
+        if (string.IsNullOrEmpty(parsed.Title))
             return null;
 
         var today = _todayProvider();
@@ -448,12 +552,12 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         var addToMyDay = CurrentFilter == TodoSmartFilter.MyDay;
         DateOnly? dueDate = CurrentFilter == TodoSmartFilter.Planned ? today : null;
 
-        var createdId = await _repository.CreateTaskAsync(trimmed, listId, important, dueDate, addToMyDay, today, cancellationToken);
-        if (CurrentFilter == TodoSmartFilter.Category && !string.IsNullOrWhiteSpace(SelectedCategoryFilter))
+        var createdId = await _repository.CreateTaskAsync(parsed.Title, listId, important, dueDate, addToMyDay, today, cancellationToken);
+        if (parsed.Tags.Count > 0)
         {
             await _repository.UpdateTaskDetailsAsync(
                 createdId,
-                categories: [SelectedCategoryFilter],
+                tags: parsed.Tags,
                 today: today,
                 cancellationToken: cancellationToken);
         }
@@ -491,7 +595,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         var clearDue = !DraftDueDate.HasValue;
         var moveToInbox = string.IsNullOrWhiteSpace(DraftListId);
 
-        var parsedCategories = DraftCategoriesText
+        var parsedTags = DraftTagsText
             .Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries);
 
         TodoDateTime? nextReminder = null;
@@ -517,7 +621,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             moveToListId: moveToInbox ? null : DraftListId,
             moveToInbox: moveToInbox,
             checklistItems: SelectedChecklistItems.ToList(),
-            categories: parsedCategories,
+            tags: parsedTags,
             reminderDateTime: nextReminder,
             isReminderOn: DraftReminderEnabled,
             clearReminder: !DraftReminderEnabled,
@@ -547,6 +651,36 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public async Task SetListGroupAsync(string listId, string? groupId, string? groupTitle, CancellationToken cancellationToken = default)
     {
         await _repository.SetListGroupAsync(listId, groupId, groupTitle, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)
+    {
+        await _repository.ToggleListGroupCollapsedAsync(groupId, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task MoveListGroupAsync(string groupId, int delta, CancellationToken cancellationToken = default)
+    {
+        await _repository.MoveListGroupAsync(groupId, delta, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default)
+    {
+        await _repository.ReorderListGroupsAsync(orderedIds, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task RenameListGroupAsync(string groupId, string newName, CancellationToken cancellationToken = default)
+    {
+        await _repository.RenameListGroupAsync(groupId, newName, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task UngroupListsAsync(string groupId, CancellationToken cancellationToken = default)
+    {
+        await _repository.UngroupListsAsync(groupId, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
     }
 
@@ -634,9 +768,15 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (SelectedTask is null)
             return;
 
-        var id = SelectedTask.Id;
-        SelectedTask = null;
-        await _repository.DeleteTaskAsync(id, cancellationToken);
+        await DeleteTaskAsync(SelectedTask.Id, cancellationToken);
+    }
+
+    public async Task DeleteTaskAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is not null && string.Equals(SelectedTask.Id, taskId, StringComparison.OrdinalIgnoreCase))
+            SelectedTask = null;
+
+        await _repository.DeleteTaskAsync(taskId, cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
     }
 
@@ -736,11 +876,13 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (authSnapshot.Status == AuthSessionStatus.Guest || string.IsNullOrWhiteSpace(authSnapshot.Subject))
         {
             AccountDisplayName = "离线访客";
+            AccountAvatarUrl = null;
             PartitionLabel = "guest (本机离线)";
         }
         else
         {
             AccountDisplayName = authSnapshot.Profile?.DisplayName ?? authSnapshot.Subject;
+            AccountAvatarUrl = authSnapshot.Profile?.AvatarUrl;
             PartitionLabel = $"{deployment.DeploymentKey}/{authSnapshot.Subject}";
         }
     }
@@ -749,16 +891,26 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         var todayKey = TodoJson.FormatDateKey(_todayProvider());
 
-        IEnumerable<TodoTaskItem> filtered = CurrentFilter switch
+        IEnumerable<TodoTaskItem> baseFiltered = CurrentFilter switch
         {
             TodoSmartFilter.MyDay => _allTasks.Where(t => string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal)),
             TodoSmartFilter.Important => _allTasks.Where(t => t.IsImportant),
             TodoSmartFilter.Planned => _allTasks.Where(t => t.DueDate.HasValue),
             TodoSmartFilter.Inbox => _allTasks.Where(t => string.IsNullOrWhiteSpace(t.ListId)),
             TodoSmartFilter.CustomList => _allTasks.Where(t => string.Equals(t.ListId, SelectedListId, StringComparison.OrdinalIgnoreCase)),
-            TodoSmartFilter.Category => _allTasks.Where(t => !string.IsNullOrWhiteSpace(SelectedCategoryFilter) && t.Categories.Any(c => string.Equals(c, SelectedCategoryFilter, StringComparison.OrdinalIgnoreCase))),
+            TodoSmartFilter.Tag => _allTasks.Where(t => !string.IsNullOrWhiteSpace(SelectedTagFilter) && t.Tags.Any(t2 => string.Equals(t2, SelectedTagFilter, StringComparison.OrdinalIgnoreCase))),
             _ => _allTasks,
         };
+
+        var baseList = baseFiltered.ToList();
+        CurrentViewTags.Clear();
+        foreach (var item in TodoTagHelper.TagCountsFromLists(baseList.Where(t => !t.IsCompleted).Select(t => t.Tags)))
+            CurrentViewTags.Add(item);
+        UncategorizedCount = baseList.Count(t => !t.IsCompleted && TodoTagHelper.ReadTaskTags(t.Tags).Count == 0);
+
+        IEnumerable<TodoTaskItem> filtered = _inViewTagFilter.IsAll
+            ? baseList
+            : baseList.Where(t => _inViewTagFilter.Matches(t.Tags));
 
         CurrentViewTitle = CurrentFilter switch
         {
@@ -767,7 +919,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             TodoSmartFilter.Planned => "计划内",
             TodoSmartFilter.Inbox => "任务",
             TodoSmartFilter.CustomList => CustomLists.FirstOrDefault(l => string.Equals(l.Id, SelectedListId, StringComparison.OrdinalIgnoreCase))?.Title ?? "清单",
-            TodoSmartFilter.Category => $"#{SelectedCategoryFilter}",
+            TodoSmartFilter.Tag => $"#{SelectedTagFilter}",
             _ => "全部待办",
         };
 

@@ -104,7 +104,7 @@ export interface TodoTaskValue {
   reminderDateTime?: TodoDateTime
   isReminderOn?: boolean
   myDayDate?: string
-  categories?: string[]
+  tags?: string[]
   recurrence?: TodoRecurrence | Record<string, unknown>
   checklistItems?: TodoChecklistItem[]
   linkedResources?: TodoLinkedResource[]

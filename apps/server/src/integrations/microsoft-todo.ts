@@ -20,7 +20,7 @@ import {
   MAX_IMPORT_BATCH_BYTES,
   MAX_IMPORT_RECORD_BYTES,
   MAX_IMPORT_RECORDS,
-  normalizeCategoriesList,
+  normalizeTagsList,
   validateImportRequest,
 } from '../todo/validation.js'
 
@@ -802,9 +802,9 @@ async function mapMicrosoftTaskToValue(
   if (typeof msTask.isReminderOn === 'boolean')
     value.isReminderOn = msTask.isReminderOn
 
-  const categories = normalizeCategoriesList(msTask.categories, { maxItems: 20, maxCodePoints: 64 })
-  if (categories.length)
-    value.categories = categories
+  const tags = normalizeTagsList(msTask.categories, { maxItems: 20, maxCodePoints: 64 })
+  if (tags.length)
+    value.tags = tags
 
   if (msTask.recurrence !== undefined && msTask.recurrence !== null && typeof msTask.recurrence === 'object' && !Array.isArray(msTask.recurrence))
     value.recurrence = msTask.recurrence as Record<string, unknown>

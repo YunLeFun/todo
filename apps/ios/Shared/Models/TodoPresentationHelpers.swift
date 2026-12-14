@@ -103,7 +103,7 @@ nonisolated enum TodoSearchHelper {
         if task.value.checklistItems.contains(where: { $0.displayName.lowercased().contains(needle) }) {
             return true
         }
-        if TodoCategoryHelper.matchesSearch(categories: task.value.categories, query: trimmed) {
+        if TodoTagHelper.matchesSearch(tags: task.value.tags, query: trimmed) {
             return true
         }
         if task.value.attachments.contains(where: { $0.name.lowercased().contains(needle) }) {

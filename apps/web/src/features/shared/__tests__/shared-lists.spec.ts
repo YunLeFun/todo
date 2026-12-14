@@ -8,7 +8,7 @@ import { useTodoStore } from '@/features/todos/store'
 import { SharedApiError } from '../api-client'
 import { projectPersonalTasksForSharedCopy } from '../copy-projection'
 import { capturePendingInviteFromWindow, clearPendingInvite, PENDING_INVITE_TTL_MS, readPendingInvite } from '../pending-invite'
-import { useSharedListsStore } from '../store'
+import { canDeleteSharedTask, useSharedListsStore } from '../store'
 
 function makeTestConfig(apiOrigin = DEFAULT_API_ORIGIN) {
   return {
@@ -220,18 +220,18 @@ describe('projectPersonalTasksForSharedCopy', () => {
     expect(result.omittedSummary.oversizedSkipped).toBe(0)
   })
 
-  it('projects, normalizes, deduplicates after truncation, and drops categories as last-resort 32 KiB fallback', () => {
+  it('projects, normalizes, deduplicates after truncation, and drops tags as last-resort 32 KiB fallback', () => {
     const repeatedLongA = `${'甲'.repeat(32)}一`
     const repeatedLongB = `${'甲'.repeat(32)}二`
     const tasks: TodoTaskItem[] = [
       {
-        id: 'cats-proj',
+        id: 'tags-proj',
         version: 1,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '带多标签任务',
           status: 'notStarted',
-          categories: [
+          tags: [
             '＃ #Work',
             'work',
             repeatedLongA,
@@ -241,13 +241,13 @@ describe('projectPersonalTasksForSharedCopy', () => {
         },
       },
       {
-        id: 'cats-fallback',
+        id: 'tags-fallback',
         version: 1,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '极限载荷待办',
           status: 'notStarted',
-          categories: Array.from({ length: 10 }, (_, i) => `fallback-${i}-${'x'.repeat(20)}`),
+          tags: Array.from({ length: 10 }, (_, i) => `fallback-${i}-${'x'.repeat(20)}`),
           checklistItems: Array.from({ length: 100 }, (_, i) => ({
             id: `s-${String(i).padStart(3, '0')}`,
             displayName: 'B'.repeat(268),
@@ -259,13 +259,13 @@ describe('projectPersonalTasksForSharedCopy', () => {
 
     const res = projectPersonalTasksForSharedCopy(tasks)
     expect(res.projectedTasks).toHaveLength(2)
-    expect(res.omittedSummary.categoriesTrimmed).toBeGreaterThanOrEqual(1)
-    expect(res.projectedTasks[0]!.categories).toHaveLength(10)
-    expect(res.projectedTasks[0]!.categories![0]).toBe('Work')
-    expect(res.projectedTasks[0]!.categories![1]).toBe('甲'.repeat(32))
+    expect(res.omittedSummary.tagsTrimmed).toBeGreaterThanOrEqual(1)
+    expect(res.projectedTasks[0]!.tags).toHaveLength(10)
+    expect(res.projectedTasks[0]!.tags![0]).toBe('Work')
+    expect(res.projectedTasks[0]!.tags![1]).toBe('甲'.repeat(32))
     // repeatedLongB collided with repeatedLongA after 32-char truncation, so tag-0 was kept instead of duplicate
-    expect(res.projectedTasks[0]!.categories![2]).toBe('tag-0')
-    expect(res.projectedTasks[1]!.categories).toBeUndefined()
+    expect(res.projectedTasks[0]!.tags![2]).toBe('tag-0')
+    expect(res.projectedTasks[1]!.tags).toBeUndefined()
   })
 })
 
@@ -771,5 +771,326 @@ describe('useSharedListsStore', () => {
     await staleMutPromise
     expect(sharedStore.lists.some(l => l.id === listId)).toBe(true)
     expect(sharedStore.snapshotsByListId.get(listId)?.list.membershipInstanceId).toBe(m2)
+  })
+
+  it('evaluates canDeleteSharedTask matrix and syncs allowCollaboratorDelete via updateSharedList', async () => {
+    expect(canDeleteSharedTask({ role: 'owner', allowCollaboratorDelete: false }, { createdByUid: 'other' }, 'me')).toBe(true)
+    expect(canDeleteSharedTask({ role: 'editor', allowCollaboratorDelete: false }, { createdByUid: 'me' }, 'me')).toBe(true)
+    expect(canDeleteSharedTask({ role: 'editor', allowCollaboratorDelete: false }, { createdByUid: 'other' }, 'me')).toBe(false)
+    expect(canDeleteSharedTask({ role: 'editor', allowCollaboratorDelete: true }, { createdByUid: 'other' }, 'me')).toBe(true)
+    expect(canDeleteSharedTask({ role: 'editor' }, { createdByUid: 'other' }, 'me')).toBe(false)
+
+    const listId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const initialSummary: SharedListSummary = {
+      id: listId,
+      title: '共享清单',
+      ownerUid: 'u-1',
+      role: 'owner',
+      membershipInstanceId: 'm-1',
+      listRevision: '1',
+      allowCollaboratorDelete: false,
+      activeTaskCount: 0,
+      completedTaskCount: 0,
+      memberCount: 2,
+      membersPreview: [],
+      updatedAt: '2026-12-14T00:00:00Z',
+    }
+    const updatedSummary: SharedListSummary = {
+      ...initialSummary,
+      listRevision: '2',
+      allowCollaboratorDelete: true,
+      updatedAt: '2026-12-14T00:01:00Z',
+    }
+    const updatedSnap: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: '共享清单',
+        ownerUid: 'u-1',
+        role: 'owner',
+        membershipInstanceId: 'm-1',
+        listRevision: '2',
+        allowCollaboratorDelete: true,
+        updatedAt: '2026-12-14T00:01:00Z',
+      },
+      members: [],
+      tasks: [],
+    }
+
+    const updateSharedList = vi.fn<SharedApiClient['updateSharedList']>().mockResolvedValue(updatedSummary)
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([initialSummary]),
+      createSharedList: vi.fn(),
+      updateSharedList,
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn().mockResolvedValue({ status: 'ok' as const, snapshot: updatedSnap }),
+      mutateTask: vi.fn(),
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'u-1',
+        sessionId: 'sess-1',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-allow-del',
+      isOnline: () => true,
+    })
+
+    await sharedStore.refreshInventory()
+    await sharedStore.updateSharedList(listId, { allowCollaboratorDelete: true })
+    expect(updateSharedList).toHaveBeenCalledWith(
+      listId,
+      { allowCollaboratorDelete: true },
+      { expectedUid: 'u-1', expectedSessionId: 'sess-1' },
+    )
+    expect(sharedStore.lists[0]?.allowCollaboratorDelete).toBe(true)
+    expect(sharedStore.snapshotsByListId.get(listId)?.list.allowCollaboratorDelete).toBe(true)
+  })
+
+  it('syncProfileIfNeeded forwards avatarUrl, deduplicates unchanged pairs, and re-syncs when avatar changes or clears', async () => {
+    const upsertProfile = vi.fn<SharedApiClient['upsertProfile']>(async (displayName, scope) => ({
+      displayName,
+      avatarUrl: scope?.avatarUrl ?? null,
+    }))
+    const apiClient = {
+      upsertProfile,
+      listSharedLists: vi.fn().mockResolvedValue([]),
+      createSharedList: vi.fn(),
+      updateSharedList: vi.fn(),
+      renameSharedList: vi.fn(),
+      deleteSharedList: vi.fn(),
+      getSnapshot: vi.fn(),
+      mutateTask: vi.fn(),
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'u-avatar',
+        sessionId: 'sess-avatar',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-avatar',
+      isOnline: () => true,
+    })
+
+    await sharedStore.syncProfileIfNeeded('Alice', 'https://api.yunle.fun/v1/avatars/a.webp')
+    await sharedStore.syncProfileIfNeeded('Alice', 'https://api.yunle.fun/v1/avatars/a.webp')
+    expect(upsertProfile).toHaveBeenCalledTimes(1)
+    expect(upsertProfile).toHaveBeenLastCalledWith('Alice', {
+      expectedUid: 'u-avatar',
+      expectedSessionId: 'sess-avatar',
+      avatarUrl: 'https://api.yunle.fun/v1/avatars/a.webp',
+    })
+
+    // Clearing avatar triggers a new sync with avatarUrl: null
+    await sharedStore.syncProfileIfNeeded('Alice', null)
+    expect(upsertProfile).toHaveBeenCalledTimes(2)
+    expect(upsertProfile).toHaveBeenLastCalledWith('Alice', {
+      expectedUid: 'u-avatar',
+      expectedSessionId: 'sess-avatar',
+      avatarUrl: null,
+    })
+  })
+
+  it('supports shared groupTags update, atomic renameSharedListTag, uncategorized filter, and local viewMode', async () => {
+    const listId = '11111111-1111-4111-8111-111111111112'
+    const baseList: SharedListSummary = {
+      id: listId,
+      title: '团队项目池',
+      ownerUid: 'u-owner',
+      role: 'editor',
+      membershipInstanceId: 'mem-editor',
+      listRevision: '1',
+      allowCollaboratorDelete: false,
+      groupTags: ['Bug', 'Feature'],
+      activeTaskCount: 2,
+      completedTaskCount: 0,
+      memberCount: 2,
+      membersPreview: [],
+      updatedAt: '2026-12-14T10:00:00Z',
+    }
+    const baseSnapshot: SharedListSnapshot = {
+      list: {
+        id: listId,
+        title: baseList.title,
+        ownerUid: baseList.ownerUid,
+        role: 'editor',
+        membershipInstanceId: 'mem-editor',
+        listRevision: '1',
+        allowCollaboratorDelete: false,
+        groupTags: ['Bug', 'Feature'],
+        updatedAt: '2026-12-14T10:00:00Z',
+      },
+      members: [],
+      tasks: [
+        {
+          id: 'task-1',
+          version: 1,
+          value: {
+            title: '修崩溃',
+            status: 'notStarted',
+            tags: ['Bug'],
+          },
+          createdByUid: 'u-owner',
+          updatedByUid: 'u-owner',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T10:00:00Z',
+          updatedAt: '2026-12-14T10:00:00Z',
+          deletedAt: null,
+        },
+        {
+          id: 'task-2',
+          version: 1,
+          value: { title: '待归类想法', status: 'notStarted' },
+          createdByUid: 'u-owner',
+          updatedByUid: 'u-owner',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-14T10:00:00Z',
+          updatedAt: '2026-12-14T10:00:00Z',
+          deletedAt: null,
+        },
+      ],
+    }
+
+    const updatedSummary: SharedListSummary = {
+      ...baseList,
+      groupTags: ['Feature', 'Bug'],
+      listRevision: '2',
+    }
+    const renamedSummary: SharedListSummary = {
+      ...updatedSummary,
+      groupTags: ['Feature', 'Defect'],
+      listRevision: '3',
+    }
+
+    const updateSharedList = vi.fn().mockResolvedValue(updatedSummary)
+    const renameSharedListTag = vi.fn().mockResolvedValue({
+      list: renamedSummary,
+      fromTag: 'Bug',
+      toTag: 'Defect',
+      updatedTaskCount: 1,
+    })
+    const getSnapshot = vi.fn()
+      .mockResolvedValueOnce({ status: 'ok', snapshot: baseSnapshot })
+      .mockResolvedValueOnce({
+        status: 'ok',
+        snapshot: {
+          ...baseSnapshot,
+          list: {
+            ...baseSnapshot.list,
+            groupTags: ['Feature', 'Bug'],
+            listRevision: '2',
+          },
+        },
+      })
+      .mockResolvedValueOnce({
+        status: 'ok',
+        snapshot: {
+          ...baseSnapshot,
+          list: {
+            ...baseSnapshot.list,
+            groupTags: ['Feature', 'Defect'],
+            listRevision: '3',
+          },
+          tasks: [
+            {
+              ...baseSnapshot.tasks[0]!,
+              version: 2,
+              value: {
+                title: '修崩溃',
+                status: 'notStarted',
+                tags: ['Defect'],
+              },
+            },
+            baseSnapshot.tasks[1]!,
+          ],
+        },
+      })
+
+    const apiClient = {
+      upsertProfile: vi.fn(),
+      listSharedLists: vi.fn().mockResolvedValue([baseList]),
+      createSharedList: vi.fn(),
+      updateSharedList,
+      renameSharedList: vi.fn(),
+      renameSharedListTag,
+      deleteSharedList: vi.fn(),
+      getSnapshot,
+      mutateTask: vi.fn(),
+      createInvite: vi.fn(),
+      listInvites: vi.fn(),
+      revokeInvite: vi.fn(),
+      previewInvite: vi.fn(),
+      joinInvite: vi.fn(),
+      removeMember: vi.fn(),
+    } as unknown as SharedApiClient
+
+    const todoStore = useTodoStore()
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      apiClient,
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: 'u-editor',
+        sessionId: 'sess-editor',
+        profile: null,
+        profileScopeGranted: true,
+      }),
+      getDeploymentId: () => 'dep-shared',
+      isOnline: () => true,
+    })
+
+    await sharedStore.refreshInventory()
+    await sharedStore.selectSharedList(listId)
+    expect(todoStore.activeNav).toEqual({ type: 'shared', listId })
+    expect(sharedStore.currentGroupTags).toEqual(['Bug', 'Feature'])
+    expect(sharedStore.uncategorizedCount).toBe(1)
+
+    sharedStore.tagFilter = { kind: 'uncategorized' }
+    expect(sharedStore.activeTasks.map(t => t.id)).toEqual(['task-2'])
+
+    sharedStore.tagFilter = { kind: 'tag', tag: 'Bug' }
+    expect(sharedStore.activeTasks.map(t => t.id)).toEqual(['task-1'])
+
+    await sharedStore.updateSharedListGroupTags(listId, ['Feature', 'Bug'])
+    expect(updateSharedList).toHaveBeenCalledWith(
+      listId,
+      {
+        groupTags: ['Feature', 'Bug'],
+      },
+      { expectedUid: 'u-editor', expectedSessionId: 'sess-editor' },
+    )
+
+    const renameRes = await sharedStore.renameSharedListTag(listId, { fromTag: 'Bug', toTag: 'Defect' })
+    expect(renameRes?.updatedTaskCount).toBe(1)
+    expect(sharedStore.tagFilter).toEqual({ kind: 'tag', tag: 'Defect' })
+    expect(sharedStore.currentGroupTags).toEqual(['Feature', 'Defect'])
+
+    sharedStore.setCurrentViewMode('byTag')
+    expect(sharedStore.currentViewMode).toBe('byTag')
   })
 })

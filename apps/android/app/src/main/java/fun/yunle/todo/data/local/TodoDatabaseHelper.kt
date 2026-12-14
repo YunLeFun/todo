@@ -70,6 +70,15 @@ class TodoDatabaseHelper(
             )
             """.trimIndent(),
         )
+
+        db.execSQL(
+            """
+            CREATE TABLE list_group_prefs (
+                uid TEXT PRIMARY KEY,
+                prefs_json TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -120,9 +129,19 @@ class TodoDatabaseHelper(
         if (oldVersion < 5) {
             db.execSQL("ALTER TABLE queued_mutations ADD COLUMN base_value_json TEXT")
         }
+        if (oldVersion < 6) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS list_group_prefs (
+                    uid TEXT PRIMARY KEY,
+                    prefs_json TEXT NOT NULL
+                )
+                """.trimIndent(),
+            )
+        }
     }
 
     companion object {
-        private const val DB_VERSION = 5
+        private const val DB_VERSION = 6
     }
 }

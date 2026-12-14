@@ -13,6 +13,31 @@
     </Window.SystemBackdrop>
 
     <Grid x:Name="RootGrid" RowDefinitions="Auto,*">
+        <Grid.Resources>
+            <Style x:Key="TaskRowGridStyle" TargetType="Grid">
+                <Setter Property="ColumnSpacing" Value="10" />
+                <Setter Property="Padding" Value="4,6" />
+            </Style>
+            <Style x:Key="TaskCheckButtonStyle" TargetType="Button">
+                <Setter Property="Width" Value="28" />
+                <Setter Property="Height" Value="28" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="CornerRadius" Value="14" />
+            </Style>
+            <Style x:Key="TaskCheckCompletedButtonStyle" TargetType="Button" BasedOn="{StaticResource TaskCheckButtonStyle}">
+                <Setter Property="Background" Value="{ThemeResource AccentFillColorDefaultBrush}" />
+                <Setter Property="Foreground" Value="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                <Setter Property="BorderThickness" Value="0" />
+            </Style>
+            <Style x:Key="TaskStarButtonStyle" TargetType="Button">
+                <Setter Property="Width" Value="28" />
+                <Setter Property="Height" Value="28" />
+                <Setter Property="Padding" Value="0" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="CornerRadius" Value="6" />
+            </Style>
+        </Grid.Resources>
         <Grid.KeyboardAccelerators>
             <KeyboardAccelerator Key="N" Modifiers="Control" Invoked="OnQuickAddAcceleratorInvoked" />
             <KeyboardAccelerator Key="R" Modifiers="Control" Invoked="OnSyncAcceleratorInvoked" />
@@ -42,7 +67,7 @@
 
         <!-- Three-Column Desktop Workspace -->
         <Grid Grid.Row="1" ColumnDefinitions="260,*,360">
-            <!-- Left Column: Smart Views, Custom Lists, Categories & Shared Lists -->
+            <!-- Left Column: Smart Views, Custom Lists, Tags & Shared Lists -->
             <Border Grid.Column="0" Padding="12" BorderThickness="0,0,1,0" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
                 <Grid RowDefinitions="*,Auto" RowSpacing="10">
                     <ScrollViewer Grid.Row="0">
@@ -85,32 +110,14 @@
                             <!-- Personal Custom Lists -->
                             <StackPanel Spacing="6">
                                 <TextBlock Text="个人清单" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <ListView x:Name="CustomListsView" SelectionMode="Single" SelectionChanged="OnCustomListSelectionChanged">
-                                    <ListView.ItemTemplate>
-                                        <DataTemplate x:DataType="repo:TodoListItem">
-                                            <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto" ColumnSpacing="2" Padding="2,4">
-                                                <TextBlock Text="{x:Bind Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                                <TextBlock Grid.Column="1" Text="{x:Bind ActiveTaskCountText}" VerticalAlignment="Center" Margin="4,0" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                                <Button Grid.Column="2" Padding="4" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="设置分组" Tag="{x:Bind Id}" Click="OnGroupListClick">
-                                                    <FontIcon Glyph="&#xE8B7;" FontSize="11" />
-                                                </Button>
-                                                <Button Grid.Column="3" Padding="4" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="重命名清单" Tag="{x:Bind Id}" Click="OnRenameListClick">
-                                                    <FontIcon Glyph="&#xE70F;" FontSize="11" />
-                                                </Button>
-                                                <Button Grid.Column="4" Padding="4" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="删除清单" Tag="{x:Bind Id}" Click="OnDeleteListClick">
-                                                    <FontIcon Glyph="&#xE74D;" FontSize="11" />
-                                                </Button>
-                                            </Grid>
-                                        </DataTemplate>
-                                    </ListView.ItemTemplate>
-                                </ListView>
+                                <StackPanel x:Name="PersonalListsContainer" Spacing="4" />
                             </StackPanel>
 
-                            <!-- Category Tags -->
-                            <StackPanel x:Name="CategoriesSection" Spacing="6" Visibility="Collapsed">
+                            <!-- Tags -->
+                            <StackPanel x:Name="TagsSection" Spacing="6" Visibility="Collapsed">
                                 <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
                                 <TextBlock Text="标签筛选" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                <ListView x:Name="CategoriesListView" SelectionMode="Single" SelectionChanged="OnCategorySelectionChanged">
+                                <ListView x:Name="TagsListView" SelectionMode="Single" SelectionChanged="OnTagSelectionChanged">
                                     <ListView.ItemTemplate>
                                         <DataTemplate x:DataType="x:String">
                                             <TextBlock Text="{x:Bind}" Padding="4,4" />
@@ -162,13 +169,15 @@
             </Border>
 
             <!-- Middle Column: Personal & Shared Task List -->
-            <Grid Grid.Column="1" Padding="20,16" RowDefinitions="Auto,Auto,Auto,*" RowSpacing="12">
-                <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="8">
+            <Grid Grid.Column="1" Padding="20,16" RowDefinitions="Auto,Auto,Auto,Auto,*" RowSpacing="10">
+                <Grid Grid.Row="0" ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="8">
                     <TextBlock x:Name="CurrentViewTitleText" Text="我的一天" Style="{ThemeResource TitleTextBlockStyle}" VerticalAlignment="Center" />
                     <Button x:Name="MyDaySuggestionsButton" Grid.Column="1" Content="我的一天建议" Click="OnMyDaySuggestionsClick" />
                     <Button x:Name="SharedManageButton" Grid.Column="1" Content="成员与邀请" Visibility="Collapsed" Click="OnManageSharedListClick" />
-                    <Button x:Name="SharedRefreshButton" Grid.Column="2" Content="刷新" Visibility="Collapsed" Click="OnRefreshSelectedSharedClick" />
-                    <TextBlock x:Name="PendingOutboxText" Grid.Column="3" Text="" VerticalAlignment="Center" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                    <Button x:Name="SharedGroupTagsButton" Grid.Column="2" Content="分组标签" Visibility="Collapsed" Click="OnManageSharedGroupTagsClick" />
+                    <Button x:Name="SharedRefreshButton" Grid.Column="3" Content="刷新" Visibility="Collapsed" Click="OnRefreshSelectedSharedClick" />
+                    <Button x:Name="ViewModeToggleButton" Grid.Column="4" Content="按标签分组" Click="OnToggleViewModeClick" />
+                    <TextBlock x:Name="PendingOutboxText" Grid.Column="5" Text="" VerticalAlignment="Center" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                 </Grid>
 
                 <StackPanel Grid.Row="1" Spacing="6">
@@ -182,27 +191,44 @@
                     </ListView>
                 </StackPanel>
 
-                <!-- Quick Add Bar -->
-                <Grid Grid.Row="2" ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                    <TextBox x:Name="QuickAddBox" PlaceholderText="添加待办（Ctrl+N 聚焦，Ctrl+Alt+T 全局唤起，Enter 创建）..." KeyDown="OnQuickAddKeyDown" />
-                    <Button Grid.Column="1" Content="添加" Style="{ThemeResource AccentButtonStyle}" Click="OnQuickAddClick" />
-                </Grid>
+                <!-- In-View Tag Filter Strip -->
+                <ScrollViewer x:Name="TagFilterStripScroll" Grid.Row="2" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled" VerticalScrollMode="Disabled" Visibility="Collapsed">
+                    <StackPanel x:Name="TagFilterStripPanel" Orientation="Horizontal" Spacing="6" Padding="0,2" />
+                </ScrollViewer>
+
+                <!-- Quick Add Bar & #tag Autocomplete -->
+                <StackPanel Grid.Row="3" Spacing="6">
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                        <TextBox x:Name="QuickAddBox" PlaceholderText="添加待办（Ctrl+N 聚焦，支持 #标签 自动识别，Enter 创建）..." TextChanged="OnQuickAddTextChanged" KeyDown="OnQuickAddKeyDown" />
+                        <Button Grid.Column="1" Content="添加" Style="{ThemeResource AccentButtonStyle}" Click="OnQuickAddClick" />
+                    </Grid>
+                    <ScrollViewer x:Name="QuickAddAutocompleteScroll" HorizontalScrollBarVisibility="Auto" HorizontalScrollMode="Enabled" VerticalScrollMode="Disabled" Visibility="Collapsed">
+                        <StackPanel x:Name="QuickAddAutocompletePanel" Orientation="Horizontal" Spacing="6" />
+                    </ScrollViewer>
+                </StackPanel>
 
                 <!-- Personal Tasks Scroll Area -->
-                <ScrollViewer x:Name="PersonalTasksScroll" Grid.Row="3">
+                <ScrollViewer x:Name="PersonalTasksScroll" Grid.Row="4">
                     <StackPanel Spacing="12">
+                        <StackPanel x:Name="PersonalGroupedTasksPanel" Spacing="12" Visibility="Collapsed" />
                         <ListView x:Name="ActiveTasksView" SelectionMode="Single" SelectionChanged="OnTaskSelectionChanged">
+                            <ListView.ItemContainerTransitions>
+                                <TransitionCollection>
+                                    <AddDeleteThemeTransition />
+                                    <ReorderThemeTransition />
+                                </TransitionCollection>
+                            </ListView.ItemContainerTransitions>
                             <ListView.ItemTemplate>
                                 <DataTemplate x:DataType="repo:TodoTaskItem">
-                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Padding="4,6">
-                                        <Button Grid.Column="0" Width="28" Height="28" Padding="0" Tag="{x:Bind Id}" Click="OnToggleTaskCompletedClick">
+                                    <Grid ColumnDefinitions="Auto,*,Auto" Style="{StaticResource TaskRowGridStyle}" RightTapped="OnPersonalTaskRightTapped">
+                                        <Button Grid.Column="0" Style="{StaticResource TaskCheckButtonStyle}" ToolTipService.ToolTip="切换完成状态" Tag="{x:Bind Id}" Click="OnToggleTaskCompletedClick">
                                             <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="12" />
                                         </Button>
                                         <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                             <TextBlock Text="{x:Bind Title}" TextWrapping="Wrap" />
                                             <TextBlock Text="{x:Bind Subtitle}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                         </StackPanel>
-                                        <Button Grid.Column="2" Width="28" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" Click="OnToggleTaskImportantClick">
+                                        <Button Grid.Column="2" Style="{StaticResource TaskStarButtonStyle}" ToolTipService.ToolTip="切换重要标记" Tag="{x:Bind Id}" Click="OnToggleTaskImportantClick">
                                             <FontIcon Glyph="{x:Bind StarGlyph}" FontSize="14" />
                                         </Button>
                                     </Grid>
@@ -212,17 +238,23 @@
 
                         <Expander x:Name="CompletedExpander" Header="已完成" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                             <ListView x:Name="CompletedTasksView" SelectionMode="Single" SelectionChanged="OnTaskSelectionChanged">
+                                <ListView.ItemContainerTransitions>
+                                    <TransitionCollection>
+                                        <AddDeleteThemeTransition />
+                                        <ReorderThemeTransition />
+                                    </TransitionCollection>
+                                </ListView.ItemContainerTransitions>
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="repo:TodoTaskItem">
-                                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Padding="4,6" Opacity="0.72">
-                                            <Button Grid.Column="0" Width="28" Height="28" Padding="0" Tag="{x:Bind Id}" Click="OnToggleTaskCompletedClick">
+                                        <Grid ColumnDefinitions="Auto,*,Auto" Style="{StaticResource TaskRowGridStyle}" Opacity="0.72" RightTapped="OnPersonalTaskRightTapped">
+                                            <Button Grid.Column="0" Style="{StaticResource TaskCheckCompletedButtonStyle}" ToolTipService.ToolTip="切换完成状态" Tag="{x:Bind Id}" Click="OnToggleTaskCompletedClick">
                                                 <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="12" />
                                             </Button>
                                             <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                                 <TextBlock Text="{x:Bind Title}" TextDecorations="Strikethrough" TextWrapping="Wrap" />
                                                 <TextBlock Text="{x:Bind Subtitle}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                             </StackPanel>
-                                            <Button Grid.Column="2" Width="28" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" Click="OnToggleTaskImportantClick">
+                                            <Button Grid.Column="2" Style="{StaticResource TaskStarButtonStyle}" ToolTipService.ToolTip="切换重要标记" Tag="{x:Bind Id}" Click="OnToggleTaskImportantClick">
                                                 <FontIcon Glyph="{x:Bind StarGlyph}" FontSize="14" />
                                             </Button>
                                         </Grid>
@@ -234,20 +266,27 @@
                 </ScrollViewer>
 
                 <!-- Shared List Tasks Scroll Area -->
-                <ScrollViewer x:Name="SharedTasksScroll" Grid.Row="3" Visibility="Collapsed">
+                <ScrollViewer x:Name="SharedTasksScroll" Grid.Row="4" Visibility="Collapsed">
                     <StackPanel Spacing="12">
+                        <StackPanel x:Name="SharedGroupedTasksPanel" Spacing="12" Visibility="Collapsed" />
                         <ListView x:Name="SharedActiveTasksView" SelectionMode="Single" SelectionChanged="OnSharedTaskSelectionChanged">
+                            <ListView.ItemContainerTransitions>
+                                <TransitionCollection>
+                                    <AddDeleteThemeTransition />
+                                    <ReorderThemeTransition />
+                                </TransitionCollection>
+                            </ListView.ItemContainerTransitions>
                             <ListView.ItemTemplate>
                                 <DataTemplate x:DataType="shared:SharedTaskRecord">
-                                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Padding="4,6">
-                                        <Button Grid.Column="0" Width="28" Height="28" Padding="0" Tag="{x:Bind Id}" Click="OnToggleSharedTaskCompletedClick">
+                                    <Grid ColumnDefinitions="Auto,*,Auto" Style="{StaticResource TaskRowGridStyle}" RightTapped="OnSharedTaskRightTapped">
+                                        <Button Grid.Column="0" Style="{StaticResource TaskCheckButtonStyle}" ToolTipService.ToolTip="切换完成状态" Tag="{x:Bind Id}" Click="OnToggleSharedTaskCompletedClick">
                                             <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="12" />
                                         </Button>
                                         <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                             <TextBlock Text="{x:Bind Title}" TextWrapping="Wrap" />
                                             <TextBlock Text="{x:Bind SubtitleText}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                         </StackPanel>
-                                        <Button Grid.Column="2" Width="28" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" Click="OnToggleSharedTaskImportantClick">
+                                        <Button Grid.Column="2" Style="{StaticResource TaskStarButtonStyle}" ToolTipService.ToolTip="切换重要标记" Tag="{x:Bind Id}" Click="OnToggleSharedTaskImportantClick">
                                             <FontIcon Glyph="{x:Bind StarGlyph}" FontSize="14" />
                                         </Button>
                                     </Grid>
@@ -257,17 +296,23 @@
 
                         <Expander x:Name="SharedCompletedExpander" Header="已完成" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
                             <ListView x:Name="SharedCompletedTasksView" SelectionMode="Single" SelectionChanged="OnSharedTaskSelectionChanged">
+                                <ListView.ItemContainerTransitions>
+                                    <TransitionCollection>
+                                        <AddDeleteThemeTransition />
+                                        <ReorderThemeTransition />
+                                    </TransitionCollection>
+                                </ListView.ItemContainerTransitions>
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="shared:SharedTaskRecord">
-                                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10" Padding="4,6" Opacity="0.72">
-                                            <Button Grid.Column="0" Width="28" Height="28" Padding="0" Tag="{x:Bind Id}" Click="OnToggleSharedTaskCompletedClick">
+                                        <Grid ColumnDefinitions="Auto,*,Auto" Style="{StaticResource TaskRowGridStyle}" Opacity="0.72" RightTapped="OnSharedTaskRightTapped">
+                                            <Button Grid.Column="0" Style="{StaticResource TaskCheckCompletedButtonStyle}" ToolTipService.ToolTip="切换完成状态" Tag="{x:Bind Id}" Click="OnToggleSharedTaskCompletedClick">
                                                 <FontIcon Glyph="{x:Bind CheckGlyph}" FontSize="12" />
                                             </Button>
                                             <StackPanel Grid.Column="1" Spacing="2" VerticalAlignment="Center">
                                                 <TextBlock Text="{x:Bind Title}" TextDecorations="Strikethrough" TextWrapping="Wrap" />
                                                 <TextBlock Text="{x:Bind SubtitleText}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                             </StackPanel>
-                                            <Button Grid.Column="2" Width="28" Height="28" Padding="0" Background="Transparent" BorderThickness="0" Tag="{x:Bind Id}" Click="OnToggleSharedTaskImportantClick">
+                                            <Button Grid.Column="2" Style="{StaticResource TaskStarButtonStyle}" ToolTipService.ToolTip="切换重要标记" Tag="{x:Bind Id}" Click="OnToggleSharedTaskImportantClick">
                                                 <FontIcon Glyph="{x:Bind StarGlyph}" FontSize="14" />
                                             </Button>
                                         </Grid>
@@ -329,7 +374,7 @@
 
                             <ComboBox x:Name="InspectorMoveListCombo" Header="所属清单" HorizontalAlignment="Stretch" SelectionChanged="OnInspectorListChanged" />
 
-                            <TextBox x:Name="InspectorCategoriesBox" Header="标签（逗号分隔）" PlaceholderText="工作, 重要事项" />
+                            <TextBox x:Name="InspectorTagsBox" Header="标签（逗号分隔）" PlaceholderText="工作, 重要事项" />
 
                             <StackPanel Spacing="6">
                                 <TextBlock Text="子步骤" Style="{ThemeResource BodyStrongTextBlockStyle}" />
@@ -395,11 +440,11 @@
                             </StackPanel>
                             <ComboBox x:Name="SharedAssigneeCombo" Header="负责人" HorizontalAlignment="Stretch" />
                             <CalendarDatePicker x:Name="SharedDuePicker" Header="截止日期" HorizontalAlignment="Stretch" />
-                            <TextBox x:Name="SharedCategoriesBox" Header="标签（逗号分隔）" PlaceholderText="协作, 里程碑" />
+                            <TextBox x:Name="SharedTagsBox" Header="标签（逗号分隔）" PlaceholderText="协作, 里程碑" />
                             <TextBox x:Name="SharedNoteBox" Header="备注" AcceptsReturn="True" TextWrapping="Wrap" MinHeight="88" />
                             <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                                 <Button Grid.Column="0" Content="保存到共享清单" Style="{ThemeResource AccentButtonStyle}" HorizontalAlignment="Stretch" Click="OnSaveSharedInspectorClick" />
-                                <Button Grid.Column="1" Content="删除" Click="OnDeleteSharedInspectorClick" />
+                                <Button Grid.Column="1" x:Name="SharedInspectorDeleteBtn" Content="删除" Click="OnDeleteSharedInspectorClick" />
                             </Grid>
                         </StackPanel>
                     </ScrollViewer>

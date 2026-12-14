@@ -2,10 +2,10 @@ import type { SharedTaskChecklistItem, SharedTaskLinkedResource, SharedTaskValue
 import type { TodoTaskItem } from '@/features/todos/store'
 import {
   extractPlainTextNote,
-  MAX_TASK_CATEGORIES,
-  MAX_TASK_CATEGORY_LENGTH,
-  normalizeCategories,
-  readTaskCategories,
+  MAX_TASK_TAG_LENGTH,
+  MAX_TASK_TAGS,
+  normalizeTags,
+  readTaskValueTags,
 } from '@/features/sync'
 
 export interface CopyProjectionResult {
@@ -19,7 +19,7 @@ export interface CopyProjectionResult {
     remindersStripped: number
     myDayStripped: number
     invalidLinksDropped: number
-    categoriesTrimmed: number
+    tagsTrimmed: number
     oversizedTrimmed: number
     oversizedSkipped: number
   }
@@ -99,36 +99,36 @@ function measureServerTaskBytes(value: SharedTaskValue): number {
 
 function fitSharedTaskWithinByteLimit(
   value: SharedTaskValue,
-): { fitted: SharedTaskValue, trimmed: boolean, categoriesDropped: boolean } | null {
+): { fitted: SharedTaskValue, trimmed: boolean, tagsDropped: boolean } | null {
   if (measureServerTaskBytes(value) <= MAX_SHARED_TASK_VALUE_BYTES)
-    return { fitted: value, trimmed: false, categoriesDropped: false }
+    return { fitted: value, trimmed: false, tagsDropped: false }
 
-  const tryDropCategories = (candidate: SharedTaskValue): SharedTaskValue | null => {
-    if (!candidate.categories?.length)
+  const tryDropTags = (candidate: SharedTaskValue): SharedTaskValue | null => {
+    if (!candidate.tags?.length)
       return null
-    const withoutCats: SharedTaskValue = { ...candidate }
-    delete withoutCats.categories
-    return measureServerTaskBytes(withoutCats) <= MAX_SHARED_TASK_VALUE_BYTES
-      ? withoutCats
+    const withoutTags: SharedTaskValue = { ...candidate }
+    delete withoutTags.tags
+    return measureServerTaskBytes(withoutTags) <= MAX_SHARED_TASK_VALUE_BYTES
+      ? withoutTags
       : null
   }
 
   if (!value.body?.content) {
-    const fallback = tryDropCategories(value)
+    const fallback = tryDropTags(value)
     return fallback
-      ? { fitted: fallback, trimmed: false, categoriesDropped: true }
+      ? { fitted: fallback, trimmed: false, tagsDropped: true }
       : null
   }
 
   const withoutBody: SharedTaskValue = { ...value }
   delete withoutBody.body
   if (measureServerTaskBytes(withoutBody) > MAX_SHARED_TASK_VALUE_BYTES) {
-    const withoutBodyAndCats = tryDropCategories(withoutBody)
-    if (!withoutBodyAndCats)
+    const withoutBodyAndTags = tryDropTags(withoutBody)
+    if (!withoutBodyAndTags)
       return null
-    // Binary search body budget on top of withoutCats
-    const valueNoCats: SharedTaskValue = { ...value }
-    delete valueNoCats.categories
+    // Binary search body budget on top of withoutTags
+    const valueNoTags: SharedTaskValue = { ...value }
+    delete valueNoTags.tags
     const chars = Array.from(value.body.content)
     let low = 0
     let high = chars.length
@@ -140,10 +140,10 @@ function fitSharedTaskWithinByteLimit(
         : `${chars.slice(0, mid).join('')}…`
       const candidate: SharedTaskValue = candidateContent.trim()
         ? {
-            ...valueNoCats,
+            ...valueNoTags,
             body: { content: candidateContent, contentType: 'text' },
           }
-        : withoutBodyAndCats
+        : withoutBodyAndTags
       if (measureServerTaskBytes(candidate) <= MAX_SHARED_TASK_VALUE_BYTES) {
         best = candidateContent
         low = mid + 1
@@ -154,11 +154,11 @@ function fitSharedTaskWithinByteLimit(
     }
     const fitted: SharedTaskValue = best.trim()
       ? {
-          ...valueNoCats,
+          ...valueNoTags,
           body: { content: best, contentType: 'text' },
         }
-      : withoutBodyAndCats
-    return { fitted, trimmed: true, categoriesDropped: true }
+      : withoutBodyAndTags
+    return { fitted, trimmed: true, tagsDropped: true }
   }
 
   const chars = Array.from(value.body.content)
@@ -191,7 +191,7 @@ function fitSharedTaskWithinByteLimit(
         body: { content: best, contentType: 'text' },
       }
     : withoutBody
-  return { fitted, trimmed: true, categoriesDropped: false }
+  return { fitted, trimmed: true, tagsDropped: false }
 }
 
 function isValidHttpUrl(raw: string): boolean {
@@ -237,7 +237,7 @@ export function projectPersonalTasksForSharedCopy(
     remindersStripped: 0,
     myDayStripped: 0,
     invalidLinksDropped: 0,
-    categoriesTrimmed: 0,
+    tagsTrimmed: 0,
     oversizedTrimmed: 0,
     oversizedSkipped: 0,
   }
@@ -333,21 +333,21 @@ export function projectPersonalTasksForSharedCopy(
         projected.linkedResources = links
     }
 
-    let taskCategoriesTrimmed = false
-    const rawCats = readTaskCategories(src.categories)
-    if (rawCats.length > 0) {
-      const projectedCats = normalizeCategories(rawCats, {
-        maxItems: MAX_TASK_CATEGORIES,
-        maxCodePoints: MAX_TASK_CATEGORY_LENGTH,
+    let taskTagsTrimmed = false
+    const rawTags = readTaskValueTags(src as { tags?: unknown, categories?: unknown })
+    if (rawTags.length > 0) {
+      const projectedTags = normalizeTags(rawTags, {
+        maxItems: MAX_TASK_TAGS,
+        maxCodePoints: MAX_TASK_TAG_LENGTH,
       })
       if (
-        projectedCats.length !== rawCats.length
-        || rawCats.some((item, idx) => item !== projectedCats[idx])
+        projectedTags.length !== rawTags.length
+        || rawTags.some((item, idx) => item !== projectedTags[idx])
       ) {
-        taskCategoriesTrimmed = true
+        taskTagsTrimmed = true
       }
-      if (projectedCats.length > 0)
-        projected.categories = projectedCats
+      if (projectedTags.length > 0)
+        projected.tags = projectedTags
     }
 
     if (Array.isArray(src.attachments) && src.attachments.length > 0)
@@ -364,8 +364,8 @@ export function projectPersonalTasksForSharedCopy(
       omittedSummary.oversizedSkipped += 1
       continue
     }
-    if (taskCategoriesTrimmed || fit.categoriesDropped)
-      omittedSummary.categoriesTrimmed += 1
+    if (taskTagsTrimmed || fit.tagsDropped)
+      omittedSummary.tagsTrimmed += 1
     if (fit.trimmed)
       omittedSummary.oversizedTrimmed += 1
 

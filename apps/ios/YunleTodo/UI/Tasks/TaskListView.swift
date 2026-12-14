@@ -18,32 +18,51 @@ struct TaskListView: View {
     let onToggleMyDay: (TodoTaskItem) -> Void
     let onDeleteTask: (TodoTaskItem) -> Void
     let onSelectTask: (TodoTaskItem) -> Void
-    let onQuickAdd: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ categories: [String]) -> Bool
+    let onQuickAdd: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ tags: [String]) -> Bool
     let onRenameCustomList: ((_ listId: String) -> Void)?
     let onDeleteCustomList: ((_ listId: String) -> Void)?
     var onCopyCustomListToShared: ((_ listId: String) -> Void)? = nil
     var onMoveTasks: ((_ orderedTasks: [TodoTaskItem], _ fromOffsets: IndexSet, _ toOffset: Int) -> Void)? = nil
 
     @State private var showCompleted: Bool = false
-    @State private var selectedCategory: String? = nil
+    @State private var tagFilter: TodoTagFilter = .all
+    @State private var viewMode: TodoTaskViewMode = .flat
+    @State private var activeGroupQuickAddId: String? = nil
+    @State private var groupQuickAddTitle: String = ""
     @State private var editMode: EditMode = .inactive
     @State private var coordinator = TaskCompletionCoordinator()
     @State private var externalCelebrationTriggers: [String: Int] = [:]
+    @FocusState private var focusedGroupQuickAdd: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
+
+    private var selectedTag: String? { tagFilter.selectedTagString }
+
+    private var viewModeStorageKey: String {
+        "personal:\(filter.storageKey)"
+    }
 
     var body: some View {
         let today = Date()
         let routeFiltered = filter.filterTasks(snapshot.tasks, today: today)
-        let currentViewCategories = TodoCategoryHelper.categoryCountsFromLists(routeFiltered.map(\.value.categories))
-        let selectedCategoryKey = selectedCategory.map { TodoCategoryHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let currentViewTags = TodoTagHelper.tagCountsFromLists(routeFiltered.map(\.value.tags))
+        let allWorkspaceTags = TodoTagHelper.availableTags(from: snapshot.tasks)
+        let uncategorizedCount = routeFiltered.filter {
+            !$0.value.isCompleted && TodoTagHelper.readTaskTags($0.value.tags).isEmpty
+        }.count
         let filtered: [TodoTaskItem] = {
-            guard let categoryKey = selectedCategoryKey else {
+            switch tagFilter {
+            case .all:
                 return routeFiltered
-            }
-            return routeFiltered.filter { task in
-                TodoCategoryHelper.readTaskCategories(task.value.categories).contains {
-                    TodoCategoryHelper.tagKey($0) == categoryKey
+            case .uncategorized:
+                return routeFiltered.filter { TodoTagHelper.readTaskTags($0.value.tags).isEmpty }
+            case .tag(let raw):
+                let tagKey = TodoTagHelper.tagKey(raw)
+                guard !tagKey.isEmpty else { return routeFiltered }
+                return routeFiltered.filter { task in
+                    TodoTagHelper.readTaskTags(task.value.tags).contains {
+                        TodoTagHelper.tagKey($0) == tagKey
+                    }
                 }
             }
         }()
@@ -57,6 +76,14 @@ struct TaskListView: View {
             matchAnyHorizon: true
         )
         let displayedCompletedTasks = coordinator.lingerStore.displayedCompletedTasks(baseCompleted: completedTasks)
+        let isTagGrouped = filter != .planned && viewMode == .byTag
+        let groupedTagBuckets: [TodoTagGroupBucket<TodoTaskItem>] = isTagGrouped
+            ? TodoTagHelper.groupTasksByTag(
+                displayedActiveTasks,
+                tagsForItem: \.value.tags,
+                tagFilter: tagFilter
+            )
+            : []
         let plannedDisplayedBuckets: [(horizon: PlannedHorizon, tasks: [TodoTaskItem])] = filter == .planned
             ? PlannedHorizon.allCases.compactMap { horizon in
                 let bucket = activeTasks.filter {
@@ -118,33 +145,46 @@ struct TaskListView: View {
                 }
             }
 
-            if !currentViewCategories.isEmpty || selectedCategoryKey != nil {
-                let chipsToRender: [TodoCategoryCount] = {
-                    if let selectedCategory,
-                       let selectedCategoryKey,
-                       !currentViewCategories.contains(where: { TodoCategoryHelper.tagKey($0.label) == selectedCategoryKey })
+            if !currentViewTags.isEmpty || tagFilter != .all {
+                let selectedTagKey = selectedTag.map { TodoTagHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
+                let chipsToRender: [TodoTagCount] = {
+                    if let selectedTag,
+                       let selectedTagKey,
+                       !currentViewTags.contains(where: { TodoTagHelper.tagKey($0.label) == selectedTagKey })
                     {
-                        return [TodoCategoryCount(label: selectedCategory, count: 0)] + currentViewCategories
+                        return [TodoTagCount(label: selectedTag, count: 0)] + currentViewTags
                     }
-                    return currentViewCategories
+                    return currentViewTags
                 }()
                 Section {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            categoryFilterChip(title: "全部", dotColor: nil, isSelected: selectedCategoryKey == nil) {
-                                selectedCategory = nil
+                            TaskTagFilterChip(title: "全部", dotColor: nil, isSelected: tagFilter == .all) {
+                                tagFilter = .all
+                            }
+                            if uncategorizedCount > 0 || tagFilter == .uncategorized {
+                                TaskTagFilterChip(
+                                    title: "未分类 \(uncategorizedCount)",
+                                    dotColor: nil,
+                                    isSelected: tagFilter == .uncategorized
+                                ) {
+                                    tagFilter = tagFilter == .uncategorized ? .all : .uncategorized
+                                    if tagFilter != .all && editMode == .active {
+                                        editMode = .inactive
+                                    }
+                                }
                             }
                             ForEach(chipsToRender, id: \.label) { item in
-                                let isSelected = selectedCategoryKey == TodoCategoryHelper.tagKey(item.label)
-                                categoryFilterChip(
+                                let isSelected = selectedTagKey == TodoTagHelper.tagKey(item.label)
+                                TaskTagFilterChip(
                                     title: "#\(item.label) \(item.count)",
-                                    dotColor: TodoColors.categoryAccentColor(for: item.label),
+                                    dotColor: TodoColors.tagAccentColor(for: item.label),
                                     isSelected: isSelected
                                 ) {
                                     if isSelected {
-                                        selectedCategory = nil
+                                        tagFilter = .all
                                     } else {
-                                        selectedCategory = item.label
+                                        tagFilter = .tag(item.label)
                                         if editMode == .active {
                                             editMode = .inactive
                                         }
@@ -166,16 +206,23 @@ struct TaskListView: View {
             if !hasVisibleActiveTasks && displayedCompletedTasks.isEmpty {
                 Section {
                     ContentUnavailableView {
-                        Label(
-                            selectedCategory != nil ? "标签「#\(selectedCategory!)」下暂无待办" : emptyTitle,
-                            systemImage: selectedCategory != nil ? "tag" : emptySymbol
-                        )
+                        let emptyHeader: (String, String) = {
+                            switch tagFilter {
+                            case .uncategorized:
+                                return ("「未分类」下暂无待办", "tag")
+                            case .tag(let tag):
+                                return ("标签「#\(tag)」下暂无待办", "tag")
+                            case .all:
+                                return (emptyTitle, emptySymbol)
+                            }
+                        }()
+                        Label(emptyHeader.0, systemImage: emptyHeader.1)
                     } description: {
-                        Text(selectedCategory != nil ? "清除标签筛选，或在下方新建带该标签的待办。" : emptyDescription)
+                        Text(tagFilter != .all ? "清除标签筛选，或在下方新建带该标签的待办。" : emptyDescription)
                     } actions: {
-                        if selectedCategory != nil {
+                        if tagFilter != .all {
                             Button("清除标签筛选") {
-                                selectedCategory = nil
+                                tagFilter = .all
                             }
                             .buttonStyle(.bordered)
                         }
@@ -213,6 +260,81 @@ struct TaskListView: View {
                         .textCase(nil)
                     }
                 }
+            } else if isTagGrouped && !groupedTagBuckets.isEmpty {
+                ForEach(groupedTagBuckets) { bucket in
+                    Section {
+                        if activeGroupQuickAddId == bucket.id {
+                            HStack(spacing: 8) {
+                                TextField(
+                                    bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类待办…",
+                                    text: $groupQuickAddTitle
+                                )
+                                .textFieldStyle(.plain)
+                                .focused($focusedGroupQuickAdd)
+                                .onSubmit {
+                                    submitGroupQuickAdd(bucket)
+                                }
+                                Button("添加") {
+                                    submitGroupQuickAdd(bucket)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(groupQuickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                Button {
+                                    activeGroupQuickAddId = nil
+                                    groupQuickAddTitle = ""
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        ForEach(bucket.items) { task in
+                            taskRow(
+                                task,
+                                listTitlesById: listTitlesById,
+                                showListChip: showListChip,
+                                showMyDayBadge: showMyDayBadge,
+                                displayedSlice: bucket.items,
+                                plannedHorizon: nil
+                            )
+                            .moveDisabled(true)
+                        }
+                    } header: {
+                        HStack(spacing: 6) {
+                            if let tag = bucket.tag {
+                                Circle()
+                                    .fill(TodoColors.tagAccentColor(for: tag))
+                                    .frame(width: 7, height: 7)
+                            }
+                            Text(bucket.label)
+                                .foregroundStyle(.primary)
+                            Text("\(bucket.items.count)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button {
+                                if activeGroupQuickAddId == bucket.id {
+                                    activeGroupQuickAddId = nil
+                                    groupQuickAddTitle = ""
+                                } else {
+                                    activeGroupQuickAddId = bucket.id
+                                    groupQuickAddTitle = ""
+                                    focusedGroupQuickAdd = true
+                                }
+                            } label: {
+                                Label("新建", systemImage: "plus")
+                                    .font(.caption.weight(.medium))
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(TodoColors.accent)
+                        }
+                        .textCase(nil)
+                    }
+                }
             } else if !displayedActiveTasks.isEmpty {
                 Section {
                     ForEach(displayedActiveTasks) { task in
@@ -224,7 +346,7 @@ struct TaskListView: View {
                             displayedSlice: displayedActiveTasks,
                             plannedHorizon: nil
                         )
-                        .moveDisabled(sortMode != .manual || !coordinator.lingerStore.isEmpty || selectedCategory != nil)
+                        .moveDisabled(sortMode != .manual || !coordinator.lingerStore.isEmpty || tagFilter != .all)
                     }
                     .onMove { offsets, destination in
                         sortMode = .manual
@@ -245,12 +367,12 @@ struct TaskListView: View {
                                 displayedSlice: displayedCompletedTasks,
                                 plannedHorizon: nil
                             )
-                            .modifier(CompletedLandedRowBackgroundModifier(coordinator: coordinator, taskId: task.id))
+                            .modifier(TaskCompletedLandedRowModifier(coordinator: coordinator, taskId: task.id))
                             .moveDisabled(true)
                         }
                     }
                 } header: {
-                    CompletedSectionHeaderView(
+                    TaskCompletedSectionHeaderView(
                         coordinator: coordinator,
                         count: completedTasks.count,
                         showCompleted: showCompleted
@@ -273,7 +395,8 @@ struct TaskListView: View {
             QuickAddBar(
                 activeFilter: filter,
                 lists: snapshot.lists,
-                selectedCategory: selectedCategory,
+                selectedTag: selectedTag,
+                availableTags: allWorkspaceTags,
                 onSubmit: onQuickAdd
             )
         }
@@ -281,19 +404,25 @@ struct TaskListView: View {
         .navigationBarTitleDisplayMode(.large)
         .onAppear {
             TodoFeedbackEngine.shared.prepare()
+            viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
         }
         .onDisappear {
             coordinator.clearAll()
             externalCelebrationTriggers.removeAll()
         }
         .onChange(of: filter) { _, _ in
-            selectedCategory = nil
+            tagFilter = .all
+            activeGroupQuickAddId = nil
+            groupQuickAddTitle = ""
+            viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
             editMode = .inactive
             coordinator.clearAll()
             externalCelebrationTriggers.removeAll()
         }
         .onChange(of: snapshot.activeUid) { _, _ in
-            selectedCategory = nil
+            tagFilter = .all
+            activeGroupQuickAddId = nil
+            groupQuickAddTitle = ""
             coordinator.clearAll()
             externalCelebrationTriggers.removeAll()
         }
@@ -344,7 +473,18 @@ struct TaskListView: View {
                             }
                         }
 
-                        if filter != .planned && activeTasks.count > 1 && selectedCategory == nil {
+                        if filter != .planned {
+                            Button(
+                                viewMode == .byTag ? "切换为平铺视图" : "按标签分组展示",
+                                systemImage: viewMode == .byTag ? "list.bullet" : "rectangle.3.group"
+                            ) {
+                                let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
+                                viewMode = next
+                                TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
+                            }
+                        }
+
+                        if filter != .planned && activeTasks.count > 1 && tagFilter == .all && viewMode == .flat {
                             Button("调整顺序", systemImage: "arrow.up.arrow.down.square") {
                                 withAnimation(.snappy) {
                                     sortMode = .manual
@@ -417,11 +557,11 @@ struct TaskListView: View {
             },
             onToggleImportant: { onToggleImportant(task) },
             onTap: { onSelectTask(task) },
-            onSelectCategory: { tag in
-                let same = selectedCategory != nil
-                    && TodoCategoryHelper.tagKey(selectedCategory!) == TodoCategoryHelper.tagKey(tag)
-                selectedCategory = same ? nil : tag
-                if selectedCategory != nil && editMode == .active {
+            onSelectTag: { tag in
+                let same = selectedTag != nil
+                    && TodoTagHelper.tagKey(selectedTag!) == TodoTagHelper.tagKey(tag)
+                tagFilter = same ? .all : .tag(tag)
+                if tagFilter != .all && editMode == .active {
                     editMode = .inactive
                 }
             }
@@ -476,6 +616,31 @@ struct TaskListView: View {
                 coordinator.discardLinger(taskId: task.id)
                 onDeleteTask(task)
             }
+        }
+    }
+
+    private func submitGroupQuickAdd(_ bucket: TodoTagGroupBucket<TodoTaskItem>) {
+        let parsed = TodoTagHelper.parseQuickAddTags(
+            groupQuickAddTitle,
+            presetTags: bucket.tag.map { [$0] } ?? []
+        )
+        guard !parsed.title.isEmpty else { return }
+        let todayKey = TodoDateUtils.todayKey()
+        let listId: String? = {
+            if case let .customList(id) = filter { return id }
+            return nil
+        }()
+        let ok = onQuickAdd(
+            parsed.title,
+            listId,
+            filter == .important,
+            (filter == .today || filter == .planned) ? todayKey : nil,
+            filter == .today ? todayKey : nil,
+            parsed.tags
+        )
+        if ok {
+            TodoFeedbackEngine.shared.playMediumTap()
+            groupQuickAddTitle = ""
         }
     }
 
@@ -630,78 +795,6 @@ struct TaskListView: View {
         case .all: return "checklist"
         case .customList: return "list.bullet"
         }
-    }
-
-    @ViewBuilder
-    private func categoryFilterChip(title: String, dotColor: Color?, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                if let dotColor {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 7, height: 7)
-                }
-                Text(title)
-                    .font(.caption.weight(isSelected ? .semibold : .regular))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(
-                isSelected ? TodoColors.accent.opacity(0.16) : Color(.secondarySystemBackground),
-                in: Capsule()
-            )
-            .foregroundStyle(isSelected ? TodoColors.accent : .primary)
-        }
-        .buttonStyle(.borderless)
-    }
-}
-
-private struct CompletedSectionHeaderView: View {
-    let coordinator: TaskCompletionCoordinator
-    let count: Int
-    let showCompleted: Bool
-    let onToggle: () -> Void
-
-    var body: some View {
-        let highlighted = coordinator.completedHeaderHighlighted
-        Button(action: onToggle) {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .rotationEffect(.degrees(showCompleted ? 90 : 0))
-                Text("已完成")
-                    .foregroundStyle(highlighted ? TodoColors.accent : .secondary)
-                Text("\(count)")
-                    .font(.caption.monospacedDigit().weight(.medium))
-                    .foregroundStyle(highlighted ? TodoColors.accent : .secondary)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        highlighted ? TodoColors.accent.opacity(0.16) : Color(.tertiarySystemFill),
-                        in: Capsule()
-                    )
-                    .scaleEffect(highlighted ? 1.10 : 1.0)
-                Spacer()
-            }
-            .frame(minHeight: 28)
-            .foregroundStyle(.secondary)
-            .contentShape(Rectangle())
-            .animation(.spring(response: 0.28, dampingFraction: 0.65), value: highlighted)
-        }
-        .buttonStyle(.plain)
-        .textCase(nil)
-    }
-}
-
-private struct CompletedLandedRowBackgroundModifier: ViewModifier {
-    let coordinator: TaskCompletionCoordinator
-    let taskId: String
-
-    func body(content: Content) -> some View {
-        let isHighlighted = coordinator.recentlyLandedCompletedId == taskId
-        content.listRowBackground(
-            isHighlighted ? TodoColors.accent.opacity(0.09) : nil
-        )
     }
 }
 

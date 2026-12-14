@@ -103,7 +103,7 @@ object TodoJson {
         val linkedResources = parseLinkedResources(obj.optJSONArray("linkedResources"))
         val attachments = parseAttachments(obj.optJSONArray("attachments"))
         val sortOrder = (obj.opt("sortOrder") as? Number)?.toDouble()?.takeIf { it.isFinite() }
-        val categories = obj.optJSONArray("categories")?.let { arr ->
+        val tags = (obj.optJSONArray("tags") ?: obj.optJSONArray("categories"))?.let { arr ->
             buildList(arr.length()) {
                 for (i in 0 until arr.length()) {
                     val str = arr.optString(i, "").takeIf { !arr.isNull(i) }
@@ -123,7 +123,7 @@ object TodoJson {
             isReminderOn = isReminderOn,
             recurrence = parseRecurrence(obj.optJSONObject("recurrence")),
             myDayDate = obj.optString("myDayDate", "").trim().takeIf { it.isNotEmpty() },
-            categories = categories,
+            tags = tags,
             checklistItems = checklistItems,
             linkedResources = linkedResources,
             attachments = attachments,
@@ -173,7 +173,7 @@ object TodoJson {
         isReminderOn: Boolean = false,
         recurrence: TodoRecurrence? = null,
         myDayDate: String? = null,
-        categories: List<String> = emptyList(),
+        tags: List<String> = emptyList(),
         noteText: String? = null,
     ): String {
         val obj = JSONObject()
@@ -201,9 +201,9 @@ object TodoJson {
         if (trimmedMyDay.isNotEmpty()) {
             obj.put("myDayDate", trimmedMyDay)
         }
-        val normalizedCategories = TodoCategoryHelper.readTaskCategories(categories)
-        if (normalizedCategories.isNotEmpty()) {
-            obj.put("categories", JSONArray(normalizedCategories))
+        val normalizedTags = TodoTagHelper.readTaskTags(tags)
+        if (normalizedTags.isNotEmpty()) {
+            obj.put("tags", JSONArray(normalizedTags))
         }
         val trimmedNote = noteText?.trim().orEmpty()
         if (trimmedNote.isNotEmpty()) {
@@ -226,7 +226,7 @@ object TodoJson {
         isReminderOn: OptionalPatch<Boolean> = OptionalPatch.Unchanged,
         recurrence: OptionalPatch<TodoRecurrence?> = OptionalPatch.Unchanged,
         myDayDate: OptionalPatch<String?> = OptionalPatch.Unchanged,
-        categories: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
+        tags: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
         sortOrder: OptionalPatch<Double?> = OptionalPatch.Unchanged,
@@ -333,17 +333,33 @@ object TodoJson {
             OptionalPatch.Unchanged -> Unit
         }
 
-        when (categories) {
+        when (tags) {
             is OptionalPatch.Set -> {
-                val normalized = TodoCategoryHelper.readTaskCategories(categories.value)
+                val normalized = TodoTagHelper.readTaskTags(tags.value)
                 if (normalized.isEmpty()) {
-                    obj.remove("categories")
+                    obj.remove("tags")
                 } else {
-                    obj.put("categories", JSONArray(normalized))
+                    obj.put("tags", JSONArray(normalized))
                 }
             }
-            OptionalPatch.Unchanged -> Unit
+            OptionalPatch.Unchanged -> {
+                if (!obj.has("tags") || obj.isNull("tags")) {
+                    obj.optJSONArray("categories")?.let { legacyArr ->
+                        val rawLegacy = buildList<String>(legacyArr.length()) {
+                            for (i in 0 until legacyArr.length()) {
+                                val str = legacyArr.optString(i, "").takeIf { !legacyArr.isNull(i) }
+                                if (str != null) add(str)
+                            }
+                        }
+                        val normalized = TodoTagHelper.readTaskTags(rawLegacy)
+                        if (normalized.isNotEmpty()) {
+                            obj.put("tags", JSONArray(normalized))
+                        }
+                    }
+                }
+            }
         }
+        obj.remove("categories")
 
         when (noteText) {
             is OptionalPatch.Set -> {
@@ -463,7 +479,25 @@ object TodoJson {
         put("id", record.id)
         put("kind", record.kind.wireValue)
         put("version", record.version)
-        put("value", record.valueJson?.let { JSONObject(it) } ?: JSONObject.NULL)
+        val valueObj = record.valueJson?.let { JSONObject(it) }
+        if (valueObj != null && record.kind == TodoRecordKind.TASK && valueObj.has("categories")) {
+            if (!valueObj.has("tags") || valueObj.isNull("tags")) {
+                valueObj.optJSONArray("categories")?.let { legacyArr ->
+                    val rawLegacy = buildList<String>(legacyArr.length()) {
+                        for (i in 0 until legacyArr.length()) {
+                            val str = legacyArr.optString(i, "").takeIf { !legacyArr.isNull(i) }
+                            if (str != null) add(str)
+                        }
+                    }
+                    val normalized = TodoTagHelper.readTaskTags(rawLegacy)
+                    if (normalized.isNotEmpty()) {
+                        valueObj.put("tags", JSONArray(normalized))
+                    }
+                }
+            }
+            valueObj.remove("categories")
+        }
+        put("value", valueObj ?: JSONObject.NULL)
         put("updatedAt", record.updatedAt)
         put("deletedAt", record.deletedAt ?: JSONObject.NULL)
     }

@@ -9,15 +9,24 @@ nonisolated final class SharedListsTests: XCTestCase {
         var mutateHandler: ((_ listId: String, _ mutationId: String, _ taskId: String, _ membershipInstanceId: String, _ expectedVersion: Int, _ value: SharedTaskValue?) async throws -> SharedMutationOutcome)?
         var lastKnownRevisionSent: String?
 
-        func upsertProfile(displayName: String, expectedUid _: String?, expectedSessionId _: String?) async throws -> String {
-            displayName
+        var upsertProfileCalls: [(displayName: String, avatarUrl: String?, updateAvatar: Bool)] = []
+
+        func upsertProfile(
+            displayName: String,
+            avatarUrl: String?,
+            updateAvatar: Bool,
+            expectedUid _: String?,
+            expectedSessionId _: String?
+        ) async throws -> SharedProfileSyncResult {
+            upsertProfileCalls.append((displayName, avatarUrl, updateAvatar))
+            return SharedProfileSyncResult(displayName: displayName, avatarUrl: updateAvatar ? avatarUrl : nil)
         }
 
         func listSharedLists(expectedUid _: String?, expectedSessionId _: String?) async throws -> [SharedListSummary] {
             listsToReturn
         }
 
-        func createSharedList(id: String?, title: String, displayName _: String?, expectedUid: String?, expectedSessionId _: String?) async throws -> SharedListSummary {
+        func createSharedList(id: String?, title: String, displayName _: String?, avatarUrl _: String?, expectedUid: String?, expectedSessionId _: String?) async throws -> SharedListSummary {
             SharedListSummary(
                 id: id ?? UUID().uuidString.lowercased(),
                 title: title,
@@ -33,19 +42,77 @@ nonisolated final class SharedListsTests: XCTestCase {
             )
         }
 
-        func renameSharedList(listId: String, title: String, expectedUid _: String?, expectedSessionId _: String?) async throws -> SharedListSummary {
-            SharedListSummary(
+        var updateSharedListCalls: [(listId: String, title: String?, allowCollaboratorDelete: Bool?, groupTags: [String]?)] = []
+        var renameTagHandler: ((_ listId: String, _ fromTag: String, _ toTag: String) async throws -> SharedRenameTagResult)?
+
+        func updateSharedList(
+            listId: String,
+            title: String?,
+            allowCollaboratorDelete: Bool?,
+            groupTags: [String]?,
+            expectedUid _: String?,
+            expectedSessionId _: String?
+        ) async throws -> SharedListSummary {
+            updateSharedListCalls.append((listId, title, allowCollaboratorDelete, groupTags))
+            return SharedListSummary(
                 id: listId,
-                title: title,
+                title: title ?? "项目 A",
                 ownerUid: "u1",
                 role: .owner,
                 membershipInstanceId: "m-1",
                 listRevision: "2",
+                allowCollaboratorDelete: allowCollaboratorDelete ?? false,
+                groupTags: groupTags ?? [],
                 activeTaskCount: 0,
                 completedTaskCount: 0,
                 memberCount: 1,
                 membersPreview: [],
                 updatedAt: "2026-12-14T00:00:00Z"
+            )
+        }
+
+        func renameSharedListTag(
+            listId: String,
+            fromTag: String,
+            toTag: String,
+            expectedUid _: String?,
+            expectedSessionId _: String?
+        ) async throws -> SharedRenameTagResult {
+            if let renameTagHandler {
+                return try await renameTagHandler(listId, fromTag, toTag)
+            }
+            let updatedSummary = SharedListSummary(
+                id: listId,
+                title: "项目 A",
+                ownerUid: "u1",
+                role: .owner,
+                membershipInstanceId: "m-1",
+                listRevision: "3",
+                allowCollaboratorDelete: false,
+                groupTags: [toTag],
+                activeTaskCount: 0,
+                completedTaskCount: 0,
+                memberCount: 1,
+                membersPreview: [],
+                updatedAt: "2026-12-14T00:00:00Z"
+            )
+            listsToReturn = [updatedSummary]
+            return SharedRenameTagResult(
+                list: updatedSummary,
+                fromTag: fromTag,
+                toTag: toTag,
+                updatedTaskCount: 1
+            )
+        }
+
+        func renameSharedList(listId: String, title: String, expectedUid: String?, expectedSessionId: String?) async throws -> SharedListSummary {
+            try await updateSharedList(
+                listId: listId,
+                title: title,
+                allowCollaboratorDelete: nil,
+                groupTags: nil,
+                expectedUid: expectedUid,
+                expectedSessionId: expectedSessionId
             )
         }
 
@@ -88,7 +155,7 @@ nonisolated final class SharedListsTests: XCTestCase {
             fatalError("unused")
         }
 
-        func joinInvite(token _: String, displayName _: String?, expectedUid _: String?, expectedSessionId _: String?) async throws -> JoinSharedInviteResult {
+        func joinInvite(token _: String, displayName _: String?, avatarUrl _: String?, expectedUid _: String?, expectedSessionId _: String?) async throws -> JoinSharedInviteResult {
             fatalError("unused")
         }
     }
@@ -315,14 +382,16 @@ nonisolated final class SharedListsTests: XCTestCase {
             "updatedAt": "2026-12-14T00:00:00Z"
           },
           "members": [
-            { "uid": "uid-1", "displayName": "Owner", "role": "owner", "active": true, "joinedAt": "2026-12-14T00:00:00Z" },
-            { "uid": "uid-2", "displayName": "Former", "role": null, "active": false, "joinedAt": null }
+            { "uid": "uid-1", "displayName": "Owner", "avatarUrl": "https://api.yunle.fun/v1/avatars/owner.webp", "role": "owner", "active": true, "joinedAt": "2026-12-14T00:00:00Z" },
+            { "uid": "uid-2", "displayName": "Former", "avatarUrl": null, "role": null, "active": false, "joinedAt": null }
           ],
           "tasks": []
         }
         """
         let decoded = try JSONDecoder().decode(SharedListSnapshot.self, from: Data(json.utf8))
         XCTAssertEqual(decoded.members.count, 2)
+        XCTAssertEqual(decoded.members[0].avatarUrl, "https://api.yunle.fun/v1/avatars/owner.webp")
+        XCTAssertNil(decoded.members[1].avatarUrl)
         XCTAssertNil(decoded.members[1].role)
         XCTAssertNil(decoded.members[1].joinedAt)
 
@@ -331,16 +400,35 @@ nonisolated final class SharedListsTests: XCTestCase {
         config.protocolClasses = [StubURLProtocol.self]
         let stubSession = URLSession(configuration: config)
         var capturedPaths: [String] = []
+        var capturedProfileBodies: [[String: Any]] = []
         StubURLProtocol.handler = { req in
             let url = req.url!
             capturedPaths.append(url.path)
             if url.path == "/v1/shared-lists/me/profile" {
+                let bodyData: Data = req.httpBody ?? {
+                    guard let stream = req.httpBodyStream else { return Data() }
+                    stream.open()
+                    defer { stream.close() }
+                    var data = Data()
+                    var buffer = [UInt8](repeating: 0, count: 4096)
+                    while stream.hasBytesAvailable {
+                        let count = stream.read(&buffer, maxLength: buffer.count)
+                        if count <= 0 { break }
+                        data.append(buffer, count: count)
+                    }
+                    return data
+                }()
+                let jsonObj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+                capturedProfileBodies.append(jsonObj)
                 let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Yunle-Todo-Subject": "uid-1"])!
-                return (Data(#"{"displayName":"Alice"}"#.utf8), resp)
+                if jsonObj["avatarUrl"] is NSNull {
+                    return (Data(#"{"displayName":"Alice","avatarUrl":null}"#.utf8), resp)
+                }
+                return (Data(#"{"displayName":"Alice","avatarUrl":"https://api.yunle.fun/v1/avatars/alice.webp"}"#.utf8), resp)
             }
             if url.path == "/v1/shared-invites/preview" {
                 let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Yunle-Todo-Subject": "uid-1"])!
-                return (Data(#"{"listId":"list-1","listTitle":"项目","ownerDisplayName":"Bob","memberCount":2,"maxMembers":20,"alreadyMember":false,"expiresAt":"2026-12-21T00:00:00Z"}"#.utf8), resp)
+                return (Data(#"{"listId":"list-1","listTitle":"项目","ownerDisplayName":"Bob","ownerAvatarUrl":"https://api.yunle.fun/v1/avatars/bob.webp","memberCount":2,"maxMembers":20,"alreadyMember":false,"expiresAt":"2026-12-21T00:00:00Z"}"#.utf8), resp)
             }
             throw URLError(.badURL)
         }
@@ -350,12 +438,47 @@ nonisolated final class SharedListsTests: XCTestCase {
             session: stubSession,
             tokenProvider: { _, _, _ in "tok-1" }
         )
-        let savedName = try await api.upsertProfile(displayName: "Alice", expectedUid: "uid-1", expectedSessionId: "s-1")
-        XCTAssertEqual(savedName, "Alice")
+        let preserved = try await api.upsertProfile(displayName: "Alice", expectedUid: "uid-1", expectedSessionId: "s-1")
+        XCTAssertEqual(preserved.displayName, "Alice")
+        XCTAssertNil(capturedProfileBodies[0]["avatarUrl"])
+
+        let updated = try await api.upsertProfile(
+            displayName: "Alice",
+            avatarUrl: "https://api.yunle.fun/v1/avatars/alice.webp",
+            updateAvatar: true,
+            expectedUid: "uid-1",
+            expectedSessionId: "s-1"
+        )
+        XCTAssertEqual(updated.avatarUrl, "https://api.yunle.fun/v1/avatars/alice.webp")
+        XCTAssertEqual(capturedProfileBodies[1]["avatarUrl"] as? String, "https://api.yunle.fun/v1/avatars/alice.webp")
+
+        let cleared = try await api.upsertProfile(
+            displayName: "Alice",
+            avatarUrl: nil,
+            updateAvatar: true,
+            expectedUid: "uid-1",
+            expectedSessionId: "s-1"
+        )
+        XCTAssertNil(cleared.avatarUrl)
+        XCTAssertTrue(capturedProfileBodies[2]["avatarUrl"] is NSNull)
+
         let preview = try await api.previewInvite(token: "AbCdEfGhIjKlMnOpQrStUv", expectedUid: "uid-1", expectedSessionId: "s-1")
         XCTAssertEqual(preview.listId, "list-1")
         XCTAssertEqual(preview.listTitle, "项目")
-        XCTAssertEqual(capturedPaths, ["/v1/shared-lists/me/profile", "/v1/shared-invites/preview"])
+        XCTAssertEqual(preview.ownerAvatarUrl, "https://api.yunle.fun/v1/avatars/bob.webp")
+        XCTAssertEqual(capturedPaths, ["/v1/shared-lists/me/profile", "/v1/shared-lists/me/profile", "/v1/shared-lists/me/profile", "/v1/shared-invites/preview"])
+
+        // Verify store syncProfileIfNeeded deduplication & avatar clear re-sync
+        let mockClient = MockSharedListApiClient()
+        let store = SharedListsStore(apiClient: mockClient)
+        store.setSession(uid: "uid-1", sessionId: "s-1", displayName: "Alice", avatarUrl: "https://api.yunle.fun/v1/avatars/alice.webp")
+        await store.syncProfileIfNeeded(displayName: "Alice", avatarUrl: "https://api.yunle.fun/v1/avatars/alice.webp")
+        await store.syncProfileIfNeeded(displayName: "Alice", avatarUrl: "https://api.yunle.fun/v1/avatars/alice.webp")
+        await store.syncProfileIfNeeded(displayName: "Alice", avatarUrl: nil)
+        XCTAssertEqual(mockClient.upsertProfileCalls.count, 2)
+        XCTAssertEqual(mockClient.upsertProfileCalls[0].avatarUrl, "https://api.yunle.fun/v1/avatars/alice.webp")
+        XCTAssertNil(mockClient.upsertProfileCalls[1].avatarUrl)
+        XCTAssertTrue(mockClient.upsertProfileCalls[1].updateAvatar)
     }
 
     func testCopyTitleUnicodeSafeAndBatchChecklistLinkCaps() {
@@ -440,25 +563,34 @@ nonisolated final class SharedListsTests: XCTestCase {
         XCTAssertTrue((0..<6).contains(tone1))
     }
 
-    func testSharedTaskValueCategoriesEncodingAndProjectionFallbackDrop() throws {
+    func testSharedTaskValueTagsEncodingLegacyDecodeAndProjectionFallbackDrop() throws {
         let encoder = JSONEncoder()
-        let preservedData = try encoder.encode(SharedTaskValue(title: "保留标签", status: "notStarted", categories: nil))
+        let preservedData = try encoder.encode(SharedTaskValue(title: "保留标签", status: "notStarted", tags: nil))
         let preservedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: preservedData) as? [String: Any])
+        XCTAssertNil(preservedObj["tags"])
         XCTAssertNil(preservedObj["categories"])
 
-        let clearedData = try encoder.encode(SharedTaskValue(title: "清空标签", status: "notStarted", categories: []))
+        let clearedData = try encoder.encode(SharedTaskValue(title: "清空标签", status: "notStarted", tags: []))
         let clearedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: clearedData) as? [String: Any])
-        XCTAssertEqual(clearedObj["categories"] as? [String], [])
+        XCTAssertEqual(clearedObj["tags"] as? [String], [])
+        XCTAssertNil(clearedObj["categories"])
 
-        let taggedData = try encoder.encode(SharedTaskValue(title: "带标签", status: "notStarted", categories: ["工作", "P0"]))
+        let taggedData = try encoder.encode(SharedTaskValue(title: "带标签", status: "notStarted", tags: ["工作", "P0"]))
         let decodedTagged = try JSONDecoder().decode(SharedTaskValue.self, from: taggedData)
-        XCTAssertEqual(decodedTagged.categories, ["工作", "P0"])
+        XCTAssertEqual(decodedTagged.tags, ["工作", "P0"])
 
-        let manyCats = (0..<12).map { "Tag\($0)" }
+        let legacyPayload = #"{"title":"旧共享标签","status":"notStarted","categories":["Legacy","P1"]}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(SharedTaskValue.self, from: legacyPayload)
+        XCTAssertEqual(decodedLegacy.tags, ["Legacy", "P1"])
+        let reencodedLegacyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: try encoder.encode(decodedLegacy)) as? [String: Any])
+        XCTAssertEqual(reencodedLegacyObj["tags"] as? [String], ["Legacy", "P1"])
+        XCTAssertNil(reencodedLegacyObj["categories"])
+
+        let manyTags = (0..<12).map { "Tag\($0)" }
         let normalTask = TodoTaskItem(
-            id: "t-cats",
+            id: "t-tags",
             version: 1,
-            value: TodoTaskValue(title: "超多标签", status: .notStarted, categories: manyCats, rawJson: "{}"),
+            value: TodoTaskValue(title: "超多标签", status: .notStarted, tags: manyTags, rawJson: "{}"),
             updatedAt: "2026-12-14T00:00:00Z"
         )
         let nearLimitTask = TodoTaskItem(
@@ -468,7 +600,7 @@ nonisolated final class SharedListsTests: XCTestCase {
                 title: "临界体积",
                 status: .notStarted,
                 body: TodoBody(content: String(repeating: "x", count: 32580), contentType: "text"),
-                categories: [
+                tags: [
                     "超长标签一二三四五六", "第二个标签名字很长", "第三个标签名字很长", "第四个标签",
                     "第五个标签", "第六个标签", "第七个标签", "第八个标签", "第九个标签", "第十个标签",
                 ],
@@ -480,10 +612,196 @@ nonisolated final class SharedListsTests: XCTestCase {
         let projected = SharedCopyProjection.projectPersonalTasks([normalTask, nearLimitTask])
         XCTAssertEqual(projected.included.count, 2)
         XCTAssertTrue(projected.skippedTitles.isEmpty)
-        XCTAssertEqual(projected.included[0].value.categories?.count, TodoCategoryHelper.maxCount)
-        XCTAssertNil(projected.included[1].value.categories)
-        XCTAssertEqual(projected.categoriesTrimmedCount, 2)
+        XCTAssertEqual(projected.included[0].value.tags?.count, TodoTagHelper.maxCount)
+        XCTAssertNil(projected.included[1].value.tags)
+        XCTAssertEqual(projected.tagsTrimmedCount, 2)
         XCTAssertTrue(projected.downgradeSummaryLines.contains { $0.contains("标签") })
+    }
+
+    @MainActor
+    func testAllowCollaboratorDeleteDecodingCanDeleteMatrixAndStoreUpdate() async throws {
+        // Backward-compatible decoding when allowCollaboratorDelete is omitted
+        let legacySummaryJson = """
+        {
+          "id": "list-legacy",
+          "title": "旧版清单",
+          "ownerUid": "u-owner",
+          "role": "editor",
+          "membershipInstanceId": "m-1",
+          "listRevision": "1",
+          "activeTaskCount": 1,
+          "completedTaskCount": 0,
+          "memberCount": 2,
+          "membersPreview": [],
+          "updatedAt": "2026-12-14T00:00:00Z"
+        }
+        """
+        let legacySummary = try JSONDecoder().decode(SharedListSummary.self, from: Data(legacySummaryJson.utf8))
+        XCTAssertFalse(legacySummary.allowCollaboratorDelete)
+
+        let enabledHeaderJson = """
+        {
+          "id": "list-new",
+          "title": "新版清单",
+          "ownerUid": "u-owner",
+          "role": "editor",
+          "membershipInstanceId": "m-1",
+          "listRevision": "2",
+          "allowCollaboratorDelete": true,
+          "updatedAt": "2026-12-14T00:00:00Z"
+        }
+        """
+        let enabledHeader = try JSONDecoder().decode(SharedListHeader.self, from: Data(enabledHeaderJson.utf8))
+        XCTAssertTrue(enabledHeader.allowCollaboratorDelete)
+
+        let ownerTask = SharedTaskRecord(
+            id: "t-owner",
+            version: 1,
+            value: SharedTaskValue(title: "Owner Done", status: "completed"),
+            createdByUid: "u-owner",
+            updatedByUid: "u-owner",
+            completedByUid: "u-owner",
+            completedAt: "2026-12-14T00:00:00Z",
+            createdAt: "2026-12-14T00:00:00Z",
+            updatedAt: "2026-12-14T00:00:00Z",
+            deletedAt: nil
+        )
+        let editorRestrictedHeader = SharedListHeader(
+            id: "list-1",
+            title: "项目 A",
+            ownerUid: "u-owner",
+            role: .editor,
+            membershipInstanceId: "m-1",
+            listRevision: "1",
+            allowCollaboratorDelete: false,
+            updatedAt: "2026-12-14T00:00:00Z"
+        )
+        XCTAssertFalse(editorRestrictedHeader.canDeleteTask(ownerTask, currentUid: "u-editor"))
+        XCTAssertTrue(editorRestrictedHeader.canDeleteTask(ownerTask, currentUid: "u-owner"))
+        XCTAssertTrue(enabledHeader.canDeleteTask(ownerTask, currentUid: "u-editor"))
+
+        // Store updateSharedList syncs allowCollaboratorDelete to summary & snapshot
+        let client = MockSharedListApiClient()
+        let store = SharedListsStore(apiClient: client)
+        store.setSession(uid: "u1", sessionId: "s1", displayName: "Owner")
+        let baseSummary = SharedListSummary(
+            id: "list-1",
+            title: "项目 A",
+            ownerUid: "u1",
+            role: .owner,
+            membershipInstanceId: "m-1",
+            listRevision: "1",
+            allowCollaboratorDelete: false,
+            activeTaskCount: 0,
+            completedTaskCount: 0,
+            memberCount: 1,
+            membersPreview: [],
+            updatedAt: "2026-12-14T00:00:00Z"
+        )
+        client.listsToReturn = [baseSummary]
+        client.snapshotHandler = { _, _ in
+            .updated(
+                snapshot: SharedListSnapshot(
+                    list: SharedListHeader(
+                        id: "list-1",
+                        title: "项目 A",
+                        ownerUid: "u1",
+                        role: .owner,
+                        membershipInstanceId: "m-1",
+                        listRevision: "1",
+                        allowCollaboratorDelete: false,
+                        updatedAt: "2026-12-14T00:00:00Z"
+                    ),
+                    members: [],
+                    tasks: []
+                ),
+                etag: "1"
+            )
+        }
+        await store.refreshInventory()
+        await store.refreshSnapshot(listId: "list-1", force: true)
+        _ = try await store.updateSharedList(listId: "list-1", allowCollaboratorDelete: true)
+        XCTAssertEqual(store.lists.first(where: { $0.id == "list-1" })?.allowCollaboratorDelete, true)
+        XCTAssertEqual(store.snapshotsByListId["list-1"]?.list.allowCollaboratorDelete, true)
+    }
+
+    func testGenericLingerStoreSupportsSharedTaskRecordInPlaceLingerAndFinish() {
+        func makeRecord(id: String, completed: Bool) -> SharedTaskRecord {
+            SharedTaskRecord(
+                id: id,
+                version: completed ? 2 : 1,
+                value: SharedTaskValue(
+                    title: "Task \(id)",
+                    status: completed ? "completed" : "notStarted",
+                    importance: "normal"
+                ),
+                createdByUid: "u1",
+                updatedByUid: "u1",
+                completedByUid: completed ? "u1" : nil,
+                completedAt: completed ? "2026-12-14T00:01:00Z" : nil,
+                createdAt: "2026-12-14T00:00:00Z",
+                updatedAt: "2026-12-14T00:00:00Z",
+                deletedAt: nil
+            )
+        }
+
+        let t1 = makeRecord(id: "t1", completed: false)
+        let t2Completed = makeRecord(id: "t2", completed: true)
+        let t3 = makeRecord(id: "t3", completed: false)
+        let allById = ["t1": t1, "t2": t2Completed, "t3": t3]
+
+        var linger = TaskCompletionLingerStore()
+        let token = linger.begin(
+            taskId: "t2",
+            previousStatus: .notStarted,
+            insertAfterId: "t1",
+            plannedHorizon: nil,
+            spawnedNextId: nil
+        )
+
+        let active = linger.displayedActiveItems(baseActive: [t1, t3], allItemsById: allById)
+        XCTAssertEqual(active.map(\.id), ["t1", "t2", "t3"])
+        XCTAssertTrue(linger.displayedCompletedItems(baseCompleted: [t2Completed]).isEmpty)
+
+        XCTAssertTrue(linger.finish(taskId: "t2", token: token))
+        XCTAssertEqual(linger.displayedActiveItems(baseActive: [t1, t3], allItemsById: allById).map(\.id), ["t1", "t3"])
+        XCTAssertEqual(linger.displayedCompletedItems(baseCompleted: [t2Completed]).map(\.id), ["t2"])
+    }
+
+    @MainActor
+    func testGroupTagsDecodingStoreUpdateAndRenameTag() async throws {
+        let json = """
+        {
+          "id": "list-1",
+          "title": "项目",
+          "ownerUid": "u-owner",
+          "role": "editor",
+          "membershipInstanceId": "m-editor",
+          "listRevision": "1",
+          "groupTags": ["Bug", "Feature"],
+          "activeTaskCount": 1,
+          "completedTaskCount": 0,
+          "memberCount": 2,
+          "membersPreview": [],
+          "updatedAt": "2026-12-14T00:00:00Z"
+        }
+        """
+        let decoded = try JSONDecoder().decode(SharedListSummary.self, from: Data(json.utf8))
+        XCTAssertEqual(decoded.groupTags, ["Bug", "Feature"])
+
+        let api = MockSharedListApiClient()
+        api.listsToReturn = [decoded]
+        let store = SharedListsStore(apiClient: api)
+        store.setSession(uid: "u-editor", sessionId: "s-1", displayName: "Editor")
+        await store.refreshInventory()
+
+        _ = try await store.updateSharedListGroupTags(listId: "list-1", groupTags: [" Feature ", "feature", "Bug"])
+        XCTAssertEqual(api.updateSharedListCalls.last?.groupTags, ["Feature", "Bug"])
+        XCTAssertEqual(store.lists.first?.groupTags, ["Feature", "Bug"])
+
+        let renameRes = try await store.renameSharedListTag(listId: "list-1", fromTag: "Bug", toTag: "Defect")
+        XCTAssertEqual(renameRes.toTag, "Defect")
+        XCTAssertEqual(store.lists.first?.groupTags, ["Defect"])
     }
 }
 

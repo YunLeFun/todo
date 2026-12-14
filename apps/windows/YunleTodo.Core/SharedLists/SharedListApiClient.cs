@@ -13,9 +13,37 @@ namespace YunleTodo.Core.SharedLists;
 
 public interface ISharedListApiClient
 {
-    Task<string> UpsertProfileAsync(string displayName, string expectedSubject, CancellationToken cancellationToken = default);
+    Task<SharedProfileSyncResult> UpsertProfileAsync(
+        string displayName,
+        string expectedSubject,
+        string? avatarUrl = null,
+        bool updateAvatar = false,
+        CancellationToken cancellationToken = default);
     Task<IReadOnlyList<SharedListSummary>> ListSharedListsAsync(string expectedSubject, CancellationToken cancellationToken = default);
-    Task<SharedListSummary> CreateSharedListAsync(string? id, string title, string? displayName, string expectedSubject, CancellationToken cancellationToken = default);
+    Task<SharedListSummary> CreateSharedListAsync(
+        string? id,
+        string title,
+        string? displayName,
+        string expectedSubject,
+        string? avatarUrl = null,
+        CancellationToken cancellationToken = default);
+    Task<SharedListSummary> UpdateSharedListAsync(
+        string listId,
+        string? title,
+        bool? allowCollaboratorDelete,
+        string expectedSubject,
+        CancellationToken cancellationToken = default);
+    Task<SharedListSummary> UpdateSharedListGroupTagsAsync(
+        string listId,
+        IReadOnlyList<string> groupTags,
+        string expectedSubject,
+        CancellationToken cancellationToken = default);
+    Task<SharedRenameTagResult> RenameSharedListTagAsync(
+        string listId,
+        string fromTag,
+        string toTag,
+        string expectedSubject,
+        CancellationToken cancellationToken = default);
     Task<SharedListSummary> RenameSharedListAsync(string listId, string title, string expectedSubject, CancellationToken cancellationToken = default);
     Task DissolveSharedListAsync(string listId, string expectedSubject, CancellationToken cancellationToken = default);
     Task LeaveSharedListAsync(string listId, string expectedSubject, CancellationToken cancellationToken = default);
@@ -34,7 +62,12 @@ public interface ISharedListApiClient
     Task RevokeInviteAsync(string listId, string inviteId, string expectedSubject, CancellationToken cancellationToken = default);
     Task RemoveMemberAsync(string listId, string targetUid, string expectedSubject, CancellationToken cancellationToken = default);
     Task<SharedInvitePreview> PreviewInviteAsync(string token, string expectedSubject, CancellationToken cancellationToken = default);
-    Task<JoinSharedInviteResult> JoinInviteAsync(string token, string? displayName, string expectedSubject, CancellationToken cancellationToken = default);
+    Task<JoinSharedInviteResult> JoinInviteAsync(
+        string token,
+        string? displayName,
+        string expectedSubject,
+        string? avatarUrl = null,
+        CancellationToken cancellationToken = default);
 }
 
 public sealed class HttpSharedListApiClient : ISharedListApiClient
@@ -53,15 +86,30 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
         _httpClient = httpClient ?? new HttpClient();
     }
 
-    public async Task<string> UpsertProfileAsync(string displayName, string expectedSubject, CancellationToken cancellationToken = default)
+    public async Task<SharedProfileSyncResult> UpsertProfileAsync(
+        string displayName,
+        string expectedSubject,
+        string? avatarUrl = null,
+        bool updateAvatar = false,
+        CancellationToken cancellationToken = default)
     {
-        var resp = await SendJsonAsync<DisplayNameBody, DisplayNameBody>(
+        var normalizedAvatar = string.IsNullOrWhiteSpace(avatarUrl) ? null : avatarUrl.Trim();
+        if (updateAvatar)
+        {
+            return await SendJsonAsync<ProfileWithAvatarBody, SharedProfileSyncResult>(
+                HttpMethod.Put,
+                "/v1/shared-lists/me/profile",
+                new ProfileWithAvatarBody(displayName, normalizedAvatar),
+                expectedSubject,
+                cancellationToken).ConfigureAwait(false);
+        }
+
+        return await SendJsonAsync<DisplayNameBody, SharedProfileSyncResult>(
             HttpMethod.Put,
             "/v1/shared-lists/me/profile",
             new DisplayNameBody(displayName),
             expectedSubject,
             cancellationToken).ConfigureAwait(false);
-        return resp.DisplayName;
     }
 
     public async Task<IReadOnlyList<SharedListSummary>> ListSharedListsAsync(string expectedSubject, CancellationToken cancellationToken = default)
@@ -80,32 +128,74 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
         string title,
         string? displayName,
         string expectedSubject,
+        string? avatarUrl = null,
         CancellationToken cancellationToken = default)
     {
+        var normalizedAvatar = string.IsNullOrWhiteSpace(avatarUrl) ? null : avatarUrl.Trim();
         var resp = await SendJsonAsync<CreateListBody, ListEnvelope>(
             HttpMethod.Post,
             "/v1/shared-lists",
-            new CreateListBody(id, title, displayName),
+            new CreateListBody(id, title, displayName, normalizedAvatar),
             expectedSubject,
             cancellationToken).ConfigureAwait(false);
         return resp.List;
     }
 
-    public async Task<SharedListSummary> RenameSharedListAsync(
+    public async Task<SharedListSummary> UpdateSharedListAsync(
         string listId,
-        string title,
+        string? title,
+        bool? allowCollaboratorDelete,
         string expectedSubject,
         CancellationToken cancellationToken = default)
     {
         var escapedId = Uri.EscapeDataString(listId);
-        var resp = await SendJsonAsync<RenameListBody, ListEnvelope>(
+        var resp = await SendJsonAsync<UpdateListBody, ListEnvelope>(
             HttpMethod.Patch,
             $"/v1/shared-lists/{escapedId}",
-            new RenameListBody(title),
+            new UpdateListBody(title, allowCollaboratorDelete, null),
             expectedSubject,
             cancellationToken).ConfigureAwait(false);
         return resp.List;
     }
+
+    public async Task<SharedListSummary> UpdateSharedListGroupTagsAsync(
+        string listId,
+        IReadOnlyList<string> groupTags,
+        string expectedSubject,
+        CancellationToken cancellationToken = default)
+    {
+        var escapedId = Uri.EscapeDataString(listId);
+        var resp = await SendJsonAsync<UpdateListBody, ListEnvelope>(
+            HttpMethod.Patch,
+            $"/v1/shared-lists/{escapedId}",
+            new UpdateListBody(null, null, TodoTagHelper.NormalizeGroupTags(groupTags)),
+            expectedSubject,
+            cancellationToken).ConfigureAwait(false);
+        return resp.List;
+    }
+
+    public Task<SharedRenameTagResult> RenameSharedListTagAsync(
+        string listId,
+        string fromTag,
+        string toTag,
+        string expectedSubject,
+        CancellationToken cancellationToken = default)
+    {
+        var escapedId = Uri.EscapeDataString(listId);
+        return SendJsonAsync<RenameTagBody, SharedRenameTagResult>(
+            HttpMethod.Post,
+            $"/v1/shared-lists/{escapedId}/tags/rename",
+            new RenameTagBody(fromTag, toTag),
+            expectedSubject,
+            cancellationToken);
+    }
+
+    public Task<SharedListSummary> RenameSharedListAsync(
+        string listId,
+        string title,
+        string expectedSubject,
+        CancellationToken cancellationToken = default) =>
+        UpdateSharedListAsync(listId, title, allowCollaboratorDelete: null, expectedSubject, cancellationToken);
 
     public async Task DissolveSharedListAsync(string listId, string expectedSubject, CancellationToken cancellationToken = default)
     {
@@ -242,13 +332,17 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
         string token,
         string? displayName,
         string expectedSubject,
-        CancellationToken cancellationToken = default) =>
-        SendJsonAsync<JoinInviteBody, JoinSharedInviteResult>(
+        string? avatarUrl = null,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedAvatar = string.IsNullOrWhiteSpace(avatarUrl) ? null : avatarUrl.Trim();
+        return SendJsonAsync<JoinInviteBody, JoinSharedInviteResult>(
             HttpMethod.Post,
             "/v1/shared-invites/join",
-            new JoinInviteBody(token, displayName),
+            new JoinInviteBody(token, displayName, normalizedAvatar),
             expectedSubject,
             cancellationToken);
+    }
 
     private async Task<TRes> SendJsonAsync<TReq, TRes>(
         HttpMethod method,
@@ -377,7 +471,9 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
         "membership_changed" => "你的成员资格已变更，请刷新后重试",
         "mutation_reused" => "同步请求编号重复，请重试",
         "invalid_assignee" => "所选负责人已不在该共享清单中",
-        "forbidden_delete" => "只有清单创建者或该待办创建者可以删除",
+        "forbidden_delete" => "只有清单创建者或该待办创建者可以删除（拥有者可在共享设置中开启协作者删除权限）",
+        "owner_required" => "仅清单拥有者可修改该设置",
+        "payload_too_large" => "待办内容超过 32 KB 上限",
         "owned_list_limit_reached" => "你创建的共享清单数量已达上限",
         "joined_list_limit_reached" => "你参与的共享清单数量已达上限",
         "list_task_limit_reached" => "该共享清单待办数量已达上限",
@@ -386,11 +482,18 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
     };
 
     private sealed record DisplayNameBody(string DisplayName);
-    private sealed record CreateListBody(string? Id, string Title, string? DisplayName);
-    private sealed record RenameListBody(string Title);
+    private sealed record ProfileWithAvatarBody(
+        string DisplayName,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? AvatarUrl);
+    private sealed record CreateListBody(string? Id, string Title, string? DisplayName, string? AvatarUrl = null);
+    private sealed record UpdateListBody(
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Title,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] bool? AllowCollaboratorDelete,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyList<string>? GroupTags = null);
+    private sealed record RenameTagBody(string FromTag, string ToTag);
     private sealed record CreateInviteBody(int? ExpiresInHours, int? MaxUses);
     private sealed record PreviewInviteBody(string Token);
-    private sealed record JoinInviteBody(string Token, string? DisplayName);
+    private sealed record JoinInviteBody(string Token, string? DisplayName, string? AvatarUrl = null);
     private sealed record ListsResponse(IReadOnlyList<SharedListSummary> Lists);
     private sealed record InvitesResponse(IReadOnlyList<SharedInviteSummary> Invites);
     private sealed record ListEnvelope(SharedListSummary List);

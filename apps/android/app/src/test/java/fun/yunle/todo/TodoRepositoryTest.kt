@@ -6,6 +6,7 @@ import `fun`.yunle.todo.data.BackupImportOutcome
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.local.SqliteTodoLocalStore
+import `fun`.yunle.todo.data.model.ListGroupPreferences
 import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.QueuedMutation
@@ -403,7 +404,7 @@ class TodoRepositoryTest {
     }
 
     @Test
-    fun createTaskCategoriesRecurringInheritanceAndBackupCategoryValidation() {
+    fun createTaskTagsRecurringInheritanceAndBackupTagValidation() {
         val repo = createRepository()
         val today = java.time.LocalDate.of(2026, 12, 10)
         val created = repo.createTask(
@@ -414,26 +415,34 @@ class TodoRepositoryTest {
                 baseDateKey = "2026-12-10",
                 today = today,
             ),
-            categories = listOf("工作", "P0"),
+            tags = listOf("工作", "P0"),
         )!!
-        assertEquals(listOf("工作", "P0"), created.value.categories)
+        assertEquals(listOf("工作", "P0"), created.value.tags)
 
         val completion = repo.toggleTaskCompletedWithResult(created.id, today = today)!!
         val next = completion.spawnedSuccessor!!
-        assertEquals(listOf("工作", "P0"), next.value.categories)
+        assertEquals(listOf("工作", "P0"), next.value.tags)
 
-        // Malformed categories in backup (non-string element, NUL byte, unpaired surrogate) reject atomically.
-        val badNonString = """{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-bad","kind":"task","value":{"title":"坏标签","categories":[123]}}]}"""
+        // Legacy backup using "categories" imports cleanly and stores pure "tags".
+        val legacyBackup = """{"format":"yunlefun/todo-backup","records":[{"id":"t-tag-legacy","kind":"task","value":{"title":"旧备份标签","categories":["历史","工作"]}}]}"""
+        val outcome = repo.importBackupJson(legacyBackup)
+        assertEquals(1, outcome.tasksImported)
+        val importedLegacy = repo.getTask("t-tag-legacy")!!
+        assertEquals(listOf("历史", "工作"), importedLegacy.value.tags)
+        assertTrue(!importedLegacy.value.rawJson.contains("\"categories\""))
+
+        // Malformed tags in backup (non-string element, NUL byte, unpaired surrogate) reject atomically.
+        val badNonString = """{"format":"yunlefun/todo-backup","records":[{"id":"t-tag-bad","kind":"task","value":{"title":"坏标签","tags":[123]}}]}"""
         assertTrue(runCatching { repo.importBackupJson(badNonString) }.exceptionOrNull() is BackupImportException)
-        assertNull(repo.getTask("t-cat-bad"))
+        assertNull(repo.getTask("t-tag-bad"))
 
-        val badNul = """{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-nul","kind":"task","value":{"title":"空字符","categories":["bad\u0000tag"]}}]}"""
+        val badNul = """{"format":"yunlefun/todo-backup","records":[{"id":"t-tag-nul","kind":"task","value":{"title":"空字符","tags":["bad\u0000tag"]}}]}"""
         assertTrue(runCatching { repo.importBackupJson(badNul) }.exceptionOrNull() is BackupImportException)
-        assertNull(repo.getTask("t-cat-nul"))
+        assertNull(repo.getTask("t-tag-nul"))
 
-        val badSurrogate = """{"format":"yunlefun/todo-backup","records":[{"id":"t-cat-sur","kind":"task","value":{"title":"孤立代理","categories":["hi\ud800"]}}]}"""
+        val badSurrogate = """{"format":"yunlefun/todo-backup","records":[{"id":"t-tag-sur","kind":"task","value":{"title":"孤立代理","tags":["hi\ud800"]}}]}"""
         assertTrue(runCatching { repo.importBackupJson(badSurrogate) }.exceptionOrNull() is BackupImportException)
-        assertNull(repo.getTask("t-cat-sur"))
+        assertNull(repo.getTask("t-tag-sur"))
     }
 
     @Test
@@ -541,5 +550,77 @@ class TodoRepositoryTest {
         val localAfterAttempted = repo.getTask(taskId)!!
         assertEquals(2, localAfterAttempted.version)
         assertEquals(listOf("att_1", "att_3"), localAfterAttempted.value.attachments.map { it.id })
+    }
+
+    @Test
+    fun listGroupCollapseAndOrderPersistAcrossReloadAndIsolatePerUid() {
+        val context = RuntimeEnvironment.getApplication()
+        val store = SqliteTodoLocalStore(context)
+        val noopApi = object : TodoApiClient {
+            override suspend fun sync(cursor: String, limit: Int, expectedUid: String?, expectedSessionId: String?) =
+                SyncPageResponse(emptyList(), cursor, false)
+
+            override suspend fun applyMutation(mutation: QueuedMutation, expectedUid: String?, expectedSessionId: String?) =
+                MutationSuccessResponse(
+                    TodoRecord(
+                        id = mutation.id,
+                        kind = mutation.kind,
+                        version = mutation.version + 1,
+                        valueJson = mutation.valueJson,
+                        updatedAt = "2026-12-14T12:00:00Z",
+                    ),
+                )
+        }
+        val repo = TodoRepository(localStore = store, syncEngine = TodoSyncEngine(store, noopApi))
+
+        val grpA = TodoListGroupRef(id = "grp-a", name = "A-归档分组")
+        val grpB = TodoListGroupRef(id = "grp-b", name = "B-工作项目")
+        val grpC = TodoListGroupRef(id = "grp-c", name = "C-日常清单")
+        repo.createList("旧归档", grpA)!!
+        repo.createList("主项目", grpB)!!
+        repo.createList("购物", grpC)!!
+
+        repo.toggleListGroupCollapsed(grpA.id)
+        repo.moveListGroup(grpC.id, -1)
+        repo.moveListGroup(grpA.id, -1) // boundary no-op
+        var buckets = ListGroupPreferences.buildBuckets(repo.snapshot.value.lists, repo.snapshot.value.groupPreferences)
+        assertEquals(listOf("grp-a", "grp-c", "grp-b"), buckets.map { it.group.id })
+        assertEquals(listOf(true, false, false), buckets.map { it.isCollapsed })
+
+        repo.reorderListGroups(listOf("grp-b", "grp-a"))
+        buckets = ListGroupPreferences.buildBuckets(repo.snapshot.value.lists, repo.snapshot.value.groupPreferences)
+        assertEquals(listOf("grp-b", "grp-a", "grp-c"), buckets.map { it.group.id })
+
+        // Re-creating repository against the same SQLite DB retains collapsed state & group order.
+        val reloaded = TodoRepository(localStore = store, syncEngine = TodoSyncEngine(store, noopApi))
+        val reloadedBuckets = ListGroupPreferences.buildBuckets(
+            reloaded.snapshot.value.lists,
+            reloaded.snapshot.value.groupPreferences,
+        )
+        assertEquals(listOf("grp-b", "grp-a", "grp-c"), reloadedBuckets.map { it.group.id })
+        assertTrue(reloadedBuckets.first { it.group.id == "grp-a" }.isCollapsed)
+
+        // UID isolation: switching UID loads independent preferences.
+        reloaded.setActiveSession("uid-other", "sess-other")
+        assertTrue(reloaded.snapshot.value.groupPreferences.collapsedGroupIds.isEmpty())
+        assertTrue(reloaded.snapshot.value.groupPreferences.groupOrder.isEmpty())
+
+        reloaded.setActiveSession("local", null)
+        assertTrue(reloaded.snapshot.value.groupPreferences.collapsedGroupIds.contains("grp-a"))
+
+        // Auto-expand when creating or moving a list into a collapsed group.
+        reloaded.createList("新归档清单", grpA)
+        assertFalse(reloaded.snapshot.value.groupPreferences.collapsedGroupIds.contains("grp-a"))
+
+        reloaded.setListGroupCollapsed("grp-a", true)
+        val orphan = reloaded.createList("临时清单")!!
+        reloaded.setListGroup(orphan.id, grpA)
+        assertFalse(reloaded.snapshot.value.groupPreferences.collapsedGroupIds.contains("grp-a"))
+
+        // Ungrouping cleans up groupId from collapsed & order preferences.
+        reloaded.setListGroupCollapsed("grp-a", true)
+        assertTrue(reloaded.ungroupLists("grp-a") > 0)
+        assertFalse(reloaded.snapshot.value.groupPreferences.collapsedGroupIds.contains("grp-a"))
+        assertFalse(reloaded.snapshot.value.groupPreferences.groupOrder.contains("grp-a"))
     }
 }

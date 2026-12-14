@@ -398,6 +398,23 @@ final class TodoAppContainer {
            last.status == nextKey.status && last.uid == nextKey.uid && last.sessionId == nextKey.sessionId
         {
             // Token refresh re-emits `.authenticated` for the same `(uid, sessionId)`; do not cancel in-flight sync.
+            if snapshot.status == .authenticated, let uid = snapshot.uid, !uid.isEmpty {
+                sharedListsStore.setSession(
+                    uid: uid,
+                    sessionId: snapshot.sessionId,
+                    displayName: snapshot.displayName,
+                    avatarUrl: snapshot.avatarUrl
+                )
+                if !isXCTest {
+                    Task { [weak self] in
+                        guard let self else { return }
+                        await self.sharedListsStore.syncProfileIfNeeded(
+                            displayName: snapshot.displayName,
+                            avatarUrl: snapshot.avatarUrl
+                        )
+                    }
+                }
+            }
             return
         }
         let previousStatus = lastAppliedAuthKey?.status
@@ -422,13 +439,21 @@ final class TodoAppContainer {
                         )
                     }
                 }
-                sharedListsStore.setSession(uid: uid, sessionId: snapshot.sessionId, displayName: snapshot.displayName)
+                sharedListsStore.setSession(
+                    uid: uid,
+                    sessionId: snapshot.sessionId,
+                    displayName: snapshot.displayName,
+                    avatarUrl: snapshot.avatarUrl
+                )
                 attachmentManager.setSession(uid: uid, sessionId: snapshot.sessionId)
                 microsoftSyncStore.setSession(uid: uid, sessionId: snapshot.sessionId)
                 if !isXCTest {
                     Task { [weak self] in
                         guard let self else { return }
-                        await self.sharedListsStore.syncDisplayNameIfNeeded(snapshot.displayName)
+                        await self.sharedListsStore.syncProfileIfNeeded(
+                            displayName: snapshot.displayName,
+                            avatarUrl: snapshot.avatarUrl
+                        )
                         _ = await self.sharedListsStore.refreshInventory()
                     }
                     scheduleSync(debounced: false)

@@ -38,7 +38,7 @@ function stripUnsafeCharacters(str) {
   return out
 }
 
-function normalizeImportedCategories(raw, maxItems = 20, maxCodePoints = 64) {
+function normalizeImportedTags(raw, maxItems = 20, maxCodePoints = 64) {
   if (!Array.isArray(raw))
     return []
   const result = []
@@ -148,7 +148,7 @@ function importMicrosoft(backup) {
       if (typeof task?.id !== 'string' || !task.id)
         throw new Error('Backup has an invalid Microsoft task')
       attachmentsInSource += task.attachments?.length ?? 0
-      const normalizedCategories = normalizeImportedCategories(task.categories)
+      const normalizedTags = normalizeImportedTags(task.categories)
       const taskValue = {
         title: task.title,
         status: task.status,
@@ -158,8 +158,8 @@ function importMicrosoft(backup) {
         completedDateTime: task.completedDateTime,
         startDateTime: task.startDateTime,
         importance: task.importance,
-        ...(normalizedCategories.length
-          ? { categories: normalizedCategories }
+        ...(normalizedTags.length
+          ? { tags: normalizedTags }
           : {}),
         recurrence: task.recurrence,
         isReminderOn: task.isReminderOn,
@@ -234,9 +234,15 @@ export function makeImport(backup) {
       throw new Error(`Backup record ${index + 1} cannot be imported. The source file is intact.`)
     }
     const id = record.id.toLowerCase()
-    const normalized = record.kind === 'task' && listId !== value.listId
+    let normalized = record.kind === 'task' && listId !== value.listId
       ? { ...value, listId }
       : value
+    if (record.kind === 'task' && 'categories' in normalized) {
+      const { categories: legacyCategories, ...rest } = normalized
+      normalized = normalized.tags === undefined && Array.isArray(legacyCategories)
+        ? { ...rest, tags: legacyCategories }
+        : rest
+    }
     seen.add(id)
     return {
       mutationId: stableId([backup.format, id, normalized]),

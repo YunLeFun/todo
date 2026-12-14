@@ -36,6 +36,7 @@ interface CopySubmissionPlan {
   listId: string
   title: string
   displayName?: string
+  avatarUrl?: string | null
   listCreated: boolean
   membershipInstanceId: string | null
   items: FrozenCopyTaskItem[]
@@ -56,7 +57,7 @@ const open = defineModel<boolean>('open', { required: true })
 
 const todoStore = useTodoStore()
 const sharedStore = useSharedListsStore()
-const { displayName } = useAuth()
+const { displayName, avatarUrl } = useAuth()
 const { showToast } = useToast()
 
 const title = shallowRef('')
@@ -325,6 +326,7 @@ async function handleSubmit() {
       listId,
       title: cleanTitle,
       displayName: displayName.value || undefined,
+      avatarUrl: avatarUrl.value ?? undefined,
       listCreated: false,
       membershipInstanceId: null,
       items: projected.map(value => ({
@@ -346,6 +348,7 @@ async function handleSubmit() {
         id: plan.listId,
         title: plan.title,
         displayName: plan.displayName,
+        avatarUrl: plan.avatarUrl,
         sessionScope: { uid: plan.uid, sessionId: plan.sessionId },
       })
       if (!created) {
@@ -508,8 +511,8 @@ async function handleSubmit() {
                   <li v-if="copyPreview.omittedSummary.invalidLinksDropped > 0">
                     {{ copyPreview.omittedSummary.invalidLinksDropped }} 条非 http/https 或超限链接不会复制
                   </li>
-                  <li v-if="copyPreview.omittedSummary.categoriesTrimmed > 0">
-                    {{ copyPreview.omittedSummary.categoriesTrimmed }} 条待办的超限标签已按共享规范裁剪或略过
+                  <li v-if="copyPreview.omittedSummary.tagsTrimmed > 0">
+                    {{ copyPreview.omittedSummary.tagsTrimmed }} 条待办的超限标签已按共享规范裁剪或略过
                   </li>
                   <li v-if="copyPreview.omittedSummary.oversizedTrimmed > 0">
                     {{ copyPreview.omittedSummary.oversizedTrimmed }} 条待办备注过长，已自动截断至 32 KiB 限制内

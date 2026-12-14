@@ -6,7 +6,9 @@ import type {
   LocalListGroup,
   SyncEngine,
   SyncNotice,
+  TagFilter,
   TaskUpdatePatch,
+  TaskViewMode,
   TodoChecklistItem,
   TodoDateTime,
   TodoExportSnapshot,
@@ -33,14 +35,15 @@ import {
   deterministicLegacyAndroidMigrationId,
   deterministicMigrationId,
   deterministicNextTaskId,
-  extractCategoryCounts,
   extractDueDateInput,
   extractPlainTextNote,
+  extractTagCounts,
   fitsMutationPayloadLimit,
   hasUnpairedSurrogate,
   isReminderActive,
-  matchesCategorySearch,
-  readTaskCategories,
+  matchesTagSearch,
+  readTaskTags,
+  readTaskValueTags,
   shiftReminderDateTime,
   tagLookupKey,
   TodoApiError,
@@ -249,7 +252,52 @@ export const useTodoStore = defineStore('todo', () => {
   const nowMs = ref(Date.now())
   const selectedTaskId = ref<string | null>(null)
   const searchQuery = ref('')
-  const selectedCategory = ref<string | null>(null)
+  const tagFilter = ref<TagFilter>({ kind: 'all' })
+  const selectedTag = computed<string | null>({
+    get: () => (tagFilter.value.kind === 'tag'
+      ? tagFilter.value.tag
+      : null),
+    set: (val) => {
+      const clean = val?.trim() ?? ''
+      tagFilter.value = clean
+        ? { kind: 'tag', tag: clean }
+        : { kind: 'all' }
+    },
+  })
+  const PERSONAL_VIEW_MODE_STORAGE_KEY = 'yunle:todo:view-mode'
+
+  function loadPersonalViewModeMap(): Record<string, TaskViewMode> {
+    if (typeof window === 'undefined')
+      return {}
+    try {
+      const raw = window.localStorage.getItem(PERSONAL_VIEW_MODE_STORAGE_KEY)
+      if (!raw)
+        return {}
+      const parsed = JSON.parse(raw) as Record<string, unknown>
+      const out: Record<string, TaskViewMode> = {}
+      for (const [k, v] of Object.entries(parsed)) {
+        if (v === 'flat' || v === 'byTag')
+          out[k] = v
+      }
+      return out
+    }
+    catch {
+      return {}
+    }
+  }
+
+  const viewModeByNavKey = ref<Record<string, TaskViewMode>>(loadPersonalViewModeMap())
+
+  function persistPersonalViewModeMap(next: Record<string, TaskViewMode>) {
+    if (typeof window === 'undefined')
+      return
+    try {
+      window.localStorage.setItem(PERSONAL_VIEW_MODE_STORAGE_KEY, JSON.stringify(next))
+    }
+    catch {
+      // Ignore quota / restricted storage errors
+    }
+  }
 
   watch(
     [
@@ -257,7 +305,7 @@ export const useTodoStore = defineStore('todo', () => {
       activeUid,
     ],
     () => {
-      selectedCategory.value = null
+      tagFilter.value = { kind: 'all' }
     },
   )
   const notices = ref<SyncNotice[]>([])
@@ -431,11 +479,11 @@ export const useTodoStore = defineStore('todo', () => {
     return lists.value.filter(list => !list.group || !knownGroupIds.has(list.group.id))
   })
 
-  const availableCategories = computed(() => {
-    return extractCategoryCounts(tasks.value.map(task => task.value)).map(entry => entry.label)
+  const availableTags = computed(() => {
+    return extractTagCounts(tasks.value.map(task => task.value)).map(entry => entry.label)
   })
 
-  const currentViewTasksBeforeCategory = computed(() => {
+  const currentViewTasksBeforeTag = computed(() => {
     const query = searchQuery.value.trim().toLowerCase()
     const nav = activeNav.value
 
@@ -450,8 +498,8 @@ export const useTodoStore = defineStore('todo', () => {
           && task.value.checklistItems.some(
             item => typeof item?.displayName === 'string' && item.displayName.toLowerCase().includes(query),
           )
-        const categoryMatch = matchesCategorySearch(task.value.categories, query)
-        if (!titleMatch && !listName.includes(query) && !bodyMatch && !checklistMatch && !categoryMatch)
+        const tagMatch = matchesTagSearch(readTaskValueTags(task.value), query)
+        if (!titleMatch && !listName.includes(query) && !bodyMatch && !checklistMatch && !tagMatch)
           return false
       }
 
@@ -479,19 +527,49 @@ export const useTodoStore = defineStore('todo', () => {
     })
   })
 
-  const currentViewCategories = computed(() => {
-    return extractCategoryCounts(currentViewTasksBeforeCategory.value.map(task => task.value))
+  const currentViewTags = computed(() => {
+    return extractTagCounts(currentViewTasksBeforeTag.value.map(task => task.value))
   })
 
+  const uncategorizedCount = computed(() => {
+    return currentViewTasksBeforeTag.value.filter(task => (
+      task.value.status !== 'completed'
+      && readTaskValueTags(task.value).length === 0
+    )).length
+  })
+
+  const currentNavViewKey = computed(() => {
+    const nav = activeNav.value
+    if (nav.type === 'list')
+      return `list:${nav.listId}`
+    if (nav.type === 'shared')
+      return `shared:${nav.listId}`
+    return `smart:${nav.key}`
+  })
+
+  const currentViewMode = computed<TaskViewMode>(() => {
+    return viewModeByNavKey.value[currentNavViewKey.value] ?? 'flat'
+  })
+
+  function setViewMode(mode: TaskViewMode, navKey = currentNavViewKey.value) {
+    const next = { ...viewModeByNavKey.value, [navKey]: mode }
+    viewModeByNavKey.value = next
+    persistPersonalViewModeMap(next)
+  }
+
   const filteredTasks = computed(() => {
-    const categoryKey = selectedCategory.value
-      ? tagLookupKey(selectedCategory.value)
-      : ''
-    if (!categoryKey)
-      return currentViewTasksBeforeCategory.value
-    return currentViewTasksBeforeCategory.value.filter((task) => {
-      const taskTags = readTaskCategories(task.value.categories)
-      return taskTags.some(tag => tagLookupKey(tag) === categoryKey)
+    const filter = tagFilter.value
+    if (filter.kind === 'all')
+      return currentViewTasksBeforeTag.value
+    if (filter.kind === 'uncategorized') {
+      return currentViewTasksBeforeTag.value.filter(task => readTaskValueTags(task.value).length === 0)
+    }
+    const tagKey = tagLookupKey(filter.tag)
+    if (!tagKey)
+      return currentViewTasksBeforeTag.value
+    return currentViewTasksBeforeTag.value.filter((task) => {
+      const taskTags = readTaskValueTags(task.value)
+      return taskTags.some(tag => tagLookupKey(tag) === tagKey)
     })
   })
 
@@ -879,7 +957,7 @@ export const useTodoStore = defineStore('todo', () => {
     guestMigratableCount.value = 0
     lastSyncedAt.value = null
     selectedTaskId.value = null
-    selectedCategory.value = null
+    tagFilter.value = { kind: 'all' }
     notices.value = []
     lastSyncNotices.value = []
     lastSyncOutcomes.value = new Map()
@@ -1226,6 +1304,14 @@ export const useTodoStore = defineStore('todo', () => {
       return null
 
     const childValue = JSON.parse(JSON.stringify(completedParentValue)) as TodoTaskValue
+    if ('categories' in childValue) {
+      if (childValue.tags === undefined) {
+        const legacyTags = readTaskValueTags(childValue)
+        if (legacyTags.length > 0)
+          childValue.tags = legacyTags
+      }
+      delete (childValue as Record<string, unknown>).categories
+    }
     childValue.status = 'notStarted'
     delete childValue.completedDateTime
     delete childValue.myDayDate
@@ -1396,14 +1482,14 @@ export const useTodoStore = defineStore('todo', () => {
     reminderDateTime?: TodoDateTime | null
     isReminderOn?: boolean
     recurrence?: TodoRecurrence | null
-    categories?: string[]
+    tags?: string[]
   }): Promise<boolean> {
     const title = input.title.trim()
     if (!title)
       return false
 
-    const normalizedCategories = input.categories
-      ? readTaskCategories(input.categories)
+    const normalizedTags = input.tags
+      ? readTaskTags(input.tags)
       : []
 
     const liveToday = getLiveTodayKey()
@@ -1451,9 +1537,9 @@ export const useTodoStore = defineStore('todo', () => {
             recurrence: JSON.parse(JSON.stringify(input.recurrence)) as TodoRecurrence,
           }
         : {}),
-      ...(normalizedCategories.length > 0
+      ...(normalizedTags.length > 0
         ? {
-            categories: normalizedCategories,
+            tags: normalizedTags,
           }
         : {}),
     }
@@ -2164,6 +2250,63 @@ export const useTodoStore = defineStore('todo', () => {
       ))
   }
 
+  function moveGroup(groupId: string, direction: 'up' | 'down'): boolean {
+    const targetUid = activeUid.value
+    let changed = false
+    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
+      const index = current.findIndex(group => group.id === groupId)
+      if (index === -1)
+        return current
+      const targetIndex = direction === 'up'
+        ? index - 1
+        : index + 1
+      if (targetIndex < 0 || targetIndex >= current.length)
+        return current
+      const next = [...current]
+      const [moved] = next.splice(index, 1)
+      next.splice(targetIndex, 0, moved)
+      changed = true
+      return next.map((group, idx) => ({
+        ...group,
+        order: idx,
+      }))
+    })
+    return changed
+  }
+
+  function reorderGroups(orderedIds: string[]): boolean {
+    const targetUid = activeUid.value
+    let changed = false
+    localGroups.value = groupStorage.updateGroups(targetUid, (current) => {
+      if (current.length <= 1)
+        return current
+      const byId = new Map(current.map(group => [group.id, group]))
+      const seen = new Set<string>()
+      const next: LocalListGroup[] = []
+      for (const id of orderedIds) {
+        if (seen.has(id))
+          continue
+        const matched = byId.get(id)
+        if (!matched)
+          continue
+        seen.add(id)
+        next.push(matched)
+      }
+      for (const group of current) {
+        if (!seen.has(group.id))
+          next.push(group)
+      }
+      changed = next.some((group, idx) => group.id !== current[idx]?.id)
+      if (!changed)
+        return current
+      return next.map((group, idx) => ({
+        ...group,
+        order: idx,
+      }))
+    })
+    return changed
+  }
+
   async function deleteList(listId: string, options?: { moveTasksToInbox?: boolean }) {
     const targetList = getListById(listId)
     if (!targetList)
@@ -2343,6 +2486,14 @@ export const useTodoStore = defineStore('todo', () => {
         if (existingRecords.has(destTaskId) || existingRecords.has(legacyTaskId))
           continue
         const cloned = JSON.parse(JSON.stringify(task.value)) as TodoTaskValue
+        if ('categories' in cloned) {
+          if (cloned.tags === undefined) {
+            const legacyTags = readTaskValueTags(cloned)
+            if (legacyTags.length > 0)
+              cloned.tags = legacyTags
+          }
+          delete (cloned as Record<string, unknown>).categories
+        }
         if (cloned.listId) {
           const mappedListId = liveListIdMap.get(cloned.listId)
           if (mappedListId)
@@ -2460,10 +2611,13 @@ export const useTodoStore = defineStore('todo', () => {
           return false
       }
     }
-    if (val.categories !== undefined && val.categories !== null) {
+    const rawTags = val.tags !== undefined
+      ? val.tags
+      : val.categories
+    if (rawTags !== undefined && rawTags !== null) {
       if (
-        !Array.isArray(val.categories)
-        || val.categories.some(item => typeof item !== 'string' || item.includes('\0') || hasUnpairedSurrogate(item))
+        !Array.isArray(rawTags)
+        || rawTags.some(item => typeof item !== 'string' || item.includes('\0') || hasUnpairedSurrogate(item))
       ) {
         return false
       }
@@ -2540,8 +2694,14 @@ export const useTodoStore = defineStore('todo', () => {
         const cloned = JSON.parse(JSON.stringify(taskVal)) as TodoTaskValue
         if (!cloned.status)
           cloned.status = 'notStarted'
-        if (cloned.categories === null)
-          delete cloned.categories
+        if ('categories' in cloned) {
+          const legacyCats = (cloned as Record<string, unknown>).categories
+          delete (cloned as Record<string, unknown>).categories
+          if (cloned.tags === undefined && Array.isArray(legacyCats))
+            cloned.tags = legacyCats as string[]
+        }
+        if (cloned.tags === null)
+          delete cloned.tags
         if (!fitsMutationPayloadLimit(cloned)) {
           invalidCount += 1
           continue
@@ -2782,9 +2942,13 @@ export const useTodoStore = defineStore('todo', () => {
     nowMs,
     selectedTaskId,
     searchQuery,
-    selectedCategory,
-    availableCategories,
-    currentViewCategories,
+    tagFilter,
+    selectedTag,
+    availableTags,
+    currentViewTags,
+    uncategorizedCount,
+    currentViewMode,
+    setViewMode,
     notices,
     lastSyncNotices,
     lastSyncOutcomes,
@@ -2832,6 +2996,8 @@ export const useTodoStore = defineStore('todo', () => {
     renameGroup,
     ungroupLists,
     toggleGroupExpanded,
+    moveGroup,
+    reorderGroups,
     deleteList,
     exportJson,
     migrateGuestDataToActiveAccount,

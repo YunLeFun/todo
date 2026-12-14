@@ -1,5 +1,6 @@
 package `fun`.yunle.todo.ui.shared
 
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -29,6 +30,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,8 +58,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -68,7 +72,7 @@ import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.TodoDateUtils
-import `fun`.yunle.todo.data.model.TodoCategoryHelper
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.shared.SharedCopyProjection
 import `fun`.yunle.todo.data.shared.SharedListMember
 import `fun`.yunle.todo.data.shared.SharedListRole
@@ -76,14 +80,21 @@ import `fun`.yunle.todo.data.shared.SharedListsRepository
 import `fun`.yunle.todo.data.shared.SharedListsUiState
 import `fun`.yunle.todo.data.shared.SharedTaskRecord
 import `fun`.yunle.todo.data.shared.SharedTaskValue
+import `fun`.yunle.todo.ui.CompletedSectionToggleHeader
+import `fun`.yunle.todo.ui.SwipeToDeleteContainer
+import `fun`.yunle.todo.ui.TaskCardShell
+import `fun`.yunle.todo.ui.TaskTagChip
 import `fun`.yunle.todo.ui.theme.ImportantAmber
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.UUID
 
 private data class PendingSharedQuickAdd(
     val listId: String,
+    val sourceKey: String,
+    val rawInput: String,
     val title: String,
-    val categories: List<String> = emptyList(),
+    val tags: List<String> = emptyList(),
     val taskId: String,
     val mutationId: String,
     val uid: String,
@@ -105,22 +116,44 @@ fun SharedListPane(
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val viewModePrefs = remember(context) {
+        context.getSharedPreferences("yunle_todo_view_modes", Context.MODE_PRIVATE)
+    }
 
     val summary = sharedState.lists.firstOrNull { it.id == listId }
     val snapshot = sharedState.snapshotsByListId[listId]
     val isLoading = listId in sharedState.loadingSnapshotIds
 
     var quickAddTitle by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf("") }
+    var quickAddFocused by remember { mutableStateOf(false) }
     var isSubmittingQuickAdd by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
     var pendingQuickAdd by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<PendingSharedQuickAdd?>(null) }
     var showCompleted by remember(listId) { mutableStateOf(true) }
-    var selectedCategory by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<String?>(null) }
+    var tagFilter by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<TodoTagHelper.TagFilter>(TodoTagHelper.TagFilter.All) }
+    var viewMode by remember(listId) {
+        mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString("shared:$listId", null)))
+    }
+    var activeGroupQuickAddId by remember(listId) { mutableStateOf<String?>(null) }
+    var groupQuickAddTitle by remember(listId) { mutableStateOf("") }
     var editingTaskId by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<String?>(null) }
+    var pendingDeleteTask by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<SharedTaskRecord?>(null) }
+    var isDeletingTask by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
     var showManageDialog by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
+    var showGroupTagsDialog by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf(false) }
+    var optimisticCompletedIds by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<Set<String>>(emptySet()) }
+    var lingeringCompletedIds by remember(listId, sharedState.activeUid, sharedState.activeSessionId) { mutableStateOf<Set<String>>(emptySet()) }
+
+    val selectedTag = tagFilter.selectedTagString
 
     LaunchedEffect(listId) {
         pendingQuickAdd = null
-        selectedCategory = null
+        tagFilter = TodoTagHelper.TagFilter.All
+        activeGroupQuickAddId = null
+        groupQuickAddTitle = ""
+        pendingDeleteTask = null
+        optimisticCompletedIds = emptySet()
+        lingeringCompletedIds = emptySet()
         repository.refreshSnapshot(listId)
     }
 
@@ -136,44 +169,89 @@ fun SharedListPane(
     val allTasks = remember(snapshot?.tasks) {
         snapshot?.tasks.orEmpty().filter { it.deletedAt == null && it.value != null }
     }
-    val currentListCategories = remember(allTasks) {
-        TodoCategoryHelper.categoryCountsFromLists(allTasks.map { it.value?.categories.orEmpty() })
+    val currentGroupTags = remember(snapshot?.list?.groupTags, summary?.groupTags) {
+        TodoTagHelper.normalizeGroupTags(snapshot?.list?.groupTags ?: summary?.groupTags.orEmpty())
     }
-    val selectedCategoryKey = selectedCategory?.let { TodoCategoryHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
-    val filteredTasks = remember(allTasks, selectedCategoryKey) {
-        if (selectedCategoryKey == null) {
-            allTasks
-        } else {
-            allTasks.filter { task ->
-                TodoCategoryHelper.readTaskCategories(task.value?.categories.orEmpty()).any {
-                    TodoCategoryHelper.tagKey(it) == selectedCategoryKey
+    val currentListTags = remember(allTasks) {
+        TodoTagHelper.tagCountsFromLists(allTasks.map { it.value?.tags.orEmpty() })
+    }
+    val uncategorizedCount = remember(allTasks, optimisticCompletedIds) {
+        allTasks.count { task ->
+            task.value?.isCompleted == false &&
+                task.id !in optimisticCompletedIds &&
+                TodoTagHelper.readTaskTags(task.value?.tags.orEmpty()).isEmpty()
+        }
+    }
+    val selectedTagKey = selectedTag?.let { TodoTagHelper.tagKey(it) }?.takeIf { it.isNotEmpty() }
+    val filteredTasks = remember(allTasks, tagFilter, selectedTagKey) {
+        when (tagFilter) {
+            TodoTagHelper.TagFilter.All -> allTasks
+            TodoTagHelper.TagFilter.Uncategorized -> allTasks.filter {
+                TodoTagHelper.readTaskTags(it.value?.tags.orEmpty()).isEmpty()
+            }
+            is TodoTagHelper.TagFilter.Tag -> {
+                if (selectedTagKey == null) {
+                    allTasks
+                } else {
+                    allTasks.filter { task ->
+                        TodoTagHelper.readTaskTags(task.value?.tags.orEmpty()).any {
+                            TodoTagHelper.tagKey(it) == selectedTagKey
+                        }
+                    }
                 }
             }
         }
     }
-    val activeTasks = remember(filteredTasks) {
-        filteredTasks.filter { it.value?.isCompleted == false }
+    val activeTasks = remember(filteredTasks, optimisticCompletedIds, lingeringCompletedIds) {
+        filteredTasks.filter { task ->
+            val completed = task.value?.isCompleted == true || task.id in optimisticCompletedIds
+            !completed || task.id in lingeringCompletedIds
+        }
     }
-    val completedTasks = remember(filteredTasks) {
-        filteredTasks.filter { it.value?.isCompleted == true }
+    val completedTasks = remember(filteredTasks, optimisticCompletedIds, lingeringCompletedIds) {
+        filteredTasks.filter { task ->
+            val completed = task.value?.isCompleted == true || task.id in optimisticCompletedIds
+            completed && task.id !in lingeringCompletedIds
+        }
+    }
+    val groupedTagBuckets = remember(viewMode, activeTasks, currentGroupTags, tagFilter) {
+        if (viewMode != TodoTagHelper.TaskViewMode.BY_TAG) {
+            emptyList()
+        } else {
+            TodoTagHelper.groupTasksByTag(
+                items = activeTasks,
+                tagsForItem = { it.value?.tags.orEmpty() },
+                groupTags = currentGroupTags,
+                tagFilter = tagFilter,
+            )
+        }
     }
 
-    fun submitQuickAdd() {
-        val trimmed = quickAddTitle.trim()
+    fun submitSharedQuickAddInput(
+        rawInput: String,
+        presetTags: List<String>,
+        sourceKey: String,
+        onSuccess: () -> Unit,
+    ) {
+        val trimmed = rawInput.trim()
         val uid = sharedState.activeUid ?: return
         if (trimmed.isEmpty() || isSubmittingQuickAdd) return
+        val parsed = TodoTagHelper.parseQuickAddTags(trimmed, presetTags)
+        if (parsed.title.isEmpty()) return
 
         val candidate = pendingQuickAdd?.takeIf {
             it.listId == listId &&
-                it.title == trimmed &&
+                it.sourceKey == sourceKey &&
+                it.rawInput == trimmed &&
+                it.title == parsed.title &&
                 it.uid == uid &&
                 it.sessionId == sharedState.activeSessionId
         } ?: PendingSharedQuickAdd(
             listId = listId,
-            title = trimmed,
-            categories = selectedCategory?.let {
-                TodoCategoryHelper.normalize(listOf(it), TodoCategoryHelper.MAX_COUNT, TodoCategoryHelper.MAX_LENGTH)
-            }.orEmpty(),
+            sourceKey = sourceKey,
+            rawInput = trimmed,
+            title = parsed.title,
+            tags = parsed.tags,
             taskId = UUID.randomUUID().toString().lowercase(),
             mutationId = UUID.randomUUID().toString().lowercase(),
             uid = uid,
@@ -181,10 +259,10 @@ fun SharedListPane(
         ).also { pendingQuickAdd = it }
 
         val value = SharedTaskValue(
-            title = trimmed.take(500),
+            title = candidate.title.take(500),
             status = "notStarted",
             importance = "normal",
-            categories = candidate.categories.takeIf { it.isNotEmpty() },
+            tags = candidate.tags.takeIf { it.isNotEmpty() },
         )
         if (SharedCopyProjection.exceedsPayloadLimit(value)) {
             scope.launch { snackbarHostState.showSnackbar("待办内容超过 32 KB 上限") }
@@ -205,7 +283,7 @@ fun SharedListPane(
                 )
                 if (pendingQuickAdd == candidate) {
                     pendingQuickAdd = null
-                    quickAddTitle = ""
+                    onSuccess()
                 }
                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
             } catch (e: Exception) {
@@ -213,6 +291,16 @@ fun SharedListPane(
             } finally {
                 isSubmittingQuickAdd = false
             }
+        }
+    }
+
+    fun submitQuickAdd() {
+        submitSharedQuickAddInput(
+            rawInput = quickAddTitle,
+            presetTags = selectedTag?.let { listOf(it) }.orEmpty(),
+            sourceKey = "main",
+        ) {
+            quickAddTitle = ""
         }
     }
 
@@ -244,6 +332,22 @@ fun SharedListPane(
                     }
                 },
                 actions = {
+                    TextButton(onClick = {
+                        val next = if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) {
+                            TodoTagHelper.TaskViewMode.FLAT
+                        } else {
+                            TodoTagHelper.TaskViewMode.BY_TAG
+                        }
+                        viewMode = next
+                        viewModePrefs.edit().putString("shared:$listId", next.wireValue).apply()
+                    }) {
+                        Text(if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG) "平铺" else "分组")
+                    }
+                    if (snapshot != null) {
+                        TextButton(onClick = { showGroupTagsDialog = true }) {
+                            Text("分组标签")
+                        }
+                    }
                     TextButton(onClick = onOpenSharedHelp) {
                         Text("指南")
                     }
@@ -269,28 +373,100 @@ fun SharedListPane(
                         .navigationBarsPadding()
                         .imePadding(),
                 ) {
+                    val parsedPreview = remember(quickAddTitle, selectedTag) {
+                        TodoTagHelper.parseQuickAddTags(quickAddTitle, selectedTag?.let { listOf(it) }.orEmpty())
+                    }
+                    val listTagLabels = remember(currentListTags) { currentListTags.map { it.first } }
+                    val trailingQuery = remember(quickAddTitle) { TodoTagHelper.detectTrailingTagQuery(quickAddTitle) }
+                    val prefixTags = remember(quickAddTitle, trailingQuery) {
+                        trailingQuery?.let {
+                            TodoTagHelper.parseQuickAddTags(quickAddTitle.substring(0, it.rangeStart)).tags
+                        }.orEmpty()
+                    }
+                    val autocompleteTags = remember(quickAddFocused, trailingQuery, currentGroupTags, listTagLabels, prefixTags) {
+                        if (!quickAddFocused || trailingQuery == null) {
+                            emptyList()
+                        } else {
+                            TodoTagHelper.autocompleteCandidates(
+                                query = trailingQuery.query,
+                                groupTags = currentGroupTags,
+                                existingTags = listTagLabels,
+                                excludeTags = prefixTags,
+                            )
+                        }
+                    }
+
                     Column(modifier = Modifier.fillMaxWidth()) {
-                        if (selectedCategory != null) {
-                            val dotColor = Color(TodoCategoryHelper.accentColorHex(selectedCategory!!))
+                        if (autocompleteTags.isNotEmpty()) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 16.dp)
+                                    .padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                autocompleteTags.forEach { candidate ->
+                                    val dotColor = Color(TodoTagHelper.accentColorHex(candidate))
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {
+                                            quickAddTitle = TodoTagHelper.applyTagAutocomplete(quickAddTitle, candidate)
+                                        },
+                                        leadingIcon = {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(dotColor),
+                                            )
+                                        },
+                                        label = { Text("#$candidate") },
+                                    )
+                                }
+                            }
+                        }
+
+                        if (parsedPreview.tags.isNotEmpty() && (quickAddFocused || quickAddTitle.isNotEmpty() || selectedTag != null)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
                                     .padding(horizontal = 16.dp)
                                     .padding(top = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor),
-                                )
-                                Text(
-                                    text = "新建待办将自动附带 #$selectedCategory",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                parsedPreview.tags.take(3).forEach { tag ->
+                                    val dotColor = Color(TodoTagHelper.accentColorHex(tag))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.12f))
+                                            .padding(horizontal = 8.dp, vertical = 3.dp),
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(dotColor),
+                                        )
+                                        Text(
+                                            text = "#$tag",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                        )
+                                    }
+                                }
+                                if (parsedPreview.tags.size > 3) {
+                                    Text(
+                                        text = "+${parsedPreview.tags.size - 3}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         }
                         Row(
@@ -303,12 +479,14 @@ fun SharedListPane(
                             OutlinedTextField(
                                 value = quickAddTitle,
                                 onValueChange = { quickAddTitle = it },
-                                placeholder = { Text("添加共享待办…") },
+                                placeholder = { Text("添加共享待办（支持 #标签）…") },
                                 singleLine = true,
                                 enabled = !isSubmittingQuickAdd,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                 keyboardActions = KeyboardActions(onDone = { submitQuickAdd() }),
-                                modifier = Modifier.weight(1f),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .onFocusChanged { quickAddFocused = it.isFocused },
                             )
                             IconButton(
                                 onClick = { submitQuickAdd() },
@@ -427,6 +605,7 @@ fun SharedListPane(
                                             displayName = memberLabel,
                                             uid = member.uid,
                                             size = 28.dp,
+                                            avatarUrl = member.avatarUrl,
                                             borderColor = ringColor,
                                             modifier = if (idx > 0) Modifier.offset(x = (-8 * idx).dp) else Modifier,
                                         )
@@ -472,17 +651,17 @@ fun SharedListPane(
                         }
                     }
 
-                    if (currentListCategories.isNotEmpty() || selectedCategoryKey != null) {
-                        item(key = "shared_category_filter") {
-                            val chipsToRender = remember(currentListCategories, selectedCategory, selectedCategoryKey) {
+                    if (currentListTags.isNotEmpty() || currentGroupTags.isNotEmpty() || tagFilter != TodoTagHelper.TagFilter.All) {
+                        item(key = "shared_tag_filter") {
+                            val chipsToRender = remember(currentListTags, selectedTag, selectedTagKey) {
                                 if (
-                                    selectedCategory != null &&
-                                    selectedCategoryKey != null &&
-                                    currentListCategories.none { TodoCategoryHelper.tagKey(it.first) == selectedCategoryKey }
+                                    selectedTag != null &&
+                                    selectedTagKey != null &&
+                                    currentListTags.none { TodoTagHelper.tagKey(it.first) == selectedTagKey }
                                 ) {
-                                    listOf(selectedCategory!! to 0) + currentListCategories
+                                    listOf(selectedTag to 0) + currentListTags
                                 } else {
-                                    currentListCategories
+                                    currentListTags
                                 }
                             }
                             Row(
@@ -493,16 +672,35 @@ fun SharedListPane(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 FilterChip(
-                                    selected = selectedCategoryKey == null,
-                                    onClick = { selectedCategory = null },
+                                    selected = tagFilter == TodoTagHelper.TagFilter.All,
+                                    onClick = { tagFilter = TodoTagHelper.TagFilter.All },
                                     label = { Text("全部") },
                                 )
+                                if (uncategorizedCount > 0 || tagFilter == TodoTagHelper.TagFilter.Uncategorized) {
+                                    FilterChip(
+                                        selected = tagFilter == TodoTagHelper.TagFilter.Uncategorized,
+                                        onClick = {
+                                            tagFilter = if (tagFilter == TodoTagHelper.TagFilter.Uncategorized) {
+                                                TodoTagHelper.TagFilter.All
+                                            } else {
+                                                TodoTagHelper.TagFilter.Uncategorized
+                                            }
+                                        },
+                                        label = { Text("未分类 $uncategorizedCount") },
+                                    )
+                                }
                                 chipsToRender.forEach { (tag, count) ->
-                                    val isSelected = selectedCategoryKey != null && TodoCategoryHelper.tagKey(tag) == selectedCategoryKey
-                                    val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
+                                    val isSelected = selectedTagKey != null && TodoTagHelper.tagKey(tag) == selectedTagKey
+                                    val dotColor = Color(TodoTagHelper.accentColorHex(tag))
                                     FilterChip(
                                         selected = isSelected,
-                                        onClick = { selectedCategory = if (isSelected) null else tag },
+                                        onClick = {
+                                            tagFilter = if (isSelected) {
+                                                TodoTagHelper.TagFilter.All
+                                            } else {
+                                                TodoTagHelper.TagFilter.Tag(tag)
+                                            }
+                                        },
                                         leadingIcon = {
                                             Box(
                                                 modifier = Modifier
@@ -518,7 +716,7 @@ fun SharedListPane(
                         }
                     }
 
-                    if (activeTasks.isEmpty() && completedTasks.isEmpty()) {
+                    if (groupedTagBuckets.isEmpty() && activeTasks.isEmpty() && completedTasks.isEmpty()) {
                         item(key = "empty_shared_tasks") {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
@@ -527,14 +725,17 @@ fun SharedListPane(
                                     .fillMaxWidth()
                                     .padding(vertical = 12.dp),
                             ) {
-                                if (selectedCategory != null) {
+                                if (tagFilter != TodoTagHelper.TagFilter.All) {
                                     Column(
                                         modifier = Modifier.padding(18.dp),
                                         horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(8.dp),
                                     ) {
                                         Text(
-                                            text = "标签「#$selectedCategory」下暂无待办",
+                                            text = when (tagFilter) {
+                                                TodoTagHelper.TagFilter.Uncategorized -> "「未分类」下暂无待办"
+                                                else -> "标签「#${selectedTag.orEmpty()}」下暂无待办"
+                                            },
                                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                         )
                                         Text(
@@ -542,7 +743,7 @@ fun SharedListPane(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
-                                        OutlinedButton(onClick = { selectedCategory = null }) {
+                                        OutlinedButton(onClick = { tagFilter = TodoTagHelper.TagFilter.All }) {
                                             Text("清除标签筛选")
                                         }
                                     }
@@ -574,123 +775,320 @@ fun SharedListPane(
                             }
                         }
                     } else {
-                        items(activeTasks, key = { it.id }) { task ->
-                            SharedTaskCard(
-                                task = task,
-                                membersByUid = membersByUid,
-                                onToggleComplete = {
-                                    val valNow = task.value ?: return@SharedTaskCard
-                                    val toggled = valNow.copy(status = if (valNow.isCompleted) "notStarted" else "completed")
-                                    scope.launch {
-                                        try {
-                                            repository.mutateTask(
-                                                listId = listId,
-                                                taskId = task.id,
-                                                expectedVersion = task.version,
-                                                value = toggled,
-                                                allowVersionConflictQuickRetry = true,
+                        if (viewMode == TodoTagHelper.TaskViewMode.BY_TAG && groupedTagBuckets.isNotEmpty()) {
+                            groupedTagBuckets.forEach { bucket ->
+                                item(key = "shared_group_${bucket.id}") {
+                                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            bucket.tag?.let { groupTag ->
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(Color(TodoTagHelper.accentColorHex(groupTag))),
+                                                )
+                                            }
+                                            Text(
+                                                text = bucket.label,
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                modifier = Modifier.weight(1f, fill = false),
                                             )
-                                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        } catch (e: Exception) {
-                                            snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                            Text(
+                                                text = "${bucket.items.size}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            if (bucket.isPinned) {
+                                                Surface(
+                                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                                    shape = CircleShape,
+                                                ) {
+                                                    Text(
+                                                        text = "置顶",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                                    )
+                                                }
+                                            }
+                                            Spacer(Modifier.weight(1f))
+                                            TextButton(onClick = {
+                                                if (activeGroupQuickAddId == bucket.id) {
+                                                    activeGroupQuickAddId = null
+                                                    groupQuickAddTitle = ""
+                                                } else {
+                                                    activeGroupQuickAddId = bucket.id
+                                                    groupQuickAddTitle = ""
+                                                }
+                                            }) {
+                                                Text("+ 在此分组新建", style = MaterialTheme.typography.labelMedium)
+                                            }
+                                        }
+
+                                        if (activeGroupQuickAddId == bucket.id) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                OutlinedTextField(
+                                                    value = groupQuickAddTitle,
+                                                    onValueChange = { groupQuickAddTitle = it },
+                                                    placeholder = { Text(bucket.tag?.let { "添加到 #$it…" } ?: "添加未分类共享待办…") },
+                                                    singleLine = true,
+                                                    enabled = !isSubmittingQuickAdd,
+                                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                                    keyboardActions = KeyboardActions(onDone = {
+                                                        submitSharedQuickAddInput(
+                                                            rawInput = groupQuickAddTitle,
+                                                            presetTags = bucket.tag?.let { listOf(it) }.orEmpty(),
+                                                            sourceKey = "group:${bucket.id}",
+                                                        ) {
+                                                            groupQuickAddTitle = ""
+                                                        }
+                                                    }),
+                                                    modifier = Modifier.weight(1f),
+                                                )
+                                                Button(
+                                                    enabled = groupQuickAddTitle.trim().isNotEmpty() && !isSubmittingQuickAdd,
+                                                    onClick = {
+                                                        submitSharedQuickAddInput(
+                                                            rawInput = groupQuickAddTitle,
+                                                            presetTags = bucket.tag?.let { listOf(it) }.orEmpty(),
+                                                            sourceKey = "group:${bucket.id}",
+                                                        ) {
+                                                            groupQuickAddTitle = ""
+                                                        }
+                                                    },
+                                                ) {
+                                                    Text("添加")
+                                                }
+                                            }
                                         }
                                     }
-                                },
-                                onToggleImportant = {
-                                    val valNow = task.value ?: return@SharedTaskCard
-                                    val toggled = valNow.copy(importance = if (valNow.isImportant) "normal" else "high")
-                                    scope.launch {
-                                        try {
-                                            repository.mutateTask(
-                                                listId = listId,
-                                                taskId = task.id,
-                                                expectedVersion = task.version,
-                                                value = toggled,
+                                }
+
+                                if (bucket.items.isEmpty()) {
+                                    item(key = "shared_group_empty_${bucket.id}") {
+                                        Text(
+                                            text = "暂无进行中待办，点击「在此分组新建」可直接归档到此分组。",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                } else {
+                                    items(bucket.items, key = { it.id }) { task ->
+                                        val canDelete = snapshot.list.canDeleteTask(task, sharedState.activeUid)
+                                        val isVisuallyCompleted = (task.value?.isCompleted == true) ||
+                                            (task.id in optimisticCompletedIds) ||
+                                            (task.id in lingeringCompletedIds)
+                                        SwipeToDeleteContainer(
+                                            enabled = canDelete && !isDeletingTask,
+                                            onRequestDelete = { pendingDeleteTask = task },
+                                            modifier = Modifier.animateItem(),
+                                        ) {
+                                            SharedTaskCard(
+                                                task = task,
+                                                membersByUid = membersByUid,
+                                                completedOverride = isVisuallyCompleted,
+                                                onToggleComplete = {
+                                                    val valNow = task.value ?: return@SharedTaskCard
+                                                    if (task.id in lingeringCompletedIds) {
+                                                        lingeringCompletedIds = lingeringCompletedIds - task.id
+                                                        optimisticCompletedIds = optimisticCompletedIds - task.id
+                                                        return@SharedTaskCard
+                                                    }
+                                                    val toggled = valNow.copy(status = "completed")
+                                                    optimisticCompletedIds = optimisticCompletedIds + task.id
+                                                    lingeringCompletedIds = lingeringCompletedIds + task.id
+                                                    scope.launch {
+                                                        launch {
+                                                            delay(340)
+                                                            lingeringCompletedIds = lingeringCompletedIds - task.id
+                                                        }
+                                                        try {
+                                                            repository.mutateTask(
+                                                                listId = listId,
+                                                                taskId = task.id,
+                                                                expectedVersion = task.version,
+                                                                value = toggled,
+                                                                allowVersionConflictQuickRetry = true,
+                                                            )
+                                                            optimisticCompletedIds = optimisticCompletedIds - task.id
+                                                        } catch (e: Exception) {
+                                                            optimisticCompletedIds = optimisticCompletedIds - task.id
+                                                            lingeringCompletedIds = lingeringCompletedIds - task.id
+                                                            snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                                        }
+                                                    }
+                                                },
+                                                onToggleImportant = {
+                                                    val valNow = task.value ?: return@SharedTaskCard
+                                                    val toggled = valNow.copy(importance = if (valNow.isImportant) "normal" else "high")
+                                                    scope.launch {
+                                                        try {
+                                                            repository.mutateTask(
+                                                                listId = listId,
+                                                                taskId = task.id,
+                                                                expectedVersion = task.version,
+                                                                value = toggled,
+                                                            )
+                                                        } catch (e: Exception) {
+                                                            snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                                        }
+                                                    }
+                                                },
+                                                onClickTag = { tag ->
+                                                    val same = selectedTag != null &&
+                                                        TodoTagHelper.tagKey(selectedTag) == TodoTagHelper.tagKey(tag)
+                                                    tagFilter = if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag)
+                                                },
+                                                onClick = { editingTaskId = task.id },
                                             )
-                                        } catch (e: Exception) {
-                                            snackbarHostState.showSnackbar(e.message ?: "更新失败")
                                         }
                                     }
-                                },
-                                onClickCategory = { tag ->
-                                    val same = selectedCategory != null &&
-                                        TodoCategoryHelper.tagKey(selectedCategory!!) == TodoCategoryHelper.tagKey(tag)
-                                    selectedCategory = if (same) null else tag
-                                },
-                                onClick = { editingTaskId = task.id },
-                            )
+                                }
+                            }
+                        } else {
+                            items(activeTasks, key = { it.id }) { task ->
+                            val canDelete = snapshot.list.canDeleteTask(task, sharedState.activeUid)
+                            val isVisuallyCompleted = (task.value?.isCompleted == true) ||
+                                (task.id in optimisticCompletedIds) ||
+                                (task.id in lingeringCompletedIds)
+                            SwipeToDeleteContainer(
+                                enabled = canDelete && !isDeletingTask,
+                                onRequestDelete = { pendingDeleteTask = task },
+                                modifier = Modifier.animateItem(),
+                            ) {
+                                SharedTaskCard(
+                                    task = task,
+                                    membersByUid = membersByUid,
+                                    completedOverride = isVisuallyCompleted,
+                                    onToggleComplete = {
+                                        val valNow = task.value ?: return@SharedTaskCard
+                                        if (task.id in lingeringCompletedIds) {
+                                            lingeringCompletedIds = lingeringCompletedIds - task.id
+                                            optimisticCompletedIds = optimisticCompletedIds - task.id
+                                            return@SharedTaskCard
+                                        }
+                                        val toggled = valNow.copy(status = "completed")
+                                        optimisticCompletedIds = optimisticCompletedIds + task.id
+                                        lingeringCompletedIds = lingeringCompletedIds + task.id
+                                        scope.launch {
+                                            launch {
+                                                delay(340)
+                                                lingeringCompletedIds = lingeringCompletedIds - task.id
+                                            }
+                                            try {
+                                                repository.mutateTask(
+                                                    listId = listId,
+                                                    taskId = task.id,
+                                                    expectedVersion = task.version,
+                                                    value = toggled,
+                                                    allowVersionConflictQuickRetry = true,
+                                                )
+                                                optimisticCompletedIds = optimisticCompletedIds - task.id
+                                            } catch (e: Exception) {
+                                                optimisticCompletedIds = optimisticCompletedIds - task.id
+                                                lingeringCompletedIds = lingeringCompletedIds - task.id
+                                                snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                            }
+                                        }
+                                    },
+                                    onToggleImportant = {
+                                        val valNow = task.value ?: return@SharedTaskCard
+                                        val toggled = valNow.copy(importance = if (valNow.isImportant) "normal" else "high")
+                                        scope.launch {
+                                            try {
+                                                repository.mutateTask(
+                                                    listId = listId,
+                                                    taskId = task.id,
+                                                    expectedVersion = task.version,
+                                                    value = toggled,
+                                                )
+                                            } catch (e: Exception) {
+                                                snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                            }
+                                        }
+                                    },
+                                    onClickTag = { tag ->
+                                        val same = selectedTag != null &&
+                                            TodoTagHelper.tagKey(selectedTag) == TodoTagHelper.tagKey(tag)
+                                        tagFilter = if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag)
+                                    },
+                                    onClick = { editingTaskId = task.id },
+                                )
+                            }
+                        }
                         }
 
                         if (completedTasks.isNotEmpty()) {
                             item(key = "completed_header") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { showCompleted = !showCompleted }
-                                        .padding(vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                ) {
-                                    Icon(
-                                        painter = painterResource(
-                                            if (showCompleted) R.drawable.ic_chevron_down else R.drawable.ic_chevron_right,
-                                        ),
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                    Text(
-                                        text = "已完成 (${completedTasks.size})",
-                                        style = MaterialTheme.typography.titleSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
+                                CompletedSectionToggleHeader(
+                                    count = completedTasks.size,
+                                    expanded = showCompleted,
+                                    onToggle = { showCompleted = !showCompleted },
+                                )
                             }
                             if (showCompleted) {
                                 items(completedTasks, key = { it.id }) { task ->
-                                    SharedTaskCard(
-                                        task = task,
-                                        membersByUid = membersByUid,
-                                        onToggleComplete = {
-                                            val valNow = task.value ?: return@SharedTaskCard
-                                            val toggled = valNow.copy(status = "notStarted")
-                                            scope.launch {
-                                                try {
-                                                    repository.mutateTask(
-                                                        listId = listId,
-                                                        taskId = task.id,
-                                                        expectedVersion = task.version,
-                                                        value = toggled,
-                                                        allowVersionConflictQuickRetry = true,
-                                                    )
-                                                } catch (e: Exception) {
-                                                    snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                    val canDelete = snapshot.list.canDeleteTask(task, sharedState.activeUid)
+                                    SwipeToDeleteContainer(
+                                        enabled = canDelete && !isDeletingTask,
+                                        onRequestDelete = { pendingDeleteTask = task },
+                                        modifier = Modifier.animateItem(),
+                                    ) {
+                                        SharedTaskCard(
+                                            task = task,
+                                            membersByUid = membersByUid,
+                                            onToggleComplete = {
+                                                val valNow = task.value ?: return@SharedTaskCard
+                                                val toggled = valNow.copy(status = "notStarted")
+                                                scope.launch {
+                                                    try {
+                                                        repository.mutateTask(
+                                                            listId = listId,
+                                                            taskId = task.id,
+                                                            expectedVersion = task.version,
+                                                            value = toggled,
+                                                            allowVersionConflictQuickRetry = true,
+                                                        )
+                                                    } catch (e: Exception) {
+                                                        snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                                    }
                                                 }
-                                            }
-                                        },
-                                        onToggleImportant = {
-                                            val valNow = task.value ?: return@SharedTaskCard
-                                            val toggled = valNow.copy(importance = if (valNow.isImportant) "normal" else "high")
-                                            scope.launch {
-                                                try {
-                                                    repository.mutateTask(
-                                                        listId = listId,
-                                                        taskId = task.id,
-                                                        expectedVersion = task.version,
-                                                        value = toggled,
-                                                    )
-                                                } catch (e: Exception) {
-                                                    snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                            },
+                                            onToggleImportant = {
+                                                val valNow = task.value ?: return@SharedTaskCard
+                                                val toggled = valNow.copy(importance = if (valNow.isImportant) "normal" else "high")
+                                                scope.launch {
+                                                    try {
+                                                        repository.mutateTask(
+                                                            listId = listId,
+                                                            taskId = task.id,
+                                                            expectedVersion = task.version,
+                                                            value = toggled,
+                                                        )
+                                                    } catch (e: Exception) {
+                                                        snackbarHostState.showSnackbar(e.message ?: "更新失败")
+                                                    }
                                                 }
-                                            }
-                                        },
-                                        onClickCategory = { tag ->
-                                            val same = selectedCategory != null &&
-                                                TodoCategoryHelper.tagKey(selectedCategory!!) == TodoCategoryHelper.tagKey(tag)
-                                            selectedCategory = if (same) null else tag
-                                        },
-                                        onClick = { editingTaskId = task.id },
-                                    )
+                                            },
+                                            onClickTag = { tag ->
+                                                val same = selectedTag != null &&
+                                                    TodoTagHelper.tagKey(selectedTag) == TodoTagHelper.tagKey(tag)
+                                                tagFilter = if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag)
+                                            },
+                                            onClick = { editingTaskId = task.id },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -710,7 +1108,7 @@ fun SharedListPane(
             snapshot = snapshot,
             sharedState = sharedState,
             repository = repository,
-            availableCategories = currentListCategories.map { it.first },
+            availableTags = currentListTags.map { it.first },
             onDismiss = { editingTaskId = null },
         )
     }
@@ -724,6 +1122,64 @@ fun SharedListPane(
             onDismiss = { showManageDialog = false },
         )
     }
+
+    if (showGroupTagsDialog && snapshot != null) {
+        SharedGroupTagsDialog(
+            listId = listId,
+            snapshot = snapshot,
+            repository = repository,
+            onDismiss = { showGroupTagsDialog = false },
+        )
+    }
+
+    pendingDeleteTask?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!isDeletingTask) pendingDeleteTask = null },
+            title = { Text("删除这条共享待办？") },
+            text = { Text("删除「${target.value?.title ?: "这条待办"}」后，所有成员都将同步移除且无法撤销。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !isDeletingTask,
+                    onClick = {
+                        scope.launch {
+                            isDeletingTask = true
+                            try {
+                                repository.mutateTask(
+                                    listId = listId,
+                                    taskId = target.id,
+                                    expectedVersion = target.version,
+                                    value = null,
+                                )
+                                if (editingTaskId == target.id) {
+                                    editingTaskId = null
+                                }
+                                pendingDeleteTask = null
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } catch (e: Exception) {
+                                pendingDeleteTask = null
+                                snackbarHostState.showSnackbar(e.message ?: "删除失败")
+                            } finally {
+                                isDeletingTask = false
+                            }
+                        }
+                    },
+                ) {
+                    Text(
+                        text = if (isDeletingTask) "删除中…" else "删除",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDeletingTask,
+                    onClick = { pendingDeleteTask = null },
+                ) {
+                    Text("取消")
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -731,194 +1187,130 @@ fun SharedListPane(
 private fun SharedTaskCard(
     task: SharedTaskRecord,
     membersByUid: Map<String, SharedListMember>,
+    completedOverride: Boolean? = null,
     onToggleComplete: () -> Unit,
     onToggleImportant: () -> Unit,
     onClick: () -> Unit,
-    onClickCategory: ((String) -> Unit)? = null,
+    onClickTag: ((String) -> Unit)? = null,
 ) {
     val value = task.value ?: return
-    val completed = value.isCompleted
+    val completed = completedOverride ?: value.isCompleted
     val important = value.isImportant
     val checklistTotal = value.checklistItems?.size ?: 0
     val checklistDone = value.checklistItems?.count { it.isChecked } ?: 0
-    val taskCategories = remember(task.id, task.version) {
-        TodoCategoryHelper.readTaskCategories(value.categories.orEmpty())
+    val taskTags = remember(task.id, task.version) {
+        TodoTagHelper.readTaskTags(value.tags.orEmpty())
     }
     val assigneeUid = value.assigneeUid
+    val assigneeMember = assigneeUid?.let { uid -> membersByUid[uid] }
     val assigneeName = assigneeUid?.let { uid ->
-        membersByUid[uid]?.displayName?.takeIf { it.isNotBlank() } ?: uid.take(8)
+        assigneeMember?.displayName?.takeIf { it.isNotBlank() } ?: uid.take(8)
     }
     val dueDisplay = TodoDateUtils.formatDueDisplay(value.dueDateKey)
     val actorUid = if (completed) (task.completedByUid ?: task.updatedByUid) else task.updatedByUid
     val actorName = membersByUid[actorUid]?.displayName?.takeIf { it.isNotBlank() } ?: actorUid.take(8)
 
-    Surface(
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onToggleComplete) {
-                Icon(
-                    painter = painterResource(
-                        if (completed) R.drawable.ic_checkbox_checked else R.drawable.ic_checkbox_unchecked,
-                    ),
-                    contentDescription = if (completed) "标记为未完成" else "标记为已完成",
-                    tint = if (completed) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                Text(
-                    text = value.title,
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontWeight = FontWeight.Medium,
-                        textDecoration = if (completed) TextDecoration.LineThrough else TextDecoration.None,
-                    ),
-                    color = if (completed) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+    TaskCardShell(
+        title = value.title,
+        completed = completed,
+        important = important,
+        checkContentDescription = if (completed) "标记为未完成" else "标记为已完成",
+        onToggleComplete = onToggleComplete,
+        onToggleImportant = onToggleImportant,
+        onClick = onClick,
+        hasMeta = true,
+        metaContent = {
+            if (assigneeUid != null && assigneeName != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
+                    shape = CircleShape,
                 ) {
-                    if (assigneeUid != null && assigneeName != null) {
-                        Surface(
-                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
-                            shape = CircleShape,
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(start = 2.dp, end = 7.dp, top = 2.dp, bottom = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                AndroidMemberAvatar(
-                                    displayName = assigneeName,
-                                    uid = assigneeUid,
-                                    size = 16.dp,
-                                )
-                                Text(
-                                    text = assigneeName,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                        }
-                    }
-                    dueDisplay?.let { due ->
-                        val dueColor = when (due.tone) {
-                            DueTone.OVERDUE -> MaterialTheme.colorScheme.error
-                            DueTone.TODAY -> MaterialTheme.colorScheme.primary
-                            DueTone.TOMORROW, DueTone.UPCOMING -> MaterialTheme.colorScheme.onSurfaceVariant
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_calendar),
-                                contentDescription = null,
-                                modifier = Modifier.size(12.dp),
-                                tint = dueColor,
-                            )
-                            Text(
-                                text = due.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = dueColor,
-                            )
-                        }
-                    }
-                    if (checklistTotal > 0) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_checklist),
-                                contentDescription = null,
-                                modifier = Modifier.size(12.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Text(
-                                text = "$checklistDone/$checklistTotal",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                    }
-                    if (!value.body?.content.isNullOrBlank()) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_notes),
-                            contentDescription = "有备注",
-                            modifier = Modifier.size(12.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Row(
+                        modifier = Modifier.padding(start = 2.dp, end = 7.dp, top = 2.dp, bottom = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        AndroidMemberAvatar(
+                            displayName = assigneeName,
+                            uid = assigneeUid,
+                            size = 16.dp,
+                            avatarUrl = assigneeMember?.avatarUrl,
                         )
-                    }
-                    taskCategories.take(3).forEach { tag ->
-                        val dotColor = Color(TodoCategoryHelper.accentColorHex(tag))
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f),
-                            modifier = if (onClickCategory != null) {
-                                Modifier
-                                    .clip(RoundedCornerShape(999.dp))
-                                    .clickable { onClickCategory(tag) }
-                            } else {
-                                Modifier
-                            },
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(6.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor),
-                                )
-                                Text(
-                                    text = "#$tag",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                    }
-                    if (taskCategories.size > 3) {
                         Text(
-                            text = "+${taskCategories.size - 3}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            text = assigneeName,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                            color = MaterialTheme.colorScheme.primary,
                         )
                     }
+                }
+            }
+            dueDisplay?.let { due ->
+                val dueColor = when {
+                    completed -> MaterialTheme.colorScheme.onSurfaceVariant
+                    due.tone == DueTone.OVERDUE -> MaterialTheme.colorScheme.error
+                    due.tone == DueTone.TODAY -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_calendar),
+                        contentDescription = null,
+                        modifier = Modifier.size(12.dp),
+                        tint = dueColor,
+                    )
                     Text(
-                        text = if (completed) "$actorName 完成" else "$actorName 更新",
+                        text = due.label,
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+                        color = dueColor,
                     )
                 }
             }
-
-            IconButton(onClick = onToggleImportant) {
+            if (checklistTotal > 0) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_checklist),
+                        contentDescription = null,
+                        modifier = Modifier.size(12.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "$checklistDone/$checklistTotal",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            if (!value.body?.content.isNullOrBlank()) {
                 Icon(
-                    painter = painterResource(if (important) R.drawable.ic_star else R.drawable.ic_star_outline),
-                    contentDescription = if (important) "取消重要" else "设为重要",
-                    tint = if (important) ImportantAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                    painter = painterResource(R.drawable.ic_notes),
+                    contentDescription = "有备注",
+                    modifier = Modifier.size(12.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-        }
-    }
+            taskTags.take(3).forEach { tag ->
+                TaskTagChip(
+                    tag = tag,
+                    dotColor = Color(TodoTagHelper.accentColorHex(tag)),
+                    onClick = if (onClickTag != null) {
+                        { onClickTag(tag) }
+                    } else {
+                        null
+                    },
+                )
+            }
+            if (taskTags.size > 3) {
+                Text(
+                    text = "+${taskTags.size - 3}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Text(
+                text = if (completed) "$actorName 完成" else "$actorName 更新",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.75f),
+            )
+        },
+    )
 }

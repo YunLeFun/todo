@@ -9,8 +9,9 @@ struct QuickAddBar: View {
 
     let activeFilter: TodoFilter
     let lists: [TodoListItem]
-    var selectedCategory: String? = nil
-    let onSubmit: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ categories: [String]) -> Bool
+    var selectedTag: String? = nil
+    var availableTags: [String] = []
+    let onSubmit: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ tags: [String]) -> Bool
 
     @State private var title: String = ""
     @State private var dueDateKey: String?
@@ -21,11 +22,54 @@ struct QuickAddBar: View {
 
     var body: some View {
         let showChips = isFocused || !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let trailingQuery = TodoTagHelper.detectTrailingTagQuery(title)
+        let prefixTags = trailingQuery.map {
+            TodoTagHelper.parseQuickAddTags(String(title[..<$0.tokenRange.lowerBound])).tags
+        } ?? []
+        let autocompleteTags: [String] = {
+            guard isFocused, let trailingQuery else { return [] }
+            return TodoTagHelper.autocompleteCandidates(
+                query: trailingQuery.query,
+                existingTags: availableTags,
+                excludeTags: prefixTags
+            )
+        }()
+        let parsedPreview = TodoTagHelper.parseQuickAddTags(
+            title,
+            presetTags: selectedTag.map { [$0] } ?? []
+        )
 
         VStack(spacing: 8) {
+            if !autocompleteTags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(autocompleteTags, id: \.self) { candidate in
+                            Button {
+                                TodoFeedbackEngine.shared.playLightTap()
+                                title = TodoTagHelper.applyTagAutocomplete(title, selectedTag: candidate)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Circle()
+                                        .fill(TodoColors.tagAccentColor(for: candidate))
+                                        .frame(width: 6, height: 6)
+                                    Text("#\(candidate)")
+                                        .font(.caption.weight(.medium))
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
+
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
-                    TextField("添加一条待办…", text: $title)
+                    TextField("添加一条待办（支持 #标签）…", text: $title)
                         .textFieldStyle(.plain)
                         .submitLabel(.done)
                         .focused($isFocused)
@@ -174,12 +218,12 @@ struct QuickAddBar: View {
                             .foregroundStyle(resolvedListId != nil ? TodoColors.accent : .secondary)
                         }
 
-                        if let selectedCategory {
+                        ForEach(Array(parsedPreview.tags.prefix(3)), id: \.self) { tag in
                             HStack(spacing: 4) {
                                 Circle()
-                                    .fill(TodoColors.categoryAccentColor(for: selectedCategory))
+                                    .fill(TodoColors.tagAccentColor(for: tag))
                                     .frame(width: 7, height: 7)
-                                Text("将附带 #\(selectedCategory)")
+                                Text("#\(tag)")
                                     .font(.caption.weight(.medium))
                                     .lineLimit(1)
                             }
@@ -187,6 +231,14 @@ struct QuickAddBar: View {
                             .padding(.horizontal, 10)
                             .frame(minHeight: 30)
                             .background(TodoColors.accent.opacity(0.14), in: Capsule())
+                        }
+                        if parsedPreview.tags.count > 3 {
+                            Text("+\(parsedPreview.tags.count - 3)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 8)
+                                .frame(minHeight: 30)
+                                .background(Color(.secondarySystemBackground), in: Capsule())
                         }
                     }
                     .padding(.horizontal, 16)
@@ -210,8 +262,8 @@ struct QuickAddBar: View {
     }
 
     private var canSubmit: Bool {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return !trimmed.isEmpty && trimmed.unicodeScalars.count <= TodoRepository.maxTitleLength
+        let parsed = TodoTagHelper.parseQuickAddTags(title, presetTags: selectedTag.map { [$0] } ?? [])
+        return !parsed.title.isEmpty && parsed.title.unicodeScalars.count <= TodoRepository.maxTitleLength
     }
 
     private var resolvedListId: String? {
@@ -259,12 +311,11 @@ struct QuickAddBar: View {
     }
 
     private func submit() {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard canSubmit else { return }
+        let parsed = TodoTagHelper.parseQuickAddTags(title, presetTags: selectedTag.map { [$0] } ?? [])
+        guard !parsed.title.isEmpty, parsed.title.unicodeScalars.count <= TodoRepository.maxTitleLength else { return }
         TodoFeedbackEngine.shared.playMediumTap()
         let myDayDate = myDay ? TodoDateUtils.todayKey() : nil
-        let initialCategories = selectedCategory.map { TodoCategoryHelper.readTaskCategories([$0]) } ?? []
-        if onSubmit(trimmed, resolvedListId, important, dueDateKey, myDayDate, initialCategories) {
+        if onSubmit(parsed.title, resolvedListId, important, dueDateKey, myDayDate, parsed.tags) {
             title = ""
         }
     }

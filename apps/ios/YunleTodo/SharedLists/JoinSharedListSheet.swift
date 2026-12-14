@@ -132,6 +132,7 @@ struct JoinSharedListSheet: View {
                                 SharedMemberAvatarCircle(
                                     displayName: preview.ownerDisplayName ?? "协作者",
                                     uid: preview.listId,
+                                    avatarUrl: preview.ownerAvatarUrl,
                                     size: 42
                                 )
 

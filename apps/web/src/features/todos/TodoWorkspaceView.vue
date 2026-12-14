@@ -42,7 +42,7 @@ const SMART_VIEW_SHORTCUTS: SmartViewKey[] = [
 const router = useRouter()
 const store = useTodoStore()
 const sharedStore = useSharedListsStore()
-const { status: authStatus, uid, sessionId, displayName, isAuthenticated, needsReauth, refreshProfile, trySilentLogin, startLogin } = useAuth()
+const { status: authStatus, uid, sessionId, displayName, avatarUrl, isAuthenticated, needsReauth, refreshProfile, trySilentLogin, startLogin } = useAuth()
 const { showToast, dismissToast } = useToast()
 
 async function refreshMicrosoftServerStatus(options?: { force?: boolean }) {
@@ -349,7 +349,7 @@ onMounted(async () => {
   if (isAuthenticated.value) {
     maybeOpenGuestMigrationPrompt()
     void refreshProfile()
-    void sharedStore.syncProfileIfNeeded(displayName.value)
+    void sharedStore.syncProfileIfNeeded(displayName.value, avatarUrl.value)
     await sharedStore.refreshInventory()
     if (sharedStore.pendingSelectListId) {
       const targetId = sharedStore.pendingSelectListId
@@ -406,7 +406,7 @@ watch(() => store.activeNav, (nav) => {
 watch(isAuthenticated, (authed) => {
   if (authed) {
     void refreshProfile()
-    void sharedStore.syncProfileIfNeeded(displayName.value)
+    void sharedStore.syncProfileIfNeeded(displayName.value, avatarUrl.value)
     void sharedStore.refreshInventory()
   }
   else {
@@ -429,15 +429,15 @@ watch(uid, async (nextUid, prevUid) => {
     syncRealtimeState()
     if (isAuthenticated.value) {
       maybeOpenGuestMigrationPrompt()
-      void sharedStore.syncProfileIfNeeded(displayName.value)
+      void sharedStore.syncProfileIfNeeded(displayName.value, avatarUrl.value)
       void sharedStore.refreshInventory()
     }
   }
 })
 
-watch(displayName, (nextName) => {
+watch([displayName, avatarUrl], ([nextName, nextAvatar]) => {
   if (isAuthenticated.value && nextName)
-    void sharedStore.syncProfileIfNeeded(nextName)
+    void sharedStore.syncProfileIfNeeded(nextName, nextAvatar)
 })
 
 const navigableTasks = computed(() => {
