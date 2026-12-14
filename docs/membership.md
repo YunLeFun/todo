@@ -65,7 +65,8 @@
 
 ### 3.5 环境变量配置
 
-- `TODO_ENFORCE_MEMBERSHIP`：是否开启会员权益限制（`self-hosted` 默认 `false`；`external` 在配置了 `EXTERNAL_ACCOUNT_STATUS_URL` 或 `TODO_ATTACHMENT_QUOTA_URL` 时默认 `true`）。
+- `TODO_ENFORCE_MEMBERSHIP`：是否开启会员权益限制（`self-hosted` 默认 `false`；`external` 在配置了 `TODO_MEMBERSHIP_AUTHORITY_URL`、`EXTERNAL_ACCOUNT_STATUS_URL` 或 `TODO_ATTACHMENT_QUOTA_URL` 时默认 `true`）。
+- `TODO_MEMBERSHIP_AUTHORITY_URL` / `TODO_MEMBERSHIP_AUTHORITY_SECRET`：接入云乐坊 `main-api` 的会员权威端点（推荐使用规范端点 `http://yunlefun-main-api:3816/internal/v1/finance/membership-authority` 与 `membership-authority/v1` 协议，同时向后兼容 `/internal/v1/finance/storage-membership` 的 `file-quota-membership/v1` 协议；分别兼容别名 `STORAGE_MEMBERSHIP_NATIVE_URL` 与 `TODO_MEMBERSHIP_NATIVE_TOKEN` / `STORAGE_MEMBERSHIP_NATIVE_TOKEN`，令牌需至少 32 字符）。
 - `TODO_FREE_MAX_TASKS`：普通用户待办总条数上限（含已完成，不含已删除），默认 `1000`（设为 `0` 可关闭数量限制；兼容旧变量 `TODO_FREE_MAX_ACTIVE_TASKS`）。
 - `TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS`：普通用户 Dot. 墨水屏手动推送冷却秒数，默认 `60`。
 - `TODO_MEMBERSHIP_URL`：会员升级说明页地址（官方 `external` 默认 `https://www.yunle.fun/pricing`，自建实例默认留空不下发）。

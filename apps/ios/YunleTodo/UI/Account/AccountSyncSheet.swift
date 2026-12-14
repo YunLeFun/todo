@@ -518,32 +518,23 @@ struct AccountSyncSheet: View {
     private func entitlementsSummaryView(_ entitlements: TodoEntitlementsSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(tierBadgeLabel(entitlements))
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(tierBadgeForeground(entitlements))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(tierBadgeBackground(entitlements), in: Capsule())
+                YunleMembershipBadgeView(
+                    tier: membershipTierDisplay(entitlements),
+                    accentColor: tierBadgeAccent(entitlements)
+                )
 
                 Spacer()
 
-                Button {
+                YunleCompactRefreshButton(
+                    isLoading: isLoadingEntitlements,
+                    accessibilityLabel: "刷新账号资料与会员状态"
+                ) {
                     Task {
                         async let profileRefresh: Void = onRefreshProfileIfNeeded(true)
                         await onRefreshEntitlements(true)
                         await profileRefresh
                     }
-                } label: {
-                    if isLoadingEntitlements {
-                        ProgressView()
-                            .controlSize(.mini)
-                    } else {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                            .font(.caption)
-                    }
                 }
-                .buttonStyle(.borderless)
-                .disabled(isLoadingEntitlements)
             }
 
             if entitlements.attachments.enabled {
@@ -595,32 +586,21 @@ struct AccountSyncSheet: View {
         .padding(.vertical, 4)
     }
 
-    private func tierBadgeLabel(_ entitlements: TodoEntitlementsSnapshot) -> String {
+    private func membershipTierDisplay(_ entitlements: TodoEntitlementsSnapshot) -> YunleMembershipTierDisplay {
         switch entitlements.tier {
-        case "member": return "云乐坊会员"
-        case "self_hosted": return "自托管部署"
+        case "member": return .member
+        case "self_hosted": return .selfHosted
         default:
-            return entitlements.membershipStatus == "unavailable" ? "普通版（权益校验不可用）" : "免费基础版"
+            return entitlements.membershipStatus == "unavailable" ? .unavailable : .free
         }
     }
 
-    private func tierBadgeForeground(_ entitlements: TodoEntitlementsSnapshot) -> Color {
+    private func tierBadgeAccent(_ entitlements: TodoEntitlementsSnapshot) -> Color? {
         switch entitlements.tier {
         case "member": return TodoColors.importantAmber
-        case "self_hosted": return .secondary
+        case "self_hosted": return nil
         default:
             return entitlements.membershipStatus == "unavailable" ? TodoColors.importantAmber : TodoColors.accent
-        }
-    }
-
-    private func tierBadgeBackground(_ entitlements: TodoEntitlementsSnapshot) -> Color {
-        switch entitlements.tier {
-        case "member": return TodoColors.importantAmber.opacity(0.14)
-        case "self_hosted": return Color(.secondarySystemFill)
-        default:
-            return entitlements.membershipStatus == "unavailable"
-                ? TodoColors.importantAmber.opacity(0.14)
-                : TodoColors.accent.opacity(0.14)
         }
     }
 

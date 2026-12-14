@@ -65,7 +65,7 @@ const tierBadge = computed(() => {
     }
   }
   return {
-    label: '普通用户',
+    label: '免费基础版',
     cls: 'bg-fg/8 text-fg-muted',
   }
 })

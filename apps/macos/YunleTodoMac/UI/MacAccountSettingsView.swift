@@ -121,6 +121,41 @@ struct MacAccountSettingsView: View {
                     LabeledContent("同步状态", value: auth.status == .reauthRequired ? "需要重新授权" : (syncState.isSyncing ? "正在同步…" : "正常"))
                     LabeledContent("待同步变更", value: "\(snapshot.pendingMutationCount) 项")
 
+                    LabeledContent("账号版本") {
+                        HStack(spacing: 8) {
+                            if let entitlements = container.entitlements {
+                                YunleMembershipBadgeView(
+                                    tier: macMembershipTierDisplay(entitlements),
+                                    accentColor: macTierBadgeAccent(entitlements)
+                                )
+                            } else if container.isLoadingEntitlements {
+                                Text("同步中…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("未同步")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            YunleCompactRefreshButton(
+                                isLoading: container.isLoadingEntitlements,
+                                accessibilityLabel: "刷新账号资料与会员状态"
+                            ) {
+                                Task {
+                                    async let profileRefresh: Void = container.refreshProfileIfNeeded(force: true)
+                                    await container.refreshEntitlements(force: true)
+                                    await profileRefresh
+                                }
+                            }
+                            .help("刷新账号资料与会员状态")
+                        }
+                    }
+                    .task(id: "\(auth.status.rawValue)|\(auth.uid ?? "")|\(auth.sessionId ?? "")") {
+                        guard auth.status == .authenticated, container.entitlements == nil else { return }
+                        await container.refreshEntitlements(force: false)
+                    }
+
                     if let entitlements = container.entitlements {
                         if let maxTasks = entitlements.limits.maxTasks {
                             LabeledContent("云端任务容量", value: "\(entitlements.usage.totalLiveTasks) / \(maxTasks)")
@@ -323,6 +358,24 @@ struct MacAccountSettingsView: View {
                 backupIsError = true
                 backupFeedback = "选择文件失败：\(error.localizedDescription)"
             }
+        }
+    }
+
+    private func macMembershipTierDisplay(_ entitlements: TodoEntitlementsSnapshot) -> YunleMembershipTierDisplay {
+        switch entitlements.tier {
+        case "member": return .member
+        case "self_hosted": return .selfHosted
+        default:
+            return entitlements.membershipStatus == "unavailable" ? .unavailable : .free
+        }
+    }
+
+    private func macTierBadgeAccent(_ entitlements: TodoEntitlementsSnapshot) -> Color? {
+        switch entitlements.tier {
+        case "member": return TodoColors.importantAmber
+        case "self_hosted": return nil
+        default:
+            return entitlements.membershipStatus == "unavailable" ? TodoColors.importantAmber : TodoColors.accent
         }
     }
 

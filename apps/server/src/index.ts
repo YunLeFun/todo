@@ -48,6 +48,17 @@ export { createSelfHostedAuthVerifier, type SelfHostedAuthVerifierOptions } from
 export { type AuthPrincipal, AuthVerificationError, type AuthVerifier } from './auth/types.js'
 export { type AuthMode, DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS, type OAuthClientRegistration, resolveServerConfig, type ServerConfig } from './config.js'
 export {
+  createMembershipAuthorityChecker,
+  createStorageMembershipAuthorityChecker,
+  MEMBERSHIP_AUTHORITY_CONTRACT,
+  MEMBERSHIP_AUTHORITY_HEADER,
+  type MembershipAuthorityOptions,
+  type MembershipAuthorityProtocol,
+  STORAGE_MEMBERSHIP_CONTRACT,
+  STORAGE_MEMBERSHIP_HEADER,
+  type StorageMembershipAuthorityOptions,
+} from './entitlements/membership-authority.js'
+export {
   createEntitlementResolver,
   type CreateEntitlementResolverOptions,
 } from './entitlements/resolver.js'

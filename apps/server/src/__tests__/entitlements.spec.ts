@@ -787,6 +787,282 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
       appCtx.cleanup()
     }
   })
+
+  it('resolves membership from file-quota-membership/v1 authority without cache wipe and avoids silent downgrade when account status omits membershipActive', async () => {
+    const nowMs = 1_765_300_000_000
+    const authoritySecret = 'm'.repeat(32)
+
+    expect(() => resolveServerConfig({
+      AUTH_MODE: 'external',
+      TODO_MEMBERSHIP_AUTHORITY_URL: 'http://yunlefun-main-api:3816/internal/v1/finance/storage-membership',
+    })).toThrow(/TODO_MEMBERSHIP_AUTHORITY_URL/)
+
+    expect(() => resolveServerConfig({
+      AUTH_MODE: 'external',
+      TODO_MEMBERSHIP_AUTHORITY_URL: 'http://yunlefun-main-api:3816/internal/v1/finance/storage-membership',
+      TODO_MEMBERSHIP_AUTHORITY_SECRET: 'short-secret',
+    })).toThrow(/at least 32/)
+
+    // 1. Canonical authority + account status omitting membershipActive
+    let authorityCalls = 0
+    let authorityMode: 'active' | 'expired' | 'null' | 'bad-nonce' | '503' = 'active'
+    const appCtx = makeTestApp(driver, {
+      now: () => nowMs,
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/account-status',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        EXTERNAL_REQUIRE_STATUS_CHECK: 'false',
+        STORAGE_MEMBERSHIP_NATIVE_URL: 'http://yunlefun-main-api:3816/internal/v1/finance/storage-membership',
+        TODO_MEMBERSHIP_NATIVE_TOKEN: authoritySecret,
+        TODO_COS_BUCKET: 'bucket-test',
+        TODO_COS_SECRET_ID: 'cos-id',
+        TODO_COS_SECRET_KEY: 'cos-key',
+      },
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url === 'https://status.internal/account-status') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { uid: string, clientId: string }
+          return Response.json({
+            uid: body.uid,
+            clientId: body.clientId,
+            active: true,
+          })
+        }
+        if (url === 'http://yunlefun-main-api:3816/internal/v1/finance/storage-membership') {
+          authorityCalls += 1
+          const headers = new Headers(init?.headers)
+          expect(headers.get('authorization')).toBe(`Bearer ${authoritySecret}`)
+          expect(headers.get('x-yunle-storage-membership')).toBe('file-quota-membership/v1')
+          const body = JSON.parse(String(init?.body ?? '{}')) as { contract: string, uid: string, nonce: string }
+          expect(body.contract).toBe('file-quota-membership/v1')
+          expect(body.nonce).toMatch(/^[0-9a-f]{64}$/)
+
+          if (authorityMode === '503')
+            return new Response('unavailable', { status: 503 })
+
+          const responseNonce = authorityMode === 'bad-nonce'
+            ? '0'.repeat(64)
+            : body.nonce
+          const basePayload = {
+            contract: 'file-quota-membership/v1',
+            uid: body.uid,
+            nonce: responseNonce,
+            tenant: 'yunlefun-8g7ybcxc7345c490',
+            authority: 'native',
+          }
+          if (authorityMode === 'null')
+            return Response.json({ ...basePayload, membership: null })
+
+          const expireAt = authorityMode === 'active'
+            ? nowMs + 60_000
+            : nowMs - 1_000
+          return Response.json({
+            ...basePayload,
+            membership: {
+              expireAt,
+              level: 'pro',
+            },
+          })
+        }
+        return new Response('not found', { status: 404 })
+      },
+    })
+
+    try {
+      const memberToken = 'Bearer uid-mem.todo-ios'
+
+      // Active member -> tier='member', unlimited tasks, 1 GiB quota
+      const firstEnt = await appCtx.app.request('/v1/todos/entitlements', {
+        headers: { Authorization: memberToken },
+      })
+      expect(firstEnt.status).toBe(200)
+      expect(await firstEnt.json()).toMatchObject({
+        tier: 'member',
+        membershipActive: true,
+        membershipStatus: 'active',
+        limits: { maxTasks: null },
+        attachments: {
+          enabled: true,
+          quota: { quotaBytes: 1024 * 1024 * 1024 },
+        },
+      })
+      expect(authorityCalls).toBe(1)
+
+      // Subsequent /v1/todos/sync + /v1/todos/entitlements within cache TTL must NOT wipe cache
+      const syncRes = await appCtx.app.request('/v1/todos/sync?cursor=0&limit=10', {
+        headers: { Authorization: memberToken },
+      })
+      expect(syncRes.status).toBe(200)
+      const cachedEnt = await appCtx.app.request('/v1/todos/entitlements', {
+        headers: { Authorization: memberToken },
+      })
+      expect(cachedEnt.status).toBe(200)
+      expect(await cachedEnt.json()).toMatchObject({
+        tier: 'member',
+        membershipActive: true,
+        membershipStatus: 'active',
+      })
+      expect(authorityCalls).toBe(1)
+
+      // Expired membership -> tier='free', membershipStatus='inactive', 100 MiB quota
+      authorityMode = 'expired'
+      const expiredEnt = await appCtx.app.request('/v1/todos/entitlements?refresh=1', {
+        headers: { Authorization: memberToken },
+      })
+      expect(expiredEnt.status).toBe(200)
+      expect(await expiredEnt.json()).toMatchObject({
+        tier: 'free',
+        membershipActive: false,
+        membershipStatus: 'inactive',
+        limits: { maxTasks: 1000 },
+        attachments: {
+          enabled: true,
+          quota: { quotaBytes: 100 * 1024 * 1024 },
+        },
+      })
+
+      // Null membership -> tier='free', membershipStatus='inactive'
+      authorityMode = 'null'
+      const nullEnt = await appCtx.app.request('/v1/todos/entitlements?refresh=1', {
+        headers: { Authorization: memberToken },
+      })
+      expect(nullEnt.status).toBe(200)
+      expect(await nullEnt.json()).toMatchObject({
+        tier: 'free',
+        membershipActive: false,
+        membershipStatus: 'inactive',
+      })
+
+      // Bad nonce -> fail-closed 'unavailable', quotaUnavailable=true, maxTasks=null
+      authorityMode = 'bad-nonce'
+      const badNonceEnt = await appCtx.app.request('/v1/todos/entitlements?refresh=1', {
+        headers: { Authorization: memberToken },
+      })
+      expect(badNonceEnt.status).toBe(200)
+      expect(await badNonceEnt.json()).toMatchObject({
+        tier: 'free',
+        membershipActive: false,
+        membershipStatus: 'unavailable',
+        limits: { maxTasks: null },
+        attachments: {
+          enabled: true,
+          quotaUnavailable: true,
+          quota: null,
+        },
+      })
+
+      // 503 -> 'unavailable'
+      authorityMode = '503'
+      const errEnt = await appCtx.app.request('/v1/todos/entitlements?refresh=1', {
+        headers: { Authorization: memberToken },
+      })
+      expect(errEnt.status).toBe(200)
+      expect(await errEnt.json()).toMatchObject({
+        tier: 'free',
+        membershipActive: false,
+        membershipStatus: 'unavailable',
+        limits: { maxTasks: null },
+      })
+    }
+    finally {
+      appCtx.cleanup()
+    }
+
+    // 2. Canonical membership-authority/v1 protocol (/internal/v1/finance/membership-authority)
+    let canonicalMode: 'active' | 'inconsistent' = 'active'
+    const canonicalCtx = makeTestApp(driver, {
+      now: () => nowMs,
+      env: {
+        TODO_MEMBERSHIP_AUTHORITY_URL: 'http://yunlefun-main-api:3816/internal/v1/finance/membership-authority',
+        TODO_MEMBERSHIP_AUTHORITY_SECRET: authoritySecret,
+        TODO_COS_BUCKET: 'bucket-test',
+        TODO_COS_SECRET_ID: 'cos-id',
+        TODO_COS_SECRET_KEY: 'cos-key',
+      },
+      fetchImpl: async (input, init) => {
+        expect(String(input)).toBe('http://yunlefun-main-api:3816/internal/v1/finance/membership-authority')
+        const headers = new Headers(init?.headers)
+        expect(headers.get('authorization')).toBe(`Bearer ${authoritySecret}`)
+        expect(headers.get('x-yunle-membership-authority')).toBe('membership-authority/v1')
+        const body = JSON.parse(String(init?.body ?? '{}')) as { contract: string, uid: string, nonce: string }
+        expect(body.contract).toBe('membership-authority/v1')
+        const canonicalExpiry = canonicalMode === 'active'
+          ? nowMs + 60_000
+          : nowMs - 1_000
+        return Response.json({
+          contract: 'membership-authority/v1',
+          uid: body.uid,
+          nonce: body.nonce,
+          tenant: 'yunlefun-8g7ybcxc7345c490',
+          authority: 'native',
+          membershipActive: true,
+          membership: {
+            expireAt: canonicalExpiry,
+            level: 'pro',
+          },
+        })
+      },
+    })
+    try {
+      const canonicalOk = await canonicalCtx.app.request('/v1/todos/entitlements', {
+        headers: { Authorization: 'Bearer uid-canonical.todo-ios' },
+      })
+      expect(canonicalOk.status).toBe(200)
+      expect(await canonicalOk.json()).toMatchObject({
+        tier: 'member',
+        membershipActive: true,
+        membershipStatus: 'active',
+        limits: { maxTasks: null },
+        attachments: {
+          enabled: true,
+          quota: { quotaBytes: 1024 * 1024 * 1024 },
+        },
+      })
+
+      canonicalMode = 'inconsistent'
+      const canonicalInconsistent = await canonicalCtx.app.request('/v1/todos/entitlements?refresh=1', {
+        headers: { Authorization: 'Bearer uid-canonical.todo-ios' },
+      })
+      expect(canonicalInconsistent.status).toBe(200)
+      expect(await canonicalInconsistent.json()).toMatchObject({
+        tier: 'free',
+        membershipActive: false,
+        membershipStatus: 'unavailable',
+        limits: { maxTasks: null },
+      })
+    }
+    finally {
+      canonicalCtx.cleanup()
+    }
+
+    // 3. Without membership authority/quota URL, account-status omitting membershipActive returns 'unavailable' (never silently downgrades to 'inactive')
+    const statusOnlyCtx = makeTestApp(driver, {
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/account-status',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+      },
+      fetchImpl: async () => Response.json({
+        uid: 'uid-no-membership-field',
+        clientId: 'todo-ios',
+        active: true,
+      }),
+    })
+    try {
+      const entRes = await statusOnlyCtx.app.request('/v1/todos/entitlements', {
+        headers: { Authorization: 'Bearer uid-no-membership-field.todo-ios' },
+      })
+      expect(entRes.status).toBe(200)
+      expect(await entRes.json()).toMatchObject({
+        tier: 'free',
+        membershipActive: false,
+        membershipStatus: 'unavailable',
+        limits: { maxTasks: null },
+      })
+    }
+    finally {
+      statusOnlyCtx.cleanup()
+    }
+  })
 })
 
 describe('postgresStore entitlements limit config', () => {

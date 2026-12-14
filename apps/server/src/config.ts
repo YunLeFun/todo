@@ -90,6 +90,8 @@ export interface ServerConfig {
   freeMaxTasks: number
   dotFreeManualPushCooldownSeconds: number
   membershipUrl: string
+  membershipAuthorityUrl: string
+  membershipAuthoritySecret: string
 
   // Shared project lists operational limits (deployment-wide anti-abuse caps)
   sharedListsMaxOwned: number
@@ -323,7 +325,32 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
 
   const externalAccountStatusUrl = (env.EXTERNAL_ACCOUNT_STATUS_URL || env.AUTH_STATUS_URL || env.TODO_AUTH_STATUS_URL || '').trim()
   const externalAccountStatusSecret = (env.EXTERNAL_ACCOUNT_STATUS_SECRET || env.AUTH_STATUS_SECRET || env.TODO_AUTH_STATUS_SECRET || '').trim()
+  const membershipAuthorityUrl = (env.TODO_MEMBERSHIP_AUTHORITY_URL || env.STORAGE_MEMBERSHIP_NATIVE_URL || '').trim()
+  const membershipAuthoritySecret = (env.TODO_MEMBERSHIP_AUTHORITY_SECRET || env.TODO_MEMBERSHIP_NATIVE_TOKEN || env.STORAGE_MEMBERSHIP_NATIVE_TOKEN || '').trim()
+  if (Boolean(membershipAuthorityUrl) !== Boolean(membershipAuthoritySecret))
+    throw new Error('TODO_MEMBERSHIP_AUTHORITY_URL and TODO_MEMBERSHIP_AUTHORITY_SECRET must be configured together')
+  if (membershipAuthorityUrl && membershipAuthoritySecret) {
+    let parsedAuthorityUrl: URL
+    try {
+      parsedAuthorityUrl = new URL(membershipAuthorityUrl)
+    }
+    catch {
+      throw new Error('TODO_MEMBERSHIP_AUTHORITY_URL must be a valid HTTP(S) URL')
+    }
+    if (
+      (parsedAuthorityUrl.protocol !== 'http:' && parsedAuthorityUrl.protocol !== 'https:')
+      || parsedAuthorityUrl.username
+      || parsedAuthorityUrl.password
+      || parsedAuthorityUrl.search
+      || parsedAuthorityUrl.hash
+    ) {
+      throw new Error('TODO_MEMBERSHIP_AUTHORITY_URL must be an HTTP(S) URL without credentials, query, or hash')
+    }
+    if (membershipAuthoritySecret.length < 32)
+      throw new Error('TODO_MEMBERSHIP_AUTHORITY_SECRET must be at least 32 characters')
+  }
   const hasMembershipSource = Boolean(externalAccountStatusUrl && externalAccountStatusSecret)
+    || Boolean(membershipAuthorityUrl && membershipAuthoritySecret)
     || Boolean(attachmentQuotaUrl && attachmentQuotaSecret)
   const enforceMembership = parseBool(
     env.TODO_ENFORCE_MEMBERSHIP,
@@ -471,6 +498,8 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     freeMaxTasks,
     dotFreeManualPushCooldownSeconds,
     membershipUrl,
+    membershipAuthorityUrl,
+    membershipAuthoritySecret,
     sharedListsMaxOwned,
     sharedListsMaxJoined,
     sharedListsMaxMembersPerList,

@@ -17,6 +17,7 @@ import { createAttachmentRoutes, createInternalStorageRoutes } from './attachmen
 import { createExternalAuthVerifier, createHttpAccountStatusChecker } from './auth/external-verifier.js'
 import { createSelfHostedAuthRoutes } from './auth/self-hosted-routes.js'
 import { createSelfHostedAuthVerifier } from './auth/self-hosted-verifier.js'
+import { createMembershipAuthorityChecker } from './entitlements/membership-authority.js'
 import { createEntitlementResolver } from './entitlements/resolver.js'
 import { createEntitlementRoutes } from './entitlements/routes.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
@@ -223,6 +224,18 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   const rawStatusMembership = new Map<string, boolean | undefined>()
   let entitlementResolverRef: EntitlementResolver | undefined
   let httpStatusChecker: ((uid: string, clientId: string) => Promise<AccountStatusDecision>) | undefined
+  const membershipAuthorityChecker = (
+    config.authMode === 'external'
+    && config.membershipAuthorityUrl
+    && config.membershipAuthoritySecret
+  )
+    ? createMembershipAuthorityChecker({
+        url: config.membershipAuthorityUrl,
+        secret: config.membershipAuthoritySecret,
+        fetchImpl: options.fetchImpl,
+        now: options.now,
+      })
+    : undefined
 
   if (config.authMode === 'external' && config.externalAccountStatusUrl && config.externalAccountStatusSecret) {
     httpStatusChecker = createHttpAccountStatusChecker({
@@ -236,7 +249,8 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
             rawStatusMembership.delete(oldestKey)
         }
         rawStatusMembership.set(uid, membershipActive)
-        entitlementResolverRef?.recordMembershipHint(uid, membershipActive)
+        if (!membershipAuthorityChecker && typeof membershipActive === 'boolean')
+          entitlementResolverRef?.recordMembershipHint(uid, membershipActive)
       },
     })
   }
@@ -313,6 +327,9 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     dotFreeManualPushCooldownSeconds: config.dotFreeManualPushCooldownSeconds,
     now: options.now,
     resolveMembershipStatus: async (uid, clientId): Promise<MembershipCheckStatus> => {
+      if (membershipAuthorityChecker)
+        return await membershipAuthorityChecker(uid)
+
       if (httpStatusChecker) {
         const decision = await httpStatusChecker(uid, clientId)
         if (decision === 'unavailable')
@@ -334,7 +351,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
             return 'unavailable'
           }
         }
-        return 'inactive'
+        return 'unavailable'
       }
 
       if (config.attachmentQuotaUrl && config.attachmentQuotaSecret) {
@@ -359,7 +376,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
     memberQuotaBytes: config.attachmentMemberQuotaBytes,
     quotaUrl: config.attachmentQuotaUrl || undefined,
     quotaSecret: config.attachmentQuotaSecret || undefined,
-    resolveMembershipActive: httpStatusChecker
+    resolveMembershipActive: (membershipAuthorityChecker || httpStatusChecker)
       ? async (uid, clientId) => {
         const entitlements = await resolvedEntitlementResolver.resolve(uid, clientId)
         if (entitlements.membershipStatus === 'unavailable')

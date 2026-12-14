@@ -2841,9 +2841,9 @@ private fun SyncInfoSheet(
                                 ) {
                                     val badgeLabel = when (entitlements.tier) {
                                         "member" -> "云乐坊会员"
-                                        "self_hosted" -> "自托管部署"
+                                        "self_hosted" -> "自建模式"
                                         else -> if (entitlements.membershipStatus == "unavailable") {
-                                            "普通版（权益校验不可用）"
+                                            "会员状态待确认"
                                         } else {
                                             "免费基础版"
                                         }
@@ -2868,15 +2868,24 @@ private fun SyncInfoSheet(
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                                         )
                                     }
-                                    TextButton(
+                                    IconButton(
                                         onClick = { onRefreshEntitlements(true) },
                                         enabled = !isLoadingEntitlements,
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                        modifier = Modifier.size(32.dp),
                                     ) {
-                                        Text(
-                                            text = if (isLoadingEntitlements) "刷新中…" else "刷新状态",
-                                            style = MaterialTheme.typography.labelSmall,
-                                        )
+                                        if (isLoadingEntitlements) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(14.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                        } else {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_sync),
+                                                contentDescription = "刷新账号资料与会员状态",
+                                                modifier = Modifier.size(16.dp),
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        }
                                     }
                                 }
 
