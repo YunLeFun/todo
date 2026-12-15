@@ -80,6 +80,17 @@ struct TaskCompletionCheckbox: View {
         _checkTrim = State(initialValue: isCompleted ? 1.0 : 0.0)
     }
 
+    #if os(macOS)
+    @Environment(\.backgroundProminence) private var backgroundProminence
+    #endif
+
+    private var ringColor: Color {
+        #if os(macOS)
+        if backgroundProminence == .increased { return .primary.opacity(0.85) }
+        #endif
+        return isCompleted ? accentColor : Color.secondary.opacity(0.65)
+    }
+
     private var effectiveSize: CGFloat {
         min(scaledBaseSize, size * 1.45)
     }
@@ -121,10 +132,7 @@ struct TaskCompletionCheckbox: View {
                 }
 
                 Circle()
-                    .strokeBorder(
-                        isCompleted ? accentColor : Color.secondary.opacity(0.65),
-                        lineWidth: 1.75
-                    )
+                    .strokeBorder(ringColor, lineWidth: 1.75)
                     .frame(width: visualSize, height: visualSize)
 
                 ZStack {

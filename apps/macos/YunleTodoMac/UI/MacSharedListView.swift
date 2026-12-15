@@ -22,6 +22,7 @@ struct MacSharedListView: View {
     @State private var completionCoordinator = TaskCompletionCoordinator()
     @State private var optimisticCompletedIds: Set<String> = []
     @State private var externalCelebrationTriggers: [String: Int] = [:]
+    @FocusState private var isTaskListFocused: Bool
     @FocusState private var isQuickAddFocused: Bool
     @FocusState private var focusedGroupQuickAdd: Bool
 
@@ -117,7 +118,8 @@ struct MacSharedListView: View {
                 }
             } else {
                 VStack(spacing: 0) {
-                    if !currentListTags.isEmpty || !currentGroupTags.isEmpty || tagFilter != .all {
+                    let showsTagBar = !currentListTags.isEmpty || !currentGroupTags.isEmpty || tagFilter != .all
+                    if showsTagBar {
                         let selectedTagKey = selectedTag.map { TodoTagHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
                         let chipsToRender: [TodoTagCount] = {
                             if let selectedTag,
@@ -334,7 +336,8 @@ struct MacSharedListView: View {
                             }
                         }
                     }
-                    .listStyle(.inset)
+                    .macTaskListStyle(showsTagBar: showsTagBar)
+                    .focused($isTaskListFocused)
                 }
                 .macBottomSafeAreaBar {
                     let parsedPreview = TodoTagHelper.parseQuickAddTags(
@@ -608,7 +611,7 @@ struct MacSharedListView: View {
                    let due = TodoDateUtils.formatDueDisplay(dueKey)
                 {
                     Label(due.label, systemImage: "calendar")
-                        .foregroundStyle(isVisuallyCompleted ? .secondary : (due.tone == .overdue ? TodoColors.overdueRed : .secondary))
+                        .foregroundStyle(MacRowTint(color: isVisuallyCompleted ? .secondary : (due.tone == .overdue ? TodoColors.overdueRed : .secondary)))
                 }
                 if let assigneeMember {
                     HStack(spacing: 4) {
@@ -633,7 +636,7 @@ struct MacSharedListView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Circle()
-                                .fill(TodoColors.tagAccentColor(for: tag))
+                                .fill(MacRowTint(color: TodoColors.tagAccentColor(for: tag)))
                                 .frame(width: 6, height: 6)
                             Text("#\(tag)")
                                 .font(.caption2.weight(.medium))
@@ -655,6 +658,10 @@ struct MacSharedListView: View {
             .foregroundStyle(.secondary)
             .lineLimit(1)
         }
+        .modifier(MacTaskRowHighlight(
+            selected: selection == .sharedTask(listId: snapshot.list.id, taskId: task.id),
+            focused: isTaskListFocused
+        ))
         .tag(MacTodoSelection.sharedTask(listId: snapshot.list.id, taskId: task.id))
         .contextMenu {
             Button(isVisuallyCompleted ? "标为未完成" : "标记完成") {

@@ -46,8 +46,8 @@ struct TaskRowChrome<Metadata: View>: View {
         self.checkboxSize = checkboxSize ?? 22
         self.checkboxHitTargetSize = checkboxHitTargetSize ?? 44
         #else
-        self.checkboxSize = checkboxSize ?? 16
-        self.checkboxHitTargetSize = checkboxHitTargetSize ?? 22
+        self.checkboxSize = checkboxSize ?? MacTaskRowMetrics.checkboxSize
+        self.checkboxHitTargetSize = checkboxHitTargetSize ?? MacTaskRowMetrics.controlSize
         #endif
         self.onToggleComplete = onToggleComplete
         self.onToggleImportant = onToggleImportant
@@ -128,12 +128,14 @@ struct TaskRowChrome<Metadata: View>: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
                 #else
-                Image(systemName: isImportant ? "star.fill" : "star")
-                    .foregroundStyle(isImportant ? TodoColors.importantAmber : .secondary)
-                    .contentTransition(.symbolEffect(.replace))
+                MacTaskStarLabel(isImportant: isImportant)
                 #endif
             }
+            #if os(macOS)
+            .buttonStyle(.plain)
+            #else
             .buttonStyle(.borderless)
+            #endif
             .opacity(isLingeringCompleted ? 0.62 : 1.0)
             .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
             .accessibilityLabel(starAccessibilityLabel)

@@ -22,6 +22,7 @@ struct MacTodoTaskListView: View {
     @State private var isSuggestionsPopoverPresented: Bool = false
     @State private var coordinator = TaskCompletionCoordinator()
     @State private var externalCelebrationTriggers: [String: Int] = [:]
+    @FocusState private var isTaskListFocused: Bool
     @FocusState private var isQuickAddFocused: Bool
     @FocusState private var focusedGroupQuickAdd: Bool
 
@@ -112,7 +113,8 @@ struct MacTodoTaskListView: View {
         }()
 
         VStack(spacing: 0) {
-            if !currentViewTags.isEmpty || tagFilter != .all {
+            let showsTagBar = !currentViewTags.isEmpty || tagFilter != .all
+            if showsTagBar {
                 let selectedTagKey = selectedTag.map { TodoTagHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
                 let chipsToRender: [TodoTagCount] = {
                     if let selectedTag,
@@ -346,7 +348,8 @@ struct MacTodoTaskListView: View {
                 }
             }
         }
-        .listStyle(.inset)
+        .macTaskListStyle(showsTagBar: showsTagBar)
+        .focused($isTaskListFocused)
         .searchable(text: $searchText, placement: .toolbar, prompt: "搜索标题、备注、标签、子步骤或清单")
         .macBottomSafeAreaBar {
             quickAddBar
@@ -653,8 +656,8 @@ struct MacTodoTaskListView: View {
             TaskCompletionCheckbox(
                 isCompleted: task.value.isCompleted,
                 accentColor: MacTodoFilterHelper.tint(for: filter),
-                size: 18,
-                hitTargetSize: 28,
+                size: MacTaskRowMetrics.checkboxSize,
+                hitTargetSize: MacTaskRowMetrics.controlSize,
                 isImportant: task.value.isImportant,
                 celebrationStyle: .firework,
                 celebrationTrigger: externalCelebrationTriggers[task.id] ?? 0,
@@ -676,8 +679,8 @@ struct MacTodoTaskListView: View {
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
-                            .background(TodoColors.importantAmber.opacity(0.16), in: Capsule())
-                            .foregroundStyle(TodoColors.importantAmber)
+                            .background(MacRowTint(color: TodoColors.importantAmber).opacity(0.16), in: Capsule())
+                            .foregroundStyle(MacRowTint(color: TodoColors.importantAmber))
                     }
                 }
 
@@ -686,14 +689,14 @@ struct MacTodoTaskListView: View {
                     HStack(spacing: 8) {
                         if showMyDayBadge && task.value.isInMyDay(today: today) {
                             Label("我的一天", systemImage: "sun.max")
-                                .foregroundStyle(TodoColors.todayGreen)
+                                .foregroundStyle(MacRowTint(color: TodoColors.todayGreen))
                         }
                         if let listTitle {
                             Label(listTitle, systemImage: "list.bullet")
                         }
                         if let due {
                             Label(due.label, systemImage: "calendar")
-                                .foregroundStyle(due.tone == .overdue ? TodoColors.overdueRed : .secondary)
+                                .foregroundStyle(MacRowTint(color: due.tone == .overdue ? TodoColors.overdueRed : .secondary))
                         }
                         if let reminder {
                             Label(reminder, systemImage: "bell")
@@ -715,7 +718,7 @@ struct MacTodoTaskListView: View {
                             } label: {
                                 HStack(spacing: 4) {
                                     Circle()
-                                        .fill(TodoColors.tagAccentColor(for: tag))
+                                        .fill(MacRowTint(color: TodoColors.tagAccentColor(for: tag)))
                                         .frame(width: 6, height: 6)
                                     Text("#\(tag)")
                                         .font(.caption2.weight(.medium))
@@ -745,13 +748,16 @@ struct MacTodoTaskListView: View {
                 TodoFeedbackEngine.shared.playLightTap()
                 _ = container.repository.toggleTaskImportant(taskId: task.id)
             } label: {
-                Image(systemName: task.value.isImportant ? "star.fill" : "star")
-                    .foregroundStyle(task.value.isImportant ? TodoColors.importantAmber : .secondary)
+                MacTaskStarLabel(isImportant: task.value.isImportant)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(.plain)
             .help(task.value.isImportant ? "取消重要" : "标为重要")
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, 5)
+        .modifier(MacTaskRowHighlight(
+            selected: selection == .personalTask(task.id),
+            focused: isTaskListFocused
+        ))
         .tag(MacTodoSelection.personalTask(task.id))
         .contextMenu {
             Button(task.value.isCompleted ? "标为未完成" : "标记完成") {
