@@ -200,37 +200,53 @@ public static class FluentMotionHelper
         }
     }
 
-    public static void AnimateInspectorOpen(UIElement inspectorPane)
+    public static void AnimateInspector(UIElement pane, bool opening, bool reversing = false, Action? completed = null)
     {
         try
         {
             if (!IsAnimationsEnabled())
             {
-                ResetEntranceVisual(inspectorPane);
+                ResetEntranceVisual(pane);
+                completed?.Invoke();
                 return;
             }
 
-            ElementCompositionPreview.SetIsTranslationEnabled(inspectorPane, true);
-            var visual = ElementCompositionPreview.GetElementVisual(inspectorPane);
+            var visual = ElementCompositionPreview.GetElementVisual(pane);
             var compositor = visual.Compositor;
-            var easing = CreateFluentDecelerate(compositor);
+            var easing = opening ? CreateFluentDecelerate(compositor)
+                : compositor.CreateCubicBezierEasingFunction(new Vector2(0.7f, 0f), new Vector2(1f, 0.5f));
+            var move = compositor.CreateVector3KeyFrameAnimation();
+            var fade = compositor.CreateScalarKeyFrameAnimation();
+            var offset = new Vector3(56f, 0f, 0f);
+            // Omit initial keyframes on reversal to start at the current animated values.
+            if (opening && !reversing)
+            {
+                move.InsertKeyFrame(0f, offset);
+                fade.InsertKeyFrame(0f, 0f);
+            }
+            move.InsertKeyFrame(1f, opening ? Vector3.Zero : offset, easing);
+            fade.InsertKeyFrame(1f, opening ? 1f : 0f, easing);
+            move.Duration = TimeSpan.FromMilliseconds(opening ? 220 : 150);
+            fade.Duration = TimeSpan.FromMilliseconds(opening ? 170 : 150);
 
-            var moveAnim = compositor.CreateVector3KeyFrameAnimation();
-            moveAnim.InsertKeyFrame(0f, new Vector3(18f, 0f, 0f));
-            moveAnim.InsertKeyFrame(1f, Vector3.Zero, easing);
-            moveAnim.Duration = TimeSpan.FromMilliseconds(200);
-
-            var opacityAnim = compositor.CreateScalarKeyFrameAnimation();
-            opacityAnim.InsertKeyFrame(0f, 0f);
-            opacityAnim.InsertKeyFrame(1f, 1f, easing);
-            opacityAnim.Duration = TimeSpan.FromMilliseconds(160);
-
-            visual.StartAnimation("Translation", moveAnim);
-            visual.StartAnimation("Opacity", opacityAnim);
+            var batch = completed is null ? null : compositor.CreateScopedBatch(CompositionBatchTypes.Animation);
+            try
+            {
+                if (batch is not null)
+                    batch.Completed += (_, _) => completed?.Invoke();
+                visual.StartAnimation("Translation", move);
+                visual.StartAnimation("Opacity", fade);
+            }
+            finally
+            {
+                batch?.End();
+            }
         }
         catch
         {
-            // Ignore composition failures.
+            // A composition failure must never leave an invisible pane occupying space.
+            try { ResetEntranceVisual(pane); } catch { }
+            completed?.Invoke();
         }
     }
 

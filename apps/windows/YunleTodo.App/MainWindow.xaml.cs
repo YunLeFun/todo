@@ -162,6 +162,9 @@ public sealed partial class MainWindow : Window
     private string? _lastSharedMembersSignature;
     private bool _hasLastAutocompleteQuery;
     private bool _inspectorWasOpen;
+    private int _inspectorTransition;
+    private readonly List<(string Id, string Label)> _inspectorLists = [];
+    private readonly List<(string Id, string Label)> _inspectorAssignees = [];
     private bool _personalCompletedRowsDirty = true;
     private bool _sharedCompletedRowsDirty = true;
     private ScrollViewer? _activeTasksScrollViewer;
@@ -1804,6 +1807,7 @@ public sealed partial class MainWindow : Window
 
     private void ResetWorkspaceUiCachesForAccountSwitch()
     {
+        CollapseInspector();
         _searchDebounceTimer?.Stop();
         ExitSharedMode();
         _sharedLists.Clear();
@@ -1842,27 +1846,49 @@ public sealed partial class MainWindow : Window
             _sharedInspectorHasUnsavedEdits = true;
     }
 
+    private void CollapseInspector()
+    {
+        ++_inspectorTransition;
+        _inspectorWasOpen = false;
+        InspectorPaneBorder.Visibility = Visibility.Collapsed;
+        InspectorColumn.Width = new GridLength(0);
+    }
+
     private void SetInspectorOpen(bool isOpen)
     {
-        InspectorColumn.Width = isOpen ? new GridLength(356) : new GridLength(0);
-        InspectorPaneBorder.Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
-        if (isOpen && !_inspectorWasOpen)
-            FluentMotionHelper.AnimateInspectorOpen(InspectorPaneBorder);
+        if (isOpen == _inspectorWasOpen)
+            return;
+
         _inspectorWasOpen = isOpen;
+        var transition = ++_inspectorTransition;
+        InspectorPaneBorder.IsHitTestVisible = isOpen;
+        if (isOpen)
+        {
+            var reversing = InspectorPaneBorder.Visibility == Visibility.Visible;
+            if (!reversing)
+            {
+                InspectorColumn.Width = new GridLength(356);
+                InspectorPaneBorder.Visibility = Visibility.Visible;
+            }
+            FluentMotionHelper.AnimateInspector(InspectorPaneBorder, opening: true, reversing: reversing);
+            return;
+        }
+
+        // Keep the content and column intact until the compositor finishes the exit.
+        FluentMotionHelper.AnimateInspector(InspectorPaneBorder, opening: false, completed: () =>
+        {
+            if (!_isDetached && transition == _inspectorTransition)
+                CollapseInspector();
+        });
     }
 
     private void SyncInspectorFromViewModel()
     {
-        SharedInspectorScroll.Visibility = Visibility.Collapsed;
-        SharedInspectorFooterPanel.Visibility = Visibility.Collapsed;
-
         var task = ViewModel.SelectedTask;
         if (task is null)
         {
             _inspectorLoadedTaskId = null;
             _inspectorHasUnsavedEdits = false;
-            InspectorContentScroll.Visibility = Visibility.Collapsed;
-            InspectorFooterPanel.Visibility = Visibility.Collapsed;
             SetInspectorOpen(false);
             return;
         }
@@ -1875,6 +1901,8 @@ public sealed partial class MainWindow : Window
         }
         var shouldResetDraftFields = !isSameTask || !_inspectorHasUnsavedEdits;
 
+        SharedInspectorScroll.Visibility = Visibility.Collapsed;
+        SharedInspectorFooterPanel.Visibility = Visibility.Collapsed;
         SetInspectorOpen(true);
         InspectorHeaderIcon.Glyph = "\uE762";
         InspectorHeaderIcon.Foreground = _currentTheme.AccentBrush;
@@ -1933,19 +1961,8 @@ public sealed partial class MainWindow : Window
                 }
             }
 
-            InspectorMoveListCombo.Items.Clear();
-            var inboxItem = new ComboBoxItem { Content = "任务 (收件箱)", Tag = "" };
-            InspectorMoveListCombo.Items.Add(inboxItem);
-            ComboBoxItem selectedListItem = inboxItem;
-
-            foreach (var list in ViewModel.CustomLists)
-            {
-                var item = new ComboBoxItem { Content = list.Title, Tag = list.Id };
-                InspectorMoveListCombo.Items.Add(item);
-                if (string.Equals(list.Id, ViewModel.DraftListId, StringComparison.OrdinalIgnoreCase))
-                    selectedListItem = item;
-            }
-            InspectorMoveListCombo.SelectedItem = selectedListItem;
+            SyncInspectorOptions(InspectorMoveListCombo, _inspectorLists, "任务 (收件箱)", ViewModel.DraftListId,
+                ViewModel.CustomLists.Select(list => (list.Id, list.Title)), StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
@@ -1955,16 +1972,11 @@ public sealed partial class MainWindow : Window
 
     private void SyncSharedInspectorFromSelection()
     {
-        InspectorContentScroll.Visibility = Visibility.Collapsed;
-        InspectorFooterPanel.Visibility = Visibility.Collapsed;
-
         var task = _selectedSharedTask;
         if (task is null || !HasMatchingSharedSnapshot())
         {
             _sharedInspectorLoadedTaskId = null;
             _sharedInspectorHasUnsavedEdits = false;
-            SharedInspectorScroll.Visibility = Visibility.Collapsed;
-            SharedInspectorFooterPanel.Visibility = Visibility.Collapsed;
             SetInspectorOpen(false);
             return;
         }
@@ -1977,6 +1989,8 @@ public sealed partial class MainWindow : Window
         }
         var shouldResetSharedDrafts = !isSameSharedTask || !_sharedInspectorHasUnsavedEdits;
 
+        InspectorContentScroll.Visibility = Visibility.Collapsed;
+        InspectorFooterPanel.Visibility = Visibility.Collapsed;
         SetInspectorOpen(true);
         InspectorHeaderIcon.Glyph = "\uE716";
         InspectorHeaderIcon.Foreground = _currentTheme.AccentBrush;
@@ -2015,19 +2029,9 @@ public sealed partial class MainWindow : Window
         }
 
         var snapshot = _activeSharedSnapshot!;
-        SharedAssigneeCombo.Items.Clear();
-        var unassigned = new ComboBoxItem { Content = "未分配负责人", Tag = "" };
-        SharedAssigneeCombo.Items.Add(unassigned);
-        ComboBoxItem selectedAssignee = unassigned;
-        foreach (var m in snapshot.Members)
-        {
-            var label = string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName;
-            var item = new ComboBoxItem { Content = label, Tag = m.Uid };
-            SharedAssigneeCombo.Items.Add(item);
-            if (string.Equals(m.Uid, task.Value?.AssigneeUid, StringComparison.Ordinal))
-                selectedAssignee = item;
-        }
-        SharedAssigneeCombo.SelectedItem = selectedAssignee;
+        SyncInspectorOptions(SharedAssigneeCombo, _inspectorAssignees, "未分配负责人", task.Value?.AssigneeUid,
+            snapshot.Members.Select(m => (m.Uid, string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName)),
+            StringComparison.Ordinal);
 
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         var canDelete = snapshot.List.CanDeleteTask(task, subject);
@@ -2035,6 +2039,45 @@ public sealed partial class MainWindow : Window
         ToolTipService.SetToolTip(
             SharedInspectorDeleteBtn,
             canDelete ? "删除此共享待办" : "仅清单拥有者或该待办创建者可删（拥有者可在管理设置中开启协作者删除权限）");
+    }
+
+    private static void SyncInspectorOptions(ComboBox combo, List<(string Id, string Label)> cached,
+        string defaultLabel, string? selectedId,
+        IEnumerable<(string Id, string Label)> options, StringComparison comparison)
+    {
+        // Compare managed values first so switching tasks doesn't read every WinUI container.
+        if (combo.Items.Count == 0)
+        {
+            combo.Items.Add(new ComboBoxItem { Content = defaultLabel, Tag = "" });
+        }
+
+        var selectedIndex = 0;
+        var index = 0;
+        foreach (var option in options)
+        {
+            if (index == cached.Count)
+            {
+                cached.Add(option);
+                combo.Items.Add(new ComboBoxItem { Tag = option.Id, Content = option.Label });
+            }
+            else if (cached[index] != option)
+            {
+                cached[index] = option;
+                var item = (ComboBoxItem)combo.Items[index + 1];
+                item.Tag = option.Id;
+                item.Content = option.Label;
+            }
+            if (string.Equals(option.Id, selectedId, comparison))
+                selectedIndex = index + 1;
+            index++;
+        }
+        while (cached.Count > index)
+        {
+            combo.Items.RemoveAt(cached.Count);
+            cached.RemoveAt(cached.Count - 1);
+        }
+        if (combo.SelectedIndex != selectedIndex)
+            combo.SelectedIndex = selectedIndex;
     }
 
     private static void RebuildInspectorTagsPreview(StackPanel panel, string rawTags, bool isDark)
