@@ -223,12 +223,28 @@ struct MacAccountSettingsView: View {
                 }
             }
 
-            if auth.status != .guest, let uid = auth.uid, !uid.isEmpty {
-                Section("账号安全") {
-                    Button("注销云乐坊账号…", role: .destructive) {
-                        isAccountDeletionPresented = true
+            if auth.status != .guest {
+                Section("账号管理与安全") {
+                    if let url = URL(string: TodoConfig.accountManagementUrl), url.host != nil {
+                        Link(destination: url) {
+                            HStack {
+                                Text("管理云乐坊账号")
+                                Spacer()
+                                Image(systemName: "arrow.up.right")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("在浏览器中修改账号资料和安全设置")
                     }
-                    .disabled(auth.busy)
+
+                    if let uid = auth.uid, !uid.isEmpty {
+                        Button("注销云乐坊账号…", role: .destructive) {
+                            isAccountDeletionPresented = true
+                        }
+                        .disabled(auth.busy)
+                    }
                 }
             }
         }
@@ -411,6 +427,7 @@ struct MacAccountSettingsView: View {
                     copiedOfficialAccountName = name
                 }
             )
+            .buttonStyle(.plain)
 
             if let copiedOfficialAccountName {
                 Section {
