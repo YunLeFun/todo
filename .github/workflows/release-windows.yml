@@ -7,7 +7,7 @@ on:
         description: Optional package version (major.minor.build.revision)
         required: false
         type: string
-        default: ""
+        default: ''
       tag:
         description: Optional release tag (e.g. windows-v0.2.0)
         required: false
