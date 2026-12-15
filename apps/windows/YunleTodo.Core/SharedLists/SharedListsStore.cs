@@ -486,13 +486,7 @@ public sealed class SharedListsStore : IAsyncDisposable
         if (!string.IsNullOrEmpty(dir))
             Directory.CreateDirectory(dir);
 
-        // Each store owns one long-lived connection. Reopening after a read-only
-        // session must obtain a fresh handle so pending revocations can be purged.
-        var conn = new SqliteConnection(new SqliteConnectionStringBuilder
-        {
-            DataSource = _databasePath,
-            Pooling = false,
-        }.ToString());
+        var conn = new SqliteConnection($"Data Source={_databasePath}");
         await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
 
         await using (var cmd = conn.CreateCommand())
@@ -568,6 +562,7 @@ public sealed class SharedListsStore : IAsyncDisposable
             if (conn is not null)
             {
                 await conn.CloseAsync().ConfigureAwait(false);
+                SqliteConnection.ClearPool(conn);
                 await conn.DisposeAsync().ConfigureAwait(false);
             }
         }
