@@ -213,92 +213,13 @@ struct SharedTaskDetailSheet: View {
                     }
                 }
 
-                Section("标签（\(tags.count)/\(TodoTagHelper.maxCount)）") {
-                    if !tags.isEmpty {
-                        FlowLayout(spacing: 8, lineSpacing: 6) {
-                            ForEach(tags, id: \.self) { tag in
-                                HStack(spacing: 2) {
-                                    TagColorMenu(tag: tag)
-                                    Button {
-                                        removeTag(tag)
-                                    } label: {
-                                        Image(systemName: "xmark.circle.fill")
-                                            .font(.caption)
-                                            .frame(width: 30, height: 32)
-                                            .contentShape(Rectangle())
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("移除标签 \(tag)")
-                                }
-                                .foregroundStyle(.primary)
-                                .padding(.leading, 10)
-                                .padding(.trailing, 2)
-                                .background(Color(.secondarySystemBackground), in: Capsule())
-                            }
-                        }
-                    }
-
-                    HStack(spacing: 8) {
-                        TextField(
-                            tags.count >= TodoTagHelper.maxCount
-                                ? "已达 \(TodoTagHelper.maxCount) 个标签上限"
-                                : "添加标签（如 工作 / 红色类别）",
-                            text: $newTagText
-                        )
-                        .disabled(tags.count >= TodoTagHelper.maxCount)
-                        .onSubmit {
-                            addTag(newTagText)
-                        }
-
-                        let canAdd = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                            && tags.count < TodoTagHelper.maxCount
-                        if canAdd {
-                            Button("添加") {
-                                addTag(newTagText)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                    }
-
-                    let existingKeys = Set(tags.map { TodoTagHelper.tagKey($0) })
-                    let suggestions: [String] = {
-                        var seen = existingKeys
-                        var list: [String] = []
-                        for tag in availableTags + TodoTagHelper.presets {
-                            let cleaned = TodoTagHelper.normalizeSingle(tag, maxCodePoints: TodoTagHelper.maxLength)
-                            guard !cleaned.isEmpty else { continue }
-                            let key = TodoTagHelper.canonicalKey(cleaned)
-                            guard !seen.contains(key) else { continue }
-                            seen.insert(key)
-                            list.append(cleaned)
-                            if list.count >= 10 { break }
-                        }
-                        return list
-                    }()
-                    if !suggestions.isEmpty && tags.count < TodoTagHelper.maxCount {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(suggestions, id: \.self) { tag in
-                                    Button {
-                                        addTag(tag, fromSuggestion: true)
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Circle()
-                                                .fill(TodoColors.tagAccentColor(for: tag))
-                                                .frame(width: 7, height: 7)
-                                            Text("+ \(tag)")
-                                                .font(.caption)
-                                        }
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(Color(.secondarySystemBackground), in: Capsule())
-                                    }
-                                    .buttonStyle(.borderless)
-                                }
-                            }
-                        }
-                    }
-                }
+                TaskTagsSection(
+                    tags: tags,
+                    availableTags: availableTags,
+                    newTagText: $newTagText,
+                    addTag: addTag,
+                    removeTag: removeTag
+                )
 
                 Section("子步骤") {
                     ForEach($checklistItems) { $item in
