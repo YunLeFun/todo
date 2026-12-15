@@ -348,6 +348,7 @@ public sealed record SyncRecord
     public long Version { get; init; }
 
     [JsonPropertyName("value")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public JsonElement? Value { get; init; }
 
     [JsonPropertyName("updatedAt")]
@@ -384,6 +385,7 @@ public sealed record MutationRequest
     public long Version { get; init; }
 
     [JsonPropertyName("value")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public JsonElement? Value { get; init; }
 
     [JsonPropertyName("removeGroup")]

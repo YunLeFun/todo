@@ -412,15 +412,11 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
 
     private async Task<string> GetTokenAsync(string expectedSubject, bool forceRefresh, CancellationToken cancellationToken)
     {
-        var current = _authClient.CurrentSnapshot;
-        if (!string.Equals(current.Subject, expectedSubject, StringComparison.Ordinal))
-            throw new SessionSwitchedException("当前会话主体与共享清单请求不匹配");
-
-        var accessToken = await _authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
-
-        var after = _authClient.CurrentSnapshot;
-        if (!string.Equals(after.Subject, expectedSubject, StringComparison.Ordinal))
-            throw new SessionSwitchedException("Token 刷新期间账号已切换");
+        var accessToken = await TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(
+            _authClient,
+            expectedSubject,
+            forceRefresh,
+            cancellationToken).ConfigureAwait(false);
 
         if (string.IsNullOrWhiteSpace(accessToken))
             throw new SharedApiException(401, "not_authenticated", "请先登录账号后再使用共享清单");

@@ -12,7 +12,7 @@
   - `Backup/`：与 Web / Apple / Android 互通的 `yunlefun/todo-backup` v1 JSON 无损导出与确定性幂等导入
   - `Widgets/`：`TodoWidgetCardBuilder`，生成 Windows 11 Adaptive Card v1.5 模板与本地待办数据
 - `YunleTodo.Core.Tests`：xUnit 单元测试套件（支持无 Windows SDK 的 macOS / Linux / Ubuntu CI 执行）
-- `YunleTodo.App`（`net10.0-windows10.0.22621.0`，x64 + ARM64）：WinUI 3 原生壳
+- `YunleTodo.App`（`net10.0-windows10.0.22621.0`，x64 + ARM64，输出可执行文件与产品名 `YunTodo` / `YunTodo.exe`）：WinUI 3 原生壳
   - 三栏桌面工作台（Mica 背景、`Ctrl+N` / `Ctrl+R` / `F5`）
   - `Yunle.Auth.WinUI`（`WinUiProtocolAuthBroker` + 本机用户态 DPAPI `DpapiAuthSessionStorage`）
   - 本地定时提醒 (`ScheduledToastNotification`，支持「完成 / 推迟 15 分钟」交互)

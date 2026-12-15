@@ -18,7 +18,7 @@
                     CornerRadius="8"
                     Padding="10,9,10,9"
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                    BorderBrush="{x:Bind CardBorderBrush}"
+                    BorderBrush="{x:Bind CardBorderBrush, Mode=OneWay}"
                     BorderThickness="1"
                     RightTapped="OnTaskRowRightTapped">
                     <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
@@ -105,21 +105,26 @@
                                     <TextBlock Text="{x:Bind AssigneeLabel}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{x:Bind MutedBrush}" VerticalAlignment="Center" />
                                 </StackPanel>
 
-                                <ItemsRepeater ItemsSource="{x:Bind TagBadges}" Visibility="{x:Bind TagsVisibility}" VerticalAlignment="Center">
-                                    <ItemsRepeater.Layout>
-                                        <StackLayout Orientation="Horizontal" Spacing="4" />
-                                    </ItemsRepeater.Layout>
-                                    <ItemsRepeater.ItemTemplate>
-                                        <DataTemplate x:DataType="ui:TagBadgeViewModel">
-                                            <Border CornerRadius="10" Padding="6,1" Background="{x:Bind BackgroundBrush}">
-                                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                                    <Ellipse Width="6" Height="6" Fill="{x:Bind DotBrush}" VerticalAlignment="Center" />
-                                                    <TextBlock Text="{x:Bind Label}" FontSize="11" Foreground="{x:Bind ForegroundBrush}" VerticalAlignment="Center" />
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsRepeater.ItemTemplate>
-                                </ItemsRepeater>
+                                <StackPanel Orientation="Horizontal" Spacing="4" Visibility="{x:Bind TagsVisibility}" VerticalAlignment="Center">
+                                    <Border CornerRadius="10" Padding="6,1" Background="{x:Bind TagBadge0.BackgroundBrush}" Visibility="{x:Bind TagBadge0Visibility}">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                            <Ellipse Width="6" Height="6" Fill="{x:Bind TagBadge0.DotBrush}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{x:Bind TagBadge0.Label}" FontSize="11" Foreground="{x:Bind TagBadge0.ForegroundBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border CornerRadius="10" Padding="6,1" Background="{x:Bind TagBadge1.BackgroundBrush}" Visibility="{x:Bind TagBadge1Visibility}">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                            <Ellipse Width="6" Height="6" Fill="{x:Bind TagBadge1.DotBrush}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{x:Bind TagBadge1.Label}" FontSize="11" Foreground="{x:Bind TagBadge1.ForegroundBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border CornerRadius="10" Padding="6,1" Background="{x:Bind TagBadge2.BackgroundBrush}" Visibility="{x:Bind TagBadge2Visibility}">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                            <Ellipse Width="6" Height="6" Fill="{x:Bind TagBadge2.DotBrush}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{x:Bind TagBadge2.Label}" FontSize="11" Foreground="{x:Bind TagBadge2.ForegroundBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
                             </StackPanel>
                         </StackPanel>
 
@@ -143,7 +148,7 @@
                     Padding="10,9,10,9"
                     Opacity="0.72"
                     Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                    BorderBrush="{x:Bind CardBorderBrush}"
+                    BorderBrush="{x:Bind CardBorderBrush, Mode=OneWay}"
                     BorderThickness="1"
                     RightTapped="OnTaskRowRightTapped">
                     <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
@@ -191,21 +196,26 @@
                                     <TextBlock Text="{x:Bind ChecklistLabel}" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{x:Bind MutedBrush}" VerticalAlignment="Center" />
                                 </StackPanel>
 
-                                <ItemsRepeater ItemsSource="{x:Bind TagBadges}" Visibility="{x:Bind TagsVisibility}" VerticalAlignment="Center">
-                                    <ItemsRepeater.Layout>
-                                        <StackLayout Orientation="Horizontal" Spacing="4" />
-                                    </ItemsRepeater.Layout>
-                                    <ItemsRepeater.ItemTemplate>
-                                        <DataTemplate x:DataType="ui:TagBadgeViewModel">
-                                            <Border CornerRadius="10" Padding="6,1" Background="{x:Bind BackgroundBrush}">
-                                                <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
-                                                    <Ellipse Width="6" Height="6" Fill="{x:Bind DotBrush}" VerticalAlignment="Center" />
-                                                    <TextBlock Text="{x:Bind Label}" FontSize="11" Foreground="{x:Bind ForegroundBrush}" VerticalAlignment="Center" />
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsRepeater.ItemTemplate>
-                                </ItemsRepeater>
+                                <StackPanel Orientation="Horizontal" Spacing="4" Visibility="{x:Bind TagsVisibility}" VerticalAlignment="Center">
+                                    <Border CornerRadius="10" Padding="6,1" Background="{x:Bind TagBadge0.BackgroundBrush}" Visibility="{x:Bind TagBadge0Visibility}">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                            <Ellipse Width="6" Height="6" Fill="{x:Bind TagBadge0.DotBrush}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{x:Bind TagBadge0.Label}" FontSize="11" Foreground="{x:Bind TagBadge0.ForegroundBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border CornerRadius="10" Padding="6,1" Background="{x:Bind TagBadge1.BackgroundBrush}" Visibility="{x:Bind TagBadge1Visibility}">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                            <Ellipse Width="6" Height="6" Fill="{x:Bind TagBadge1.DotBrush}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{x:Bind TagBadge1.Label}" FontSize="11" Foreground="{x:Bind TagBadge1.ForegroundBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                    <Border CornerRadius="10" Padding="6,1" Background="{x:Bind TagBadge2.BackgroundBrush}" Visibility="{x:Bind TagBadge2Visibility}">
+                                        <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center">
+                                            <Ellipse Width="6" Height="6" Fill="{x:Bind TagBadge2.DotBrush}" VerticalAlignment="Center" />
+                                            <TextBlock Text="{x:Bind TagBadge2.Label}" FontSize="11" Foreground="{x:Bind TagBadge2.ForegroundBrush}" VerticalAlignment="Center" />
+                                        </StackPanel>
+                                    </Border>
+                                </StackPanel>
                             </StackPanel>
                         </StackPanel>
 
@@ -488,6 +498,7 @@
                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                 BorderThickness="1">
                 <Grid>
+                    <Border x:Name="CanvasThemeTintLayerPrev" CornerRadius="10" IsHitTestVisible="False" />
                     <Border x:Name="CanvasThemeTintLayer" CornerRadius="10" IsHitTestVisible="False" />
 
                     <Grid Padding="24,20,24,16" RowDefinitions="Auto,Auto,Auto,Auto,*" RowSpacing="12">
@@ -497,7 +508,7 @@
                                 <Border x:Name="ViewHeaderIconBadge" Width="40" Height="40" CornerRadius="10" VerticalAlignment="Center">
                                     <FontIcon x:Name="ViewHeaderIcon" Glyph="&#xE706;" FontSize="19" />
                                 </Border>
-                                <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <StackPanel x:Name="ViewHeaderTextStack" Spacing="2" VerticalAlignment="Center">
                                     <TextBlock x:Name="CurrentViewTitleText" Text="我的一天" Style="{ThemeResource TitleTextBlockStyle}" />
                                     <TextBlock x:Name="CurrentViewSubtitleText" Text="" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
                                 </StackPanel>
@@ -555,7 +566,7 @@
                         <!-- Banners & Sync Notices -->
                         <StackPanel Grid.Row="1" Spacing="6">
                             <InfoBar x:Name="StatusBannerInfoBar" IsOpen="False" Severity="Informational" />
-                            <ListView x:Name="NoticesListView" SelectionMode="None">
+                            <ListView x:Name="NoticesListView" SelectionMode="None" Visibility="Collapsed">
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="models:SyncNotice">
                                         <InfoBar IsOpen="True" Severity="Warning" Title="{x:Bind Message}" Tag="{x:Bind Id}" CloseButtonClick="OnDismissNoticeClick" />
@@ -604,74 +615,131 @@
                             </ScrollViewer>
                         </StackPanel>
 
-                        <!-- Tasks Scroll & Empty State -->
-                        <Grid Grid.Row="4">
-                            <!-- Personal Tasks Scroll Area -->
-                            <ScrollViewer x:Name="PersonalTasksScroll">
-                                <StackPanel Spacing="12">
-                                    <StackPanel x:Name="PersonalGroupedTasksPanel" Spacing="12" Visibility="Collapsed" />
-                                    <ListView
-                                        x:Name="ActiveTasksView"
-                                        SelectionMode="Single"
-                                        ItemTemplate="{StaticResource ActiveTaskCardTemplate}"
-                                        ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
-                                        SelectionChanged="OnTaskSelectionChanged">
-                                        <ListView.ItemContainerTransitions>
-                                            <TransitionCollection>
-                                                <AddDeleteThemeTransition />
-                                                <ReorderThemeTransition />
-                                            </TransitionCollection>
-                                        </ListView.ItemContainerTransitions>
-                                    </ListView>
-
-                                    <Expander x:Name="CompletedExpander" Header="已完成" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
+                        <!-- Tasks Host & Empty State -->
+                        <Grid x:Name="TasksContentHost" Grid.Row="4">
+                            <!-- Personal Flat Virtualized ListView -->
+                            <ListView
+                                x:Name="ActiveTasksView"
+                                SelectionMode="Single"
+                                Padding="0,0,4,16"
+                                ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                ItemTemplate="{StaticResource ActiveTaskCardTemplate}"
+                                ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
+                                SelectionChanged="OnTaskSelectionChanged">
+                                <ListView.ItemContainerTransitions>
+                                    <TransitionCollection />
+                                </ListView.ItemContainerTransitions>
+                                <ListView.Footer>
+                                    <Expander
+                                        x:Name="CompletedExpander"
+                                        Header="已完成"
+                                        Margin="0,10,0,8"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="Collapsed"
+                                        Expanding="OnCompletedExpanderExpanding">
                                         <ListView
                                             x:Name="CompletedTasksView"
                                             SelectionMode="Single"
+                                            ScrollViewer.VerticalScrollMode="Disabled"
+                                            ScrollViewer.VerticalScrollBarVisibility="Disabled"
                                             ItemTemplate="{StaticResource CompletedTaskCardTemplate}"
                                             ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
                                             SelectionChanged="OnTaskSelectionChanged">
                                             <ListView.ItemContainerTransitions>
-                                                <TransitionCollection>
-                                                    <AddDeleteThemeTransition />
-                                                    <ReorderThemeTransition />
-                                                </TransitionCollection>
+                                                <TransitionCollection />
+                                            </ListView.ItemContainerTransitions>
+                                        </ListView>
+                                    </Expander>
+                                </ListView.Footer>
+                            </ListView>
+
+                            <!-- Personal Grouped By Tag -->
+                            <ScrollViewer x:Name="PersonalGroupedScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                                <StackPanel Spacing="12" Padding="0,0,4,16">
+                                    <StackPanel x:Name="PersonalGroupedTasksPanel" Spacing="12" />
+                                    <Expander
+                                        x:Name="PersonalGroupedCompletedExpander"
+                                        Header="已完成"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="Collapsed"
+                                        Expanding="OnPersonalGroupedCompletedExpanderExpanding">
+                                        <ListView
+                                            x:Name="PersonalGroupedCompletedTasksView"
+                                            SelectionMode="Single"
+                                            ScrollViewer.VerticalScrollMode="Disabled"
+                                            ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                                            ItemTemplate="{StaticResource CompletedTaskCardTemplate}"
+                                            ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
+                                            SelectionChanged="OnTaskSelectionChanged">
+                                            <ListView.ItemContainerTransitions>
+                                                <TransitionCollection />
                                             </ListView.ItemContainerTransitions>
                                         </ListView>
                                     </Expander>
                                 </StackPanel>
                             </ScrollViewer>
 
-                            <!-- Shared List Tasks Scroll Area -->
-                            <ScrollViewer x:Name="SharedTasksScroll" Visibility="Collapsed">
-                                <StackPanel Spacing="12">
-                                    <StackPanel x:Name="SharedGroupedTasksPanel" Spacing="12" Visibility="Collapsed" />
-                                    <ListView
-                                        x:Name="SharedActiveTasksView"
-                                        SelectionMode="Single"
-                                        ItemTemplate="{StaticResource ActiveTaskCardTemplate}"
-                                        ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
-                                        SelectionChanged="OnSharedTaskSelectionChanged">
-                                        <ListView.ItemContainerTransitions>
-                                            <TransitionCollection>
-                                                <AddDeleteThemeTransition />
-                                                <ReorderThemeTransition />
-                                            </TransitionCollection>
-                                        </ListView.ItemContainerTransitions>
-                                    </ListView>
-
-                                    <Expander x:Name="SharedCompletedExpander" Header="已完成" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" Visibility="Collapsed">
+                            <!-- Shared Flat Virtualized ListView -->
+                            <ListView
+                                x:Name="SharedActiveTasksView"
+                                SelectionMode="Single"
+                                Visibility="Collapsed"
+                                Padding="0,0,4,16"
+                                ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                ItemTemplate="{StaticResource ActiveTaskCardTemplate}"
+                                ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
+                                SelectionChanged="OnSharedTaskSelectionChanged">
+                                <ListView.ItemContainerTransitions>
+                                    <TransitionCollection />
+                                </ListView.ItemContainerTransitions>
+                                <ListView.Footer>
+                                    <Expander
+                                        x:Name="SharedCompletedExpander"
+                                        Header="已完成"
+                                        Margin="0,10,0,8"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="Collapsed"
+                                        Expanding="OnSharedCompletedExpanderExpanding">
                                         <ListView
                                             x:Name="SharedCompletedTasksView"
                                             SelectionMode="Single"
+                                            ScrollViewer.VerticalScrollMode="Disabled"
+                                            ScrollViewer.VerticalScrollBarVisibility="Disabled"
                                             ItemTemplate="{StaticResource CompletedTaskCardTemplate}"
                                             ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
                                             SelectionChanged="OnSharedTaskSelectionChanged">
                                             <ListView.ItemContainerTransitions>
-                                                <TransitionCollection>
-                                                    <AddDeleteThemeTransition />
-                                                    <ReorderThemeTransition />
-                                                </TransitionCollection>
+                                                <TransitionCollection />
+                                            </ListView.ItemContainerTransitions>
+                                        </ListView>
+                                    </Expander>
+                                </ListView.Footer>
+                            </ListView>
+
+                            <!-- Shared Grouped By Tag -->
+                            <ScrollViewer x:Name="SharedGroupedScroll" Visibility="Collapsed" VerticalScrollBarVisibility="Auto">
+                                <StackPanel Spacing="12" Padding="0,0,4,16">
+                                    <StackPanel x:Name="SharedGroupedTasksPanel" Spacing="12" />
+                                    <Expander
+                                        x:Name="SharedGroupedCompletedExpander"
+                                        Header="已完成"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Stretch"
+                                        Visibility="Collapsed"
+                                        Expanding="OnSharedGroupedCompletedExpanderExpanding">
+                                        <ListView
+                                            x:Name="SharedGroupedCompletedTasksView"
+                                            SelectionMode="Single"
+                                            ScrollViewer.VerticalScrollMode="Disabled"
+                                            ScrollViewer.VerticalScrollBarVisibility="Disabled"
+                                            ItemTemplate="{StaticResource CompletedTaskCardTemplate}"
+                                            ItemContainerStyle="{StaticResource TaskCardListViewItemStyle}"
+                                            SelectionChanged="OnSharedTaskSelectionChanged">
+                                            <ListView.ItemContainerTransitions>
+                                                <TransitionCollection />
                                             </ListView.ItemContainerTransitions>
                                         </ListView>
                                     </Expander>

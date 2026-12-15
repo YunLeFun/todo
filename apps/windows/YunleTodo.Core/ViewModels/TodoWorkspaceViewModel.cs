@@ -65,6 +65,15 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private string? _statusBannerMessage;
 
     private List<TodoTaskItem> _allTasks = [];
+    private Dictionary<string, string> _listTitleById = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, int> _tagActiveCountByKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _syncCoalesceLock = new();
+    private Task<SyncRunResult?>? _inFlightSyncTask;
+    private bool _trailingSyncRequested;
+    private long _publishedSnapshotSequence;
+    private long _publishedPartitionGeneration = -1;
+
+    public event EventHandler? SnapshotReloaded;
 
     public ObservableCollection<TodoListItem> CustomLists { get; } = [];
     public ObservableCollection<TodoListGroupBucket> ListGroupBuckets { get; } = [];
@@ -92,6 +101,13 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         get => _uncategorizedCount;
         private set => SetProperty(ref _uncategorizedCount, value);
     }
+
+    public string ActiveViewKey => _currentFilter switch
+    {
+        TodoSmartFilter.CustomList => $"personal:list:{_selectedListId ?? ""}",
+        TodoSmartFilter.Tag => $"personal:tag:{_selectedTagFilter ?? ""}",
+        _ => $"personal:{_currentFilter}",
+    };
 
     public string CurrentViewModeStorageKey => _currentFilter switch
     {
@@ -154,7 +170,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(listId))
             return "任务";
-        return CustomLists.FirstOrDefault(l => string.Equals(l.Id, listId, StringComparison.OrdinalIgnoreCase))?.Title ?? "任务";
+        return _listTitleById.TryGetValue(listId, out var title) ? title : "任务";
     }
 
     public int GetTagActiveCount(string tag)
@@ -162,9 +178,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         var key = TodoTagHelper.TagKey(tag);
         if (string.IsNullOrEmpty(key))
             return 0;
-        return _allTasks.Count(t =>
-            !t.IsCompleted
-            && TodoTagHelper.ReadTaskTags(t.Tags).Any(tt => string.Equals(TodoTagHelper.TagKey(tt), key, StringComparison.OrdinalIgnoreCase)));
+        return _tagActiveCountByKey.TryGetValue(key, out var count) ? count : 0;
     }
 
     public TodoSmartFilter CurrentFilter
@@ -391,6 +405,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
 
         await _repository.InitializeAsync(targetPartition, cancellationToken);
+        _publishedPartitionGeneration = -1;
+        _publishedSnapshotSequence = 0;
         await ReloadSnapshotAsync(cancellationToken);
     }
 
@@ -406,6 +422,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
 
         await _repository.SwitchPartitionAsync(targetPartition, cancellationToken);
+        _publishedPartitionGeneration = -1;
+        _publishedSnapshotSequence = 0;
         SelectedTask = null;
         await ReloadSnapshotAsync(cancellationToken);
 
@@ -413,10 +431,26 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             await SyncNowAsync(cancellationToken);
     }
 
+    public TodoPartitionKey ActivePartition => _repository.ActivePartition;
+
     public async Task ReloadSnapshotAsync(CancellationToken cancellationToken = default)
     {
         var today = _todayProvider();
         var snapshot = await _repository.LoadSnapshotAsync(today, cancellationToken);
+        if (snapshot.Partition != _repository.ActivePartition)
+            return;
+        if (snapshot.PartitionGeneration != _repository.PartitionGeneration)
+            return;
+        if (snapshot.PartitionGeneration == _publishedPartitionGeneration
+            && snapshot.LoadSequence > 0
+            && snapshot.LoadSequence < _publishedSnapshotSequence)
+        {
+            return;
+        }
+
+        _publishedPartitionGeneration = snapshot.PartitionGeneration;
+        if (snapshot.LoadSequence > 0)
+            _publishedSnapshotSequence = snapshot.LoadSequence;
 
         MyDayCount = snapshot.MyDayCount;
         ImportantCount = snapshot.ImportantCount;
@@ -429,8 +463,13 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         LastSyncedText = FormatLastSynced(snapshot.LastSyncedAtMs);
 
         CustomLists.Clear();
+        var nextListTitles = new Dictionary<string, string>(snapshot.Lists.Count, StringComparer.OrdinalIgnoreCase);
         foreach (var list in snapshot.Lists)
+        {
             CustomLists.Add(list);
+            nextListTitles[list.Id] = list.Title;
+        }
+        _listTitleById = nextListTitles;
 
         ListGroupBuckets.Clear();
         foreach (var bucket in TodoListGroupBucket.BuildBuckets(snapshot.Lists, snapshot.ResolvedGroupPreferences))
@@ -449,6 +488,22 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         }
 
         _allTasks = [.. snapshot.Tasks];
+
+        var nextTagCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var seenTagKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var task in _allTasks)
+        {
+            if (task.IsCompleted)
+                continue;
+            seenTagKeys.Clear();
+            foreach (var tag in TodoTagHelper.ReadTaskTags(task.Tags))
+            {
+                var key = TodoTagHelper.TagKey(tag);
+                if (!string.IsNullOrEmpty(key) && seenTagKeys.Add(key))
+                    nextTagCounts[key] = nextTagCounts.TryGetValue(key, out var existing) ? existing + 1 : 1;
+            }
+        }
+        _tagActiveCountByKey = nextTagCounts;
 
         Tags.Clear();
         foreach (var tag in _allTasks
@@ -474,6 +529,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             var refreshed = _allTasks.FirstOrDefault(t => string.Equals(t.Id, SelectedTask.Id, StringComparison.OrdinalIgnoreCase));
             SelectTask(refreshed);
         }
+
+        SnapshotReloaded?.Invoke(this, EventArgs.Empty);
     }
 
     public void SelectSmartFilter(TodoSmartFilter filter)
@@ -481,23 +538,33 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (filter is TodoSmartFilter.CustomList or TodoSmartFilter.Tag)
             return;
 
+        var prevViewMode = CurrentViewMode;
+        var hadInViewTagFilter = !_inViewTagFilter.IsAll;
+
         CurrentFilter = filter;
         SelectedListId = null;
         SelectedTagFilter = null;
         _inViewTagFilter = TodoTagFilter.All;
-        OnPropertyChanged(nameof(InViewTagFilter));
-        OnPropertyChanged(nameof(CurrentViewMode));
+        if (hadInViewTagFilter)
+            OnPropertyChanged(nameof(InViewTagFilter));
+        if (CurrentViewMode != prevViewMode)
+            OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
     }
 
     public void SelectCustomList(string listId)
     {
+        var prevViewMode = CurrentViewMode;
+        var hadInViewTagFilter = !_inViewTagFilter.IsAll;
+
         CurrentFilter = TodoSmartFilter.CustomList;
         SelectedListId = listId;
         SelectedTagFilter = null;
         _inViewTagFilter = TodoTagFilter.All;
-        OnPropertyChanged(nameof(InViewTagFilter));
-        OnPropertyChanged(nameof(CurrentViewMode));
+        if (hadInViewTagFilter)
+            OnPropertyChanged(nameof(InViewTagFilter));
+        if (CurrentViewMode != prevViewMode)
+            OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
     }
 
@@ -505,12 +572,18 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(tag))
             return;
+
+        var prevViewMode = CurrentViewMode;
+        var hadInViewTagFilter = !_inViewTagFilter.IsAll;
+
         CurrentFilter = TodoSmartFilter.Tag;
         SelectedListId = null;
         SelectedTagFilter = tag.Trim().TrimStart('#');
         _inViewTagFilter = TodoTagFilter.All;
-        OnPropertyChanged(nameof(InViewTagFilter));
-        OnPropertyChanged(nameof(CurrentViewMode));
+        if (hadInViewTagFilter)
+            OnPropertyChanged(nameof(InViewTagFilter));
+        if (CurrentViewMode != prevViewMode)
+            OnPropertyChanged(nameof(CurrentViewMode));
         ApplyCurrentFilter();
     }
 
@@ -608,6 +681,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     {
         await _repository.ToggleTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
         await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<bool> MarkTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        var modified = await _repository.MarkTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
+        if (modified)
+            await ReloadSnapshotAsync(cancellationToken);
+        return modified;
     }
 
     public async Task ToggleTaskImportantAsync(string taskId, CancellationToken cancellationToken = default)
@@ -745,7 +826,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public IReadOnlyList<TodoTaskItem> GetAllTasksSnapshot() => _allTasks;
 
-    public IReadOnlyList<TodoTaskItem> GetWidgetTasks(TodoSmartFilter filter, int maxCount = 30)
+    public IReadOnlyList<TodoTaskItem> GetWidgetTasks(TodoSmartFilter filter, int maxCount = 30) =>
+        GetWidgetTasksWithTotal(filter, maxCount).Tasks;
+
+    public (IReadOnlyList<TodoTaskItem> Tasks, int TotalCount) GetWidgetTasksWithTotal(TodoSmartFilter filter, int maxCount = 30)
     {
         var todayKey = TodoJson.FormatDateKey(_todayProvider());
         IEnumerable<TodoTaskItem> query = filter switch
@@ -756,12 +840,14 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             _ => _allTasks.Where(t => !t.IsCompleted),
         };
 
-        return query
+        var matched = query.ToList();
+        var capped = matched
             .OrderByDescending(t => t.IsImportant)
             .ThenBy(t => t.DueDate ?? DateOnly.MaxValue)
             .ThenBy(t => t.UpdatedAt, StringComparer.Ordinal)
             .Take(Math.Max(1, maxCount))
             .ToList();
+        return (capped, matched.Count);
     }
 
     public async Task<string?> QuickAddTaskForFilterAsync(
@@ -785,7 +871,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             dueDate: dueDate,
             addToMyDay: addToMyDay,
             today: today,
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken: cancellationToken);
 
         if (parsed.Tags.Count > 0)
         {
@@ -793,10 +879,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
                 createdId,
                 tags: parsed.Tags,
                 today: today,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
+                cancellationToken: cancellationToken);
         }
 
-        await ReloadSnapshotAsync(cancellationToken).ConfigureAwait(false);
+        await ReloadSnapshotAsync(cancellationToken);
         return createdId;
     }
 
@@ -915,43 +1001,88 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         return outcome;
     }
 
-    public async Task<SyncRunResult?> SyncNowAsync(CancellationToken cancellationToken = default)
+    public Task<SyncRunResult?> SyncNowAsync(CancellationToken cancellationToken = default)
     {
         if (_repository.IsLocalOnly)
-            return null;
+            return Task.FromResult<SyncRunResult?>(null);
 
-        var syncEngine = _syncEngineProvider();
-        if (syncEngine is null)
-            return null;
+        if (_syncEngineProvider() is null)
+            return Task.FromResult<SyncRunResult?>(null);
 
+        lock (_syncCoalesceLock)
+        {
+            if (_inFlightSyncTask is not null)
+            {
+                _trailingSyncRequested = true;
+                return _inFlightSyncTask;
+            }
+
+            _trailingSyncRequested = false;
+            _inFlightSyncTask = RunCoalescedSyncAsync(cancellationToken);
+            return _inFlightSyncTask;
+        }
+    }
+
+    private async Task<SyncRunResult?> RunCoalescedSyncAsync(CancellationToken cancellationToken)
+    {
         IsSyncing = true;
+        SyncRunResult? lastResult = null;
         try
         {
-            var result = await _repository.SyncNowAsync(syncEngine, cancellationToken);
-            if (result is not null)
+            while (true)
             {
-                foreach (var notice in result.Notices)
-                    Notices.Add(notice);
+                lock (_syncCoalesceLock)
+                    _trailingSyncRequested = false;
+
+                if (_repository.IsLocalOnly)
+                    break;
+
+                var syncEngine = _syncEngineProvider();
+                if (syncEngine is null)
+                    break;
+
+                try
+                {
+                    var result = await _repository.SyncNowAsync(syncEngine, cancellationToken);
+                    lastResult = result;
+                    if (result is not null)
+                    {
+                        foreach (var notice in result.Notices)
+                            Notices.Add(notice);
+                    }
+                    await ReloadSnapshotAsync(cancellationToken);
+                }
+                catch (SyncRunException ex)
+                {
+                    foreach (var notice in ex.Notices)
+                        Notices.Add(notice);
+                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
+                    await ReloadSnapshotAsync(cancellationToken);
+                    lastResult = null;
+                }
+                catch (Exception ex)
+                {
+                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
+                    await ReloadSnapshotAsync(cancellationToken);
+                    lastResult = null;
+                }
+
+                lock (_syncCoalesceLock)
+                {
+                    if (!_trailingSyncRequested || cancellationToken.IsCancellationRequested)
+                        break;
+                }
             }
-            await ReloadSnapshotAsync(cancellationToken);
-            return result;
-        }
-        catch (SyncRunException ex)
-        {
-            foreach (var notice in ex.Notices)
-                Notices.Add(notice);
-            Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
-            await ReloadSnapshotAsync(cancellationToken);
-            return null;
-        }
-        catch (Exception ex)
-        {
-            Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
-            await ReloadSnapshotAsync(cancellationToken);
-            return null;
+
+            return lastResult;
         }
         finally
         {
+            lock (_syncCoalesceLock)
+            {
+                _inFlightSyncTask = null;
+                _trailingSyncRequested = false;
+            }
             IsSyncing = false;
         }
     }

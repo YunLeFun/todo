@@ -1,7 +1,10 @@
 using System.Net.Http.Headers;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using Yunle.Auth;
 using YunleTodo.Core.Config;
 using YunleTodo.Core.Storage;
+using YunleTodo.Core.Sync;
 
 namespace YunleTodo.Core.Auth;
 
@@ -12,6 +15,20 @@ namespace YunleTodo.Core.Auth;
 public sealed class TodoAuthCoordinator : IDisposable
 {
     public const string SubjectHeaderName = "Yunle-Todo-Subject";
+
+    private static readonly ConditionalWeakTable<YunleAuthClient, AuthSessionTracker> SessionTrackers = new();
+
+    private sealed class AuthSessionTracker
+    {
+        private long _generation;
+
+        public AuthSessionTracker(YunleAuthClient client)
+        {
+            client.SnapshotChanged += (_, _) => Interlocked.Increment(ref _generation);
+        }
+
+        public long Generation => Interlocked.Read(ref _generation);
+    }
 
     private readonly HttpClient _httpClient;
 
@@ -33,6 +50,79 @@ public sealed class TodoAuthCoordinator : IDisposable
             subjectValidator: (accessToken, userInfoSubject, ct) =>
                 ProbeAuthoritativeSubjectAsync(_httpClient, deployment, accessToken, userInfoSubject, ct),
             nowMs: nowMs);
+        _ = SessionTrackers.GetValue(AuthClient, static c => new AuthSessionTracker(c));
+    }
+
+    public static async Task<string> AcquireAccessTokenForSubjectAsync(
+        YunleAuthClient authClient,
+        string expectedSubject,
+        bool forceRefresh,
+        CancellationToken cancellationToken = default)
+    {
+        var tracker = SessionTrackers.GetValue(authClient, static c => new AuthSessionTracker(c));
+        var genBefore = tracker.Generation;
+        var snapBefore = authClient.CurrentSnapshot;
+        if (snapBefore.Status != AuthSessionStatus.Authenticated
+            || !string.Equals(snapBefore.Subject, expectedSubject, StringComparison.Ordinal))
+        {
+            throw new SessionSwitchedException("当前会话账号已切换或未登录，已中止请求。");
+        }
+
+        var accessToken = await authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
+
+        var genAfter = tracker.Generation;
+        var snapAfter = authClient.CurrentSnapshot;
+        if (genAfter != genBefore
+            || snapAfter.Status != AuthSessionStatus.Authenticated
+            || !string.Equals(snapAfter.Subject, expectedSubject, StringComparison.Ordinal))
+        {
+            throw new SessionSwitchedException("Token 刷新或获取期间账号已切换，已中止请求。");
+        }
+
+        if (!string.IsNullOrWhiteSpace(accessToken))
+        {
+            var tokenSubject = TryExtractJwtSubject(accessToken);
+            if (!string.IsNullOrEmpty(tokenSubject)
+                && !string.Equals(tokenSubject, expectedSubject, StringComparison.Ordinal))
+            {
+                throw new SessionSwitchedException("访问令牌主体与目标账号不一致，已中止请求。");
+            }
+        }
+
+        return accessToken;
+    }
+
+    private static string? TryExtractJwtSubject(string token)
+    {
+        var firstDot = token.IndexOf('.');
+        if (firstDot <= 0)
+            return null;
+        var secondDot = token.IndexOf('.', firstDot + 1);
+        if (secondDot <= firstDot + 1)
+            return null;
+
+        var segment = token[(firstDot + 1)..secondDot]
+            .Replace('-', '+')
+            .Replace('_', '/');
+        switch (segment.Length % 4)
+        {
+            case 2: segment += "=="; break;
+            case 3: segment += "="; break;
+        }
+
+        try
+        {
+            var bytes = Convert.FromBase64String(segment);
+            using var doc = JsonDocument.Parse(bytes);
+            if (doc.RootElement.TryGetProperty("sub", out var subProp) && subProp.ValueKind == JsonValueKind.String)
+                return subProp.GetString()?.Trim();
+        }
+        catch
+        {
+            // Treat non-JWT opaque tokens as lacking a local sub claim.
+        }
+
+        return null;
     }
 
     public YunleAccountClient CreateAccountClient() =>

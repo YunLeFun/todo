@@ -53,6 +53,7 @@ public sealed class WindowsDesktopShellService : IDisposable
     private readonly WndProcDelegate _wndProcDelegate;
     private nint _prevWndProc;
     private nint _trayIconHandle;
+    private bool _ownsTrayIconHandle;
     private bool _trayAdded;
     private bool _hotkeyRegistered;
     private bool _disposed;
@@ -110,10 +111,20 @@ public sealed class WindowsDesktopShellService : IDisposable
 
         var exePath = Environment.ProcessPath;
         if (!string.IsNullOrEmpty(exePath))
-            _trayIconHandle = ExtractIconW(0, exePath, 0);
+        {
+            var extracted = ExtractIconW(0, exePath, 0);
+            if (extracted != 0 && extracted != 1)
+            {
+                _trayIconHandle = extracted;
+                _ownsTrayIconHandle = true;
+            }
+        }
 
-        if (_trayIconHandle == 0 || _trayIconHandle == 1)
+        if (_trayIconHandle == 0)
+        {
             _trayIconHandle = LoadIconW(0, new nint((int)IdiApplication));
+            _ownsTrayIconHandle = false;
+        }
 
         var data = new NotifyIconData
         {
@@ -241,6 +252,13 @@ public sealed class WindowsDesktopShellService : IDisposable
         }
 
         RemoveTrayIcon();
+
+        if (_ownsTrayIconHandle && _trayIconHandle != 0)
+        {
+            DestroyIcon(_trayIconHandle);
+        }
+        _trayIconHandle = 0;
+        _ownsTrayIconHandle = false;
     }
 
     public void Dispose()
@@ -318,6 +336,10 @@ public sealed class WindowsDesktopShellService : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool DestroyMenu(nint hMenu);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool DestroyIcon(nint hIcon);
 
     [DllImport("user32.dll")]
     private static extern nint LoadIconW(nint hInstance, nint lpIconName);

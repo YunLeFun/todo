@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Security;
 using Windows.Data.Xml.Dom;
 using Windows.UI.Notifications;
+using YunleTodo.Core.Models;
 using YunleTodo.Core.Repository;
 
 namespace YunleTodo.App.Services;
@@ -12,60 +13,148 @@ namespace YunleTodo.App.Services;
 /// </summary>
 public sealed class WindowsReminderScheduler
 {
-    private const string ReminderTagPrefix = "rem_";
+    private const string ReminderTagPrefix = TodoReminderSelection.ReminderTagPrefix;
     private const string ReminderGroup = "yunle_todo_reminders";
-    private const int MaxScheduledToasts = 48;
+    private readonly object _groupedTagsLock = new();
+    private Dictionary<string, IReadOnlyList<string>> _groupedCoveredTaskIdsByTag = new(StringComparer.Ordinal);
 
-    public void Reschedule(IReadOnlyList<TodoTaskItem> tasks)
+    public void Reschedule(IReadOnlyList<TodoTaskItem> tasks, string partitionToken = "")
+    {
+        var plan = TodoReminderSelection.BuildSchedulePlan(tasks, DateTimeOffset.UtcNow);
+        _ = RescheduleUpcoming(plan.Entries, partitionToken, plan.ActiveReminderFireTimesUtc);
+    }
+
+    public bool RescheduleUpcoming(
+        IReadOnlyList<ScheduledReminderEntry> upcoming,
+        string partitionToken,
+        IReadOnlyDictionary<string, DateTimeOffset>? activeReminderFireTimesUtc = null,
+        Func<bool>? shouldAbort = null)
     {
         try
         {
+            if (shouldAbort?.Invoke() == true)
+                return false;
+
             var notifier = ToastNotificationManager.CreateToastNotifier();
-            ClearScheduledReminders(notifier);
+            var nowUtc = DateTimeOffset.UtcNow;
 
-            var now = DateTimeOffset.UtcNow;
-            var upcoming = new List<(TodoTaskItem Task, DateTimeOffset FireAt)>();
-
-            foreach (var task in tasks)
+            Dictionary<string, IReadOnlyList<string>> previousGrouped;
+            lock (_groupedTagsLock)
             {
-                if (task.IsCompleted || !task.IsReminderOn || task.ReminderDateTime is null)
-                    continue;
+                previousGrouped = new Dictionary<string, IReadOnlyList<string>>(_groupedCoveredTaskIdsByTag, StringComparer.Ordinal);
+            }
 
-                if (!DateTimeOffset.TryParse(
-                        task.ReminderDateTime.DateTime,
-                        CultureInfo.InvariantCulture,
-                        DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                        out var fireAt))
+            var desiredDocsByTag = new Dictionary<string, XmlDocument>(StringComparer.Ordinal);
+            var desiredInfos = new List<DesiredScheduledToastInfo>(upcoming.Count);
+            foreach (var entry in upcoming.Take(TodoReminderSelection.MaxScheduledToasts))
+            {
+                var tag = TodoReminderSelection.BuildNotificationTag(entry);
+                var doc = BuildToastXml(entry, partitionToken);
+                var xmlText = doc.GetXml();
+                desiredDocsByTag.TryAdd(tag, doc);
+                desiredInfos.Add(new DesiredScheduledToastInfo(entry, tag, xmlText));
+            }
+
+            var existingNotifications = new List<(ScheduledToastNotification Notification, ExistingScheduledToastInfo Info)>();
+            foreach (var existing in notifier.GetScheduledToastNotifications())
+            {
+                if (shouldAbort?.Invoke() == true)
+                    return false;
+
+                if (!string.Equals(existing.Group, ReminderGroup, StringComparison.Ordinal)
+                    && !existing.Tag.StartsWith(ReminderTagPrefix, StringComparison.Ordinal))
                 {
                     continue;
                 }
 
-                // Only schedule upcoming reminders (at least 2 seconds in the future for WinRT).
-                if (fireAt <= now.AddSeconds(2))
+                var existingXml = existing.Content.GetXml();
+                var launch = existing.Content.DocumentElement?.GetAttribute("launch");
+                var parsed = ParseActivationArguments(launch);
+                var isGrouped = string.Equals(parsed?.Action, "open_myday", StringComparison.Ordinal)
+                    || string.Equals(parsed?.TaskId, TodoReminderSelection.OverflowGroupTaskId, StringComparison.Ordinal)
+                    || existing.Tag.StartsWith(TodoReminderSelection.GroupedReminderTagPrefix, StringComparison.Ordinal)
+                    || string.Equals(existing.Tag, "rem_overflowgrou", StringComparison.Ordinal);
+                previousGrouped.TryGetValue(existing.Tag, out var coveredIds);
+
+                existingNotifications.Add((
+                    existing,
+                    new ExistingScheduledToastInfo(
+                        existing.Tag,
+                        parsed?.TaskId,
+                        isGrouped,
+                        existing.DeliveryTime.ToUniversalTime(),
+                        parsed?.PartitionToken,
+                        existingXml,
+                        coveredIds)));
+            }
+
+            var reconciled = TodoReminderSelection.ComputeToastReconciliation(
+                existingNotifications.Select(x => x.Info).ToList(),
+                desiredInfos,
+                partitionToken,
+                nowUtc,
+                activeReminderFireTimesUtc);
+
+            var tagsToRemove = new HashSet<string>(reconciled.TagsToRemove, StringComparer.Ordinal);
+            foreach (var (notification, info) in existingNotifications)
+            {
+                if (shouldAbort?.Invoke() == true)
+                    return false;
+
+                if (tagsToRemove.Contains(info.Tag))
+                    notifier.RemoveFromSchedule(notification);
+            }
+
+            if (shouldAbort?.Invoke() == true)
+                return false;
+
+            foreach (var desired in reconciled.EntriesToAdd)
+            {
+                if (shouldAbort?.Invoke() == true)
+                    return false;
+                if (!desiredDocsByTag.TryGetValue(desired.Tag, out var doc))
+                    continue;
+                if (desired.Entry.FireAtUtc <= DateTimeOffset.UtcNow.AddMilliseconds(250))
                     continue;
 
-                upcoming.Add((task, fireAt));
-            }
-
-            foreach (var (task, fireAt) in upcoming.OrderBy(x => x.FireAt).Take(MaxScheduledToasts))
-            {
-                var doc = BuildToastXml(task);
-                var scheduled = new ScheduledToastNotification(doc, fireAt.ToLocalTime())
+                var scheduled = new ScheduledToastNotification(doc, desired.Entry.FireAtUtc.ToLocalTime())
                 {
-                    Tag = BuildTag(task.Id),
+                    Tag = desired.Tag,
                     Group = ReminderGroup,
                 };
-                notifier.AddToSchedule(scheduled);
+                try
+                {
+                    notifier.AddToSchedule(scheduled);
+                }
+                catch (ArgumentException)
+                {
+                    // DeliveryTime slipped past current clock before WinRT accepted it; do not abort later reminders.
+                }
             }
+
+            lock (_groupedTagsLock)
+            {
+                _groupedCoveredTaskIdsByTag = new Dictionary<string, IReadOnlyList<string>>(
+                    reconciled.NextGroupedCoveredTaskIdsByTag,
+                    StringComparer.Ordinal);
+            }
+
+            return true;
         }
         catch
         {
             // Ignore when running in an unpackaged or notification-disabled environment.
+            return false;
         }
     }
 
     public void ClearAll()
     {
+        lock (_groupedTagsLock)
+        {
+            _groupedCoveredTaskIdsByTag.Clear();
+        }
+
         try
         {
             var notifier = ToastNotificationManager.CreateToastNotifier();
@@ -78,13 +167,14 @@ public sealed class WindowsReminderScheduler
         }
     }
 
-    public static (string Action, string TaskId)? ParseActivationArguments(string? rawArguments)
+    public static (string Action, string TaskId, string? PartitionToken)? ParseActivationArguments(string? rawArguments)
     {
         if (string.IsNullOrWhiteSpace(rawArguments))
             return null;
 
         string? action = null;
         string? taskId = null;
+        string? partitionToken = null;
 
         foreach (var part in rawArguments.Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
@@ -97,12 +187,14 @@ public sealed class WindowsReminderScheduler
                 action = v;
             else if (string.Equals(k, "taskId", StringComparison.OrdinalIgnoreCase))
                 taskId = v;
+            else if (string.Equals(k, "p", StringComparison.OrdinalIgnoreCase))
+                partitionToken = v;
         }
 
         if (string.IsNullOrWhiteSpace(action) || string.IsNullOrWhiteSpace(taskId))
             return null;
 
-        return (action, taskId);
+        return (action, taskId, partitionToken);
     }
 
     private static void ClearScheduledReminders(ToastNotifier notifier)
@@ -117,32 +209,38 @@ public sealed class WindowsReminderScheduler
         }
     }
 
-    private static string BuildTag(string taskId)
+    private static XmlDocument BuildToastXml(ScheduledReminderEntry entry, string partitionToken)
     {
-        var compact = new string(taskId.Where(char.IsLetterOrDigit).ToArray());
-        if (compact.Length > 12)
-            compact = compact[..12];
-        return $"{ReminderTagPrefix}{compact}";
-    }
-
-    private static XmlDocument BuildToastXml(TodoTaskItem task)
-    {
-        var escapedTitle = SecurityElement.Escape(task.Title) ?? "待办提醒";
-        var escapedId = Uri.EscapeDataString(task.Id);
-        var xml = $"""
-            <toast launch="action=open&amp;taskId={escapedId}">
-              <visual>
-                <binding template="ToastGeneric">
-                  <text>云待办提醒</text>
-                  <text>{escapedTitle}</text>
-                </binding>
-              </visual>
-              <actions>
-                <action content="完成" arguments="action=complete&amp;taskId={escapedId}" activationType="foreground" />
-                <action content="推迟 15 分钟" arguments="action=snooze15m&amp;taskId={escapedId}" activationType="foreground" />
-              </actions>
-            </toast>
-            """;
+        var escapedTitle = SecurityElement.Escape(entry.Title) ?? "待办提醒";
+        var escapedId = Uri.EscapeDataString(entry.TaskId);
+        var partitionSuffix = string.IsNullOrWhiteSpace(partitionToken)
+            ? ""
+            : $"&amp;p={Uri.EscapeDataString(partitionToken)}";
+        var xml = entry.IsGroupedSummary
+            ? $"""
+                <toast launch="action=open_myday&amp;taskId={escapedId}{partitionSuffix}">
+                  <visual>
+                    <binding template="ToastGeneric">
+                      <text>云待办提醒</text>
+                      <text>{escapedTitle}</text>
+                    </binding>
+                  </visual>
+                </toast>
+                """
+            : $"""
+                <toast launch="action=open&amp;taskId={escapedId}{partitionSuffix}">
+                  <visual>
+                    <binding template="ToastGeneric">
+                      <text>云待办提醒</text>
+                      <text>{escapedTitle}</text>
+                    </binding>
+                  </visual>
+                  <actions>
+                    <action content="完成" arguments="action=complete&amp;taskId={escapedId}{partitionSuffix}" activationType="foreground" />
+                    <action content="推迟 15 分钟" arguments="action=snooze15m&amp;taskId={escapedId}{partitionSuffix}" activationType="foreground" />
+                  </actions>
+                </toast>
+                """;
 
         var doc = new XmlDocument();
         doc.LoadXml(xml);

@@ -17,12 +17,12 @@
   <Identity
     Name="Fun.Yunle.Todo.Windows"
     Publisher="CN=YunLeFun"
-    Version="0.1.0.0" />
+    Version="0.2.0.0" />
 
   <mp:PhoneIdentity PhoneProductId="9b2b7a98-2f43-4e78-9d91-0e0a4c8d1111" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
   <Properties>
-    <DisplayName>云待办 (YunTodo)</DisplayName>
+    <DisplayName>ms-resource:AppPackageDisplayName</DisplayName>
     <PublisherDisplayName>YunLeFun</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -41,8 +41,8 @@
       Executable="$targetnametoken$.exe"
       EntryPoint="$targetentrypoint$">
       <uap:VisualElements
-        DisplayName="云待办"
-        Description="离线优先跨端云待办 Windows 客户端"
+        DisplayName="ms-resource:AppDisplayName"
+        Description="ms-resource:AppDescription"
         BackgroundColor="transparent"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
@@ -63,17 +63,17 @@
           </uap:Protocol>
         </uap:Extension>
         <!-- Opt-in startup task (Disabled by default; user toggles in Settings) -->
-        <desktop:Extension Category="windows.startupTask" Executable="YunleTodo.App.exe" EntryPoint="Windows.FullTrustApplication">
+        <desktop:Extension Category="windows.startupTask" Executable="YunTodo.exe" EntryPoint="Windows.FullTrustApplication">
           <desktop:StartupTask
             TaskId="YunleTodoStartupTask"
             Enabled="false"
-            DisplayName="云待办 (YunTodo)" />
+            DisplayName="ms-resource:AppPackageDisplayName" />
         </desktop:Extension>
         <!-- Out-of-process COM server hosting Windows 11 Widget Provider -->
         <com:Extension Category="windows.comServer">
           <com:ComServer>
-            <com:ExeServer Executable="YunleTodo.App.exe" Arguments="-RegisterProcessAsComServer" DisplayName="云待办桌面小组件服务">
-              <com:Class Id="7F3A1D4B-9C2E-4A81-B6F0-2E91C4A58D10" DisplayName="YunleTodoWidgetProvider" />
+            <com:ExeServer Executable="YunTodo.exe" Arguments="-RegisterProcessAsComServer" DisplayName="云待办桌面小组件服务">
+              <com:Class Id="7F3A1D4B-9C2E-4A81-B6F0-2E91C4A58D10" DisplayName="YunTodoWidgetProvider" />
             </com:ExeServer>
           </com:ComServer>
         </com:Extension>

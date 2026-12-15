@@ -146,7 +146,9 @@ public sealed record TodoWorkspaceSnapshot(
     long? LastSyncedAtMs,
     int MigratableGuestCount,
     ListGroupPreferences? GroupPreferences = null,
-    int OverdueCount = 0
+    int OverdueCount = 0,
+    long LoadSequence = 0,
+    long PartitionGeneration = 0
 )
 {
     public ListGroupPreferences ResolvedGroupPreferences => GroupPreferences ?? ListGroupPreferences.Empty;
@@ -163,13 +165,50 @@ public sealed class TodoRepository : IAsyncDisposable
     private readonly string _storageRoot;
     private readonly Func<long> _nowMs;
     private readonly Lock _stampLock = new();
+    private readonly Lock _partitionStateLock = new();
     private long _lastStampMs;
+    private long _partitionGeneration = 1;
+    private int? _cachedMigratableGuestCount;
+    private long _cachedMigratableGuestGen = -1;
 
     private TodoPartitionKey _activePartition = TodoPartitionKey.Guest();
     private SqliteTodoStore _activeStore;
 
-    public TodoPartitionKey ActivePartition => _activePartition;
-    public bool IsLocalOnly => string.Equals(_activePartition.Subject, "guest", StringComparison.Ordinal);
+    public TodoPartitionKey ActivePartition
+    {
+        get
+        {
+            lock (_partitionStateLock)
+                return _activePartition;
+        }
+    }
+
+    public long PartitionGeneration
+    {
+        get
+        {
+            lock (_partitionStateLock)
+                return _partitionGeneration;
+        }
+    }
+
+    public bool IsLocalOnly
+    {
+        get
+        {
+            lock (_partitionStateLock)
+                return string.Equals(_activePartition.Subject, "guest", StringComparison.Ordinal);
+        }
+    }
+
+    private (SqliteTodoStore Store, TodoPartitionKey Partition, long Generation, bool IsLocalOnly) SnapshotPartitionState()
+    {
+        lock (_partitionStateLock)
+        {
+            var isLocalOnly = string.Equals(_activePartition.Subject, "guest", StringComparison.Ordinal);
+            return (_activeStore, _activePartition, _partitionGeneration, isLocalOnly);
+        }
+    }
 
     public TodoRepository(string? storageRoot = null, Func<long>? nowMs = null)
     {
@@ -185,129 +224,204 @@ public sealed class TodoRepository : IAsyncDisposable
 
     public async Task InitializeAsync(TodoPartitionKey? partition = null, CancellationToken cancellationToken = default)
     {
-        if (partition is not null && partition != _activePartition)
+        SqliteTodoStore? previousStore = null;
+        SqliteTodoStore targetStore;
+
+        lock (_partitionStateLock)
         {
-            await _activeStore.DisposeAsync().ConfigureAwait(false);
-            _activePartition = partition;
-            _activeStore = new SqliteTodoStore(_activePartition, _storageRoot);
+            if (partition is not null && partition != _activePartition)
+            {
+                previousStore = _activeStore;
+                _activePartition = partition;
+                _activeStore = new SqliteTodoStore(_activePartition, _storageRoot);
+                _partitionGeneration++;
+                _cachedMigratableGuestCount = null;
+                _cachedMigratableGuestGen = -1;
+            }
+            targetStore = _activeStore;
         }
 
-        await _activeStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        if (previousStore is not null)
+            await previousStore.DisposeAsync().ConfigureAwait(false);
+
+        await Task.Run(() => targetStore.InitializeAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
     public async Task SwitchPartitionAsync(TodoPartitionKey nextPartition, CancellationToken cancellationToken = default)
     {
-        if (nextPartition == _activePartition)
-            return;
+        SqliteTodoStore? previousStore = null;
+        SqliteTodoStore targetStore;
 
-        await _activeStore.DisposeAsync().ConfigureAwait(false);
-        _activePartition = nextPartition;
-        _activeStore = new SqliteTodoStore(_activePartition, _storageRoot);
-        await _activeStore.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        lock (_partitionStateLock)
+        {
+            if (nextPartition == _activePartition)
+                return;
+
+            previousStore = _activeStore;
+            _activePartition = nextPartition;
+            _activeStore = new SqliteTodoStore(_activePartition, _storageRoot);
+            _partitionGeneration++;
+            _cachedMigratableGuestCount = null;
+            _cachedMigratableGuestGen = -1;
+            targetStore = _activeStore;
+        }
+
+        if (previousStore is not null)
+            await previousStore.DisposeAsync().ConfigureAwait(false);
+
+        await Task.Run(() => targetStore.InitializeAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<TodoWorkspaceSnapshot> LoadSnapshotAsync(DateOnly today, CancellationToken cancellationToken = default)
+    public Task<TodoWorkspaceSnapshot> LoadSnapshotAsync(DateOnly today, CancellationToken cancellationToken = default)
     {
-        var records = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
-        var outbox = await _activeStore.GetOutboxAsync(cancellationToken).ConfigureAwait(false);
-        var cursor = await _activeStore.GetCursorAsync(cancellationToken).ConfigureAwait(false);
-        var lastSyncedAt = await _activeStore.GetLastSyncedAtAsync(cancellationToken).ConfigureAwait(false);
-
-        var parsedLists = new List<(string Id, TodoListValue Value, long Version, string UpdatedAt)>();
-        var tasks = new List<TodoTaskItem>();
-
-        foreach (var rec in records)
+        var (store, partition, gen, isLocalOnly) = SnapshotPartitionState();
+        return Task.Run(async () =>
         {
-            if (rec.Kind == TodoRecordKind.List)
+            var inputs = await store.LoadSnapshotInputsAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+            var todayKey = TodoJson.FormatDateKey(today);
+
+            var parsedLists = new List<(string Id, TodoListValue Value, long Version)>();
+            var tasks = new List<TodoTaskItem>();
+            var listCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            var myDayCount = 0;
+            var importantCount = 0;
+            var plannedCount = 0;
+            var overdueCount = 0;
+            var inboxCount = 0;
+            var allActiveCount = 0;
+
+            foreach (var rec in inputs.Records)
             {
-                var listVal = TodoJson.ParseListValue(rec.ValueJson);
-                if (listVal is not null)
-                    parsedLists.Add((rec.Id, listVal, rec.Version, rec.UpdatedAt));
+                if (rec.Kind == TodoRecordKind.List)
+                {
+                    var listVal = TodoJson.ParseListValue(rec.ValueJson);
+                    if (listVal is not null)
+                        parsedLists.Add((rec.Id, listVal, rec.Version));
+                }
+                else
+                {
+                    var taskVal = TodoJson.ParseTaskValue(rec.ValueJson);
+                    if (taskVal is null)
+                        continue;
+
+                    var item = new TodoTaskItem(rec.Id, taskVal, rec.Version, rec.UpdatedAt);
+                    tasks.Add(item);
+
+                    if (!item.IsCompleted)
+                    {
+                        allActiveCount++;
+                        if (!string.IsNullOrWhiteSpace(item.ListId))
+                            listCounts[item.ListId!] = listCounts.TryGetValue(item.ListId!, out var c) ? c + 1 : 1;
+                        else
+                            inboxCount++;
+
+                        if (string.Equals(item.MyDayDate, todayKey, StringComparison.Ordinal))
+                            myDayCount++;
+                        if (item.IsImportant)
+                            importantCount++;
+                        if (item.DueDate is { } due)
+                        {
+                            plannedCount++;
+                            if (due < today)
+                                overdueCount++;
+                        }
+                    }
+                }
+            }
+
+            var listItems = parsedLists
+                .OrderBy(l => l.Value.Title, StringComparer.CurrentCultureIgnoreCase)
+                .Select(l => new TodoListItem(
+                    l.Id,
+                    l.Value.Title,
+                    l.Value.Group,
+                    l.Version,
+                    listCounts.TryGetValue(l.Id, out var c) ? c : 0))
+                .ToList();
+
+            int migratableGuestCount;
+            int? cachedGuest;
+            lock (_partitionStateLock)
+                cachedGuest = _cachedMigratableGuestGen == gen ? _cachedMigratableGuestCount : null;
+
+            if (cachedGuest.HasValue)
+            {
+                migratableGuestCount = cachedGuest.Value;
             }
             else
             {
-                var taskVal = TodoJson.ParseTaskValue(rec.ValueJson);
-                if (taskVal is not null)
-                    tasks.Add(new TodoTaskItem(rec.Id, taskVal, rec.Version, rec.UpdatedAt));
+                migratableGuestCount = await ComputeMigratableGuestCountAsync(store, partition, isLocalOnly, cancellationToken).ConfigureAwait(false);
+                lock (_partitionStateLock)
+                {
+                    if (_partitionGeneration == gen)
+                    {
+                        _cachedMigratableGuestCount = migratableGuestCount;
+                        _cachedMigratableGuestGen = gen;
+                    }
+                }
             }
-        }
 
-        var todayKey = TodoJson.FormatDateKey(today);
-        var activeTasks = tasks.Where(t => !t.IsCompleted).ToList();
-        var listCounts = activeTasks
-            .Where(t => !string.IsNullOrWhiteSpace(t.ListId))
-            .GroupBy(t => t.ListId!, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(g => g.Key, g => g.Count(), StringComparer.OrdinalIgnoreCase);
+            var groupPrefs = ListGroupPreferences.Parse(inputs.GroupPrefsJson);
 
-        var listItems = parsedLists
-            .OrderBy(l => l.Value.Title, StringComparer.CurrentCultureIgnoreCase)
-            .Select(l => new TodoListItem(
-                l.Id,
-                l.Value.Title,
-                l.Value.Group,
-                l.Version,
-                listCounts.TryGetValue(l.Id, out var c) ? c : 0))
-            .ToList();
-
-        var myDayCount = activeTasks.Count(t => string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal));
-        var importantCount = activeTasks.Count(t => t.IsImportant);
-        var plannedCount = activeTasks.Count(t => t.DueDate.HasValue);
-        var overdueCount = activeTasks.Count(t => t.DueDate.HasValue && t.DueDate.Value < today);
-        var inboxCount = activeTasks.Count(t => string.IsNullOrWhiteSpace(t.ListId));
-
-        var migratableGuestCount = await GetMigratableGuestCountAsync(cancellationToken).ConfigureAwait(false);
-        var groupPrefs = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
-
-        return new TodoWorkspaceSnapshot(
-            Partition: _activePartition,
-            Lists: listItems,
-            Tasks: tasks,
-            MyDayCount: myDayCount,
-            ImportantCount: importantCount,
-            PlannedCount: plannedCount,
-            AllActiveCount: activeTasks.Count,
-            InboxCount: inboxCount,
-            PendingOutboxCount: outbox.Count,
-            Cursor: cursor,
-            LastSyncedAtMs: lastSyncedAt,
-            MigratableGuestCount: migratableGuestCount,
-            GroupPreferences: groupPrefs,
-            OverdueCount: overdueCount);
+            return new TodoWorkspaceSnapshot(
+                Partition: partition,
+                Lists: listItems,
+                Tasks: tasks,
+                MyDayCount: myDayCount,
+                ImportantCount: importantCount,
+                PlannedCount: plannedCount,
+                AllActiveCount: allActiveCount,
+                InboxCount: inboxCount,
+                PendingOutboxCount: inputs.PendingOutboxCount,
+                Cursor: inputs.Cursor,
+                LastSyncedAtMs: inputs.LastSyncedAtMs,
+                MigratableGuestCount: migratableGuestCount,
+                GroupPreferences: groupPrefs,
+                OverdueCount: overdueCount,
+                LoadSequence: inputs.ReadSequence,
+                PartitionGeneration: gen);
+        }, cancellationToken);
     }
 
-    public async Task<string> CreateListAsync(string title, CancellationToken cancellationToken = default)
+    public Task<string> CreateListAsync(string title, CancellationToken cancellationToken = default)
     {
         var trimmed = title.Trim();
         if (string.IsNullOrEmpty(trimmed))
             throw new ArgumentException("清单名称不能为空", nameof(title));
 
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var listId = Guid.NewGuid().ToString("D").ToLowerInvariant();
         var (createdAtMs, nowIso) = AllocateStamp();
         var json = TodoJson.SerializeListValue(new TodoListValue { Title = trimmed });
 
-        await _activeStore.MutateRecordAndEnqueueAsync(
-            listId,
-            TodoRecordKind.List,
-            IsLocalOnly,
-            createdAtMs,
-            nowIso,
-            _ => new MutationDraft(json),
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        return Task.Run(async () =>
+        {
+            await store.MutateRecordAndEnqueueAsync(
+                listId,
+                TodoRecordKind.List,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                _ => new MutationDraft(json),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        return listId;
+            return listId;
+        }, cancellationToken);
     }
 
-    public async Task RenameListAsync(string listId, string newTitle, CancellationToken cancellationToken = default)
+    public Task RenameListAsync(string listId, string newTitle, CancellationToken cancellationToken = default)
     {
         var trimmed = newTitle.Trim();
         if (string.IsNullOrEmpty(trimmed))
             throw new ArgumentException("清单名称不能为空", nameof(newTitle));
 
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var (createdAtMs, nowIso) = AllocateStamp();
-        await _activeStore.MutateRecordAndEnqueueAsync(
+        return Task.Run(() => store.MutateRecordAndEnqueueAsync(
             listId,
             TodoRecordKind.List,
-            IsLocalOnly,
+            localOnly,
             createdAtMs,
             nowIso,
             existing =>
@@ -322,10 +436,10 @@ public sealed class TodoRepository : IAsyncDisposable
                 var next = current with { Title = trimmed };
                 return new MutationDraft(TodoJson.SerializeListValue(next));
             },
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+            cancellationToken: cancellationToken), cancellationToken);
     }
 
-    public async Task SetListGroupAsync(
+    public Task SetListGroupAsync(
         string listId,
         string? groupId,
         string? groupTitle,
@@ -335,186 +449,225 @@ public sealed class TodoRepository : IAsyncDisposable
         var trimmedGroupTitle = groupTitle?.Trim();
         var removeGroup = string.IsNullOrEmpty(normalizedGroupId) || string.IsNullOrEmpty(trimmedGroupTitle);
 
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var (createdAtMs, nowIso) = AllocateStamp();
-        await _activeStore.MutateRecordAndEnqueueAsync(
-            listId,
-            TodoRecordKind.List,
-            IsLocalOnly,
-            createdAtMs,
-            nowIso,
-            existing =>
-            {
-                if (existing is null || existing.DeletedAt is not null)
-                    return null;
-                var current = TodoJson.ParseListValue(existing.ValueJson);
-                if (current is null)
-                    return null;
 
-                var nextGroup = removeGroup
-                    ? null
-                    : new TodoListGroup
-                    {
-                        Id = normalizedGroupId!,
-                        Name = trimmedGroupTitle!,
-                    };
+        return Task.Run(async () =>
+        {
+            await store.MutateRecordAndEnqueueAsync(
+                listId,
+                TodoRecordKind.List,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    if (existing is null || existing.DeletedAt is not null)
+                        return null;
+                    var current = TodoJson.ParseListValue(existing.ValueJson);
+                    if (current is null)
+                        return null;
 
-                var next = current with { Group = nextGroup };
-                return new MutationDraft(TodoJson.SerializeListValue(next), RemoveGroup: removeGroup);
-            },
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+                    var nextGroup = removeGroup
+                        ? null
+                        : new TodoListGroup
+                        {
+                            Id = normalizedGroupId!,
+                            Name = trimmedGroupTitle!,
+                        };
 
-        if (!removeGroup && normalizedGroupId is not null)
-            await ExpandGroupIfCollapsedAsync(normalizedGroupId, cancellationToken).ConfigureAwait(false);
+                    var next = current with { Group = nextGroup };
+                    return new MutationDraft(TodoJson.SerializeListValue(next), RemoveGroup: removeGroup);
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+
+            if (!removeGroup && normalizedGroupId is not null)
+                await ExpandGroupIfCollapsedAsync(store, normalizedGroupId, cancellationToken).ConfigureAwait(false);
+        }, cancellationToken);
     }
 
-    public async Task<ListGroupPreferences> GetListGroupPreferencesAsync(CancellationToken cancellationToken = default)
+    public Task<ListGroupPreferences> GetListGroupPreferencesAsync(CancellationToken cancellationToken = default)
     {
-        var raw = await _activeStore.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-        return ListGroupPreferences.Parse(raw);
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(async () =>
+        {
+            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+            return ListGroupPreferences.Parse(raw);
+        }, cancellationToken);
     }
 
-    public async Task<ListGroupPreferences> ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)
+    public Task<ListGroupPreferences> ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)
     {
-        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
-        var updated = current.WithToggledCollapsed(groupId);
-        if (!updated.ValueEquals(current))
-            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-        return updated;
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(async () =>
+        {
+            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+            var current = ListGroupPreferences.Parse(raw);
+            var updated = current.WithToggledCollapsed(groupId);
+            if (!updated.ValueEquals(current))
+                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+            return updated;
+        }, cancellationToken);
     }
 
-    public async Task<ListGroupPreferences> SetListGroupCollapsedAsync(string groupId, bool collapsed, CancellationToken cancellationToken = default)
+    public Task<ListGroupPreferences> SetListGroupCollapsedAsync(string groupId, bool collapsed, CancellationToken cancellationToken = default)
     {
-        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
-        var updated = current.WithCollapsed(groupId, collapsed);
-        if (!updated.ValueEquals(current))
-            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-        return updated;
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(async () =>
+        {
+            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+            var current = ListGroupPreferences.Parse(raw);
+            var updated = current.WithCollapsed(groupId, collapsed);
+            if (!updated.ValueEquals(current))
+                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+            return updated;
+        }, cancellationToken);
     }
 
-    public async Task<ListGroupPreferences> MoveListGroupAsync(string groupId, int delta, CancellationToken cancellationToken = default)
+    public Task<ListGroupPreferences> MoveListGroupAsync(string groupId, int delta, CancellationToken cancellationToken = default)
     {
-        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
-        var orderedIds = await GetCurrentBucketIdsAsync(current, cancellationToken).ConfigureAwait(false);
-        var updated = current.WithMovedGroup(groupId, delta, orderedIds);
-        if (!updated.ValueEquals(current))
-            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-        return updated;
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(async () =>
+        {
+            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+            var current = ListGroupPreferences.Parse(raw);
+            var orderedIds = await GetCurrentBucketIdsAsync(store, current, cancellationToken).ConfigureAwait(false);
+            var updated = current.WithMovedGroup(groupId, delta, orderedIds);
+            if (!updated.ValueEquals(current))
+                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+            return updated;
+        }, cancellationToken);
     }
 
-    public async Task<ListGroupPreferences> ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default)
+    public Task<ListGroupPreferences> ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default)
     {
-        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
-        var currentBucketIds = await GetCurrentBucketIdsAsync(current, cancellationToken).ConfigureAwait(false);
-        var incomingSet = new HashSet<string>(orderedIds.Select(id => id.Trim()), StringComparer.OrdinalIgnoreCase);
-        var merged = orderedIds.Concat(currentBucketIds.Where(id => !incomingSet.Contains(id))).ToList();
-        var updated = current.WithReorderedGroups(merged);
-        if (!updated.ValueEquals(current))
-            await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
-        return updated;
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(async () =>
+        {
+            var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+            var current = ListGroupPreferences.Parse(raw);
+            var currentBucketIds = await GetCurrentBucketIdsAsync(store, current, cancellationToken).ConfigureAwait(false);
+            var incomingSet = new HashSet<string>(orderedIds.Select(id => id.Trim()), StringComparer.OrdinalIgnoreCase);
+            var merged = orderedIds.Concat(currentBucketIds.Where(id => !incomingSet.Contains(id))).ToList();
+            var updated = current.WithReorderedGroups(merged);
+            if (!updated.ValueEquals(current))
+                await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+            return updated;
+        }, cancellationToken);
     }
 
-    public async Task<int> RenameListGroupAsync(string groupId, string newName, CancellationToken cancellationToken = default)
+    public Task<int> RenameListGroupAsync(string groupId, string newName, CancellationToken cancellationToken = default)
     {
         var normalizedGroupId = string.IsNullOrWhiteSpace(groupId) ? null : groupId.Trim();
         var trimmedName = newName.Trim();
         if (string.IsNullOrEmpty(normalizedGroupId) || string.IsNullOrEmpty(trimmedName))
-            return 0;
+            return Task.FromResult(0);
 
-        var records = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
-        var count = 0;
-        foreach (var rec in records)
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        return Task.Run(async () =>
         {
-            if (rec.Kind != TodoRecordKind.List || rec.DeletedAt is not null)
-                continue;
-            var parsed = TodoJson.ParseListValue(rec.ValueJson);
-            if (parsed?.Group is null || !string.Equals(parsed.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
-                continue;
+            var records = await store.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+            var count = 0;
+            foreach (var rec in records)
+            {
+                if (rec.Kind != TodoRecordKind.List || rec.DeletedAt is not null)
+                    continue;
+                var parsed = TodoJson.ParseListValue(rec.ValueJson);
+                if (parsed?.Group is null || !string.Equals(parsed.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-            var (createdAtMs, nowIso) = AllocateStamp();
-            await _activeStore.MutateRecordAndEnqueueAsync(
-                rec.Id,
-                TodoRecordKind.List,
-                IsLocalOnly,
-                createdAtMs,
-                nowIso,
-                existing =>
-                {
-                    if (existing is null || existing.DeletedAt is not null)
-                        return null;
-                    var currentVal = TodoJson.ParseListValue(existing.ValueJson);
-                    if (currentVal?.Group is null || !string.Equals(currentVal.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
-                        return null;
-                    var next = currentVal with
+                var (createdAtMs, nowIso) = AllocateStamp();
+                await store.MutateRecordAndEnqueueAsync(
+                    rec.Id,
+                    TodoRecordKind.List,
+                    localOnly,
+                    createdAtMs,
+                    nowIso,
+                    existing =>
                     {
-                        Group = new TodoListGroup { Id = currentVal.Group.Id, Name = trimmedName },
-                    };
-                    return new MutationDraft(TodoJson.SerializeListValue(next));
-                },
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-            count++;
-        }
-        return count;
+                        if (existing is null || existing.DeletedAt is not null)
+                            return null;
+                        var currentVal = TodoJson.ParseListValue(existing.ValueJson);
+                        if (currentVal?.Group is null || !string.Equals(currentVal.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                            return null;
+                        var next = currentVal with
+                        {
+                            Group = new TodoListGroup { Id = currentVal.Group.Id, Name = trimmedName },
+                        };
+                        return new MutationDraft(TodoJson.SerializeListValue(next));
+                    },
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                count++;
+            }
+            return count;
+        }, cancellationToken);
     }
 
-    public async Task<int> UngroupListsAsync(string groupId, CancellationToken cancellationToken = default)
+    public Task<int> UngroupListsAsync(string groupId, CancellationToken cancellationToken = default)
     {
         var normalizedGroupId = string.IsNullOrWhiteSpace(groupId) ? null : groupId.Trim();
         if (string.IsNullOrEmpty(normalizedGroupId))
-            return 0;
+            return Task.FromResult(0);
 
-        var records = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
-        var count = 0;
-        foreach (var rec in records)
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        return Task.Run(async () =>
         {
-            if (rec.Kind != TodoRecordKind.List || rec.DeletedAt is not null)
-                continue;
-            var parsed = TodoJson.ParseListValue(rec.ValueJson);
-            if (parsed?.Group is null || !string.Equals(parsed.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
-                continue;
+            var records = await store.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+            var count = 0;
+            foreach (var rec in records)
+            {
+                if (rec.Kind != TodoRecordKind.List || rec.DeletedAt is not null)
+                    continue;
+                var parsed = TodoJson.ParseListValue(rec.ValueJson);
+                if (parsed?.Group is null || !string.Equals(parsed.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                    continue;
 
-            var (createdAtMs, nowIso) = AllocateStamp();
-            await _activeStore.MutateRecordAndEnqueueAsync(
-                rec.Id,
-                TodoRecordKind.List,
-                IsLocalOnly,
-                createdAtMs,
-                nowIso,
-                existing =>
-                {
-                    if (existing is null || existing.DeletedAt is not null)
-                        return null;
-                    var currentVal = TodoJson.ParseListValue(existing.ValueJson);
-                    if (currentVal?.Group is null || !string.Equals(currentVal.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
-                        return null;
-                    var next = currentVal with { Group = null };
-                    return new MutationDraft(TodoJson.SerializeListValue(next), RemoveGroup: true);
-                },
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-            count++;
-        }
+                var (createdAtMs, nowIso) = AllocateStamp();
+                await store.MutateRecordAndEnqueueAsync(
+                    rec.Id,
+                    TodoRecordKind.List,
+                    localOnly,
+                    createdAtMs,
+                    nowIso,
+                    existing =>
+                    {
+                        if (existing is null || existing.DeletedAt is not null)
+                            return null;
+                        var currentVal = TodoJson.ParseListValue(existing.ValueJson);
+                        if (currentVal?.Group is null || !string.Equals(currentVal.Group.Id, normalizedGroupId, StringComparison.OrdinalIgnoreCase))
+                            return null;
+                        var next = currentVal with { Group = null };
+                        return new MutationDraft(TodoJson.SerializeListValue(next), RemoveGroup: true);
+                    },
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                count++;
+            }
 
-        if (count > 0)
-        {
-            var currentPrefs = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
-            var updatedPrefs = currentPrefs.WithRemovedGroup(normalizedGroupId);
-            if (!updatedPrefs.ValueEquals(currentPrefs))
-                await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updatedPrefs.ToJson(), cancellationToken).ConfigureAwait(false);
-        }
-        return count;
+            if (count > 0)
+            {
+                var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+                var currentPrefs = ListGroupPreferences.Parse(raw);
+                var updatedPrefs = currentPrefs.WithRemovedGroup(normalizedGroupId);
+                if (!updatedPrefs.ValueEquals(currentPrefs))
+                    await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updatedPrefs.ToJson(), cancellationToken).ConfigureAwait(false);
+            }
+            return count;
+        }, cancellationToken);
     }
 
-    private async Task ExpandGroupIfCollapsedAsync(string groupId, CancellationToken cancellationToken)
+    private static async Task ExpandGroupIfCollapsedAsync(SqliteTodoStore store, string groupId, CancellationToken cancellationToken)
     {
-        var current = await GetListGroupPreferencesAsync(cancellationToken).ConfigureAwait(false);
+        var raw = await store.GetMetaValueAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
+        var current = ListGroupPreferences.Parse(raw);
         if (!current.IsCollapsed(groupId))
             return;
         var updated = current.WithCollapsed(groupId, false);
-        await _activeStore.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
+        await store.SetMetaValueAsync(ListGroupPrefsMetaKey, updated.ToJson(), cancellationToken).ConfigureAwait(false);
     }
 
-    private async Task<IReadOnlyList<string>> GetCurrentBucketIdsAsync(ListGroupPreferences prefs, CancellationToken cancellationToken)
+    private static async Task<IReadOnlyList<string>> GetCurrentBucketIdsAsync(SqliteTodoStore store, ListGroupPreferences prefs, CancellationToken cancellationToken)
     {
-        var records = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+        var records = await store.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
         var listItems = new List<TodoListItem>();
         var updatedAtById = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var rec in records)
@@ -534,16 +687,14 @@ public sealed class TodoRepository : IAsyncDisposable
 
     public Task<bool> DeleteListAsync(string listId, CancellationToken cancellationToken = default)
     {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var (createdAtMs, nowIso) = AllocateStamp(reserve: 64);
-        return _activeStore.DeleteListAndMoveTasksToInboxAsync(
-            listId,
-            IsLocalOnly,
-            createdAtMs,
-            nowIso,
+        return Task.Run(
+            () => store.DeleteListAndMoveTasksToInboxAsync(listId, localOnly, createdAtMs, nowIso, cancellationToken),
             cancellationToken);
     }
 
-    public async Task<string> CreateTaskAsync(
+    public Task<string> CreateTaskAsync(
         string title,
         string? listId = null,
         bool important = false,
@@ -556,6 +707,7 @@ public sealed class TodoRepository : IAsyncDisposable
         if (string.IsNullOrEmpty(trimmed))
             throw new ArgumentException("待办标题不能为空", nameof(title));
 
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var resolvedToday = today ?? DateOnly.FromDateTime(DateTime.Now);
         var taskId = Guid.NewGuid().ToString("D").ToLowerInvariant();
         var (createdAtMs, nowIso) = AllocateStamp();
@@ -571,49 +723,76 @@ public sealed class TodoRepository : IAsyncDisposable
         };
 
         var json = TodoJson.SerializeTaskValue(taskValue);
-        await _activeStore.MutateRecordAndEnqueueAsync(
-            taskId,
-            TodoRecordKind.Task,
-            IsLocalOnly,
-            createdAtMs,
-            nowIso,
-            _ => new MutationDraft(json),
-            cancellationToken: cancellationToken).ConfigureAwait(false);
+        return Task.Run(async () =>
+        {
+            await store.MutateRecordAndEnqueueAsync(
+                taskId,
+                TodoRecordKind.Task,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                _ => new MutationDraft(json),
+                cancellationToken: cancellationToken).ConfigureAwait(false);
 
-        return taskId;
+            return taskId;
+        }, cancellationToken);
     }
 
-    public async Task<RecurringCompletionOutcome?> ToggleTaskCompletedAsync(
+    public Task<RecurringCompletionOutcome?> ToggleTaskCompletedAsync(
         string taskId,
         DateOnly today,
         CancellationToken cancellationToken = default)
     {
-        var existing = await _activeStore.GetRecordAsync(taskId, cancellationToken).ConfigureAwait(false);
-        var parsed = existing is not null ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
-        if (parsed is null)
-            return null;
+        var (store, partition, _, localOnly) = SnapshotPartitionState();
+        return Task.Run(async () =>
+        {
+            var existing = await store.GetRecordAsync(taskId, cancellationToken).ConfigureAwait(false);
+            var parsed = existing is not null ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
+            if (parsed is null)
+                return null;
 
-        var targetStatus = parsed.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed;
+            var targetStatus = parsed.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed;
+            var (createdAtMs, nowIso) = AllocateStamp(reserve: 2);
+
+            return await store.CompleteTaskAtomicallyAsync(
+                taskId,
+                targetStatus,
+                localOnly,
+                today,
+                partition.Subject,
+                createdAtMs,
+                nowIso,
+                cancellationToken).ConfigureAwait(false);
+        }, cancellationToken);
+    }
+
+    public Task<bool> MarkTaskCompletedAsync(
+        string taskId,
+        DateOnly today,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, partition, _, localOnly) = SnapshotPartitionState();
         var (createdAtMs, nowIso) = AllocateStamp(reserve: 2);
-
-        return await _activeStore.CompleteTaskAtomicallyAsync(
-            taskId,
-            targetStatus,
-            IsLocalOnly,
-            today,
-            _activePartition.Subject,
-            createdAtMs,
-            nowIso,
-            cancellationToken).ConfigureAwait(false);
+        return Task.Run(
+            () => store.MarkTaskCompletedAtomicallyAsync(
+                taskId,
+                today,
+                localOnly,
+                partition.Subject,
+                createdAtMs,
+                nowIso,
+                cancellationToken),
+            cancellationToken);
     }
 
     public Task ToggleTaskImportantAsync(string taskId, CancellationToken cancellationToken = default)
     {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var (createdAtMs, nowIso) = AllocateStamp();
-        return _activeStore.MutateRecordAndEnqueueAsync(
+        return Task.Run(() => store.MutateRecordAndEnqueueAsync(
             taskId,
             TodoRecordKind.Task,
-            IsLocalOnly,
+            localOnly,
             createdAtMs,
             nowIso,
             existing =>
@@ -627,17 +806,18 @@ public sealed class TodoRepository : IAsyncDisposable
                 };
                 return new MutationDraft(TodoJson.SerializeTaskValue(next));
             },
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken), cancellationToken);
     }
 
     public Task ToggleTaskMyDayAsync(string taskId, DateOnly today, CancellationToken cancellationToken = default)
     {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var todayKey = TodoJson.FormatDateKey(today);
         var (createdAtMs, nowIso) = AllocateStamp();
-        return _activeStore.MutateRecordAndEnqueueAsync(
+        return Task.Run(() => store.MutateRecordAndEnqueueAsync(
             taskId,
             TodoRecordKind.Task,
-            IsLocalOnly,
+            localOnly,
             createdAtMs,
             nowIso,
             existing =>
@@ -649,7 +829,7 @@ public sealed class TodoRepository : IAsyncDisposable
                 var next = current with { MyDayDate = isInMyDay ? null : todayKey };
                 return new MutationDraft(TodoJson.SerializeTaskValue(next));
             },
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken), cancellationToken);
     }
 
     public Task UpdateTaskDetailsAsync(
@@ -669,13 +849,14 @@ public sealed class TodoRepository : IAsyncDisposable
         DateOnly? today = null,
         CancellationToken cancellationToken = default)
     {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var resolvedToday = today ?? DateOnly.FromDateTime(DateTime.Now);
         var (createdAtMs, nowIso) = AllocateStamp();
 
-        return _activeStore.MutateRecordAndEnqueueAsync(
+        return Task.Run(() => store.MutateRecordAndEnqueueAsync(
             taskId,
             TodoRecordKind.Task,
-            IsLocalOnly,
+            localOnly,
             createdAtMs,
             nowIso,
             existing =>
@@ -741,7 +922,7 @@ public sealed class TodoRepository : IAsyncDisposable
 
                 return new MutationDraft(TodoJson.SerializeTaskValue(next));
             },
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken), cancellationToken);
     }
 
     public Task SnoozeTaskReminderAsync(
@@ -799,245 +980,294 @@ public sealed class TodoRepository : IAsyncDisposable
             .ToList();
     }
 
-    public Task<bool> ApplyServerRecordAsync(SyncRecord serverRecord, CancellationToken cancellationToken = default) =>
-        _activeStore.UpsertAuthoritativeRecordAsync(serverRecord, cancellationToken);
-
-    public async Task<string> ExportBackupJsonAsync(CancellationToken cancellationToken = default)
+    public Task<bool> ApplyServerRecordAsync(SyncRecord serverRecord, CancellationToken cancellationToken = default)
     {
-        var activeRecords = await _activeStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
-        return TodoBackupService.SerializeExport(activeRecords);
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(() => store.UpsertAuthoritativeRecordAsync(serverRecord, cancellationToken), cancellationToken);
     }
 
-    public async Task<TodoBackupImportOutcome> ImportBackupJsonAsync(
+    public Task<string> ExportBackupJsonAsync(CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(async () =>
+        {
+            var activeRecords = await store.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+            return TodoBackupService.SerializeExport(activeRecords);
+        }, cancellationToken);
+    }
+
+    public Task<TodoBackupImportOutcome> ImportBackupJsonAsync(
         string rawJson,
         CancellationToken cancellationToken = default)
     {
-        var backup = TodoBackupService.ParseBackupJson(rawJson);
-        var subject = _activePartition.Subject;
-        var listIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-
-        var listsImported = 0;
-        var tasksImported = 0;
-        var skippedInvalid = 0;
-        var skippedDuplicate = 0;
-
-        var listRecords = backup.Records.Where(r => r.Kind == TodoRecordKind.List).ToList();
-        var taskRecords = backup.Records.Where(r => r.Kind == TodoRecordKind.Task).ToList();
-
-        foreach (var rec in listRecords)
+        var (store, partition, _, localOnly) = SnapshotPartitionState();
+        return Task.Run(async () =>
         {
-            if (rec.DeletedAt is not null || rec.Value.ValueKind != System.Text.Json.JsonValueKind.Object)
+            var backup = TodoBackupService.ParseBackupJson(rawJson);
+            var subject = partition.Subject;
+            var listIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+            var listsImported = 0;
+            var tasksImported = 0;
+            var skippedInvalid = 0;
+            var skippedDuplicate = 0;
+
+            var existingIds = await store.GetAllRecordIdsAsync(cancellationToken).ConfigureAwait(false);
+            var listRecords = backup.Records.Where(r => r.Kind == TodoRecordKind.List).ToList();
+            var taskRecords = backup.Records.Where(r => r.Kind == TodoRecordKind.Task).ToList();
+
+            foreach (var rec in listRecords)
             {
-                skippedInvalid++;
-                continue;
+                if (rec.DeletedAt is not null || rec.Value.ValueKind != System.Text.Json.JsonValueKind.Object)
+                {
+                    skippedInvalid++;
+                    continue;
+                }
+
+                var parsedList = TodoJson.ParseListValue(rec.Value.GetRawText());
+                if (parsedList is null || string.IsNullOrWhiteSpace(parsedList.Title))
+                {
+                    skippedInvalid++;
+                    continue;
+                }
+
+                var destListId = TodoBackupService.DeterministicBackupImportId(subject, rec.Id);
+                listIdMap[rec.Id] = destListId;
+
+                if (existingIds.Contains(destListId))
+                {
+                    skippedDuplicate++;
+                    continue;
+                }
+
+                var (createdAtMs, nowIso) = AllocateStamp();
+                var mutId = TodoBackupService.DeterministicBackupImportId($"{subject}:mut", rec.Id);
+                await store.MutateRecordAndEnqueueAsync(
+                    destListId,
+                    TodoRecordKind.List,
+                    localOnly,
+                    createdAtMs,
+                    nowIso,
+                    _ => new MutationDraft(TodoJson.SerializeListValue(parsedList)),
+                    mutationIdOverride: mutId,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                existingIds.Add(destListId);
+                listsImported++;
             }
 
-            var parsedList = TodoJson.ParseListValue(rec.Value.GetRawText());
-            if (parsedList is null || string.IsNullOrWhiteSpace(parsedList.Title))
+            foreach (var rec in taskRecords)
             {
-                skippedInvalid++;
-                continue;
+                if (rec.DeletedAt is not null || rec.Value.ValueKind != System.Text.Json.JsonValueKind.Object)
+                {
+                    skippedInvalid++;
+                    continue;
+                }
+
+                var parsedTask = TodoJson.ParseTaskValue(rec.Value.GetRawText());
+                if (parsedTask is null || string.IsNullOrWhiteSpace(parsedTask.Title))
+                {
+                    skippedInvalid++;
+                    continue;
+                }
+
+                var destTaskId = TodoBackupService.DeterministicBackupImportId(subject, rec.Id);
+                if (existingIds.Contains(destTaskId))
+                {
+                    skippedDuplicate++;
+                    continue;
+                }
+
+                var mappedListId = parsedTask.ListId is not null && listIdMap.TryGetValue(parsedTask.ListId, out var mapped)
+                    ? mapped
+                    : null;
+                // Drop environment-bound attachment pointers on backup import; portable text/structure remain intact.
+                var sanitizedTask = parsedTask with
+                {
+                    ListId = mappedListId,
+                    Attachments = null,
+                };
+
+                var (createdAtMs, nowIso) = AllocateStamp();
+                var mutId = TodoBackupService.DeterministicBackupImportId($"{subject}:mut", rec.Id);
+                await store.MutateRecordAndEnqueueAsync(
+                    destTaskId,
+                    TodoRecordKind.Task,
+                    localOnly,
+                    createdAtMs,
+                    nowIso,
+                    _ => new MutationDraft(TodoJson.SerializeTaskValue(sanitizedTask)),
+                    mutationIdOverride: mutId,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                existingIds.Add(destTaskId);
+                tasksImported++;
             }
 
-            var destListId = TodoBackupService.DeterministicBackupImportId(subject, rec.Id);
-            listIdMap[rec.Id] = destListId;
-
-            var existing = await _activeStore.GetRecordAsync(destListId, cancellationToken).ConfigureAwait(false);
-            if (existing is not null)
-            {
-                skippedDuplicate++;
-                continue;
-            }
-
-            var (createdAtMs, nowIso) = AllocateStamp();
-            var mutId = TodoBackupService.DeterministicBackupImportId($"{subject}:mut", rec.Id);
-            await _activeStore.MutateRecordAndEnqueueAsync(
-                destListId,
-                TodoRecordKind.List,
-                IsLocalOnly,
-                createdAtMs,
-                nowIso,
-                _ => new MutationDraft(TodoJson.SerializeListValue(parsedList)),
-                mutationIdOverride: mutId,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-            listsImported++;
-        }
-
-        foreach (var rec in taskRecords)
-        {
-            if (rec.DeletedAt is not null || rec.Value.ValueKind != System.Text.Json.JsonValueKind.Object)
-            {
-                skippedInvalid++;
-                continue;
-            }
-
-            var parsedTask = TodoJson.ParseTaskValue(rec.Value.GetRawText());
-            if (parsedTask is null || string.IsNullOrWhiteSpace(parsedTask.Title))
-            {
-                skippedInvalid++;
-                continue;
-            }
-
-            var destTaskId = TodoBackupService.DeterministicBackupImportId(subject, rec.Id);
-            var existing = await _activeStore.GetRecordAsync(destTaskId, cancellationToken).ConfigureAwait(false);
-            if (existing is not null)
-            {
-                skippedDuplicate++;
-                continue;
-            }
-
-            var mappedListId = parsedTask.ListId is not null && listIdMap.TryGetValue(parsedTask.ListId, out var mapped)
-                ? mapped
-                : null;
-            // Drop environment-bound attachment pointers on backup import; portable text/structure remain intact.
-            var sanitizedTask = parsedTask with
-            {
-                ListId = mappedListId,
-                Attachments = null,
-            };
-
-            var (createdAtMs, nowIso) = AllocateStamp();
-            var mutId = TodoBackupService.DeterministicBackupImportId($"{subject}:mut", rec.Id);
-            await _activeStore.MutateRecordAndEnqueueAsync(
-                destTaskId,
-                TodoRecordKind.Task,
-                IsLocalOnly,
-                createdAtMs,
-                nowIso,
-                _ => new MutationDraft(TodoJson.SerializeTaskValue(sanitizedTask)),
-                mutationIdOverride: mutId,
-                cancellationToken: cancellationToken).ConfigureAwait(false);
-            tasksImported++;
-        }
-
-        return new TodoBackupImportOutcome(listsImported, tasksImported, skippedInvalid, skippedDuplicate);
+            return new TodoBackupImportOutcome(listsImported, tasksImported, skippedInvalid, skippedDuplicate);
+        }, cancellationToken);
     }
 
     public Task DeleteTaskAsync(string taskId, CancellationToken cancellationToken = default)
     {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
         var (createdAtMs, nowIso) = AllocateStamp();
-        return _activeStore.MutateRecordAndEnqueueAsync(
+        return Task.Run(() => store.MutateRecordAndEnqueueAsync(
             taskId,
             TodoRecordKind.Task,
-            IsLocalOnly,
+            localOnly,
             createdAtMs,
             nowIso,
             _ => new MutationDraft(null, IsDelete: true),
-            cancellationToken: cancellationToken);
+            cancellationToken: cancellationToken), cancellationToken);
     }
 
-    public async Task<int> GetMigratableGuestCountAsync(CancellationToken cancellationToken = default)
+    public Task<int> GetMigratableGuestCountAsync(CancellationToken cancellationToken = default)
     {
-        if (IsLocalOnly)
+        var (store, partition, _, isLocalOnly) = SnapshotPartitionState();
+        return Task.Run(
+            () => ComputeMigratableGuestCountAsync(store, partition, isLocalOnly, cancellationToken),
+            cancellationToken);
+    }
+
+    private async Task<int> ComputeMigratableGuestCountAsync(
+        SqliteTodoStore destinationStore,
+        TodoPartitionKey partition,
+        bool isLocalOnly,
+        CancellationToken cancellationToken)
+    {
+        if (isLocalOnly)
             return 0;
 
         await using var guestStore = new SqliteTodoStore(TodoPartitionKey.Guest(), _storageRoot);
+        if (!guestStore.DatabaseFileExists)
+            return 0;
+
         var guestRecords = await guestStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
         if (guestRecords.Count == 0)
             return 0;
 
+        var existingIds = await destinationStore.GetAllRecordIdsAsync(cancellationToken).ConfigureAwait(false);
         var count = 0;
-        var uid = _activePartition.Subject;
+        var uid = partition.Subject;
         foreach (var guest in guestRecords)
         {
             var destId = TodoRecurrenceEngine.DeterministicMigrationId(uid, guest.Id);
-            var existing = await _activeStore.GetRecordAsync(destId, cancellationToken).ConfigureAwait(false);
-            if (existing is null)
+            if (!existingIds.Contains(destId))
                 count++;
         }
 
         return count;
     }
 
-    public async Task<GuestMigrationOutcome> MigrateGuestDataToActiveAccountAsync(CancellationToken cancellationToken = default)
+    public Task<GuestMigrationOutcome> MigrateGuestDataToActiveAccountAsync(CancellationToken cancellationToken = default)
     {
-        if (IsLocalOnly)
-            return new GuestMigrationOutcome(0, 0);
-
-        await using var guestStore = new SqliteTodoStore(TodoPartitionKey.Guest(), _storageRoot);
-        var guestRecords = await guestStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
-        if (guestRecords.Count == 0)
-            return new GuestMigrationOutcome(0, 0);
-
-        var uid = _activePartition.Subject;
-        var liveListIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var listsMigrated = 0;
-        var tasksMigrated = 0;
-
-        var guestLists = guestRecords.Where(r => r.Kind == TodoRecordKind.List && !string.IsNullOrWhiteSpace(r.ValueJson)).ToList();
-        var guestTasks = guestRecords.Where(r => r.Kind == TodoRecordKind.Task && !string.IsNullOrWhiteSpace(r.ValueJson)).ToList();
-
-        foreach (var list in guestLists)
+        var (store, partition, gen, isLocalOnly) = SnapshotPartitionState();
+        return Task.Run(async () =>
         {
-            var destListId = TodoRecurrenceEngine.DeterministicMigrationId(uid, list.Id);
-            var existing = await _activeStore.GetRecordAsync(destListId, cancellationToken).ConfigureAwait(false);
-            if (existing is null)
+            if (isLocalOnly)
+                return new GuestMigrationOutcome(0, 0);
+
+            await using var guestStore = new SqliteTodoStore(TodoPartitionKey.Guest(), _storageRoot);
+            if (!guestStore.DatabaseFileExists)
+                return new GuestMigrationOutcome(0, 0);
+
+            var guestRecords = await guestStore.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+            if (guestRecords.Count == 0)
+                return new GuestMigrationOutcome(0, 0);
+
+            var uid = partition.Subject;
+            var liveListIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var listsMigrated = 0;
+            var tasksMigrated = 0;
+
+            var existingRecords = await store.GetAllRecordsAsync(includeDeleted: true, cancellationToken).ConfigureAwait(false);
+            var existingById = existingRecords.ToDictionary(r => r.Id, StringComparer.OrdinalIgnoreCase);
+
+            var guestLists = guestRecords.Where(r => r.Kind == TodoRecordKind.List && !string.IsNullOrWhiteSpace(r.ValueJson)).ToList();
+            var guestTasks = guestRecords.Where(r => r.Kind == TodoRecordKind.Task && !string.IsNullOrWhiteSpace(r.ValueJson)).ToList();
+
+            foreach (var list in guestLists)
             {
+                var destListId = TodoRecurrenceEngine.DeterministicMigrationId(uid, list.Id);
+                if (!existingById.TryGetValue(destListId, out var existing))
+                {
+                    var (createdAtMs, nowIso) = AllocateStamp();
+                    var mutId = TodoRecurrenceEngine.DeterministicMigrationId($"{uid}:mut", list.Id);
+                    await store.MutateRecordAndEnqueueAsync(
+                        destListId,
+                        TodoRecordKind.List,
+                        localOnly: false,
+                        createdAtMs,
+                        nowIso,
+                        _ => new MutationDraft(list.ValueJson),
+                        mutationIdOverride: mutId,
+                        cancellationToken).ConfigureAwait(false);
+                    liveListIdMap[list.Id] = destListId;
+                    listsMigrated++;
+                }
+                else if (existing.DeletedAt is null && existing.ValueJson is not null)
+                {
+                    liveListIdMap[list.Id] = destListId;
+                }
+            }
+
+            foreach (var task in guestTasks)
+            {
+                var destTaskId = TodoRecurrenceEngine.DeterministicMigrationId(uid, task.Id);
+                if (existingById.ContainsKey(destTaskId))
+                    continue;
+
+                var parsedTask = TodoJson.ParseTaskValue(task.ValueJson);
+                if (parsedTask is null)
+                    continue;
+
+                var mappedListId = parsedTask.ListId is not null && liveListIdMap.TryGetValue(parsedTask.ListId, out var destList)
+                    ? destList
+                    : null;
+                var migratedJson = string.Equals(parsedTask.ListId, mappedListId, StringComparison.OrdinalIgnoreCase)
+                    ? task.ValueJson!
+                    : TodoJson.SerializeTaskValue(parsedTask with { ListId = mappedListId });
+
                 var (createdAtMs, nowIso) = AllocateStamp();
-                var mutId = TodoRecurrenceEngine.DeterministicMigrationId($"{uid}:mut", list.Id);
-                await _activeStore.MutateRecordAndEnqueueAsync(
-                    destListId,
-                    TodoRecordKind.List,
+                var mutId = TodoRecurrenceEngine.DeterministicMigrationId($"{uid}:mut", task.Id);
+                await store.MutateRecordAndEnqueueAsync(
+                    destTaskId,
+                    TodoRecordKind.Task,
                     localOnly: false,
                     createdAtMs,
                     nowIso,
-                    _ => new MutationDraft(list.ValueJson),
+                    _ => new MutationDraft(migratedJson),
                     mutationIdOverride: mutId,
                     cancellationToken).ConfigureAwait(false);
-                liveListIdMap[list.Id] = destListId;
-                listsMigrated++;
+                tasksMigrated++;
             }
-            else if (existing.DeletedAt is null && existing.ValueJson is not null)
+
+            lock (_partitionStateLock)
             {
-                liveListIdMap[list.Id] = destListId;
+                if (_partitionGeneration == gen)
+                {
+                    _cachedMigratableGuestCount = 0;
+                    _cachedMigratableGuestGen = gen;
+                }
             }
-        }
 
-        foreach (var task in guestTasks)
-        {
-            var destTaskId = TodoRecurrenceEngine.DeterministicMigrationId(uid, task.Id);
-            var existing = await _activeStore.GetRecordAsync(destTaskId, cancellationToken).ConfigureAwait(false);
-            if (existing is not null)
-                continue;
-
-            var parsedTask = TodoJson.ParseTaskValue(task.ValueJson);
-            if (parsedTask is null)
-                continue;
-
-            var mappedListId = parsedTask.ListId is not null && liveListIdMap.TryGetValue(parsedTask.ListId, out var destList)
-                ? destList
-                : null;
-            var migratedJson = string.Equals(parsedTask.ListId, mappedListId, StringComparison.OrdinalIgnoreCase)
-                ? task.ValueJson!
-                : TodoJson.SerializeTaskValue(parsedTask with { ListId = mappedListId });
-
-            var (createdAtMs, nowIso) = AllocateStamp();
-            var mutId = TodoRecurrenceEngine.DeterministicMigrationId($"{uid}:mut", task.Id);
-            await _activeStore.MutateRecordAndEnqueueAsync(
-                destTaskId,
-                TodoRecordKind.Task,
-                localOnly: false,
-                createdAtMs,
-                nowIso,
-                _ => new MutationDraft(migratedJson),
-                mutationIdOverride: mutId,
-                cancellationToken).ConfigureAwait(false);
-            tasksMigrated++;
-        }
-
-        return new GuestMigrationOutcome(listsMigrated, tasksMigrated);
+            return new GuestMigrationOutcome(listsMigrated, tasksMigrated);
+        }, cancellationToken);
     }
 
     public async Task<SyncRunResult?> SyncNowAsync(TodoSyncEngine syncEngine, CancellationToken cancellationToken = default)
     {
-        if (IsLocalOnly)
+        var (store, partition, _, isLocalOnly) = SnapshotPartitionState();
+        if (isLocalOnly || !string.Equals(partition.DeploymentKey, syncEngine.DeploymentKey, StringComparison.Ordinal))
             return null;
 
-        return await syncEngine.SyncPartitionAsync(_activeStore, _activePartition.Subject, cancellationToken).ConfigureAwait(false);
+        return await syncEngine.SyncPartitionAsync(store, partition.Subject, cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<IReadOnlyList<OutboxMutation>> GetOutboxAsync(CancellationToken cancellationToken = default) =>
-        _activeStore.GetOutboxAsync(cancellationToken);
+    public Task<IReadOnlyList<OutboxMutation>> GetOutboxAsync(CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, _) = SnapshotPartitionState();
+        return Task.Run(() => store.GetOutboxAsync(cancellationToken), cancellationToken);
+    }
 
     private (long CreatedAtMs, string NowIso) AllocateStamp(long reserve = 1)
     {
@@ -1053,6 +1283,11 @@ public sealed class TodoRepository : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        await _activeStore.DisposeAsync().ConfigureAwait(false);
+        SqliteTodoStore store;
+        lock (_partitionStateLock)
+        {
+            store = _activeStore;
+        }
+        await store.DisposeAsync().ConfigureAwait(false);
     }
 }

@@ -7,7 +7,7 @@
   - **Android**：`apps/android`（Jetpack Compose + Material 3）
   - **iOS**：`apps/ios`（SwiftUI，与 `apps/macos` 共享 `apps/ios/Shared` 与核心服务）
   - **macOS**：`apps/macos`（原生三栏 SwiftUI + App Sandbox / Mac App Store 架构）
-  - **Windows**：`apps/windows`（.NET 10 LTS + WinUI 3 Single-Project MSIX，`YunleTodo.Core` + `YunleTodo.App`，复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`）
+  - **Windows**：`apps/windows`（.NET 10 LTS + WinUI 3 Single-Project MSIX，应用名 `YunTodo`，`YunleTodo.Core` + `YunleTodo.App`，复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`）
 - 如涉及接口、数据结构或同步协议变更，应在同一轮一并更新 `apps/server` 及 `docs/` 对应文档。
 - 各端应保持**产品语义、文案、状态流转与边界保护**（切换账号、退出登录、重新授权、离线幂等去重）一致，同时尊重各自原生 UI 习惯。
 

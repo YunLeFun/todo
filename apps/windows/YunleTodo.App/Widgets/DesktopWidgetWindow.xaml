@@ -111,7 +111,7 @@
             </Border>
 
             <!-- Task Cards / Empty State -->
-            <Grid Grid.Row="2">
+            <Grid x:Name="WidgetTasksHost" Grid.Row="2">
                 <ScrollViewer x:Name="WidgetTasksScroll" VerticalScrollBarVisibility="Auto">
                     <StackPanel x:Name="WidgetTasksPanel" Spacing="5" />
                 </ScrollViewer>

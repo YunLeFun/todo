@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Text.Json;
 using Microsoft.UI;
@@ -13,6 +14,7 @@ using Windows.ApplicationModel.DataTransfer;
 using Windows.Graphics;
 using Windows.Storage.Pickers;
 using Windows.System;
+using Windows.UI;
 using WinRT.Interop;
 using Yunle.Auth;
 using YunleTodo.App.Services;
@@ -36,19 +38,75 @@ public sealed partial class MainWindow : Window
         ClearSearch,
         ClearTagFilter,
         OpenMyDaySuggestions,
+        RetrySharedLoad,
     }
+
+    [Flags]
+    private enum UiRefreshScope
+    {
+        None = 0,
+        Account = 1 << 0,
+        SidebarStructure = 1 << 1,
+        SidebarSelection = 1 << 2,
+        HeaderAndTheme = 1 << 3,
+        TaskList = 1 << 4,
+        TagFilterStrip = 1 << 5,
+        Inspector = 1 << 6,
+        Autocomplete = 1 << 7,
+        Banners = 1 << 8,
+        TitleBarTheme = 1 << 9,
+        All = Account
+            | SidebarStructure
+            | SidebarSelection
+            | HeaderAndTheme
+            | TaskList
+            | TagFilterStrip
+            | Inspector
+            | Autocomplete
+            | Banners
+            | TitleBarTheme,
+    }
+
+    private sealed record SidebarNavVisual(
+        string Key,
+        Border RowBorder,
+        Border Indicator,
+        TextBlock TitleBlock,
+        Color AccentColor);
 
     private readonly App _app;
     private readonly ObservableCollection<SharedListSummary> _sharedLists = [];
-    private readonly ObservableCollection<SharedTaskRecord> _sharedActiveTasks = [];
-    private readonly ObservableCollection<SharedTaskRecord> _sharedCompletedTasks = [];
-    private readonly ObservableCollection<TaskRowViewModel> _personalActiveRows = [];
-    private readonly ObservableCollection<TaskRowViewModel> _personalCompletedRows = [];
-    private readonly ObservableCollection<TaskRowViewModel> _sharedActiveRows = [];
-    private readonly ObservableCollection<TaskRowViewModel> _sharedCompletedRows = [];
+    private readonly List<SharedTaskRecord> _sharedActiveTasks = [];
+    private readonly List<SharedTaskRecord> _sharedCompletedTasks = [];
+    private readonly Dictionary<string, SidebarNavVisual> _personalListVisuals = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TextBlock> _personalListCountBlocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TextBlock> _groupCollapsedCountBlocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SidebarNavVisual> _tagVisuals = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, TextBlock> _tagCountBlocks = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, SidebarNavVisual> _sharedListVisuals = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, string> _groupedQuickAddDrafts = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _viewModesSaveGate = new(1, 1);
+    private string? _pendingViewModesJson;
+    private readonly Lock _uiSyncLock = new();
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _searchDebounceTimer;
     private readonly WindowsDesktopShellService? _desktopShell;
     private readonly DesktopWidgetPreferencesStore _widgetPrefsStore = new();
     private DesktopWidgetWindow? _desktopWidget;
+
+    private const UiRefreshScope ViewSwitchScopes =
+        UiRefreshScope.SidebarSelection
+        | UiRefreshScope.HeaderAndTheme
+        | UiRefreshScope.TagFilterStrip
+        | UiRefreshScope.TaskList
+        | UiRefreshScope.Autocomplete;
+
+    private List<TaskRowViewModel> _personalActiveRows = [];
+    private List<TaskRowViewModel> _personalCompletedRows = [];
+    private List<TaskRowViewModel> _sharedActiveRows = [];
+    private List<TaskRowViewModel> _sharedCompletedRows = [];
+    private TaskRowViewModel? _selectedPersonalRow;
+    private TaskRowViewModel? _selectedSharedRow;
+    private Border? _selectedGroupedCardBorder;
 
     private bool _suppressInspectorEvents;
     private bool _suppressTaskSelectionEvents;
@@ -58,6 +116,14 @@ public sealed partial class MainWindow : Window
     private bool _isSharedSectionCollapsed;
     private SharedListSnapshot? _activeSharedSnapshot;
     private string? _activeSharedEtag;
+    private readonly SemaphoreSlim _sharedCacheMutationGate = new(1, 1);
+    private string? _requestedSharedListId;
+    private long _sharedNavGeneration;
+    private long _sharedFetchSequence;
+    private long _appliedSharedListsIndexSequence;
+    private readonly SharedListCacheOrderTracker _sharedCacheOrder = new();
+    private (string DeploymentKey, string Subject, string ListId, ContentDialog Dialog)? _activeSharedListDialog;
+    private bool _isSharedListLoading;
     private SharedTaskRecord? _selectedSharedTask;
     private readonly Dictionary<string, TodoTaskViewMode> _sharedViewModeByListId = new(StringComparer.Ordinal);
     private string? _draggingGroupId;
@@ -67,6 +133,39 @@ public sealed partial class MainWindow : Window
     private TodoTagFilter _sharedTagFilter = TodoTagFilter.All;
     private ViewThemeSpec _currentTheme = null!;
     private EmptyStateActionMode _emptyStateActionMode = EmptyStateActionMode.None;
+
+    private string _pendingSearchQuery = "";
+    private string? _personalListsStructureSignature;
+    private string? _tagsStructureSignature;
+    private string? _sharedListsStructureSignature;
+    private string? _inspectorLoadedTaskId;
+    private bool _inspectorHasUnsavedEdits;
+    private string? _sharedInspectorLoadedTaskId;
+    private bool _sharedInspectorHasUnsavedEdits;
+
+    private UiRefreshScope _pendingScopes;
+    private bool _pendingViewTransition;
+    private bool _pendingForceContentTransition;
+    private bool _uiSyncScheduled;
+    private bool _suppressQueuedSync;
+    private bool _isDetached;
+
+    private string? _lastSelectedNavKey;
+    private Brush? _lastCanvasTintBrush;
+    private string? _lastAccountAvatarUrl;
+    private bool _hasLastAccountAvatarUrl;
+    private bool? _lastTitleBarDarkTheme;
+    private bool? _lastSidebarDarkTheme;
+    private string? _lastRenderedViewKey;
+    private bool? _lastRenderedIsByTag;
+    private string? _lastTagFilterStripSignature;
+    private string? _lastSharedMembersSignature;
+    private bool _hasLastAutocompleteQuery;
+    private bool _inspectorWasOpen;
+    private bool _personalCompletedRowsDirty = true;
+    private bool _sharedCompletedRowsDirty = true;
+    private ScrollViewer? _activeTasksScrollViewer;
+    private ScrollViewer? _sharedActiveTasksScrollViewer;
 
     private static readonly string ViewModesSettingsPath = System.IO.Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -84,10 +183,16 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         ConfigureTitleBarAndWindow();
 
-        ActiveTasksView.ItemsSource = _personalActiveRows;
-        CompletedTasksView.ItemsSource = _personalCompletedRows;
-        SharedActiveTasksView.ItemsSource = _sharedActiveRows;
-        SharedCompletedTasksView.ItemsSource = _sharedCompletedRows;
+        FluentMotionHelper.EnsureTranslationEnabled(TasksContentHost);
+        FluentMotionHelper.EnsureTranslationEnabled(ViewHeaderTextStack);
+        FluentMotionHelper.EnsureTranslationEnabled(InspectorPaneBorder);
+
+        ActiveTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+        CompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+        PersonalGroupedCompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+        SharedActiveTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+        SharedCompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+        SharedGroupedCompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
         _sharedLists.CollectionChanged += (_, _) => UpdateSharedListsSectionLayout();
         ChecklistView.ItemsSource = ViewModel.SelectedChecklistItems;
         AttachmentsListView.ItemsSource = ViewModel.SelectedAttachments;
@@ -95,8 +200,29 @@ public sealed partial class MainWindow : Window
         LoadPersistedViewModes();
 
         _currentTheme = TodoViewTheme.ResolvePersonalTheme(ViewModel, ViewModel.Today, IsDarkTheme);
-        RootGrid.ActualThemeChanged += (_, _) => SyncAllUiFromViewModel();
+        RootGrid.ActualThemeChanged += (_, _) =>
+        {
+            _lastTagFilterStripSignature = null;
+            _lastCanvasTintBrush = null;
+            _lastSidebarDarkTheme = null;
+            _lastSharedMembersSignature = null;
+            SyncAllUiFromViewModel();
+        };
         ViewModel.PropertyChanged += OnViewModelPropertyChanged;
+        ViewModel.SnapshotReloaded += OnViewModelSnapshotReloaded;
+        ViewModel.Notices.CollectionChanged += OnNoticesCollectionChanged;
+
+        _searchDebounceTimer = DispatcherQueue.CreateTimer();
+        _searchDebounceTimer.Interval = TimeSpan.FromMilliseconds(120);
+        _searchDebounceTimer.IsRepeating = false;
+        _searchDebounceTimer.Tick += (_, _) => ApplyPendingSearchQuery();
+
+        InspectorTitleBox.TextChanged += (_, _) => MarkPersonalInspectorDraftDirty();
+        InspectorNoteBox.TextChanged += (_, _) => MarkPersonalInspectorDraftDirty();
+        InspectorTagsBox.TextChanged += (_, _) => MarkPersonalInspectorDraftDirty();
+        SharedInspectorTitleBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
+        SharedNoteBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
+        SharedTagsBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
 
         try
         {
@@ -184,29 +310,71 @@ public sealed partial class MainWindow : Window
         return Task.CompletedTask;
     }
 
-    public Task HandleToastActionAsync(string action, string taskId)
+    public Task HandleToastActionAsync(string action, string taskId, string? partitionToken = null)
     {
         DispatcherQueue.TryEnqueue(async () =>
         {
+            var currentToken = ViewModel.ActivePartition.PartitionToken;
+            var matchesPartition = !string.IsNullOrEmpty(partitionToken)
+                && string.Equals(partitionToken, currentToken, StringComparison.Ordinal);
+
             if (string.Equals(action, "complete", StringComparison.OrdinalIgnoreCase))
             {
-                await ViewModel.ToggleTaskCompletedAsync(taskId);
+                if (matchesPartition)
+                    await ViewModel.MarkTaskCompletedAsync(taskId);
+                else if (string.IsNullOrEmpty(partitionToken))
+                    RestoreAndActivate();
+                return;
             }
-            else if (string.Equals(action, "snooze15m", StringComparison.OrdinalIgnoreCase))
+
+            if (string.Equals(action, "snooze15m", StringComparison.OrdinalIgnoreCase))
             {
-                await ViewModel.SnoozeTaskReminderAsync(taskId, TimeSpan.FromMinutes(15));
+                if (matchesPartition)
+                    await ViewModel.SnoozeTaskReminderAsync(taskId, TimeSpan.FromMinutes(15));
+                else if (string.IsNullOrEmpty(partitionToken))
+                    RestoreAndActivate();
+                return;
             }
-            else if (string.Equals(action, "open", StringComparison.OrdinalIgnoreCase))
+
+            if (string.Equals(action, "open_myday", StringComparison.OrdinalIgnoreCase))
             {
+                if (!string.IsNullOrEmpty(partitionToken) && !matchesPartition)
+                    return;
+
                 RestoreAndActivate();
+                RunBatchedUiAction(
+                    () =>
+                    {
+                        ExitSharedMode();
+                        ViewModel.SelectSmartFilter(TodoSmartFilter.MyDay);
+                    },
+                    UiRefreshScope.All,
+                    allowViewTransition: true);
+                return;
+            }
+
+            if (string.Equals(action, "open", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrEmpty(partitionToken) && !matchesPartition)
+                    return;
+
+                RestoreAndActivate();
+                if (!matchesPartition)
+                    return;
+
                 var found = ViewModel.GetAllTasksSnapshot()
                     .FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
                 if (found is not null)
                 {
-                    ExitSharedMode();
-                    ViewModel.SelectSmartFilter(TodoSmartFilter.All);
-                    ViewModel.SelectTask(found);
-                    SyncAllUiFromViewModel();
+                    RunBatchedUiAction(
+                        () =>
+                        {
+                            ExitSharedMode();
+                            ViewModel.SelectSmartFilter(TodoSmartFilter.All);
+                            ViewModel.SelectTask(found);
+                        },
+                        UiRefreshScope.All,
+                        allowViewTransition: true);
                 }
             }
         });
@@ -222,6 +390,11 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        _isDetached = true;
+        _searchDebounceTimer?.Stop();
+        ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        ViewModel.SnapshotReloaded -= OnViewModelSnapshotReloaded;
+        ViewModel.Notices.CollectionChanged -= OnNoticesCollectionChanged;
         _desktopShell?.Dispose();
     }
 
@@ -268,13 +441,22 @@ public sealed partial class MainWindow : Window
             ViewModel,
             _widgetPrefsStore,
             onOpenMainWindow: OpenMainWindowFromWidget,
-            onVisibilityChanged: () => DispatcherQueue.TryEnqueue(SyncAllUiFromViewModel));
+            onVisibilityChanged: () => DispatcherQueue.TryEnqueue(UpdateDesktopWidgetToggleIcon));
         _desktopWidget.ShowWidget();
     }
 
     private void HideDesktopWidget()
     {
         _desktopWidget?.HideWidget();
+    }
+
+    private void UpdateDesktopWidgetToggleIcon()
+    {
+        if (_isDetached)
+            return;
+        DesktopWidgetToggleIcon.Foreground = _desktopWidget?.IsWidgetVisible == true
+            ? _currentTheme.AccentBrush
+            : TodoViewTheme.MutedBrush(IsDarkTheme);
     }
 
     private void OpenMainWindowFromWidget(string? taskId)
@@ -286,34 +468,418 @@ public sealed partial class MainWindow : Window
                 .FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
             if (found is not null)
             {
-                ExitSharedMode();
-                ViewModel.SelectSmartFilter(TodoSmartFilter.All);
-                ViewModel.SelectTask(found);
-                SyncAllUiFromViewModel();
+                RunBatchedUiAction(
+                    () =>
+                    {
+                        ExitSharedMode();
+                        ViewModel.SelectSmartFilter(TodoSmartFilter.All);
+                        ViewModel.SelectTask(found);
+                    },
+                    UiRefreshScope.All,
+                    allowViewTransition: true);
             }
         }
     }
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        DispatcherQueue.TryEnqueue(SyncAllUiFromViewModel);
+        var scope = MapPropertyToRefreshScope(e.PropertyName);
+        if (scope != UiRefreshScope.None)
+            ScheduleUiSync(scope);
     }
 
-    private void SyncAllUiFromViewModel()
+    private void OnViewModelSnapshotReloaded(object? sender, EventArgs e)
     {
+        ScheduleUiSync(
+            UiRefreshScope.SidebarStructure
+            | UiRefreshScope.SidebarSelection
+            | UiRefreshScope.HeaderAndTheme
+            | UiRefreshScope.TagFilterStrip
+            | UiRefreshScope.TaskList
+            | UiRefreshScope.Autocomplete
+            | UiRefreshScope.Inspector
+            | UiRefreshScope.Banners);
+    }
+
+    private void OnNoticesCollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        ScheduleUiSync(UiRefreshScope.Banners);
+    }
+
+    private static UiRefreshScope MapPropertyToRefreshScope(string? propertyName) => propertyName switch
+    {
+        null or "" => UiRefreshScope.All,
+        nameof(TodoWorkspaceViewModel.DraftTitle)
+            or nameof(TodoWorkspaceViewModel.DraftNote)
+            or nameof(TodoWorkspaceViewModel.DraftDueDate)
+            or nameof(TodoWorkspaceViewModel.DraftRecurrencePreset)
+            or nameof(TodoWorkspaceViewModel.DraftListId)
+            or nameof(TodoWorkspaceViewModel.DraftTagsText)
+            or nameof(TodoWorkspaceViewModel.DraftReminderEnabled)
+            or nameof(TodoWorkspaceViewModel.DraftReminderDate)
+            or nameof(TodoWorkspaceViewModel.DraftReminderTime) => UiRefreshScope.None,
+        nameof(TodoWorkspaceViewModel.AuthStatus)
+            or nameof(TodoWorkspaceViewModel.AccountDisplayName)
+            or nameof(TodoWorkspaceViewModel.AccountAvatarUrl)
+            or nameof(TodoWorkspaceViewModel.IsSyncing)
+            or nameof(TodoWorkspaceViewModel.LastSyncedText)
+            or nameof(TodoWorkspaceViewModel.PendingOutboxCount) => UiRefreshScope.Account | UiRefreshScope.HeaderAndTheme,
+        nameof(TodoWorkspaceViewModel.MigratableGuestCount)
+            or nameof(TodoWorkspaceViewModel.HasMigratableGuestData)
+            or nameof(TodoWorkspaceViewModel.StatusBannerMessage) => UiRefreshScope.Banners,
+        nameof(TodoWorkspaceViewModel.MyDayCount)
+            or nameof(TodoWorkspaceViewModel.ImportantCount)
+            or nameof(TodoWorkspaceViewModel.PlannedCount)
+            or nameof(TodoWorkspaceViewModel.OverdueCount)
+            or nameof(TodoWorkspaceViewModel.AllActiveCount)
+            or nameof(TodoWorkspaceViewModel.InboxCount) => UiRefreshScope.SidebarSelection | UiRefreshScope.HeaderAndTheme,
+        nameof(TodoWorkspaceViewModel.CurrentFilter)
+            or nameof(TodoWorkspaceViewModel.SelectedListId)
+            or nameof(TodoWorkspaceViewModel.SelectedTagFilter)
+            or nameof(TodoWorkspaceViewModel.CurrentViewTitle)
+            or nameof(TodoWorkspaceViewModel.CurrentViewMode)
+            or nameof(TodoWorkspaceViewModel.InViewTagFilter)
+            or nameof(TodoWorkspaceViewModel.UncategorizedCount)
+            or nameof(TodoWorkspaceViewModel.SearchQuery) =>
+            UiRefreshScope.SidebarSelection
+            | UiRefreshScope.HeaderAndTheme
+            | UiRefreshScope.TagFilterStrip
+            | UiRefreshScope.TaskList
+            | UiRefreshScope.Autocomplete,
+        nameof(TodoWorkspaceViewModel.SelectedTask)
+            or nameof(TodoWorkspaceViewModel.HasSelectedTask)
+            or nameof(TodoWorkspaceViewModel.IsSelectedTaskInMyDay)
+            or nameof(TodoWorkspaceViewModel.IsSelectedTaskImportant)
+            or nameof(TodoWorkspaceViewModel.IsSelectedTaskCompleted) => UiRefreshScope.Inspector,
+        _ => UiRefreshScope.None,
+    };
+
+    private void ScheduleUiSync(
+        UiRefreshScope scope,
+        bool allowViewTransition = false,
+        bool forceContentTransition = false)
+    {
+        if (_isDetached || scope == UiRefreshScope.None)
+            return;
+
+        if (_isDetached)
+            return;
+
+        bool shouldEnqueue;
+        lock (_uiSyncLock)
+        {
+            _pendingScopes |= scope;
+            _pendingViewTransition |= allowViewTransition;
+            _pendingForceContentTransition |= forceContentTransition;
+
+            if (_suppressQueuedSync || _uiSyncScheduled)
+                return;
+
+            _uiSyncScheduled = true;
+            shouldEnqueue = true;
+        }
+
+        if (shouldEnqueue && !DispatcherQueue.TryEnqueue(FlushScheduledUiSync))
+        {
+            lock (_uiSyncLock)
+                _uiSyncScheduled = false;
+        }
+    }
+
+    private void FlushScheduledUiSync()
+    {
+        lock (_uiSyncLock)
+            _uiSyncScheduled = false;
+        FlushPendingUiSync();
+    }
+
+    private void RunBatchedUiAction(
+        Action action,
+        UiRefreshScope extraScopes,
+        bool allowViewTransition = false,
+        bool forceContentTransition = false)
+    {
+        if (_isDetached)
+            return;
+
+        lock (_uiSyncLock)
+            _suppressQueuedSync = true;
+        try
+        {
+            action();
+            lock (_uiSyncLock)
+            {
+                _pendingScopes |= extraScopes;
+                _pendingViewTransition |= allowViewTransition;
+                _pendingForceContentTransition |= forceContentTransition;
+            }
+        }
+        finally
+        {
+            lock (_uiSyncLock)
+                _suppressQueuedSync = false;
+        }
+
+        FlushPendingUiSync();
+    }
+
+    private void AddPendingScopes(UiRefreshScope scopes)
+    {
+        lock (_uiSyncLock)
+            _pendingScopes |= scopes;
+    }
+
+    private void FlushScopeImmediate(
+        UiRefreshScope scopes,
+        bool allowViewTransition = false,
+        bool forceContentTransition = false)
+    {
+        if (_isDetached)
+            return;
+
+        lock (_uiSyncLock)
+        {
+            _pendingScopes |= scopes;
+            _pendingViewTransition |= allowViewTransition;
+            _pendingForceContentTransition |= forceContentTransition;
+        }
+        FlushPendingUiSync();
+    }
+
+    private void SyncAllUiFromViewModel(bool allowViewTransition = false) =>
+        FlushScopeImmediate(UiRefreshScope.All, allowViewTransition: allowViewTransition);
+
+    private bool HasMatchingSharedSnapshot() =>
+        _isSharedMode
+        && _activeSharedSnapshot is not null
+        && !string.IsNullOrWhiteSpace(_requestedSharedListId)
+        && string.Equals(_activeSharedSnapshot.List.Id, _requestedSharedListId, StringComparison.Ordinal);
+
+    private bool IsCurrentSharedRequest(long generation, string listId, string deploymentKey, string? subject) =>
+        !_isDetached
+        && _isSharedMode
+        && _sharedNavGeneration == generation
+        && string.Equals(_requestedSharedListId, listId, StringComparison.Ordinal)
+        && string.Equals(_app.Deployment.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+        && string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal);
+
+    private string? FindRequestedSharedListTitle() =>
+        _sharedLists.FirstOrDefault(l => string.Equals(l.Id, _requestedSharedListId, StringComparison.Ordinal))?.Title;
+
+    private string ComputeCurrentViewKey()
+    {
+        if (_isSharedMode)
+        {
+            var id = _requestedSharedListId ?? _activeSharedListIdForFilter ?? _activeSharedSnapshot?.List.Id ?? "";
+            return $"shared:{id}";
+        }
+        return ViewModel.ActiveViewKey;
+    }
+
+    private void FlushPendingUiSync()
+    {
+        if (_isDetached)
+            return;
+
+        UiRefreshScope scopes;
+        bool shouldAnimateViewTransition;
+        bool forceContentTransition;
+        lock (_uiSyncLock)
+        {
+            scopes = _pendingScopes;
+            shouldAnimateViewTransition = _pendingViewTransition;
+            forceContentTransition = _pendingForceContentTransition;
+            _pendingScopes = UiRefreshScope.None;
+            _pendingViewTransition = false;
+            _pendingForceContentTransition = false;
+        }
+
+        if (scopes == UiRefreshScope.None)
+            return;
+
         var isDark = IsDarkTheme;
         var today = ViewModel.Today;
-        UpdateTitleBarButtonTheme(isDark);
+        var currentViewKey = ComputeCurrentViewKey();
+        var viewChanged = _lastRenderedViewKey is not null
+            && !string.Equals(_lastRenderedViewKey, currentViewKey, StringComparison.Ordinal);
 
-        // Account & Sync Status
+        if ((scopes & UiRefreshScope.TitleBarTheme) != 0 && _lastTitleBarDarkTheme != isDark)
+        {
+            UpdateTitleBarButtonTheme(isDark);
+            _lastTitleBarDarkTheme = isDark;
+        }
+
+        if ((scopes & UiRefreshScope.Account) != 0)
+            SyncAccountSection();
+
+        if ((scopes & UiRefreshScope.HeaderAndTheme) != 0 || (scopes & UiRefreshScope.TaskList) != 0)
+            SyncHeaderAndThemeSection(isDark, today);
+
+        if ((scopes & UiRefreshScope.SidebarStructure) != 0 || _lastSidebarDarkTheme != isDark)
+        {
+            TagsSection.Visibility = ViewModel.Tags.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            RebuildPersonalListsSidebar(isDark);
+            RebuildTagsSidebar(isDark);
+            RebuildSharedListsSidebar(isDark);
+            _lastSidebarDarkTheme = isDark;
+            scopes |= UiRefreshScope.SidebarSelection;
+        }
+        else if ((scopes & UiRefreshScope.SidebarSelection) != 0)
+        {
+            TagsSection.Visibility = ViewModel.Tags.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        }
+
+        if ((scopes & UiRefreshScope.SidebarSelection) != 0)
+            UpdateSidebarSelection(isDark);
+
+        if ((scopes & UiRefreshScope.Banners) != 0)
+            SyncBanners();
+
+        if (_isSharedMode)
+        {
+            if (HasMatchingSharedSnapshot())
+            {
+                var snapshot = _activeSharedSnapshot!;
+                var isByTag = GetCurrentSharedViewMode(snapshot.List.Id) == TodoTaskViewMode.ByTag;
+
+                if ((scopes & UiRefreshScope.HeaderAndTheme) != 0)
+                {
+                    CurrentViewTitleText.Text = snapshot.List.Title;
+                    PendingOutboxBadge.Visibility = Visibility.Collapsed;
+                    MyDaySuggestionsButton.Visibility = Visibility.Collapsed;
+                    SharedManageButton.Visibility = Visibility.Visible;
+                    SharedGroupTagsButton.Visibility = Visibility.Visible;
+                    SharedRefreshButton.Visibility = Visibility.Visible;
+                    SharedManageButton.IsEnabled = true;
+                    SharedGroupTagsButton.IsEnabled = true;
+                    SharedRefreshButton.IsEnabled = !_isSharedListLoading;
+                    QuickAddBox.IsEnabled = true;
+                    RebuildSharedMembersAvatars();
+                    UpdateViewModeToggleVisual(isByTag);
+                }
+
+                if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
+                    RebuildSharedTagFilterStrip(currentViewKey, isDark);
+
+                if ((scopes & UiRefreshScope.TaskList) != 0)
+                    SyncSharedTasksUi(isDark, today, isByTag, viewChanged);
+
+                if ((scopes & UiRefreshScope.Inspector) != 0)
+                    SyncSharedInspectorFromSelection();
+            }
+            else
+            {
+                if ((scopes & UiRefreshScope.HeaderAndTheme) != 0)
+                {
+                    CurrentViewTitleText.Text = FindRequestedSharedListTitle() ?? "共享清单";
+                    PendingOutboxBadge.Visibility = Visibility.Collapsed;
+                    MyDaySuggestionsButton.Visibility = Visibility.Collapsed;
+                    SharedManageButton.Visibility = Visibility.Visible;
+                    SharedGroupTagsButton.Visibility = Visibility.Visible;
+                    SharedRefreshButton.Visibility = Visibility.Visible;
+                    SharedManageButton.IsEnabled = false;
+                    SharedGroupTagsButton.IsEnabled = false;
+                    SharedRefreshButton.IsEnabled = !_isSharedListLoading;
+                    QuickAddBox.IsEnabled = false;
+                    SharedMembersAvatarPanel.Visibility = Visibility.Collapsed;
+                    UpdateViewModeToggleVisual(false);
+                }
+
+                if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
+                    RebuildSharedTagFilterStrip(currentViewKey, isDark);
+
+                if ((scopes & UiRefreshScope.TaskList) != 0)
+                {
+                    ActiveTasksView.Visibility = Visibility.Collapsed;
+                    PersonalGroupedScroll.Visibility = Visibility.Collapsed;
+                    SharedActiveTasksView.Visibility = Visibility.Collapsed;
+                    SharedGroupedScroll.Visibility = Visibility.Collapsed;
+                    ClearSharedActiveRowLists();
+                    ClearSharedCompletedRowLists();
+                    ClearSharedGroupedPanel();
+                    ShowSharedPendingOrErrorState(isDark);
+                }
+
+                if ((scopes & UiRefreshScope.Inspector) != 0)
+                    SyncSharedInspectorFromSelection();
+            }
+        }
+        else
+        {
+            var isByTag = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag;
+
+            if ((scopes & UiRefreshScope.HeaderAndTheme) != 0)
+            {
+                CurrentViewTitleText.Text = ViewModel.CurrentViewTitle;
+                SharedMembersAvatarPanel.Visibility = Visibility.Collapsed;
+                SharedManageButton.Visibility = Visibility.Collapsed;
+                SharedGroupTagsButton.Visibility = Visibility.Collapsed;
+                SharedRefreshButton.Visibility = Visibility.Collapsed;
+                QuickAddBox.IsEnabled = true;
+                MyDaySuggestionsButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.MyDay
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+
+                if (ViewModel.PendingOutboxCount > 0)
+                {
+                    PendingOutboxText.Text = $"待同步 {ViewModel.PendingOutboxCount}";
+                    PendingOutboxBadge.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    PendingOutboxBadge.Visibility = Visibility.Collapsed;
+                }
+
+                UpdateViewModeToggleVisual(isByTag);
+            }
+
+            if ((scopes & UiRefreshScope.TagFilterStrip) != 0)
+                RebuildPersonalTagFilterStrip(currentViewKey, isDark);
+
+            if ((scopes & UiRefreshScope.TaskList) != 0)
+                SyncPersonalTasksUi(isDark, today, isByTag, viewChanged);
+
+            if ((scopes & UiRefreshScope.Inspector) != 0)
+                SyncInspectorFromViewModel();
+        }
+
+        if ((scopes & UiRefreshScope.Autocomplete) != 0)
+            RebuildQuickAddAutocomplete(isDark);
+
+        if ((scopes & UiRefreshScope.TaskList) != 0)
+            _lastRenderedViewKey = currentViewKey;
+
+        if (viewChanged && shouldAnimateViewTransition)
+        {
+            FluentMotionHelper.AnimateViewEntrance(
+                TasksContentHost,
+                ViewHeaderIconBadge,
+                ViewHeaderTextStack);
+        }
+        else if (forceContentTransition)
+        {
+            FluentMotionHelper.AnimateViewEntrance(
+                TasksContentHost,
+                headerIconBadge: null,
+                headerTextStack: null);
+        }
+    }
+
+    private void SyncAccountSection()
+    {
         var isGuest = ViewModel.AuthStatus == AuthSessionStatus.Guest;
         AccountNameText.Text = ViewModel.AccountDisplayName;
         AccountAvatarPicture.DisplayName = ViewModel.AccountDisplayName;
         var allowLoopbackAvatar = IsLoopbackOrigin(_app.Deployment.AuthIssuerUrl);
         var safeAvatar = OAuthProtocol.SanitizeAvatarUrl(ViewModel.AccountAvatarUrl, allowLoopbackAvatar);
-        AccountAvatarPicture.ProfilePicture = safeAvatar is not null && Uri.TryCreate(safeAvatar, UriKind.Absolute, out var avatarUri)
-            ? new BitmapImage(avatarUri)
-            : null;
+        if (!_hasLastAccountAvatarUrl || !string.Equals(_lastAccountAvatarUrl, safeAvatar, StringComparison.Ordinal))
+        {
+            _lastAccountAvatarUrl = safeAvatar;
+            _hasLastAccountAvatarUrl = true;
+            AccountAvatarPicture.ProfilePicture = safeAvatar is not null && Uri.TryCreate(safeAvatar, UriKind.Absolute, out var avatarUri)
+                ? new BitmapImage(avatarUri)
+                : null;
+        }
 
         if (isGuest)
         {
@@ -349,13 +915,30 @@ public sealed partial class MainWindow : Window
         SyncProgressRing.Visibility = ViewModel.IsSyncing ? Visibility.Visible : Visibility.Collapsed;
         UpdateSharedListsSectionLayout();
         UploadAttachmentButton.IsEnabled = !isGuest;
+    }
 
-        // Resolve Theme for Current View
-        _currentTheme = _isSharedMode && _activeSharedSnapshot is not null
-            ? TodoViewTheme.ResolveSharedTheme(_activeSharedSnapshot, isDark)
-            : TodoViewTheme.ResolvePersonalTheme(ViewModel, today, isDark);
+    private void SyncHeaderAndThemeSection(bool isDark, DateOnly today)
+    {
+        if (_isSharedMode)
+        {
+            _currentTheme = HasMatchingSharedSnapshot()
+                ? TodoViewTheme.ResolveSharedTheme(_activeSharedSnapshot!, isDark)
+                : TodoViewTheme.ResolveSharedPlaceholderTheme(
+                    _isSharedListLoading ? "正在加载共享清单..." : "共享清单暂未加载",
+                    isDark);
+        }
+        else
+        {
+            _currentTheme = TodoViewTheme.ResolvePersonalTheme(ViewModel, today, isDark);
+        }
 
-        CanvasThemeTintLayer.Background = _currentTheme.CanvasGradientBrush;
+        FluentMotionHelper.AnimateTintCrossFade(
+            CanvasThemeTintLayerPrev,
+            CanvasThemeTintLayer,
+            _lastCanvasTintBrush,
+            _currentTheme.CanvasGradientBrush);
+        _lastCanvasTintBrush = _currentTheme.CanvasGradientBrush;
+
         ViewHeaderIconBadge.Background = _currentTheme.IconBadgeBackgroundBrush;
         ViewHeaderIcon.Glyph = _currentTheme.IconGlyph;
         ViewHeaderIcon.Foreground = _currentTheme.AccentBrush;
@@ -364,64 +947,10 @@ public sealed partial class MainWindow : Window
             ? _currentTheme.AccentBrush
             : TodoViewTheme.MutedBrush(isDark);
         CurrentViewSubtitleText.Text = _currentTheme.Subtitle;
+    }
 
-        // Smart View Navigation Items
-        UpdateSmartNavItem(
-            TodoSmartFilter.MyDay,
-            NavMyDayBorder,
-            NavMyDayIndicator,
-            NavMyDayIcon,
-            NavMyDayLabel,
-            MyDayCountText,
-            ViewModel.MyDayCount,
-            isOverdueHighlight: false,
-            isDark);
-        UpdateSmartNavItem(
-            TodoSmartFilter.Important,
-            NavImportantBorder,
-            NavImportantIndicator,
-            NavImportantIcon,
-            NavImportantLabel,
-            ImportantCountText,
-            ViewModel.ImportantCount,
-            isOverdueHighlight: false,
-            isDark);
-        UpdateSmartNavItem(
-            TodoSmartFilter.Planned,
-            NavPlannedBorder,
-            NavPlannedIndicator,
-            NavPlannedIcon,
-            NavPlannedLabel,
-            PlannedCountText,
-            ViewModel.PlannedCount,
-            isOverdueHighlight: ViewModel.OverdueCount > 0,
-            isDark);
-        UpdateSmartNavItem(
-            TodoSmartFilter.All,
-            NavAllBorder,
-            NavAllIndicator,
-            NavAllIcon,
-            NavAllLabel,
-            AllCountText,
-            ViewModel.AllActiveCount,
-            isOverdueHighlight: false,
-            isDark);
-        UpdateSmartNavItem(
-            TodoSmartFilter.Inbox,
-            NavInboxBorder,
-            NavInboxIndicator,
-            NavInboxIcon,
-            NavInboxLabel,
-            InboxCountText,
-            ViewModel.InboxCount,
-            isOverdueHighlight: false,
-            isDark);
-
-        TagsSection.Visibility = ViewModel.Tags.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        RebuildPersonalListsSidebar(isDark);
-        RebuildTagsSidebar(isDark);
-        RebuildSharedListsSidebar(isDark);
-
+    private void SyncBanners()
+    {
         GuestMergeInfoBar.IsOpen = ViewModel.HasMigratableGuestData;
         GuestMergeInfoBar.Message = ViewModel.HasMigratableGuestData
             ? $"有 {ViewModel.MigratableGuestCount} 条离线期间的清单/待办尚未合并"
@@ -437,129 +966,472 @@ public sealed partial class MainWindow : Window
             StatusBannerInfoBar.IsOpen = false;
         }
 
-        if (_isSharedMode && _activeSharedSnapshot is not null)
+        NoticesListView.Visibility = ViewModel.Notices.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdateSidebarSelection(bool isDark)
+    {
+        string? nextNavKey = null;
+        Border? nextIndicator = null;
+
+        void TrackSelected(string key, Border indicator)
         {
-            var isByTag = GetCurrentSharedViewMode(_activeSharedSnapshot.List.Id) == TodoTaskViewMode.ByTag;
-            CurrentViewTitleText.Text = _activeSharedSnapshot.List.Title;
-            PendingOutboxBadge.Visibility = Visibility.Collapsed;
-            MyDaySuggestionsButton.Visibility = Visibility.Collapsed;
-            SharedManageButton.Visibility = Visibility.Visible;
-            SharedGroupTagsButton.Visibility = Visibility.Visible;
-            SharedRefreshButton.Visibility = Visibility.Visible;
-            RebuildSharedMembersAvatars();
-            UpdateViewModeToggleVisual(isByTag);
-            RebuildSharedTagFilterStrip(isDark);
+            nextNavKey = key;
+            nextIndicator = indicator;
+        }
 
-            var sharedGroups = isByTag
-                ? TodoTagHelper.GroupTasksByTag(
-                    _sharedActiveTasks,
-                    static t => t.Value?.Tags ?? Array.Empty<string>(),
-                    _activeSharedSnapshot.List.GroupTags,
-                    _sharedTagFilter,
-                    SidebarSearchBox.Text)
-                : [];
+        if (UpdateSmartNavItem(
+            TodoSmartFilter.MyDay,
+            NavMyDayBorder,
+            NavMyDayIndicator,
+            NavMyDayIcon,
+            NavMyDayLabel,
+            MyDayCountText,
+            ViewModel.MyDayCount,
+            isOverdueHighlight: false,
+            isDark))
+        {
+            TrackSelected("smart:MyDay", NavMyDayIndicator);
+        }
 
-            var isEmpty = isByTag
-                ? (sharedGroups.Count == 0 && _sharedCompletedTasks.Count == 0)
-                : (_sharedActiveTasks.Count == 0 && _sharedCompletedTasks.Count == 0);
+        if (UpdateSmartNavItem(
+            TodoSmartFilter.Important,
+            NavImportantBorder,
+            NavImportantIndicator,
+            NavImportantIcon,
+            NavImportantLabel,
+            ImportantCountText,
+            ViewModel.ImportantCount,
+            isOverdueHighlight: false,
+            isDark))
+        {
+            TrackSelected("smart:Important", NavImportantIndicator);
+        }
 
-            if (isEmpty)
+        if (UpdateSmartNavItem(
+            TodoSmartFilter.Planned,
+            NavPlannedBorder,
+            NavPlannedIndicator,
+            NavPlannedIcon,
+            NavPlannedLabel,
+            PlannedCountText,
+            ViewModel.PlannedCount,
+            isOverdueHighlight: ViewModel.OverdueCount > 0,
+            isDark))
+        {
+            TrackSelected("smart:Planned", NavPlannedIndicator);
+        }
+
+        if (UpdateSmartNavItem(
+            TodoSmartFilter.All,
+            NavAllBorder,
+            NavAllIndicator,
+            NavAllIcon,
+            NavAllLabel,
+            AllCountText,
+            ViewModel.AllActiveCount,
+            isOverdueHighlight: false,
+            isDark))
+        {
+            TrackSelected("smart:All", NavAllIndicator);
+        }
+
+        if (UpdateSmartNavItem(
+            TodoSmartFilter.Inbox,
+            NavInboxBorder,
+            NavInboxIndicator,
+            NavInboxIcon,
+            NavInboxLabel,
+            InboxCountText,
+            ViewModel.InboxCount,
+            isOverdueHighlight: false,
+            isDark))
+        {
+            TrackSelected("smart:Inbox", NavInboxIndicator);
+        }
+
+        foreach (var (listId, visual) in _personalListVisuals)
+        {
+            var isSelected = !_isSharedMode
+                && ViewModel.CurrentFilter == TodoSmartFilter.CustomList
+                && string.Equals(ViewModel.SelectedListId, listId, StringComparison.OrdinalIgnoreCase);
+            ApplySidebarVisualSelection(visual, isSelected, isDark);
+            if (isSelected)
+                TrackSelected(visual.Key, visual.Indicator);
+        }
+
+        foreach (var (tag, visual) in _tagVisuals)
+        {
+            var isSelected = !_isSharedMode
+                && ViewModel.CurrentFilter == TodoSmartFilter.Tag
+                && string.Equals(ViewModel.SelectedTagFilter, tag, StringComparison.OrdinalIgnoreCase);
+            ApplySidebarVisualSelection(visual, isSelected, isDark);
+            if (isSelected)
+                TrackSelected(visual.Key, visual.Indicator);
+        }
+
+        var activeSharedId = _requestedSharedListId ?? _activeSharedListIdForFilter ?? _activeSharedSnapshot?.List.Id;
+        foreach (var (sharedId, visual) in _sharedListVisuals)
+        {
+            var isSelected = _isSharedMode && string.Equals(activeSharedId, sharedId, StringComparison.OrdinalIgnoreCase);
+            ApplySidebarVisualSelection(visual, isSelected, isDark);
+            if (isSelected)
+                TrackSelected(visual.Key, visual.Indicator);
+        }
+
+        if (nextNavKey is not null
+            && nextIndicator is not null
+            && !string.Equals(_lastSelectedNavKey, nextNavKey, StringComparison.Ordinal))
+        {
+            FluentMotionHelper.AnimateNavIndicatorIn(nextIndicator);
+        }
+        _lastSelectedNavKey = nextNavKey;
+    }
+
+    private static void ApplySidebarVisualSelection(SidebarNavVisual visual, bool isSelected, bool isDark)
+    {
+        visual.Indicator.Visibility = isSelected ? Visibility.Visible : Visibility.Collapsed;
+        visual.RowBorder.Background = isSelected
+            ? TodoViewTheme.Brush(TodoViewTheme.WithAlpha(visual.AccentColor, isDark ? (byte)38 : (byte)24))
+            : TodoViewTheme.TransparentBrush;
+        visual.TitleBlock.FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal;
+    }
+
+    private void SyncPersonalTasksUi(bool isDark, DateOnly today, bool isByTag, bool viewChanged)
+    {
+        var modeChanged = _lastRenderedIsByTag != isByTag;
+        _lastRenderedIsByTag = isByTag;
+
+        if (viewChanged)
+        {
+            CompletedExpander.IsExpanded = false;
+            PersonalGroupedCompletedExpander.IsExpanded = false;
+            ClearPersonalCompletedRowLists();
+            _personalCompletedRowsDirty = true;
+            ResetPersonalScrollPositions();
+        }
+        else if (modeChanged)
+        {
+            ClearPersonalCompletedRowLists();
+            _personalCompletedRowsDirty = true;
+        }
+
+        var personalGroups = isByTag ? ViewModel.GetActiveTagGroups() : [];
+        var isEmpty = isByTag
+            ? (personalGroups.Count == 0 && ViewModel.CompletedTasks.Count == 0)
+            : (ViewModel.ActiveTasks.Count == 0 && ViewModel.CompletedTasks.Count == 0);
+
+        SharedActiveTasksView.Visibility = Visibility.Collapsed;
+        SharedGroupedScroll.Visibility = Visibility.Collapsed;
+
+        if (isEmpty)
+        {
+            ActiveTasksView.Visibility = Visibility.Collapsed;
+            PersonalGroupedScroll.Visibility = Visibility.Collapsed;
+            ClearPersonalActiveRowLists();
+            ClearPersonalGroupedPanel();
+            ShowEmptyState(isShared: false, isDark);
+            return;
+        }
+
+        EmptyStatePanel.Visibility = Visibility.Collapsed;
+        var hasCompleted = ViewModel.CompletedTasks.Count > 0;
+        var completedHeader = $"已完成 ({ViewModel.CompletedTasks.Count})";
+
+        if (isByTag)
+        {
+            ActiveTasksView.Visibility = Visibility.Collapsed;
+            ClearPersonalActiveRowLists();
+            PersonalGroupedScroll.Visibility = Visibility.Visible;
+            RebuildPersonalGroupedTasks(personalGroups, isDark, today);
+
+            PersonalGroupedCompletedExpander.Visibility = hasCompleted ? Visibility.Visible : Visibility.Collapsed;
+            PersonalGroupedCompletedExpander.Header = completedHeader;
+
+            if (hasCompleted && PersonalGroupedCompletedExpander.IsExpanded)
             {
-                PersonalTasksScroll.Visibility = Visibility.Collapsed;
-                SharedTasksScroll.Visibility = Visibility.Collapsed;
-                ShowEmptyState(isShared: true, isDark);
+                BuildPersonalCompletedTaskRows(isDark, today, PersonalGroupedCompletedTasksView);
+                _personalCompletedRowsDirty = false;
             }
             else
             {
-                EmptyStatePanel.Visibility = Visibility.Collapsed;
-                PersonalTasksScroll.Visibility = Visibility.Collapsed;
-                SharedTasksScroll.Visibility = Visibility.Visible;
-                SyncSharedTaskRows(isDark, today);
-
-                if (isByTag)
-                {
-                    SharedActiveTasksView.Visibility = Visibility.Collapsed;
-                    SharedGroupedTasksPanel.Visibility = Visibility.Visible;
-                    RebuildSharedGroupedTasks(sharedGroups, isDark, today);
-                }
-                else
-                {
-                    SharedGroupedTasksPanel.Visibility = Visibility.Collapsed;
-                    SharedActiveTasksView.Visibility = Visibility.Visible;
-                }
-
-                SharedCompletedExpander.Visibility = _sharedCompletedTasks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-                SharedCompletedExpander.Header = $"已完成 ({_sharedCompletedTasks.Count})";
+                ClearPersonalCompletedRowLists();
+                _personalCompletedRowsDirty = hasCompleted;
             }
-
-            SyncSharedInspectorFromSelection();
         }
         else
         {
-            var isByTag = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag;
-            CurrentViewTitleText.Text = ViewModel.CurrentViewTitle;
-            SharedMembersAvatarPanel.Visibility = Visibility.Collapsed;
-            SharedManageButton.Visibility = Visibility.Collapsed;
-            SharedGroupTagsButton.Visibility = Visibility.Collapsed;
-            SharedRefreshButton.Visibility = Visibility.Collapsed;
-            MyDaySuggestionsButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.MyDay
-                ? Visibility.Visible
-                : Visibility.Collapsed;
+            PersonalGroupedScroll.Visibility = Visibility.Collapsed;
+            ClearPersonalGroupedPanel();
 
-            if (ViewModel.PendingOutboxCount > 0)
+            ActiveTasksView.Visibility = Visibility.Visible;
+            SyncPersonalActiveTaskRows(isDark, today);
+
+            CompletedExpander.Visibility = hasCompleted ? Visibility.Visible : Visibility.Collapsed;
+            CompletedExpander.Header = completedHeader;
+
+            if (hasCompleted && CompletedExpander.IsExpanded)
             {
-                PendingOutboxText.Text = $"待同步 {ViewModel.PendingOutboxCount}";
-                PendingOutboxBadge.Visibility = Visibility.Visible;
+                BuildPersonalCompletedTaskRows(isDark, today, CompletedTasksView);
+                _personalCompletedRowsDirty = false;
             }
             else
             {
-                PendingOutboxBadge.Visibility = Visibility.Collapsed;
+                ClearPersonalCompletedRowLists();
+                _personalCompletedRowsDirty = hasCompleted;
             }
-
-            UpdateViewModeToggleVisual(isByTag);
-            RebuildPersonalTagFilterStrip(isDark);
-
-            var personalGroups = isByTag ? ViewModel.GetActiveTagGroups() : [];
-            var isEmpty = isByTag
-                ? (personalGroups.Count == 0 && ViewModel.CompletedTasks.Count == 0)
-                : (ViewModel.ActiveTasks.Count == 0 && ViewModel.CompletedTasks.Count == 0);
-
-            if (isEmpty)
-            {
-                PersonalTasksScroll.Visibility = Visibility.Collapsed;
-                SharedTasksScroll.Visibility = Visibility.Collapsed;
-                ShowEmptyState(isShared: false, isDark);
-            }
-            else
-            {
-                EmptyStatePanel.Visibility = Visibility.Collapsed;
-                SharedTasksScroll.Visibility = Visibility.Collapsed;
-                PersonalTasksScroll.Visibility = Visibility.Visible;
-                SyncPersonalTaskRows(isDark, today);
-
-                if (isByTag)
-                {
-                    ActiveTasksView.Visibility = Visibility.Collapsed;
-                    PersonalGroupedTasksPanel.Visibility = Visibility.Visible;
-                    RebuildPersonalGroupedTasks(personalGroups, isDark, today);
-                }
-                else
-                {
-                    PersonalGroupedTasksPanel.Visibility = Visibility.Collapsed;
-                    ActiveTasksView.Visibility = Visibility.Visible;
-                }
-
-                CompletedExpander.Visibility = ViewModel.CompletedTasks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-                CompletedExpander.Header = $"已完成 ({ViewModel.CompletedTasks.Count})";
-            }
-
-            SyncInspectorFromViewModel();
         }
-
-        RebuildQuickAddAutocomplete(isDark);
     }
 
-    private void UpdateSmartNavItem(
+    private void SyncSharedTasksUi(bool isDark, DateOnly today, bool isByTag, bool viewChanged)
+    {
+        var modeChanged = _lastRenderedIsByTag != isByTag;
+        _lastRenderedIsByTag = isByTag;
+
+        if (viewChanged)
+        {
+            SharedCompletedExpander.IsExpanded = false;
+            SharedGroupedCompletedExpander.IsExpanded = false;
+            ClearSharedCompletedRowLists();
+            _sharedCompletedRowsDirty = true;
+            ResetSharedScrollPositions();
+        }
+        else if (modeChanged)
+        {
+            ClearSharedCompletedRowLists();
+            _sharedCompletedRowsDirty = true;
+        }
+
+        var sharedGroups = isByTag && _activeSharedSnapshot is not null
+            ? TodoTagHelper.GroupTasksByTag(
+                _sharedActiveTasks,
+                static t => t.Value?.Tags ?? Array.Empty<string>(),
+                _activeSharedSnapshot.List.GroupTags,
+                _sharedTagFilter,
+                SidebarSearchBox.Text)
+            : [];
+
+        var isEmpty = isByTag
+            ? (sharedGroups.Count == 0 && _sharedCompletedTasks.Count == 0)
+            : (_sharedActiveTasks.Count == 0 && _sharedCompletedTasks.Count == 0);
+
+        ActiveTasksView.Visibility = Visibility.Collapsed;
+        PersonalGroupedScroll.Visibility = Visibility.Collapsed;
+
+        if (isEmpty)
+        {
+            SharedActiveTasksView.Visibility = Visibility.Collapsed;
+            SharedGroupedScroll.Visibility = Visibility.Collapsed;
+            ClearSharedActiveRowLists();
+            ClearSharedGroupedPanel();
+            ShowEmptyState(isShared: true, isDark);
+            return;
+        }
+
+        EmptyStatePanel.Visibility = Visibility.Collapsed;
+        var hasCompleted = _sharedCompletedTasks.Count > 0;
+        var completedHeader = $"已完成 ({_sharedCompletedTasks.Count})";
+
+        if (isByTag)
+        {
+            SharedActiveTasksView.Visibility = Visibility.Collapsed;
+            ClearSharedActiveRowLists();
+            SharedGroupedScroll.Visibility = Visibility.Visible;
+            RebuildSharedGroupedTasks(sharedGroups, isDark, today);
+
+            SharedGroupedCompletedExpander.Visibility = hasCompleted ? Visibility.Visible : Visibility.Collapsed;
+            SharedGroupedCompletedExpander.Header = completedHeader;
+
+            if (hasCompleted && SharedGroupedCompletedExpander.IsExpanded)
+            {
+                BuildSharedCompletedTaskRows(isDark, today, SharedGroupedCompletedTasksView);
+                _sharedCompletedRowsDirty = false;
+            }
+            else
+            {
+                ClearSharedCompletedRowLists();
+                _sharedCompletedRowsDirty = hasCompleted;
+            }
+        }
+        else
+        {
+            SharedGroupedScroll.Visibility = Visibility.Collapsed;
+            ClearSharedGroupedPanel();
+
+            SharedActiveTasksView.Visibility = Visibility.Visible;
+            SyncSharedActiveTaskRows(isDark, today);
+
+            SharedCompletedExpander.Visibility = hasCompleted ? Visibility.Visible : Visibility.Collapsed;
+            SharedCompletedExpander.Header = completedHeader;
+
+            if (hasCompleted && SharedCompletedExpander.IsExpanded)
+            {
+                BuildSharedCompletedTaskRows(isDark, today, SharedCompletedTasksView);
+                _sharedCompletedRowsDirty = false;
+            }
+            else
+            {
+                ClearSharedCompletedRowLists();
+                _sharedCompletedRowsDirty = hasCompleted;
+            }
+        }
+    }
+
+    private void ClearPersonalActiveRowLists()
+    {
+        if (_personalActiveRows.Count == 0 && ActiveTasksView.SelectedItem is null)
+            return;
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            _personalActiveRows = [];
+            _selectedPersonalRow = null;
+            ActiveTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+            ActiveTasksView.SelectedItem = null;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+    }
+
+    private void ClearPersonalCompletedRowLists()
+    {
+        if (_personalCompletedRows.Count == 0
+            && CompletedTasksView.SelectedItem is null
+            && PersonalGroupedCompletedTasksView.SelectedItem is null)
+        {
+            return;
+        }
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            _personalCompletedRows = [];
+            CompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+            CompletedTasksView.SelectedItem = null;
+            PersonalGroupedCompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+            PersonalGroupedCompletedTasksView.SelectedItem = null;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+    }
+
+    private void ClearSharedActiveRowLists()
+    {
+        if (_sharedActiveRows.Count == 0 && SharedActiveTasksView.SelectedItem is null)
+            return;
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            _sharedActiveRows = [];
+            _selectedSharedRow = null;
+            SharedActiveTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+            SharedActiveTasksView.SelectedItem = null;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+    }
+
+    private void ClearSharedCompletedRowLists()
+    {
+        if (_sharedCompletedRows.Count == 0
+            && SharedCompletedTasksView.SelectedItem is null
+            && SharedGroupedCompletedTasksView.SelectedItem is null)
+        {
+            return;
+        }
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            _sharedCompletedRows = [];
+            SharedCompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+            SharedCompletedTasksView.SelectedItem = null;
+            SharedGroupedCompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
+            SharedGroupedCompletedTasksView.SelectedItem = null;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+    }
+
+    private void ResetPersonalScrollPositions()
+    {
+        _activeTasksScrollViewer ??= FindDescendantScrollViewer(ActiveTasksView);
+        if (_activeTasksScrollViewer is { VerticalOffset: > 0 })
+            _activeTasksScrollViewer.ChangeView(null, 0, null, disableAnimation: true);
+        if (PersonalGroupedScroll.VerticalOffset > 0)
+            PersonalGroupedScroll.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
+    private void ResetSharedScrollPositions()
+    {
+        _sharedActiveTasksScrollViewer ??= FindDescendantScrollViewer(SharedActiveTasksView);
+        if (_sharedActiveTasksScrollViewer is { VerticalOffset: > 0 })
+            _sharedActiveTasksScrollViewer.ChangeView(null, 0, null, disableAnimation: true);
+        if (SharedGroupedScroll.VerticalOffset > 0)
+            SharedGroupedScroll.ChangeView(null, 0, null, disableAnimation: true);
+    }
+
+    private static ScrollViewer? FindDescendantScrollViewer(DependencyObject root)
+    {
+        if (root is ScrollViewer sv)
+            return sv;
+        var count = VisualTreeHelper.GetChildrenCount(root);
+        for (var i = 0; i < count; i++)
+        {
+            var found = FindDescendantScrollViewer(VisualTreeHelper.GetChild(root, i));
+            if (found is not null)
+                return found;
+        }
+        return null;
+    }
+
+    private void OnCompletedExpanderExpanding(Expander sender, ExpanderExpandingEventArgs args)
+    {
+        if (_personalCompletedRowsDirty)
+        {
+            BuildPersonalCompletedTaskRows(IsDarkTheme, ViewModel.Today, CompletedTasksView);
+            _personalCompletedRowsDirty = false;
+        }
+    }
+
+    private void OnPersonalGroupedCompletedExpanderExpanding(Expander sender, ExpanderExpandingEventArgs args)
+    {
+        if (_personalCompletedRowsDirty)
+        {
+            BuildPersonalCompletedTaskRows(IsDarkTheme, ViewModel.Today, PersonalGroupedCompletedTasksView);
+            _personalCompletedRowsDirty = false;
+        }
+    }
+
+    private void OnSharedCompletedExpanderExpanding(Expander sender, ExpanderExpandingEventArgs args)
+    {
+        if (_sharedCompletedRowsDirty)
+        {
+            BuildSharedCompletedTaskRows(IsDarkTheme, ViewModel.Today, SharedCompletedTasksView);
+            _sharedCompletedRowsDirty = false;
+        }
+    }
+
+    private void OnSharedGroupedCompletedExpanderExpanding(Expander sender, ExpanderExpandingEventArgs args)
+    {
+        if (_sharedCompletedRowsDirty)
+        {
+            BuildSharedCompletedTaskRows(IsDarkTheme, ViewModel.Today, SharedGroupedCompletedTasksView);
+            _sharedCompletedRowsDirty = false;
+        }
+    }
+
+    private bool UpdateSmartNavItem(
         TodoSmartFilter filter,
         Border rowBorder,
         Border indicator,
@@ -596,6 +1468,8 @@ public sealed partial class MainWindow : Window
             countText.Text = "";
             countText.Visibility = Visibility.Collapsed;
         }
+
+        return isSelected;
     }
 
     private void UpdateViewModeToggleVisual(bool isByTag)
@@ -606,15 +1480,28 @@ public sealed partial class MainWindow : Window
 
     private void RebuildSharedMembersAvatars()
     {
-        SharedMembersAvatarPanel.Children.Clear();
         if (_activeSharedSnapshot is null || _activeSharedSnapshot.Members.Count == 0)
         {
+            SharedMembersAvatarPanel.Children.Clear();
             SharedMembersAvatarPanel.Visibility = Visibility.Collapsed;
+            _lastSharedMembersSignature = null;
             return;
         }
 
+        var members = _activeSharedSnapshot.Members.Take(4).ToList();
+        var signature = string.Join(
+            '|',
+            members.Select(m => $"{m.Uid}:{m.DisplayName}:{m.AvatarUrl}:{m.RoleLabel}"));
+        if (string.Equals(_lastSharedMembersSignature, signature, StringComparison.Ordinal))
+        {
+            SharedMembersAvatarPanel.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _lastSharedMembersSignature = signature;
+        SharedMembersAvatarPanel.Children.Clear();
         var allowLoopbackAvatar = IsLoopbackOrigin(_app.Deployment.AuthIssuerUrl);
-        foreach (var member in _activeSharedSnapshot.Members.Take(4))
+        foreach (var member in members)
         {
             var label = string.IsNullOrWhiteSpace(member.DisplayName) ? member.Uid : member.DisplayName;
             var safeAvatar = OAuthProtocol.SanitizeAvatarUrl(member.AvatarUrl, allowLoopbackAvatar);
@@ -632,6 +1519,30 @@ public sealed partial class MainWindow : Window
         }
 
         SharedMembersAvatarPanel.Visibility = Visibility.Visible;
+    }
+
+    private void ShowSharedPendingOrErrorState(bool isDark)
+    {
+        EmptyStatePanel.Visibility = Visibility.Visible;
+        EmptyStateIconBadge.Background = _currentTheme.SoftTintBrush;
+        EmptyStateIcon.Glyph = _isSharedListLoading ? "\uE895" : "\uE7BA";
+        EmptyStateIcon.Foreground = _currentTheme.AccentBrush;
+
+        if (_isSharedListLoading)
+        {
+            EmptyStateTitleText.Text = "正在加载共享清单...";
+            EmptyStateDescText.Text = "正在读取本地缓存并向云端同步最新任务，请稍候";
+            EmptyStateActionBtn.Visibility = Visibility.Collapsed;
+            _emptyStateActionMode = EmptyStateActionMode.None;
+        }
+        else
+        {
+            EmptyStateTitleText.Text = "共享清单加载未完成";
+            EmptyStateDescText.Text = "未能获取该共享清单的最新快照，可检查网络后重试";
+            EmptyStateActionBtn.Content = "重新加载";
+            EmptyStateActionBtn.Visibility = Visibility.Visible;
+            _emptyStateActionMode = EmptyStateActionMode.RetrySharedLoad;
+        }
     }
 
     private void ShowEmptyState(bool isShared, bool isDark)
@@ -685,9 +1596,11 @@ public sealed partial class MainWindow : Window
         switch (_emptyStateActionMode)
         {
             case EmptyStateActionMode.ClearSearch:
+                _searchDebounceTimer?.Stop();
+                _pendingSearchQuery = "";
                 SidebarSearchBox.Text = "";
                 ViewModel.SearchQuery = "";
-                if (_isSharedMode)
+                if (_isSharedMode && HasMatchingSharedSnapshot())
                     PopulateSharedTasks();
                 break;
 
@@ -699,8 +1612,20 @@ public sealed partial class MainWindow : Window
                 }
                 else
                 {
-                    ViewModel.SetInViewTagFilter(TodoTagFilter.All);
-                    SyncAllUiFromViewModel();
+                    RunBatchedUiAction(
+                        () => ViewModel.SetInViewTagFilter(TodoTagFilter.All),
+                        UiRefreshScope.TagFilterStrip | UiRefreshScope.TaskList | UiRefreshScope.HeaderAndTheme | UiRefreshScope.Autocomplete);
+                }
+                break;
+
+            case EmptyStateActionMode.RetrySharedLoad:
+                if (_isSharedMode && !string.IsNullOrWhiteSpace(_requestedSharedListId))
+                {
+                    var retryListId = _requestedSharedListId;
+                    _sharedNavGeneration++;
+                    _isSharedListLoading = true;
+                    FlushScopeImmediate(UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList);
+                    _ = LoadSharedSnapshotAsync(retryListId, forceRefresh: false);
                 }
                 break;
 
@@ -710,50 +1635,35 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void SyncPersonalTaskRows(bool isDark, DateOnly today)
+    private void SyncPersonalActiveTaskRows(bool isDark, DateOnly today)
     {
         var selectedId = ViewModel.SelectedTask?.Id;
+        var nextRows = new List<TaskRowViewModel>(ViewModel.ActiveTasks.Count);
+        TaskRowViewModel? activeSelection = null;
+
+        foreach (var task in ViewModel.ActiveTasks)
+        {
+            var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
+            var row = TaskRowViewModel.FromPersonal(
+                task,
+                _currentTheme,
+                ViewModel.CurrentFilter,
+                ViewModel.ResolveListTitle,
+                today,
+                isSelected,
+                isDark);
+            nextRows.Add(row);
+            if (isSelected)
+                activeSelection = row;
+        }
+
         _suppressTaskSelectionEvents = true;
         try
         {
-            _personalActiveRows.Clear();
-            TaskRowViewModel? activeSelection = null;
-            foreach (var task in ViewModel.ActiveTasks)
-            {
-                var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
-                var row = TaskRowViewModel.FromPersonal(
-                    task,
-                    _currentTheme,
-                    ViewModel.CurrentFilter,
-                    ViewModel.ResolveListTitle,
-                    today,
-                    isSelected,
-                    isDark);
-                _personalActiveRows.Add(row);
-                if (isSelected)
-                    activeSelection = row;
-            }
-
-            _personalCompletedRows.Clear();
-            TaskRowViewModel? completedSelection = null;
-            foreach (var task in ViewModel.CompletedTasks)
-            {
-                var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
-                var row = TaskRowViewModel.FromPersonal(
-                    task,
-                    _currentTheme,
-                    ViewModel.CurrentFilter,
-                    ViewModel.ResolveListTitle,
-                    today,
-                    isSelected,
-                    isDark);
-                _personalCompletedRows.Add(row);
-                if (isSelected)
-                    completedSelection = row;
-            }
-
+            _personalActiveRows = nextRows;
+            _selectedPersonalRow = activeSelection;
+            ActiveTasksView.ItemsSource = nextRows;
             ActiveTasksView.SelectedItem = activeSelection;
-            CompletedTasksView.SelectedItem = completedSelection;
         }
         finally
         {
@@ -761,62 +1671,184 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private void SyncSharedTaskRows(bool isDark, DateOnly today)
+    private void BuildPersonalCompletedTaskRows(bool isDark, DateOnly today, ListView targetListView)
+    {
+        var selectedId = ViewModel.SelectedTask?.Id;
+        var nextRows = new List<TaskRowViewModel>(ViewModel.CompletedTasks.Count);
+        TaskRowViewModel? completedSelection = null;
+
+        foreach (var task in ViewModel.CompletedTasks)
+        {
+            var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
+            var row = TaskRowViewModel.FromPersonal(
+                task,
+                _currentTheme,
+                ViewModel.CurrentFilter,
+                ViewModel.ResolveListTitle,
+                today,
+                isSelected,
+                isDark);
+            nextRows.Add(row);
+            if (isSelected)
+                completedSelection = row;
+        }
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            _personalCompletedRows = nextRows;
+            if (completedSelection is not null)
+                _selectedPersonalRow = completedSelection;
+            targetListView.ItemsSource = nextRows;
+            targetListView.SelectedItem = completedSelection;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+    }
+
+    private void SyncSharedActiveTaskRows(bool isDark, DateOnly today)
     {
         var selectedId = _selectedSharedTask?.Id;
-        var memberNames = _activeSharedSnapshot is null
+        var memberNames = BuildSharedMemberNameLookup();
+        var nextRows = new List<TaskRowViewModel>(_sharedActiveTasks.Count);
+        TaskRowViewModel? activeSelection = null;
+
+        foreach (var task in _sharedActiveTasks)
+        {
+            var isSelected = string.Equals(task.Id, selectedId, StringComparison.Ordinal);
+            var row = TaskRowViewModel.FromShared(task, _currentTheme, memberNames, today, isSelected, isDark);
+            nextRows.Add(row);
+            if (isSelected)
+                activeSelection = row;
+        }
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            _sharedActiveRows = nextRows;
+            _selectedSharedRow = activeSelection;
+            SharedActiveTasksView.ItemsSource = nextRows;
+            SharedActiveTasksView.SelectedItem = activeSelection;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+    }
+
+    private void BuildSharedCompletedTaskRows(bool isDark, DateOnly today, ListView targetListView)
+    {
+        var selectedId = _selectedSharedTask?.Id;
+        var memberNames = BuildSharedMemberNameLookup();
+        var nextRows = new List<TaskRowViewModel>(_sharedCompletedTasks.Count);
+        TaskRowViewModel? completedSelection = null;
+
+        foreach (var task in _sharedCompletedTasks)
+        {
+            var isSelected = string.Equals(task.Id, selectedId, StringComparison.Ordinal);
+            var row = TaskRowViewModel.FromShared(task, _currentTheme, memberNames, today, isSelected, isDark);
+            nextRows.Add(row);
+            if (isSelected)
+                completedSelection = row;
+        }
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            _sharedCompletedRows = nextRows;
+            if (completedSelection is not null)
+                _selectedSharedRow = completedSelection;
+            targetListView.ItemsSource = nextRows;
+            targetListView.SelectedItem = completedSelection;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+    }
+
+    private Dictionary<string, string> BuildSharedMemberNameLookup() =>
+        _activeSharedSnapshot is null
             ? new Dictionary<string, string>(StringComparer.Ordinal)
             : _activeSharedSnapshot.Members.ToDictionary(
                 m => m.Uid,
                 m => string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName,
                 StringComparer.Ordinal);
 
-        _suppressTaskSelectionEvents = true;
-        try
-        {
-            _sharedActiveRows.Clear();
-            TaskRowViewModel? activeSelection = null;
-            foreach (var task in _sharedActiveTasks)
-            {
-                var isSelected = string.Equals(task.Id, selectedId, StringComparison.Ordinal);
-                var row = TaskRowViewModel.FromShared(task, _currentTheme, memberNames, today, isSelected, isDark);
-                _sharedActiveRows.Add(row);
-                if (isSelected)
-                    activeSelection = row;
-            }
-
-            _sharedCompletedRows.Clear();
-            TaskRowViewModel? completedSelection = null;
-            foreach (var task in _sharedCompletedTasks)
-            {
-                var isSelected = string.Equals(task.Id, selectedId, StringComparison.Ordinal);
-                var row = TaskRowViewModel.FromShared(task, _currentTheme, memberNames, today, isSelected, isDark);
-                _sharedCompletedRows.Add(row);
-                if (isSelected)
-                    completedSelection = row;
-            }
-
-            SharedActiveTasksView.SelectedItem = activeSelection;
-            SharedCompletedTasksView.SelectedItem = completedSelection;
-        }
-        finally
-        {
-            _suppressTaskSelectionEvents = false;
-        }
-    }
-
-    private void ExitSharedMode()
+    private bool ExitSharedMode()
     {
+        var wasShared = _isSharedMode;
+        _sharedNavGeneration++;
         _isSharedMode = false;
+        _isSharedListLoading = false;
+        _requestedSharedListId = null;
+        _activeSharedSnapshot = null;
+        _activeSharedEtag = null;
         _selectedSharedTask = null;
+        _sharedActiveTasks.Clear();
+        _sharedCompletedTasks.Clear();
         _activeSharedListIdForFilter = null;
         _sharedTagFilter = TodoTagFilter.All;
+        _sharedInspectorLoadedTaskId = null;
+        _sharedInspectorHasUnsavedEdits = false;
+        if (wasShared)
+        {
+            var currentQuery = SidebarSearchBox.Text ?? "";
+            if (!string.Equals(ViewModel.SearchQuery, currentQuery, StringComparison.Ordinal))
+                ViewModel.SearchQuery = currentQuery;
+        }
+        return wasShared;
+    }
+
+    private void ResetWorkspaceUiCachesForAccountSwitch()
+    {
+        _searchDebounceTimer?.Stop();
+        ExitSharedMode();
+        _sharedLists.Clear();
+        _sharedActiveTasks.Clear();
+        _sharedCompletedTasks.Clear();
+        _lastSyncedSharedProfileKey = null;
+        _lastAccountAvatarUrl = null;
+        _hasLastAccountAvatarUrl = false;
+        _lastRenderedViewKey = null;
+        _lastRenderedIsByTag = null;
+        _lastSelectedNavKey = null;
+        _lastTagFilterStripSignature = null;
+        _lastSharedMembersSignature = null;
+        _personalListsStructureSignature = null;
+        _tagsStructureSignature = null;
+        _sharedListsStructureSignature = null;
+        CloseAnyActiveSharedListDialog();
+        _appliedSharedListsIndexSequence = 0;
+        _sharedCacheOrder.ResetNonRevokedEntries();
+        _groupedQuickAddDrafts.Clear();
+        _inspectorLoadedTaskId = null;
+        _inspectorHasUnsavedEdits = false;
+        _sharedInspectorLoadedTaskId = null;
+        _sharedInspectorHasUnsavedEdits = false;
+    }
+
+    private void MarkPersonalInspectorDraftDirty()
+    {
+        if (!_suppressInspectorEvents && ViewModel.SelectedTask is not null)
+            _inspectorHasUnsavedEdits = true;
+    }
+
+    private void MarkSharedInspectorDraftDirty()
+    {
+        if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+            _sharedInspectorHasUnsavedEdits = true;
     }
 
     private void SetInspectorOpen(bool isOpen)
     {
         InspectorColumn.Width = isOpen ? new GridLength(356) : new GridLength(0);
         InspectorPaneBorder.Visibility = isOpen ? Visibility.Visible : Visibility.Collapsed;
+        if (isOpen && !_inspectorWasOpen)
+            FluentMotionHelper.AnimateInspectorOpen(InspectorPaneBorder);
+        _inspectorWasOpen = isOpen;
     }
 
     private void SyncInspectorFromViewModel()
@@ -827,11 +1859,21 @@ public sealed partial class MainWindow : Window
         var task = ViewModel.SelectedTask;
         if (task is null)
         {
+            _inspectorLoadedTaskId = null;
+            _inspectorHasUnsavedEdits = false;
             InspectorContentScroll.Visibility = Visibility.Collapsed;
             InspectorFooterPanel.Visibility = Visibility.Collapsed;
             SetInspectorOpen(false);
             return;
         }
+
+        var isSameTask = string.Equals(_inspectorLoadedTaskId, task.Id, StringComparison.OrdinalIgnoreCase);
+        if (!isSameTask)
+        {
+            _inspectorLoadedTaskId = task.Id;
+            _inspectorHasUnsavedEdits = false;
+        }
+        var shouldResetDraftFields = !isSameTask || !_inspectorHasUnsavedEdits;
 
         SetInspectorOpen(true);
         InspectorHeaderIcon.Glyph = "\uE762";
@@ -844,9 +1886,12 @@ public sealed partial class MainWindow : Window
         _suppressInspectorEvents = true;
         try
         {
-            InspectorTitleBox.Text = ViewModel.DraftTitle;
-            InspectorNoteBox.Text = ViewModel.DraftNote;
-            InspectorTagsBox.Text = ViewModel.DraftTagsText;
+            if (shouldResetDraftFields)
+            {
+                InspectorTitleBox.Text = ViewModel.DraftTitle;
+                InspectorNoteBox.Text = ViewModel.DraftNote;
+                InspectorTagsBox.Text = ViewModel.DraftTagsText;
+            }
             InspectorDuePicker.Date = ViewModel.DraftDueDate;
 
             InspectorReminderToggle.IsOn = ViewModel.DraftReminderEnabled;
@@ -875,7 +1920,8 @@ public sealed partial class MainWindow : Window
                 ? TodoViewTheme.MyDayBadgeBrush(isDark)
                 : (Application.Current.Resources["TextFillColorPrimaryBrush"] as Brush ?? TodoViewTheme.MutedBrush(isDark));
 
-            RebuildInspectorTagsPreview(InspectorTagsPreviewPanel, InspectorTagsBox.Text, isDark);
+            if (shouldResetDraftFields)
+                RebuildInspectorTagsPreview(InspectorTagsPreviewPanel, InspectorTagsBox.Text, isDark);
 
             var presetTag = ViewModel.DraftRecurrencePreset.ToString();
             foreach (var obj in InspectorRecurrenceCombo.Items)
@@ -913,13 +1959,23 @@ public sealed partial class MainWindow : Window
         InspectorFooterPanel.Visibility = Visibility.Collapsed;
 
         var task = _selectedSharedTask;
-        if (task is null || _activeSharedSnapshot is null)
+        if (task is null || !HasMatchingSharedSnapshot())
         {
+            _sharedInspectorLoadedTaskId = null;
+            _sharedInspectorHasUnsavedEdits = false;
             SharedInspectorScroll.Visibility = Visibility.Collapsed;
             SharedInspectorFooterPanel.Visibility = Visibility.Collapsed;
             SetInspectorOpen(false);
             return;
         }
+
+        var isSameSharedTask = string.Equals(_sharedInspectorLoadedTaskId, task.Id, StringComparison.Ordinal);
+        if (!isSameSharedTask)
+        {
+            _sharedInspectorLoadedTaskId = task.Id;
+            _sharedInspectorHasUnsavedEdits = false;
+        }
+        var shouldResetSharedDrafts = !isSameSharedTask || !_sharedInspectorHasUnsavedEdits;
 
         SetInspectorOpen(true);
         InspectorHeaderIcon.Glyph = "\uE716";
@@ -929,28 +1985,41 @@ public sealed partial class MainWindow : Window
         SharedInspectorFooterPanel.Visibility = Visibility.Visible;
 
         var isDark = IsDarkTheme;
-        SharedInspectorTitleBox.Text = task.Value?.Title ?? "";
-        SharedNoteBox.Text = task.Value?.Body?.Content ?? "";
-        SharedTagsBox.Text = task.Value?.Tags is { Count: > 0 } t ? string.Join(", ", t) : "";
-        SharedDuePicker.Date = task.Value?.DueDate is { } due
-            ? new DateTimeOffset(due.ToDateTime(TimeOnly.MinValue))
-            : null;
+        _suppressInspectorEvents = true;
+        try
+        {
+            if (shouldResetSharedDrafts)
+            {
+                SharedInspectorTitleBox.Text = task.Value?.Title ?? "";
+                SharedNoteBox.Text = task.Value?.Body?.Content ?? "";
+                SharedTagsBox.Text = task.Value?.Tags is { Count: > 0 } t ? string.Join(", ", t) : "";
+            }
+            SharedDuePicker.Date = task.Value?.DueDate is { } due
+                ? new DateTimeOffset(due.ToDateTime(TimeOnly.MinValue))
+                : null;
 
-        SharedCompleteCircle.Background = task.IsCompleted ? _currentTheme.AccentBrush : TodoViewTheme.TransparentBrush;
-        SharedCompleteCircle.BorderBrush = task.IsCompleted
-            ? _currentTheme.AccentBrush
-            : (task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
-        SharedCompleteGlyph.Visibility = task.IsCompleted ? Visibility.Visible : Visibility.Collapsed;
+            SharedCompleteCircle.Background = task.IsCompleted ? _currentTheme.AccentBrush : TodoViewTheme.TransparentBrush;
+            SharedCompleteCircle.BorderBrush = task.IsCompleted
+                ? _currentTheme.AccentBrush
+                : (task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.CheckCircleBorderIdleBrush(isDark));
+            SharedCompleteGlyph.Visibility = task.IsCompleted ? Visibility.Visible : Visibility.Collapsed;
 
-        SharedImportantIcon.Glyph = task.IsImportant ? "\uE735" : "\uE734";
-        SharedImportantIcon.Foreground = task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.MutedBrush(isDark);
-        RebuildInspectorTagsPreview(SharedTagsPreviewPanel, SharedTagsBox.Text, isDark);
+            SharedImportantIcon.Glyph = task.IsImportant ? "\uE735" : "\uE734";
+            SharedImportantIcon.Foreground = task.IsImportant ? TodoViewTheme.ImportantStarBrush(isDark) : TodoViewTheme.MutedBrush(isDark);
+            if (shouldResetSharedDrafts)
+                RebuildInspectorTagsPreview(SharedTagsPreviewPanel, SharedTagsBox.Text, isDark);
+        }
+        finally
+        {
+            _suppressInspectorEvents = false;
+        }
 
+        var snapshot = _activeSharedSnapshot!;
         SharedAssigneeCombo.Items.Clear();
         var unassigned = new ComboBoxItem { Content = "未分配负责人", Tag = "" };
         SharedAssigneeCombo.Items.Add(unassigned);
         ComboBoxItem selectedAssignee = unassigned;
-        foreach (var m in _activeSharedSnapshot.Members)
+        foreach (var m in snapshot.Members)
         {
             var label = string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName;
             var item = new ComboBoxItem { Content = label, Tag = m.Uid };
@@ -961,7 +2030,7 @@ public sealed partial class MainWindow : Window
         SharedAssigneeCombo.SelectedItem = selectedAssignee;
 
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
-        var canDelete = _activeSharedSnapshot.List.CanDeleteTask(task, subject);
+        var canDelete = snapshot.List.CanDeleteTask(task, subject);
         SharedInspectorDeleteBtn.IsEnabled = canDelete;
         ToolTipService.SetToolTip(
             SharedInspectorDeleteBtn,
@@ -1016,17 +2085,72 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ClearPersonalGroupedPanel()
+    {
+        if (PersonalGroupedTasksPanel.Children.Count > 0)
+        {
+            PersonalGroupedTasksPanel.Children.Clear();
+            _selectedGroupedCardBorder = null;
+        }
+    }
+
+    private void ClearSharedGroupedPanel()
+    {
+        if (SharedGroupedTasksPanel.Children.Count > 0)
+        {
+            SharedGroupedTasksPanel.Children.Clear();
+            _selectedGroupedCardBorder = null;
+        }
+    }
+
+    private void ClearSelectedGroupedCard(bool isDark)
+    {
+        if (_selectedGroupedCardBorder is not null)
+        {
+            _selectedGroupedCardBorder.BorderBrush = TodoViewTheme.CardStrokeBrush(isDark);
+            _selectedGroupedCardBorder = null;
+        }
+    }
+
     private void CloseInspector()
     {
+        var isDark = IsDarkTheme;
+        ClearSelectedGroupedCard(isDark);
+
         if (_isSharedMode)
         {
             _selectedSharedTask = null;
-            SyncAllUiFromViewModel();
+            _selectedSharedRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
+            _selectedSharedRow = null;
+            _suppressTaskSelectionEvents = true;
+            try
+            {
+                SharedActiveTasksView.SelectedItem = null;
+                SharedCompletedTasksView.SelectedItem = null;
+                SharedGroupedCompletedTasksView.SelectedItem = null;
+            }
+            finally
+            {
+                _suppressTaskSelectionEvents = false;
+            }
+            FlushScopeImmediate(UiRefreshScope.Inspector);
         }
         else
         {
-            ViewModel.SelectTask(null);
-            SyncAllUiFromViewModel();
+            _selectedPersonalRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
+            _selectedPersonalRow = null;
+            _suppressTaskSelectionEvents = true;
+            try
+            {
+                ActiveTasksView.SelectedItem = null;
+                CompletedTasksView.SelectedItem = null;
+                PersonalGroupedCompletedTasksView.SelectedItem = null;
+            }
+            finally
+            {
+                _suppressTaskSelectionEvents = false;
+            }
+            RunBatchedUiAction(() => ViewModel.SelectTask(null), UiRefreshScope.Inspector);
         }
     }
 
@@ -1038,10 +2162,34 @@ public sealed partial class MainWindow : Window
 
     private void OnSidebarSearchTextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
     {
-        var query = sender.Text ?? "";
-        ViewModel.SearchQuery = query;
-        if (_isSharedMode && _activeSharedSnapshot is not null)
-            PopulateSharedTasks();
+        _pendingSearchQuery = sender.Text ?? "";
+        if (_searchDebounceTimer is null)
+        {
+            ApplyPendingSearchQuery();
+            return;
+        }
+
+        _searchDebounceTimer.Stop();
+        if (string.IsNullOrWhiteSpace(_pendingSearchQuery))
+            ApplyPendingSearchQuery();
+        else
+            _searchDebounceTimer.Start();
+    }
+
+    private void ApplyPendingSearchQuery()
+    {
+        if (_isDetached)
+            return;
+
+        if (_isSharedMode)
+        {
+            if (HasMatchingSharedSnapshot())
+                PopulateSharedTasks();
+            return;
+        }
+
+        if (!string.Equals(ViewModel.SearchQuery, _pendingSearchQuery, StringComparison.Ordinal))
+            ViewModel.SearchQuery = _pendingSearchQuery;
     }
 
     private void OnFocusNewListClick(object sender, RoutedEventArgs e) =>
@@ -1113,8 +2261,7 @@ public sealed partial class MainWindow : Window
             var pending = await _app.Coordinator.AuthClient.BeginSignInAsync(mode);
             var callbackUri = await _app.AuthBroker.AuthenticateAsync(pending.AuthorizationUri);
             var snapshot = await _app.Coordinator.AuthClient.CompleteCallbackAsync(callbackUri, pending.AttemptId);
-            ExitSharedMode();
-            _sharedLists.Clear();
+            ResetWorkspaceUiCachesForAccountSwitch();
             await _app.HandleAuthStateTransitionAsync(snapshot, triggerSync: true);
             await RefreshSharedListsAsync();
         }
@@ -1131,10 +2278,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnSignOutClick(object sender, RoutedEventArgs e)
     {
-        ExitSharedMode();
-        _sharedLists.Clear();
-        _activeSharedSnapshot = null;
-        _lastSyncedSharedProfileKey = null;
+        ResetWorkspaceUiCachesForAccountSwitch();
         await _app.ClearCurrentSharedCacheAsync();
         await _app.Coordinator.AuthClient.SignOutAsync();
         await _app.HandleAuthStateTransitionAsync(_app.Coordinator.AuthClient.CurrentSnapshot, triggerSync: false);
@@ -1281,8 +2425,7 @@ public sealed partial class MainWindow : Window
                         authIssuerUrl: string.IsNullOrEmpty(rawIssuer) ? null : rawIssuer,
                         allowLocalhostHttp: rawApi.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
 
-                ExitSharedMode();
-                _sharedLists.Clear();
+                ResetWorkspaceUiCachesForAccountSwitch();
                 await _app.SwitchDeploymentAsync(next);
             }
             catch (Exception ex)
@@ -1351,7 +2494,7 @@ public sealed partial class MainWindow : Window
             SuggestedStartLocation = PickerLocationId.DocumentsLibrary,
             SuggestedFileName = $"yunle-todo-backup-{DateTime.Now:yyyyMMdd-HHmm}",
         };
-        picker.FileTypeChoices.Add("Yunle Todo Backup JSON", [".json"]);
+        picker.FileTypeChoices.Add("YunTodo Backup JSON", [".json"]);
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
 
         var file = await picker.PickSaveFileAsync();
@@ -1382,19 +2525,44 @@ public sealed partial class MainWindow : Window
 
     private void OnSmartNavClick(object sender, RoutedEventArgs e)
     {
-        if (sender is FrameworkElement { Tag: string tag } && Enum.TryParse<TodoSmartFilter>(tag, out var filter))
-        {
-            ExitSharedMode();
-            ViewModel.SelectSmartFilter(filter);
-            SyncAllUiFromViewModel();
-        }
+        if (sender is not FrameworkElement { Tag: string tag } || !Enum.TryParse<TodoSmartFilter>(tag, out var filter))
+            return;
+
+        if (!_isSharedMode && ViewModel.CurrentFilter == filter && ViewModel.InViewTagFilter.IsAll)
+            return;
+
+        RunBatchedUiAction(
+            () =>
+            {
+                var exitedShared = ExitSharedMode();
+                ViewModel.SelectSmartFilter(filter);
+                if (exitedShared)
+                    AddPendingScopes(UiRefreshScope.Inspector);
+            },
+            ViewSwitchScopes,
+            allowViewTransition: true);
     }
 
     private void SelectCustomListFromSidebar(string listId)
     {
-        ExitSharedMode();
-        ViewModel.SelectCustomList(listId);
-        SyncAllUiFromViewModel();
+        if (!_isSharedMode
+            && ViewModel.CurrentFilter == TodoSmartFilter.CustomList
+            && string.Equals(ViewModel.SelectedListId, listId, StringComparison.OrdinalIgnoreCase)
+            && ViewModel.InViewTagFilter.IsAll)
+        {
+            return;
+        }
+
+        RunBatchedUiAction(
+            () =>
+            {
+                var exitedShared = ExitSharedMode();
+                ViewModel.SelectCustomList(listId);
+                if (exitedShared)
+                    AddPendingScopes(UiRefreshScope.Inspector);
+            },
+            ViewSwitchScopes,
+            allowViewTransition: true);
     }
 
     private async void OnMyDaySuggestionsClick(object sender, RoutedEventArgs e)
@@ -1548,15 +2716,58 @@ public sealed partial class MainWindow : Window
 
     private void RebuildPersonalListsSidebar(bool isDark)
     {
-        PersonalListsContainer.Children.Clear();
         var buckets = ViewModel.ListGroupBuckets;
+        var sigBuilder = new System.Text.StringBuilder();
+        sigBuilder.Append(buckets.Count > 1 ? '1' : '0').Append('\n');
+        for (var i = 0; i < buckets.Count; i++)
+        {
+            var b = buckets[i];
+            var hasCollapsedCount = b.IsCollapsed && b.OpenTaskCount > 0;
+            sigBuilder.Append("G|").Append(b.GroupId).Append('|').Append(b.Name).Append('|')
+                .Append(b.IsCollapsed ? '1' : '0').Append('|').Append(hasCollapsedCount ? '1' : '0').Append('\n');
+            if (!b.IsCollapsed)
+            {
+                foreach (var l in b.Lists)
+                    sigBuilder.Append("L|").Append(l.Id).Append('|').Append(l.Title).Append('\n');
+            }
+        }
+        foreach (var l in ViewModel.UngroupedLists)
+            sigBuilder.Append("U|").Append(l.Id).Append('|').Append(l.Title).Append('\n');
+        var nextSignature = sigBuilder.ToString();
+
+        if (_lastSidebarDarkTheme == isDark && string.Equals(_personalListsStructureSignature, nextSignature, StringComparison.Ordinal))
+        {
+            for (var i = 0; i < buckets.Count; i++)
+            {
+                var b = buckets[i];
+                if (b.IsCollapsed && b.OpenTaskCount > 0)
+                {
+                    if (_groupCollapsedCountBlocks.TryGetValue(b.GroupId, out var groupBadge))
+                        groupBadge.Text = b.OpenTaskCount.ToString();
+                }
+                else if (!b.IsCollapsed)
+                {
+                    foreach (var l in b.Lists)
+                        UpdatePersonalListCountBlock(l);
+                }
+            }
+            foreach (var l in ViewModel.UngroupedLists)
+                UpdatePersonalListCountBlock(l);
+            return;
+        }
+
+        _personalListsStructureSignature = nextSignature;
+        PersonalListsContainer.Children.Clear();
+        _personalListVisuals.Clear();
+        _personalListCountBlocks.Clear();
+        _groupCollapsedCountBlocks.Clear();
         var dropBrush = Application.Current.Resources["AccentFillColorDefaultBrush"] as Brush
             ?? TodoViewTheme.TodayBrush(isDark);
 
         for (var i = 0; i < buckets.Count; i++)
         {
             var bucket = buckets[i];
-            var index = i;
+            var groupId = bucket.GroupId;
             var groupPanel = new StackPanel { Spacing = 2 };
             var groupBorder = new Border
             {
@@ -1649,12 +2860,17 @@ public sealed partial class MainWindow : Window
                 };
                 Grid.SetColumn(countBadge, 3);
                 toggleContent.Children.Add(countBadge);
+                _groupCollapsedCountBlocks[groupId] = countBadge;
             }
 
             toggleBtn.Content = toggleContent;
-            toggleBtn.Click += async (_, _) => await ViewModel.ToggleListGroupCollapsedAsync(bucket.GroupId);
+            toggleBtn.Click += async (_, _) => await ViewModel.ToggleListGroupCollapsedAsync(groupId);
 
-            headerGrid.ContextFlyout = CreateGroupMenuFlyout(bucket, index, buckets.Count);
+            headerGrid.RightTapped += (_, args) =>
+            {
+                args.Handled = true;
+                ShowGroupContextMenu(headerGrid, groupId, args.GetPosition(headerGrid));
+            };
 
             var moreBtn = new Button
             {
@@ -1662,8 +2878,8 @@ public sealed partial class MainWindow : Window
                 Width = 26,
                 Height = 26,
                 Content = new FontIcon { Glyph = "\uE712", FontSize = 11 },
-                Flyout = CreateGroupMenuFlyout(bucket, index, buckets.Count),
             };
+            moreBtn.Click += (_, _) => ShowGroupContextMenu(moreBtn, groupId, position: null);
             ToolTipService.SetToolTip(moreBtn, "分组操作");
 
             Grid.SetColumn(toggleBtn, 0);
@@ -1738,6 +2954,49 @@ public sealed partial class MainWindow : Window
             PersonalListsContainer.Children.Add(CreateSidebarCustomListRow(list, indented: false, dropBrush: dropBrush, isDark: isDark));
     }
 
+    private void UpdatePersonalListCountBlock(TodoListItem list)
+    {
+        if (!_personalListCountBlocks.TryGetValue(list.Id, out var countBlock))
+            return;
+
+        var show = list.ActiveTaskCount > 0;
+        countBlock.Text = show ? list.ActiveTaskCountText : "";
+        countBlock.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void ShowGroupContextMenu(FrameworkElement anchor, string groupId, Windows.Foundation.Point? position)
+    {
+        var buckets = ViewModel.ListGroupBuckets;
+        var index = -1;
+        TodoListGroupBucket? bucket = null;
+        for (var i = 0; i < buckets.Count; i++)
+        {
+            if (string.Equals(buckets[i].GroupId, groupId, StringComparison.OrdinalIgnoreCase))
+            {
+                index = i;
+                bucket = buckets[i];
+                break;
+            }
+        }
+        if (bucket is null)
+            return;
+
+        var flyout = CreateGroupMenuFlyout(bucket, index, buckets.Count);
+        if (position.HasValue)
+            flyout.ShowAt(anchor, position.Value);
+        else
+            flyout.ShowAt(anchor);
+    }
+
+    private void ShowListContextMenu(FrameworkElement anchor, string listId, Windows.Foundation.Point? position)
+    {
+        var flyout = CreateListMenuFlyout(listId);
+        if (position.HasValue)
+            flyout.ShowAt(anchor, position.Value);
+        else
+            flyout.ShowAt(anchor);
+    }
+
     private MenuFlyout CreateGroupMenuFlyout(TodoListGroupBucket bucket, int index, int total)
     {
         var flyout = new MenuFlyout();
@@ -1799,6 +3058,7 @@ public sealed partial class MainWindow : Window
         var rowBackground = isSelected
             ? TodoViewTheme.Brush(TodoViewTheme.WithAlpha(accent, isDark ? (byte)38 : (byte)24))
             : TodoViewTheme.TransparentBrush;
+        var listId = list.Id;
 
         var container = new Border
         {
@@ -1809,7 +3069,11 @@ public sealed partial class MainWindow : Window
             Margin = indented ? new Thickness(16, 0, 0, 0) : new Thickness(0),
             CanDrag = true,
             AllowDrop = !indented,
-            ContextFlyout = CreateListMenuFlyout(list.Id),
+        };
+        container.RightTapped += (_, args) =>
+        {
+            args.Handled = true;
+            ShowListContextMenu(container, listId, args.GetPosition(container));
         };
         container.DragStarting += (_, args) =>
         {
@@ -1923,7 +3187,7 @@ public sealed partial class MainWindow : Window
         labelGrid.Children.Add(countBlock);
 
         selectBtn.Content = labelGrid;
-        selectBtn.Click += (_, _) => SelectCustomListFromSidebar(list.Id);
+        selectBtn.Click += (_, _) => SelectCustomListFromSidebar(listId);
 
         var moreBtn = new Button
         {
@@ -1931,8 +3195,8 @@ public sealed partial class MainWindow : Window
             Width = 26,
             Height = 26,
             Content = new FontIcon { Glyph = "\uE712", FontSize = 11, Foreground = TodoViewTheme.MutedBrush(isDark) },
-            Flyout = CreateListMenuFlyout(list.Id),
         };
+        moreBtn.Click += (_, _) => ShowListContextMenu(moreBtn, listId, position: null);
         ToolTipService.SetToolTip(moreBtn, "清单操作");
 
         Grid.SetColumn(selectBtn, 0);
@@ -1941,12 +3205,39 @@ public sealed partial class MainWindow : Window
         grid.Children.Add(moreBtn);
 
         container.Child = grid;
+        _personalListCountBlocks[listId] = countBlock;
+        _personalListVisuals[listId] = new SidebarNavVisual(
+            $"list:{listId}",
+            container,
+            indicator,
+            titleBlock,
+            accent);
         return container;
     }
 
     private void RebuildTagsSidebar(bool isDark)
     {
+        var nextSignature = string.Join('\n', ViewModel.Tags);
+        if (_lastSidebarDarkTheme == isDark
+            && string.Equals(_tagsStructureSignature, nextSignature, StringComparison.Ordinal)
+            && _tagCountBlocks.Count == ViewModel.Tags.Count)
+        {
+            foreach (var tag in ViewModel.Tags)
+            {
+                if (_tagCountBlocks.TryGetValue(tag, out var block))
+                {
+                    var count = ViewModel.GetTagActiveCount(tag);
+                    block.Text = count > 0 ? count.ToString() : "";
+                    block.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+            return;
+        }
+
+        _tagsStructureSignature = nextSignature;
         TagsContainer.Children.Clear();
+        _tagVisuals.Clear();
+        _tagCountBlocks.Clear();
         foreach (var tag in ViewModel.Tags)
         {
             var isSelected = !_isSharedMode
@@ -2021,26 +3312,59 @@ public sealed partial class MainWindow : Window
             };
             btn.Click += (_, _) =>
             {
-                ExitSharedMode();
-                ViewModel.SelectTagFilter(tagCopy);
-                SyncAllUiFromViewModel();
+                if (!_isSharedMode
+                    && ViewModel.CurrentFilter == TodoSmartFilter.Tag
+                    && string.Equals(ViewModel.SelectedTagFilter, tagCopy, StringComparison.OrdinalIgnoreCase)
+                    && ViewModel.InViewTagFilter.IsAll)
+                {
+                    return;
+                }
+
+                RunBatchedUiAction(
+                    () =>
+                    {
+                        var exitedShared = ExitSharedMode();
+                        ViewModel.SelectTagFilter(tagCopy);
+                        if (exitedShared)
+                            AddPendingScopes(UiRefreshScope.Inspector);
+                    },
+                    ViewSwitchScopes,
+                    allowViewTransition: true);
             };
 
-            TagsContainer.Children.Add(new Border
+            var rowBorder = new Border
             {
                 CornerRadius = new CornerRadius(6),
                 Background = rowBg,
                 Child = btn,
-            });
+            };
+            _tagCountBlocks[tagCopy] = countBlock;
+            _tagVisuals[tagCopy] = new SidebarNavVisual(
+                $"tag:{tagCopy}",
+                rowBorder,
+                indicator,
+                label,
+                color);
+            TagsContainer.Children.Add(rowBorder);
         }
     }
 
     private void RebuildSharedListsSidebar(bool isDark)
     {
+        var sigBuilder = new System.Text.StringBuilder();
+        foreach (var s in _sharedLists)
+            sigBuilder.Append(s.Id).Append('|').Append(s.Title).Append('|').Append(s.SubtitleText).Append('\n');
+        var nextSignature = sigBuilder.ToString();
+
+        if (_lastSidebarDarkTheme == isDark && string.Equals(_sharedListsStructureSignature, nextSignature, StringComparison.Ordinal))
+            return;
+
+        _sharedListsStructureSignature = nextSignature;
         SharedListsContainer.Children.Clear();
+        _sharedListVisuals.Clear();
         var collabColor = TodoViewTheme.GetSharedListColor(isDark);
         var collabBrush = TodoViewTheme.Brush(collabColor);
-        var activeSharedId = _activeSharedListIdForFilter ?? _activeSharedSnapshot?.List.Id;
+        var activeSharedId = _requestedSharedListId ?? _activeSharedListIdForFilter ?? _activeSharedSnapshot?.List.Id;
 
         foreach (var shared in _sharedLists)
         {
@@ -2077,12 +3401,13 @@ public sealed partial class MainWindow : Window
                 VerticalAlignment = VerticalAlignment.Center,
             };
             var textStack = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
-            textStack.Children.Add(new TextBlock
+            var titleBlock = new TextBlock
             {
                 Text = shared.Title,
                 FontWeight = isSelected ? FontWeights.SemiBold : FontWeights.Normal,
                 TextTrimming = TextTrimming.CharacterEllipsis,
-            });
+            };
+            textStack.Children.Add(titleBlock);
             textStack.Children.Add(new TextBlock
             {
                 Text = shared.SubtitleText,
@@ -2107,22 +3432,55 @@ public sealed partial class MainWindow : Window
             };
             btn.Click += async (_, _) =>
             {
-                _isSharedMode = true;
-                _selectedSharedTask = null;
-                if (!string.Equals(_activeSharedListIdForFilter, sharedId, StringComparison.Ordinal))
+                if (_isSharedMode
+                    && string.Equals(_requestedSharedListId, sharedId, StringComparison.Ordinal)
+                    && _sharedTagFilter.IsAll
+                    && (HasMatchingSharedSnapshot() || _isSharedListLoading))
                 {
-                    _activeSharedListIdForFilter = sharedId;
-                    _sharedTagFilter = TodoTagFilter.All;
+                    return;
                 }
+
+                _sharedNavGeneration++;
+                var isDifferentList = !string.Equals(_requestedSharedListId, sharedId, StringComparison.Ordinal);
+                _isSharedMode = true;
+                _requestedSharedListId = sharedId;
+                _activeSharedListIdForFilter = sharedId;
+                _selectedSharedTask = null;
+                if (isDifferentList)
+                {
+                    _activeSharedSnapshot = null;
+                    _activeSharedEtag = null;
+                    _sharedActiveTasks.Clear();
+                    _sharedCompletedTasks.Clear();
+                    _sharedTagFilter = TodoTagFilter.All;
+                    _sharedInspectorLoadedTaskId = null;
+                    _sharedInspectorHasUnsavedEdits = false;
+                }
+                _isSharedListLoading = true;
+
+                FlushScopeImmediate(
+                    UiRefreshScope.SidebarSelection
+                    | UiRefreshScope.HeaderAndTheme
+                    | UiRefreshScope.TagFilterStrip
+                    | UiRefreshScope.TaskList
+                    | UiRefreshScope.Inspector
+                    | UiRefreshScope.Autocomplete);
                 await LoadSharedSnapshotAsync(sharedId, forceRefresh: false);
             };
 
-            SharedListsContainer.Children.Add(new Border
+            var rowBorder = new Border
             {
                 CornerRadius = new CornerRadius(6),
                 Background = rowBg,
                 Child = btn,
-            });
+            };
+            _sharedListVisuals[sharedId] = new SidebarNavVisual(
+                $"shared:{sharedId}",
+                rowBorder,
+                indicator,
+                titleBlock,
+                collabColor);
+            SharedListsContainer.Children.Add(rowBorder);
         }
     }
 
@@ -2182,12 +3540,19 @@ public sealed partial class MainWindow : Window
         if (string.IsNullOrEmpty(title))
             return;
 
-        QuickAddBox.Text = "";
-        if (_isSharedMode && _activeSharedSnapshot is not null)
+        if (_isSharedMode)
         {
+            if (!HasMatchingSharedSnapshot())
+            {
+                ViewModel.StatusBannerMessage = "共享清单正在加载中，请稍候再添加待办";
+                return;
+            }
+            QuickAddBox.Text = "";
             await CreateSharedTaskAsync(title);
             return;
         }
+
+        QuickAddBox.Text = "";
         await ViewModel.QuickAddTaskAsync(title);
     }
 
@@ -2264,23 +3629,34 @@ public sealed partial class MainWindow : Window
         if (_suppressTaskSelectionEvents)
             return;
 
-        if (sender is ListView lv && lv.SelectedItem is TaskRowViewModel { PersonalTask: { } selected })
+        if (sender is ListView lv && lv.SelectedItem is TaskRowViewModel { PersonalTask: { } selected } rowVm)
         {
+            var isDark = IsDarkTheme;
             _suppressTaskSelectionEvents = true;
             try
             {
-                if (ReferenceEquals(lv, ActiveTasksView))
-                    CompletedTasksView.SelectedItem = null;
-                else
+                if (!ReferenceEquals(lv, ActiveTasksView))
                     ActiveTasksView.SelectedItem = null;
+                if (!ReferenceEquals(lv, CompletedTasksView))
+                    CompletedTasksView.SelectedItem = null;
+                if (!ReferenceEquals(lv, PersonalGroupedCompletedTasksView))
+                    PersonalGroupedCompletedTasksView.SelectedItem = null;
             }
             finally
             {
                 _suppressTaskSelectionEvents = false;
             }
 
-            ViewModel.SelectTask(selected);
-            SyncAllUiFromViewModel();
+            ClearSelectedGroupedCard(isDark);
+
+            if (!ReferenceEquals(_selectedPersonalRow, rowVm))
+            {
+                _selectedPersonalRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
+                rowVm.SetSelected(true, _currentTheme.AccentBrush, isDark);
+                _selectedPersonalRow = rowVm;
+            }
+
+            RunBatchedUiAction(() => ViewModel.SelectTask(selected), UiRefreshScope.Inspector);
         }
     }
 
@@ -2433,6 +3809,7 @@ public sealed partial class MainWindow : Window
 
     private async void OnUploadAttachmentClick(object sender, RoutedEventArgs e)
     {
+        var deploymentKey = _app.Deployment.DeploymentKey;
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         if (ViewModel.SelectedTask is not { } task || string.IsNullOrWhiteSpace(subject))
             return;
@@ -2450,26 +3827,40 @@ public sealed partial class MainWindow : Window
         InitializeWithWindow.Initialize(picker, WindowNative.GetWindowHandle(this));
 
         var file = await picker.PickSingleFileAsync();
-        if (file is null)
+        if (file is null || !IsCurrentPersonalAccount(deploymentKey, subject))
             return;
 
         try
         {
             var (result, bytes) = await _app.AttachmentClient.UploadImageFileAsync(task.Id, file.Path, subject);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
             Directory.CreateDirectory(_app.AttachmentCacheRoot);
             var ext = System.IO.Path.GetExtension(result.Attachment.Name);
             await File.WriteAllBytesAsync(System.IO.Path.Combine(_app.AttachmentCacheRoot, $"{result.Attachment.Id}{ext}"), bytes);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
             await ViewModel.ApplyAttachmentServerRecordAsync(result.Record);
-            ViewModel.StatusBannerMessage = $"已上传附件：{result.Attachment.Name}";
+            if (IsCurrentPersonalAccount(deploymentKey, subject))
+                ViewModel.StatusBannerMessage = $"已上传附件：{result.Attachment.Name}";
         }
         catch (Exception ex)
         {
-            ViewModel.StatusBannerMessage = $"上传图片失败：{ex.Message}";
+            if (IsCurrentPersonalAccount(deploymentKey, subject))
+                ViewModel.StatusBannerMessage = $"上传图片失败：{ex.Message}";
         }
     }
 
+    private bool IsCurrentPersonalAccount(string deploymentKey, string? subject) =>
+        !_isDetached
+        && string.Equals(_app.Deployment.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+        && string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal);
+
     private async void OnPreviewAttachmentClick(object sender, RoutedEventArgs e)
     {
+        var deploymentKey = _app.Deployment.DeploymentKey;
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         if (sender is not FrameworkElement { Tag: string attachmentId } || string.IsNullOrWhiteSpace(subject))
             return;
@@ -2478,24 +3869,38 @@ public sealed partial class MainWindow : Window
         try
         {
             var dl = await _app.AttachmentClient.GetDownloadUrlAsync(attachmentId, subject);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
             var bytes = await _app.AttachmentClient.DownloadBytesAsync(dl.DownloadUrl);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
             Directory.CreateDirectory(_app.AttachmentCacheRoot);
             var ext = System.IO.Path.GetExtension(attachment?.Name ?? ".img");
             if (string.IsNullOrEmpty(ext))
                 ext = $".{YunleTodo.Core.Sync.TodoAttachmentImageInspector.ExtensionForContentType(attachment?.ContentType ?? "image/png")}";
             var cachePath = System.IO.Path.Combine(_app.AttachmentCacheRoot, $"{attachmentId}{ext}");
             await File.WriteAllBytesAsync(cachePath, bytes);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
             var storageFile = await Windows.Storage.StorageFile.GetFileFromPathAsync(cachePath);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
             await Launcher.LaunchFileAsync(storageFile);
         }
         catch (Exception ex)
         {
-            ViewModel.StatusBannerMessage = $"下载附件失败：{ex.Message}";
+            if (IsCurrentPersonalAccount(deploymentKey, subject))
+                ViewModel.StatusBannerMessage = $"下载附件失败：{ex.Message}";
         }
     }
 
     private async void OnDeleteAttachmentClick(object sender, RoutedEventArgs e)
     {
+        var deploymentKey = _app.Deployment.DeploymentKey;
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         if (sender is not FrameworkElement { Tag: string attachmentId }
             || ViewModel.SelectedTask is not { } task
@@ -2507,11 +3912,15 @@ public sealed partial class MainWindow : Window
         try
         {
             var result = await _app.AttachmentClient.DeleteAttachmentAsync(task.Id, attachmentId, subject);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
             await ViewModel.ApplyAttachmentServerRecordAsync(result.Record);
         }
         catch (Exception ex)
         {
-            ViewModel.StatusBannerMessage = $"删除附件失败：{ex.Message}";
+            if (IsCurrentPersonalAccount(deploymentKey, subject))
+                ViewModel.StatusBannerMessage = $"删除附件失败：{ex.Message}";
         }
     }
 
@@ -2523,6 +3932,7 @@ public sealed partial class MainWindow : Window
         ViewModel.DraftTitle = InspectorTitleBox.Text;
         ViewModel.DraftNote = InspectorNoteBox.Text;
         ViewModel.DraftTagsText = InspectorTagsBox.Text;
+        _inspectorHasUnsavedEdits = false;
         await ViewModel.SaveSelectedTaskDraftAsync();
     }
 
@@ -2545,8 +3955,12 @@ public sealed partial class MainWindow : Window
     {
         args.Handled = true;
         await ViewModel.SyncNowAsync();
-        if (_isSharedMode && _activeSharedSnapshot is not null)
-            await LoadSharedSnapshotAsync(_activeSharedSnapshot.List.Id, forceRefresh: false);
+        if (_isSharedMode && !string.IsNullOrWhiteSpace(_requestedSharedListId))
+        {
+            _isSharedListLoading = true;
+            FlushScopeImmediate(UiRefreshScope.HeaderAndTheme);
+            await LoadSharedSnapshotAsync(_requestedSharedListId, forceRefresh: false);
+        }
     }
 
     // =========================================================================
@@ -2655,93 +4069,443 @@ public sealed partial class MainWindow : Window
 
     private async Task RefreshSharedListsAsync()
     {
+        var deploymentKey = _app.Deployment.DeploymentKey;
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         if (ViewModel.AuthStatus != AuthSessionStatus.Authenticated || string.IsNullOrWhiteSpace(subject))
             return;
 
-        await SyncSharedProfileIfNeededAsync(subject);
+        await RetryPendingSharedDiskPurgesAsync(deploymentKey, subject);
+        if (!IsCurrentPersonalAccount(deploymentKey, subject))
+            return;
 
-        var store = _app.GetActiveSharedListsStore();
-        if (store is not null)
+        await SyncSharedProfileIfNeededAsync(subject);
+        if (!IsCurrentPersonalAccount(deploymentKey, subject))
+            return;
+
+        var store = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+        if (store is not null && _sharedLists.Count == 0 && _appliedSharedListsIndexSequence == 0)
         {
             var cached = await store.GetCachedListsAsync();
-            if (cached.Count > 0 && _sharedLists.Count == 0)
+            if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                return;
+
+            var visibleCached = cached
+                .Where(item => !_sharedCacheOrder.IsCacheReadBlocked($"{deploymentKey}::{subject}::{item.Id}"))
+                .ToList();
+            if (visibleCached.Count > 0 && _sharedLists.Count == 0 && _appliedSharedListsIndexSequence == 0)
             {
-                foreach (var item in cached)
+                foreach (var item in visibleCached)
                     _sharedLists.Add(item);
-                RebuildSharedListsSidebar(IsDarkTheme);
+                var isDark = IsDarkTheme;
+                RebuildSharedListsSidebar(isDark);
+                UpdateSidebarSelection(isDark);
             }
         }
 
         try
         {
+            var indexSeq = _sharedCacheOrder.NextSequence();
             var lists = await _app.SharedApiClient.ListSharedListsAsync(subject);
-            _sharedLists.Clear();
-            foreach (var l in lists)
-                _sharedLists.Add(l);
-            if (store is not null)
-                await store.SaveListsAsync(lists);
-            RebuildSharedListsSidebar(IsDarkTheme);
+            await _sharedCacheMutationGate.WaitAsync();
+            try
+            {
+                if (!IsCurrentPersonalAccount(deploymentKey, subject) || indexSeq < _appliedSharedListsIndexSequence)
+                    return;
+
+                var filteredLists = lists
+                    .Where(l => !_sharedCacheOrder.IsRequestInvalidatedByRevocation($"{deploymentKey}::{subject}::{l.Id}", indexSeq))
+                    .ToList();
+
+                if (store is not null)
+                {
+                    try
+                    {
+                        await store.SaveListsAsync(filteredLists);
+                    }
+                    catch
+                    {
+                        // Best-effort disk cache update; live UI still updates from filtered index.
+                    }
+                }
+
+                if (!IsCurrentPersonalAccount(deploymentKey, subject) || indexSeq < _appliedSharedListsIndexSequence)
+                    return;
+
+                filteredLists = filteredLists
+                    .Where(l => !_sharedCacheOrder.IsRequestInvalidatedByRevocation($"{deploymentKey}::{subject}::{l.Id}", indexSeq))
+                    .ToList();
+
+                _appliedSharedListsIndexSequence = indexSeq;
+                _sharedLists.Clear();
+                foreach (var l in filteredLists)
+                    _sharedLists.Add(l);
+
+                var isDark = IsDarkTheme;
+                RebuildSharedListsSidebar(isDark);
+                UpdateSidebarSelection(isDark);
+                if (_isSharedMode && !HasMatchingSharedSnapshot())
+                    FlushScopeImmediate(UiRefreshScope.HeaderAndTheme);
+            }
+            finally
+            {
+                _sharedCacheMutationGate.Release();
+            }
         }
         catch (Exception ex)
         {
-            ViewModel.StatusBannerMessage = $"拉取共享清单失败：{ex.Message}";
+            if (IsCurrentPersonalAccount(deploymentKey, subject))
+                ViewModel.StatusBannerMessage = $"拉取共享清单失败：{ex.Message}";
         }
     }
 
     private async void OnRefreshSelectedSharedClick(object sender, RoutedEventArgs e)
     {
-        if (_activeSharedSnapshot is not null)
-            await LoadSharedSnapshotAsync(_activeSharedSnapshot.List.Id, forceRefresh: true);
+        if (!_isSharedMode || string.IsNullOrWhiteSpace(_requestedSharedListId))
+            return;
+
+        _isSharedListLoading = true;
+        FlushScopeImmediate(UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList);
+        await LoadSharedSnapshotAsync(_requestedSharedListId, forceRefresh: true);
     }
 
     private async Task LoadSharedSnapshotAsync(string listId, bool forceRefresh)
     {
+        var generation = _sharedNavGeneration;
+        var deploymentKey = _app.Deployment.DeploymentKey;
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
-        if (string.IsNullOrWhiteSpace(subject))
+        if (string.IsNullOrWhiteSpace(subject) || !IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
             return;
 
-        var store = _app.GetActiveSharedListsStore();
-        if (store is not null && !forceRefresh)
-        {
-            var (cached, cachedEtag) = await store.GetSnapshotAsync(listId);
-            if (cached is not null)
-            {
-                _activeSharedSnapshot = cached;
-                _activeSharedEtag = cachedEtag;
-                PopulateSharedTasks();
-            }
-        }
+        await RetryPendingSharedDiskPurgesAsync(deploymentKey, subject);
+        if (!IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+            return;
+
+        var fetchSeq = Interlocked.Increment(ref _sharedFetchSequence);
+        var cacheSeq = _sharedCacheOrder.NextSequence();
+        var cacheKey = $"{deploymentKey}::{subject}::{listId}";
+        var store = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+        var loadedFromCache = false;
+        string? knownRev = null;
 
         try
         {
-            var knownRev = forceRefresh ? null : _activeSharedEtag;
-            var res = await _app.SharedApiClient.FetchSnapshotAsync(listId, knownRev, subject);
+            if (store is not null && !forceRefresh && !_sharedCacheOrder.IsCacheReadBlocked(cacheKey))
+            {
+                var (cached, cachedEtag) = await store.GetSnapshotAsync(listId);
+                if (fetchSeq != Volatile.Read(ref _sharedFetchSequence)
+                    || !IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+                    || _sharedCacheOrder.IsRequestInvalidatedByRevocation(cacheKey, cacheSeq))
+                {
+                    return;
+                }
+
+                knownRev = cachedEtag;
+                if (cached is not null)
+                {
+                    _activeSharedSnapshot = cached;
+                    _activeSharedEtag = cachedEtag;
+                    _isSharedListLoading = false;
+                    PopulateSharedTasks(allowViewTransition: true);
+                    loadedFromCache = true;
+                }
+            }
+
+            if (!forceRefresh
+                && string.IsNullOrEmpty(knownRev)
+                && !_sharedCacheOrder.IsCacheReadBlocked(cacheKey)
+                && _activeSharedSnapshot is not null
+                && string.Equals(_activeSharedSnapshot.List.Id, listId, StringComparison.Ordinal))
+            {
+                knownRev = _activeSharedEtag;
+            }
+
+            var res = await _app.SharedApiClient.FetchSnapshotAsync(listId, forceRefresh ? null : knownRev, subject);
+            if (!IsCurrentPersonalAccount(deploymentKey, subject)
+                || _sharedCacheOrder.IsRequestInvalidatedByRevocation(cacheKey, cacheSeq))
+            {
+                return;
+            }
+
             if (!res.NotModified && res.Snapshot is not null)
             {
+                var accepted = await TrySaveOrderedSharedSnapshotAsync(
+                    store,
+                    cacheKey,
+                    listId,
+                    deploymentKey,
+                    subject,
+                    cacheSeq,
+                    res.Snapshot,
+                    res.ETag,
+                    allowRestoreFromRevoked: true);
+                if (!accepted
+                    || fetchSeq != Volatile.Read(ref _sharedFetchSequence)
+                    || !IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+                {
+                    return;
+                }
+
                 _activeSharedSnapshot = res.Snapshot;
                 _activeSharedEtag = res.ETag;
-                if (store is not null)
-                    await store.SaveSnapshotAsync(listId, res.Snapshot, res.ETag);
-                PopulateSharedTasks();
+                _isSharedListLoading = false;
+                PopulateSharedTasks(allowViewTransition: !loadedFromCache);
             }
         }
         catch (SharedApiException ex) when (ex.Code == "not_a_member")
         {
-            if (store is not null)
-                await store.DeleteListCacheAsync(listId);
-            ExitSharedMode();
-            await RefreshSharedListsAsync();
-            ViewModel.StatusBannerMessage = ex.Message;
-            SyncAllUiFromViewModel();
+            await HandleSharedMembershipRevokedAsync(listId, deploymentKey, subject, cacheSeq, ex.Message, originStore: store);
         }
         catch (Exception ex)
         {
-            ViewModel.StatusBannerMessage = $"同步共享清单失败：{ex.Message}";
+            if (fetchSeq == Volatile.Read(ref _sharedFetchSequence)
+                && IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+            {
+                ViewModel.StatusBannerMessage = $"同步共享清单失败：{ex.Message}";
+            }
+        }
+        finally
+        {
+            if (fetchSeq == Volatile.Read(ref _sharedFetchSequence)
+                && IsCurrentSharedRequest(generation, listId, deploymentKey, subject)
+                && _isSharedListLoading)
+            {
+                _isSharedListLoading = false;
+                FlushScopeImmediate(UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList);
+            }
         }
     }
 
-    private void PopulateSharedTasks()
+    private async Task<bool> TrySaveOrderedSharedSnapshotAsync(
+        SharedListsStore? store,
+        string cacheKey,
+        string listId,
+        string deploymentKey,
+        string subject,
+        long cacheSeq,
+        SharedListSnapshot snapshot,
+        string? etag,
+        bool allowRestoreFromRevoked = true)
+    {
+        await _sharedCacheMutationGate.WaitAsync();
+        try
+        {
+            if (!IsCurrentPersonalAccount(deploymentKey, subject)
+                || (store is not null && !store.MatchesPartition(deploymentKey, subject)))
+                return false;
+
+            var nextRevision = ParseSharedRevision(snapshot.List.ListRevision);
+            if (!_sharedCacheOrder.CanBeginSave(cacheKey, cacheSeq, nextRevision, allowRestoreFromRevoked))
+                return false;
+
+            if (store is not null)
+                await store.SaveSnapshotAsync(listId, snapshot, etag);
+
+            if (!IsCurrentPersonalAccount(deploymentKey, subject)
+                || (store is not null && !store.MatchesPartition(deploymentKey, subject)))
+                return false;
+
+            var committed = _sharedCacheOrder.TryCommitSave(cacheKey, cacheSeq, nextRevision, allowRestoreFromRevoked);
+            if (committed && store is not null && store.MatchesPartition(deploymentKey, subject))
+            {
+                try
+                {
+                    store.ClearListRevokedMarker(listId);
+                }
+                catch
+                {
+                    // Best effort clearing durable marker after authorized snapshot save.
+                }
+            }
+
+            return committed;
+        }
+        finally
+        {
+            _sharedCacheMutationGate.Release();
+        }
+    }
+
+    private void RegisterActiveSharedListDialog(string deploymentKey, string subject, string listId, ContentDialog dialog) =>
+        _activeSharedListDialog = (deploymentKey, subject, listId, dialog);
+
+    private void UnregisterActiveSharedListDialog(ContentDialog dialog)
+    {
+        if (_activeSharedListDialog is { } open && ReferenceEquals(open.Dialog, dialog))
+            _activeSharedListDialog = null;
+    }
+
+    private void CloseActiveSharedListDialogIfMatches(string deploymentKey, string subject, string listId)
+    {
+        if (_activeSharedListDialog is { } open
+            && string.Equals(open.DeploymentKey, deploymentKey, StringComparison.Ordinal)
+            && string.Equals(open.Subject, subject, StringComparison.Ordinal)
+            && string.Equals(open.ListId, listId, StringComparison.Ordinal))
+        {
+            _activeSharedListDialog = null;
+            open.Dialog.Hide();
+        }
+    }
+
+    private void CloseAnyActiveSharedListDialog()
+    {
+        if (_activeSharedListDialog is { } open)
+        {
+            _activeSharedListDialog = null;
+            open.Dialog.Hide();
+        }
+    }
+
+    private async Task RetryPendingSharedDiskPurgesAsync(string deploymentKey, string subject)
+    {
+        if (string.IsNullOrWhiteSpace(deploymentKey) || string.IsNullOrWhiteSpace(subject))
+            return;
+
+        var pending = _sharedCacheOrder.GetPendingDiskPurgesForAccount(deploymentKey, subject);
+        if (pending.Count == 0)
+            return;
+
+        await _sharedCacheMutationGate.WaitAsync();
+        try
+        {
+            SharedListsStore? tempStore = null;
+            try
+            {
+                foreach (var (listId, barrierSeq) in pending)
+                {
+                    var cacheKey = $"{deploymentKey}::{subject}::{listId}";
+                    if (!_sharedCacheOrder.ShouldDeleteDiskCache(cacheKey, barrierSeq))
+                        continue;
+
+                    var store = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+                    store ??= tempStore ??= _app.CreateSharedListsStoreForPartition(deploymentKey, subject);
+                    if (!store.MatchesPartition(deploymentKey, subject))
+                        continue;
+
+                    try
+                    {
+                        await store.DeleteListCacheAsync(listId);
+                        if (store.MatchesPartition(deploymentKey, subject))
+                            _sharedCacheOrder.MarkDiskPurgeCompleted(cacheKey, barrierSeq);
+                    }
+                    catch
+                    {
+                        // Retain NeedsDiskPurge and durable marker for a subsequent retry.
+                    }
+                }
+            }
+            finally
+            {
+                if (tempStore is not null)
+                    await tempStore.DisposeAsync();
+            }
+        }
+        finally
+        {
+            _sharedCacheMutationGate.Release();
+        }
+    }
+
+    private async Task<bool> HandleSharedMembershipRevokedAsync(
+        string listId,
+        string deploymentKey,
+        string subject,
+        long requestSeq,
+        string? bannerMessage,
+        SharedListsStore? originStore = null)
+    {
+        if (string.IsNullOrWhiteSpace(deploymentKey) || string.IsNullOrWhiteSpace(subject))
+            return false;
+
+        var cacheKey = $"{deploymentKey}::{subject}::{listId}";
+        if (!_sharedCacheOrder.TryRevoke(cacheKey, requestSeq, out var barrierSeq))
+            return false;
+
+        var isActiveAccount = IsCurrentPersonalAccount(deploymentKey, subject);
+        if (isActiveAccount)
+            CloseActiveSharedListDialogIfMatches(deploymentKey, subject, listId);
+
+        var markerStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+            ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
+        if (markerStore is not null)
+        {
+            _ = markerStore.TryMarkListRevoked(listId, out _);
+        }
+        else
+        {
+            var fallbackMarkerStore = _app.CreateSharedListsStoreForPartition(deploymentKey, subject);
+            _ = fallbackMarkerStore.TryMarkListRevoked(listId, out _);
+        }
+
+        if (isActiveAccount)
+        {
+            for (var i = _sharedLists.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(_sharedLists[i].Id, listId, StringComparison.Ordinal))
+                    _sharedLists.RemoveAt(i);
+            }
+
+            var viewingRevokedList = _isSharedMode
+                && (string.Equals(_requestedSharedListId, listId, StringComparison.Ordinal)
+                    || string.Equals(_activeSharedSnapshot?.List.Id, listId, StringComparison.Ordinal));
+            if (viewingRevokedList)
+            {
+                ExitSharedMode();
+                if (!string.IsNullOrWhiteSpace(bannerMessage))
+                    ViewModel.StatusBannerMessage = bannerMessage;
+                SyncAllUiFromViewModel();
+            }
+
+            var isDark = IsDarkTheme;
+            RebuildSharedListsSidebar(isDark);
+            UpdateSidebarSelection(isDark);
+        }
+
+        await _sharedCacheMutationGate.WaitAsync();
+        try
+        {
+            if (_sharedCacheOrder.ShouldDeleteDiskCache(cacheKey, barrierSeq))
+            {
+                var activeForPartition = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+                if (activeForPartition is not null && activeForPartition.MatchesPartition(deploymentKey, subject))
+                {
+                    await activeForPartition.DeleteListCacheAsync(listId);
+                    if (activeForPartition.MatchesPartition(deploymentKey, subject))
+                        _sharedCacheOrder.MarkDiskPurgeCompleted(cacheKey, barrierSeq);
+                }
+                else
+                {
+                    await using var partitionStore = _app.CreateSharedListsStoreForPartition(deploymentKey, subject);
+                    await partitionStore.DeleteListCacheAsync(listId);
+                    if (partitionStore.MatchesPartition(deploymentKey, subject))
+                        _sharedCacheOrder.MarkDiskPurgeCompleted(cacheKey, barrierSeq);
+                }
+            }
+        }
+        catch
+        {
+            // Keep in-memory Revoked / NeedsDiskPurge state armed for retry even if disk purge fails.
+        }
+        finally
+        {
+            _sharedCacheMutationGate.Release();
+        }
+
+        if (IsCurrentPersonalAccount(deploymentKey, subject))
+            await RefreshSharedListsAsync();
+
+        return true;
+    }
+
+    private static long? ParseSharedRevision(string? rawRevision) =>
+        long.TryParse(
+            rawRevision?.Trim(),
+            System.Globalization.NumberStyles.Integer,
+            System.Globalization.CultureInfo.InvariantCulture,
+            out var parsed)
+            ? parsed
+            : null;
+
+    private void PopulateSharedTasks(bool allowViewTransition = false)
     {
         _sharedActiveTasks.Clear();
         _sharedCompletedTasks.Clear();
@@ -2786,7 +4550,14 @@ public sealed partial class MainWindow : Window
             }
         }
 
-        SyncAllUiFromViewModel();
+        FlushScopeImmediate(
+            UiRefreshScope.SidebarSelection
+            | UiRefreshScope.HeaderAndTheme
+            | UiRefreshScope.TagFilterStrip
+            | UiRefreshScope.TaskList
+            | UiRefreshScope.Inspector
+            | UiRefreshScope.Autocomplete,
+            allowViewTransition: allowViewTransition);
     }
 
     private async void OnCreateSharedListClick(object sender, RoutedEventArgs e)
@@ -2811,6 +4582,7 @@ public sealed partial class MainWindow : Window
 
         if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(box.Text))
         {
+            var deploymentKey = _app.Deployment.DeploymentKey;
             try
             {
                 var created = await _app.SharedApiClient.CreateSharedListAsync(
@@ -2819,14 +4591,29 @@ public sealed partial class MainWindow : Window
                     displayName: ViewModel.AccountDisplayName,
                     expectedSubject: subject,
                     avatarUrl: ViewModel.AccountAvatarUrl);
+                if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                    return;
+
                 await RefreshSharedListsAsync();
+                if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                    return;
+
+                _sharedNavGeneration++;
                 _isSharedMode = true;
+                _requestedSharedListId = created.Id;
                 _activeSharedListIdForFilter = created.Id;
+                _activeSharedSnapshot = null;
+                _activeSharedEtag = null;
+                _selectedSharedTask = null;
+                _sharedTagFilter = TodoTagFilter.All;
+                _isSharedListLoading = true;
+                FlushScopeImmediate(UiRefreshScope.SidebarSelection | UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList | UiRefreshScope.Inspector);
                 await LoadSharedSnapshotAsync(created.Id, forceRefresh: true);
             }
             catch (Exception ex)
             {
-                ViewModel.StatusBannerMessage = $"创建共享清单失败：{ex.Message}";
+                if (IsCurrentPersonalAccount(deploymentKey, subject))
+                    ViewModel.StatusBannerMessage = $"创建共享清单失败：{ex.Message}";
             }
         }
     }
@@ -2873,19 +4660,36 @@ public sealed partial class MainWindow : Window
                 return;
             }
 
+            var deploymentKey = _app.Deployment.DeploymentKey;
             try
             {
                 var preview = await _app.SharedApiClient.PreviewInviteAsync(token, subject);
                 var joined = await _app.SharedApiClient.JoinInviteAsync(token, ViewModel.AccountDisplayName, subject, ViewModel.AccountAvatarUrl);
+                if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                    return;
+
                 await RefreshSharedListsAsync();
+                if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                    return;
+
+                _sharedNavGeneration++;
                 _isSharedMode = true;
+                _requestedSharedListId = joined.List.Id;
                 _activeSharedListIdForFilter = joined.List.Id;
+                _activeSharedSnapshot = null;
+                _activeSharedEtag = null;
+                _selectedSharedTask = null;
+                _sharedTagFilter = TodoTagFilter.All;
+                _isSharedListLoading = true;
+                FlushScopeImmediate(UiRefreshScope.SidebarSelection | UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList | UiRefreshScope.Inspector);
                 await LoadSharedSnapshotAsync(joined.List.Id, forceRefresh: true);
-                ViewModel.StatusBannerMessage = $"已加入共享清单「{preview.ListTitle}」";
+                if (IsCurrentPersonalAccount(deploymentKey, subject))
+                    ViewModel.StatusBannerMessage = $"已加入共享清单「{preview.ListTitle}」";
             }
             catch (Exception ex)
             {
-                ViewModel.StatusBannerMessage = $"加入共享清单失败：{ex.Message}";
+                if (IsCurrentPersonalAccount(deploymentKey, subject))
+                    ViewModel.StatusBannerMessage = $"加入共享清单失败：{ex.Message}";
             }
         }
     }
@@ -2896,7 +4700,13 @@ public sealed partial class MainWindow : Window
         if (_activeSharedSnapshot is null || string.IsNullOrWhiteSpace(subject))
             return;
 
+        var deploymentKey = _app.Deployment.DeploymentKey;
+        var generation = _sharedNavGeneration;
         var list = _activeSharedSnapshot.List;
+        var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+        if (_sharedCacheOrder.IsCacheReadBlocked($"{deploymentKey}::{subject}::{list.Id}"))
+            return;
+
         var stack = new StackPanel { Spacing = 10 };
         var shareLinkBox = new TextBox { Header = "最新邀请链接", IsReadOnly = true, PlaceholderText = "点击「生成邀请链接」创建" };
 
@@ -2905,10 +4715,18 @@ public sealed partial class MainWindow : Window
             var createInviteBtn = new Button { Content = "生成 7 天邀请链接" };
             createInviteBtn.Click += async (_, _) =>
             {
+                var seq = _sharedCacheOrder.NextSequence();
+                var callStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+                    ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
                 try
                 {
                     var created = await _app.SharedApiClient.CreateInviteAsync(list.Id, 24 * 7, 20, subject);
                     shareLinkBox.Text = SharedInviteTokenParser.BuildShareUrl(_app.Deployment.WebOrigin, created.Token);
+                }
+                catch (SharedApiException ex) when (ex.Code == "not_a_member")
+                {
+                    CloseActiveSharedListDialogIfMatches(deploymentKey, subject, list.Id);
+                    await HandleSharedMembershipRevokedAsync(list.Id, deploymentKey, subject, seq, ex.Message, originStore: callStore);
                 }
                 catch (Exception ex)
                 {
@@ -2931,6 +4749,9 @@ public sealed partial class MainWindow : Window
                 if (suppressPolicyToggle)
                     return;
                 var nextAllow = collabDeleteToggle.IsOn;
+                var seq = _sharedCacheOrder.NextSequence();
+                var callStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+                    ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
                 collabDeleteToggle.IsEnabled = false;
                 try
                 {
@@ -2939,9 +4760,11 @@ public sealed partial class MainWindow : Window
                         title: null,
                         allowCollaboratorDelete: nextAllow,
                         subject);
-                    if (_activeSharedSnapshot is not null && string.Equals(_activeSharedSnapshot.List.Id, list.Id, StringComparison.Ordinal))
+                    if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                        return;
+                    if (IsCurrentSharedRequest(generation, list.Id, deploymentKey, subject) && _activeSharedSnapshot is not null)
                     {
-                        _activeSharedSnapshot = _activeSharedSnapshot with
+                        var nextSnapshot = _activeSharedSnapshot with
                         {
                             List = _activeSharedSnapshot.List with
                             {
@@ -2950,9 +4773,33 @@ public sealed partial class MainWindow : Window
                                 UpdatedAt = updated.UpdatedAt,
                             },
                         };
-                        SyncSharedInspectorFromSelection();
+                        var cacheKey = $"{deploymentKey}::{subject}::{list.Id}";
+                        var saved = await TrySaveOrderedSharedSnapshotAsync(
+                            _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject),
+                            cacheKey,
+                            list.Id,
+                            deploymentKey,
+                            subject,
+                            seq,
+                            nextSnapshot,
+                            _activeSharedEtag,
+                            allowRestoreFromRevoked: false);
+                        if (saved && IsCurrentSharedRequest(generation, list.Id, deploymentKey, subject))
+                        {
+                            _activeSharedSnapshot = nextSnapshot;
+                            SyncSharedInspectorFromSelection();
+                        }
                     }
-                    await RefreshSharedListsAsync();
+                    if (IsCurrentPersonalAccount(deploymentKey, subject))
+                        await RefreshSharedListsAsync();
+                }
+                catch (SharedApiException ex) when (ex.Code == "not_a_member")
+                {
+                    suppressPolicyToggle = true;
+                    collabDeleteToggle.IsOn = !nextAllow;
+                    suppressPolicyToggle = false;
+                    CloseActiveSharedListDialogIfMatches(deploymentKey, subject, list.Id);
+                    await HandleSharedMembershipRevokedAsync(list.Id, deploymentKey, subject, seq, ex.Message, originStore: callStore);
                 }
                 catch (Exception ex)
                 {
@@ -3016,8 +4863,25 @@ public sealed partial class MainWindow : Window
                 Grid.SetColumn(removeBtn, 2);
                 removeBtn.Click += async (_, _) =>
                 {
-                    await _app.SharedApiClient.RemoveMemberAsync(list.Id, member.Uid, subject);
+                    var seq = _sharedCacheOrder.NextSequence();
+                    var callStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+                        ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
                     removeBtn.IsEnabled = false;
+                    try
+                    {
+                        await _app.SharedApiClient.RemoveMemberAsync(list.Id, member.Uid, subject);
+                    }
+                    catch (SharedApiException ex) when (ex.Code == "not_a_member")
+                    {
+                        CloseActiveSharedListDialogIfMatches(deploymentKey, subject, list.Id);
+                        await HandleSharedMembershipRevokedAsync(list.Id, deploymentKey, subject, seq, ex.Message, originStore: callStore);
+                    }
+                    catch (Exception ex)
+                    {
+                        removeBtn.IsEnabled = true;
+                        if (IsCurrentPersonalAccount(deploymentKey, subject))
+                            ViewModel.StatusBannerMessage = $"移除成员失败：{ex.Message}";
+                    }
                 };
                 row.Children.Add(removeBtn);
             }
@@ -3033,8 +4897,21 @@ public sealed partial class MainWindow : Window
             XamlRoot = RootGrid.XamlRoot,
         };
 
-        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        ContentDialogResult result;
+        RegisterActiveSharedListDialog(deploymentKey, subject, list.Id, dialog);
+        try
         {
+            result = await dialog.ShowAsync();
+        }
+        finally
+        {
+            UnregisterActiveSharedListDialog(dialog);
+        }
+        if (result == ContentDialogResult.Primary)
+        {
+            var seq = _sharedCacheOrder.NextSequence();
+            var callStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+                ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
             try
             {
                 if (list.IsOwner)
@@ -3042,11 +4919,11 @@ public sealed partial class MainWindow : Window
                 else
                     await _app.SharedApiClient.LeaveSharedListAsync(list.Id, subject);
 
-                if (_app.GetActiveSharedListsStore() is { } store)
-                    await store.DeleteListCacheAsync(list.Id);
-                ExitSharedMode();
-                await RefreshSharedListsAsync();
-                SyncAllUiFromViewModel();
+                await HandleSharedMembershipRevokedAsync(list.Id, deploymentKey, subject, seq, bannerMessage: null, originStore: callStore);
+            }
+            catch (SharedApiException ex) when (ex.Code == "not_a_member")
+            {
+                await HandleSharedMembershipRevokedAsync(list.Id, deploymentKey, subject, seq, ex.Message, originStore: callStore);
             }
             catch (Exception ex)
             {
@@ -3061,7 +4938,7 @@ public sealed partial class MainWindow : Window
     private async Task CreateSharedTaskAsync(string rawInput, IReadOnlyList<string>? presetTags)
     {
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
-        if (_activeSharedSnapshot is null || string.IsNullOrWhiteSpace(subject))
+        if (!HasMatchingSharedSnapshot() || string.IsNullOrWhiteSpace(subject))
             return;
 
         IReadOnlyList<string> resolvedPreset = presetTags is { Count: > 0 }
@@ -3090,32 +4967,44 @@ public sealed partial class MainWindow : Window
         if (_suppressTaskSelectionEvents)
             return;
 
-        if (sender is ListView lv && lv.SelectedItem is TaskRowViewModel { SharedTask: { } selected })
+        if (sender is ListView lv && lv.SelectedItem is TaskRowViewModel { SharedTask: { } selected } rowVm)
         {
+            var isDark = IsDarkTheme;
             _suppressTaskSelectionEvents = true;
             try
             {
-                if (ReferenceEquals(lv, SharedActiveTasksView))
-                    SharedCompletedTasksView.SelectedItem = null;
-                else
+                if (!ReferenceEquals(lv, SharedActiveTasksView))
                     SharedActiveTasksView.SelectedItem = null;
+                if (!ReferenceEquals(lv, SharedCompletedTasksView))
+                    SharedCompletedTasksView.SelectedItem = null;
+                if (!ReferenceEquals(lv, SharedGroupedCompletedTasksView))
+                    SharedGroupedCompletedTasksView.SelectedItem = null;
             }
             finally
             {
                 _suppressTaskSelectionEvents = false;
             }
 
+            ClearSelectedGroupedCard(isDark);
+
+            if (!ReferenceEquals(_selectedSharedRow, rowVm))
+            {
+                _selectedSharedRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
+                rowVm.SetSelected(true, _currentTheme.AccentBrush, isDark);
+                _selectedSharedRow = rowVm;
+            }
+
             _selectedSharedTask = selected;
-            SyncAllUiFromViewModel();
+            FlushScopeImmediate(UiRefreshScope.Inspector);
         }
     }
 
     private async Task ToggleSharedTaskCompletedAsync(string taskId)
     {
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
-        if (_activeSharedSnapshot is not null && !string.IsNullOrWhiteSpace(subject))
+        if (HasMatchingSharedSnapshot() && !string.IsNullOrWhiteSpace(subject))
         {
-            var existing = _activeSharedSnapshot.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+            var existing = _activeSharedSnapshot!.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
             if (existing?.Value is not { } val)
                 return;
 
@@ -3129,9 +5018,9 @@ public sealed partial class MainWindow : Window
     private async Task ToggleSharedTaskImportantAsync(string taskId)
     {
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
-        if (_activeSharedSnapshot is not null && !string.IsNullOrWhiteSpace(subject))
+        if (HasMatchingSharedSnapshot() && !string.IsNullOrWhiteSpace(subject))
         {
-            var existing = _activeSharedSnapshot.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+            var existing = _activeSharedSnapshot!.Tasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
             if (existing?.Value is not { } val)
                 return;
 
@@ -3142,7 +5031,9 @@ public sealed partial class MainWindow : Window
 
     private async void OnSharedInspectorCompleteClick(object sender, RoutedEventArgs e)
     {
-        if (_selectedSharedTask?.Value is { } val && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
+        if (HasMatchingSharedSnapshot()
+            && _selectedSharedTask?.Value is { } val
+            && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
         {
             var next = val with { Status = val.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed };
             await ExecuteSharedMutationAsync(_selectedSharedTask.Id, _selectedSharedTask.Version, next, subject);
@@ -3151,7 +5042,9 @@ public sealed partial class MainWindow : Window
 
     private async void OnSharedInspectorImportantClick(object sender, RoutedEventArgs e)
     {
-        if (_selectedSharedTask?.Value is { } val && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
+        if (HasMatchingSharedSnapshot()
+            && _selectedSharedTask?.Value is { } val
+            && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
         {
             var next = val with { Importance = val.IsImportant ? TodoImportance.Normal : TodoImportance.High };
             await ExecuteSharedMutationAsync(_selectedSharedTask.Id, _selectedSharedTask.Version, next, subject);
@@ -3169,7 +5062,8 @@ public sealed partial class MainWindow : Window
 
     private async void OnSaveSharedInspectorClick(object sender, RoutedEventArgs e)
     {
-        if (_selectedSharedTask?.Value is not { } current
+        if (!HasMatchingSharedSnapshot()
+            || _selectedSharedTask?.Value is not { } current
             || _app.Coordinator.AuthClient.CurrentSnapshot.Subject is not { } subject)
         {
             return;
@@ -3198,6 +5092,7 @@ public sealed partial class MainWindow : Window
             AssigneeUid = nextAssignee,
             Tags = nextTags.Count > 0 ? nextTags : null,
         };
+        _sharedInspectorHasUnsavedEdits = false;
         await ExecuteSharedMutationAsync(_selectedSharedTask.Id, _selectedSharedTask.Version, next, subject);
     }
 
@@ -3219,7 +5114,7 @@ public sealed partial class MainWindow : Window
         toggleCompleteItem.Click += async (_, _) =>
         {
             await ViewModel.ToggleTaskCompletedAsync(task.Id);
-            SyncAllUiFromViewModel();
+            FlushPendingUiSync();
         };
         flyout.Items.Add(toggleCompleteItem);
 
@@ -3231,7 +5126,7 @@ public sealed partial class MainWindow : Window
         toggleImportantItem.Click += async (_, _) =>
         {
             await ViewModel.ToggleTaskImportantAsync(task.Id);
-            SyncAllUiFromViewModel();
+            FlushPendingUiSync();
         };
         flyout.Items.Add(toggleImportantItem);
 
@@ -3245,7 +5140,7 @@ public sealed partial class MainWindow : Window
         {
             ViewModel.SelectTask(task);
             await ViewModel.ToggleSelectedTaskMyDayAsync();
-            SyncAllUiFromViewModel();
+            FlushPendingUiSync();
         };
         flyout.Items.Add(toggleMyDayItem);
 
@@ -3270,7 +5165,7 @@ public sealed partial class MainWindow : Window
             if (await confirm.ShowAsync() == ContentDialogResult.Primary)
             {
                 await ViewModel.DeleteTaskAsync(task.Id);
-                SyncAllUiFromViewModel();
+                FlushPendingUiSync();
             }
         };
         flyout.Items.Add(deleteItem);
@@ -3337,9 +5232,16 @@ public sealed partial class MainWindow : Window
     private async Task ConfirmAndDeleteSharedTaskAsync(SharedTaskRecord task)
     {
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
-        if (_activeSharedSnapshot is null || string.IsNullOrWhiteSpace(subject))
+        if (!HasMatchingSharedSnapshot() || string.IsNullOrWhiteSpace(subject))
             return;
-        if (!_activeSharedSnapshot.List.CanDeleteTask(task, subject))
+
+        var snapshot = _activeSharedSnapshot!;
+        var listId = snapshot.List.Id;
+        var deploymentKey = _app.Deployment.DeploymentKey;
+        var generation = _sharedNavGeneration;
+        if (_sharedCacheOrder.IsCacheReadBlocked($"{deploymentKey}::{subject}::{listId}"))
+            return;
+        if (!snapshot.List.CanDeleteTask(task, subject))
             return;
 
         var confirm = new ContentDialog
@@ -3351,7 +5253,17 @@ public sealed partial class MainWindow : Window
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = RootGrid.XamlRoot,
         };
-        if (await confirm.ShowAsync() == ContentDialogResult.Primary)
+        ContentDialogResult result;
+        RegisterActiveSharedListDialog(deploymentKey, subject, listId, confirm);
+        try
+        {
+            result = await confirm.ShowAsync();
+        }
+        finally
+        {
+            UnregisterActiveSharedListDialog(confirm);
+        }
+        if (result == ContentDialogResult.Primary && IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
         {
             if (_selectedSharedTask is not null && string.Equals(_selectedSharedTask.Id, task.Id, StringComparison.Ordinal))
                 _selectedSharedTask = null;
@@ -3361,29 +5273,48 @@ public sealed partial class MainWindow : Window
 
     private async Task ExecuteSharedMutationAsync(string taskId, int expectedVersion, SharedTaskValue? value, string subject)
     {
-        if (_activeSharedSnapshot is null)
+        if (!HasMatchingSharedSnapshot())
             return;
 
+        var snapshot = _activeSharedSnapshot!;
+        var listId = snapshot.List.Id;
+        var membershipInstanceId = snapshot.List.MembershipInstanceId;
+        var generation = _sharedNavGeneration;
+        var deploymentKey = _app.Deployment.DeploymentKey;
+        if (!string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal))
+            return;
+
+        var seq = _sharedCacheOrder.NextSequence();
+        var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
         try
         {
             _ = await _app.SharedApiClient.MutateTaskAsync(
-                _activeSharedSnapshot.List.Id,
+                listId,
                 Guid.NewGuid().ToString("D").ToLowerInvariant(),
                 taskId,
-                _activeSharedSnapshot.List.MembershipInstanceId,
+                membershipInstanceId,
                 expectedVersion,
                 value,
                 subject);
-            await LoadSharedSnapshotAsync(_activeSharedSnapshot.List.Id, forceRefresh: true);
+            if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+                await LoadSharedSnapshotAsync(listId, forceRefresh: true);
+        }
+        catch (SharedApiException ex) when (ex.Code == "not_a_member")
+        {
+            await HandleSharedMembershipRevokedAsync(listId, deploymentKey, subject, seq, ex.Message, originStore: originStore);
         }
         catch (SharedApiException ex) when (ex.Code == "version_conflict")
         {
-            ViewModel.StatusBannerMessage = ex.Message;
-            await LoadSharedSnapshotAsync(_activeSharedSnapshot.List.Id, forceRefresh: true);
+            if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+            {
+                ViewModel.StatusBannerMessage = ex.Message;
+                await LoadSharedSnapshotAsync(listId, forceRefresh: true);
+            }
         }
         catch (Exception ex)
         {
-            ViewModel.StatusBannerMessage = $"共享清单更新失败：{ex.Message}";
+            if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+                ViewModel.StatusBannerMessage = $"共享清单更新失败：{ex.Message}";
         }
     }
 
@@ -3423,10 +5354,6 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var dir = System.IO.Path.GetDirectoryName(ViewModesSettingsPath);
-            if (!string.IsNullOrWhiteSpace(dir))
-                Directory.CreateDirectory(dir);
-
             var payload = new PersistedViewModes
             {
                 Personal = new Dictionary<string, string>(ViewModel.ExportViewModes(), StringComparer.Ordinal),
@@ -3435,11 +5362,38 @@ public sealed partial class MainWindow : Window
                     kvp => kvp.Value == TodoTaskViewMode.ByTag ? "byTag" : "flat",
                     StringComparer.Ordinal),
             };
-            File.WriteAllText(ViewModesSettingsPath, JsonSerializer.Serialize(payload));
+            var json = JsonSerializer.Serialize(payload);
+            Interlocked.Exchange(ref _pendingViewModesJson, json);
+            _ = Task.Run(FlushPendingViewModesWritesAsync);
         }
         catch
         {
             // Ignore IO errors when saving non-critical UI preferences.
+        }
+    }
+
+    private async Task FlushPendingViewModesWritesAsync()
+    {
+        await _viewModesSaveGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            while (Interlocked.Exchange(ref _pendingViewModesJson, null) is { } nextJson)
+            {
+                var dir = System.IO.Path.GetDirectoryName(ViewModesSettingsPath);
+                if (!string.IsNullOrWhiteSpace(dir))
+                    Directory.CreateDirectory(dir);
+                var tmpPath = $"{ViewModesSettingsPath}.tmp";
+                await File.WriteAllTextAsync(tmpPath, nextJson).ConfigureAwait(false);
+                File.Move(tmpPath, ViewModesSettingsPath, overwrite: true);
+            }
+        }
+        catch
+        {
+            // Ignore IO errors when saving non-critical UI preferences.
+        }
+        finally
+        {
+            _viewModesSaveGate.Release();
         }
     }
 
@@ -3452,25 +5406,35 @@ public sealed partial class MainWindow : Window
                 ? TodoTaskViewMode.Flat
                 : TodoTaskViewMode.ByTag;
             _sharedViewModeByListId[listId] = next;
+            SavePersistedViewModes();
+            FlushScopeImmediate(
+                UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
+                forceContentTransition: true);
         }
         else
         {
-            var next = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag
-                ? TodoTaskViewMode.Flat
-                : TodoTaskViewMode.ByTag;
-            ViewModel.SetViewMode(next);
+            RunBatchedUiAction(
+                () =>
+                {
+                    var next = ViewModel.CurrentViewMode == TodoTaskViewMode.ByTag
+                        ? TodoTaskViewMode.Flat
+                        : TodoTaskViewMode.ByTag;
+                    ViewModel.SetViewMode(next);
+                    SavePersistedViewModes();
+                },
+                UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList,
+                forceContentTransition: true);
         }
-
-        SavePersistedViewModes();
-        SyncAllUiFromViewModel();
     }
 
-    private void RebuildPersonalTagFilterStrip(bool isDark)
+    private void RebuildPersonalTagFilterStrip(string viewKey, bool isDark)
     {
-        TagFilterStripPanel.Children.Clear();
         if (ViewModel.CurrentFilter == TodoSmartFilter.Tag)
         {
+            if (TagFilterStripPanel.Children.Count > 0)
+                TagFilterStripPanel.Children.Clear();
             TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            _lastTagFilterStripSignature = $"{viewKey}:collapsed";
             return;
         }
 
@@ -3478,10 +5442,22 @@ public sealed partial class MainWindow : Window
         var uncategorized = ViewModel.UncategorizedCount;
         if (tags.Count == 0 && uncategorized == 0 && ViewModel.InViewTagFilter.IsAll)
         {
+            if (TagFilterStripPanel.Children.Count > 0)
+                TagFilterStripPanel.Children.Clear();
             TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            _lastTagFilterStripSignature = $"{viewKey}:empty:{isDark}";
             return;
         }
 
+        var signature = BuildTagFilterStripSignature(viewKey, isDark, ViewModel.InViewTagFilter, uncategorized, tags);
+        if (string.Equals(_lastTagFilterStripSignature, signature, StringComparison.Ordinal))
+        {
+            TagFilterStripScroll.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _lastTagFilterStripSignature = signature;
+        TagFilterStripPanel.Children.Clear();
         PopulateTagFilterChips(
             activeFilter: ViewModel.InViewTagFilter,
             tags: tags,
@@ -3489,27 +5465,42 @@ public sealed partial class MainWindow : Window
             isDark: isDark,
             onSelect: filter =>
             {
-                ViewModel.SetInViewTagFilter(filter);
-                SyncAllUiFromViewModel();
+                RunBatchedUiAction(
+                    () => ViewModel.SetInViewTagFilter(filter),
+                    UiRefreshScope.TagFilterStrip | UiRefreshScope.TaskList | UiRefreshScope.HeaderAndTheme | UiRefreshScope.Autocomplete);
             });
     }
 
-    private void RebuildSharedTagFilterStrip(bool isDark)
+    private void RebuildSharedTagFilterStrip(string viewKey, bool isDark)
     {
-        TagFilterStripPanel.Children.Clear();
-        if (_activeSharedSnapshot is null)
+        if (!HasMatchingSharedSnapshot())
         {
+            if (TagFilterStripPanel.Children.Count > 0)
+                TagFilterStripPanel.Children.Clear();
             TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            _lastTagFilterStripSignature = null;
             return;
         }
 
         var (tags, uncategorized) = ComputeSharedActiveTagCounts();
         if (tags.Count == 0 && uncategorized == 0 && _sharedTagFilter.IsAll)
         {
+            if (TagFilterStripPanel.Children.Count > 0)
+                TagFilterStripPanel.Children.Clear();
             TagFilterStripScroll.Visibility = Visibility.Collapsed;
+            _lastTagFilterStripSignature = $"{viewKey}:empty:{isDark}";
             return;
         }
 
+        var signature = BuildTagFilterStripSignature(viewKey, isDark, _sharedTagFilter, uncategorized, tags);
+        if (string.Equals(_lastTagFilterStripSignature, signature, StringComparison.Ordinal))
+        {
+            TagFilterStripScroll.Visibility = Visibility.Visible;
+            return;
+        }
+
+        _lastTagFilterStripSignature = signature;
+        TagFilterStripPanel.Children.Clear();
         PopulateTagFilterChips(
             activeFilter: _sharedTagFilter,
             tags: tags,
@@ -3520,6 +5511,17 @@ public sealed partial class MainWindow : Window
                 _sharedTagFilter = filter;
                 PopulateSharedTasks();
             });
+    }
+
+    private static string BuildTagFilterStripSignature(
+        string viewKey,
+        bool isDark,
+        TodoTagFilter activeFilter,
+        int uncategorizedCount,
+        IReadOnlyList<TodoTagCountItem> tags)
+    {
+        var tagsPart = string.Join(',', tags.Select(t => $"{t.Label}:{t.Count}"));
+        return $"{viewKey}|{isDark}|{activeFilter.Kind}:{activeFilter.SelectedTagString ?? ""}|{uncategorizedCount}|{tagsPart}";
     }
 
     private void PopulateTagFilterChips(
@@ -3622,13 +5624,27 @@ public sealed partial class MainWindow : Window
 
     private void RebuildQuickAddAutocomplete(bool isDark)
     {
+        var rawText = QuickAddBox.Text ?? "";
+        if (string.IsNullOrEmpty(rawText))
+        {
+            if (!_hasLastAutocompleteQuery)
+                return;
+            QuickAddAutocompletePanel.Children.Clear();
+            QuickAddAutocompleteScroll.Visibility = Visibility.Collapsed;
+            _hasLastAutocompleteQuery = false;
+            return;
+        }
+
         QuickAddAutocompletePanel.Children.Clear();
-        var trailing = TodoTagHelper.DetectTrailingTagQuery(QuickAddBox.Text ?? "");
+        var trailing = TodoTagHelper.DetectTrailingTagQuery(rawText);
         if (trailing is null)
         {
             QuickAddAutocompleteScroll.Visibility = Visibility.Collapsed;
+            _hasLastAutocompleteQuery = false;
             return;
         }
+
+        _hasLastAutocompleteQuery = true;
 
         IReadOnlyList<string>? pinnedTags = null;
         IEnumerable<string> existingTags;
@@ -3704,12 +5720,15 @@ public sealed partial class MainWindow : Window
     private void RebuildPersonalGroupedTasks(IReadOnlyList<TagGroupBucket<TodoTaskItem>> groups, bool isDark, DateOnly today)
     {
         PersonalGroupedTasksPanel.Children.Clear();
+        _selectedGroupedCardBorder = null;
         var selectedId = ViewModel.SelectedTask?.Id;
 
         foreach (var group in groups)
         {
+            var draftKey = $"personal:{ViewModel.ActiveViewKey}:{group.Label}";
             var card = BuildTagGroupCard(
                 group: group,
+                draftKey: draftKey,
                 isDark: isDark,
                 buildRow: task =>
                 {
@@ -3724,10 +5743,11 @@ public sealed partial class MainWindow : Window
                         isDark);
                     return BuildGroupedTaskRow(
                         rowVm,
-                        onSelect: () =>
+                        isDark,
+                        onSelect: cardBorder =>
                         {
-                            ViewModel.SelectTask(task);
-                            SyncAllUiFromViewModel();
+                            SelectGroupedTaskCard(cardBorder, IsDarkTheme);
+                            RunBatchedUiAction(() => ViewModel.SelectTask(task), UiRefreshScope.Inspector);
                         });
                 },
                 onInlineQuickAdd: group.IsUncategorized
@@ -3740,19 +5760,19 @@ public sealed partial class MainWindow : Window
     private void RebuildSharedGroupedTasks(IReadOnlyList<TagGroupBucket<SharedTaskRecord>> groups, bool isDark, DateOnly today)
     {
         SharedGroupedTasksPanel.Children.Clear();
+        _selectedGroupedCardBorder = null;
         if (_activeSharedSnapshot is null)
             return;
 
         var selectedId = _selectedSharedTask?.Id;
-        var memberNames = _activeSharedSnapshot.Members.ToDictionary(
-            m => m.Uid,
-            m => string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName,
-            StringComparer.Ordinal);
+        var memberNames = BuildSharedMemberNameLookup();
 
         foreach (var group in groups)
         {
+            var draftKey = $"shared:{_activeSharedSnapshot.List.Id}:{group.Label}";
             var card = BuildTagGroupCard(
                 group: group,
+                draftKey: draftKey,
                 isDark: isDark,
                 buildRow: task =>
                 {
@@ -3760,10 +5780,12 @@ public sealed partial class MainWindow : Window
                     var rowVm = TaskRowViewModel.FromShared(task, _currentTheme, memberNames, today, isSelected, isDark);
                     return BuildGroupedTaskRow(
                         rowVm,
-                        onSelect: () =>
+                        isDark,
+                        onSelect: cardBorder =>
                         {
+                            SelectGroupedTaskCard(cardBorder, IsDarkTheme);
                             _selectedSharedTask = task;
-                            SyncAllUiFromViewModel();
+                            FlushScopeImmediate(UiRefreshScope.Inspector);
                         });
                 },
                 onInlineQuickAdd: group.IsUncategorized
@@ -3773,8 +5795,34 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void SelectGroupedTaskCard(Border cardBorder, bool isDark)
+    {
+        if (_selectedGroupedCardBorder is not null && !ReferenceEquals(_selectedGroupedCardBorder, cardBorder))
+            _selectedGroupedCardBorder.BorderBrush = TodoViewTheme.CardStrokeBrush(isDark);
+
+        _selectedPersonalRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
+        _selectedPersonalRow = null;
+        _selectedSharedRow?.SetSelected(false, _currentTheme.AccentBrush, isDark);
+        _selectedSharedRow = null;
+
+        _suppressTaskSelectionEvents = true;
+        try
+        {
+            PersonalGroupedCompletedTasksView.SelectedItem = null;
+            SharedGroupedCompletedTasksView.SelectedItem = null;
+        }
+        finally
+        {
+            _suppressTaskSelectionEvents = false;
+        }
+
+        cardBorder.BorderBrush = _currentTheme.AccentBrush;
+        _selectedGroupedCardBorder = cardBorder;
+    }
+
     private Border BuildTagGroupCard<T>(
         TagGroupBucket<T> group,
+        string draftKey,
         bool isDark,
         Func<T, UIElement> buildRow,
         Func<string, Task>? onInlineQuickAdd)
@@ -3868,6 +5916,14 @@ public sealed partial class MainWindow : Window
             var inlineBox = new TextBox
             {
                 PlaceholderText = $"+ 在 #{group.Label} 新建待办...",
+                Text = _groupedQuickAddDrafts.TryGetValue(draftKey, out var savedDraft) ? savedDraft : "",
+            };
+            inlineBox.TextChanged += (_, _) =>
+            {
+                if (string.IsNullOrEmpty(inlineBox.Text))
+                    _groupedQuickAddDrafts.Remove(draftKey);
+                else
+                    _groupedQuickAddDrafts[draftKey] = inlineBox.Text;
             };
             var addBtn = new Button
             {
@@ -3881,6 +5937,7 @@ public sealed partial class MainWindow : Window
                 var raw = inlineBox.Text.Trim();
                 if (string.IsNullOrWhiteSpace(raw))
                     return;
+                _groupedQuickAddDrafts.Remove(draftKey);
                 inlineBox.Text = "";
                 await onInlineQuickAdd(raw);
             }
@@ -3914,7 +5971,7 @@ public sealed partial class MainWindow : Window
         };
     }
 
-    private UIElement BuildGroupedTaskRow(TaskRowViewModel rowVm, Action onSelect)
+    private UIElement BuildGroupedTaskRow(TaskRowViewModel rowVm, bool isDark, Action<Border> onSelect)
     {
         var cardGrid = new Grid
         {
@@ -4031,7 +6088,6 @@ public sealed partial class MainWindow : Window
             Padding = new Thickness(2, 0, 2, 0),
             Content = textStack,
         };
-        textBtn.Click += (_, _) => onSelect();
 
         var starBtn = new Button
         {
@@ -4056,11 +6112,14 @@ public sealed partial class MainWindow : Window
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(10, 8, 10, 8),
             Background = Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] as Brush,
-            BorderBrush = rowVm.CardBorderBrush,
+            BorderBrush = rowVm.IsSelected ? _currentTheme.AccentBrush : TodoViewTheme.CardStrokeBrush(isDark),
             BorderThickness = new Thickness(1),
             DataContext = rowVm,
             Child = cardGrid,
         };
+        if (rowVm.IsSelected)
+            _selectedGroupedCardBorder = cardBorder;
+        textBtn.Click += (_, _) => onSelect(cardBorder);
         cardBorder.RightTapped += OnTaskRowRightTapped;
         return cardBorder;
     }
@@ -4074,7 +6133,12 @@ public sealed partial class MainWindow : Window
         if (_activeSharedSnapshot is null || string.IsNullOrWhiteSpace(subject))
             return;
 
-        var listId = _activeSharedSnapshot.List.Id;
+        var deploymentKey = _app.Deployment.DeploymentKey;
+        var listId = _activeSharedSnapshot!.List.Id;
+        var generation = _sharedNavGeneration;
+        var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
+        if (_sharedCacheOrder.IsCacheReadBlocked($"{deploymentKey}::{subject}::{listId}"))
+            return;
         var currentTags = _activeSharedSnapshot.List.GroupTags.ToList();
         var (activeCounts, _) = ComputeSharedActiveTagCounts();
         var existingAllTags = _activeSharedSnapshot.Tasks
@@ -4099,13 +6163,19 @@ public sealed partial class MainWindow : Window
         {
             var normalized = TodoTagHelper.NormalizeGroupTags(nextTags).ToList();
             addBtn.IsEnabled = false;
+            var seq = _sharedCacheOrder.NextSequence();
+            var callStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+                ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
             try
             {
                 var updated = await _app.SharedApiClient.UpdateSharedListGroupTagsAsync(listId, normalized, subject);
+                if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                    return;
+
                 currentTags = updated.GroupTags.ToList();
-                if (_activeSharedSnapshot is not null && string.Equals(_activeSharedSnapshot.List.Id, listId, StringComparison.Ordinal))
+                if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject) && _activeSharedSnapshot is not null)
                 {
-                    _activeSharedSnapshot = _activeSharedSnapshot with
+                    var nextSnapshot = _activeSharedSnapshot with
                     {
                         List = _activeSharedSnapshot.List with
                         {
@@ -4114,14 +6184,33 @@ public sealed partial class MainWindow : Window
                             UpdatedAt = updated.UpdatedAt,
                         },
                     };
-                    var store = _app.GetActiveSharedListsStore();
-                    if (store is not null)
-                        await store.SaveSnapshotAsync(listId, _activeSharedSnapshot, _activeSharedEtag);
-                    PopulateSharedTasks();
+                    var cacheKey = $"{deploymentKey}::{subject}::{listId}";
+                    var saved = await TrySaveOrderedSharedSnapshotAsync(
+                        _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject),
+                        cacheKey,
+                        listId,
+                        deploymentKey,
+                        subject,
+                        seq,
+                        nextSnapshot,
+                        _activeSharedEtag,
+                        allowRestoreFromRevoked: false);
+                    if (saved && IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+                    {
+                        _activeSharedSnapshot = nextSnapshot;
+                        PopulateSharedTasks();
+                    }
                 }
-                await RefreshSharedListsAsync();
+                if (IsCurrentPersonalAccount(deploymentKey, subject))
+                    await RefreshSharedListsAsync();
                 statusText.Text = $"已更新 {currentTags.Count} 个分组标签";
                 rebuild();
+            }
+            catch (SharedApiException ex) when (ex.Code == "not_a_member")
+            {
+                statusText.Text = ex.Message;
+                CloseActiveSharedListDialogIfMatches(deploymentKey, subject, listId);
+                await HandleSharedMembershipRevokedAsync(listId, deploymentKey, subject, seq, ex.Message, originStore: callStore);
             }
             catch (Exception ex)
             {
@@ -4270,16 +6359,30 @@ public sealed partial class MainWindow : Window
                 return;
             }
             renameBtn.IsEnabled = false;
+            var seq = _sharedCacheOrder.NextSequence();
+            var callStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+                ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
             try
             {
                 var res = await _app.SharedApiClient.RenameSharedListTagAsync(listId, fromTag, toTag, subject);
+                if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                    return;
+
                 currentTags = res.List.GroupTags.ToList();
-                await LoadSharedSnapshotAsync(listId, forceRefresh: true);
-                await RefreshSharedListsAsync();
+                if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
+                    await LoadSharedSnapshotAsync(listId, forceRefresh: true);
+                if (IsCurrentPersonalAccount(deploymentKey, subject))
+                    await RefreshSharedListsAsync();
                 statusText.Text = $"已将 #{res.FromTag} 重命名为 #{res.ToTag}（更新 {res.UpdatedTaskCount} 条待办）";
                 renameFromBox.Text = res.ToTag;
                 renameToBox.Text = "";
                 RebuildDialogBody();
+            }
+            catch (SharedApiException ex) when (ex.Code == "not_a_member")
+            {
+                statusText.Text = ex.Message;
+                CloseActiveSharedListDialogIfMatches(deploymentKey, subject, listId);
+                await HandleSharedMembershipRevokedAsync(listId, deploymentKey, subject, seq, ex.Message, originStore: callStore);
             }
             catch (Exception ex)
             {
@@ -4316,7 +6419,15 @@ public sealed partial class MainWindow : Window
             CloseButtonText = "完成",
             XamlRoot = RootGrid.XamlRoot,
         };
-        await dialog.ShowAsync();
+        RegisterActiveSharedListDialog(deploymentKey, subject, listId, dialog);
+        try
+        {
+            await dialog.ShowAsync();
+        }
+        finally
+        {
+            UnregisterActiveSharedListDialog(dialog);
+        }
     }
 
     private sealed class PersistedViewModes

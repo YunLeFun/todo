@@ -67,7 +67,20 @@ public sealed class DesktopWidgetPreferencesStore
                 Width = Math.Clamp(prefs.Width, 260, 720),
                 Height = Math.Clamp(prefs.Height, 260, 1000),
             };
-            File.WriteAllText(_filePath, JsonSerializer.Serialize(normalized, TodoJson.CamelCaseOptions));
+            var payload = JsonSerializer.Serialize(normalized, TodoJson.CamelCaseOptions);
+            var tmpPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                File.WriteAllText(tmpPath, payload);
+                File.Move(tmpPath, _filePath, overwrite: true);
+            }
+            finally
+            {
+                if (File.Exists(tmpPath))
+                {
+                    try { File.Delete(tmpPath); } catch { }
+                }
+            }
         }
         catch
         {

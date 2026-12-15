@@ -69,12 +69,54 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - name: Resolve & Apply Package Version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $raw = "$($env:INPUT_VERSION)".Trim()
+          if ([string]::IsNullOrWhiteSpace($raw)) {
+            $refName = "$($env:GITHUB_REF_NAME)"
+            if ($refName -match '^windows-v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$') {
+              $rev = if ($Matches[4]) { $Matches[4] } else { '0' }
+              $raw = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$rev"
+            } else {
+              $raw = "0.2.0.0"
+            }
+          }
+          if ($raw -notmatch '^\d+\.\d+\.\d+\.\d+$') {
+            throw "Invalid 4-part Windows package version: '$raw'"
+          }
+          Write-Host "Applying Windows MSIX version: $raw"
+
+          $appxPath = "todo/apps/windows/YunleTodo.App/Package.appxmanifest"
+          [xml]$appx = Get-Content -Path $appxPath -Encoding UTF8
+          $appx.Package.Identity.Version = $raw
+          $appx.Save((Resolve-Path $appxPath))
+
+          $win32Path = "todo/apps/windows/YunleTodo.App/app.manifest"
+          [xml]$win32 = Get-Content -Path $win32Path -Encoding UTF8
+          $win32.assembly.assemblyIdentity.version = $raw
+          $win32.Save((Resolve-Path $win32Path))
+
       - name: Build & Package MSIX (${{ matrix.platform }})
-        run: dotnet publish todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=true -p:AppxPackageSigningEnabled=false
+        run: dotnet publish todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=true -p:AppxPackageSigningEnabled=false -p:AppxPackageDir="${{ github.workspace }}\msix-out\"
+
+      - name: Verify MSIX Artifacts
+        shell: pwsh
+        run: |
+          $outDir = "${{ github.workspace }}\msix-out"
+          $msix = Get-ChildItem -Path $outDir -Recurse -Include *.msix,*.msixbundle -ErrorAction SilentlyContinue
+          if (-not $msix) {
+            Write-Error "No .msix or .msixbundle artifacts produced under $outDir"
+            exit 1
+          }
+          $msix | ForEach-Object { Write-Host "Verified package: $($_.FullName) ($($_.Length) bytes)" }
 
       - name: Upload MSIX Build Output
         uses: actions/upload-artifact@v4
         with:
-          name: yunle-todo-windows-${{ matrix.platform }}
-          path: todo/apps/windows/YunleTodo.App/bin/${{ matrix.platform }}/Release/net10.0-windows10.0.22621.0/**
-          if-no-files-found: warn
+          name: yuntodo-windows-${{ matrix.platform }}
+          path: ${{ github.workspace }}/msix-out/**
+          if-no-files-found: error

@@ -82,10 +82,10 @@ public sealed class TodoWidgetProvider : IWidgetProvider
 
         if (string.Equals(verb, "completeTask", StringComparison.OrdinalIgnoreCase))
         {
-            var taskId = TryExtractTaskId(actionInvokedArgs.Data);
+            var (taskId, partitionToken) = TryExtractActionPayload(actionInvokedArgs.Data);
             if (!string.IsNullOrWhiteSpace(taskId))
             {
-                CompleteTaskInActivePartitionAsync(taskId).GetAwaiter().GetResult();
+                CompleteTaskInActivePartitionAsync(taskId, partitionToken).GetAwaiter().GetResult();
                 UpdateWidgetSync(widgetId);
             }
             return;
@@ -97,12 +97,18 @@ public sealed class TodoWidgetProvider : IWidgetProvider
         }
     }
 
-    private static async Task CompleteTaskInActivePartitionAsync(string taskId)
+    private static async Task CompleteTaskInActivePartitionAsync(string taskId, string? expectedPartitionToken)
     {
         var (partition, _) = await ResolvePassivePartitionAsync().ConfigureAwait(false);
+        if (string.IsNullOrEmpty(expectedPartitionToken)
+            || !string.Equals(partition.PartitionToken, expectedPartitionToken, StringComparison.Ordinal))
+        {
+            return;
+        }
+
         await using var repo = new TodoRepository();
         await repo.InitializeAsync(partition).ConfigureAwait(false);
-        await repo.ToggleTaskCompletedAsync(taskId, DateOnly.FromDateTime(DateTime.Now)).ConfigureAwait(false);
+        await repo.MarkTaskCompletedAsync(taskId, DateOnly.FromDateTime(DateTime.Now)).ConfigureAwait(false);
     }
 
     private static void UpdateWidgetSync(string widgetId)
@@ -142,8 +148,8 @@ public sealed class TodoWidgetProvider : IWidgetProvider
         var authStorage = new DpapiAuthSessionStorage();
         var persisted = await authStorage.LoadSessionAsync(deployment.StorageNamespace).ConfigureAwait(false);
 
-        if (persisted is null || string.IsNullOrWhiteSpace(persisted.Subject) || persisted.RequiresReauth)
-            return (TodoPartitionKey.Guest(deployment.DeploymentKey), "离线访客");
+        if (persisted is null || string.IsNullOrWhiteSpace(persisted.Subject))
+            return (TodoPartitionKey.Guest(), "离线访客");
 
         var label = string.IsNullOrWhiteSpace(persisted.Profile.DisplayName)
             ? persisted.Subject
@@ -151,21 +157,26 @@ public sealed class TodoWidgetProvider : IWidgetProvider
         return (new TodoPartitionKey(deployment.DeploymentKey, persisted.Subject), label);
     }
 
-    private static string? TryExtractTaskId(string? rawDataJson)
+    private static (string? TaskId, string? PartitionToken) TryExtractActionPayload(string? rawDataJson)
     {
         if (string.IsNullOrWhiteSpace(rawDataJson))
-            return null;
+            return (null, null);
 
         try
         {
             using var doc = JsonDocument.Parse(rawDataJson);
-            if (doc.RootElement.TryGetProperty("taskId", out var prop) && prop.ValueKind == JsonValueKind.String)
-                return prop.GetString();
+            string? taskId = null;
+            string? partitionToken = null;
+            if (doc.RootElement.TryGetProperty("taskId", out var taskProp) && taskProp.ValueKind == JsonValueKind.String)
+                taskId = taskProp.GetString();
+            if (doc.RootElement.TryGetProperty("partitionToken", out var partProp) && partProp.ValueKind == JsonValueKind.String)
+                partitionToken = partProp.GetString();
+            return (taskId, partitionToken);
         }
         catch
         {
             // Ignore malformed Adaptive Card payload.
         }
-        return null;
+        return (null, null);
     }
 }

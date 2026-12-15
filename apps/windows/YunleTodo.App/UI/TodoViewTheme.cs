@@ -32,8 +32,23 @@ public sealed record TagBadgeViewModel(
 
 public static class TodoViewTheme
 {
-    public static readonly Brush TransparentBrush = new SolidColorBrush(Colors.Transparent);
-    public static readonly Brush WhiteBrush = new SolidColorBrush(Colors.White);
+    [ThreadStatic]
+    private static Dictionary<uint, SolidColorBrush>? s_brushCache;
+
+    [ThreadStatic]
+    private static Dictionary<(uint Color, bool IsDark, bool IsWidget), LinearGradientBrush>? s_gradientCache;
+
+    [ThreadStatic]
+    private static Dictionary<(string Label, bool IsDark), TagBadgeViewModel>? s_tagBadgeCache;
+
+    [ThreadStatic]
+    private static TagBadgeViewModel? s_emptyTagBadge;
+
+    public static Brush TransparentBrush => Brush(Colors.Transparent);
+    public static Brush WhiteBrush => Brush(Colors.White);
+
+    public static TagBadgeViewModel EmptyTagBadge =>
+        s_emptyTagBadge ??= new TagBadgeViewModel("", TransparentBrush, TransparentBrush, TransparentBrush);
 
     private static readonly (Color Light, Color Dark)[] CustomListPalette =
     [
@@ -61,7 +76,20 @@ public static class TodoViewTheme
     public static Color WithAlpha(Color c, byte alpha) =>
         Color.FromArgb(alpha, c.R, c.G, c.B);
 
-    public static SolidColorBrush Brush(Color c) => new(c);
+    public static SolidColorBrush Brush(Color c)
+    {
+        var key = PackColorKey(c);
+        var cache = s_brushCache ??= new Dictionary<uint, SolidColorBrush>(64);
+        if (cache.TryGetValue(key, out var existing))
+            return existing;
+
+        var created = new SolidColorBrush(c);
+        cache[key] = created;
+        return created;
+    }
+
+    private static uint PackColorKey(Color c) =>
+        ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
 
     public static Color GetSmartFilterColor(TodoSmartFilter filter, bool isDark) => filter switch
     {
@@ -149,15 +177,24 @@ public static class TodoViewTheme
         if (clean.Count == 0)
             return [];
 
+        var cache = s_tagBadgeCache ??= new Dictionary<(string Label, bool IsDark), TagBadgeViewModel>(64);
+        if (cache.Count > 512)
+            cache.Clear();
+
         var result = new List<TagBadgeViewModel>(Math.Min(maxCount, clean.Count));
         foreach (var tag in clean.Take(maxCount))
         {
-            var color = GetTagColor(tag, isDark);
-            result.Add(new TagBadgeViewModel(
-                Label: $"#{tag}",
-                DotBrush: Brush(color),
-                BackgroundBrush: Brush(WithAlpha(color, isDark ? (byte)36 : (byte)22)),
-                ForegroundBrush: Brush(color)));
+            if (!cache.TryGetValue((tag, isDark), out var badge))
+            {
+                var color = GetTagColor(tag, isDark);
+                badge = new TagBadgeViewModel(
+                    Label: $"#{tag}",
+                    DotBrush: Brush(color),
+                    BackgroundBrush: Brush(WithAlpha(color, isDark ? (byte)36 : (byte)22)),
+                    ForegroundBrush: Brush(color));
+                cache[(tag, isDark)] = badge;
+            }
+            result.Add(badge);
         }
         return result;
     }
@@ -261,6 +298,15 @@ public static class TodoViewTheme
             isDark);
     }
 
+    public static ViewThemeSpec ResolveSharedPlaceholderTheme(string subtitle, bool isDark) =>
+        BuildSpec(
+            GetSharedListColor(isDark),
+            "\uE716",
+            subtitle,
+            "正在加载共享清单...",
+            "请稍候",
+            isDark);
+
     private static ViewThemeSpec BuildSpec(
         Color accent,
         string glyph,
@@ -280,8 +326,39 @@ public static class TodoViewTheme
             EmptyTitle: emptyTitle,
             EmptyDescription: emptyDesc);
 
+    public static LinearGradientBrush GetWidgetCanvasGradient(Color accent, bool isDark)
+    {
+        var cache = s_gradientCache ??= new Dictionary<(uint Color, bool IsDark, bool IsWidget), LinearGradientBrush>(32);
+        var key = (PackColorKey(accent), isDark, IsWidget: true);
+        if (cache.TryGetValue(key, out var existing))
+            return existing;
+
+        var gradient = new LinearGradientBrush
+        {
+            StartPoint = new Point(0, 0),
+            EndPoint = new Point(0, 1),
+        };
+        gradient.GradientStops.Add(new GradientStop
+        {
+            Color = WithAlpha(accent, isDark ? (byte)42 : (byte)28),
+            Offset = 0.0,
+        });
+        gradient.GradientStops.Add(new GradientStop
+        {
+            Color = Color.FromArgb(0, accent.R, accent.G, accent.B),
+            Offset = 0.65,
+        });
+        cache[key] = gradient;
+        return gradient;
+    }
+
     private static LinearGradientBrush CreateCanvasGradient(Color accent, bool isDark)
     {
+        var cache = s_gradientCache ??= new Dictionary<(uint Color, bool IsDark, bool IsWidget), LinearGradientBrush>(32);
+        var key = (PackColorKey(accent), isDark, IsWidget: false);
+        if (cache.TryGetValue(key, out var existing))
+            return existing;
+
         var gradient = new LinearGradientBrush
         {
             StartPoint = new Point(0, 0),
@@ -302,6 +379,7 @@ public static class TodoViewTheme
             Color = Color.FromArgb(0, accent.R, accent.G, accent.B),
             Offset = 1.0,
         });
+        cache[key] = gradient;
         return gradient;
     }
 }

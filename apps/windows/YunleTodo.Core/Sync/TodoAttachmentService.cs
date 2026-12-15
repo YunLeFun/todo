@@ -273,6 +273,10 @@ public sealed class HttpTodoAttachmentApiClient : ITodoAttachmentApiClient
         string expectedSubject,
         CancellationToken cancellationToken = default)
     {
+        var fileInfo = new FileInfo(filePath);
+        if (!fileInfo.Exists || fileInfo.Length == 0 || fileInfo.Length > TodoAttachmentImageInspector.MaxUploadBytes)
+            throw new TodoApiException(413, "payload_too_large", "图片大小需在 1B 到 10 MB 之间");
+
         var bytes = await File.ReadAllBytesAsync(filePath, cancellationToken).ConfigureAwait(false);
         if (bytes.Length == 0 || bytes.Length > TodoAttachmentImageInspector.MaxUploadBytes)
             throw new TodoApiException(413, "payload_too_large", "图片大小需在 1B 到 10 MB 之间");
@@ -363,11 +367,11 @@ public sealed class HttpTodoAttachmentApiClient : ITodoAttachmentApiClient
 
     private async Task<string> GetTokenAsync(string expectedSubject, bool forceRefresh, CancellationToken cancellationToken)
     {
-        var current = _authClient.CurrentSnapshot;
-        if (!string.Equals(current.Subject, expectedSubject, StringComparison.Ordinal))
-            throw new SessionSwitchedException("当前会话主体与附件请求不匹配");
-
-        var accessToken = await _authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
+        var accessToken = await TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(
+            _authClient,
+            expectedSubject,
+            forceRefresh,
+            cancellationToken).ConfigureAwait(false);
 
         if (string.IsNullOrWhiteSpace(accessToken))
             throw new TodoApiException(401, "unauthenticated", "请先登录云乐坊账号");

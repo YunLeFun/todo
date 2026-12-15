@@ -33,6 +33,8 @@ public sealed class TodoApiException : Exception
 
 public interface ITodoApiClient
 {
+    string DeploymentKey { get; }
+
     Task<SyncResponse> SyncPageAsync(
         string cursor,
         int limit,
@@ -50,6 +52,8 @@ public sealed class HttpTodoApiClient : ITodoApiClient
     private readonly TodoDeploymentConfig _deployment;
     private readonly YunleAuthClient _authClient;
     private readonly HttpClient _httpClient;
+
+    public string DeploymentKey => _deployment.DeploymentKey;
 
     public HttpTodoApiClient(
         TodoDeploymentConfig deployment,
@@ -141,7 +145,11 @@ public sealed class HttpTodoApiClient : ITodoApiClient
 
         for (var attempt = 0; attempt < 2; attempt++)
         {
-            var token = await _authClient.GetValidAccessTokenAsync(forceRefresh, cancellationToken).ConfigureAwait(false);
+            var token = await TodoAuthCoordinator.AcquireAccessTokenForSubjectAsync(
+                _authClient,
+                expectedSubject,
+                forceRefresh,
+                cancellationToken).ConfigureAwait(false);
             using var request = buildRequest();
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
 

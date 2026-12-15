@@ -33,11 +33,16 @@ public sealed class TodoSyncEngine
         _nowMs = nowMs ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
     }
 
+    public string DeploymentKey => _apiClient.DeploymentKey;
+
     public async Task<SyncRunResult> SyncPartitionAsync(
         SqliteTodoStore store,
         string expectedSubject,
         CancellationToken cancellationToken = default)
     {
+        if (!string.Equals(store.Partition.DeploymentKey, _apiClient.DeploymentKey, StringComparison.Ordinal))
+            throw new SessionSwitchedException("同步客户端与本地数据库部署环境不一致，已中止同步。");
+
         var lockKey = $"{store.Partition.DeploymentKey}::{store.Partition.Subject}";
         var gate = _partitionLocks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
 
@@ -91,16 +96,20 @@ public sealed class TodoSyncEngine
         {
             cancellationToken.ThrowIfCancellationRequested();
             var page = await _apiClient.SyncPageAsync(requestCursor, 100, expectedSubject, cancellationToken).ConfigureAwait(false);
-            var (appliedCount, skippedCount) = await store.ApplyPulledRecordsSkippingPendingAsync(page.Records, cancellationToken).ConfigureAwait(false);
+            syncedAtMs = _nowMs();
+            var (appliedCount, skippedCount) = await store.ApplyPulledRecordsAndUpdateMetaAsync(
+                page.Records,
+                cursorOnNoSkip: page.Cursor,
+                currentPersistedCursor: persistedCursor,
+                alreadyEncounteredSkipped: encounteredSkipped,
+                syncedAtMs: syncedAtMs,
+                cancellationToken).ConfigureAwait(false);
             pulledCount += appliedCount;
 
             if (skippedCount > 0)
                 encounteredSkipped = true;
             if (!encounteredSkipped)
                 persistedCursor = page.Cursor;
-
-            syncedAtMs = _nowMs();
-            await store.UpdateSyncMetaAsync(persistedCursor, syncedAtMs, cancellationToken).ConfigureAwait(false);
 
             requestCursor = page.Cursor;
             if (!page.HasMore)
@@ -125,8 +134,7 @@ public sealed class TodoSyncEngine
         while (true)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var queue = await store.GetOutboxAsync(cancellationToken).ConfigureAwait(false);
-            var mutation = queue.FirstOrDefault(m => !deferredRecordIds.Contains(m.RecordId));
+            var mutation = await store.ClaimNextOutboxMutationAsync(deferredRecordIds, cancellationToken).ConfigureAwait(false);
 
             if (mutation is null)
             {
@@ -172,7 +180,7 @@ public sealed class TodoSyncEngine
                     var message = string.IsNullOrWhiteSpace(ex.Message)
                         ? "普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。"
                         : ex.Message;
-                    await store.RecordMutationAttemptAsync(mutation.MutationId, message, cancellationToken).ConfigureAwait(false);
+                    await store.ReconcileQuotaRejectedMutationAsync(mutation.MutationId, message, cancellationToken).ConfigureAwait(false);
                     deferredRecordIds.Add(mutation.RecordId);
                     if (!emittedLimitNotice)
                     {
@@ -186,6 +194,14 @@ public sealed class TodoSyncEngine
                 {
                     if (string.Equals(ex.Code, "version_conflict", StringComparison.Ordinal))
                     {
+                        if (mutation.BaseVersion == 0
+                            && mutation.PayloadJson is null
+                            && ex.ConflictRecord is { Version: 1, DeletedAt: null } conflict
+                            && await store.RebasePendingOutboxMutationAsync(mutation.MutationId, conflict.Version, cancellationToken).ConfigureAwait(false))
+                        {
+                            continue;
+                        }
+
                         var serverCompleted = false;
                         if (ex.ConflictRecord?.Value is { } conflictVal && conflictVal.ValueKind == System.Text.Json.JsonValueKind.Object)
                         {

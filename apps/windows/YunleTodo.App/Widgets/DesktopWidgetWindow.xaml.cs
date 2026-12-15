@@ -29,13 +29,20 @@ public sealed partial class DesktopWidgetWindow : Window
     private readonly Action<string?> _onOpenMainWindow;
     private readonly Action? _onVisibilityChanged;
     private readonly nint _hwnd;
+    private readonly Lock _refreshLock = new();
+    private readonly Lock _prefsSaveLock = new();
+    private readonly SemaphoreSlim _prefsSaveGate = new(1, 1);
+    private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _prefsSaveTimer;
 
     private DesktopWidgetPreferences _prefs;
+    private DesktopWidgetPreferences? _pendingPrefsSnapshot;
     private TodoSmartFilter _activeFilter;
     private bool _isWidgetVisible;
     private bool _allowClose;
     private bool _suppressGeometrySave;
     private bool _disposed;
+    private bool _refreshQueued;
+    private bool _pendingAnimateSwitch;
 
     public bool IsWidgetVisible => _isWidgetVisible;
 
@@ -59,12 +66,17 @@ public sealed partial class DesktopWidgetWindow : Window
         _activeFilter = ParseFilter(_prefs.Filter);
 
         ConfigureWindowChrome();
+        FluentMotionHelper.EnsureTranslationEnabled(WidgetTasksHost);
 
         _viewModel.PropertyChanged += OnViewModelPropertyChanged;
-        WidgetRootGrid.ActualThemeChanged += (_, _) => RefreshUi();
+        _viewModel.SnapshotReloaded += OnViewModelSnapshotReloaded;
+        WidgetRootGrid.ActualThemeChanged += (_, _) => ScheduleRefresh();
         Closed += OnWindowClosed;
 
-        RefreshUi();
+        _prefsSaveTimer = DispatcherQueue.CreateTimer();
+        _prefsSaveTimer.Interval = TimeSpan.FromMilliseconds(350);
+        _prefsSaveTimer.IsRepeating = false;
+        _prefsSaveTimer.Tick += (_, _) => EnqueuePrefsSave(_prefs);
     }
 
     public void ShowWidget()
@@ -76,7 +88,7 @@ public sealed partial class DesktopWidgetWindow : Window
         if (!_prefs.IsOpen)
         {
             _prefs = _prefs with { IsOpen = true };
-            _prefsStore.Save(_prefs);
+            EnqueuePrefsSave(_prefs);
         }
 
         try
@@ -99,10 +111,8 @@ public sealed partial class DesktopWidgetWindow : Window
 
         _isWidgetVisible = false;
         if (_prefs.IsOpen)
-        {
             _prefs = _prefs with { IsOpen = false };
-            _prefsStore.Save(_prefs);
-        }
+        FlushPrefsSaveSync(_prefs);
 
         try
         {
@@ -123,7 +133,9 @@ public sealed partial class DesktopWidgetWindow : Window
 
         _disposed = true;
         _allowClose = true;
+        _prefsSaveTimer?.Stop();
         _viewModel.PropertyChanged -= OnViewModelPropertyChanged;
+        _viewModel.SnapshotReloaded -= OnViewModelSnapshotReloaded;
         try
         {
             if (AppWindow is { } appWindow)
@@ -133,6 +145,7 @@ public sealed partial class DesktopWidgetWindow : Window
         {
             // Ignore detach errors.
         }
+        FlushPrefsSaveSync(_prefs);
         Close();
     }
 
@@ -197,7 +210,77 @@ public sealed partial class DesktopWidgetWindow : Window
             Width = Math.Clamp(size.Width, 260, 720),
             Height = Math.Clamp(size.Height, 260, 1000),
         };
-        _prefsStore.Save(_prefs);
+        ScheduleDebouncedPrefsSave();
+    }
+
+    private void ScheduleDebouncedPrefsSave()
+    {
+        if (_prefsSaveTimer is null)
+        {
+            EnqueuePrefsSave(_prefs);
+            return;
+        }
+
+        _prefsSaveTimer.Stop();
+        _prefsSaveTimer.Start();
+    }
+
+    private void EnqueuePrefsSave(DesktopWidgetPreferences snapshot)
+    {
+        lock (_prefsSaveLock)
+            _pendingPrefsSnapshot = snapshot;
+
+        _ = Task.Run(DrainPrefsSaveAsync);
+    }
+
+    private async Task DrainPrefsSaveAsync()
+    {
+        await _prefsSaveGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            while (true)
+            {
+                DesktopWidgetPreferences? next;
+                lock (_prefsSaveLock)
+                {
+                    next = _pendingPrefsSnapshot;
+                    _pendingPrefsSnapshot = null;
+                }
+                if (next is null)
+                    break;
+
+                _prefsStore.Save(next);
+            }
+        }
+        catch
+        {
+            // Ignore non-critical widget preference write errors.
+        }
+        finally
+        {
+            _prefsSaveGate.Release();
+        }
+    }
+
+    private void FlushPrefsSaveSync(DesktopWidgetPreferences snapshot)
+    {
+        _prefsSaveTimer?.Stop();
+        lock (_prefsSaveLock)
+            _pendingPrefsSnapshot = null;
+
+        _prefsSaveGate.Wait();
+        try
+        {
+            _prefsStore.Save(snapshot);
+        }
+        catch
+        {
+            // Ignore non-critical widget preference write errors.
+        }
+        finally
+        {
+            _prefsSaveGate.Release();
+        }
     }
 
     private void OnWindowClosed(object sender, WindowEventArgs args)
@@ -211,20 +294,65 @@ public sealed partial class DesktopWidgetWindow : Window
 
     private void OnViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_disposed)
+        if (_disposed || !_isWidgetVisible)
             return;
-        DispatcherQueue.TryEnqueue(RefreshUi);
+        if (string.Equals(e.PropertyName, nameof(TodoWorkspaceViewModel.LastSyncedText), StringComparison.Ordinal))
+        {
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_disposed && _isWidgetVisible)
+                    WidgetSyncText.Text = _viewModel.LastSyncedText;
+            });
+        }
     }
 
-    private void RefreshUi()
+    private void OnViewModelSnapshotReloaded(object? sender, EventArgs e)
+    {
+        if (_disposed || !_isWidgetVisible)
+            return;
+        ScheduleRefresh();
+    }
+
+    private void ScheduleRefresh(bool animateViewSwitch = false)
+    {
+        if (_disposed || !_isWidgetVisible)
+            return;
+
+        lock (_refreshLock)
+        {
+            _pendingAnimateSwitch |= animateViewSwitch;
+            if (_refreshQueued)
+                return;
+            _refreshQueued = true;
+        }
+
+        if (!DispatcherQueue.TryEnqueue(() =>
+        {
+            bool animate;
+            lock (_refreshLock)
+            {
+                _refreshQueued = false;
+                animate = _pendingAnimateSwitch;
+                _pendingAnimateSwitch = false;
+            }
+            if (!_disposed && _isWidgetVisible)
+                RefreshUi(animateViewSwitch: animate);
+        }))
+        {
+            lock (_refreshLock)
+                _refreshQueued = false;
+        }
+    }
+
+    private void RefreshUi(bool animateViewSwitch = false)
     {
         if (_disposed)
             return;
 
         var isDark = IsDarkTheme;
         var today = _viewModel.Today;
-        var tasks = _viewModel.GetWidgetTasks(_activeFilter, 30);
-        var theme = ResolveWidgetTheme(_activeFilter, tasks.Count, today, isDark);
+        var (tasks, totalCount) = _viewModel.GetWidgetTasksWithTotal(_activeFilter, 30);
+        var theme = ResolveWidgetTheme(_activeFilter, totalCount, today, isDark);
 
         WidgetThemeTintLayer.Background = theme.CanvasGradientBrush;
         WidgetHeaderIconBadge.Background = theme.IconBadgeBackgroundBrush;
@@ -232,18 +360,10 @@ public sealed partial class DesktopWidgetWindow : Window
         WidgetHeaderIcon.Foreground = theme.AccentBrush;
         WidgetQuickAddIcon.Foreground = theme.AccentBrush;
         WidgetTitleText.Text = GetFilterLabel(_activeFilter);
-        WidgetCountText.Text = tasks.Count > 0 ? $"{tasks.Count}" : "";
-        WidgetCountText.Visibility = tasks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        WidgetCountText.Text = totalCount > 0 ? $"{totalCount}" : "";
+        WidgetCountText.Visibility = totalCount > 0 ? Visibility.Visible : Visibility.Collapsed;
 
-        // Pin & Lock states
-        WidgetPinIcon.Foreground = _prefs.IsAlwaysOnTop ? theme.AccentBrush : TodoViewTheme.MutedBrush(isDark);
-        WidgetLockIcon.Glyph = _prefs.IsLocked ? "\uE72E" : "\uE785";
-        WidgetLockIcon.Foreground = _prefs.IsLocked ? theme.AccentBrush : TodoViewTheme.MutedBrush(isDark);
-
-        var pinLabel = _prefs.IsAlwaysOnTop ? "置顶悬浮" : "贴于桌面";
-        var lockLabel = _prefs.IsLocked ? "已锁定位置" : "拖动顶部可移动";
-        WidgetStatusText.Text = $"{pinLabel} · {lockLabel}";
-        WidgetSyncText.Text = _viewModel.LastSyncedText;
+        UpdateChromeOnly(theme.AccentBrush, isDark);
 
         WidgetTasksPanel.Children.Clear();
         if (tasks.Count == 0)
@@ -254,24 +374,43 @@ public sealed partial class DesktopWidgetWindow : Window
             WidgetEmptyIcon.Glyph = theme.IconGlyph;
             WidgetEmptyIcon.Foreground = theme.AccentBrush;
             WidgetEmptyTitleText.Text = $"{GetFilterLabel(_activeFilter)} 暂无待办";
-            return;
         }
-
-        WidgetEmptyPanel.Visibility = Visibility.Collapsed;
-        WidgetTasksScroll.Visibility = Visibility.Visible;
-
-        foreach (var task in tasks)
+        else
         {
-            var rowVm = TaskRowViewModel.FromPersonal(
-                task,
-                theme,
-                _activeFilter,
-                _viewModel.ResolveListTitle,
-                today,
-                isSelected: false,
-                isDark);
-            WidgetTasksPanel.Children.Add(BuildWidgetTaskCard(task, rowVm));
+            WidgetEmptyPanel.Visibility = Visibility.Collapsed;
+            WidgetTasksScroll.Visibility = Visibility.Visible;
+
+            foreach (var task in tasks)
+            {
+                var rowVm = TaskRowViewModel.FromPersonal(
+                    task,
+                    theme,
+                    _activeFilter,
+                    _viewModel.ResolveListTitle,
+                    today,
+                    isSelected: false,
+                    isDark);
+                WidgetTasksPanel.Children.Add(BuildWidgetTaskCard(task, rowVm));
+            }
         }
+
+        if (animateViewSwitch)
+            FluentMotionHelper.AnimateWidgetContentSwitch(WidgetTasksHost, WidgetHeaderIconBadge);
+    }
+
+    private void UpdateChromeOnly(Brush? accentBrush = null, bool? isDarkOverride = null)
+    {
+        var isDark = isDarkOverride ?? IsDarkTheme;
+        var accent = accentBrush ?? TodoViewTheme.Brush(TodoViewTheme.GetSmartFilterColor(_activeFilter, isDark));
+
+        WidgetPinIcon.Foreground = _prefs.IsAlwaysOnTop ? accent : TodoViewTheme.MutedBrush(isDark);
+        WidgetLockIcon.Glyph = _prefs.IsLocked ? "\uE72E" : "\uE785";
+        WidgetLockIcon.Foreground = _prefs.IsLocked ? accent : TodoViewTheme.MutedBrush(isDark);
+
+        var pinLabel = _prefs.IsAlwaysOnTop ? "置顶悬浮" : "贴于桌面";
+        var lockLabel = _prefs.IsLocked ? "已锁定位置" : "拖动顶部可移动";
+        WidgetStatusText.Text = $"{pinLabel} · {lockLabel}";
+        WidgetSyncText.Text = _viewModel.LastSyncedText;
     }
 
     private UIElement BuildWidgetTaskCard(TodoTaskItem task, TaskRowViewModel rowVm)
@@ -452,8 +591,8 @@ public sealed partial class DesktopWidgetWindow : Window
             {
                 _activeFilter = selected;
                 _prefs = _prefs with { Filter = selected.ToString() };
-                _prefsStore.Save(_prefs);
-                RefreshUi();
+                EnqueuePrefsSave(_prefs);
+                RefreshUi(animateViewSwitch: true);
             };
             flyout.Items.Add(item);
         }
@@ -465,7 +604,7 @@ public sealed partial class DesktopWidgetWindow : Window
     {
         var next = !_prefs.IsAlwaysOnTop;
         _prefs = _prefs with { IsAlwaysOnTop = next };
-        _prefsStore.Save(_prefs);
+        EnqueuePrefsSave(_prefs);
 
         try
         {
@@ -477,14 +616,14 @@ public sealed partial class DesktopWidgetWindow : Window
             // Ignore presenter errors.
         }
 
-        RefreshUi();
+        UpdateChromeOnly();
     }
 
     private void OnToggleLockClick(object sender, RoutedEventArgs e)
     {
         var next = !_prefs.IsLocked;
         _prefs = _prefs with { IsLocked = next };
-        _prefsStore.Save(_prefs);
+        EnqueuePrefsSave(_prefs);
 
         try
         {
@@ -496,7 +635,7 @@ public sealed partial class DesktopWidgetWindow : Window
             // Ignore presenter errors.
         }
 
-        RefreshUi();
+        UpdateChromeOnly();
     }
 
     private void OnOpenMainWindowClick(object sender, RoutedEventArgs e) =>
@@ -547,26 +686,11 @@ public sealed partial class DesktopWidgetWindow : Window
     {
         var accent = TodoViewTheme.GetSmartFilterColor(filter, isDark);
         var glyph = TodoViewTheme.GetSmartFilterGlyph(filter);
-        var gradient = new LinearGradientBrush
-        {
-            StartPoint = new Windows.Foundation.Point(0, 0),
-            EndPoint = new Windows.Foundation.Point(0, 1),
-        };
-        gradient.GradientStops.Add(new GradientStop
-        {
-            Color = TodoViewTheme.WithAlpha(accent, isDark ? (byte)42 : (byte)28),
-            Offset = 0.0,
-        });
-        gradient.GradientStops.Add(new GradientStop
-        {
-            Color = Windows.UI.Color.FromArgb(0, accent.R, accent.G, accent.B),
-            Offset = 0.65,
-        });
 
         return new ViewThemeSpec(
             AccentColor: accent,
             AccentBrush: TodoViewTheme.Brush(accent),
-            CanvasGradientBrush: gradient,
+            CanvasGradientBrush: TodoViewTheme.GetWidgetCanvasGradient(accent, isDark),
             IconBadgeBackgroundBrush: TodoViewTheme.Brush(TodoViewTheme.WithAlpha(accent, isDark ? (byte)52 : (byte)36)),
             SoftTintBrush: TodoViewTheme.Brush(TodoViewTheme.WithAlpha(accent, isDark ? (byte)38 : (byte)24)),
             ActiveNavBackgroundBrush: TodoViewTheme.Brush(TodoViewTheme.WithAlpha(accent, isDark ? (byte)38 : (byte)24)),

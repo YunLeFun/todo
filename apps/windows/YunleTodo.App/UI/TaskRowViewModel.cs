@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
 using YunleTodo.Core.Models;
@@ -7,13 +8,22 @@ using YunleTodo.Core.ViewModels;
 
 namespace YunleTodo.App.UI;
 
-public sealed class TaskRowViewModel
+public sealed class TaskRowViewModel : INotifyPropertyChanged
 {
+    private bool _isSelected;
+    private Brush _cardBorderBrush = null!;
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+
     public required string TaskId { get; init; }
     public required string Title { get; init; }
     public bool IsCompleted { get; init; }
     public bool IsImportant { get; init; }
-    public bool IsSelected { get; init; }
+    public bool IsSelected
+    {
+        get => _isSelected;
+        init => _isSelected = value;
+    }
     public TodoTaskItem? PersonalTask { get; init; }
     public SharedTaskRecord? SharedTask { get; init; }
 
@@ -50,9 +60,30 @@ public sealed class TaskRowViewModel
 
     public IReadOnlyList<TagBadgeViewModel> TagBadges { get; init; } = [];
     public Visibility TagsVisibility { get; init; } = Visibility.Collapsed;
+    public TagBadgeViewModel TagBadge0 { get; init; } = TodoViewTheme.EmptyTagBadge;
+    public Visibility TagBadge0Visibility { get; init; } = Visibility.Collapsed;
+    public TagBadgeViewModel TagBadge1 { get; init; } = TodoViewTheme.EmptyTagBadge;
+    public Visibility TagBadge1Visibility { get; init; } = Visibility.Collapsed;
+    public TagBadgeViewModel TagBadge2 { get; init; } = TodoViewTheme.EmptyTagBadge;
+    public Visibility TagBadge2Visibility { get; init; } = Visibility.Collapsed;
 
-    public required Brush CardBorderBrush { get; init; }
+    public required Brush CardBorderBrush
+    {
+        get => _cardBorderBrush;
+        init => _cardBorderBrush = value;
+    }
     public required Brush MutedBrush { get; init; }
+
+    public void SetSelected(bool isSelected, Brush accentBrush, bool isDark)
+    {
+        var nextBorder = isSelected ? accentBrush : TodoViewTheme.CardStrokeBrush(isDark);
+        if (_isSelected == isSelected && ReferenceEquals(_cardBorderBrush, nextBorder))
+            return;
+
+        _isSelected = isSelected;
+        _cardBorderBrush = nextBorder;
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardBorderBrush)));
+    }
 
     public static TaskRowViewModel FromPersonal(
         TodoTaskItem task,
@@ -129,6 +160,12 @@ public sealed class TaskRowViewModel
             NoteVisibility = noteVis,
             TagBadges = tagBadges,
             TagsVisibility = tagsVis,
+            TagBadge0 = tagBadges.Count > 0 ? tagBadges[0] : TodoViewTheme.EmptyTagBadge,
+            TagBadge0Visibility = tagBadges.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
+            TagBadge1 = tagBadges.Count > 1 ? tagBadges[1] : TodoViewTheme.EmptyTagBadge,
+            TagBadge1Visibility = tagBadges.Count > 1 ? Visibility.Visible : Visibility.Collapsed,
+            TagBadge2 = tagBadges.Count > 2 ? tagBadges[2] : TodoViewTheme.EmptyTagBadge,
+            TagBadge2Visibility = tagBadges.Count > 2 ? Visibility.Visible : Visibility.Collapsed,
             CardBorderBrush = isSelected ? theme.AccentBrush : TodoViewTheme.CardStrokeBrush(isDark),
             MutedBrush = muted,
         };
@@ -199,6 +236,12 @@ public sealed class TaskRowViewModel
             AssigneeVisibility = assigneeVis,
             TagBadges = tagBadges,
             TagsVisibility = tagsVis,
+            TagBadge0 = tagBadges.Count > 0 ? tagBadges[0] : TodoViewTheme.EmptyTagBadge,
+            TagBadge0Visibility = tagBadges.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
+            TagBadge1 = tagBadges.Count > 1 ? tagBadges[1] : TodoViewTheme.EmptyTagBadge,
+            TagBadge1Visibility = tagBadges.Count > 1 ? Visibility.Visible : Visibility.Collapsed,
+            TagBadge2 = tagBadges.Count > 2 ? tagBadges[2] : TodoViewTheme.EmptyTagBadge,
+            TagBadge2Visibility = tagBadges.Count > 2 ? Visibility.Visible : Visibility.Collapsed,
             CardBorderBrush = isSelected ? theme.AccentBrush : TodoViewTheme.CardStrokeBrush(isDark),
             MutedBrush = muted,
         };

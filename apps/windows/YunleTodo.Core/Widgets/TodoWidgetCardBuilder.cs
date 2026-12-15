@@ -14,7 +14,8 @@ public sealed record TodoWidgetCardPayload(
     string ViewTitle,
     int ActiveCount,
     string AccountLabel,
-    IReadOnlyList<TodoWidgetTaskPayload> Tasks);
+    IReadOnlyList<TodoWidgetTaskPayload> Tasks,
+    string PartitionToken = "");
 
 /// <summary>
 /// Builds Windows 11 Widget Adaptive Card template and data JSON from local SQLite snapshot
@@ -89,7 +90,8 @@ public static class TodoWidgetCardBuilder
                               "title": "○",
                               "verb": "completeTask",
                               "data": {
-                                "taskId": "${id}"
+                                "taskId": "${id}",
+                                "partitionToken": "${partitionToken}"
                               }
                             }
                           ]
@@ -167,7 +169,8 @@ public static class TodoWidgetCardBuilder
             ViewTitle: viewTitle,
             ActiveCount: sourceTasks.Count,
             AccountLabel: accountLabel,
-            Tasks: items);
+            Tasks: items,
+            PartitionToken: snapshot.Partition.PartitionToken);
     }
 
     public static string BuildDataJson(TodoWidgetCardPayload payload)
@@ -182,6 +185,7 @@ public static class TodoWidgetCardBuilder
             tasks = payload.Tasks.Select(t => new
             {
                 id = t.Id,
+                partitionToken = payload.PartitionToken,
                 title = t.IsImportant ? $"★ {t.Title}" : t.Title,
                 dueLabel = t.DueLabel ?? "",
                 hasDue = !string.IsNullOrWhiteSpace(t.DueLabel),
