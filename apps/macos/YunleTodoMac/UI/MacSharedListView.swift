@@ -902,6 +902,7 @@ struct MacSharedTaskInspectorView: View {
     @State private var tagsDraft: [String] = []
     @State private var tagsDirty: Bool = false
     @State private var newTagText: String = ""
+    @State private var tagErrorMessage: String?
     @State private var noteDraft: String = ""
     @State private var noteDirty: Bool = false
     @State private var checklistDraft: [SharedChecklistItem] = []
@@ -951,14 +952,13 @@ struct MacSharedTaskInspectorView: View {
             }
 
             Section("基本信息") {
-                TextField("标题", text: Binding(
+                MacInspectorTitleField(text: Binding(
                     get: { titleDraft },
                     set: {
                         titleDraft = $0
                         titleDirty = true
                     }
-                ), axis: .vertical)
-                .font(.headline)
+                ))
 
                 Toggle("已完成", isOn: Binding(
                     get: { isCompletedDraft },
@@ -1007,98 +1007,16 @@ struct MacSharedTaskInspectorView: View {
                 }
             }
 
-            let existingTagKeys = Set(tagsDraft.map { TodoTagHelper.tagKey($0) })
-            let tagSuggestions: [String] = {
-                var seen = existingTagKeys
-                var list: [String] = []
-                let listTags = TodoTagHelper.tagCountsFromLists(
+            MacInspectorTagsSection(
+                tags: tagsDraft,
+                availableTags: TodoTagHelper.tagCountsFromLists(
                     snapshot.tasks.filter { $0.deletedAt == nil }.compactMap { $0.value?.tags }
-                ).map(\.label)
-                for tag in listTags + TodoTagHelper.presets {
-                    let cleaned = TodoTagHelper.normalizeSingle(tag, maxCodePoints: TodoTagHelper.maxLength)
-                    guard !cleaned.isEmpty else { continue }
-                    let key = TodoTagHelper.canonicalKey(cleaned)
-                    guard !seen.contains(key) else { continue }
-                    seen.insert(key)
-                    list.append(cleaned)
-                    if list.count >= 10 { break }
-                }
-                return list
-            }()
-
-            Section("标签（\(tagsDraft.count)/\(TodoTagHelper.maxCount)）") {
-                if !tagsDraft.isEmpty {
-                    FlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach(tagsDraft, id: \.self) { tag in
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(TodoColors.tagAccentColor(for: tag))
-                                    .frame(width: 7, height: 7)
-                                Text("#\(tag)")
-                                    .font(.caption.weight(.medium))
-                                Button {
-                                    let key = TodoTagHelper.tagKey(tag)
-                                    let next = tagsDraft.filter { TodoTagHelper.tagKey($0) != key }
-                                    guard next != tagsDraft else { return }
-                                    tagsDraft = next
-                                    tagsDirty = true
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption2)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                        }
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    TextField(
-                        tagsDraft.count >= TodoTagHelper.maxCount
-                            ? "已达 \(TodoTagHelper.maxCount) 个标签上限"
-                            : "添加标签（如 工作 / 红色类别）",
-                        text: $newTagText
-                    )
-                    .disabled(tagsDraft.count >= TodoTagHelper.maxCount)
-                    .onSubmit {
-                        addSharedTag(newTagText)
-                    }
-
-                    let canAdd = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && tagsDraft.count < TodoTagHelper.maxCount
-                    if canAdd {
-                        Button("添加") {
-                            addSharedTag(newTagText)
-                        }
-                        .controlSize(.small)
-                    }
-                }
-
-                if !tagSuggestions.isEmpty && tagsDraft.count < TodoTagHelper.maxCount {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(tagSuggestions, id: \.self) { tag in
-                                Button {
-                                    addSharedTag(tag, fromSuggestion: true)
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Circle()
-                                            .fill(TodoColors.tagAccentColor(for: tag))
-                                            .frame(width: 6, height: 6)
-                                        Text("+ \(tag)")
-                                            .font(.caption)
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                }
+                ).map(\.label),
+                draft: $newTagText,
+                error: $tagErrorMessage
+            ) { next in
+                tagsDraft = next
+                tagsDirty = true
             }
 
             Section("子步骤") {
@@ -1128,6 +1046,8 @@ struct MacSharedTaskInspectorView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("删除子步骤 \(item.displayName)")
+                        .help("删除子步骤")
                     }
                 }
 
@@ -1142,14 +1062,13 @@ struct MacSharedTaskInspectorView: View {
             }
 
             Section("纯文本备注") {
-                TextEditor(text: Binding(
+                MacInspectorNoteEditor(text: Binding(
                     get: { noteDraft },
                     set: {
                         noteDraft = $0
                         noteDirty = true
                     }
                 ))
-                .frame(minHeight: 84)
             }
 
             Section("参考链接") {
@@ -1212,7 +1131,7 @@ struct MacSharedTaskInspectorView: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .macTaskInspectorForm()
         .disabled(isSaving)
         .onAppear { syncFromTask(force: true) }
         .onChange(of: task.id) { _, _ in syncFromTask(force: true) }
@@ -1261,6 +1180,7 @@ struct MacSharedTaskInspectorView: View {
         }
         if force {
             newTagText = ""
+            tagErrorMessage = nil
             errorMessage = nil
         }
         if force || !noteDirty {
@@ -1275,21 +1195,6 @@ struct MacSharedTaskInspectorView: View {
             linkedResourcesDraft = val?.linkedResources ?? []
             linksDirty = false
         }
-    }
-
-    private func addSharedTag(_ raw: String, fromSuggestion: Bool = false) {
-        let merged = TodoTagHelper.mergeNewTag(existing: tagsDraft, rawInput: raw)
-        if let err = merged.error {
-            errorMessage = err
-            return
-        }
-        errorMessage = nil
-        if !fromSuggestion {
-            newTagText = ""
-        }
-        guard merged.next != tagsDraft else { return }
-        tagsDraft = merged.next
-        tagsDirty = true
     }
 
     private func addStep() {
@@ -1327,7 +1232,7 @@ struct MacSharedTaskInspectorView: View {
         if !pendingTagRaw.isEmpty {
             let merged = TodoTagHelper.mergeNewTag(existing: tagsDraft, rawInput: pendingTagRaw)
             if let err = merged.error {
-                errorMessage = err
+                tagErrorMessage = err
                 return
             }
             effectiveTags = merged.next

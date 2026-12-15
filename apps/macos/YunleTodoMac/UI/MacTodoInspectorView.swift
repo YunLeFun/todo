@@ -62,8 +62,7 @@ struct MacTodoInspectorView: View {
                         _ = repo.toggleTaskCompleted(taskId: task.id)
                     }
 
-                    TextField("待办标题", text: $titleDraft, axis: .vertical)
-                        .font(.headline)
+                    MacInspectorTitleField(text: $titleDraft)
                         .onChange(of: titleDraft) { _, newValue in
                             titleDirty = newValue != task.value.title
                         }
@@ -338,106 +337,13 @@ struct MacTodoInspectorView: View {
             }
 
             let taskTags = TodoTagHelper.readTaskTags(task.value.tags)
-            let existingTagKeys = Set(taskTags.map { TodoTagHelper.tagKey($0) })
-            let tagSuggestions: [String] = {
-                var seen = existingTagKeys
-                var list: [String] = []
-                for tag in TodoTagHelper.availableTags(from: repo.snapshot.tasks) + TodoTagHelper.presets {
-                    let cleaned = TodoTagHelper.normalizeSingle(tag, maxCodePoints: TodoTagHelper.maxLength)
-                    guard !cleaned.isEmpty else { continue }
-                    let key = TodoTagHelper.canonicalKey(cleaned)
-                    guard !seen.contains(key) else { continue }
-                    seen.insert(key)
-                    list.append(cleaned)
-                    if list.count >= 10 { break }
-                }
-                return list
-            }()
-
-            Section("标签（\(taskTags.count)/\(TodoTagHelper.maxCount)）") {
-                if !taskTags.isEmpty {
-                    FlowLayout(spacing: 6, lineSpacing: 6) {
-                        ForEach(taskTags, id: \.self) { tag in
-                            HStack(spacing: 5) {
-                                Circle()
-                                    .fill(TodoColors.tagAccentColor(for: tag))
-                                    .frame(width: 7, height: 7)
-                                Text("#\(tag)")
-                                    .font(.caption.weight(.medium))
-                                Button {
-                                    let key = TodoTagHelper.tagKey(tag)
-                                    let next = taskTags.filter { TodoTagHelper.tagKey($0) != key }
-                                    _ = repo.updateTask(taskId: task.id, tags: .set(next))
-                                    tagErrorMessage = nil
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption2)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .foregroundStyle(.primary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                        }
-                    }
-                }
-
-                HStack(spacing: 8) {
-                    TextField(
-                        taskTags.count >= TodoTagHelper.maxCount
-                            ? "已达 \(TodoTagHelper.maxCount) 个标签上限"
-                            : "添加标签（如 工作 / 红色类别）",
-                        text: $newTagText
-                    )
-                    .disabled(taskTags.count >= TodoTagHelper.maxCount)
-                    .onSubmit {
-                        addInspectorTag(current: taskTags)
-                    }
-
-                    let canAdd = !newTagText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                        && taskTags.count < TodoTagHelper.maxCount
-                    if canAdd {
-                        Button("添加") {
-                            addInspectorTag(current: taskTags)
-                        }
-                        .controlSize(.small)
-                    }
-                }
-
-                if let tagErrorMessage {
-                    Text(tagErrorMessage)
-                        .font(.caption2)
-                        .foregroundStyle(TodoColors.overdueRed)
-                }
-
-                if !tagSuggestions.isEmpty && taskTags.count < TodoTagHelper.maxCount {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(tagSuggestions, id: \.self) { tag in
-                                Button {
-                                    let merged = TodoTagHelper.mergeNewTag(existing: taskTags, rawInput: tag)
-                                    if let err = merged.error {
-                                        tagErrorMessage = err
-                                    } else {
-                                        tagErrorMessage = nil
-                                        _ = repo.updateTask(taskId: task.id, tags: .set(merged.next))
-                                    }
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Circle()
-                                            .fill(TodoColors.tagAccentColor(for: tag))
-                                            .frame(width: 6, height: 6)
-                                        Text("+ \(tag)")
-                                            .font(.caption)
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                            }
-                        }
-                    }
-                }
+            MacInspectorTagsSection(
+                tags: taskTags,
+                availableTags: TodoTagHelper.availableTags(from: repo.snapshot.tasks),
+                draft: $newTagText,
+                error: $tagErrorMessage
+            ) { next in
+                _ = repo.updateTask(taskId: task.id, tags: .set(next))
             }
 
             Section("子步骤（\(task.value.checklistDone)/\(task.value.checklistTotal)）") {
@@ -469,6 +375,8 @@ struct MacTodoInspectorView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.borderless)
+                        .accessibilityLabel("删除子步骤 \(item.displayName)")
+                        .help("删除子步骤")
                     }
                 }
 
@@ -487,9 +395,7 @@ struct MacTodoInspectorView: View {
             }
 
             Section("备注") {
-                TextEditor(text: $noteDraft)
-                    .font(.body)
-                    .frame(minHeight: 96)
+                MacInspectorNoteEditor(text: $noteDraft)
                     .onChange(of: noteDraft) { _, newValue in
                         noteDirty = newValue != TodoJson.extractPlainTextNote(task.value.body)
                     }
@@ -572,7 +478,7 @@ struct MacTodoInspectorView: View {
                 }
             }
         }
-        .formStyle(.grouped)
+        .macTaskInspectorForm()
         .onAppear { syncDraftsFromTask(force: true) }
         .onChange(of: task.id) { _, _ in syncDraftsFromTask(force: true) }
         .onChange(of: task.updatedAt) { _, _ in syncDraftsFromTask(force: false) }
@@ -670,18 +576,6 @@ struct MacTodoInspectorView: View {
         if !showCustomRecurrenceEditor {
             prepareCustomRecurrenceDraft()
         }
-    }
-
-    private func addInspectorTag(current: [String]) {
-        let merged = TodoTagHelper.mergeNewTag(existing: current, rawInput: newTagText)
-        if let err = merged.error {
-            tagErrorMessage = err
-            return
-        }
-        tagErrorMessage = nil
-        newTagText = ""
-        guard merged.next != current else { return }
-        _ = repo.updateTask(taskId: task.id, tags: .set(merged.next))
     }
 
     private func prepareCustomRecurrenceDraft() {
