@@ -347,13 +347,12 @@ struct TodoRootView: View {
             }
             .disabled(renameListText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .confirmationDialog(
+        .alert(
             deletingListDialogTitle(snapshot: snapshot),
             isPresented: Binding(
                 get: { deletingListId != nil },
                 set: { if !$0 { deletingListId = nil } }
-            ),
-            titleVisibility: .visible
+            )
         ) {
             Button("删除清单（待办移至收集箱）", role: .destructive) {
                 if let id = deletingListId {

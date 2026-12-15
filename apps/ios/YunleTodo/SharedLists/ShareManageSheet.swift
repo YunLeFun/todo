@@ -120,37 +120,12 @@ struct ShareManageSheet: View {
                 copyResetTask?.cancel()
                 copyResetTask = nil
             }
-            .confirmationDialog(
-                "确认解散「\(currentSnapshot.list.title)」？",
-                isPresented: $isConfirmingDissolve,
-                titleVisibility: .visible
-            ) {
-                Button("解散共享清单", role: .destructive) {
-                    Task { await dissolveList() }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("解散后所有成员将无法访问该清单，其中的共享待办将被永久删除。")
-            }
-            .confirmationDialog(
-                "确认退出「\(currentSnapshot.list.title)」？",
-                isPresented: $isConfirmingLeave,
-                titleVisibility: .visible
-            ) {
-                Button("退出共享清单", role: .destructive) {
-                    Task { await leaveList() }
-                }
-                Button("取消", role: .cancel) {}
-            } message: {
-                Text("退出后你将无法继续查看或编辑该清单，需要重新受邀才能加入。")
-            }
-            .confirmationDialog(
+            .alert(
                 "移除成员「\(memberPendingRemoval.map(memberDisplayName) ?? "")」？",
                 isPresented: Binding(
                     get: { memberPendingRemoval != nil },
                     set: { if !$0 { memberPendingRemoval = nil } }
-                ),
-                titleVisibility: .visible
+                )
             ) {
                 if let target = memberPendingRemoval {
                     Button("移除成员", role: .destructive) {
@@ -662,6 +637,18 @@ struct ShareManageSheet: View {
                         .frame(maxWidth: .infinity)
                 }
                 .disabled(isBusy)
+                .confirmationDialog(
+                    "确认解散「\(listTitle)」？",
+                    isPresented: $isConfirmingDissolve,
+                    titleVisibility: .visible
+                ) {
+                    Button("解散共享清单", role: .destructive) {
+                        Task { await dissolveList() }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("解散后所有成员将无法访问该清单，其中的共享待办将被永久删除。")
+                }
             } else {
                 Button(role: .destructive) {
                     isConfirmingLeave = true
@@ -671,6 +658,18 @@ struct ShareManageSheet: View {
                         .frame(maxWidth: .infinity)
                 }
                 .disabled(isBusy)
+                .confirmationDialog(
+                    "确认退出「\(listTitle)」？",
+                    isPresented: $isConfirmingLeave,
+                    titleVisibility: .visible
+                ) {
+                    Button("退出共享清单", role: .destructive) {
+                        Task { await leaveList() }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("退出后你将无法继续查看或编辑该清单，需要重新受邀才能加入。")
+                }
             }
         } footer: {
             Text(

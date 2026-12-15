@@ -14,7 +14,6 @@ struct TodoAttachmentStripView: View {
     let onDelete: (TodoCloudAttachment) async -> Void
 
     @State private var previewTarget: PreviewTarget?
-    @State private var pendingDeleteAttachment: TodoCloudAttachment?
 
     private struct PreviewTarget: Identifiable {
         let attachment: TodoCloudAttachment
@@ -76,8 +75,8 @@ struct TodoAttachmentStripView: View {
                             onTapPreview: { url in
                                 previewTarget = PreviewTarget(attachment: attachment, fileURL: url)
                             },
-                            onRequestDelete: {
-                                pendingDeleteAttachment = attachment
+                            onConfirmDelete: {
+                                Task { await onDelete(attachment) }
                             }
                         )
                     }
@@ -87,24 +86,6 @@ struct TodoAttachmentStripView: View {
         .sheet(item: $previewTarget) { target in
             AttachmentPreviewModal(attachment: target.attachment, fileURL: target.fileURL)
         }
-        .confirmationDialog(
-            "删除图片附件「\(pendingDeleteAttachment?.name ?? "")」？",
-            isPresented: Binding(
-                get: { pendingDeleteAttachment != nil },
-                set: { if !$0 { pendingDeleteAttachment = nil } }
-            ),
-            titleVisibility: .visible
-        ) {
-            Button("删除附件", role: .destructive) {
-                if let target = pendingDeleteAttachment {
-                    pendingDeleteAttachment = nil
-                    Task { await onDelete(target) }
-                }
-            }
-            Button("取消", role: .cancel) {
-                pendingDeleteAttachment = nil
-            }
-        }
     }
 }
 
@@ -113,9 +94,10 @@ private struct AttachmentThumbnailTile: View {
     @Bindable var attachmentManager: TodoAttachmentManager
     let isDeleting: Bool
     let onTapPreview: (URL) -> Void
-    let onRequestDelete: () -> Void
+    let onConfirmDelete: () -> Void
 
     @State private var loadedURL: URL?
+    @State private var isConfirmingDelete = false
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
@@ -165,7 +147,7 @@ private struct AttachmentThumbnailTile: View {
                     .padding(4)
             } else {
                 Button(role: .destructive) {
-                    onRequestDelete()
+                    isConfirmingDelete = true
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.caption)
@@ -174,6 +156,16 @@ private struct AttachmentThumbnailTile: View {
                 .buttonStyle(.plain)
                 .padding(4)
                 .accessibilityLabel("删除附件 \(attachment.name)")
+                .confirmationDialog(
+                    "删除图片附件「\(attachment.name)」？",
+                    isPresented: $isConfirmingDelete,
+                    titleVisibility: .visible
+                ) {
+                    Button("删除附件", role: .destructive) {
+                        onConfirmDelete()
+                    }
+                    Button("取消", role: .cancel) {}
+                }
             }
         }
         .task(id: attachment.id) {
@@ -267,55 +259,70 @@ nonisolated struct FlowLayout: Layout {
     var spacing: CGFloat = 8
     var lineSpacing: CGFloat = 4
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        let childProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var lineHeight: CGFloat = 0
-        var measuredWidth: CGFloat = 0
+    private struct Row {
+        var height: CGFloat = 0
+        var width: CGFloat = 0
+        var items: [(index: Int, size: CGSize)] = []
+    }
 
-        for subview in subviews {
+    private func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
+        let childProposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
+        var rows: [Row] = []
+        var currentRow = Row()
+        var currentX: CGFloat = 0
+
+        for (index, subview) in subviews.enumerated() {
             let rawSize = subview.sizeThatFits(childProposal)
             let itemWidth = maxWidth.isFinite ? min(rawSize.width, maxWidth) : rawSize.width
+            let itemSize = CGSize(width: itemWidth, height: rawSize.height)
+
             if currentX > 0 && currentX + itemWidth > maxWidth {
-                measuredWidth = max(measuredWidth, currentX - spacing)
+                currentRow.width = max(0, currentX - spacing)
+                rows.append(currentRow)
+                currentRow = Row()
                 currentX = 0
-                currentY += lineHeight + lineSpacing
-                lineHeight = 0
             }
+
+            currentRow.items.append((index: index, size: itemSize))
+            currentRow.height = max(currentRow.height, itemSize.height)
             currentX += itemWidth + spacing
-            lineHeight = max(lineHeight, rawSize.height)
         }
-        measuredWidth = max(measuredWidth, max(0, currentX - spacing))
+
+        if !currentRow.items.isEmpty {
+            currentRow.width = max(0, currentX - spacing)
+            rows.append(currentRow)
+        }
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
+        let measuredWidth = rows.map(\.width).max() ?? 0
+        let totalRowHeight = rows.reduce(CGFloat(0)) { $0 + $1.height }
+        let totalSpacing = lineSpacing * CGFloat(max(0, rows.count - 1))
         return CGSize(
             width: proposal.width ?? measuredWidth,
-            height: currentY + lineHeight
+            height: totalRowHeight + totalSpacing
         )
     }
 
     func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
-        let availableWidth = bounds.width
-        let childProposal = ProposedViewSize(width: availableWidth, height: nil)
-        var currentX = bounds.minX
+        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
         var currentY = bounds.minY
-        var lineHeight: CGFloat = 0
 
-        for subview in subviews {
-            let rawSize = subview.sizeThatFits(childProposal)
-            let itemWidth = min(rawSize.width, availableWidth)
-            if currentX > bounds.minX && currentX + itemWidth > bounds.maxX {
-                currentX = bounds.minX
-                currentY += lineHeight + lineSpacing
-                lineHeight = 0
+        for row in rows {
+            var currentX = bounds.minX
+            for item in row.items {
+                let yOffset = (row.height - item.size.height) / 2
+                subviews[item.index].place(
+                    at: CGPoint(x: currentX, y: currentY + yOffset),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
+                )
+                currentX += item.size.width + spacing
             }
-            subview.place(
-                at: CGPoint(x: currentX, y: currentY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: itemWidth, height: rawSize.height)
-            )
-            currentX += itemWidth + spacing
-            lineHeight = max(lineHeight, rawSize.height)
+            currentY += row.height + lineSpacing
         }
     }
 }

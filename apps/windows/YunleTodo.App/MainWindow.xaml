@@ -402,6 +402,9 @@
 
                         <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
 
+                        <!-- Promoted Shared Collaborative Lists Slot -->
+                        <StackPanel x:Name="SharedListsTopSlot" Spacing="10" Visibility="Collapsed" />
+
                         <!-- Personal Custom Lists -->
                         <StackPanel Spacing="4">
                             <Grid ColumnDefinitions="*,Auto" Padding="6,0,2,0">
@@ -420,24 +423,33 @@
                             <StackPanel x:Name="TagsContainer" Spacing="2" />
                         </StackPanel>
 
-                        <Border Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                        <!-- Default Bottom Shared Collaborative Lists Slot -->
+                        <StackPanel x:Name="SharedListsBottomSlot" Spacing="10">
+                            <Border x:Name="SharedListsDivider" Height="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
 
-                        <!-- Shared Collaborative Lists -->
-                        <StackPanel Spacing="4">
-                            <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="2" Padding="6,0,2,0">
-                                <TextBlock Text="共享协作清单" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
-                                <Button Grid.Column="1" Padding="4" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="加入共享清单" Click="OnJoinSharedListClick">
-                                    <FontIcon Glyph="&#xE71B;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Button>
-                                <Button Grid.Column="2" Padding="4" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="新建共享清单" Click="OnCreateSharedListClick">
-                                    <FontIcon Glyph="&#xE710;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Button>
-                                <Button Grid.Column="3" Padding="4" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="刷新共享清单" Click="OnRefreshSharedListsClick">
-                                    <FontIcon Glyph="&#xE72C;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-                                </Button>
-                            </Grid>
-                            <TextBlock x:Name="SharedListsHintText" Padding="6,0,6,0" Text="登录后可创建或加入共享清单" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
-                            <StackPanel x:Name="SharedListsContainer" Spacing="2" />
+                            <!-- Shared Collaborative Lists -->
+                            <StackPanel x:Name="SharedListsSection" Spacing="4">
+                                <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="2" Padding="6,0,2,0">
+                                    <Button x:Name="SharedSectionToggleBtn" Grid.Column="0" Padding="0,2" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" HorizontalAlignment="Left" Click="OnToggleSharedSectionClick">
+                                        <StackPanel Orientation="Horizontal" Spacing="5">
+                                            <FontIcon x:Name="SharedSectionChevron" Glyph="&#xE70D;" FontSize="10" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
+                                            <TextBlock Text="共享项目清单" Style="{ThemeResource CaptionTextBlockStyle}" FontWeight="SemiBold" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" />
+                                            <TextBlock x:Name="SharedSectionCountText" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorTertiaryBrush}" VerticalAlignment="Center" Visibility="Collapsed" />
+                                        </StackPanel>
+                                    </Button>
+                                    <Button Grid.Column="1" Padding="4" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="加入共享清单" Click="OnJoinSharedListClick">
+                                        <FontIcon Glyph="&#xE71B;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Button>
+                                    <Button Grid.Column="2" Padding="4" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="新建共享清单" Click="OnCreateSharedListClick">
+                                        <FontIcon Glyph="&#xE710;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Button>
+                                    <Button Grid.Column="3" Padding="4" MinWidth="0" MinHeight="0" Background="Transparent" BorderThickness="0" ToolTipService.ToolTip="刷新共享清单" Click="OnRefreshSharedListsClick">
+                                        <FontIcon Glyph="&#xE72C;" FontSize="11" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                                    </Button>
+                                </Grid>
+                                <TextBlock x:Name="SharedListsHintText" Padding="6,0,6,0" Text="登录后可创建或加入共享清单" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" TextWrapping="Wrap" />
+                                <StackPanel x:Name="SharedListsContainer" Spacing="2" />
+                            </StackPanel>
                         </StackPanel>
                     </StackPanel>
                 </ScrollViewer>

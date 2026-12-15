@@ -158,7 +158,7 @@ private struct FlowMetaRow: View {
                 }
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(Color(.secondarySystemBackground), in: Capsule())
+                .background(Color(.tertiarySystemFill), in: Capsule())
                 .contentShape(Capsule())
                 .onTapGesture {
                     onSelectTag?(tag)

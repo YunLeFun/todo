@@ -781,6 +781,13 @@ struct TaskDetailSheet: View {
                         confirmDelete = true
                     }
                     .frame(maxWidth: .infinity, alignment: .center)
+                    .confirmationDialog("确定删除这条待办？", isPresented: $confirmDelete, titleVisibility: .visible) {
+                        Button("删除", role: .destructive) {
+                            onDelete(task.id)
+                            dismiss()
+                        }
+                        Button("取消", role: .cancel) {}
+                    }
                 }
             }
             .scrollDismissesKeyboard(.interactively)
@@ -794,6 +801,12 @@ struct TaskDetailSheet: View {
                         } else {
                             dismiss()
                         }
+                    }
+                    .confirmationDialog("放弃未保存的修改？", isPresented: $confirmDiscardChanges, titleVisibility: .visible) {
+                        Button("放弃修改", role: .destructive) {
+                            dismiss()
+                        }
+                        Button("继续编辑", role: .cancel) {}
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -848,19 +861,6 @@ struct TaskDetailSheet: View {
                         attachmentLoadError = "读取相册图片失败：\(error.localizedDescription)"
                     }
                 }
-            }
-            .confirmationDialog("确定删除这条待办？", isPresented: $confirmDelete, titleVisibility: .visible) {
-                Button("删除", role: .destructive) {
-                    onDelete(task.id)
-                    dismiss()
-                }
-                Button("取消", role: .cancel) {}
-            }
-            .confirmationDialog("放弃未保存的修改？", isPresented: $confirmDiscardChanges, titleVisibility: .visible) {
-                Button("放弃修改", role: .destructive) {
-                    dismiss()
-                }
-                Button("继续编辑", role: .cancel) {}
             }
         }
         .completionFireworksHost()

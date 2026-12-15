@@ -2,6 +2,8 @@ import type { TodoTaskItem } from '../store'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, defineComponent, nextTick, ref } from 'vue'
+import { sharedTokenManager } from '@/features/auth'
+import { useSharedListsStore } from '@/features/shared/store'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import AppSidebar from '../AppSidebar.vue'
 import { createMemoryGroupStorage } from '../group-storage'
@@ -788,6 +790,99 @@ describe('list group UI components', () => {
     }
     finally {
       vi.restoreAllMocks()
+      app.unmount()
+      container.remove()
+    }
+  })
+
+  it('promotes shared lists above personal lists when authenticated with shared lists and persists collapse state', async () => {
+    window.localStorage.removeItem('yunle:todo:sidebar:shared-collapsed')
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+    await store.createList('个人清单A')
+
+    const sharedStore = useSharedListsStore()
+    sharedStore.configureDeps({
+      getAuthSnapshot: () => sharedTokenManager.getSnapshot(),
+      apiClient: {
+        listSharedLists: async () => [
+          {
+            id: 'shared-1',
+            title: '产品发布协作',
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: 'm1',
+            listRevision: '1',
+            activeTaskCount: 3,
+            completedTaskCount: 0,
+            memberCount: 2,
+            membersPreview: [],
+            updatedAt: '2026-12-15T00:00:00Z',
+          },
+        ],
+      } as never,
+    })
+
+    const container = document.body.appendChild(document.createElement('div'))
+    const app = createApp(AppSidebar)
+    app.use(pinia)
+    app.mount(container)
+    await nextTick()
+
+    try {
+      const getOrder = () => {
+        const nav = container.querySelector('nav[aria-label="待办视图"]')!
+        return [...nav.children].map(el => el.getAttribute('data-testid')).filter(Boolean)
+      }
+
+      // Guest without shared lists: personal section appears before shared section.
+      expect(getOrder()).toEqual(['sidebar-personal-section', 'sidebar-shared-section'])
+
+      // Authenticated with shared lists: shared section is promoted above personal section.
+      sharedTokenManager.setSession('u1', {
+        access_token: 'access-1',
+        refresh_token: 'refresh-1',
+        token_type: 'Bearer',
+        expires_in: 3600,
+      })
+      await sharedStore.refreshInventory()
+      await nextTick()
+
+      expect(getOrder()).toEqual(['sidebar-shared-section', 'sidebar-personal-section'])
+      expect(container.textContent).toContain('产品发布协作')
+
+      // Collapsing shared section hides list items and persists to localStorage.
+      const toggleBtn = container.querySelector<HTMLButtonElement>('[data-testid="sidebar-shared-section"] button[aria-expanded]')!
+      expect(toggleBtn.getAttribute('aria-expanded')).toBe('true')
+      toggleBtn.click()
+      await nextTick()
+
+      expect(toggleBtn.getAttribute('aria-expanded')).toBe('false')
+      expect(container.textContent).not.toContain('产品发布协作')
+      expect(window.localStorage.getItem('yunle:todo:sidebar:shared-collapsed')).toBe('true')
+    }
+    finally {
+      sharedTokenManager.clearSession()
+      window.localStorage.removeItem('yunle:todo:sidebar:shared-collapsed')
       app.unmount()
       container.remove()
     }

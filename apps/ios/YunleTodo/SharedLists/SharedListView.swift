@@ -123,7 +123,8 @@ struct SharedListView: View {
                     if let snapshot {
                         Section {
                             headerCard(snapshot: snapshot, summary: summary)
-                                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+                                .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+                                .listRowSeparator(.hidden)
                                 .listRowBackground(Color.clear)
                         }
                     }
@@ -200,8 +201,7 @@ struct SharedListView: View {
                                         }
                                     }
                                 }
-                                .padding(.horizontal, 16)
-                                .padding(.vertical, 6)
+                                .padding(.vertical, 4)
                             }
                             .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                             .listRowBackground(Color.clear)
@@ -390,6 +390,7 @@ struct SharedListView: View {
                     }
                 }
                 .listStyle(.insetGrouped)
+                .listSectionSpacing(.compact)
                 .scrollDismissesKeyboard(.interactively)
                 .refreshable {
                     await store.refreshSnapshot(listId: listId)
@@ -408,46 +409,40 @@ struct SharedListView: View {
         .navigationBarTitleDisplayMode(.large)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
-                    viewMode = next
-                    TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
-                } label: {
-                    Image(systemName: viewMode == .byTag ? "rectangle.3.group.fill" : "rectangle.3.group")
-                }
-                .accessibilityLabel(viewMode == .byTag ? "切换为平铺视图" : "按标签分组展示")
-
-                Button {
-                    isGroupTagsSheetPresented = true
-                } label: {
-                    Image(systemName: "tag")
-                }
-                .accessibilityLabel("管理分组标签")
-
-                Button {
-                    Task { await store.refreshSnapshot(listId: listId) }
-                } label: {
-                    if store.loadingSnapshotIds.contains(listId) {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
+                Menu {
+                    Button(
+                        viewMode == .byTag ? "切换为平铺视图" : "按标签分组展示",
+                        systemImage: viewMode == .byTag ? "list.bullet" : "rectangle.3.group"
+                    ) {
+                        let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
+                        viewMode = next
+                        TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
                     }
-                }
-                .accessibilityLabel("刷新共享清单")
 
-                Button {
-                    isManageSheetPresented = true
-                } label: {
-                    Image(systemName: "person.2.badge.gearshape")
-                }
-                .accessibilityLabel("成员与邀请管理")
+                    Button("管理分组标签", systemImage: "tag") {
+                        isGroupTagsSheetPresented = true
+                    }
 
-                Button {
-                    onOpenSharedHelp()
+                    Divider()
+
+                    Button("成员与邀请管理", systemImage: "person.2.badge.gearshape") {
+                        isManageSheetPresented = true
+                    }
+
+                    Button("刷新共享清单", systemImage: "arrow.clockwise") {
+                        Task { await store.refreshSnapshot(listId: listId) }
+                    }
+                    .disabled(store.loadingSnapshotIds.contains(listId))
+
+                    Divider()
+
+                    Button("使用指南", systemImage: "questionmark.circle") {
+                        onOpenSharedHelp()
+                    }
                 } label: {
-                    Image(systemName: "questionmark.circle")
+                    Image(systemName: "ellipsis.circle")
                 }
-                .accessibilityLabel("共享清单使用指南")
+                .accessibilityLabel("更多操作")
             }
 
             if showSidebarTrigger {
@@ -507,13 +502,12 @@ struct SharedListView: View {
             externalCelebrationTriggers.removeAll()
             completionCoordinator.clearAll()
         }
-        .confirmationDialog(
+        .alert(
             "删除这条共享待办？",
             isPresented: Binding(
                 get: { taskPendingDelete != nil },
                 set: { if !$0 { taskPendingDelete = nil } }
             ),
-            titleVisibility: .visible,
             presenting: taskPendingDelete
         ) { target in
             Button("删除", role: .destructive) {
@@ -632,6 +626,11 @@ struct SharedListView: View {
                     Text("\(activeMembers.count) 位成员")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
+
+                    if store.loadingSnapshotIds.contains(listId) {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
                 }
             }
 
@@ -647,6 +646,7 @@ struct SharedListView: View {
                 .font(.caption.weight(.semibold))
             }
             .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
             .controlSize(.small)
         }
     }
@@ -1179,7 +1179,7 @@ private struct SharedTaskRow: View {
                     }
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
-                    .background(Color(.secondarySystemBackground), in: Capsule())
+                    .background(Color(.tertiarySystemFill), in: Capsule())
                     .contentShape(Capsule())
                     .onTapGesture {
                         onSelectTag?(tag)

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import type { SidebarOverflowMenuItem } from './SidebarOverflowMenu.vue'
 import type { SmartViewKey, TodoListGroupView, TodoListItem } from './store'
-import { useDark, useToggle } from '@vueuse/core'
+import { useDark, useStorage, useToggle } from '@vueuse/core'
 import { computed, defineAsyncComponent, ref } from 'vue'
 import { getAppSubtitle } from '@/config/env'
 import { useAuth } from '@/features/auth'
@@ -9,6 +9,7 @@ import { useSharedListsStore } from '@/features/shared/store'
 import AccountMenu from './AccountMenu.vue'
 import SidebarListItem from './SidebarListItem.vue'
 import SidebarOverflowMenu from './SidebarOverflowMenu.vue'
+import SidebarSharedSection from './SidebarSharedSection.vue'
 import { useTodoStore } from './store'
 import { SMART_VIEW_LIST } from './view-theme'
 
@@ -31,6 +32,12 @@ const UngroupDialog = defineAsyncComponent(() => import('./UngroupDialog.vue'))
 const store = useTodoStore()
 const sharedStore = useSharedListsStore()
 const { isAuthenticated, needsReauth, startLogin } = useAuth()
+
+const isSharedCollapsed = useStorage('yunle:todo:sidebar:shared-collapsed', false)
+const hasSharedLists = computed(() => isAuthenticated.value && sharedStore.lists.length > 0)
+const activeSharedListId = computed(() => (store.activeNav.type === 'shared'
+  ? store.activeNav.listId
+  : null))
 
 const shareListActionLabel = computed(() => {
   if (isAuthenticated.value)
@@ -429,7 +436,19 @@ async function onUngroupedDrop(event: DragEvent) {
         </li>
       </ul>
 
-      <div>
+      <SidebarSharedSection
+        v-if="hasSharedLists"
+        :is-authenticated="isAuthenticated"
+        :lists="sharedStore.lists"
+        :active-shared-id="activeSharedListId"
+        :collapsed="isSharedCollapsed"
+        @toggle-collapse="isSharedCollapsed = !isSharedCollapsed"
+        @select="selectSharedList"
+        @open-create="emit('openCreateSharedList')"
+        @open-help="emit('openSharedHelp')"
+      />
+
+      <div data-testid="sidebar-personal-section">
         <div class="mb-1.5 px-2.5 flex items-center justify-between">
           <span class="text-xs text-fg-muted font-medium">自定义清单</span>
           <div class="flex gap-0.5 items-center">
@@ -599,91 +618,17 @@ async function onUngroupedDrop(event: DragEvent) {
         </div>
       </div>
 
-      <div>
-        <div class="mb-1.5 px-2.5 flex items-center justify-between">
-          <span class="text-xs text-fg-muted font-medium">共享项目清单</span>
-          <div class="flex gap-0.5 items-center">
-            <button
-              type="button"
-              aria-label="共享清单使用说明"
-              title="共享项目清单使用说明"
-              class="text-fg-muted rounded-ylf-2xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
-              @click="emit('openSharedHelp')"
-            >
-              <span class="i-lucide-circle-help size-3.5" />
-            </button>
-            <button
-              v-if="isAuthenticated"
-              type="button"
-              aria-label="新建共享清单"
-              title="新建共享项目清单"
-              class="text-fg-muted rounded-ylf-2xs grid h-7 w-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5"
-              @click="emit('openCreateSharedList')"
-            >
-              <span class="i-lucide-plus size-4" />
-            </button>
-          </div>
-        </div>
-
-        <div v-if="!isAuthenticated" class="mx-2 p-2.5 border border-border/70 rounded-ylf-sm bg-bg-soft/45 space-y-1.5">
-          <p class="text-[11px] text-fg-muted leading-relaxed">
-            登录后可创建共享清单并生成邀请链接，与协作者一起推进项目待办。
-          </p>
-          <button
-            type="button"
-            class="text-[11px] text-brand font-medium cursor-pointer hover:underline"
-            @click="emit('openSharedHelp')"
-          >
-            查看如何共享或粘贴链接 →
-          </button>
-        </div>
-
-        <div v-else-if="!sharedStore.lists.length" class="mx-2 p-2.5 border border-border/70 rounded-ylf-sm bg-bg-soft/45 space-y-2">
-          <p class="text-[11px] text-fg-muted leading-relaxed">
-            创建清单并发链接给朋友或同事，打开即可一起记录、指派与勾选待办。
-          </p>
-          <div class="flex flex-wrap gap-2">
-            <button
-              type="button"
-              class="text-[11px] text-brand font-medium cursor-pointer hover:underline"
-              @click="emit('openCreateSharedList')"
-            >
-              + 新建清单
-            </button>
-            <button
-              type="button"
-              class="text-[11px] text-fg-muted font-medium cursor-pointer hover:text-fg hover:underline"
-              @click="emit('openSharedHelp')"
-            >
-              使用指南 / 粘贴链接
-            </button>
-          </div>
-        </div>
-
-        <ul v-else class="space-y-0.5">
-          <li v-for="sList in sharedStore.lists" :key="sList.id">
-            <button
-              type="button"
-              class="group text-sm px-2.5 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center max-md:min-h-11"
-              :class="store.activeNav.type === 'shared' && store.activeNav.listId === sList.id
-                ? 'bg-fg/7 text-fg font-medium dark:bg-white/10'
-                : 'text-fg [@media(hover:hover)]:hover:bg-fg/[4.5%] dark:[@media(hover:hover)]:hover:bg-white/5'"
-              @click="selectSharedList(sList.id)"
-            >
-              <span
-                class="shrink-0 grid h-5 w-5 transition-colors place-items-center"
-                :class="store.activeNav.type === 'shared' && store.activeNav.listId === sList.id ? 'text-brand' : 'text-fg-muted [@media(hover:hover)]:group-hover:text-fg'"
-              >
-                <span class="i-lucide-users size-4" />
-              </span>
-              <span class="text-left flex-1 truncate">{{ sList.title }}</span>
-              <span class="text-[11px] text-fg-subtle shrink-0 tabular-nums">
-                {{ sList.memberCount }}人<template v-if="sList.activeTaskCount > 0"> · {{ sList.activeTaskCount }}</template>
-              </span>
-            </button>
-          </li>
-        </ul>
-      </div>
+      <SidebarSharedSection
+        v-if="!hasSharedLists"
+        :is-authenticated="isAuthenticated"
+        :lists="sharedStore.lists"
+        :active-shared-id="activeSharedListId"
+        :collapsed="isSharedCollapsed"
+        @toggle-collapse="isSharedCollapsed = !isSharedCollapsed"
+        @select="selectSharedList"
+        @open-create="emit('openCreateSharedList')"
+        @open-help="emit('openSharedHelp')"
+      />
     </nav>
 
     <div class="safe-bottom p-3 border-t border-border/70">

@@ -54,6 +54,8 @@ public sealed partial class MainWindow : Window
     private bool _suppressTaskSelectionEvents;
     private bool _isSharedMode;
     private bool _allowExit;
+    private bool _isSharedSectionPromoted;
+    private bool _isSharedSectionCollapsed;
     private SharedListSnapshot? _activeSharedSnapshot;
     private string? _activeSharedEtag;
     private SharedTaskRecord? _selectedSharedTask;
@@ -86,6 +88,7 @@ public sealed partial class MainWindow : Window
         CompletedTasksView.ItemsSource = _personalCompletedRows;
         SharedActiveTasksView.ItemsSource = _sharedActiveRows;
         SharedCompletedTasksView.ItemsSource = _sharedCompletedRows;
+        _sharedLists.CollectionChanged += (_, _) => UpdateSharedListsSectionLayout();
         ChecklistView.ItemsSource = ViewModel.SelectedChecklistItems;
         AttachmentsListView.ItemsSource = ViewModel.SelectedAttachments;
         NoticesListView.ItemsSource = ViewModel.Notices;
@@ -344,7 +347,7 @@ public sealed partial class MainWindow : Window
         SyncButtonIcon.Visibility = ViewModel.IsSyncing ? Visibility.Collapsed : Visibility.Visible;
         SyncProgressRing.IsActive = ViewModel.IsSyncing;
         SyncProgressRing.Visibility = ViewModel.IsSyncing ? Visibility.Visible : Visibility.Collapsed;
-        SharedListsHintText.Visibility = isGuest ? Visibility.Visible : Visibility.Collapsed;
+        UpdateSharedListsSectionLayout();
         UploadAttachmentButton.IsEnabled = !isGuest;
 
         // Resolve Theme for Current View
@@ -2565,6 +2568,66 @@ public sealed partial class MainWindow : Window
             return false;
         var host = uri.Host.ToLowerInvariant();
         return host is "localhost" or "127.0.0.1" or "::1" or "[::1]" || host.EndsWith(".localhost", StringComparison.Ordinal);
+    }
+
+    private void OnToggleSharedSectionClick(object sender, RoutedEventArgs e)
+    {
+        if (ViewModel.AuthStatus != AuthSessionStatus.Authenticated || _sharedLists.Count == 0)
+            return;
+
+        _isSharedSectionCollapsed = !_isSharedSectionCollapsed;
+        UpdateSharedListsSectionLayout();
+    }
+
+    private void UpdateSharedListsSectionLayout()
+    {
+        var isAuthenticated = ViewModel.AuthStatus == AuthSessionStatus.Authenticated;
+        var hasSharedLists = isAuthenticated && _sharedLists.Count > 0;
+
+        if (hasSharedLists != _isSharedSectionPromoted)
+        {
+            var currentParent = VisualTreeHelper.GetParent(SharedListsSection) as Panel;
+            currentParent?.Children.Remove(SharedListsSection);
+            var dividerParent = VisualTreeHelper.GetParent(SharedListsDivider) as Panel;
+            dividerParent?.Children.Remove(SharedListsDivider);
+
+            if (hasSharedLists)
+            {
+                SharedListsTopSlot.Children.Add(SharedListsSection);
+                SharedListsTopSlot.Children.Add(SharedListsDivider);
+                SharedListsTopSlot.Visibility = Visibility.Visible;
+                SharedListsBottomSlot.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                SharedListsBottomSlot.Children.Add(SharedListsDivider);
+                SharedListsBottomSlot.Children.Add(SharedListsSection);
+                SharedListsBottomSlot.Visibility = Visibility.Visible;
+                SharedListsTopSlot.Visibility = Visibility.Collapsed;
+            }
+            _isSharedSectionPromoted = hasSharedLists;
+        }
+
+        SharedSectionChevron.Visibility = hasSharedLists ? Visibility.Visible : Visibility.Collapsed;
+        SharedSectionChevron.Glyph = _isSharedSectionCollapsed ? "\uE76C" : "\uE70D";
+        SharedSectionToggleBtn.IsHitTestVisible = hasSharedLists;
+
+        if (hasSharedLists)
+        {
+            SharedSectionCountText.Text = _sharedLists.Count.ToString();
+            SharedSectionCountText.Visibility = _isSharedSectionCollapsed ? Visibility.Visible : Visibility.Collapsed;
+            SharedListsContainer.Visibility = _isSharedSectionCollapsed ? Visibility.Collapsed : Visibility.Visible;
+            SharedListsHintText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            SharedSectionCountText.Visibility = Visibility.Collapsed;
+            SharedListsContainer.Visibility = Visibility.Collapsed;
+            SharedListsHintText.Text = isAuthenticated
+                ? "暂无共享清单，点击右上角 + 新建或通过链接加入"
+                : "登录后可创建或加入共享清单";
+            SharedListsHintText.Visibility = Visibility.Visible;
+        }
     }
 
     private async Task RefreshSharedListsAsync()

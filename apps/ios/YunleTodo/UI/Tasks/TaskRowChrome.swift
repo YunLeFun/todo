@@ -251,7 +251,7 @@ struct TaskTagFilterChip: View {
 
     private var defaultBackgroundColor: Color {
         #if os(iOS)
-        Color(.secondarySystemBackground)
+        Color(.secondarySystemGroupedBackground)
         #else
         Color.secondary.opacity(0.12)
         #endif

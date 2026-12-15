@@ -401,6 +401,12 @@ struct SharedTaskDetailSheet: View {
                             isConfirmingDelete = true
                         }
                         .disabled(isSaving)
+                        .confirmationDialog("确认删除此待办？", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
+                            Button("删除待办", role: .destructive) {
+                                Task { await deleteTask() }
+                            }
+                            Button("取消", role: .cancel) {}
+                        }
                     }
                 }
             }
@@ -423,12 +429,6 @@ struct SharedTaskDetailSheet: View {
                 if !isDirty {
                     syncFromTask(updatedTask)
                 }
-            }
-            .confirmationDialog("确认删除此待办？", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
-                Button("删除待办", role: .destructive) {
-                    Task { await deleteTask() }
-                }
-                Button("取消", role: .cancel) {}
             }
             .alert("保存失败", isPresented: Binding(
                 get: { errorMessage != nil },

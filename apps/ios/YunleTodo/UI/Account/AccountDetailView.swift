@@ -211,13 +211,12 @@ struct AccountDetailView: View {
         .listSectionSpacing(.compact)
         .navigationTitle("云乐坊账号")
         .navigationBarTitleDisplayMode(.inline)
-        .confirmationDialog(
+        .alert(
             "退出当前账号？",
             isPresented: Binding(
                 get: { pendingSignOutTarget != nil },
                 set: { if !$0 { pendingSignOutTarget = nil } }
-            ),
-            titleVisibility: .visible
+            )
         ) {
             Button("退出登录", role: .destructive) {
                 let target = pendingSignOutTarget

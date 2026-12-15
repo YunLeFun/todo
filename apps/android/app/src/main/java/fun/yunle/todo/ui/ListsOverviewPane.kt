@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -227,6 +228,7 @@ internal fun ListsOverviewPane(
 
     var renamingGroup by remember { mutableStateOf<TodoListGroupRef?>(null) }
     var showReorderGroupsDialog by remember { mutableStateOf(false) }
+    var isSharedSectionCollapsed by rememberSaveable { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
@@ -435,6 +437,24 @@ internal fun ListsOverviewPane(
                     }
                 }
 
+                val hasSharedLists = authSnapshot.status == AuthStatus.AUTHENTICATED && sharedLists.isNotEmpty()
+                if (hasSharedLists) {
+                    sharedListsSection(
+                        authSnapshot = authSnapshot,
+                        sharedLists = sharedLists,
+                        isLoadingSharedLists = isLoadingSharedLists,
+                        isCollapsed = isSharedSectionCollapsed,
+                        isSidebarMode = isSidebarMode,
+                        activeFilter = activeFilter,
+                        onToggleCollapsed = { isSharedSectionCollapsed = !isSharedSectionCollapsed },
+                        onSelectFilter = onSelectFilter,
+                        onOpenSyncSheet = onOpenSyncSheet,
+                        onOpenCreateSharedList = onOpenCreateSharedList,
+                        onOpenJoinSharedList = onOpenJoinSharedList,
+                        onOpenSharedHelp = onOpenSharedHelp,
+                    )
+                }
+
                 item(key = "lists_section_header") {
                     Row(
                         modifier = Modifier
@@ -633,154 +653,21 @@ internal fun ListsOverviewPane(
                     }
                 }
 
-                item(key = "shared_lists_header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "共享项目清单",
-                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            TextButton(onClick = onOpenSharedHelp) {
-                                Text("使用说明", style = MaterialTheme.typography.labelMedium)
-                            }
-                            if (authSnapshot.status == AuthStatus.AUTHENTICATED) {
-                                Text(
-                                    text = if (isLoadingSharedLists) "同步中…" else "${sharedLists.size}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        }
-                    }
-                }
-
-                item(key = "shared_lists_card") {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(
-                            1.dp,
-                            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column {
-                            if (authSnapshot.status != AuthStatus.AUTHENTICATED) {
-                                Text(
-                                    text = "登录后可创建共享项目清单并发送邀请链接，让不会用 GitHub Issue 的伙伴也能一起协作待办。",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(14.dp),
-                                )
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    TextButton(onClick = onOpenSyncSheet) {
-                                        Text("登录以开启")
-                                    }
-                                    TextButton(onClick = onOpenSharedHelp) {
-                                        Text("查看指南")
-                                    }
-                                }
-                            } else {
-                                if (sharedLists.isEmpty()) {
-                                    Text(
-                                        text = if (isLoadingSharedLists) {
-                                            "正在加载共享清单…"
-                                        } else {
-                                            "创建清单并发链接给朋友或同事，打开即可共同记录、指派与勾选完成。"
-                                        },
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.padding(14.dp),
-                                    )
-                                } else {
-                                    sharedLists.forEachIndexed { idx, sList ->
-                                        if (idx > 0) {
-                                            HorizontalDivider(
-                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                                modifier = Modifier.padding(start = 46.dp),
-                                            )
-                                        }
-                                        val selected = isSidebarMode &&
-                                            activeFilter is TodoFilter.SharedList &&
-                                            activeFilter.listId == sList.id
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .background(
-                                                    if (selected) {
-                                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
-                                                    } else {
-                                                        Color.Transparent
-                                                    },
-                                                )
-                                                .clickable { onSelectFilter("shared:${sList.id}") }
-                                                .padding(horizontal = 14.dp, vertical = 12.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        ) {
-                                            Icon(
-                                                painter = painterResource(R.drawable.ic_cloud),
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(20.dp),
-                                            )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text(
-                                                    text = sList.title,
-                                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                )
-                                                Text(
-                                                    text = "${sList.memberCount} 人 · ${if (sList.role == SharedListRole.OWNER) "拥有者" else "协作者"}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                            if (sList.activeTaskCount > 0) {
-                                                Text(
-                                                    text = "${sList.activeTaskCount}",
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                ) {
-                                    TextButton(onClick = onOpenCreateSharedList) {
-                                        Text("新建共享清单")
-                                    }
-                                    TextButton(onClick = onOpenJoinSharedList) {
-                                        Text("通过链接加入")
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if (!hasSharedLists) {
+                    sharedListsSection(
+                        authSnapshot = authSnapshot,
+                        sharedLists = sharedLists,
+                        isLoadingSharedLists = isLoadingSharedLists,
+                        isCollapsed = isSharedSectionCollapsed,
+                        isSidebarMode = isSidebarMode,
+                        activeFilter = activeFilter,
+                        onToggleCollapsed = { isSharedSectionCollapsed = !isSharedSectionCollapsed },
+                        onSelectFilter = onSelectFilter,
+                        onOpenSyncSheet = onOpenSyncSheet,
+                        onOpenCreateSharedList = onOpenCreateSharedList,
+                        onOpenJoinSharedList = onOpenJoinSharedList,
+                        onOpenSharedHelp = onOpenSharedHelp,
+                    )
                 }
             }
         }
@@ -1020,6 +907,241 @@ private fun ReorderListGroupsDialog(
     )
 }
 
+private fun LazyListScope.sharedListsSection(
+    authSnapshot: AuthSnapshot,
+    sharedLists: List<SharedListSummary>,
+    isLoadingSharedLists: Boolean,
+    isCollapsed: Boolean,
+    isSidebarMode: Boolean,
+    activeFilter: TodoFilter,
+    onToggleCollapsed: () -> Unit,
+    onSelectFilter: (String) -> Unit,
+    onOpenSyncSheet: () -> Unit,
+    onOpenCreateSharedList: () -> Unit,
+    onOpenJoinSharedList: () -> Unit,
+    onOpenSharedHelp: () -> Unit,
+) {
+    val isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED
+    val hasSharedLists = isAuthenticated && sharedLists.isNotEmpty()
+
+    item(key = "shared_lists_header") {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = if (hasSharedLists) {
+                    Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable(onClick = onToggleCollapsed)
+                        .padding(vertical = 4.dp, horizontal = 2.dp)
+                } else {
+                    Modifier.padding(vertical = 4.dp, horizontal = 2.dp)
+                },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (hasSharedLists) {
+                    Icon(
+                        painter = painterResource(
+                            if (isCollapsed) R.drawable.ic_chevron_right else R.drawable.ic_chevron_down,
+                        ),
+                        contentDescription = if (isCollapsed) "展开共享清单" else "收起共享清单",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Text(
+                    text = "共享项目清单",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                if (isAuthenticated) {
+                    Text(
+                        text = if (isLoadingSharedLists) "同步中…" else "${sharedLists.size}",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (isAuthenticated) {
+                    IconButton(
+                        onClick = onOpenCreateSharedList,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_add),
+                            contentDescription = "新建共享清单",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onOpenJoinSharedList,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_link),
+                            contentDescription = "通过链接加入",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onOpenSharedHelp,
+                    modifier = Modifier.size(32.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_info),
+                        contentDescription = "共享使用说明",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+
+    if (hasSharedLists && isCollapsed) {
+        return
+    }
+
+    item(key = "shared_lists_card") {
+        Surface(
+            shape = RoundedCornerShape(14.dp),
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+            ),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column {
+                if (!isAuthenticated) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                        ) {
+                            Text(
+                                text = "开启共享项目清单",
+                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Text(
+                                text = "登录后可创建或通过邀请链接协作待办",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(onClick = onOpenSyncSheet) {
+                            Text("登录以开启")
+                        }
+                    }
+                } else if (sharedLists.isEmpty()) {
+                    Text(
+                        text = if (isLoadingSharedLists) {
+                            "正在加载共享清单…"
+                        } else {
+                            "暂无共享清单，创建并发链接即可一起记录与完成。"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    )
+                    if (!isLoadingSharedLists) {
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            TextButton(onClick = onOpenCreateSharedList) {
+                                Text("新建共享清单")
+                            }
+                            TextButton(onClick = onOpenJoinSharedList) {
+                                Text("通过链接加入")
+                            }
+                        }
+                    }
+                } else {
+                    sharedLists.forEachIndexed { idx, sList ->
+                        if (idx > 0) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.padding(start = 46.dp),
+                            )
+                        }
+                        val selected = isSidebarMode &&
+                            activeFilter is TodoFilter.SharedList &&
+                            activeFilter.listId == sList.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    if (selected) {
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.1f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                )
+                                .clickable { onSelectFilter("shared:${sList.id}") }
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_cloud),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = sList.title,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    text = "${sList.memberCount} 人 · ${if (sList.role == SharedListRole.OWNER) "拥有者" else "协作者"}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (sList.activeTaskCount > 0) {
+                                Text(
+                                    text = "${sList.activeTaskCount}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun OverviewTopHeader(
     authSnapshot: AuthSnapshot,
@@ -1237,22 +1359,11 @@ private fun InboxOverviewCard(
                 )
             }
 
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                if (item.count > 0) {
-                    Text(
-                        text = "${item.count}",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Icon(
-                    painter = painterResource(R.drawable.ic_chevron_right),
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.size(16.dp),
+            if (item.count > 0) {
+                Text(
+                    text = "${item.count}",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
         }

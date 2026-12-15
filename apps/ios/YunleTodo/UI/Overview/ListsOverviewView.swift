@@ -50,6 +50,9 @@ struct ListsOverviewView: View {
     @FocusState private var isNewListTitleFocused: Bool
     @FocusState private var isNewGroupNameFocused: Bool
 
+    @AppStorage("yunle.todo.ios.sharedSectionCollapsed")
+    private var isSharedSectionCollapsed: Bool = false
+
     @State private var searchCelebrationTriggers: [String: Int] = [:]
 
     var body: some View {
@@ -98,11 +101,20 @@ struct ListsOverviewView: View {
                 .listStyle(.insetGrouped)
             }
         }
-        .listSectionSpacing(.compact)
+        .listSectionSpacing(14)
+        .contentMargins(.top, 6, for: .scrollContent)
         .scrollDismissesKeyboard(.interactively)
-        .searchable(text: $searchText, prompt: "搜索待办、备注、标签或子步骤")
+        .overviewTopScrollEdgeEffect(enabled: !isSidebarMode)
+        .searchable(
+            text: $searchText,
+            placement: isSidebarMode ? .automatic : .navigationBarDrawer(displayMode: .always),
+            prompt: "搜索待办、备注、标签或子步骤"
+        )
         .navigationTitle("云待办")
+        .toolbarTitleDisplayMode(isSidebarMode ? .automatic : .inlineLarge)
         .toolbar {
+            accountToolbarItem
+
             ToolbarItemGroup(placement: .bottomBar) {
                 Button {
                     onOpenQuickAdd()
@@ -289,13 +301,12 @@ struct ListsOverviewView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
-        .confirmationDialog(
+        .alert(
             "删除清单「\(deletingList?.value.title ?? "")」？",
             isPresented: Binding(
                 get: { deletingList != nil },
                 set: { if !$0 { deletingList = nil } }
-            ),
-            titleVisibility: .visible
+            )
         ) {
             Button("删除清单（待办移至收集箱）", role: .destructive) {
                 if let list = deletingList {
@@ -389,256 +400,568 @@ struct ListsOverviewView: View {
                 }
             }
         } else {
-            Section {
-                accountSummaryRow
-            }
+            let hasSharedLists = authSnapshot.status == .authenticated && !sharedStore.lists.isEmpty
 
-            Section("智能视图") {
-                smartViewRow(
-                    filter: .today,
-                    title: "我的一天",
-                    systemImage: "sun.max.fill",
-                    tint: TodoColors.accent,
-                    count: activeTasks.filter { $0.value.isTodayOrMyDay(today: today) }.count
-                )
-                smartViewRow(
-                    filter: .important,
-                    title: "重要",
-                    systemImage: "star.fill",
-                    tint: TodoColors.importantAmber,
-                    count: activeTasks.filter(\.value.isImportant).count
-                )
-                smartViewRow(
-                    filter: .planned,
-                    title: "已计划",
-                    systemImage: "calendar",
-                    tint: TodoColors.plannedPurple,
-                    count: activeTasks.filter { $0.value.dueDateKey != nil }.count
-                )
-                smartViewRow(
-                    filter: .inbox,
-                    title: "收集箱",
-                    systemImage: "tray.fill",
-                    tint: TodoColors.inboxTeal,
-                    count: activeTasks.filter { $0.value.listId == nil }.count
-                )
-                smartViewRow(
-                    filter: .all,
-                    title: "全部",
-                    systemImage: "checklist",
-                    tint: TodoColors.todayGreen,
-                    count: activeTasks.count
-                )
-            }
-
-            ForEach(Array(groupBuckets.enumerated()), id: \.element.group.id) { index, bucket in
-                let collapsed = bucket.isCollapsed
-                let openCount = collapsed ? bucket.openTaskCount(activeTasks: activeTasks) : 0
+            if authSnapshot.status == .reauthRequired {
                 Section {
-                    if !collapsed {
-                        ForEach(bucket.lists) { list in
-                            customListRow(list, activeTasks: activeTasks)
-                        }
-                    }
-                } header: {
-                    HStack {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.18)) {
-                                onToggleGroupCollapsed(bucket.group.id)
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                                    .rotationEffect(.degrees(collapsed ? 0 : 90))
-                                Image(systemName: "folder")
-                                Text(bucket.group.name)
-                                if collapsed && openCount > 0 {
-                                    Text("\(openCount)")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.tertiary)
-                                }
-                            }
-                            .foregroundStyle(.secondary)
-                            .frame(minHeight: 28)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        Spacer()
-
-                        Menu {
-                            if index > 0 {
-                                Button("上移分组", systemImage: "arrow.up") {
-                                    onMoveGroup(bucket.group.id, -1)
-                                }
-                            }
-                            if index < groupBuckets.count - 1 {
-                                Button("下移分组", systemImage: "arrow.down") {
-                                    onMoveGroup(bucket.group.id, 1)
-                                }
-                            }
-                            if groupBuckets.count > 1 {
-                                Button("调整分组顺序…", systemImage: "arrow.up.arrow.down") {
-                                    reorderDraftGroups = groupBuckets.map(\.group)
-                                    isReorderingGroups = true
-                                }
-                            }
-                            if groupBuckets.count > 1 {
-                                Divider()
-                            }
-                            Button("重命名分组", systemImage: "pencil") {
-                                renamingGroup = bucket.group
-                                renameGroupText = bucket.group.name
-                            }
-                            Button("解散分组", systemImage: "folder.badge.minus", role: .destructive) {
-                                onUngroup(bucket.group.id)
-                            }
-                        } label: {
-                            Image(systemName: "ellipsis.circle")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(minWidth: 32, minHeight: 32)
-                                .contentShape(Rectangle())
-                        }
-                    }
-                    .textCase(nil)
-                    .draggable("group:\(bucket.group.id)")
-                    .dropDestination(for: String.self) { items, _ in
-                        handleOverviewDrop(items: items, ontoGroup: bucket, allBuckets: groupBuckets)
-                    }
+                    reauthBannerRow
                 }
             }
 
-            if snapshot.lists.isEmpty {
-                Section("清单") {
-                    Button {
-                        newListTitle = ""
-                        newListGroupId = nil
-                        isCreatingList = true
-                    } label: {
-                        Label("新建第一个清单", systemImage: "plus.circle")
-                    }
+            if isSidebarMode {
+                Section("智能视图") {
+                    smartViewRow(
+                        filter: .today,
+                        title: "我的一天",
+                        systemImage: "sun.max.fill",
+                        tint: TodoColors.accent,
+                        count: activeTasks.filter { $0.value.isTodayOrMyDay(today: today) }.count
+                    )
+                    smartViewRow(
+                        filter: .important,
+                        title: "重要",
+                        systemImage: "star.fill",
+                        tint: TodoColors.importantAmber,
+                        count: activeTasks.filter(\.value.isImportant).count
+                    )
+                    smartViewRow(
+                        filter: .planned,
+                        title: "已计划",
+                        systemImage: "calendar",
+                        tint: TodoColors.plannedPurple,
+                        count: activeTasks.filter { $0.value.dueDateKey != nil }.count
+                    )
+                    smartViewRow(
+                        filter: .inbox,
+                        title: "收集箱",
+                        systemImage: "tray.fill",
+                        tint: TodoColors.inboxTeal,
+                        count: activeTasks.filter { $0.value.listId == nil }.count
+                    )
+                    smartViewRow(
+                        filter: .all,
+                        title: "全部",
+                        systemImage: "checklist",
+                        tint: TodoColors.todayGreen,
+                        count: activeTasks.count
+                    )
                 }
-            } else if !ungroupedLists.isEmpty {
-                Section("清单") {
-                    ForEach(ungroupedLists) { list in
-                        customListRow(list, activeTasks: activeTasks)
-                    }
+            } else {
+                Section {
+                    smartViewsGridSection(today: today, activeTasks: activeTasks)
+                        .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0))
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
                 }
             }
 
-            Section {
-                if authSnapshot.status != .authenticated {
-                    Text("登录后可创建共享项目清单并发送邀请链接，让不会用 GitHub Issue 的伙伴也能一起协作待办。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+            if hasSharedLists {
+                sharedListsSection(hasSharedLists: true)
+            }
 
-                    Button {
-                        onOpenAccountSheet()
-                    } label: {
-                        Label("登录账号以开启", systemImage: "person.crop.circle")
-                    }
+            personalListsSection(
+                activeTasks: activeTasks,
+                groupBuckets: groupBuckets,
+                ungroupedLists: ungroupedLists
+            )
 
-                    Button {
-                        onOpenSharedHelp()
-                    } label: {
-                        Label("查看共享使用指南", systemImage: "questionmark.circle")
-                    }
-                } else {
-                    if sharedStore.lists.isEmpty {
-                        if sharedStore.isLoadingInventory {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                Text("正在加载共享清单…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                            }
-                        } else {
-                            Text("创建后可在右上角生成邀请链接，朋友或客户打开即可共同记录与完成。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } else {
-                        ForEach(sharedStore.lists) { sharedList in
-                            sharedListRow(sharedList)
-                        }
-                    }
-
-                    Button {
-                        onOpenCreateSharedList()
-                    } label: {
-                        Label("新建共享清单", systemImage: "person.2.badge.plus")
-                    }
-
-                    Button {
-                        onOpenJoinSharedList()
-                    } label: {
-                        Label("通过链接加入", systemImage: "link.badge.plus")
-                    }
-
-                    Button {
-                        onOpenSharedHelp()
-                    } label: {
-                        Label("如何共享与权限说明", systemImage: "questionmark.circle")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            } header: {
-                HStack {
-                    Text("共享项目清单")
-                    Spacer()
-                    if sharedStore.isLoadingInventory {
-                        ProgressView().controlSize(.small)
-                    } else {
-                        Button {
-                            onOpenSharedHelp()
-                        } label: {
-                            Image(systemName: "questionmark.circle")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("共享清单使用说明")
-                    }
-                }
+            if !hasSharedLists {
+                sharedListsSection(hasSharedLists: false)
             }
         }
     }
 
-    private var accountSummaryRow: some View {
-        Button(action: onOpenAccountSheet) {
-            HStack(spacing: 12) {
-                AccountAvatarView(
-                    authSnapshot: authSnapshot,
-                    tint: accountIconColor,
-                    fallbackIcon: accountIconName,
-                    size: 38
-                )
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(accountTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                    Text(accountSubtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer()
-                if syncState.isSyncing {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "chevron.right")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.tertiary)
-                }
+    @ToolbarContentBuilder
+    private var accountToolbarItem: some ToolbarContent {
+        if #available(iOS 26.0, *) {
+            ToolbarItem(placement: .topBarTrailing) {
+                accountToolbarButton
             }
-            .padding(.vertical, 2)
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .topBarTrailing) {
+                accountToolbarButton
+            }
+        }
+    }
+
+    private var accountToolbarButton: some View {
+        Button(action: onOpenAccountSheet) {
+            accountToolbarAvatar
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(accountTitle)，\(accountSubtitle)")
+        .accessibilityHint("打开账号与同步设置")
+    }
+
+    private var accountToolbarAvatar: some View {
+        ZStack(alignment: .bottomTrailing) {
+            AccountAvatarView(
+                authSnapshot: authSnapshot,
+                tint: accountIconColor,
+                fallbackIcon: accountIconName,
+                size: 32
+            )
+            if let badgeColor = toolbarAccountStatusBadgeColor {
+                Circle()
+                    .fill(badgeColor)
+                    .frame(width: 9, height: 9)
+                    .overlay(
+                        Circle()
+                            .stroke(Color(uiColor: .systemGroupedBackground), lineWidth: 1.5)
+                    )
+                    .offset(x: 1, y: 1)
+            }
+        }
+        .frame(width: 34, height: 34)
+        .contentShape(Circle())
+    }
+
+    private var toolbarAccountStatusBadgeColor: Color? {
+        if authSnapshot.status == .reauthRequired {
+            return TodoColors.overdueRed
+        }
+        if syncState.isSyncing {
+            return TodoColors.accent
+        }
+        if snapshot.pendingMutationCount > 0 || authSnapshot.needsProfileScopeUpgrade {
+            return TodoColors.importantAmber
+        }
+        return nil
+    }
+
+    private var reauthBannerRow: some View {
+        Button(action: onOpenAccountSheet) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.icloud.fill")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(TodoColors.overdueRed)
+                Text("登录已过期，点击重新授权恢复同步")
+                    .font(.subheadline)
+                    .foregroundStyle(TodoColors.overdueRed)
+                    .lineLimit(1)
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
             .contentShape(Rectangle())
         }
-        .foregroundStyle(.primary)
+        .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+    }
+
+    private func smartViewsGridSection(today: Date, activeTasks: [TodoTaskItem]) -> some View {
+        let todayCount = activeTasks.filter { $0.value.isTodayOrMyDay(today: today) }.count
+        let importantCount = activeTasks.filter(\.value.isImportant).count
+        let plannedCount = activeTasks.filter { $0.value.dueDateKey != nil }.count
+        let allCount = activeTasks.count
+        let inboxCount = activeTasks.filter { $0.value.listId == nil }.count
+
+        return VStack(spacing: 10) {
+            LazyVGrid(
+                columns: [
+                    GridItem(.flexible(), spacing: 10),
+                    GridItem(.flexible(), spacing: 10),
+                ],
+                spacing: 10
+            ) {
+                smartGridTile(
+                    filter: .today,
+                    title: "我的一天",
+                    systemImage: "sun.max.fill",
+                    tint: TodoColors.accent,
+                    count: todayCount
+                )
+                smartGridTile(
+                    filter: .important,
+                    title: "重要",
+                    systemImage: "star.fill",
+                    tint: TodoColors.importantAmber,
+                    count: importantCount
+                )
+                smartGridTile(
+                    filter: .planned,
+                    title: "已计划",
+                    systemImage: "calendar",
+                    tint: TodoColors.plannedPurple,
+                    count: plannedCount
+                )
+                smartGridTile(
+                    filter: .all,
+                    title: "全部",
+                    systemImage: "checklist",
+                    tint: TodoColors.todayGreen,
+                    count: allCount
+                )
+            }
+
+            inboxOverviewCard(count: inboxCount)
+        }
+    }
+
+    private func smartGridTile(
+        filter: TodoFilter,
+        title: String,
+        systemImage: String,
+        tint: Color,
+        count: Int
+    ) -> some View {
+        Button {
+            onSelectRoute(.personal(filter))
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center) {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 28, height: 28)
+                        .background(tint, in: Circle())
+
+                    Spacer()
+
+                    Text("\(count)")
+                        .font(.title3.weight(.bold).monospacedDigit())
+                        .foregroundStyle(count > 0 ? Color.primary : Color.secondary.opacity(0.6))
+                }
+
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(SmartTileButtonStyle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(count > 0 ? "\(title)，\(count) 项待办" : title)
+    }
+
+    private func inboxOverviewCard(count: Int) -> some View {
+        Button {
+            onSelectRoute(.personal(.inbox))
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "tray.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 28, height: 28)
+                    .background(TodoColors.inboxTeal, in: Circle())
+
+                Text("收集箱")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+
+                Spacer()
+
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .frame(maxWidth: .infinity)
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(SmartTileButtonStyle())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(count > 0 ? "收集箱，\(count) 项待办" : "收集箱")
+    }
+
+    @ViewBuilder
+    private func personalListsSection(
+        activeTasks: [TodoTaskItem],
+        groupBuckets: [TodoListGroupBucket],
+        ungroupedLists: [TodoListItem]
+    ) -> some View {
+        Section {
+            if snapshot.lists.isEmpty {
+                Button {
+                    newListTitle = ""
+                    newListGroupId = nil
+                    isCreatingList = true
+                } label: {
+                    Label("新建第一个清单", systemImage: "plus.circle")
+                        .font(.body)
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            } else {
+                ForEach(Array(groupBuckets.enumerated()), id: \.element.group.id) { index, bucket in
+                    groupHeaderRow(
+                        bucket: bucket,
+                        index: index,
+                        allBuckets: groupBuckets,
+                        activeTasks: activeTasks
+                    )
+                    if !bucket.isCollapsed {
+                        ForEach(bucket.lists) { list in
+                            customListRow(list, activeTasks: activeTasks, indented: true)
+                        }
+                    }
+                }
+
+                ForEach(ungroupedLists) { list in
+                    customListRow(list, activeTasks: activeTasks, indented: false)
+                }
+            }
+        } header: {
+            HStack(spacing: 6) {
+                Text("我的清单")
+                if !snapshot.lists.isEmpty {
+                    Text("\(snapshot.lists.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.tertiary)
+                }
+                Spacer()
+            }
+            .textCase(nil)
+        }
+    }
+
+    @ViewBuilder
+    private func groupHeaderRow(
+        bucket: TodoListGroupBucket,
+        index: Int,
+        allBuckets: [TodoListGroupBucket],
+        activeTasks: [TodoTaskItem]
+    ) -> some View {
+        let collapsed = bucket.isCollapsed
+        let openCount = collapsed ? bucket.openTaskCount(activeTasks: activeTasks) : 0
+
+        HStack(spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    onToggleGroupCollapsed(bucket.group.id)
+                }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(collapsed ? 0 : 90))
+                        .frame(width: 12)
+                    Image(systemName: "folder")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    Text(bucket.group.name)
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    Spacer()
+                    if collapsed && openCount > 0 {
+                        Text("\(openCount)")
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            Menu {
+                Button("在此分组新建清单", systemImage: "plus") {
+                    newListTitle = ""
+                    newListGroupId = bucket.group.id
+                    isCreatingList = true
+                }
+                Divider()
+                if index > 0 {
+                    Button("上移分组", systemImage: "arrow.up") {
+                        onMoveGroup(bucket.group.id, -1)
+                    }
+                }
+                if index < allBuckets.count - 1 {
+                    Button("下移分组", systemImage: "arrow.down") {
+                        onMoveGroup(bucket.group.id, 1)
+                    }
+                }
+                if allBuckets.count > 1 {
+                    Button("调整分组顺序…", systemImage: "arrow.up.arrow.down") {
+                        reorderDraftGroups = allBuckets.map(\.group)
+                        isReorderingGroups = true
+                    }
+                }
+                if allBuckets.count > 1 {
+                    Divider()
+                }
+                Button("重命名分组", systemImage: "pencil") {
+                    renamingGroup = bucket.group
+                    renameGroupText = bucket.group.name
+                }
+                Button("解散分组", systemImage: "folder.badge.minus", role: .destructive) {
+                    onUngroup(bucket.group.id)
+                }
+            } label: {
+                Image(systemName: "ellipsis")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .tint(.secondary)
+            .accessibilityLabel("\(bucket.group.name) 分组操作")
+        }
+        .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 12))
+        .draggable("group:\(bucket.group.id)")
+        .dropDestination(for: String.self) { items, _ in
+            handleOverviewDrop(items: items, ontoGroup: bucket, allBuckets: allBuckets)
+        }
+    }
+
+    @ViewBuilder
+    private func sharedListsSection(hasSharedLists: Bool) -> some View {
+        Section {
+            if hasSharedLists {
+                if !isSharedSectionCollapsed {
+                    ForEach(sharedStore.lists) { sharedList in
+                        sharedListRow(sharedList)
+                    }
+                }
+            } else if authSnapshot.status != .authenticated {
+                Button(action: onOpenAccountSheet) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "person.2")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(TodoColors.inboxTeal)
+                            .frame(width: 28, height: 28)
+                            .background(TodoColors.inboxTeal.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("开启共享项目清单")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(.primary)
+                            Text("登录后可创建或通过链接加入协作")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        Text("登录")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(TodoColors.accent)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            } else if sharedStore.isLoadingInventory {
+                HStack(spacing: 10) {
+                    ProgressView().controlSize(.small)
+                    Text("正在加载共享清单…")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            } else {
+                HStack(spacing: 12) {
+                    Button {
+                        onOpenCreateSharedList()
+                    } label: {
+                        Label("新建共享清单", systemImage: "person.2.badge.plus")
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+
+                    Divider()
+                        .frame(height: 18)
+
+                    Button {
+                        onOpenJoinSharedList()
+                    } label: {
+                        Label("链接加入", systemImage: "link.badge.plus")
+                            .font(.subheadline)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                }
+                .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
+            }
+        } header: {
+            HStack(spacing: 8) {
+                if hasSharedLists {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isSharedSectionCollapsed.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .rotationEffect(.degrees(isSharedSectionCollapsed ? 0 : 90))
+                            Text("共享项目清单")
+                            if isSharedSectionCollapsed {
+                                Text("\(sharedStore.lists.count)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("共享项目清单")
+                }
+
+                Spacer()
+
+                if sharedStore.isLoadingInventory {
+                    ProgressView().controlSize(.small)
+                }
+
+                if hasSharedLists {
+                    Menu {
+                        Button("新建共享清单", systemImage: "person.2.badge.plus") {
+                            onOpenCreateSharedList()
+                        }
+                        Button("通过链接加入", systemImage: "link.badge.plus") {
+                            onOpenJoinSharedList()
+                        }
+                        Divider()
+                        Button("如何共享与权限说明", systemImage: "questionmark.circle") {
+                            onOpenSharedHelp()
+                        }
+                    } label: {
+                        Image(systemName: "plus.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .tint(.secondary)
+                    .accessibilityLabel("共享清单操作")
+                } else {
+                    Button {
+                        onOpenSharedHelp()
+                    } label: {
+                        Image(systemName: "questionmark.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("共享清单使用说明")
+                }
+            }
+            .textCase(nil)
+        }
     }
 
     private var accountIconName: String {
@@ -704,12 +1027,13 @@ struct ListsOverviewView: View {
     ) -> some View {
         let content = HStack(spacing: 12) {
             Image(systemName: systemImage)
-                .font(.system(size: 16, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.white)
-                .frame(width: 28, height: 28)
+                .frame(width: 26, height: 26)
                 .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             Text(title)
+                .font(.body)
                 .foregroundStyle(.primary)
 
             Spacer()
@@ -720,35 +1044,42 @@ struct ListsOverviewView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(count > 0 ? "\(title)，\(count) 项待办" : title)
 
         let route = WorkspaceRoute.personal(filter)
-        if isSidebarMode {
-            content
-                .tag(route)
-        } else {
-            NavigationLink(value: route) {
+        Group {
+            if isSidebarMode {
                 content
+                    .tag(route)
+            } else {
+                Button {
+                    onSelectRoute(route)
+                } label: {
+                    content
+                }
             }
         }
+        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
     }
 
     private func sharedListRow(_ list: SharedListSummary) -> some View {
         let route = WorkspaceRoute.shared(list.id)
         let content = HStack(spacing: 12) {
             Image(systemName: "person.2.fill")
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(TodoColors.inboxTeal)
                 .frame(width: 28, height: 28)
                 .background(TodoColors.inboxTeal.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(list.title)
+                    .font(.body)
                     .foregroundStyle(.primary)
                     .lineLimit(1)
                 Text("\(list.memberCount) 人 · \(list.role == .owner ? "拥有者" : "协作者")")
-                    .font(.caption2)
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
@@ -777,6 +1108,7 @@ struct ListsOverviewView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel("\(list.title)，\(list.memberCount) 人协作，\(list.activeTaskCount) 项待办")
 
@@ -785,11 +1117,14 @@ struct ListsOverviewView: View {
                 content
                     .tag(route)
             } else {
-                NavigationLink(value: route) {
+                Button {
+                    onSelectRoute(route)
+                } label: {
                     content
                 }
             }
         }
+        .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
         .draggable("list:\(list.id)")
     }
 
@@ -801,18 +1136,19 @@ struct ListsOverviewView: View {
         }
     }
 
-    private func customListRow(_ list: TodoListItem, activeTasks: [TodoTaskItem]) -> some View {
+    private func customListRow(_ list: TodoListItem, activeTasks: [TodoTaskItem], indented: Bool) -> some View {
         let filter = TodoFilter.customList(list.id)
         let count = activeTasks.filter { $0.value.listId == list.id }.count
 
         let content = HStack(spacing: 12) {
             Image(systemName: "list.bullet")
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(TodoColors.accent)
                 .frame(width: 28, height: 28)
                 .background(TodoColors.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
 
             Text(list.value.title)
+                .font(.body)
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
@@ -824,6 +1160,8 @@ struct ListsOverviewView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .padding(.leading, indented ? 18 : 0)
+        .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
         .accessibilityLabel(count > 0 ? "\(list.value.title)，\(count) 项待办" : list.value.title)
 
@@ -833,11 +1171,14 @@ struct ListsOverviewView: View {
                 content
                     .tag(route)
             } else {
-                NavigationLink(value: route) {
+                Button {
+                    onSelectRoute(route)
+                } label: {
                     content
                 }
             }
         }
+        .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
         .draggable("list:\(list.id)")
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button {
@@ -900,5 +1241,29 @@ struct ListsOverviewView: View {
             return true
         }
         return false
+    }
+}
+
+private struct SmartTileButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+            .opacity(configuration.isPressed ? 0.88 : 1.0)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+private extension View {
+    @ViewBuilder
+    func overviewTopScrollEdgeEffect(enabled: Bool) -> some View {
+        if enabled {
+            if #available(iOS 26.0, *) {
+                self.scrollEdgeEffectStyle(.soft, for: .top)
+            } else {
+                self
+            }
+        } else {
+            self
+        }
     }
 }

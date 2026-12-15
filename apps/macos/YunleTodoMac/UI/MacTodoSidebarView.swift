@@ -16,6 +16,8 @@ struct MacTodoSidebarView: View {
     let onJoinSharedList: () -> Void
 
     @Environment(\.openSettings) private var openSettings
+    @AppStorage("yunle.todo.macos.sharedSectionCollapsed")
+    private var isSharedSectionCollapsed: Bool = false
 
     var body: some View {
         let snapshot = container.repository.snapshot
@@ -39,6 +41,8 @@ struct MacTodoSidebarView: View {
         let guestPendingCount = authSnapshot.status == .authenticated
             ? container.repository.localGuestMigratableCount()
             : 0
+
+        let hasSharedLists = authSnapshot.status == .authenticated && !container.sharedListsStore.lists.isEmpty
 
         List(selection: Binding<WorkspaceRoute?>(
             get: { activeRoute },
@@ -80,6 +84,10 @@ struct MacTodoSidebarView: View {
                     count: inboxCount,
                     badgeTone: .secondary
                 )
+            }
+
+            if hasSharedLists {
+                sharedListsSection(authSnapshot: authSnapshot, hasSharedLists: true)
             }
 
             Section {
@@ -128,69 +136,104 @@ struct MacTodoSidebarView: View {
                 }
             }
 
-            Section {
-                if authSnapshot.status == .authenticated {
-                    ForEach(container.sharedListsStore.lists) { shared in
-                        Label {
-                            HStack {
-                                Text(shared.title)
-                                    .lineLimit(1)
-                                Spacer()
-                                if shared.activeTaskCount > 0 {
-                                    Text("\(shared.activeTaskCount)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        } icon: {
-                            Image(systemName: "person.2.fill")
-                                .foregroundStyle(TodoColors.inboxTeal)
-                        }
-                        .tag(WorkspaceRoute.shared(shared.id))
-                    }
-
-                    if container.sharedListsStore.lists.isEmpty {
-                        Text("暂无共享项目清单")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                } else {
-                    Button {
-                        Task { await container.startLogin(switchAccount: false) }
-                    } label: {
-                        Label("登录后开启共享清单", systemImage: "person.2")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            } header: {
-                HStack {
-                    Text("共享项目清单")
-                    Spacer()
-                    if authSnapshot.status == .authenticated {
-                        Button {
-                            onJoinSharedList()
-                        } label: {
-                            Image(systemName: "link.badge.plus")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("通过邀请链接加入 (⇧⌘J)")
-
-                        Button {
-                            onCreateSharedList()
-                        } label: {
-                            Image(systemName: "plus")
-                                .font(.caption.weight(.semibold))
-                        }
-                        .buttonStyle(.borderless)
-                        .help("新建共享清单")
-                    }
-                }
+            if !hasSharedLists {
+                sharedListsSection(authSnapshot: authSnapshot, hasSharedLists: false)
             }
         }
         .listStyle(.sidebar)
+    }
+
+    @ViewBuilder
+    private func sharedListsSection(authSnapshot: AuthSnapshot, hasSharedLists: Bool) -> some View {
+        Section {
+            if authSnapshot.status == .authenticated {
+                if hasSharedLists {
+                    if !isSharedSectionCollapsed {
+                        ForEach(container.sharedListsStore.lists) { shared in
+                            Label {
+                                HStack {
+                                    Text(shared.title)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    if shared.activeTaskCount > 0 {
+                                        Text("\(shared.activeTaskCount)")
+                                            .font(.caption.monospacedDigit())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            } icon: {
+                                Image(systemName: "person.2.fill")
+                                    .foregroundStyle(TodoColors.inboxTeal)
+                            }
+                            .tag(WorkspaceRoute.shared(shared.id))
+                        }
+                    }
+                } else {
+                    Text("暂无共享项目清单")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            } else {
+                Button {
+                    Task { await container.startLogin(switchAccount: false) }
+                } label: {
+                    Label("登录后开启共享清单", systemImage: "person.2")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        } header: {
+            HStack {
+                if hasSharedLists {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            isSharedSectionCollapsed.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .rotationEffect(.degrees(isSharedSectionCollapsed ? 0 : 90))
+                                .frame(width: 10)
+                            Text("共享项目清单")
+                            if isSharedSectionCollapsed {
+                                Text("\(container.sharedListsStore.lists.count)")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("共享项目清单")
+                }
+
+                Spacer()
+
+                if authSnapshot.status == .authenticated {
+                    Button {
+                        onJoinSharedList()
+                    } label: {
+                        Image(systemName: "link.badge.plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("通过邀请链接加入 (⇧⌘J)")
+
+                    Button {
+                        onCreateSharedList()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .buttonStyle(.borderless)
+                    .help("新建共享清单")
+                }
+            }
+        }
     }
 
     @ViewBuilder
