@@ -2782,7 +2782,7 @@ private fun SyncInfoSheet(
     var pendingExportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var pendingImportTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var widgetPinFeedback by remember { mutableStateOf<String?>(null) }
-    var showAbout by rememberSaveable { mutableStateOf(false) }
+    var sheetPage by rememberSaveable { mutableStateOf("main") }
     var hasNotificationPermission by remember {
         mutableStateOf(checkNotificationPermission(context))
     }
@@ -2871,12 +2871,44 @@ private fun SyncInfoSheet(
         onDismissRequest = onDismiss,
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
-        if (showAbout) {
-            AboutSheetContent(
-                onBack = { showAbout = false },
-                onDismiss = onDismiss,
-            )
-            return@ModalBottomSheet
+        when (sheetPage) {
+            "about" -> {
+                AboutSheetContent(
+                    onBack = { sheetPage = "main" },
+                    onDismiss = onDismiss,
+                )
+                return@ModalBottomSheet
+            }
+
+            "data_integrations" -> {
+                DataAndIntegrationsSheetContent(
+                    partitionLabel = if (authSnapshot.status == AuthStatus.GUEST) "本地离线" else "当前云端账号",
+                    backupFeedback = backupFeedback,
+                    showLegacyMicrosoftDisconnect = authSnapshot.status == AuthStatus.AUTHENTICATED && legacyMsConnected,
+                    isDisconnectingLegacyMs = isDisconnectingLegacyMs,
+                    legacyMsFeedback = legacyMsFeedback,
+                    onExportBackup = {
+                        pendingExportTarget = activeUid to authSnapshot.sessionId
+                        val fileName = "yunle-todo-backup-${LocalDate.now()}.json"
+                        exportLauncher.launch(fileName)
+                    },
+                    onImportBackup = {
+                        pendingImportTarget = activeUid to authSnapshot.sessionId
+                        importLauncher.launch(arrayOf("application/json", "text/plain"))
+                    },
+                    onOpenWebUrl = { url ->
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                        }
+                    },
+                    onRequestDisconnectLegacyMs = {
+                        pendingDisconnectLegacyMsTarget = activeUid to authSnapshot.sessionId
+                    },
+                    onBack = { sheetPage = "main" },
+                    onDismiss = onDismiss,
+                )
+                return@ModalBottomSheet
+            }
         }
 
         Column(
@@ -3264,35 +3296,47 @@ private fun SyncInfoSheet(
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-            OutlinedButton(
-                onClick = {
-                    pendingExportTarget = activeUid to authSnapshot.sessionId
-                    val fileName = "yunle-todo-backup-${LocalDate.now()}.json"
-                    exportLauncher.launch(fileName)
-                },
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
+                onClick = { sheetPage = "data_integrations" },
             ) {
-                Text("导出当前分区 JSON 备份")
-            }
-            OutlinedButton(
-                onClick = {
-                    pendingImportTarget = activeUid to authSnapshot.sessionId
-                    importLauncher.launch(arrayOf("application/json", "text/plain"))
-                },
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text("导入 JSON 备份恢复")
-            }
-            if (!backupFeedback.isNullOrBlank()) {
-                Text(
-                    text = backupFeedback!!,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (backupFeedback!!.startsWith("导出备份失败") || backupFeedback!!.startsWith("导入备份失败")) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_tune),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            text = "数据与集成",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                        )
+                        Text(
+                            text = "JSON 备份、微软搬家与 Dot. 墨水屏",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Icon(
+                        painter = painterResource(R.drawable.ic_chevron_right),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -3377,120 +3421,19 @@ private fun SyncInfoSheet(
                 }
             }
 
-            val hasQuickLinks = TodoConfig.WEB_ORIGIN.isNotEmpty() ||
-                (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty())
-            if (hasQuickLinks) {
+            if (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty()) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                OutlinedButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.ACCOUNT_MANAGEMENT_URL)))
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
-                    if (TodoConfig.WEB_ORIGIN.isNotEmpty()) {
-                        TextButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(
-                                            Intent.ACTION_VIEW,
-                                            Uri.parse("${TodoConfig.WEB_ORIGIN}/?action=microsoft-import"),
-                                        ),
-                                    )
-                                }
-                            },
-                        ) {
-                            Text("从微软 To Do 搬家（网页版）")
-                        }
-                        if (authSnapshot.status == AuthStatus.AUTHENTICATED && legacyMsConnected) {
-                            TextButton(
-                                enabled = !isDisconnectingLegacyMs,
-                                onClick = {
-                                    pendingDisconnectLegacyMsTarget = activeUid to authSnapshot.sessionId
-                                },
-                            ) {
-                                Text(
-                                    text = if (isDisconnectingLegacyMs) "断开中…" else "断开旧版微软 To Do 授权",
-                                    color = MaterialTheme.colorScheme.error,
-                                )
-                            }
-                        }
-                        TextButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.WEB_ORIGIN)))
-                                }
-                            },
-                        ) {
-                            Text("Dot. 墨水屏集成（网页版）")
-                        }
-                    }
-                    if (authSnapshot.status == AuthStatus.AUTHENTICATED && TodoConfig.ACCOUNT_MANAGEMENT_URL.isNotEmpty()) {
-                        TextButton(
-                            onClick = {
-                                runCatching {
-                                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(TodoConfig.ACCOUNT_MANAGEMENT_URL)))
-                                }
-                            },
-                        ) {
-                            Text("账号管理与注销")
-                        }
-                    }
+                    Text("账号管理与注销")
                 }
-                legacyMsFeedback?.let { msg ->
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-
-            pendingDisconnectLegacyMsTarget?.let { disconnectTarget ->
-                AlertDialog(
-                    onDismissRequest = { if (!isDisconnectingLegacyMs) pendingDisconnectLegacyMsTarget = null },
-                    title = { Text("断开旧版微软 To Do 授权？") },
-                    text = { Text("将清理云端保存的历史微软刷新凭证（已导入的待办不受影响）。后续可通过网页版发起单向搬家。") },
-                    confirmButton = {
-                        TextButton(
-                            enabled = !isDisconnectingLegacyMs,
-                            onClick = {
-                                isDisconnectingLegacyMs = true
-                                legacyMsFeedback = null
-                                scope.launch {
-                                    val res = onDisconnectLegacyMicrosoft(disconnectTarget.first, disconnectTarget.second)
-                                    isDisconnectingLegacyMs = false
-                                    pendingDisconnectLegacyMsTarget = null
-                                    res.fold(
-                                        onSuccess = {
-                                            if (activeUid == disconnectTarget.first && authSnapshot.sessionId == disconnectTarget.second) {
-                                                legacyMsConnected = false
-                                                legacyMsFeedback = "已断开旧版微软 To Do 云端授权"
-                                            }
-                                        },
-                                        onFailure = { err ->
-                                            if (activeUid == disconnectTarget.first && authSnapshot.sessionId == disconnectTarget.second) {
-                                                legacyMsFeedback = "断开失败：${err.message ?: "请稍后重试"}"
-                                            }
-                                        },
-                                    )
-                                }
-                            },
-                        ) {
-                            Text("确认断开", color = MaterialTheme.colorScheme.error)
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(
-                            enabled = !isDisconnectingLegacyMs,
-                            onClick = { pendingDisconnectLegacyMsTarget = null },
-                        ) {
-                            Text("取消")
-                        }
-                    },
-                )
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -3500,7 +3443,7 @@ private fun SyncInfoSheet(
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier.fillMaxWidth(),
-                onClick = { showAbout = true },
+                onClick = { sheetPage = "about" },
             ) {
                 Row(
                     modifier = Modifier
@@ -3550,6 +3493,204 @@ private fun SyncInfoSheet(
             ) {
                 TextButton(onClick = onDismiss) {
                     Text("关闭")
+                }
+            }
+        }
+    }
+
+    pendingDisconnectLegacyMsTarget?.let { disconnectTarget ->
+        AlertDialog(
+            onDismissRequest = { if (!isDisconnectingLegacyMs) pendingDisconnectLegacyMsTarget = null },
+            title = { Text("断开旧版微软 To Do 授权？") },
+            text = { Text("将清理云端保存的历史微软刷新凭证（已导入的待办不受影响）。后续可通过网页版发起单向搬家。") },
+            confirmButton = {
+                TextButton(
+                    enabled = !isDisconnectingLegacyMs,
+                    onClick = {
+                        isDisconnectingLegacyMs = true
+                        legacyMsFeedback = null
+                        scope.launch {
+                            val res = onDisconnectLegacyMicrosoft(disconnectTarget.first, disconnectTarget.second)
+                            isDisconnectingLegacyMs = false
+                            pendingDisconnectLegacyMsTarget = null
+                            res.fold(
+                                onSuccess = {
+                                    if (activeUid == disconnectTarget.first && authSnapshot.sessionId == disconnectTarget.second) {
+                                        legacyMsConnected = false
+                                        legacyMsFeedback = "已断开旧版微软 To Do 云端授权"
+                                    }
+                                },
+                                onFailure = { err ->
+                                    if (activeUid == disconnectTarget.first && authSnapshot.sessionId == disconnectTarget.second) {
+                                        legacyMsFeedback = "断开失败：${err.message ?: "请稍后重试"}"
+                                    }
+                                },
+                            )
+                        }
+                    },
+                ) {
+                    Text("确认断开", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDisconnectingLegacyMs,
+                    onClick = { pendingDisconnectLegacyMsTarget = null },
+                ) {
+                    Text("取消")
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun DataAndIntegrationsSheetContent(
+    partitionLabel: String,
+    backupFeedback: String?,
+    showLegacyMicrosoftDisconnect: Boolean,
+    isDisconnectingLegacyMs: Boolean,
+    legacyMsFeedback: String?,
+    onExportBackup: () -> Unit,
+    onImportBackup: () -> Unit,
+    onOpenWebUrl: (String) -> Unit,
+    onRequestDisconnectLegacyMs: () -> Unit,
+    onBack: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    BackHandler(onBack = onBack)
+
+    val microsoftImportUrl = remember { TodoConfig.microsoftImportUrl() }
+    val integrationsUrl = remember { TodoConfig.integrationsUrl() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 28.dp)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_arrow_back),
+                    contentDescription = "返回设置",
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+            Text(
+                text = "数据与集成",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.padding(start = 4.dp),
+            )
+            Spacer(modifier = Modifier.weight(1f))
+            TextButton(onClick = onDismiss) {
+                Text("关闭")
+            }
+        }
+
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = "JSON 本地备份",
+                style = MaterialTheme.typography.labelLarge,
+            )
+            Text(
+                text = "仅导出或恢复当前分区（$partitionLabel）的清单与待办，导入时自动去重。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedButton(
+                onClick = onExportBackup,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("导出当前分区 JSON 备份")
+            }
+            OutlinedButton(
+                onClick = onImportBackup,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("导入 JSON 备份恢复")
+            }
+            if (!backupFeedback.isNullOrBlank()) {
+                Text(
+                    text = backupFeedback,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (backupFeedback.startsWith("导出备份失败") || backupFeedback.startsWith("导入备份失败")) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    },
+                )
+            }
+        }
+
+        if (microsoftImportUrl != null) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "从微软 To Do 搬家",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    text = "通过网页版发起短时只读授权进行单向搬家（支持按清单预览与去重补录），完成后自动同步到本机。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { onOpenWebUrl(microsoftImportUrl) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("在网页版打开搬家向导")
+                }
+                if (showLegacyMicrosoftDisconnect) {
+                    TextButton(
+                        enabled = !isDisconnectingLegacyMs,
+                        onClick = onRequestDisconnectLegacyMs,
+                    ) {
+                        Text(
+                            text = if (isDisconnectingLegacyMs) "断开中…" else "断开旧版微软 To Do 授权",
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                }
+                if (!legacyMsFeedback.isNullOrBlank()) {
+                    Text(
+                        text = legacyMsFeedback,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+
+        if (integrationsUrl != null) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "外部集成",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    text = "Dot. 墨水屏：在网页版完成绑定后，云端会在待办变更时向墨水屏推送摘要。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(
+                    onClick = { onOpenWebUrl(integrationsUrl) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("在网页版配置 Dot. 墨水屏")
                 }
             }
         }

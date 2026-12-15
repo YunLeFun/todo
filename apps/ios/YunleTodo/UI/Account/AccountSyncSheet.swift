@@ -30,7 +30,6 @@ struct AccountSyncSheet: View {
     let onSignOut: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.openURL) private var openURL
 
     @State private var migrationToast: String?
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
@@ -132,28 +131,12 @@ struct AccountSyncSheet: View {
                                 systemImage: "externaldrive.fill",
                                 color: TodoColors.inboxTeal
                             )
-                            Text("备份与导入")
-                        }
-                    }
-
-                    if !TodoConfig.webOrigin.isEmpty, let webUrl = URL(string: TodoConfig.webOrigin) {
-                        Button {
-                            openURL(webUrl)
-                        } label: {
-                            HStack(spacing: 12) {
-                                SettingsIconBadge(
-                                    systemImage: "rectangle.inset.filled",
-                                    color: TodoColors.plannedPurple
-                                )
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Dot. 墨水屏")
-                                        .foregroundStyle(.primary)
-                                    Text("在网页版绑定后自动同步待办")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                SettingsExternalLinkTrailing()
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("数据与集成")
+                                    .foregroundStyle(.primary)
+                                Text("JSON 备份、微软搬家与 Dot. 墨水屏")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
                         }
                     }

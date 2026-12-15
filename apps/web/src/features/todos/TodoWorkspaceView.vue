@@ -10,6 +10,7 @@ import { consumeMsFlashToast, scrubLegacyMsRefreshTokens } from '@/features/micr
 import { savePendingInvite } from '@/features/shared/pending-invite'
 import { useSharedListsStore } from '@/features/shared/store'
 import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermission } from '@/features/sync'
+import { parseActionDeepLink, stripActionDeepLinkQuery } from './action-deep-link'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
 import { GUEST_PARTITION, useTodoStore } from './store'
@@ -326,15 +327,15 @@ function handleServerMicrosoftCallbackQuery() {
 function handleActionDeepLinkQuery() {
   if (typeof window === 'undefined')
     return
-  const params = new URLSearchParams(window.location.search)
-  if (params.get('action') !== 'microsoft-import')
+  const action = parseActionDeepLink(window.location.search)
+  if (!action)
     return
-  params.delete('action')
-  const cleanQuery = params.toString()
-  window.history.replaceState({}, '', cleanQuery
-    ? `${window.location.pathname}?${cleanQuery}`
-    : window.location.pathname)
-  microsoftImportOpen.value = true
+  const nextUrl = stripActionDeepLinkQuery(window.location.pathname, window.location.search)
+  window.history.replaceState({}, '', nextUrl)
+  if (action === 'microsoft-import')
+    microsoftImportOpen.value = true
+  else if (action === 'integrations')
+    integrationsOpen.value = true
 }
 
 onMounted(async () => {

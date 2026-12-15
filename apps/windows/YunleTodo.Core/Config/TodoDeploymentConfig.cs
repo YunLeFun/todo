@@ -38,6 +38,8 @@ public sealed record TodoDeploymentConfig
     public bool AllowLocalhostHttp { get; init; }
 
     public string StorageNamespace => $"todo.windows.{DeploymentKey}";
+    public string MicrosoftImportUrl => $"{WebOrigin.TrimEnd('/')}/?action=microsoft-import";
+    public string IntegrationsUrl => $"{WebOrigin.TrimEnd('/')}/?action=integrations";
 
     public static TodoDeploymentConfig Official { get; } = new()
     {

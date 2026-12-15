@@ -101,6 +101,27 @@ nonisolated enum TodoConfig {
         infoString("TodoWebOrigin", default: "https://todo.yunle.fun", trimTrailingSlash: true)
     }
 
+    static func webActionUrl(action: String, origin: String = webOrigin) -> URL? {
+        let base = origin
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !base.isEmpty,
+              var components = URLComponents(string: "\(base)/")
+        else {
+            return nil
+        }
+        components.queryItems = [URLQueryItem(name: "action", value: action)]
+        return components.url
+    }
+
+    static var microsoftImportUrl: URL? {
+        webActionUrl(action: "microsoft-import")
+    }
+
+    static var integrationsUrl: URL? {
+        webActionUrl(action: "integrations")
+    }
+
     static var privacyPolicyUrl: String {
         infoString("TodoPrivacyPolicyUrl", default: "https://www.yunle.fun/docs/privacy-policy")
     }

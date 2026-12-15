@@ -361,4 +361,19 @@ nonisolated final class YunleTodoMacTests: XCTestCase {
         XCTAssertEqual(reloadedBuckets.map(\.group.id), ["grp-b", "grp-a"])
         XCTAssertEqual(reloadedBuckets.first { $0.group.id == "grp-a" }?.isCollapsed, true)
     }
+
+    func testWebActionUrlsIncludeMicrosoftImportAndIntegrations() {
+        XCTAssertEqual(
+            TodoConfig.webActionUrl(action: "integrations", origin: "https://todo.yunle.fun/")?.absoluteString,
+            "https://todo.yunle.fun/?action=integrations"
+        )
+        XCTAssertEqual(
+            TodoConfig.microsoftImportUrl?.absoluteString,
+            "\(TodoConfig.webOrigin)/?action=microsoft-import"
+        )
+        XCTAssertEqual(
+            TodoConfig.integrationsUrl?.absoluteString,
+            "\(TodoConfig.webOrigin)/?action=integrations"
+        )
+    }
 }

@@ -273,4 +273,16 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         XCTAssertEqual(res.downloadUrl.absoluteString, "https://cos.example/signed-image.png")
         XCTAssertEqual(res.expiresAt, "2026-12-14T16:00:00Z")
     }
+
+    func testWebActionUrlBuildsExpectedActionLinksAndRejectsBlankOrigins() {
+        XCTAssertEqual(
+            TodoConfig.webActionUrl(action: "integrations", origin: "https://todo.yunle.fun")?.absoluteString,
+            "https://todo.yunle.fun/?action=integrations"
+        )
+        XCTAssertEqual(
+            TodoConfig.webActionUrl(action: "microsoft-import", origin: "https://todo.yunle.fun///")?.absoluteString,
+            "https://todo.yunle.fun/?action=microsoft-import"
+        )
+        XCTAssertNil(TodoConfig.webActionUrl(action: "integrations", origin: "   "))
+    }
 }

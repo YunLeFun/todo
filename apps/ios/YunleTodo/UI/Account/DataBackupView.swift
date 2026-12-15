@@ -88,9 +88,7 @@ struct DataBackupView: View {
                 Text("仅导出或恢复当前分区（\(partitionLabel)）的清单与待办，导入时自动跳过已存在记录。")
             }
 
-            if !TodoConfig.webOrigin.isEmpty,
-               let migrationUrl = URL(string: "\(TodoConfig.webOrigin)/?action=microsoft-import")
-            {
+            if let migrationUrl = TodoConfig.microsoftImportUrl {
                 Section {
                     Button {
                         openURL(migrationUrl)
@@ -138,10 +136,38 @@ struct DataBackupView: View {
                     }
                 }
             }
+
+            if let integrationsUrl = TodoConfig.integrationsUrl {
+                Section {
+                    Button {
+                        openURL(integrationsUrl)
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "rectangle.inset.filled",
+                                color: TodoColors.plannedPurple
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Dot. 墨水屏")
+                                    .foregroundStyle(.primary)
+                                Text("在网页版配置后自动同步待办摘要")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            SettingsExternalLinkTrailing()
+                        }
+                    }
+                } header: {
+                    Text("外部集成")
+                } footer: {
+                    Text("在网页版完成绑定后，云端会在待办变更时向 Dot. 墨水屏推送摘要。")
+                }
+            }
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
-        .navigationTitle("备份与导入")
+        .navigationTitle("数据与集成")
         .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
             isPresented: $isBackupImporterPresented,

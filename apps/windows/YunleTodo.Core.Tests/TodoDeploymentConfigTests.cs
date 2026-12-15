@@ -14,6 +14,8 @@ public sealed class TodoDeploymentConfigTests
         Assert.Equal("todo.windows.official", official.StorageNamespace);
         Assert.Equal("https://auth.yunle.fun/api/auth", official.AuthIssuerUrl);
         Assert.Equal("https://todo-api.yunle.fun", official.TodoResource);
+        Assert.Equal("https://todo.yunle.fun/?action=microsoft-import", official.MicrosoftImportUrl);
+        Assert.Equal("https://todo.yunle.fun/?action=integrations", official.IntegrationsUrl);
 
         var authConfig = official.ToYunleAuthConfig();
         Assert.Equal("fun.yunle.todo.windows:/oauth/callback", authConfig.Redirect.UriString);
@@ -32,6 +34,8 @@ public sealed class TodoDeploymentConfigTests
         Assert.Equal("https://todo.example.com", selfHosted.ApiOrigin);
         Assert.Equal("https://todo.example.com/api/auth", selfHosted.AuthIssuerUrl);
         Assert.Equal("https://todo.example.com", selfHosted.TodoResource);
+        Assert.Equal("https://todo.example.com/?action=microsoft-import", selfHosted.MicrosoftImportUrl);
+        Assert.Equal("https://todo.example.com/?action=integrations", selfHosted.IntegrationsUrl);
     }
 
     [Fact]

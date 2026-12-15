@@ -18,6 +18,10 @@ export const router = createRouter({
       redirect: '/?action=microsoft-import',
     },
     {
+      path: '/integrations',
+      redirect: '/?action=integrations',
+    },
+    {
       path: '/import/microsoft/callback',
       name: 'microsoft-import-callback',
       component: () => import('@/features/microsoft-import/MicrosoftImportCallbackView.vue'),

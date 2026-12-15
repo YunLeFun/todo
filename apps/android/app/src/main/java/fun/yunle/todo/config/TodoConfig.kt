@@ -21,6 +21,16 @@ object TodoConfig {
     val ACCOUNT_MANAGEMENT_URL: String = BuildConfig.TODO_ACCOUNT_MANAGEMENT_URL.trim()
     const val LOCAL_UID = "local"
 
+    fun webActionUrl(action: String, webOrigin: String = WEB_ORIGIN): String? {
+        val base = webOrigin.trim().trimEnd('/')
+        if (base.isEmpty()) return null
+        return "$base/?action=$action"
+    }
+
+    fun microsoftImportUrl(): String? = webActionUrl("microsoft-import")
+
+    fun integrationsUrl(): String? = webActionUrl("integrations")
+
     const val OFFICIAL_DEPLOYMENT_ID = "https://auth.yunle.fun|https://todo-api.yunle.fun|todo-android|https://todo-api.yunle.fun"
     val DEPLOYMENT_ID: String = "$AUTH_ORIGIN|$API_ORIGIN|$CLIENT_ID|$TODO_RESOURCE"
     val DATABASE_NAME: String = if (DEPLOYMENT_ID == OFFICIAL_DEPLOYMENT_ID) {

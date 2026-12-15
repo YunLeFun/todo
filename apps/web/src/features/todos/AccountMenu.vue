@@ -114,9 +114,11 @@ const taskLimitSummary = computed(() => {
 })
 
 const menuOpen = ref(false)
+const activeSubmenu = ref<'root' | 'data-integrations'>('root')
 const avatarLoadFailed = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
+const dataIntegrationsTriggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLDivElement | null>(null)
 const backupInputRef = ref<HTMLInputElement | null>(null)
 let pendingBackupImportTarget: { uid: string, sessionId: string | null } | null = null
@@ -126,7 +128,7 @@ watch(avatarUrl, () => {
 })
 
 onClickOutside(rootRef, () => {
-  menuOpen.value = false
+  closeMenu(false)
 })
 
 const hasFriendlyName = computed(() => Boolean(profile.value?.name || profile.value?.preferredUsername))
@@ -172,6 +174,7 @@ function getMenuItems(): HTMLElement[] {
 }
 
 async function toggleMenu() {
+  activeSubmenu.value = 'root'
   menuOpen.value = !menuOpen.value
   if (menuOpen.value) {
     if (isAuthenticated.value && (!hasFriendlyName.value || needsProfileScopeUpgrade.value === false))
@@ -185,8 +188,21 @@ async function toggleMenu() {
 
 function closeMenu(restoreFocus = false) {
   menuOpen.value = false
+  activeSubmenu.value = 'root'
   if (restoreFocus)
     triggerRef.value?.focus()
+}
+
+async function openSubmenu(target: 'data-integrations') {
+  activeSubmenu.value = target
+  await nextTick()
+  getMenuItems()[0]?.focus()
+}
+
+async function returnToRootMenu() {
+  activeSubmenu.value = 'root'
+  await nextTick()
+  ;(dataIntegrationsTriggerRef.value ?? getMenuItems()[0])?.focus()
 }
 
 function handleMenuKeydown(event: KeyboardEvent) {
@@ -198,6 +214,18 @@ function handleMenuKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     event.preventDefault()
     closeMenu(true)
+  }
+  else if (
+    event.key === 'ArrowRight'
+    && activeSubmenu.value === 'root'
+    && document.activeElement === dataIntegrationsTriggerRef.value
+  ) {
+    event.preventDefault()
+    void openSubmenu('data-integrations')
+  }
+  else if (event.key === 'ArrowLeft' && activeSubmenu.value !== 'root') {
+    event.preventDefault()
+    void returnToRootMenu()
   }
   else if (event.key === 'ArrowDown') {
     event.preventDefault()
@@ -369,255 +397,292 @@ async function handleUpgradeProfileScope() {
         v-if="menuOpen"
         ref="menuRef"
         role="menu"
-        aria-label="账号与数据操作"
+        :aria-label="activeSubmenu === 'data-integrations' ? '数据与集成' : '账号与数据操作'"
         class="text-sm text-fg mb-2 p-1.5 border border-border rounded-ylf bg-surface min-w-232px w-full shadow-panel bottom-full left-0 absolute z-ylf-popover"
         @keydown="handleMenuKeydown"
       >
-        <div
-          v-if="(isAuthenticated || (needsReauth && (hasFriendlyName || tierBadge))) && uid"
-          class="px-2.5 py-1.5 space-y-1.5"
-        >
-          <div v-if="hasFriendlyName || tierBadge || isAuthenticated" class="flex gap-2 items-center justify-between">
-            <div class="min-w-0">
-              <p v-if="hasFriendlyName" class="text-xs text-fg font-semibold truncate">
-                {{ displayName }}
-              </p>
-              <p class="text-[11px] text-fg-muted font-mono truncate">
-                UID: {{ uid }}
-              </p>
+        <template v-if="activeSubmenu === 'root'">
+          <div
+            v-if="(isAuthenticated || (needsReauth && (hasFriendlyName || tierBadge))) && uid"
+            class="px-2.5 py-1.5 space-y-1.5"
+          >
+            <div v-if="hasFriendlyName || tierBadge || isAuthenticated" class="flex gap-2 items-center justify-between">
+              <div class="min-w-0">
+                <p v-if="hasFriendlyName" class="text-xs text-fg font-semibold truncate">
+                  {{ displayName }}
+                </p>
+                <p class="text-[11px] text-fg-muted font-mono truncate">
+                  UID: {{ uid }}
+                </p>
+              </div>
+              <div v-if="tierBadge || isAuthenticated" class="flex shrink-0 gap-1 items-center">
+                <span
+                  v-if="tierBadge"
+                  class="text-[10px] font-medium px-1.5 py-0.5 rounded-ylf-pill"
+                  :class="tierBadge.cls"
+                >
+                  {{ tierBadge.label }}
+                </span>
+                <button
+                  v-if="isAuthenticated"
+                  type="button"
+                  :disabled="accountRefreshing || !isOnline"
+                  aria-label="刷新账号资料与会员状态"
+                  title="刷新账号资料与会员状态"
+                  class="text-fg-muted rounded-ylf-xs grid h-5 w-5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 disabled:opacity-50 disabled:cursor-not-allowed"
+                  @click.stop="handleRefreshAccountStatus"
+                >
+                  <span class="i-lucide-refresh-cw size-3" :class="accountRefreshing ? 'animate-spin' : ''" />
+                </button>
+              </div>
             </div>
-            <div v-if="tierBadge || isAuthenticated" class="flex shrink-0 gap-1 items-center">
-              <span
-                v-if="tierBadge"
-                class="text-[10px] font-medium px-1.5 py-0.5 rounded-ylf-pill"
-                :class="tierBadge.cls"
-              >
-                {{ tierBadge.label }}
-              </span>
-              <button
-                v-if="isAuthenticated"
-                type="button"
-                :disabled="accountRefreshing || !isOnline"
-                aria-label="刷新账号资料与会员状态"
-                title="刷新账号资料与会员状态"
-                class="text-fg-muted rounded-ylf-xs grid h-5 w-5 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/5 disabled:opacity-50 disabled:cursor-not-allowed"
-                @click.stop="handleRefreshAccountStatus"
-              >
-                <span class="i-lucide-refresh-cw size-3" :class="accountRefreshing ? 'animate-spin' : ''" />
-              </button>
-            </div>
-          </div>
 
-          <div v-if="storageQuotaSummary" :title="storageQuotaSummary.unavailable ? undefined : storageQuotaSummary.tooltip" class="space-y-1">
-            <div class="text-[11px] flex gap-2 items-center justify-between">
-              <span class="text-fg-muted">共享云盘</span>
-              <span v-if="storageQuotaSummary.unavailable" class="text-warning-text">
-                {{ storageQuotaSummary.label }}
-              </span>
-              <span v-else class="tabular-nums" :class="storageQuotaSummary.isOverQuota ? 'text-danger-text font-medium' : 'text-fg'">
-                {{ storageQuotaSummary.usedLabel }} / {{ storageQuotaSummary.totalLabel }}
-              </span>
+            <div v-if="storageQuotaSummary" :title="storageQuotaSummary.unavailable ? undefined : storageQuotaSummary.tooltip" class="space-y-1">
+              <div class="text-[11px] flex gap-2 items-center justify-between">
+                <span class="text-fg-muted">共享云盘</span>
+                <span v-if="storageQuotaSummary.unavailable" class="text-warning-text">
+                  {{ storageQuotaSummary.label }}
+                </span>
+                <span v-else class="tabular-nums" :class="storageQuotaSummary.isOverQuota ? 'text-danger-text font-medium' : 'text-fg'">
+                  {{ storageQuotaSummary.usedLabel }} / {{ storageQuotaSummary.totalLabel }}
+                </span>
+              </div>
+              <div v-if="!storageQuotaSummary.unavailable" class="rounded-full bg-fg/10 h-1 overflow-hidden">
+                <div
+                  class="h-full transition-all"
+                  :class="storageQuotaSummary.isOverQuota ? 'bg-danger' : 'bg-brand'"
+                  :style="{ width: `${storageQuotaSummary.percent}%` }"
+                />
+              </div>
             </div>
-            <div v-if="!storageQuotaSummary.unavailable" class="rounded-full bg-fg/10 h-1 overflow-hidden">
-              <div
-                class="h-full transition-all"
-                :class="storageQuotaSummary.isOverQuota ? 'bg-danger' : 'bg-brand'"
-                :style="{ width: `${storageQuotaSummary.percent}%` }"
-              />
-            </div>
-          </div>
 
-          <div v-if="taskLimitSummary" class="text-[11px] flex gap-2 items-center justify-between">
-            <span class="text-fg-muted">待办条数</span>
-            <span class="tabular-nums" :class="taskLimitSummary.nearLimit ? 'text-warning-text font-medium' : 'text-fg-muted'">
-              {{ taskLimitSummary.count }} / {{ taskLimitSummary.max }}
-            </span>
+            <div v-if="taskLimitSummary" class="text-[11px] flex gap-2 items-center justify-between">
+              <span class="text-fg-muted">待办条数</span>
+              <span class="tabular-nums" :class="taskLimitSummary.nearLimit ? 'text-warning-text font-medium' : 'text-fg-muted'">
+                {{ taskLimitSummary.count }} / {{ taskLimitSummary.max }}
+              </span>
+            </div>
+
+            <a
+              v-if="entitlements?.tier === 'free' && downloadsConfig.membershipUrl"
+              :href="downloadsConfig.membershipUrl"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-[11px] text-brand font-medium pt-0.5 inline-flex gap-1 items-center hover:underline"
+            >
+              <span>升级会员扩容共享云盘与无限待办</span>
+              <span class="i-lucide-external-link size-3" />
+            </a>
           </div>
+          <div
+            v-if="(isAuthenticated || (needsReauth && (hasFriendlyName || tierBadge))) && uid"
+            class="my-1 bg-border h-px"
+            role="separator"
+          />
+          <button
+            v-if="isAuthenticated && needsProfileScopeUpgrade"
+            type="button"
+            role="menuitem"
+            class="text-brand font-medium px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-brand-soft hover:bg-brand-soft"
+            @click="handleUpgradeProfileScope"
+          >
+            <span class="i-lucide-user-round-check shrink-0 size-4.5" />
+            <span>同步昵称与头像（升级授权）</span>
+          </button>
+
+          <button
+            v-if="!isAuthenticated"
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
+            @click="closeMenu(); startLogin()"
+          >
+            <span class="i-lucide-log-in shrink-0 size-4.5" />
+            <span>{{ needsReauth ? '重新授权云乐坊账号' : '登录云乐坊账号同步' }}</span>
+          </button>
+
+          <button
+            v-if="isAuthenticated"
+            type="button"
+            role="menuitem"
+            :disabled="store.syncing || !isOnline"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft disabled:opacity-55 disabled:cursor-not-allowed dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="handleSync"
+          >
+            <span
+              class="shrink-0 size-4.5"
+              :class="!isOnline
+                ? 'i-lucide-wifi-off text-palette-coral'
+                : ['i-lucide-refresh-cw', store.syncing ? 'animate-spin' : '']"
+            />
+            <span>{{ !isOnline ? '当前离线，无法同步' : store.syncing ? '正在同步…' : '立即同步云端' }}</span>
+          </button>
+
+          <button
+            v-if="isAuthenticated && store.guestMigratableCount > 0"
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
+            @click="handleMigrateGuestData"
+          >
+            <span class="i-lucide-folder-input shrink-0 size-4.5" />
+            <span>导入本机离线数据（{{ store.guestMigratableCount }} 项）</span>
+          </button>
+
+          <button
+            ref="dataIntegrationsTriggerRef"
+            type="button"
+            role="menuitem"
+            aria-haspopup="menu"
+            :aria-expanded="false"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="openSubmenu('data-integrations')"
+          >
+            <span class="i-lucide-database shrink-0 size-4.5" />
+            <span class="flex-1 truncate">数据与集成</span>
+            <span class="i-lucide-chevron-right text-fg-muted shrink-0 size-4" />
+          </button>
+
+          <button
+            v-if="isAuthenticated"
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
+            @click="closeMenu(); switchAccount()"
+          >
+            <span class="i-lucide-arrow-left-right shrink-0 size-4.5" />
+            <span>切换云乐坊账号</span>
+          </button>
+
+          <div class="my-1 bg-border h-px" role="separator" />
+
+          <button
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="closeMenu(); emit('openDownloads')"
+          >
+            <span class="i-lucide-smartphone shrink-0 size-4.5" />
+            <span>下载客户端（iOS / macOS / Android / 桌面端）</span>
+          </button>
 
           <a
-            v-if="entitlements?.tier === 'free' && downloadsConfig.membershipUrl"
-            :href="downloadsConfig.membershipUrl"
+            v-if="downloadsConfig.docsUrl"
+            role="menuitem"
+            :href="downloadsConfig.docsUrl"
             target="_blank"
             rel="noopener noreferrer"
-            class="text-[11px] text-brand font-medium pt-0.5 inline-flex gap-1 items-center hover:underline"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="closeMenu()"
           >
-            <span>升级会员扩容共享云盘与无限待办</span>
-            <span class="i-lucide-external-link size-3" />
+            <span class="i-lucide-book-open shrink-0 size-4.5" />
+            <span>开发者与接入文档</span>
           </a>
-        </div>
-        <div
-          v-if="(isAuthenticated || (needsReauth && (hasFriendlyName || tierBadge))) && uid"
-          class="my-1 bg-border h-px"
-          role="separator"
-        />
-        <button
-          v-if="isAuthenticated && needsProfileScopeUpgrade"
-          type="button"
-          role="menuitem"
-          class="text-brand font-medium px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-brand-soft hover:bg-brand-soft"
-          @click="handleUpgradeProfileScope"
-        >
-          <span class="i-lucide-user-round-check shrink-0 size-4.5" />
-          <span>同步昵称与头像（升级授权）</span>
-        </button>
 
-        <button
-          v-if="!isAuthenticated"
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
-          @click="closeMenu(); startLogin()"
-        >
-          <span class="i-lucide-log-in shrink-0 size-4.5" />
-          <span>{{ needsReauth ? '重新授权云乐坊账号' : '登录云乐坊账号同步' }}</span>
-        </button>
+          <a
+            role="menuitem"
+            :href="`${config.apiOrigin}/docs`"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="closeMenu()"
+          >
+            <span class="i-lucide-file-code-2 shrink-0 size-4.5" />
+            <span>API 交互文档</span>
+          </a>
 
-        <button
-          v-if="isAuthenticated"
-          type="button"
-          role="menuitem"
-          :disabled="store.syncing || !isOnline"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft disabled:opacity-55 disabled:cursor-not-allowed dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="handleSync"
-        >
-          <span
-            class="shrink-0 size-4.5"
-            :class="!isOnline
-              ? 'i-lucide-wifi-off text-palette-coral'
-              : ['i-lucide-refresh-cw', store.syncing ? 'animate-spin' : '']"
-          />
-          <span>{{ !isOnline ? '当前离线，无法同步' : store.syncing ? '正在同步…' : '立即同步云端' }}</span>
-        </button>
-
-        <button
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="closeMenu(); emit('openMicrosoftImport')"
-        >
-          <span class="i-lucide-cloud-download shrink-0 size-4.5" />
-          <span class="flex-1 truncate">从微软 To Do 搬家</span>
-        </button>
-
-        <button
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="closeMenu(); emit('openIntegrations')"
-        >
-          <span class="i-lucide-monitor-smartphone shrink-0 size-4.5" />
-          <span>外部集成（墨水屏）</span>
-        </button>
-
-        <button
-          v-if="isAuthenticated && store.guestMigratableCount > 0"
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
-          @click="handleMigrateGuestData"
-        >
-          <span class="i-lucide-folder-input shrink-0 size-4.5" />
-          <span>导入本机离线数据（{{ store.guestMigratableCount }} 项）</span>
-        </button>
-
-        <button
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="handleExport"
-        >
-          <span class="i-lucide-download shrink-0 size-4.5" />
-          <span>导出 JSON 备份</span>
-        </button>
-
-        <button
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="triggerImportBackup"
-        >
-          <span class="i-lucide-upload shrink-0 size-4.5" />
-          <span>导入 JSON 备份</span>
-        </button>
-
-        <button
-          v-if="isAuthenticated"
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
-          @click="closeMenu(); switchAccount()"
-        >
-          <span class="i-lucide-arrow-left-right shrink-0 size-4.5" />
-          <span>切换云乐坊账号</span>
-        </button>
-
-        <div class="my-1 bg-border h-px" role="separator" />
-
-        <button
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="closeMenu(); emit('openDownloads')"
-        >
-          <span class="i-lucide-smartphone shrink-0 size-4.5" />
-          <span>下载客户端（iOS / macOS / Android / 桌面端）</span>
-        </button>
-
-        <a
-          v-if="downloadsConfig.docsUrl"
-          role="menuitem"
-          :href="downloadsConfig.docsUrl"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="closeMenu()"
-        >
-          <span class="i-lucide-book-open shrink-0 size-4.5" />
-          <span>开发者与接入文档</span>
-        </a>
-
-        <a
-          role="menuitem"
-          :href="`${config.apiOrigin}/docs`"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="closeMenu()"
-        >
-          <span class="i-lucide-file-code-2 shrink-0 size-4.5" />
-          <span>API 交互文档</span>
-        </a>
-
-        <button
-          type="button"
-          role="menuitem"
-          class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
-          @click="closeMenu(); emit('openAbout')"
-        >
-          <span class="i-lucide-info shrink-0 size-4.5" />
-          <span>关于云待办</span>
-        </button>
-
-        <template v-if="isAuthenticated || needsReauth">
-          <div class="my-1 bg-border h-px" role="separator" />
           <button
             type="button"
             role="menuitem"
-            class="text-danger-text px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-danger-soft hover:bg-danger-soft"
-            @click="handleSignOut"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="closeMenu(); emit('openAbout')"
           >
-            <span class="i-lucide-log-out shrink-0 size-4.5" />
-            <span>退出账号（切回本地）</span>
+            <span class="i-lucide-info shrink-0 size-4.5" />
+            <span>关于云待办</span>
+          </button>
+
+          <template v-if="isAuthenticated || needsReauth">
+            <div class="my-1 bg-border h-px" role="separator" />
+            <button
+              type="button"
+              role="menuitem"
+              class="text-danger-text px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-danger-soft hover:bg-danger-soft"
+              @click="handleSignOut"
+            >
+              <span class="i-lucide-log-out shrink-0 size-4.5" />
+              <span>退出账号（切回本地）</span>
+            </button>
+            <button
+              v-if="canGlobalSignOut"
+              type="button"
+              role="menuitem"
+              class="text-fg-muted px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-danger-text hover:text-danger-text focus-visible:bg-danger-soft hover:bg-danger-soft"
+              @click="handleGlobalSignOut"
+            >
+              <span class="i-lucide-shield-off shrink-0 size-4.5" />
+              <span>退出云乐坊全局登录</span>
+            </button>
+          </template>
+        </template>
+
+        <template v-else>
+          <button
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="returnToRootMenu"
+          >
+            <span class="i-lucide-chevron-left text-fg-muted shrink-0 size-4" />
+            <span class="font-medium flex-1 truncate">数据与集成</span>
+          </button>
+
+          <div class="my-1 bg-border h-px" role="separator" />
+
+          <div class="text-[11px] text-fg-muted font-medium px-2.5 pb-0.5 pt-1">
+            本地备份
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="handleExport"
+          >
+            <span class="i-lucide-download shrink-0 size-4.5" />
+            <span>导出 JSON 备份</span>
           </button>
           <button
-            v-if="canGlobalSignOut"
             type="button"
             role="menuitem"
-            class="text-fg-muted px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-danger-text hover:text-danger-text focus-visible:bg-danger-soft hover:bg-danger-soft"
-            @click="handleGlobalSignOut"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="triggerImportBackup"
           >
-            <span class="i-lucide-shield-off shrink-0 size-4.5" />
-            <span>退出云乐坊全局登录</span>
+            <span class="i-lucide-upload shrink-0 size-4.5" />
+            <span>导入 JSON 备份</span>
+          </button>
+
+          <div class="my-1 bg-border h-px" role="separator" />
+
+          <div class="text-[11px] text-fg-muted font-medium px-2.5 pb-0.5 pt-1">
+            迁移与外部集成
+          </div>
+          <button
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="closeMenu(); emit('openMicrosoftImport')"
+          >
+            <span class="i-lucide-cloud-download shrink-0 size-4.5" />
+            <span class="flex-1 truncate">从微软 To Do 搬家</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            title="配置 Dot. 墨水屏待办摘要推送"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="closeMenu(); emit('openIntegrations')"
+          >
+            <span class="i-lucide-monitor-smartphone shrink-0 size-4.5" />
+            <span class="flex-1 truncate">Dot. 墨水屏</span>
           </button>
         </template>
       </div>

@@ -290,9 +290,7 @@ struct MacAccountSettingsView: View {
                 }
             }
 
-            if !TodoConfig.webOrigin.isEmpty,
-               let migrationUrl = URL(string: "\(TodoConfig.webOrigin)/?action=microsoft-import")
-            {
+            if let migrationUrl = TodoConfig.microsoftImportUrl {
                 Section("从微软 To Do 搬家") {
                     Text("通过网页版发起短时只读授权进行单向搬家（支持按清单预览、去重补录与导出迁移报告），完成后自动同步到 Mac。")
                         .font(.caption)
@@ -320,6 +318,18 @@ struct MacAccountSettingsView: View {
                 .task(id: "\(container.authSnapshot.uid ?? "")|\(container.authSnapshot.sessionId ?? "")") {
                     if container.authSnapshot.status == .authenticated {
                         await container.microsoftSyncStore.refreshStatus()
+                    }
+                }
+            }
+
+            if let integrationsUrl = TodoConfig.integrationsUrl {
+                Section("外部集成") {
+                    Text("在网页版配置 Dot. 墨水屏后，云端会在任意端变更待办时同步刷新屏幕摘要。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    Button("在网页版配置 Dot. 墨水屏") {
+                        openURL(integrationsUrl)
                     }
                 }
             }

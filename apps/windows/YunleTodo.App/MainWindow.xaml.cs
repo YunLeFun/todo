@@ -1183,6 +1183,29 @@ public sealed partial class MainWindow : Window
         backupRow.Children.Add(exportBtn);
         backupRow.Children.Add(importBtn);
 
+        var openMicrosoftImportBtn = new HyperlinkButton
+        {
+            Content = "从微软 To Do 搬家（网页版）",
+            NavigateUri = new Uri(_app.Deployment.MicrosoftImportUrl),
+        };
+        var openIntegrationsBtn = new HyperlinkButton
+        {
+            Content = "Dot. 墨水屏（网页版）",
+            NavigateUri = new Uri(_app.Deployment.IntegrationsUrl),
+        };
+        var dataAndIntegrationsBody = new StackPanel { Spacing = 8 };
+        dataAndIntegrationsBody.Children.Add(backupRow);
+        dataAndIntegrationsBody.Children.Add(openMicrosoftImportBtn);
+        dataAndIntegrationsBody.Children.Add(openIntegrationsBtn);
+        var dataAndIntegrationsExpander = new Expander
+        {
+            Header = "数据与集成",
+            IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = dataAndIntegrationsBody,
+        };
+
         var openWebBtn = new HyperlinkButton
         {
             Content = "打开云待办网页版",
@@ -1223,7 +1246,7 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(startupToggle);
         panel.Children.Add(widgetToggle);
         panel.Children.Add(new TextBlock { Text = hotkeyText, TextWrapping = TextWrapping.Wrap });
-        panel.Children.Add(backupRow);
+        panel.Children.Add(dataAndIntegrationsExpander);
         panel.Children.Add(deletionBtn);
         panel.Children.Add(openWebBtn);
         panel.Children.Add(openAccountBtn);
