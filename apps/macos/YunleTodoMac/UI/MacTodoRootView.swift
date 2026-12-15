@@ -5,8 +5,11 @@ struct MacTodoRootView: View {
 
     @State private var activeRoute: WorkspaceRoute = .personal(.today)
     @State private var sortMode: TodoSortMode = .default
+    @State private var columns: NavigationSplitViewVisibility = .all
+    @FocusState private var isSearchFocused: Bool
     @State private var searchText: String = ""
     @State private var selection: MacTodoSelection?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isInspectorPresented: Bool = true
     @State private var quickAddFocusTrigger: Int = 0
 
@@ -35,10 +38,12 @@ struct MacTodoRootView: View {
         let repo = container.repository
         let snapshot = repo.snapshot
 
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columns) {
             MacTodoSidebarView(
                 container: container,
                 activeRoute: $activeRoute,
+                searchText: $searchText,
+                isSearchFocused: $isSearchFocused,
                 onCreateList: { targetGroup in
                     newListTitle = ""
                     newListTargetGroup = targetGroup
@@ -125,6 +130,10 @@ struct MacTodoRootView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
+        .focusedSceneValue(\.macFocusSearch) {
+            columns = .all
+            isSearchFocused = true
+        }
         .focusedSceneValue(\.macFocusQuickAdd) {
             quickAddFocusTrigger += 1
         }
@@ -136,9 +145,7 @@ struct MacTodoRootView: View {
         .focusedSceneValue(\.macSyncNow) {
             Task { await container.syncNow() }
         }
-        .focusedSceneValue(\.macToggleInspector) {
-            isInspectorPresented.toggle()
-        }
+        .focusedSceneValue(\.macToggleInspector, toggleInspector)
         .focusedSceneValue(\.macJoinSharedList) {
             if container.authSnapshot.status == .authenticated {
                 joinSharedInitialInput = ""
@@ -243,7 +250,7 @@ struct MacTodoRootView: View {
             guard let taskId else { return }
             if let task = repo.getTask(taskId: taskId) {
                 selection = .personalTask(task.id)
-                isInspectorPresented = true
+                setInspectorPresented(true)
             }
             container.pendingDeepLinkTaskId = nil
         }
@@ -282,10 +289,21 @@ struct MacTodoRootView: View {
             }
         }
         .onChange(of: snapshot.activeUid) { _, _ in
+            searchText = ""
             undoDismissTask?.cancel()
             undoPayload = nil
             selection = nil
             createSharedRequest = nil
+        }
+    }
+
+    private func toggleInspector() {
+        setInspectorPresented(!isInspectorPresented)
+    }
+
+    private func setInspectorPresented(_ presented: Bool) {
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.22)) {
+            isInspectorPresented = presented
         }
     }
 
@@ -299,7 +317,7 @@ struct MacTodoRootView: View {
                 selection: $selection,
                 sortMode: $sortMode,
                 searchText: $searchText,
-                isInspectorPresented: $isInspectorPresented,
+                onToggleInspector: toggleInspector,
                 quickAddFocusTrigger: quickAddFocusTrigger,
                 onRenameList: { list in
                     renamingList = list
@@ -325,8 +343,9 @@ struct MacTodoRootView: View {
             MacSharedListView(
                 listId: listId,
                 store: container.sharedListsStore,
+                searchText: $searchText,
                 selection: $selection,
-                isInspectorPresented: $isInspectorPresented
+                onToggleInspector: toggleInspector
             )
         }
     }
@@ -375,11 +394,16 @@ struct MacTodoRootView: View {
     }
 
     private var emptyInspector: some View {
-        ContentUnavailableView {
-            Label("未选择待办", systemImage: "sidebar.right")
-        } description: {
-            Text("从中间列表选中任意待办，即可在此查看或编辑详情、子步骤与提醒。")
+        VStack(spacing: 10) {
+            Image(systemName: "checklist")
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+            Text("选择待办以查看详情")
+                .font(.body.weight(.medium))
+                .foregroundStyle(.secondary)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func showUndoBanner(_ payload: UndoBannerPayload) {

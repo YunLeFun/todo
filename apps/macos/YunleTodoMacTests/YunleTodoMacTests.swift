@@ -325,6 +325,23 @@ nonisolated final class YunleTodoMacTests: XCTestCase {
     }
 
     @MainActor
+    func testSyncToolbarOnlyReportsActionableIssues() {
+        var snapshot = TodoUiSnapshot(pendingMutationCount: 2)
+        var state = SyncUiState()
+        XCTAssertNil(MacSyncIssue(offline: false, state: state, snapshot: snapshot))
+        state.lastError = "请求超时"
+        XCTAssertEqual(MacSyncIssue(offline: false, state: state, snapshot: snapshot), .failed("请求超时"))
+        XCTAssertEqual(MacSyncIssue(offline: true, state: state, snapshot: snapshot), .offline)
+        state.isSyncing = true
+        snapshot.deferredTaskErrors = ["a": "暂存本机"]
+        XCTAssertNil(MacSyncIssue(offline: false, state: state, snapshot: snapshot))
+        state = SyncUiState()
+        XCTAssertEqual(MacSyncIssue(offline: false, state: state, snapshot: snapshot), .deferred("暂存本机"))
+        snapshot.deferredTaskErrors = [:]
+        XCTAssertNil(MacSyncIssue(offline: false, state: state, snapshot: snapshot))
+    }
+
+    @MainActor
     func testCancelledSyncKeepsCompletedTaskQueuedWithoutWarning() async throws {
         let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

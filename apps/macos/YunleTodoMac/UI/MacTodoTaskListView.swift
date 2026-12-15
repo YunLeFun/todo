@@ -6,7 +6,7 @@ struct MacTodoTaskListView: View {
     @Binding var selection: MacTodoSelection?
     @Binding var sortMode: TodoSortMode
     @Binding var searchText: String
-    @Binding var isInspectorPresented: Bool
+    let onToggleInspector: () -> Void
     let quickAddFocusTrigger: Int
     let onRenameList: (TodoListItem) -> Void
     let onDeleteList: (TodoListItem) -> Void
@@ -101,6 +101,8 @@ struct MacTodoTaskListView: View {
             : []
 
         let hasVisibleActive = filter == .planned ? !plannedBuckets.isEmpty : !displayedActive.isEmpty
+        let isEmpty = !hasVisibleActive && displayedCompleted.isEmpty
+        let hasBanners = !syncState.notices.isEmpty || authSnapshot.status == .reauthRequired
         let showListChip: Bool = {
             if case .customList = filter { return false }
             return true
@@ -157,44 +159,21 @@ struct MacTodoTaskListView: View {
             }
 
             List(selection: $selection) {
-            if syncState.lastError != nil || !syncState.notices.isEmpty || authSnapshot.status == .reauthRequired || !snapshot.deferredTaskErrors.isEmpty {
+            if hasBanners {
                 Section {
                     bannersSection(
                         authSnapshot: authSnapshot,
-                        syncState: syncState,
-                        deferredCount: snapshot.deferredTaskErrors.count
+                        syncState: syncState
                     )
                     .listRowSeparator(.hidden)
                 }
             }
 
-            if !hasVisibleActive && displayedCompleted.isEmpty {
-                Section {
-                    ContentUnavailableView {
-                        let emptyHeader: (String, String) = {
-                            switch tagFilter {
-                            case .uncategorized:
-                                return ("「未分类」下暂无待办", "tag")
-                            case .tag(let tag):
-                                return ("标签「#\(tag)」下暂无待办", "tag")
-                            case .all:
-                                return (emptyTitle, filter.symbolName)
-                            }
-                        }()
-                        Label(emptyHeader.0, systemImage: emptyHeader.1)
-                    } description: {
-                        Text(tagFilter != .all ? "清除标签筛选，或在下方新建带该标签的待办。" : emptyDescription)
-                    } actions: {
-                        if tagFilter != .all {
-                            Button("清除标签筛选") {
-                                tagFilter = .all
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 36)
-                    .listRowSeparator(.hidden)
+            if isEmpty {
+                if hasBanners {
+                    emptyState
+                        .padding(.vertical, 28)
+                        .listRowSeparator(.hidden)
                 }
             } else if filter == .planned {
                 ForEach(plannedBuckets, id: \.horizon) { bucket in
@@ -350,7 +329,11 @@ struct MacTodoTaskListView: View {
         }
         .macTaskListStyle(showsTagBar: showsTagBar)
         .focused($isTaskListFocused)
-        .searchable(text: $searchText, placement: .toolbar, prompt: "搜索标题、备注、标签、子步骤或清单")
+        .overlay {
+            if isEmpty && !hasBanners {
+                emptyState
+            }
+        }
         .macBottomSafeAreaBar {
             quickAddBar
                 .padding(.horizontal, 14)
@@ -415,23 +398,16 @@ struct MacTodoTaskListView: View {
                 }
                 .help("排序方式：\(sortMode.label)")
 
-                if authSnapshot.status == .authenticated {
-                    Button {
+                if authSnapshot.status == .authenticated,
+                   let issue = MacSyncIssue(offline: container.isOffline, state: syncState, snapshot: snapshot) {
+                    MacSyncStatusButton(issue: issue, pendingCount: snapshot.pendingMutationCount) {
                         Task { await container.syncNow() }
-                    } label: {
-                        if syncState.isSyncing {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Label("同步", systemImage: "arrow.triangle.2.circlepath")
-                        }
                     }
-                    .disabled(syncState.isSyncing)
-                    .help("立即同步 (⌘R)")
+                    .id(snapshot.activeUid)
                 }
 
                 Button {
-                    isInspectorPresented.toggle()
+                    onToggleInspector()
                 } label: {
                     Label("详情栏", systemImage: "sidebar.right")
                 }
@@ -541,9 +517,10 @@ struct MacTodoTaskListView: View {
                     .font(.title3)
                     .foregroundStyle(MacTodoFilterHelper.tint(for: filter))
 
-                TextField("添加待办到「\(filter.displayTitle(lists: container.repository.snapshot.lists))」（支持 #标签）…", text: $quickAddTitle)
+                TextField("添加待办…", text: $quickAddTitle)
                     .textFieldStyle(.plain)
                     .focused($isQuickAddFocused)
+                    .help("输入 #标签 为待办添加标签")
                     .onSubmit {
                         submitQuickAdd()
                     }
@@ -577,8 +554,8 @@ struct MacTodoTaskListView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
-            .macGlassSurface(cornerRadius: 12)
+            .padding(.vertical, 11)
+            .macInputSurface(isFocused: isQuickAddFocused)
         }
     }
 
@@ -857,8 +834,7 @@ struct MacTodoTaskListView: View {
     @ViewBuilder
     private func bannersSection(
         authSnapshot: AuthSnapshot,
-        syncState: SyncUiState,
-        deferredCount: Int
+        syncState: SyncUiState
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if authSnapshot.status == .reauthRequired {
@@ -869,32 +845,6 @@ struct MacTodoTaskListView: View {
                         .font(.caption)
                     Spacer()
                     Button("打开账号设置") { openSettings() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
-            }
-
-            if deferredCount > 0 {
-                HStack(spacing: 8) {
-                    Image(systemName: "tray.full.fill")
-                        .foregroundStyle(TodoColors.importantAmber)
-                    Text("有 \(deferredCount) 项任务已达当前云端同步条数上限，暂保留在本机，删除旧任务后会自动继续同步。")
-                        .font(.caption)
-                    Spacer()
-                }
-            }
-
-            if let error = syncState.lastError, !error.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "wifi.exclamationmark")
-                        .foregroundStyle(TodoColors.importantAmber)
-                    Text(error)
-                        .font(.caption)
-                    Spacer()
-                    Button("重试") { Task { await container.syncNow() } }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    Button("关闭") { container.repository.clearSyncNotices() }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }
@@ -917,10 +867,30 @@ struct MacTodoTaskListView: View {
         .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private var emptyTitle: String {
-        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "未找到匹配的待办"
+    private var emptyState: some View {
+        let searching = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let filtered = tagFilter != .all
+        return VStack(spacing: 10) {
+            Image(systemName: searching ? "magnifyingglass" : filtered ? "tag" : filter.symbolName)
+                .font(.system(size: 38, weight: .light))
+                .foregroundStyle(searching || filtered ? Color.secondary : MacTodoFilterHelper.tint(for: filter))
+                .accessibilityHidden(true)
+            Text(searching ? "未找到匹配的待办" : filtered ? "该标签下暂无待办" : emptyTitle)
+                .font(.title2.weight(.semibold))
+            if searching {
+                Button("清除搜索") { searchText = "" }
+            } else if filtered {
+                Button("清除标签筛选") { tagFilter = .all }
+            } else {
+                Text("在下方输入待办，按回车键添加")
+                    .foregroundStyle(.secondary)
+            }
         }
+        .multilineTextAlignment(.center)
+        .frame(maxWidth: .infinity)
+    }
+
+    private var emptyTitle: String {
         switch filter {
         case .today: return "今日暂无待办"
         case .important: return "暂无重要待办"
@@ -931,12 +901,6 @@ struct MacTodoTaskListView: View {
         }
     }
 
-    private var emptyDescription: String {
-        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "试试更换搜索关键词。"
-        }
-        return "在下方输入框添加新待办，按 Enter 立即保存。"
-    }
 }
 
 private struct MacMyDaySuggestionsPopover: View {
@@ -957,6 +921,7 @@ private struct MacMyDaySuggestionsPopover: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)
+                    .padding(.trailing, 14)
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 8) {
@@ -978,17 +943,136 @@ private struct MacMyDaySuggestionsPopover: View {
                                 } label: {
                                     Image(systemName: "plus.circle.fill")
                                         .foregroundStyle(TodoColors.accent)
+                                        .frame(width: 22, height: 22)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.borderless)
+                                .accessibilityLabel("将「\(task.value.title)」加入我的一天")
                             }
                             Divider()
                         }
                     }
+                    .padding(.trailing, 16)
                 }
+                .modifier(SuggestionScrollFade())
+                .padding(.trailing, 4)
                 .frame(maxHeight: 280)
             }
         }
-        .padding(14)
+        .padding([.leading, .vertical], 14)
         .frame(width: 320)
+    }
+}
+
+private struct SuggestionScrollFade: ViewModifier {
+    private struct Fade: Equatable {
+        var top: CGFloat = 0
+        var bottom: CGFloat = 0
+    }
+
+    @State private var fade = Fade()
+    private let depth: CGFloat = 16
+
+    func body(content: Content) -> some View {
+        content
+            .onScrollGeometryChange(for: Fade.self) { geometry in
+                guard geometry.contentSize.height > geometry.containerSize.height else { return Fade() }
+                let visible = geometry.visibleRect
+                return Fade(
+                    top: min(depth, max(0, visible.minY)),
+                    bottom: min(depth, max(0, geometry.contentSize.height - visible.maxY))
+                )
+            } action: { _, value in
+                fade = value
+            }
+            .mask {
+                HStack(spacing: 0) {
+                    VStack(spacing: 0) {
+                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                            .frame(height: fade.top)
+                        Color.black
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: fade.bottom)
+                    }
+                    // Keep the native scroller opaque, including in overlay mode.
+                    Color.black.frame(width: 16)
+                }
+            }
+    }
+}
+
+enum MacSyncIssue: Equatable {
+    case offline
+    case failed(String)
+    case deferred(String)
+
+    init?(offline: Bool, state: SyncUiState, snapshot: TodoUiSnapshot) {
+        if offline {
+            self = .offline
+        } else if state.isSyncing {
+            return nil
+        } else if let error = state.lastError {
+            self = .failed(error)
+        } else if let reason = snapshot.deferredTaskErrors.values.first {
+            self = .deferred(reason)
+        } else {
+            return nil
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .offline: "当前离线"
+        case .failed: "云端同步失败"
+        case .deferred: "部分待办尚未同步"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .offline: "网络恢复后会自动同步。"
+        case .failed(let message), .deferred(let message): message
+        }
+    }
+}
+
+private struct MacSyncStatusButton: View {
+    let issue: MacSyncIssue
+    let pendingCount: Int
+    let retry: () -> Void
+    @State private var isPresented = false
+
+    var body: some View {
+        Button {
+            isPresented.toggle()
+        } label: {
+            Label(issue.title, systemImage: issue == .offline ? "icloud.slash" : "exclamationmark.icloud")
+                .foregroundStyle(issue == .offline ? Color.secondary : TodoColors.importantAmber)
+        }
+        .help("\(issue.title)，点击查看详情")
+        .popover(isPresented: $isPresented, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(issue.title)
+                    .font(.headline)
+                if pendingCount > 0 {
+                    Text("有 \(pendingCount) 项更改已保存在本机，等待同步。")
+                }
+                Text(issue.detail)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+                    .lineLimit(8)
+                    .help(issue.detail)
+                if issue != .offline {
+                    Button("重试同步") {
+                        isPresented = false
+                        retry()
+                    }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(16)
+            .frame(width: 300, alignment: .leading)
+        }
     }
 }

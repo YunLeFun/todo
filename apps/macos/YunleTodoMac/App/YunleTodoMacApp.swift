@@ -2,6 +2,7 @@ import AppKit
 import SwiftUI
 
 extension FocusedValues {
+    @Entry var macFocusSearch: (() -> Void)?
     @Entry var macFocusQuickAdd: (() -> Void)?
     @Entry var macCreateNewList: (() -> Void)?
     @Entry var macSyncNow: (() -> Void)?
@@ -46,6 +47,12 @@ struct YunleTodoMacApp: App {
                 .disabled(createNewListAction == nil)
             }
 
+            CommandGroup(after: .pasteboard) {
+                Button("搜索待办") { focusSearchAction?() }
+                    .keyboardShortcut("f")
+                    .disabled(focusSearchAction == nil)
+            }
+
             CommandGroup(after: .sidebar) {
                 Button("切换详情栏") {
                     toggleInspectorAction?()
@@ -87,6 +94,7 @@ struct YunleTodoMacApp: App {
         }
     }
 
+    @FocusedValue(\.macFocusSearch) private var focusSearchAction
     @FocusedValue(\.macFocusQuickAdd) private var focusQuickAddAction
     @FocusedValue(\.macCreateNewList) private var createNewListAction
     @FocusedValue(\.macSyncNow) private var syncNowAction

@@ -3,6 +3,8 @@ import SwiftUI
 struct MacTodoSidebarView: View {
     @Bindable var container: TodoAppContainer
     @Binding var activeRoute: WorkspaceRoute
+    @Binding var searchText: String
+    var isSearchFocused: FocusState<Bool>.Binding
     let onCreateList: (TodoListGroupRef?) -> Void
     let onRenameList: (TodoListItem) -> Void
     let onDeleteList: (TodoListItem) -> Void
@@ -16,6 +18,7 @@ struct MacTodoSidebarView: View {
     let onJoinSharedList: () -> Void
 
     @Environment(\.openSettings) private var openSettings
+    @State private var navigationWidth: CGFloat?
     @AppStorage("yunle.todo.macos.sharedSectionCollapsed")
     private var isSharedSectionCollapsed: Bool = false
 
@@ -23,16 +26,7 @@ struct MacTodoSidebarView: View {
         let snapshot = container.repository.snapshot
         let authSnapshot = container.authSnapshot
         let today = Date()
-        let activeTasks = snapshot.tasks.filter { !$0.value.isCompleted }
-
-        let todayCount = activeTasks.count { $0.value.isTodayOrMyDay(today: today) }
-        let importantCount = activeTasks.count { $0.value.isImportant }
-        let plannedCount = activeTasks.count { $0.value.dueDateKey != nil }
-        let overdueCount = activeTasks.count {
-            TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == .overdue
-        }
-        let inboxCount = activeTasks.count { $0.value.listId == nil }
-        let allCount = activeTasks.count
+        let counts = SidebarCounts(tasks: snapshot.tasks, today: today)
         let groupBuckets = ListGroupPreferencesStore.buildBuckets(
             lists: snapshot.lists,
             prefs: snapshot.groupPreferences
@@ -44,7 +38,7 @@ struct MacTodoSidebarView: View {
 
         let hasSharedLists = authSnapshot.status == .authenticated && !container.sharedListsStore.lists.isEmpty
 
-        List(selection: Binding<WorkspaceRoute?>(
+        let navigation = List(selection: Binding<WorkspaceRoute?>(
             get: { activeRoute },
             set: { next in
                 if let next {
@@ -53,35 +47,29 @@ struct MacTodoSidebarView: View {
             }
         )) {
             Section {
-                accountStatusCard(authSnapshot: authSnapshot, snapshot: snapshot, guestPendingCount: guestPendingCount)
-                    .listRowInsets(EdgeInsets(top: 4, leading: 4, bottom: 4, trailing: 4))
-                    .listRowSeparator(.hidden)
-            }
-
-            Section("智能视图") {
                 sidebarPersonalRow(
                     filter: .today,
-                    count: todayCount,
+                    count: counts.today,
                     badgeTone: .secondary
                 )
                 sidebarPersonalRow(
                     filter: .important,
-                    count: importantCount,
+                    count: counts.important,
                     badgeTone: .secondary
                 )
                 sidebarPersonalRow(
                     filter: .planned,
-                    count: plannedCount,
-                    badgeTone: overdueCount > 0 ? TodoColors.overdueRed : .secondary
+                    count: counts.planned,
+                    badgeTone: counts.hasOverdue ? TodoColors.overdueRed : .secondary
                 )
                 sidebarPersonalRow(
                     filter: .all,
-                    count: allCount,
+                    count: counts.all,
                     badgeTone: .secondary
                 )
                 sidebarPersonalRow(
                     filter: .inbox,
-                    count: inboxCount,
+                    count: counts.inbox,
                     badgeTone: .secondary
                 )
             }
@@ -97,13 +85,13 @@ struct MacTodoSidebarView: View {
                         index: index,
                         total: groupBuckets.count,
                         allBuckets: groupBuckets,
-                        activeTasks: activeTasks
+                        listCounts: counts.byList
                     )
                     if !bucket.isCollapsed {
                         ForEach(bucket.lists) { list in
                             customListSidebarRow(
                                 list: list,
-                                activeTasks: activeTasks,
+                                listCounts: counts.byList,
                                 authSnapshot: authSnapshot,
                                 groupBuckets: groupBuckets,
                                 indented: true
@@ -115,7 +103,7 @@ struct MacTodoSidebarView: View {
                 ForEach(ungroupedLists) { list in
                     customListSidebarRow(
                         list: list,
-                        activeTasks: activeTasks,
+                        listCounts: counts.byList,
                         authSnapshot: authSnapshot,
                         groupBuckets: groupBuckets,
                         indented: false
@@ -134,6 +122,7 @@ struct MacTodoSidebarView: View {
                     .buttonStyle(.borderless)
                     .help("新建清单 (⇧⌘N)")
                 }
+                .padding(.trailing, 8)
             }
 
             if !hasSharedLists {
@@ -141,6 +130,56 @@ struct MacTodoSidebarView: View {
             }
         }
         .listStyle(.sidebar)
+        // A non-overlay scrollbar reduces the space available to sidebar rows.
+        .onScrollGeometryChange(for: CGFloat.self) { geometry in
+            geometry.containerSize.width
+        } action: { _, width in
+            navigationWidth = width > 0 ? width : nil
+        }
+
+        VStack(spacing: 0) {
+            VStack(spacing: 12) {
+                accountHeader(authSnapshot: authSnapshot, snapshot: snapshot, guestPendingCount: guestPendingCount)
+                searchField
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: navigationWidth)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
+            navigation
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .frame(width: 18)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            TextField("搜索", text: $searchText)
+                .textFieldStyle(.plain)
+                .focused(isSearchFocused)
+                .onExitCommand {
+                    searchText = ""
+                    isSearchFocused.wrappedValue = false
+                }
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                    isSearchFocused.wrappedValue = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除搜索")
+            }
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .macInputSurface(isFocused: isSearchFocused.wrappedValue)
+        .help("在当前视图中搜索待办 (⌘F)")
     }
 
     @ViewBuilder
@@ -163,7 +202,7 @@ struct MacTodoSidebarView: View {
                                 }
                             } icon: {
                                 Image(systemName: "person.2.fill")
-                                    .foregroundStyle(TodoColors.inboxTeal)
+                                    .foregroundStyle(MacRowTint(color: TodoColors.inboxTeal))
                             }
                             .tag(WorkspaceRoute.shared(shared.id))
                         }
@@ -192,12 +231,8 @@ struct MacTodoSidebarView: View {
                         }
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                                .rotationEffect(.degrees(isSharedSectionCollapsed ? 0 : 90))
-                                .frame(width: 10)
                             Text("共享项目清单")
+                            disclosureIndicator(collapsed: isSharedSectionCollapsed)
                             if isSharedSectionCollapsed {
                                 Text("\(container.sharedListsStore.lists.count)")
                                     .font(.caption2.monospacedDigit())
@@ -211,7 +246,7 @@ struct MacTodoSidebarView: View {
                     Text("共享项目清单")
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
 
                 if authSnapshot.status == .authenticated {
                     Button {
@@ -233,7 +268,16 @@ struct MacTodoSidebarView: View {
                     .help("新建共享清单")
                 }
             }
+            .padding(.trailing, 8)
         }
+    }
+
+    private func disclosureIndicator(collapsed: Bool) -> some View {
+        Image(systemName: "chevron.right")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .rotationEffect(.degrees(collapsed ? 0 : 90))
+            .frame(width: 10)
     }
 
     @ViewBuilder
@@ -242,32 +286,30 @@ struct MacTodoSidebarView: View {
         index: Int,
         total: Int,
         allBuckets: [TodoListGroupBucket],
-        activeTasks: [TodoTaskItem]
+        listCounts: [String: Int]
     ) -> some View {
         let collapsed = bucket.isCollapsed
-        let openCount = collapsed ? bucket.openTaskCount(activeTasks: activeTasks) : 0
+        let openCount = collapsed ? bucket.lists.reduce(0) { $0 + listCounts[$1.id, default: 0] } : 0
         Button {
             withAnimation(.easeInOut(duration: 0.18)) {
                 container.repository.toggleListGroupCollapsed(groupId: bucket.group.id)
             }
         } label: {
-            HStack(spacing: 6) {
-                Image(systemName: "chevron.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .rotationEffect(.degrees(collapsed ? 0 : 90))
-                    .frame(width: 12)
+            Label {
+                HStack(spacing: 4) {
+                    Text(bucket.group.name)
+                        .lineLimit(1)
+                    disclosureIndicator(collapsed: collapsed)
+                    Spacer()
+                    if collapsed && openCount > 0 {
+                        Text("\(openCount)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } icon: {
                 Image(systemName: "folder")
                     .foregroundStyle(.secondary)
-                Text(bucket.group.name)
-                    .font(.subheadline.weight(.medium))
-                    .lineLimit(1)
-                Spacer()
-                if collapsed && openCount > 0 {
-                    Text("\(openCount)")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(.secondary)
-                }
             }
             .contentShape(Rectangle())
         }
@@ -308,12 +350,12 @@ struct MacTodoSidebarView: View {
     @ViewBuilder
     private func customListSidebarRow(
         list: TodoListItem,
-        activeTasks: [TodoTaskItem],
+        listCounts: [String: Int],
         authSnapshot: AuthSnapshot,
         groupBuckets: [TodoListGroupBucket],
         indented: Bool
     ) -> some View {
-        let count = activeTasks.count { $0.value.listId == list.id }
+        let count = listCounts[list.id, default: 0]
         sidebarPersonalRow(
             filter: .customList(list.id),
             titleOverride: list.value.title,
@@ -404,40 +446,51 @@ struct MacTodoSidebarView: View {
                 if count > 0 {
                     Text("\(count)")
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(badgeTone)
+                        .foregroundStyle(MacRowTint(color: badgeTone))
                 }
             }
         } icon: {
             Image(systemName: filter.symbolName)
-                .foregroundStyle(MacTodoFilterHelper.tint(for: filter))
+                .foregroundStyle(MacRowTint(color: MacTodoFilterHelper.tint(for: filter)))
         }
         .tag(WorkspaceRoute.personal(filter))
     }
 
     @ViewBuilder
-    private func accountStatusCard(
+    private func accountHeader(
         authSnapshot: AuthSnapshot,
         snapshot: TodoUiSnapshot,
         guestPendingCount: Int
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
-                Image(systemName: statusIcon(for: authSnapshot.status))
-                    .font(.title3)
-                    .foregroundStyle(statusColor(for: authSnapshot.status))
-                    .frame(width: 28, height: 28)
+                if authSnapshot.status != .guest, let uid = authSnapshot.uid {
+                    MacSharedMemberAvatar(
+                        displayName: authSnapshot.displayName,
+                        uid: uid,
+                        avatarUrl: authSnapshot.avatarUrl,
+                        size: 36
+                    )
+                    .id(uid)
+                    .accessibilityHidden(true)
+                } else {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.system(size: 34))
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                }
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(statusTitle(for: authSnapshot))
-                        .font(.subheadline.weight(.semibold))
+                        .font(.headline)
                         .lineLimit(1)
                     Text(statusSubtitle(for: authSnapshot, snapshot: snapshot))
-                        .font(.caption2)
+                        .font(.caption)
                         .foregroundStyle(authSnapshot.status == .reauthRequired ? TodoColors.overdueRed : .secondary)
                         .lineLimit(1)
                 }
 
-                Spacer()
+                Spacer(minLength: 0)
 
                 if authSnapshot.status == .guest {
                     Button("登录") {
@@ -485,24 +538,6 @@ struct MacTodoSidebarView: View {
                 .disabled(authSnapshot.busy)
             }
         }
-        .padding(8)
-        .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-    }
-
-    private func statusIcon(for status: AuthStatus) -> String {
-        switch status {
-        case .authenticated: return "checkmark.icloud.fill"
-        case .reauthRequired: return "exclamationmark.icloud.fill"
-        case .guest: return "desktopcomputer"
-        }
-    }
-
-    private func statusColor(for status: AuthStatus) -> Color {
-        switch status {
-        case .authenticated: return TodoColors.todayGreen
-        case .reauthRequired: return TodoColors.overdueRed
-        case .guest: return TodoColors.accent
-        }
     }
 
     private func statusTitle(for auth: AuthSnapshot) -> String {
@@ -518,17 +553,51 @@ struct MacTodoSidebarView: View {
     private func statusSubtitle(for auth: AuthSnapshot, snapshot: TodoUiSnapshot) -> String {
         switch auth.status {
         case .guest:
-            return "仅保存在本机 · 登录后可云同步"
+            return "登录后可云同步"
         case .reauthRequired:
             return "登录已过期，需重新授权"
         case .authenticated:
-            if container.repository.syncState.isSyncing {
+            let state = container.repository.syncState
+            if let issue = MacSyncIssue(offline: container.isOffline, state: state, snapshot: snapshot) {
+                return issue.title
+            }
+            if state.isSyncing {
                 return "正在同步…"
             }
             if snapshot.pendingMutationCount > 0 {
                 return "待同步 \(snapshot.pendingMutationCount) 项"
             }
             return "云同步已就绪"
+        }
+    }
+}
+
+private struct SidebarCounts {
+    var today = 0
+    var important = 0
+    var planned = 0
+    var hasOverdue = false
+    var inbox = 0
+    var all = 0
+    var byList: [String: Int] = [:]
+
+    init(tasks: [TodoTaskItem], today date: Date) {
+        for item in tasks where !item.value.isCompleted {
+            let task = item.value
+            all += 1
+            if task.isTodayOrMyDay(today: date) { today += 1 }
+            if task.isImportant { important += 1 }
+            if let due = task.dueDateKey {
+                planned += 1
+                if !hasOverdue {
+                    hasOverdue = TodoDateUtils.bucketForDueDate(due, today: date) == .overdue
+                }
+            }
+            if let id = task.listId {
+                byList[id, default: 0] += 1
+            } else {
+                inbox += 1
+            }
         }
     }
 }

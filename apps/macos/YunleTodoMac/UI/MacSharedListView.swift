@@ -3,8 +3,9 @@ import SwiftUI
 struct MacSharedListView: View {
     let listId: String
     @Bindable var store: SharedListsStore
+    @Binding var searchText: String
     @Binding var selection: MacTodoSelection?
-    @Binding var isInspectorPresented: Bool
+    let onToggleInspector: () -> Void
 
     @State private var quickAddTitle: String = ""
     @State private var isSubmittingQuickAdd: Bool = false
@@ -49,7 +50,14 @@ struct MacSharedListView: View {
         let summary = store.lists.first(where: { $0.id == listId })
         let snapshot = store.snapshotsByListId[listId]
         let isLoading = store.loadingSnapshotIds.contains(listId) && snapshot == nil
-        let tasks = (snapshot?.tasks ?? []).filter { $0.deletedAt == nil && $0.value != nil }
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tasks = (snapshot?.tasks ?? []).filter { task in
+            guard task.deletedAt == nil, let value = task.value else { return false }
+            return query.isEmpty || value.title.localizedCaseInsensitiveContains(query)
+                || value.body?.content.localizedCaseInsensitiveContains(query) == true
+                || value.checklistItems?.contains { $0.displayName.localizedCaseInsensitiveContains(query) } == true
+                || TodoTagHelper.matchesSearch(tags: value.tags ?? [], query: query)
+        }
         let currentListTags = TodoTagHelper.tagCountsFromLists(tasks.compactMap { $0.value?.tags })
         let currentGroupTags = TodoTagHelper.normalizeGroupTags(snapshot?.list.groupTags ?? summary?.groupTags ?? [])
         let uncategorizedCount = tasks.filter {
@@ -88,7 +96,8 @@ struct MacSharedListView: View {
                 displayedActiveTasks,
                 tagsForItem: { $0.value?.tags ?? [] },
                 groupTags: currentGroupTags,
-                tagFilter: tagFilter
+                tagFilter: tagFilter,
+                searchQuery: query
             )
             : []
         let membersByUid = Dictionary(
@@ -182,7 +191,10 @@ struct MacSharedListView: View {
 
                         if groupedTagBuckets.isEmpty && displayedActiveTasks.isEmpty && displayedCompletedTasks.isEmpty {
                             Section {
-                                if tagFilter != .all {
+                                if !query.isEmpty {
+                                    ContentUnavailableView.search(text: query)
+                                        .listRowSeparator(.hidden)
+                                } else if tagFilter != .all {
                                     ContentUnavailableView {
                                         Label(
                                             tagFilter == .uncategorized
@@ -390,9 +402,10 @@ struct MacSharedListView: View {
                             Image(systemName: "plus.circle.fill")
                                 .font(.title3)
                                 .foregroundStyle(TodoColors.inboxTeal)
-                            TextField("添加共享待办（支持 #标签）…", text: $quickAddTitle)
+                            TextField("添加共享待办…", text: $quickAddTitle)
                                 .textFieldStyle(.plain)
                                 .focused($isQuickAddFocused)
+                                .help("输入 #标签 为待办添加标签")
                                 .disabled(isSubmittingQuickAdd)
                                 .onSubmit {
                                     Task { await submitQuickAdd() }
@@ -426,8 +439,8 @@ struct MacSharedListView: View {
                             }
                         }
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .macGlassSurface(cornerRadius: 12)
+                        .padding(.vertical, 11)
+                        .macInputSurface(isFocused: isQuickAddFocused)
                     }
                     .padding(.horizontal, 14)
                     .padding(.bottom, 10)
@@ -480,7 +493,7 @@ struct MacSharedListView: View {
                 }
 
                 Button {
-                    isInspectorPresented.toggle()
+                    onToggleInspector()
                 } label: {
                     Label("详情栏", systemImage: "sidebar.right")
                 }

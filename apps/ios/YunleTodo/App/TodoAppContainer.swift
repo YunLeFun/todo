@@ -120,7 +120,7 @@ final class TodoAppContainer {
     private var authObserverId: UUID?
     private var lastAppliedAuthKey: (status: AuthStatus, uid: String?, sessionId: String?)?
     private var pathMonitor: NWPathMonitor?
-    private var wasOffline = false
+    var isOffline: Bool { lastNetworkPath?.isSatisfied == false }
     private var lastNetworkPath: NetworkPathSignature?
 
     init(
@@ -997,18 +997,15 @@ final class TodoAppContainer {
     func handleNetworkPathChange(_ signature: NetworkPathSignature) {
         guard let previous = lastNetworkPath else {
             lastNetworkPath = signature
-            wasOffline = !signature.isSatisfied
             return
         }
         guard signature.isSatisfied else {
-            wasOffline = true
             lastNetworkPath = signature
             return
         }
 
-        let recoveredFromOffline = wasOffline
+        let recoveredFromOffline = isOffline
         let routeChanged = (previous != signature)
-        wasOffline = false
         lastNetworkPath = signature
         guard recoveredFromOffline || routeChanged else { return }
 

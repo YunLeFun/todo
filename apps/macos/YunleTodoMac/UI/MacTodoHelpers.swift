@@ -152,4 +152,15 @@ extension View {
     func macBottomSafeAreaBar<BarContent: View>(@ViewBuilder content: @escaping () -> BarContent) -> some View {
         modifier(MacBottomSafeAreaBarModifier(barContent: content))
     }
+
+    func macInputSurface(isFocused: Bool) -> some View {
+        macGlassSurface(cornerRadius: 24)
+            .overlay {
+                if isFocused {
+                    Capsule()
+                        .strokeBorder(Color.accentColor.opacity(0.75), lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+            }
+    }
 }
