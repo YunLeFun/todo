@@ -413,15 +413,11 @@ struct MacAccountSettingsView: View {
             Section("云待办 macOS") {
                 LabeledContent("版本", value: "\(version) (\(build))")
 
-                if let webUrl = URL(string: TodoConfig.webOrigin), !TodoConfig.webOrigin.isEmpty {
-                    Button("打开网页版（\(TodoConfig.webOrigin)）") {
-                        openURL(webUrl)
-                    }
+                if let url = URL(string: TodoConfig.webOrigin), let host = url.host {
+                    aboutLink("打开网页版", subtitle: host, icon: .system("safari"), url: url)
                 }
-                if let privacyUrl = URL(string: TodoConfig.privacyPolicyUrl), !TodoConfig.privacyPolicyUrl.isEmpty {
-                    Button("隐私政策") {
-                        openURL(privacyUrl)
-                    }
+                if let url = URL(string: TodoConfig.privacyPolicyUrl), let host = url.host {
+                    aboutLink("隐私政策", subtitle: host, icon: .system("hand.raised"), url: url)
                 }
             }
 
@@ -448,5 +444,12 @@ struct MacAccountSettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private func aboutLink(_ title: String, subtitle: String, icon: SupportMenuIcon, url: URL) -> some View {
+        Link(destination: url) {
+            SupportAboutLabel(title, subtitle: subtitle, icon: icon)
+        }
+        .buttonStyle(.plain)
     }
 }
