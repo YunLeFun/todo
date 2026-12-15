@@ -41,6 +41,8 @@
 
 ### GitHub Releases
 
+- Windows 10 2004 及以上版本可使用独立版 `yuntodo-windows-x64.zip` 或 `yuntodo-windows-arm64.zip`。解压到固定目录后运行 `YunTodo.exe`，无需安装运行时。ZIP 未签名，可通过 `SHA256SUMS-windows.txt` 核对下载。登录时为当前用户注册 OAuth 回调，移动目录后请重新发起登录。小组件、开机启动和系统提醒建议使用 MSIX 版。
+
 - 推送 `windows-v*` 标签会发布到 [GitHub Releases](https://github.com/YunLeFun/todo/releases)。例如 `windows-v0.2.0` 对应包版本 `0.2.0.0`。手动运行 `.github/workflows/release-windows.yml` 默认只生成产物，启用 `publish_release` 时必须提供 `tag`。可通过 `version` 覆盖为四段版本号，标签未提供版本时默认 `0.2.0.0`。
 - 发布产物包括 `yuntodo-windows.msixbundle`、带标签或版本后缀的 Bundle 副本、`yuntodo-windows-x64.msix`、`yuntodo-windows-arm64.msix` 和 `SHA256SUMS-windows.txt`。安装包内含 .NET 10 运行时，校验文件记录最终产物的 SHA-256。
 - 同时配置 `WINDOWS_CERT_PFX_BASE64` 与 `WINDOWS_CERT_PASSWORD` 两个仓库 secrets 可启用 Authenticode 签名。签名证书的 Subject 必须与包的 Publisher 完全一致，侧载设备必须信任证书。可通过 `WINDOWS_TIMESTAMP_URL` 仓库变量覆盖时间戳服务。未签名产物可用于商店提交，常规侧载需要先签名，并按需安装 Windows App SDK 运行时依赖。[MSIX 签名说明](https://learn.microsoft.com/en-us/windows/msix/package/sign-msix-package-guide)

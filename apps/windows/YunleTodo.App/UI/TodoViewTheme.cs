@@ -142,17 +142,27 @@ public static class TodoViewTheme
         if (tagColorScope is null) return -1;
         var key = TodoTagHelper.TagKey(tag);
         if (TagColors.TryGetValue(key, out var index)) return index;
-        var settings = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
-        return TagColors[key] = settings.TryGetValue(TagColorKey(key), out var saved)
-            && saved is int value && value >= 0 && value < TagPalette.Length ? value : -1;
+#if YUNTODO_UNPACKAGED
+        using var settings = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\YunLeFun\YunTodo\TagColors");
+        var saved = settings?.GetValue(TagColorKey(key));
+#else
+        Windows.Storage.ApplicationData.Current.LocalSettings.Values.TryGetValue(TagColorKey(key), out var saved);
+#endif
+        return TagColors[key] = saved is int value && value >= 0 && value < TagPalette.Length ? value : -1;
     }
 
     public static void SetTagColor(string tag, int index)
     {
         var key = TodoTagHelper.TagKey(tag);
+#if YUNTODO_UNPACKAGED
+        using var settings = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(@"Software\YunLeFun\YunTodo\TagColors");
+        if (index < 0) settings.DeleteValue(TagColorKey(key), throwOnMissingValue: false);
+        else settings.SetValue(TagColorKey(key), index);
+#else
         var settings = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
         if (index < 0) settings.Remove(TagColorKey(key));
         else settings[TagColorKey(key)] = index;
+#endif
         TagColors[key] = index;
         s_tagBadgeCache?.Clear();
     }

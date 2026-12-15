@@ -17,6 +17,7 @@
     <UseWinUI>true</UseWinUI>
     <EnableMsixTooling>true</EnableMsixTooling>
     <WindowsPackageType>MSIX</WindowsPackageType>
+    <DefineConstants Condition="'$(WindowsPackageType)' == 'None'">$(DefineConstants);YUNTODO_UNPACKAGED</DefineConstants>
     <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
   </PropertyGroup>
 

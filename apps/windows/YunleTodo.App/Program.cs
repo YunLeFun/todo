@@ -7,7 +7,11 @@ namespace YunleTodo.App;
 
 public static class Program
 {
+#if YUNTODO_UNPACKAGED
+    private const string MainInstanceKey = "fun.yunle.todo.unpacked";
+#else
     private const string MainInstanceKey = "fun.yunle.todo.main";
+#endif
 
     [STAThread]
     public static int Main(string[] args)

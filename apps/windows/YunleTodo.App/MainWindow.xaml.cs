@@ -2339,6 +2339,17 @@ public sealed partial class MainWindow : Window
     private async void OnSignInClick(object sender, RoutedEventArgs e) =>
         await RunSignInFlowAsync(AuthSignInMode.Standard);
 
+    private async Task<Uri> AuthenticateInBrowserAsync(Uri authorizationUri)
+    {
+#if YUNTODO_UNPACKAGED
+        // ZIP distributions have no manifest to register the browser callback.
+        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("无法获取应用路径");
+        Microsoft.Windows.AppLifecycle.ActivationRegistrationManager.RegisterForProtocolActivation(
+            TodoDeploymentConfig.WindowsRedirectScheme, executable + ",0", "云待办", executable);
+#endif
+        return await _app.AuthBroker.AuthenticateAsync(authorizationUri);
+    }
+
     private async Task RunSignInFlowAsync(AuthSignInMode mode)
     {
         SignInButton.IsEnabled = false;
@@ -2346,7 +2357,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var pending = await _app.Coordinator.AuthClient.BeginSignInAsync(mode);
-            var callbackUri = await _app.AuthBroker.AuthenticateAsync(pending.AuthorizationUri);
+            var callbackUri = await AuthenticateInBrowserAsync(pending.AuthorizationUri);
             var snapshot = await _app.Coordinator.AuthClient.CompleteCallbackAsync(callbackUri, pending.AttemptId);
             ResetWorkspaceUiCachesForAccountSwitch();
             await _app.HandleAuthStateTransitionAsync(snapshot, triggerSync: true);
@@ -2571,7 +2582,7 @@ public sealed partial class MainWindow : Window
         {
             var accountClient = _app.Coordinator.CreateAccountClient();
             var pending = accountClient.BeginStepUpAuthorization();
-            var callbackUri = await _app.AuthBroker.AuthenticateAsync(pending.AuthorizationUri);
+            var callbackUri = await AuthenticateInBrowserAsync(pending.AuthorizationUri);
             var stepUp = await accountClient.CompleteStepUpAuthorizationAsync(callbackUri, pending, subject);
             var status = await accountClient.GetDeletionStatusAsync(stepUp.AccessToken);
 

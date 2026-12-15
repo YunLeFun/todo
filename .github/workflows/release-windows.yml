@@ -208,9 +208,58 @@ jobs:
           path: ${{ runner.temp }}/msix-artifact/*.msix
           if-no-files-found: error
 
+  package-zip:
+    name: Build standalone ZIP (${{ matrix.platform }})
+    needs: windows-core
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [x64, ARM64]
+    steps:
+      - name: Checkout todo repository
+        uses: actions/checkout@v4
+        with:
+          path: todo
+
+      - name: Checkout sibling YunLeFun/ylf SDK
+        uses: actions/checkout@v4
+        with:
+          repository: YunLeFun/ylf
+          path: ylf
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Publish self-contained Windows desktop client
+        shell: pwsh
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          VERSION: ${{ needs.windows-core.outputs.version }}
+        run: |
+          $arch = $env:PLATFORM.ToLowerInvariant()
+          $dir = Join-Path $env:RUNNER_TEMP 'standalone'
+          dotnet publish todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -r "win-$arch" `
+            --self-contained -p:Platform=$env:PLATFORM -p:Version=$env:VERSION -p:WindowsPackageType=None `
+            -p:WindowsAppSDKSelfContained=true -p:GenerateAppxPackageOnBuild=false -p:DebugType=None -o $dir
+          if ($LASTEXITCODE) { throw 'Standalone publish failed.' }
+          foreach ($file in 'YunTodo.exe','YunTodo.dll','YunTodo.pri','Microsoft.UI.Xaml.dll','coreclr.dll') {
+            if (!(Test-Path -LiteralPath (Join-Path $dir $file))) { throw "Missing $file" }
+          }
+          [IO.Compression.ZipFile]::CreateFromDirectory($dir, (Join-Path $env:RUNNER_TEMP "yuntodo-windows-$arch.zip"))
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: standalone-${{ matrix.platform }}
+          path: ${{ runner.temp }}/yuntodo-windows-*.zip
+          compression-level: 0
+          if-no-files-found: error
+
   bundle-and-release:
     name: Bundle MSIX and publish release assets
-    needs: [windows-core, package-msix]
+    needs: [windows-core, package-msix, package-zip]
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -291,6 +340,13 @@ jobs:
           $pfx = Join-Path $env:RUNNER_TEMP 'yuntodo-signing.pfx'
           if (Test-Path -LiteralPath $pfx -PathType Leaf) { Remove-Item -LiteralPath $pfx -Force }
 
+      - name: Collect standalone downloads
+        uses: actions/download-artifact@v4
+        with:
+          pattern: standalone-*
+          merge-multiple: true
+          path: release-assets
+
       - name: Generate SHA-256 checksums
         shell: pwsh
         env:
@@ -299,6 +355,9 @@ jobs:
           Copy-Item -LiteralPath 'release-assets/yuntodo-windows.msixbundle' `
             -Destination "release-assets/yuntodo-windows-$env:ASSET_VERSION.msixbundle" -Force
           $packages = Get-ChildItem -Path 'release-assets/*' -File -Include '*.msix', '*.msixbundle' | Sort-Object Name
+          foreach ($arch in 'x64','arm64') {
+            $packages += Get-Item -LiteralPath "release-assets/yuntodo-windows-$arch.zip" -ErrorAction Stop
+          }
           $checksums = foreach ($package in $packages) {
             $hash = Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256
             "$($hash.Hash.ToLowerInvariant())  $($package.Name)"
@@ -330,6 +389,8 @@ jobs:
           }
           $notes = @"
           <!-- windows-assets:start -->
+          - Windows 10 2004 及以上版本可下载独立版 ZIP。Intel / AMD 设备选择 ``yuntodo-windows-x64.zip``，ARM 设备选择 ``yuntodo-windows-arm64.zip``。完整解压后运行 ``YunTodo.exe``，无需单独安装 .NET 或 Windows App SDK。
+          - ZIP 版未签名，Windows 可能提示未知发布者。首次登录时会注册浏览器回调。小组件和开机启动依赖 MSIX。
           - ``yuntodo-windows.msixbundle`` 包含 x64 和 ARM64，可用于 Partner Center 的 Microsoft Store 提交。另附带版本标记的副本。
           - 可按设备架构下载 ``yuntodo-windows-x64.msix`` 或 ``yuntodo-windows-arm64.msix``。侧载时如缺少依赖，请安装适用架构的 Windows App SDK 1.8 运行时。
           - 使用 ``SHA256SUMS-windows.txt`` 校验下载文件。$signingNotes
