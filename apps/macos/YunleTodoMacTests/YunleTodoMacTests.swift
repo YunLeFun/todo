@@ -7,6 +7,12 @@ import class YunleAuth.InMemorySharedAccountHintStorage
 nonisolated final class YunleTodoMacTests: XCTestCase {
     private actor MockTodoApiClient: TodoApiClientProtocol {
         var failNextMutationWith402TaskId: String?
+        private var nextApplyError: Error?
+
+        func failNextApply(with error: Error) {
+            nextApplyError = error
+        }
+
         var appliedMutationIds: [String] = []
 
         func setFailNextMutation402(taskId: String?) {
@@ -31,6 +37,10 @@ nonisolated final class YunleTodoMacTests: XCTestCase {
             expectedUid: String?,
             expectedSessionId: String?
         ) async throws -> MutationSuccessResponse {
+            if let error = nextApplyError {
+                nextApplyError = nil
+                throw error
+            }
             if mutation.id == failNextMutationWith402TaskId, mutation.kind == .task {
                 throw TodoApiError(status: 402, code: "task_limit_exceeded", message: "任务数量已达上限")
             }
@@ -312,6 +322,52 @@ nonisolated final class YunleTodoMacTests: XCTestCase {
         XCTAssertEqual(cleared.myDayOpenCount, 0)
         XCTAssertEqual(cleared.overdueCount, 0)
         XCTAssertEqual(cleared.totalOpenCount, 1)
+    }
+
+    @MainActor
+    func testCancelledSyncKeepsCompletedTaskQueuedWithoutWarning() async throws {
+        let suite = "fun.yunle.todo.mac.tests.\(UUID().uuidString.lowercased())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let dbUrl = FileManager.default.temporaryDirectory
+            .appendingPathComponent("yunle-mac-cancel-\(UUID().uuidString.lowercased()).sqlite")
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dbUrl)
+        }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbUrl)
+        let api = MockTodoApiClient()
+        let repo = TodoRepository(
+            localStore: store,
+            syncEngine: TodoSyncEngine(localStore: store, apiClient: api),
+            activeUidDefaults: defaults, onDataChanged: {}
+        )
+
+        repo.setActiveSession(uid: "test", sessionId: "session")
+        let task = try XCTUnwrap(repo.createTask(title: "测试勾选"))
+        _ = try XCTUnwrap(repo.toggleTaskCompleted(taskId: task.id))
+        let notice = SyncNotice(id: "conflict", kind: .conflict, message: "冲突")
+        let cancellations: [Error] = [
+            URLError(.cancelled), CancellationError(),
+            SyncRunFailure(underlying: URLError(.cancelled), notices: [notice])
+        ]
+        for error in cancellations {
+            await api.failNextApply(with: error)
+            if case .success = await repo.syncNow() { XCTFail("Cancelled sync reported success") }
+            XCTAssertNil(repo.syncState.lastError)
+            XCTAssertFalse(repo.syncState.isSyncing)
+            XCTAssertTrue(repo.snapshot.deferredTaskErrors.isEmpty)
+            XCTAssertTrue(try XCTUnwrap(repo.snapshot.tasks.first).value.isCompleted)
+            XCTAssertGreaterThan(repo.snapshot.pendingMutationCount, 0)
+        }
+        XCTAssertEqual(repo.syncState.notices, [notice])
+
+        await api.failNextApply(with: URLError(.timedOut))
+        _ = await repo.syncNow()
+        XCTAssertNotNil(repo.syncState.lastError)
+        _ = try await repo.syncNow().get()
+        XCTAssertNil(repo.syncState.lastError)
+        XCTAssertEqual(repo.snapshot.pendingMutationCount, 0)
     }
 
     @MainActor

@@ -83,6 +83,8 @@ final class TodoRepository {
     private(set) var activeSessionId: String?
     private(set) var lastActionError: String?
 
+    @ObservationIgnored private var syncGeneration = 0
+
     private var isLocalOnly: Bool {
         activeUid == TodoConfig.localUid
     }
@@ -177,6 +179,8 @@ final class TodoRepository {
             return .failure(NSError(domain: "YunleTodo", code: 0, userInfo: [NSLocalizedDescriptionKey: "当前处于本地离线模式"]))
         }
 
+        syncGeneration += 1
+        let generation = syncGeneration
         syncState.isSyncing = true
         syncState.lastError = nil
 
@@ -192,6 +196,17 @@ final class TodoRepository {
                 onDataChanged()
             }
             return .success(result)
+        } catch where TodoSyncEngine.isCancellation(error) {
+            if activeUid == uid && activeSessionId == sessionId {
+                if generation == syncGeneration {
+                    snapshot = buildSnapshot(uid: uid)
+                    syncState.isSyncing = false
+                }
+                if let failure = error as? SyncRunFailure {
+                    syncState.notices.append(contentsOf: failure.notices)
+                }
+            }
+            return .failure(error)
         } catch let failure as SyncRunFailure {
             let underlying = failure.underlying
             if underlying is SessionSwitchedError {

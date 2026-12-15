@@ -81,6 +81,13 @@ private actor AsyncPartitionGate {
 
 /// Offline-first `/v1/todos` sync engine operating strictly inside a per-UID partition.
 nonisolated final class TodoSyncEngine: @unchecked Sendable {
+    static func isCancellation(_ error: Error) -> Bool {
+        let cause = (error as? SyncRunFailure)?.underlying ?? error
+        if cause is CancellationError { return true }
+        let nsError = cause as NSError
+        return nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
+    }
+
     private static let permanentRejectionStatuses: Set<Int> = [400, 404, 413, 422]
 
     private let localStore: TodoLocalStore
@@ -319,6 +326,10 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
             } catch let error as ReauthRequiredError {
                 throw wrapWithNoticesIfNeeded(error, notices: notices)
             } catch {
+                // Leave the queued edit intact when a newer sync supersedes this request.
+                if Self.isCancellation(error) {
+                    throw wrapWithNoticesIfNeeded(error, notices: notices)
+                }
                 if isRetriable(error) {
                     inFlightMutation.lastError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
                     try? localStore.putMutation(inFlightMutation)
