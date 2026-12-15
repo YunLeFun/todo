@@ -180,10 +180,10 @@ pnpm macos:build
 
 官方线上仍保持分离架构：前端 SPA（`todo.yunle.fun`）部署在 EdgeOne Pages，后端（`todo-api.yunle.fun`）作为广州主机上的独立 Hono 容器对接现有 PostgreSQL `yunlefun_todos`（`todo_sync.*`）。
 
-广州生产环境由 Dokploy 的 `yunlefun-auth-hhup5l` 项目管理，Compose 文件位于 `/etc/dokploy/compose/yunlefun-auth-hhup5l/code/docker-compose.yml`。替换认证容器时同时部署 `issuer` 和 `resource`。发布后必须从网关检查 `/health` 返回 200、匿名请求 `/v1/todos/sync` 返回 401。容器内自检无法发现仍挂在旧网络空间的实例。生产机的 `yunlefun-todo-network.timer` 会检查并修复这种错位，详见[认证发布与待办联动操作手册](https://github.com/YunLeFun/infra/blob/main/docs/runbook.md#广州认证发布与待办-api-联动)。
+广州生产环境由 Dokploy 的 `yunlefun-auth-hhup5l` 项目管理，Compose 文件位于 `/etc/dokploy/compose/yunlefun-auth-hhup5l/code/docker-compose.yml`。自 2026-12-16 起，认证与待办分别拥有独立网络空间。发布前核对 Dokploy 部署源和当前镜像，发布后从网关检查 `/health` 返回 200、匿名请求 `/v1/todos/sync` 返回 401，并验证账号状态查询。详见[认证发布与待办联动操作手册](https://github.com/YunLeFun/infra/blob/main/docs/runbook.md#广州认证发布与待办-api-联动)。
 
-- `issuer` 与 `resource`（即待办 API 容器）通过 `network_mode: service:issuer` 共享网络命名空间，使待办服务可通过本机回环调用内部账号状态接口 `AUTH_STATUS_URL=http://127.0.0.1:3001/internal/account-status`（配置来自 `sync.env`）。
-- Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 中的统一 `Host(\`todo-api.yunle.fun\`)` 路由（`priority: 130`，TLS `letsencrypt`）将请求转发至 `http://yunlefun-auth:9000`（同网络命名空间下的 `resource` 容器）；若启用了内部存储聚合接口 `GET /internal/storage/usage`（供主站服务使用 `TODO_ATTACHMENT_QUOTA_SECRET` Bearer 鉴权调用），建议同步在 Traefik / 网关层拦截来自公网的 `/internal/*` 路径作为纵深防御。
+- `issuer` 和 `resource` 同时加入 ingress 和项目专用的内部 status 网络。待办通过 `http://auth-status:3001/internal/account-status` 查询账号状态。私网别名仅配置在 status 上。认证重建无需重建待办，认证不可用期间依赖状态查询的请求仍可能失败。
+- Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 的统一域名路由（优先级 130，TLS `letsencrypt`）将请求转发至 `http://yunlefun-todo:9000`；若启用了内部存储聚合接口 `GET /internal/storage/usage`（供主站服务使用 `TODO_ATTACHMENT_QUOTA_SECRET` Bearer 鉴权调用），建议同步在 Traefik / 网关层拦截来自公网的 `/internal/*` 路径作为纵深防御。
 
 构建独立部署产物（生产镜像统一命名为 `yunlefun/todo:<tag>`，生成的 `Dockerfile` 会在构建阶段执行 `RUN node dist/entry-node.js --check` 以校验运行时依赖与启动链路，避免缺包镜像上线）：
 
