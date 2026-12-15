@@ -258,6 +258,12 @@ fun TodoHomeScreen(
         mutableStateOf(TodoTagHelper.TaskViewMode.fromWire(viewModePrefs.getString(viewModeStorageKey, null)))
     }
     var editingTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+    fun switchFilter(key: String) {
+        if (key != filterKey) {
+            editingTaskId = null
+            filterKey = key
+        }
+    }
     var showCreateListDialog by rememberSaveable { mutableStateOf(false) }
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSyncSheet by rememberSaveable { mutableStateOf(false) }
@@ -315,7 +321,7 @@ fun TodoHomeScreen(
             val activeSharedId = filterKey.removePrefix("shared:")
             val missing = !sharedState.isLoadingInventory && sharedState.lists.none { it.id == activeSharedId }
             if (authSnapshot.status != `fun`.yunle.todo.auth.AuthStatus.AUTHENTICATED || missing) {
-                filterKey = "today"
+                switchFilter("today")
                 isShowingListsOverview = true
             }
         }
@@ -344,17 +350,17 @@ fun TodoHomeScreen(
 
     LaunchedEffect(initialTaskId, initialFilterKey) {
         if (!initialFilterKey.isNullOrBlank()) {
-            filterKey = initialFilterKey
+            switchFilter(initialFilterKey)
             isShowingListsOverview = false
             isSearchOpen = false
             searchQuery = ""
             onConsumedInitialFilter()
         }
         if (!initialTaskId.isNullOrBlank()) {
-            editingTaskId = initialTaskId.lowercase()
             if (initialFilterKey.isNullOrBlank()) {
-                filterKey = "all"
+                switchFilter("all")
             }
+            editingTaskId = initialTaskId.lowercase()
             isShowingListsOverview = false
             onConsumedInitialTask()
         }
@@ -478,7 +484,7 @@ fun TodoHomeScreen(
     }
 
     fun selectFilter(nextKey: String) {
-        filterKey = nextKey
+        switchFilter(nextKey)
         isSearchOpen = false
         searchQuery = ""
         isShowingListsOverview = false
@@ -1051,7 +1057,7 @@ fun TodoHomeScreen(
                     val deletingActive = filterKey == "list:${managingList.id}"
                     repository.deleteList(managingList.id)
                     if (deletingActive) {
-                        filterKey = "today"
+                        switchFilter("today")
                         isSearchOpen = false
                         searchQuery = ""
                         if (!isExpanded) {

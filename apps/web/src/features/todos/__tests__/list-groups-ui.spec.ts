@@ -29,6 +29,20 @@ describe('list group UI components', () => {
     setActivePinia(createPinia())
   })
 
+  it('clears task details only when the navigation target changes', () => {
+    setActivePinia(createPinia())
+    const store = useTodoStore()
+    store.activeNav = { type: 'list', listId: 'a' }
+    store.selectedTaskId = 'task'
+    store.activeNav = { type: 'list', listId: 'a' }
+    expect(store.selectedTaskId).toBe('task')
+    store.activeNav = { type: 'list', listId: 'b' }
+    expect(store.selectedTaskId).toBeNull()
+    store.selectedTaskId = 'other'
+    store.activeNav = { type: 'smart', key: 'today' }
+    expect(store.selectedTaskId).toBeNull()
+  })
+
   it('supports selecting and clearing group on ListDialog including moving out of the last group', async () => {
     const submitted: Array<{ title: string, groupId: string | null }> = []
     const container = document.createElement('div')

@@ -246,6 +246,33 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task NavigationOnlyDismissesDetailsWhenTheViewChanges()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(TodoPartitionKey.Guest());
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => new DateOnly(2026, 12, 14));
+        var first = await vm.CreateListAsync("A");
+        var second = await vm.CreateListAsync("B");
+        await vm.QuickAddTaskAsync("任务 #Bug");
+        var task = Assert.Single(vm.ActiveTasks);
+        vm.SelectTask(task);
+        vm.SelectCustomList(second!);
+        await vm.ReloadSnapshotAsync();
+        Assert.Equal(task.Id, vm.SelectedTask?.Id);
+        vm.SelectCustomList(first!);
+        Assert.Null(vm.SelectedTask);
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+        vm.SelectTask(task);
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+        Assert.NotNull(vm.SelectedTask);
+        vm.SelectTagFilter("Bug");
+        Assert.Null(vm.SelectedTask);
+        vm.SelectTask(task);
+        vm.SelectSmartFilter(TodoSmartFilter.All);
+        Assert.Null(vm.SelectedTask);
+    }
+
+    [Fact]
     public async Task ViewModelSupportsDiscriminatedTagFilterPerViewModesAndQuickAddTags()
     {
         var today = new DateOnly(2026, 12, 14);

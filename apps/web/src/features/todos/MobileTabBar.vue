@@ -16,7 +16,6 @@ const tabs: Array<{ key: SmartViewKey, label: string, icon: string }> = [
 
 function selectTab(key: SmartViewKey) {
   store.activeNav = { type: 'smart', key }
-  store.selectedTaskId = null
 }
 </script>
 

@@ -184,19 +184,31 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public TodoSmartFilter CurrentFilter
     {
         get => _currentFilter;
-        private set => SetProperty(ref _currentFilter, value);
+        private set
+        {
+            if (SetProperty(ref _currentFilter, value) && SelectedTask is not null)
+                SelectTask(null);
+        }
     }
 
     public string? SelectedListId
     {
         get => _selectedListId;
-        private set => SetProperty(ref _selectedListId, value);
+        private set
+        {
+            if (SetProperty(ref _selectedListId, value) && SelectedTask is not null)
+                SelectTask(null);
+        }
     }
 
     public string? SelectedTagFilter
     {
         get => _selectedTagFilter;
-        private set => SetProperty(ref _selectedTagFilter, value);
+        private set
+        {
+            if (SetProperty(ref _selectedTagFilter, value) && SelectedTask is not null)
+                SelectTask(null);
+        }
     }
 
     public TodoTaskItem? SelectedTask

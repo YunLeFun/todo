@@ -119,6 +119,7 @@ struct TodoRootView: View {
             quickCopyBannerListId = nil
         }
         .onChange(of: activeRoute) { _, route in
+            selectedTaskForDetail = nil
             if case let .shared(listId) = route {
                 if quickCopyBannerListId != listId {
                     quickCopyBannerListId = nil

@@ -547,6 +547,10 @@ export const useTodoStore = defineStore('todo', () => {
     return `smart:${nav.key}`
   })
 
+  watch(currentNavViewKey, () => {
+    selectedTaskId.value = null
+  }, { flush: 'sync' })
+
   const currentViewMode = computed<TaskViewMode>(() => {
     return viewModeByNavKey.value[currentNavViewKey.value] ?? 'flat'
   })

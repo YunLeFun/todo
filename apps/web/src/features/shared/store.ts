@@ -239,7 +239,10 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     [activeSharedListId, boundScopeKey],
     () => {
       tagFilter.value = { kind: 'all' }
+      selectedTaskId.value = null
+      conflictState.value = null
     },
+    { flush: 'sync' },
   )
 
   const activeListSummary = computed(() => {
@@ -647,9 +650,6 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
   }
 
   async function selectSharedList(listId: string): Promise<void> {
-    selectedTaskId.value = null
-    conflictState.value = null
-    todoStore.selectedTaskId = null
     todoStore.activeNav = { type: 'shared', listId }
     await refreshSnapshot(listId).catch(() => null)
   }

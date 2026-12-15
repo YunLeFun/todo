@@ -142,6 +142,7 @@ public sealed partial class MainWindow : Window
     private bool _inspectorHasUnsavedEdits;
     private string? _sharedInspectorLoadedTaskId;
     private bool _sharedInspectorHasUnsavedEdits;
+    private long _sharedDraftRevision;
 
     private UiRefreshScope _pendingScopes;
     private bool _pendingViewTransition;
@@ -226,6 +227,8 @@ public sealed partial class MainWindow : Window
         SharedInspectorTitleBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
         SharedNoteBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
         SharedTagsBox.TextChanged += (_, _) => MarkSharedInspectorDraftDirty();
+        SharedDuePicker.DateChanged += (_, _) => MarkSharedInspectorDraftDirty();
+        SharedAssigneeCombo.SelectionChanged += (_, _) => MarkSharedInspectorDraftDirty();
 
         try
         {
@@ -1844,7 +1847,10 @@ public sealed partial class MainWindow : Window
     private void MarkSharedInspectorDraftDirty()
     {
         if (!_suppressInspectorEvents && _selectedSharedTask is not null)
+        {
+            _sharedDraftRevision++;
             _sharedInspectorHasUnsavedEdits = true;
+        }
     }
 
     private void CollapseInspector()
@@ -1995,6 +2001,7 @@ public sealed partial class MainWindow : Window
         SetInspectorOpen(true);
         InspectorHeaderIcon.Glyph = "\uE716";
         InspectorHeaderIcon.Foreground = _currentTheme.AccentBrush;
+        var snapshot = _activeSharedSnapshot!;
         InspectorHeaderTitle.Text = "共享待办详情";
         SharedInspectorScroll.Visibility = Visibility.Visible;
         SharedInspectorFooterPanel.Visibility = Visibility.Visible;
@@ -2008,10 +2015,13 @@ public sealed partial class MainWindow : Window
                 SharedInspectorTitleBox.Text = task.Value?.Title ?? "";
                 SharedNoteBox.Text = task.Value?.Body?.Content ?? "";
                 SharedTagsBox.Text = task.Value?.Tags is { Count: > 0 } t ? string.Join(", ", t) : "";
+                SharedDuePicker.Date = task.Value?.DueDate is { } due
+                    ? new DateTimeOffset(due.ToDateTime(TimeOnly.MinValue))
+                    : null;
+                SyncInspectorOptions(SharedAssigneeCombo, _inspectorAssignees, "未分配负责人", task.Value?.AssigneeUid,
+                    snapshot.Members.Select(m => (m.Uid, string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName)),
+                    StringComparison.Ordinal);
             }
-            SharedDuePicker.Date = task.Value?.DueDate is { } due
-                ? new DateTimeOffset(due.ToDateTime(TimeOnly.MinValue))
-                : null;
 
             SharedCompleteCircle.Background = task.IsCompleted ? _currentTheme.AccentBrush : TodoViewTheme.TransparentBrush;
             SharedCompleteCircle.BorderBrush = task.IsCompleted
@@ -2028,11 +2038,6 @@ public sealed partial class MainWindow : Window
         {
             _suppressInspectorEvents = false;
         }
-
-        var snapshot = _activeSharedSnapshot!;
-        SyncInspectorOptions(SharedAssigneeCombo, _inspectorAssignees, "未分配负责人", task.Value?.AssigneeUid,
-            snapshot.Members.Select(m => (m.Uid, string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName)),
-            StringComparison.Ordinal);
 
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         var canDelete = snapshot.List.CanDeleteTask(task, subject);
@@ -2449,9 +2454,40 @@ public sealed partial class MainWindow : Window
             IsEnabled = ViewModel.AuthStatus == AuthSessionStatus.Authenticated,
         };
 
-        var hotkeyText = _desktopShell?.IsHotkeyRegistered == true
-            ? "全局快捷键 Ctrl+Alt+T 已启用（可从系统托盘恢复窗口）"
-            : "全局快捷键 Ctrl+Alt+T 已被占用或不可用";
+        var shortcuts = new StackPanel { Spacing = 10 };
+        void AddShortcut(string action, string keys)
+        {
+            var row = new Grid { ColumnSpacing = 12 };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            row.Children.Add(new TextBlock { Text = action, TextWrapping = TextWrapping.Wrap });
+            var keyLabel = new TextBlock { Text = keys, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+            Grid.SetColumn(keyLabel, 1);
+            row.Children.Add(keyLabel);
+            shortcuts.Children.Add(row);
+        }
+
+        AddShortcut("全局快速添加", "Ctrl+Alt+T");
+        shortcuts.Children.Add(new TextBlock
+        {
+            Text = _desktopShell?.IsHotkeyRegistered == true
+                ? "已启用，可从系统托盘唤起窗口并聚焦添加框。"
+                : "全局快捷键已被占用或不可用。",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+        });
+        AddShortcut("聚焦添加待办框", "Ctrl+N");
+        AddShortcut("在添加框中创建待办", "Enter");
+        AddShortcut("搜索待办", "Ctrl+F");
+        AddShortcut("立即同步", "Ctrl+R 或 F5");
+        AddShortcut("关闭待办详情", "Esc");
+        var shortcutsExpander = new Expander
+        {
+            Header = "键盘快捷键",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = shortcuts,
+        };
 
         var widgetToggle = new ToggleSwitch
         {
@@ -2466,12 +2502,13 @@ public sealed partial class MainWindow : Window
                 HideDesktopWidget();
         };
 
-        var panel = new StackPanel { Spacing = 10 };
+        // Reserve the right gutter for the overlay scrollbar.
+        var panel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 16, 0) };
         panel.Children.Add(apiBox);
         panel.Children.Add(issuerBox);
         panel.Children.Add(startupToggle);
         panel.Children.Add(widgetToggle);
-        panel.Children.Add(new TextBlock { Text = hotkeyText, TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(shortcutsExpander);
         panel.Children.Add(dataAndIntegrationsExpander);
         panel.Children.Add(deletionBtn);
         panel.Children.Add(openWebBtn);
@@ -2480,7 +2517,14 @@ public sealed partial class MainWindow : Window
         var dialog = new ContentDialog
         {
             Title = "设置与数据管理",
-            Content = new ScrollViewer { Content = panel, MaxHeight = 460 },
+            Content = new ScrollViewer
+            {
+                Content = panel,
+                MaxHeight = 560,
+                Margin = new Thickness(0, 0, -16, 0),
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            },
             PrimaryButtonText = "保存部署设置",
             CloseButtonText = "关闭",
             DefaultButton = ContentDialogButton.Close,
@@ -2605,12 +2649,56 @@ public sealed partial class MainWindow : Window
         await ViewModel.ImportBackupJsonAsync(raw);
     }
 
-    private void OnSmartNavClick(object sender, RoutedEventArgs e)
+    private bool _savingForNavigation;
+
+    private async Task<bool> PrepareNavigationAsync()
+    {
+        if (_savingForNavigation)
+            return false;
+
+        _savingForNavigation = true;
+        var generation = _sharedNavGeneration;
+        var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
+        var taskId = ViewModel.SelectedTask?.Id;
+        var sharedId = _selectedSharedTask?.Id;
+        try
+        {
+            if (_isSharedMode && _sharedInspectorHasUnsavedEdits)
+            {
+                if (!await SaveSharedInspectorAsync())
+                    return false;
+            }
+            else if (!_isSharedMode && _inspectorHasUnsavedEdits && taskId is not null)
+            {
+                await SaveInspectorDraftFieldsAsync();
+            }
+            return generation == _sharedNavGeneration
+                && subject == _app.Coordinator.AuthClient.CurrentSnapshot.Subject
+                && taskId == ViewModel.SelectedTask?.Id && sharedId == _selectedSharedTask?.Id
+                && !(_isSharedMode ? _sharedInspectorHasUnsavedEdits : _inspectorHasUnsavedEdits);
+        }
+        catch (Exception ex)
+        {
+            if (taskId is not null && taskId == ViewModel.SelectedTask?.Id)
+                _inspectorHasUnsavedEdits = true;
+            ViewModel.StatusBannerMessage = $"保存失败：{ex.Message}";
+            return false;
+        }
+        finally
+        {
+            _savingForNavigation = false;
+        }
+    }
+
+    private async void OnSmartNavClick(object sender, RoutedEventArgs e)
     {
         if (sender is not FrameworkElement { Tag: string tag } || !Enum.TryParse<TodoSmartFilter>(tag, out var filter))
             return;
 
         if (!_isSharedMode && ViewModel.CurrentFilter == filter && ViewModel.InViewTagFilter.IsAll)
+            return;
+
+        if (!await PrepareNavigationAsync())
             return;
 
         RunBatchedUiAction(
@@ -2625,7 +2713,7 @@ public sealed partial class MainWindow : Window
             allowViewTransition: true);
     }
 
-    private void SelectCustomListFromSidebar(string listId)
+    private async void SelectCustomListFromSidebar(string listId)
     {
         if (!_isSharedMode
             && ViewModel.CurrentFilter == TodoSmartFilter.CustomList
@@ -2634,6 +2722,9 @@ public sealed partial class MainWindow : Window
         {
             return;
         }
+
+        if (!await PrepareNavigationAsync())
+            return;
 
         RunBatchedUiAction(
             () =>
@@ -2752,6 +2843,8 @@ public sealed partial class MainWindow : Window
         if (string.IsNullOrEmpty(title))
             return;
 
+        if (!await PrepareNavigationAsync())
+            return;
         ExitSharedMode();
         NewListBox.Text = "";
         await ViewModel.CreateListAsync(title);
@@ -3392,7 +3485,7 @@ public sealed partial class MainWindow : Window
                 Style = Application.Current.Resources["NavItemButtonStyle"] as Style,
                 Content = rowGrid,
             };
-            btn.Click += (_, _) =>
+            btn.Click += async (_, _) =>
             {
                 if (!_isSharedMode
                     && ViewModel.CurrentFilter == TodoSmartFilter.Tag
@@ -3401,6 +3494,9 @@ public sealed partial class MainWindow : Window
                 {
                     return;
                 }
+
+                if (!await PrepareNavigationAsync())
+                    return;
 
                 RunBatchedUiAction(
                     () =>
@@ -3522,14 +3618,18 @@ public sealed partial class MainWindow : Window
                     return;
                 }
 
+                if (!await PrepareNavigationAsync())
+                    return;
+
                 _sharedNavGeneration++;
                 var isDifferentList = !string.Equals(_requestedSharedListId, sharedId, StringComparison.Ordinal);
                 _isSharedMode = true;
                 _requestedSharedListId = sharedId;
                 _activeSharedListIdForFilter = sharedId;
-                _selectedSharedTask = null;
                 if (isDifferentList)
                 {
+                    ViewModel.SelectTask(null);
+                    _selectedSharedTask = null;
                     _activeSharedSnapshot = null;
                     _activeSharedEtag = null;
                     _sharedActiveTasks.Clear();
@@ -4680,6 +4780,9 @@ public sealed partial class MainWindow : Window
                 if (!IsCurrentPersonalAccount(deploymentKey, subject))
                     return;
 
+                if (!await PrepareNavigationAsync())
+                    return;
+                ViewModel.SelectTask(null);
                 _sharedNavGeneration++;
                 _isSharedMode = true;
                 _requestedSharedListId = created.Id;
@@ -4754,6 +4857,9 @@ public sealed partial class MainWindow : Window
                 if (!IsCurrentPersonalAccount(deploymentKey, subject))
                     return;
 
+                if (!await PrepareNavigationAsync())
+                    return;
+                ViewModel.SelectTask(null);
                 _sharedNavGeneration++;
                 _isSharedMode = true;
                 _requestedSharedListId = joined.List.Id;
@@ -5142,13 +5248,16 @@ public sealed partial class MainWindow : Window
     private void OnSharedDueClearClick(object sender, RoutedEventArgs e) =>
         SharedDuePicker.Date = null;
 
-    private async void OnSaveSharedInspectorClick(object sender, RoutedEventArgs e)
+    private async void OnSaveSharedInspectorClick(object sender, RoutedEventArgs e) =>
+        await SaveSharedInspectorAsync();
+
+    private async Task<bool> SaveSharedInspectorAsync()
     {
         if (!HasMatchingSharedSnapshot()
             || _selectedSharedTask?.Value is not { } current
             || _app.Coordinator.AuthClient.CurrentSnapshot.Subject is not { } subject)
         {
-            return;
+            return false;
         }
 
         var nextTitle = string.IsNullOrWhiteSpace(SharedInspectorTitleBox.Text)
@@ -5174,8 +5283,12 @@ public sealed partial class MainWindow : Window
             AssigneeUid = nextAssignee,
             Tags = nextTags.Count > 0 ? nextTags : null,
         };
-        _sharedInspectorHasUnsavedEdits = false;
-        await ExecuteSharedMutationAsync(_selectedSharedTask.Id, _selectedSharedTask.Version, next, subject);
+        var taskId = _selectedSharedTask.Id;
+        var revision = _sharedDraftRevision;
+        var saved = await ExecuteSharedMutationAsync(taskId, _selectedSharedTask.Version, next, subject);
+        if (saved && _selectedSharedTask?.Id == taskId && revision == _sharedDraftRevision)
+            _sharedInspectorHasUnsavedEdits = false;
+        return saved;
     }
 
     private async void OnDeleteSharedInspectorClick(object sender, RoutedEventArgs e)
@@ -5353,10 +5466,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task ExecuteSharedMutationAsync(string taskId, int expectedVersion, SharedTaskValue? value, string subject)
+    private async Task<bool> ExecuteSharedMutationAsync(string taskId, int expectedVersion, SharedTaskValue? value, string subject)
     {
         if (!HasMatchingSharedSnapshot())
-            return;
+            return false;
 
         var snapshot = _activeSharedSnapshot!;
         var listId = snapshot.List.Id;
@@ -5364,7 +5477,7 @@ public sealed partial class MainWindow : Window
         var generation = _sharedNavGeneration;
         var deploymentKey = _app.Deployment.DeploymentKey;
         if (!string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal))
-            return;
+            return false;
 
         var seq = _sharedCacheOrder.NextSequence();
         var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
@@ -5380,6 +5493,7 @@ public sealed partial class MainWindow : Window
                 subject);
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
+            return true;
         }
         catch (SharedApiException ex) when (ex.Code == "not_a_member")
         {
@@ -5398,6 +5512,7 @@ public sealed partial class MainWindow : Window
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 ViewModel.StatusBannerMessage = $"共享清单更新失败：{ex.Message}";
         }
+        return false;
     }
 
     private TodoTaskViewMode GetCurrentSharedViewMode(string listId) =>

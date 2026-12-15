@@ -246,6 +246,13 @@ struct MacTodoRootView: View {
                 }
             )
         }
+        .onChange(of: activeRoute) { _, _ in
+            selection = nil
+            setInspectorPresented(false)
+        }
+        .onChange(of: selection) { _, next in
+            setInspectorPresented(next != nil)
+        }
         .onChange(of: container.pendingDeepLinkTaskId, initial: true) { _, taskId in
             guard let taskId else { return }
             if let task = repo.getTask(taskId: taskId) {

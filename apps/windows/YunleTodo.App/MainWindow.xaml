@@ -312,7 +312,7 @@
                                 x:Name="SyncButton"
                                 Style="{StaticResource SubtleIconButtonStyle}"
                                 Visibility="Collapsed"
-                                ToolTipService.ToolTip="立即同步 (Ctrl+R)"
+                                ToolTipService.ToolTip="立即同步 (Ctrl+R 或 F5)"
                                 Click="OnSyncClick">
                                 <Grid>
                                     <FontIcon x:Name="SyncButtonIcon" Glyph="&#xE895;" FontSize="14" />
@@ -344,6 +344,7 @@
                 <!-- Search -->
                 <AutoSuggestBox
                     x:Name="SidebarSearchBox"
+                    ToolTipService.ToolTip="搜索待办 (Ctrl+F)"
                     Grid.Row="1"
                     QueryIcon="Find"
                     PlaceholderText="搜索待办、备注或 #标签..."
@@ -477,10 +478,9 @@
                         Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                         BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                         BorderThickness="1">
-                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="4">
-                            <FontIcon Glyph="&#xE710;" FontSize="13" Foreground="{ThemeResource TextFillColorSecondaryBrush}" VerticalAlignment="Center" Margin="2,0,2,0" />
-                            <TextBox x:Name="NewListBox" Grid.Column="1" PlaceholderText="新建个人清单..." BorderThickness="0" Background="Transparent" KeyDown="OnNewListKeyDown" />
-                            <Button Grid.Column="2" Style="{StaticResource SubtleIconButtonStyle}" ToolTipService.ToolTip="创建清单" Click="OnCreateListClick">
+                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
+                            <TextBox x:Name="NewListBox" PlaceholderText="新建个人清单..." BorderThickness="0" Background="Transparent" KeyDown="OnNewListKeyDown" />
+                            <Button Grid.Column="1" Style="{StaticResource SubtleIconButtonStyle}" AutomationProperties.Name="创建清单" ToolTipService.ToolTip="创建清单" Click="OnCreateListClick">
                                 <FontIcon Glyph="&#xE710;" FontSize="12" />
                             </Button>
                         </Grid>
@@ -601,6 +601,7 @@
                                         KeyDown="OnQuickAddKeyDown" />
                                     <Button
                                         x:Name="QuickAddSubmitBtn"
+                                        ToolTipService.ToolTip="按 Ctrl+N 聚焦添加框，输入待办后按 Enter 创建"
                                         Grid.Column="2"
                                         Content="添加"
                                         Style="{ThemeResource AccentButtonStyle}"

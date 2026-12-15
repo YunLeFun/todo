@@ -114,13 +114,11 @@ const draggingListHasGroup = computed(() => {
 
 function selectSmart(key: SmartViewKey) {
   store.activeNav = { type: 'smart', key }
-  store.selectedTaskId = null
   emit('navigate')
 }
 
 function selectList(listId: string) {
   store.activeNav = { type: 'list', listId }
-  store.selectedTaskId = null
   emit('navigate')
 }
 
