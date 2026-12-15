@@ -142,7 +142,7 @@ describe('clientDownloadsDialog', () => {
     }
   })
 
-  it('recommends Windows native on Windows and uses GitHub Releases as its primary fallback', async () => {
+  it('recommends Windows native on Windows and links to the architecture choices on the official download page', async () => {
     vi.spyOn(window.navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Windows NT 10.0; Win64; x64)')
 
     const { cleanup } = mountDownloadsDialog()
@@ -156,10 +156,11 @@ describe('clientDownloadsDialog', () => {
       expect(desktopPwa.classList.contains('border-brand/50')).toBe(false)
 
       const links = windows.querySelectorAll('a')
-      expect(links).toHaveLength(1)
-      expect(links[0]?.textContent?.trim()).toBe('GitHub Releases')
-      expect(links[0]?.getAttribute('href')).toBe(DEFAULT_GITHUB_RELEASES_URL)
+      expect(links).toHaveLength(2)
+      expect(links[0]?.textContent).toContain('x64 / ARM64')
+      expect(links[0]?.getAttribute('href')).toBe('https://www.yunle.fun/apps/todo#downloads')
       expect(links[0]?.classList.contains('bg-brand')).toBe(true)
+      expect(links[1]?.getAttribute('href')).toBe(DEFAULT_GITHUB_RELEASES_URL)
     }
     finally {
       cleanup()

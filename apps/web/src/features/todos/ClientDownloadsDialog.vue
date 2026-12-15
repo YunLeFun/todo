@@ -9,7 +9,7 @@ import {
   DialogTitle,
 } from 'reka-ui'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { getTodoClientDownloadsConfig } from '@/config/env'
+import { DEFAULT_GITHUB_RELEASES_URL, DEFAULT_LANDING_URL, getTodoClientDownloadsConfig } from '@/config/env'
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>
@@ -19,6 +19,14 @@ interface BeforeInstallPromptEvent extends Event {
 const open = defineModel<boolean>('open', { required: true })
 
 const downloadsConfig = computed(() => getTodoClientDownloadsConfig())
+
+const windowsDownloadPage = computed(() => {
+  const config = downloadsConfig.value
+  return !config.windowsStoreUrl && !config.windowsMsixUrl
+    && config.landingUrl === DEFAULT_LANDING_URL && config.githubReleasesUrl === DEFAULT_GITHUB_RELEASES_URL
+    ? `${DEFAULT_LANDING_URL}#downloads`
+    : null
+})
 
 const platformHint = computed<'ios' | 'macos' | 'android' | 'windows' | 'desktop'>(() => {
   if (typeof navigator === 'undefined')
@@ -303,12 +311,22 @@ async function triggerPwaInstall() {
                 <span class="i-lucide-external-link opacity-80 size-3" />
               </a>
               <a
+                v-if="windowsDownloadPage"
+                :href="windowsDownloadPage"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-xs text-white font-medium px-3 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:opacity-92"
+              >
+                <span class="i-lucide-download size-3.5" />
+                <span>下载 Windows 版（x64 / ARM64）</span>
+              </a>
+              <a
                 v-if="downloadsConfig.githubReleasesUrl"
                 :href="downloadsConfig.githubReleasesUrl"
                 target="_blank"
                 rel="noopener noreferrer"
                 class="text-xs font-medium px-3 py-2 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center"
-                :class="downloadsConfig.windowsStoreUrl || downloadsConfig.windowsMsixUrl
+                :class="windowsDownloadPage || downloadsConfig.windowsStoreUrl || downloadsConfig.windowsMsixUrl
                   ? 'border border-border bg-surface text-fg hover:bg-bg-soft'
                   : 'bg-brand text-white hover:opacity-92'"
               >
