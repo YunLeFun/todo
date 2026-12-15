@@ -41,7 +41,8 @@ try {
         [ordered]@{ name = $name; digest = "sha256:$hash"; signature = [Convert]::ToBase64String($signature) }
     }
     $index = [ordered]@{ tag_name = $Tag; draft = $false; prerelease = $false; assets = $assets }
-    ConvertTo-Json -InputObject @($index) -Depth 5 | Set-Content -LiteralPath "$PSScriptRoot/updates.json" -Encoding utf8NoBOM
+    $json = ConvertTo-Json -InputObject @($index) -Depth 5
+    [IO.File]::WriteAllText("$PSScriptRoot/updates.json", $json.ReplaceLineEndings("`n") + "`n")
 } finally {
     [Array]::Clear($private)
     $rsa.Dispose()
