@@ -31,6 +31,8 @@ export interface RuntimeTodoConfigOverride {
   iosTestFlightUrl?: string
   macosAppStoreUrl?: string
   macosDmgUrl?: string
+  windowsStoreUrl?: string
+  windowsMsixUrl?: string
   androidApkUrl?: string
   membershipUrl?: string
 }
@@ -44,6 +46,8 @@ export interface TodoClientDownloadsConfig {
   iosTestFlightUrl: string | null
   macosAppStoreUrl: string | null
   macosDmgUrl: string | null
+  windowsStoreUrl: string | null
+  windowsMsixUrl: string | null
   androidApkUrl: string | null
   membershipUrl: string | null
 }
@@ -123,6 +127,8 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
   const iosTestFlightUrl = normalizeHttpUrl(candidate.iosTestFlightUrl)
   const macosAppStoreUrl = normalizeHttpUrl(candidate.macosAppStoreUrl)
   const macosDmgUrl = normalizeHttpUrl(candidate.macosDmgUrl)
+  const windowsStoreUrl = normalizeHttpUrl(candidate.windowsStoreUrl)
+  const windowsMsixUrl = normalizeHttpUrl(candidate.windowsMsixUrl)
   const androidApkUrl = normalizeHttpUrl(candidate.androidApkUrl)
   const membershipUrl = normalizeHttpUrl(candidate.membershipUrl)
   if (
@@ -139,6 +145,8 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
     && !iosTestFlightUrl
     && !macosAppStoreUrl
     && !macosDmgUrl
+    && !windowsStoreUrl
+    && !windowsMsixUrl
     && !androidApkUrl
     && !membershipUrl
   ) {
@@ -183,6 +191,12 @@ function sanitizeRuntimeOverride(raw: unknown): RuntimeTodoConfigOverride | null
       : {}),
     ...(macosDmgUrl
       ? { macosDmgUrl }
+      : {}),
+    ...(windowsStoreUrl
+      ? { windowsStoreUrl }
+      : {}),
+    ...(windowsMsixUrl
+      ? { windowsMsixUrl }
       : {}),
     ...(androidApkUrl
       ? { androidApkUrl }
@@ -383,6 +397,8 @@ export function getTodoClientDownloadsConfig(): TodoClientDownloadsConfig {
     iosTestFlightUrl: resolveDownloadUrl(activeRuntimeOverride?.iosTestFlightUrl, env.VITE_TODO_IOS_TESTFLIGHT_URL, DEFAULT_IOS_TESTFLIGHT_URL),
     macosAppStoreUrl: resolveDownloadUrl(activeRuntimeOverride?.macosAppStoreUrl, env.VITE_TODO_MACOS_APP_STORE_URL),
     macosDmgUrl: resolveDownloadUrl(activeRuntimeOverride?.macosDmgUrl, env.VITE_TODO_MACOS_DMG_URL),
+    windowsStoreUrl: resolveDownloadUrl(activeRuntimeOverride?.windowsStoreUrl, env.VITE_TODO_WINDOWS_STORE_URL),
+    windowsMsixUrl: resolveDownloadUrl(activeRuntimeOverride?.windowsMsixUrl, env.VITE_TODO_WINDOWS_MSIX_URL),
     androidApkUrl: resolveDownloadUrl(activeRuntimeOverride?.androidApkUrl, env.VITE_TODO_ANDROID_APK_URL),
     membershipUrl: resolveDownloadUrl(activeRuntimeOverride?.membershipUrl, env.VITE_TODO_MEMBERSHIP_URL, fallbackMembershipUrl),
   }

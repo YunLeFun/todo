@@ -350,8 +350,8 @@
                     TextChanged="OnSidebarSearchTextChanged" />
 
                 <!-- Scrollable Navigation Lists -->
-                <ScrollViewer Grid.Row="2" VerticalScrollBarVisibility="Auto">
-                    <StackPanel Spacing="10">
+                <ScrollViewer Grid.Row="2" Margin="0,0,-8,0" VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="0,0,8,0" Spacing="10">
                         <!-- Smart Views -->
                         <StackPanel Spacing="2">
                             <Border x:Name="NavMyDayBorder" CornerRadius="6">

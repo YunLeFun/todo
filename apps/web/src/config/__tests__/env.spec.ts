@@ -19,6 +19,7 @@ import {
 describe('todo env & runtime config', () => {
   afterEach(() => {
     setRuntimeConfigOverride(null)
+    vi.unstubAllEnvs()
   })
 
   it('derives resource from overridden apiOrigin when resource is omitted and includes clientId in deploymentId', () => {
@@ -93,6 +94,8 @@ describe('todo env & runtime config', () => {
       iosTestFlightUrl: DEFAULT_IOS_TESTFLIGHT_URL,
       macosAppStoreUrl: null,
       macosDmgUrl: null,
+      windowsStoreUrl: null,
+      windowsMsixUrl: null,
       androidApkUrl: null,
       membershipUrl: DEFAULT_MEMBERSHIP_URL,
     })
@@ -122,6 +125,32 @@ describe('todo env & runtime config', () => {
       apiOrigin: 'https://todo.home.arpa',
     })
     expect(getTodoClientDownloadsConfig().membershipUrl).toBeNull()
+  })
+
+  it('resolves Windows download URLs from the environment and prefers valid runtime overrides', () => {
+    const windowsStoreUrl = 'https://apps.microsoft.com/detail/9EXAMPLE01'
+    const windowsMsixUrl = 'https://example.com/yuntodo-windows.msixbundle'
+    vi.stubEnv('VITE_TODO_WINDOWS_STORE_URL', windowsStoreUrl)
+    vi.stubEnv('VITE_TODO_WINDOWS_MSIX_URL', windowsMsixUrl)
+
+    expect(getTodoClientDownloadsConfig()).toMatchObject({ windowsStoreUrl, windowsMsixUrl })
+
+    const override = {
+      windowsStoreUrl: 'https://apps.microsoft.com/detail/9EXAMPLE02',
+      windowsMsixUrl: 'https://example.com/yuntodo-windows-x64.msix',
+    }
+    setRuntimeConfigOverride(override)
+    expect(getTodoClientDownloadsConfig()).toMatchObject(override)
+
+    setRuntimeConfigOverride({ windowsStoreUrl: 'javascript:alert(1)', windowsMsixUrl: 'file:///package.msix' })
+    expect(getTodoClientDownloadsConfig()).toMatchObject({ windowsStoreUrl, windowsMsixUrl })
+  })
+
+  it('hides Windows download links when the environment values are blank', () => {
+    vi.stubEnv('VITE_TODO_WINDOWS_STORE_URL', '')
+    vi.stubEnv('VITE_TODO_WINDOWS_MSIX_URL', '  ')
+
+    expect(getTodoClientDownloadsConfig()).toMatchObject({ windowsStoreUrl: null, windowsMsixUrl: null })
   })
 
   it('configures EdgeOne catch-all SPA fallback and privacy headers for callbacks and shared invites', () => {
