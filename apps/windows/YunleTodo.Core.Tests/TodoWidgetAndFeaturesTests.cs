@@ -1150,6 +1150,14 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         finally
         {
             File.SetAttributes(store1.DatabasePath, FileAttributes.Normal);
+            // SQLite can create WAL sidecars with the read-only database's permissions
+            // on Unix. Restore the entire test database before simulating writable access.
+            foreach (var suffix in new[] { "-wal", "-shm" })
+            {
+                var sidecar = store1.DatabasePath + suffix;
+                if (File.Exists(sidecar))
+                    File.SetAttributes(sidecar, FileAttributes.Normal);
+            }
         }
 
         // 4. Reopen offline once SQLite is writable again: opportunistic purge cleans SQLite rows & clears marker,
