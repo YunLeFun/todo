@@ -379,25 +379,43 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
         bool allowNotModified,
         CancellationToken cancellationToken)
     {
-        var token = await GetTokenAsync(expectedSubject, forceRefresh: false, cancellationToken).ConfigureAwait(false);
-        var response = await SendOnceAsync(buildRequest, token, cancellationToken).ConfigureAwait(false);
-
-        if (response.StatusCode == HttpStatusCode.Unauthorized)
+        var refreshed = false;
+        var retriedGateway = false;
+        var forceRefresh = false;
+        HttpResponseMessage response;
+        while (true)
         {
-            response.Dispose();
-            var refreshedToken = await GetTokenAsync(expectedSubject, forceRefresh: true, cancellationToken).ConfigureAwait(false);
-            response = await SendOnceAsync(buildRequest, refreshedToken, cancellationToken).ConfigureAwait(false);
-        }
-
-        if (response.Headers.TryGetValues(TodoAuthCoordinator.SubjectHeaderName, out var subjectValues))
-        {
-            var actualSubject = subjectValues.FirstOrDefault()?.Trim();
-            if (!string.IsNullOrWhiteSpace(actualSubject)
-                && !string.Equals(actualSubject, expectedSubject, StringComparison.Ordinal))
+            var token = await GetTokenAsync(expectedSubject, forceRefresh, cancellationToken).ConfigureAwait(false);
+            using var request = buildRequest();
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+            response = await _httpClient.SendAsync(request, cancellationToken).ConfigureAwait(false);
+            forceRefresh = false;
+            if (response.StatusCode == HttpStatusCode.Unauthorized && !refreshed)
             {
                 response.Dispose();
-                throw new SessionSwitchedException($"账号已切换 ({expectedSubject} -> {actualSubject})");
+                refreshed = true;
+                forceRefresh = true;
+                continue;
             }
+            if (response.Headers.TryGetValues(TodoAuthCoordinator.SubjectHeaderName, out var subjectValues))
+            {
+                var actualSubject = subjectValues.FirstOrDefault()?.Trim();
+                if (!string.IsNullOrWhiteSpace(actualSubject)
+                    && !string.Equals(actualSubject, expectedSubject, StringComparison.Ordinal))
+                {
+                    response.Dispose();
+                    throw new SessionSwitchedException($"账号已切换 ({expectedSubject} -> {actualSubject})");
+                }
+            }
+
+            if (request.Method == HttpMethod.Get && response.StatusCode == HttpStatusCode.BadGateway && !retriedGateway)
+            {
+                response.Dispose();
+                retriedGateway = true;
+                await Task.Delay(750, cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+            break;
         }
 
         if ((allowNotModified && response.StatusCode == HttpStatusCode.NotModified) || response.IsSuccessStatusCode)
@@ -422,16 +440,6 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
             throw new SharedApiException(401, "not_authenticated", "请先登录账号后再使用共享清单");
 
         return accessToken;
-    }
-
-    private async Task<HttpResponseMessage> SendOnceAsync(
-        Func<HttpRequestMessage> buildRequest,
-        string accessToken,
-        CancellationToken cancellationToken)
-    {
-        using var req = buildRequest();
-        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-        return await _httpClient.SendAsync(req, cancellationToken).ConfigureAwait(false);
     }
 
     private Uri BuildUri(string path) =>

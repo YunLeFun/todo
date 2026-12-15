@@ -121,6 +121,7 @@ public sealed class SharedListsTests : IAsyncLifetime
     public async Task SharedApiClientHandlesEtagNotModifiedAndConflictAndSubjectMismatch()
     {
         var tokenRefreshCount = 0;
+        var snapshotRequests = 0;
         var seenIfNoneMatch = "";
 
         var handler = new StubHttpMessageHandler(req =>
@@ -155,6 +156,8 @@ public sealed class SharedListsTests : IAsyncLifetime
             }
             if (path == "/v1/shared-lists/list-1/snapshot")
             {
+                if (++snapshotRequests == 1)
+                    return new HttpResponseMessage(HttpStatusCode.BadGateway);
                 seenIfNoneMatch = req.Headers.TryGetValues("If-None-Match", out var vals) ? vals.FirstOrDefault() ?? "" : "";
                 var auth = req.Headers.Authorization?.Parameter;
                 if (auth == "at-1")
@@ -206,6 +209,7 @@ public sealed class SharedListsTests : IAsyncLifetime
 
         // 401 triggers single force refresh retry, then 304 NotModified honors If-None-Match.
         var fetchRes = await client.FetchSnapshotAsync("list-1", "rev-9", "uid-shared-1");
+        Assert.Equal(3, snapshotRequests);
         Assert.True(fetchRes.NotModified);
         Assert.Equal("\"rev-9\"", seenIfNoneMatch);
         Assert.Equal(2, tokenRefreshCount);

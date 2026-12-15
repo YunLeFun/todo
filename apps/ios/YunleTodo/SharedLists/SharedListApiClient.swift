@@ -530,9 +530,10 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
             throw SharedApiError(status: 0, code: "invalid_url", message: "无效请求地址：\(path)")
         }
 
-        var attempt = 0
+        var refreshed = false
+        var forceRefresh = false
+        var retriedGateway = false
         while true {
-            let forceRefresh = attempt > 0
             guard let accessToken = try await tokenProvider(forceRefresh, expectedUid, expectedSessionId),
                   !accessToken.isEmpty
             else {
@@ -563,8 +564,15 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
                 throw SharedApiError(status: 0, code: "invalid_response", message: "服务端返回了无效响应")
             }
 
-            if http.statusCode == 401 && attempt == 0 {
-                attempt += 1
+            forceRefresh = false
+            if http.statusCode == 401 && !refreshed {
+                refreshed = true
+                forceRefresh = true
+                continue
+            }
+            if method == "GET" && http.statusCode == 502 && !retriedGateway {
+                retriedGateway = true
+                try await Task.sleep(nanoseconds: 750_000_000)
                 continue
             }
 

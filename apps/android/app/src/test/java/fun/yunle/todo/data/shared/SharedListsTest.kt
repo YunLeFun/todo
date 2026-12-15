@@ -714,6 +714,26 @@ class SharedListsTest {
         assertEquals(listOf("Defect"), repo.state.value.lists.first().groupTags)
     }
 
+    @Test
+    fun retriesListReadAfterBadGatewayWithoutForcingTokenRefresh() = runTest {
+        val refreshes = mutableListOf<Boolean>()
+        var attempts = 0
+        val client = HttpSharedListApiClient(
+            apiOrigin = "https://example.test",
+            tokenProvider = { forceRefresh, _, _ ->
+                refreshes.add(forceRefresh)
+                "token"
+            },
+            connectionFactory = { url ->
+                if (++attempts == 1) FakeHttpURLConnection(url, 502, "Bad Gateway", null)
+                else FakeHttpURLConnection(url, 200, """{"lists":[]}""", "uid-1")
+            },
+        )
+        assertTrue(client.listSharedLists("uid-1", "s-1").isEmpty())
+        assertEquals(listOf(false, false), refreshes)
+        assertEquals(2, attempts)
+    }
+
     private class FakeHttpURLConnection(
         url: URL,
         private val code: Int,

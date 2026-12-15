@@ -413,13 +413,26 @@ class HttpSharedListApiClient(
         expectedUid: String?,
         expectedSessionId: String?,
     ): HttpResponse {
-        val token = tokenProvider(false, expectedUid, expectedSessionId)
-            ?: throw SharedApiException(401, "not_authenticated", "请先登录账号后再使用共享清单")
-        var response = executeWithRetry(path, method, token, jsonBody, extraHeaders)
-        if (response.status == 401) {
-            val refreshed = tokenProvider(true, expectedUid, expectedSessionId)
-                ?: throw SharedApiException(401, "not_authenticated", "登录状态已过期，请重新登录")
-            response = executeWithRetry(path, method, refreshed, jsonBody, extraHeaders)
+        var refreshed = false
+        var forceRefresh = false
+        var retriedGateway = false
+        var response: HttpResponse
+        while (true) {
+            val token = tokenProvider(forceRefresh, expectedUid, expectedSessionId)
+                ?: throw SharedApiException(401, "not_authenticated", if (forceRefresh) "登录状态已过期，请重新登录" else "请先登录账号后再使用共享清单")
+            response = executeWithRetry(path, method, token, jsonBody, extraHeaders)
+            forceRefresh = false
+            if (response.status == 401 && !refreshed) {
+                refreshed = true
+                forceRefresh = true
+                continue
+            }
+            if (method == "GET" && response.status == 502 && !retriedGateway) {
+                retriedGateway = true
+                delay(750)
+                continue
+            }
+            break
         }
         if (response.status in 200..399 && !expectedUid.isNullOrBlank()) {
             val actualUid = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }

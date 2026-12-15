@@ -106,36 +106,37 @@ export function createSharedApiClient(options: SharedApiClientOptions): SharedAp
   const apiOrigin = options.apiOrigin.trim().replace(/\/+$/, '')
 
   async function requestWithAuth(path: string, init: RequestInit, scope?: SessionScope): Promise<Response> {
-    const token = await options.tokenManager.getAccessToken({
-      expectedUid: scope?.expectedUid,
-      expectedSessionId: scope?.expectedSessionId,
-    })
-    let response = await fetchImpl(`${apiOrigin}${path}`, {
-      ...init,
-      credentials: 'omit',
-      headers: {
-        ...init.headers,
-        Authorization: `Bearer ${token}`,
-      },
-    })
-
-    if (response.status === 401) {
-      const refreshed = await options.tokenManager.getAccessToken({
-        forceRefresh: true,
+    let refreshed = false
+    let forceRefresh = false
+    let retriedGateway = false
+    while (true) {
+      const token = await options.tokenManager.getAccessToken({
+        forceRefresh,
         expectedUid: scope?.expectedUid,
         expectedSessionId: scope?.expectedSessionId,
       })
-      response = await fetchImpl(`${apiOrigin}${path}`, {
+      const response = await fetchImpl(`${apiOrigin}${path}`, {
         ...init,
         credentials: 'omit',
         headers: {
           ...init.headers,
-          Authorization: `Bearer ${refreshed}`,
+          Authorization: `Bearer ${token}`,
         },
       })
+      forceRefresh = false
+      if (response.status === 401 && !refreshed) {
+        refreshed = true
+        forceRefresh = true
+        continue
+      }
+      if (init.method === 'GET' && response.status === 502 && !retriedGateway) {
+        assertSubject(response, scope)
+        retriedGateway = true
+        await new Promise(resolve => setTimeout(resolve, 750))
+        continue
+      }
+      return response
     }
-
-    return response
   }
 
   function assertSubject(response: Response, scope?: SessionScope): void {

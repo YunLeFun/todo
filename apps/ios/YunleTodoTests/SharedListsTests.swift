@@ -3,6 +3,28 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class SharedListsTests: XCTestCase {
+    func testListReadRetriesBadGatewayOnce() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StubURLProtocol.self]
+        var attempts = 0
+        StubURLProtocol.handler = { request in
+            attempts += 1
+            let status = attempts == 1 ? 502 : 200
+            let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+            let body = status == 502 ? "Bad Gateway" : #"{"lists":[]}"#
+            return (Data(body.utf8), response)
+        }
+        defer { StubURLProtocol.handler = nil }
+        let client = URLSessionSharedListApiClient(
+            apiOrigin: "https://example.test",
+            session: URLSession(configuration: config),
+            tokenProvider: { _, _, _ in "token" }
+        )
+        let lists = try await client.listSharedLists(expectedUid: "uid-1", expectedSessionId: "s-1")
+        XCTAssertTrue(lists.isEmpty)
+        XCTAssertEqual(attempts, 2)
+    }
+
     private final class MockSharedListApiClient: SharedListApiClientProtocol, @unchecked Sendable {
         var listsToReturn: [SharedListSummary] = []
         var snapshotHandler: ((_ listId: String, _ knownRevision: String?) async throws -> SharedSnapshotFetchResult)?
