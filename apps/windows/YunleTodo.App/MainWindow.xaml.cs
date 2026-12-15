@@ -2084,7 +2084,7 @@ public sealed partial class MainWindow : Window
     private string TagColorScope =>
         $"{_app.Deployment.DeploymentKey}\0{_app.Coordinator.AuthClient.CurrentSnapshot.Subject}";
 
-    private void RebuildInspectorTagsPreview(StackPanel panel, string rawTags, bool isDark)
+    private void RebuildInspectorTagsPreview(StackPanel panel, string? rawTags, bool isDark)
     {
         panel.Children.Clear();
         var parsed = TodoRepository.NormalizeTags(
