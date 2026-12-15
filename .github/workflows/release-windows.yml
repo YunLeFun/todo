@@ -6,24 +6,84 @@ on:
       version:
         description: Optional package version (major.minor.build.revision)
         required: false
-        default: 0.2.0.0
+        type: string
+        default: ""
+      tag:
+        description: Optional release tag (e.g. windows-v0.2.0)
+        required: false
+        type: string
+      publish_release:
+        description: Publish the packages to GitHub Releases
+        type: boolean
+        default: false
   push:
     tags:
       - windows-v*
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
-  group: release-windows-${{ github.ref }}
-  cancel-in-progress: true
+  group: release-windows-${{ github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+  cancel-in-progress: false
 
 jobs:
   windows-core:
     name: Core Unit Tests (.NET 10)
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      asset_version: ${{ steps.meta.outputs.asset_version }}
     steps:
+      - name: Resolve Windows package version and release tag
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_TAG: ${{ inputs.tag }}
+          PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          RELEASE_EVENT: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref_name }}
+        run: |
+          $tag = if ($env:RELEASE_EVENT -eq 'push') { $env:RELEASE_REF } else { $env:INPUT_TAG }
+          if ($env:RELEASE_EVENT -eq 'workflow_dispatch' -and $env:PUBLISH_RELEASE -eq 'true' -and
+              [string]::IsNullOrWhiteSpace($tag)) {
+            throw 'The tag input is required when publish_release is true (e.g. windows-v0.2.0).'
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = ''
+          } else {
+            git check-ref-format "refs/tags/$tag"
+            if ($LASTEXITCODE -ne 0) { throw "Invalid Git release tag: '$tag'" }
+          }
+
+          $version = [string]$env:INPUT_VERSION
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            if ($tag -cmatch '^windows-v([0-9]+\.[0-9]+\.[0-9]+)(?:\.([0-9]+))?$') {
+              $revision = $Matches[2] ?? '0'
+              $version = "$($Matches[1]).$revision"
+            } else {
+              $version = '0.2.0.0'
+            }
+          }
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\z') {
+            throw "Invalid 4-part Windows package version: '$version'"
+          }
+          [uint16]$parsedPart = 0
+          foreach ($part in $version.Split('.')) {
+            if (-not [uint16]::TryParse($part, [ref]$parsedPart)) {
+              throw 'Each Windows package version component must be between 0 and 65535.'
+            }
+          }
+
+          $assetVersion = if ($tag) { $tag -creplace '[^A-Za-z0-9._-]', '-' } else { $version }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "asset_version=$assetVersion" >> $env:GITHUB_OUTPUT
+          Write-Host "Windows package version: $version"
+
       - name: Checkout todo repository
         uses: actions/checkout@v4
         with:
@@ -69,54 +129,231 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Resolve & Apply Package Version
+      - name: Apply version and optional Partner Center identity
         shell: pwsh
         env:
-          INPUT_VERSION: ${{ inputs.version }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
+          PACKAGE_VERSION: ${{ needs.windows-core.outputs.version }}
+          WINDOWS_PACKAGE_IDENTITY_NAME: ${{ vars.WINDOWS_PACKAGE_IDENTITY_NAME }}
+          WINDOWS_PACKAGE_PUBLISHER: ${{ vars.WINDOWS_PACKAGE_PUBLISHER }}
+          WINDOWS_PACKAGE_PUBLISHER_DISPLAY_NAME: ${{ vars.WINDOWS_PACKAGE_PUBLISHER_DISPLAY_NAME }}
+          WINDOWS_PHONE_PUBLISHER_ID: ${{ vars.WINDOWS_PHONE_PUBLISHER_ID }}
         run: |
-          $raw = "$($env:INPUT_VERSION)".Trim()
-          if ([string]::IsNullOrWhiteSpace($raw)) {
-            $refName = "$($env:GITHUB_REF_NAME)"
-            if ($refName -match '^windows-v(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?$') {
-              $rev = if ($Matches[4]) { $Matches[4] } else { '0' }
-              $raw = "$($Matches[1]).$($Matches[2]).$($Matches[3]).$rev"
-            } else {
-              $raw = "0.2.0.0"
-            }
+          $identityName = [string]$env:WINDOWS_PACKAGE_IDENTITY_NAME
+          $publisher = [string]$env:WINDOWS_PACKAGE_PUBLISHER
+          $publisherDisplayName = ([string]$env:WINDOWS_PACKAGE_PUBLISHER_DISPLAY_NAME).Trim()
+          $phonePublisher = [string]$env:WINDOWS_PHONE_PUBLISHER_ID
+          if ($identityName -and $identityName -notmatch '^[A-Za-z0-9.-]{3,50}\z') {
+            throw 'WINDOWS_PACKAGE_IDENTITY_NAME must be a valid MSIX Identity Name (3–50 letters, digits, periods or hyphens).'
           }
-          if ($raw -notmatch '^\d+\.\d+\.\d+\.\d+$') {
-            throw "Invalid 4-part Windows package version: '$raw'"
+          if ($publisher -and $publisher -notmatch '^CN=\s*[^,\s].*\z') {
+            throw 'WINDOWS_PACKAGE_PUBLISHER must start with CN= and contain a common name.'
           }
-          Write-Host "Applying Windows MSIX version: $raw"
+          if ($publisherDisplayName -and ($publisherDisplayName.Length -gt 256 -or $publisherDisplayName -match '[\x00-\x1F\x7F]')) {
+            throw 'WINDOWS_PACKAGE_PUBLISHER_DISPLAY_NAME must be 1–256 non-control characters.'
+          }
+          if ($phonePublisher -and $phonePublisher -notmatch '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\z') {
+            throw 'WINDOWS_PHONE_PUBLISHER_ID must be a hyphenated UUID.'
+          }
 
-          $appxPath = "todo/apps/windows/YunleTodo.App/Package.appxmanifest"
-          [xml]$appx = Get-Content -Path $appxPath -Encoding UTF8
-          $appx.Package.Identity.Version = $raw
+          $appxPath = 'todo/apps/windows/YunleTodo.App/Package.appxmanifest'
+          [xml]$appx = Get-Content -LiteralPath $appxPath -Raw
+          $appx.Package.Identity.Version = $env:PACKAGE_VERSION
+          if ($identityName) { $appx.Package.Identity.Name = $identityName }
+          if ($publisher) { $appx.Package.Identity.Publisher = $publisher }
+          if ($publisherDisplayName) { $appx.Package.Properties.PublisherDisplayName = $publisherDisplayName }
+          if ($phonePublisher) { $appx.Package.PhoneIdentity.PhonePublisherId = $phonePublisher }
           $appx.Save((Resolve-Path $appxPath))
 
-          $win32Path = "todo/apps/windows/YunleTodo.App/app.manifest"
-          [xml]$win32 = Get-Content -Path $win32Path -Encoding UTF8
-          $win32.assembly.assemblyIdentity.version = $raw
+          $win32Path = 'todo/apps/windows/YunleTodo.App/app.manifest'
+          [xml]$win32 = Get-Content -LiteralPath $win32Path -Raw
+          $win32.assembly.assemblyIdentity.version = $env:PACKAGE_VERSION
           $win32.Save((Resolve-Path $win32Path))
 
-      - name: Build & Package MSIX (${{ matrix.platform }})
-        run: dotnet publish todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=true -p:AppxPackageSigningEnabled=false -p:AppxPackageDir="${{ github.workspace }}\msix-out\"
-
-      - name: Verify MSIX Artifacts
+      - name: Build unsigned MSIX
         shell: pwsh
+        env:
+          PACKAGE_PLATFORM: ${{ matrix.platform }}
+          WORKSPACE: ${{ github.workspace }}
         run: |
-          $outDir = "${{ github.workspace }}\msix-out"
-          $msix = Get-ChildItem -Path $outDir -Recurse -Include *.msix,*.msixbundle -ErrorAction SilentlyContinue
-          if (-not $msix) {
-            Write-Error "No .msix or .msixbundle artifacts produced under $outDir"
-            exit 1
-          }
-          $msix | ForEach-Object { Write-Host "Verified package: $($_.FullName) ($($_.Length) bytes)" }
+          $packageDir = Join-Path $env:WORKSPACE 'msix-out\'
+          $runtime = "win-$($env:PACKAGE_PLATFORM.ToLowerInvariant())"
+          dotnet publish todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release `
+            --runtime $runtime --self-contained `
+            "-p:Platform=$env:PACKAGE_PLATFORM" -p:GenerateAppxPackageOnBuild=true `
+            -p:AppxBundle=Never -p:UapAppxPackageBuildMode=SideloadOnly `
+            -p:AppxPackageSigningEnabled=false "-p:AppxPackageDir=$packageDir"
+          if ($LASTEXITCODE -ne 0) { throw 'MSIX packaging failed.' }
 
-      - name: Upload MSIX Build Output
+      - name: Normalize MSIX artifact
+        shell: pwsh
+        env:
+          PACKAGE_PLATFORM: ${{ matrix.platform }}
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          $outDir = Join-Path $env:WORKSPACE 'msix-out'
+          $packages = @(Get-ChildItem -LiteralPath $outDir -Recurse -File -Filter '*.msix' |
+            Where-Object { $_.DirectoryName -notmatch '[\\/]Dependencies([\\/]|$)' })
+          if ($packages.Count -ne 1 -or $packages[0].Length -le 0) {
+            throw "Expected one non-empty application .msix under $outDir; found $($packages.Count)."
+          }
+          $artifactDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP 'msix-artifact')
+          $filename = "yuntodo-windows-$($env:PACKAGE_PLATFORM.ToLowerInvariant()).msix"
+          Copy-Item -LiteralPath $packages[0].FullName -Destination (Join-Path $artifactDir.FullName $filename)
+          Write-Host "Verified $filename ($($packages[0].Length) bytes)"
+
+      - name: Upload architecture MSIX
         uses: actions/upload-artifact@v4
         with:
           name: yuntodo-windows-${{ matrix.platform }}
-          path: ${{ github.workspace }}/msix-out/**
+          path: ${{ runner.temp }}/msix-artifact/*.msix
           if-no-files-found: error
+
+  bundle-and-release:
+    name: Bundle MSIX and publish release assets
+    needs: [windows-core, package-msix]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Download x64 MSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: yuntodo-windows-x64
+          path: ${{ runner.temp }}\bundle-in\
+
+      - name: Download ARM64 MSIX
+        uses: actions/download-artifact@v4
+        with:
+          name: yuntodo-windows-ARM64
+          path: ${{ runner.temp }}\bundle-in\
+
+      - name: Bundle x64 and ARM64 packages
+        id: bundle
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ needs.windows-core.outputs.version }}
+        run: |
+          $bundleIn = Join-Path $env:RUNNER_TEMP 'bundle-in'
+          $packages = foreach ($arch in @('x64', 'arm64')) {
+            $path = Join-Path $bundleIn "yuntodo-windows-$arch.msix"
+            $package = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+            if (-not $package -or $package.PSIsContainer -or $package.Length -le 0) {
+              throw "Missing or empty architecture package: $path"
+            }
+            $package
+          }
+
+          $sdk = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\makeappx.exe' -File -ErrorAction SilentlyContinue |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+          $makeappx = if ($sdk) { $sdk.FullName } else { (Get-Command makeappx.exe -CommandType Application).Source }
+
+          $assets = New-Item -ItemType Directory -Path 'release-assets'
+          $bundle = Join-Path $assets.FullName 'yuntodo-windows.msixbundle'
+          & $makeappx bundle /d $bundleIn /p $bundle /bv $env:PACKAGE_VERSION /o
+          if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $bundle).Length -le 0) {
+            throw 'MakeAppx failed to produce a non-empty MSIX bundle.'
+          }
+          Copy-Item -LiteralPath $packages.FullName -Destination $assets.FullName
+          "sdk_bin=$(Split-Path -Parent $makeappx)" >> $env:GITHUB_OUTPUT
+
+      - name: Sign release packages when a signing certificate is configured
+        id: sign
+        shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+          SDK_BIN: ${{ steps.bundle.outputs.sdk_bin }}
+        run: |
+          if (-not $env:WINDOWS_CERT_PFX_BASE64 -or -not $env:WINDOWS_CERT_PASSWORD) {
+            Write-Host 'Skipping Authenticode signing. Both signing secrets are required.'
+            exit 0
+          }
+          $timestampUrl = $env:WINDOWS_TIMESTAMP_URL
+          if ([string]::IsNullOrWhiteSpace($timestampUrl)) { $timestampUrl = 'http://timestamp.digicert.com' }
+          $signtool = Join-Path $env:SDK_BIN 'signtool.exe'
+          if (-not (Test-Path -LiteralPath $signtool -PathType Leaf)) {
+            $signtool = (Get-Command signtool.exe -CommandType Application).Source
+          }
+          $pfx = Join-Path $env:RUNNER_TEMP 'yuntodo-signing.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+
+          $packages = Get-ChildItem -Path 'release-assets/*' -File -Include '*.msix', '*.msixbundle'
+          foreach ($package in $packages) {
+            & $signtool sign /f $pfx /p $env:WINDOWS_CERT_PASSWORD /fd SHA256 /tr $timestampUrl /td SHA256 $package.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Authenticode signing failed for $($package.Name)." }
+          }
+          'applied=true' >> $env:GITHUB_OUTPUT
+
+      - name: Remove temporary signing certificate
+        if: always()
+        shell: pwsh
+        run: |
+          $pfx = Join-Path $env:RUNNER_TEMP 'yuntodo-signing.pfx'
+          if (Test-Path -LiteralPath $pfx -PathType Leaf) { Remove-Item -LiteralPath $pfx -Force }
+
+      - name: Generate SHA-256 checksums
+        shell: pwsh
+        env:
+          ASSET_VERSION: ${{ needs.windows-core.outputs.asset_version }}
+        run: |
+          Copy-Item -LiteralPath 'release-assets/yuntodo-windows.msixbundle' `
+            -Destination "release-assets/yuntodo-windows-$env:ASSET_VERSION.msixbundle" -Force
+          $packages = Get-ChildItem -Path 'release-assets/*' -File -Include '*.msix', '*.msixbundle' | Sort-Object Name
+          $checksums = foreach ($package in $packages) {
+            $hash = Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256
+            "$($hash.Hash.ToLowerInvariant())  $($package.Name)"
+          }
+          $checksums | Set-Content -LiteralPath 'release-assets/SHA256SUMS-windows.txt' -Encoding utf8NoBOM
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuntodo-windows-release
+          path: release-assets/**
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || inputs.publish_release == true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.windows-core.outputs.tag }}
+          SOURCE_SHA: ${{ github.sha }}
+          AUTHENTICODE_SIGNED: ${{ steps.sign.outputs.applied }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $signingNotes = if ($env:AUTHENTICODE_SIGNED -eq 'true') {
+            '本次 MSIX 与 MSIX Bundle 已进行 Authenticode 签名。侧载设备必须信任签名证书。'
+          } else {
+            '本次 MSIX 与 MSIX Bundle 未进行 Authenticode 签名。可将 Bundle 提交 Microsoft Store 审核并由商店签名，常规侧载需要先使用受信任的证书签名。'
+          }
+          $notes = @"
+          <!-- windows-assets:start -->
+          - ``yuntodo-windows.msixbundle`` 包含 x64 和 ARM64，可用于 Partner Center 的 Microsoft Store 提交。另附带版本标记的副本。
+          - 可按设备架构下载 ``yuntodo-windows-x64.msix`` 或 ``yuntodo-windows-arm64.msix``。侧载时如缺少依赖，请安装适用架构的 Windows App SDK 1.8 运行时。
+          - 使用 ``SHA256SUMS-windows.txt`` 校验下载文件。$signingNotes
+          <!-- windows-assets:end -->
+          "@
+
+          $assets = (Get-ChildItem -LiteralPath 'release-assets' -File).FullName
+          $notesFile = Join-Path $env:RUNNER_TEMP 'yuntodo-release-notes.md'
+          $existing = gh release view --json body -- $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            $body = ($existing | ConvertFrom-Json).body
+            $section = '(?s)<!-- windows-assets:start -->.*?<!-- windows-assets:end -->'
+            $updatedBody = if ($body -match $section) {
+              [regex]::Replace($body, $section, { param($m) $notes })
+            } else {
+              "$body`n`n$notes".Trim()
+            }
+            gh release upload --clobber -- $tag @assets
+            if ($LASTEXITCODE -ne 0) { throw "Could not upload Windows assets for $tag." }
+            Set-Content -LiteralPath $notesFile -Value $updatedBody -Encoding utf8NoBOM
+            gh release edit --notes-file $notesFile -- $tag
+          } else {
+            Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8NoBOM
+            gh release create --target $env:SOURCE_SHA --title "云待办 Windows $tag" `
+              --notes-file $notesFile --latest=false -- $tag @assets
+          }
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish Windows release $tag." }

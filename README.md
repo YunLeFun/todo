@@ -21,6 +21,8 @@ cp apps/web/.env.example apps/web/.env.local
 pnpm dev
 ```
 
+Web 下载弹窗支持通过 `VITE_TODO_WINDOWS_STORE_URL` 和 `VITE_TODO_WINDOWS_MSIX_URL` 配置 Microsoft Store 与 Windows MSIX 下载入口，并提供 GitHub Releases 链接。
+
 ### Android 客户端
 
 需配置 JDK 21 与 Android SDK（`ANDROID_HOME`），已内置 3 个可拉伸 Jetpack Glance 桌面小组件（待办清单 / 我的一天 / 快速添加，支持应用内一键固定）、我的一天、重复任务、本地提醒通知、系统分享接收与 JSON 备份导出：
@@ -74,6 +76,8 @@ pnpm macos:test     # 运行 YunleTodoMacTests 单元测试
 ```bash
 pnpm windows:test # 在 macOS / Linux / Windows 运行 YunleTodo.Core.Tests 单元测试（需 .NET 10 SDK）
 ```
+
+Windows 通过 Microsoft Store 免费上架和 GitHub Releases 双渠道分发。`windows-v*` 标签生成 x64 / ARM64 MSIX 和用于商店提交的 Bundle，发布配置见 [Windows 双渠道发布](apps/windows/README.md#windows-双渠道发布)。
 
 > 注：Windows 端使用独立 OAuth Client ID `todo-windows`（默认回调 `fun.yunle.todo.windows:/oauth/callback`）与业务深链 `fun.yunle.todo://`，并复用同级仓库 `YunLeFun/ylf/packages/windows-auth` 中的 `Yunle.Auth` / `Yunle.Auth.WinUI`（本机用户态 DPAPI 存储）。WinUI 3 XAML UI 构建、x64 / ARM64 MSIX 打包与 Core 测试由 `.github/workflows/ci-windows.yml` 及 `.github/workflows/release-windows.yml` 自动验证。
 

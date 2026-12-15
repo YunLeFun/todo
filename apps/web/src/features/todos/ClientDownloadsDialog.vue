@@ -242,9 +242,90 @@ async function triggerPwaInstall() {
           </div>
 
           <div
+            data-platform="windows"
+            class="p-4 border rounded-ylf bg-bg/60 space-y-3"
+            :class="platformHint === 'windows' ? 'border-brand/50 bg-brand-soft/25' : 'border-border/80'"
+          >
+            <div class="flex gap-3 items-start">
+              <span
+                class="text-brand rounded-ylf-sm bg-brand-soft flex shrink-0 size-9 ring-1 ring-brand/25 items-center justify-center"
+                aria-hidden="true"
+              >
+                <svg viewBox="0 0 24 24" fill="currentColor" class="size-4.5" aria-hidden="true">
+                  <path d="M2 2h9v9H2zm11 0h9v9h-9zM2 13h9v9H2zm11 0h9v9h-9z" />
+                </svg>
+              </span>
+              <div class="flex-1 min-w-0">
+                <div class="flex gap-2 items-center">
+                  <h3 class="text-sm text-fg font-semibold">
+                    Windows 原生桌面端
+                  </h3>
+                  <span
+                    v-if="platformHint === 'windows'"
+                    class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-ylf-pill bg-brand-soft"
+                  >
+                    当前设备推荐
+                  </span>
+                </div>
+                <p class="text-xs text-fg-muted mt-1">
+                  WinUI 3 原生客户端 · 系统托盘与全局热键 · 桌面小组件 · 本地提醒
+                </p>
+              </div>
+            </div>
+
+            <div
+              v-if="downloadsConfig.windowsStoreUrl || downloadsConfig.windowsMsixUrl || downloadsConfig.githubReleasesUrl"
+              class="flex flex-wrap gap-2"
+            >
+              <a
+                v-if="downloadsConfig.windowsStoreUrl"
+                :href="downloadsConfig.windowsStoreUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-xs text-white font-medium px-3 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:opacity-92"
+              >
+                <span class="i-lucide-download size-3.5" />
+                <span>Microsoft Store</span>
+                <span class="i-lucide-external-link opacity-80 size-3" />
+              </a>
+              <a
+                v-if="downloadsConfig.windowsMsixUrl"
+                :href="downloadsConfig.windowsMsixUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-xs font-medium px-3 py-2 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center"
+                :class="downloadsConfig.windowsStoreUrl
+                  ? 'border border-border bg-surface text-fg hover:bg-bg-soft'
+                  : 'bg-brand text-white hover:opacity-92'"
+              >
+                <span class="i-lucide-hard-drive-download size-3.5" />
+                <span>下载 MSIX 安装包</span>
+                <span class="i-lucide-external-link opacity-80 size-3" />
+              </a>
+              <a
+                v-if="downloadsConfig.githubReleasesUrl"
+                :href="downloadsConfig.githubReleasesUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="text-xs font-medium px-3 py-2 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center"
+                :class="downloadsConfig.windowsStoreUrl || downloadsConfig.windowsMsixUrl
+                  ? 'border border-border bg-surface text-fg hover:bg-bg-soft'
+                  : 'bg-brand text-white hover:opacity-92'"
+              >
+                <span class="i-lucide-package size-3.5" />
+                <span>GitHub Releases</span>
+                <span class="i-lucide-external-link opacity-80 size-3" />
+              </a>
+            </div>
+            <p v-else class="text-xs text-fg-subtle">
+              Windows 原生客户端下载暂未开放，可使用下方的桌面端 PWA。
+            </p>
+          </div>
+
+          <div
             data-platform="desktop-pwa"
             class="p-4 border rounded-ylf bg-bg/60 space-y-3"
-            :class="platformHint === 'windows' || platformHint === 'desktop' ? 'border-brand/50 bg-brand-soft/25' : 'border-border/80'"
+            :class="platformHint === 'desktop' ? 'border-brand/50 bg-brand-soft/25' : 'border-border/80'"
           >
             <div class="flex gap-3 items-start">
               <span
@@ -256,10 +337,10 @@ async function triggerPwaInstall() {
               <div class="flex-1 min-w-0">
                 <div class="flex gap-2 items-center">
                   <h3 class="text-sm text-fg font-semibold">
-                    Windows / 桌面端 PWA
+                    桌面端 PWA（浏览器安装）
                   </h3>
                   <span
-                    v-if="platformHint === 'windows' || platformHint === 'desktop'"
+                    v-if="platformHint === 'desktop'"
                     class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-ylf-pill bg-brand-soft"
                   >
                     当前设备推荐
@@ -289,7 +370,7 @@ async function triggerPwaInstall() {
                 使用 Edge 或 Chrome 打开本页，点击地址栏右侧「安装应用」图标，或打开浏览器菜单选择「应用 → 将此站点安装为应用」。
               </p>
               <p class="text-[11px] text-fg-subtle">
-                提示：PWA 本地通知仅在浏览器或独立应用窗口进程保持运行时触发；若需息屏/关窗后准时提醒，建议搭配手机或 macOS 客户端。
+                PWA 本地通知依赖浏览器或独立应用窗口进程保持运行。如果需要关闭浏览器后继续接收提醒，请使用上方的 Windows 或 macOS 原生客户端。
               </p>
             </div>
           </div>

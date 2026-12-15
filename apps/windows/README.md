@@ -31,7 +31,20 @@
    dotnet build apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=ARM64
    ```
 
-## Microsoft Store 正式上架前检查清单
+## Windows 双渠道发布
 
-1. 在 Partner Center 注册应用身份，替换 `apps/windows/YunleTodo.App/Package.appxmanifest` 中的 `<Identity Name="..." Publisher="..." />` 与 `<mp:PhoneIdentity />`。
-2. 正式发布前建议替换 `Assets/` 中的官方多尺寸应用图标，并在签名证书就绪后通过 `.github/workflows/release-windows.yml` 或本地签名构建正式提交包（`.msixupload` / `.msixbundle`）。
+### Microsoft Store 免费上架
+
+1. 注册免费个人开发者账号并在 Partner Center 预留「云待办」应用名称。[个人开发者免费注册](https://learn.microsoft.com/en-us/windows/apps/publish/whats-new-individual-developer)
+2. 将 Partner Center 分配的包标识配置到 GitHub 仓库变量 `WINDOWS_PACKAGE_IDENTITY_NAME`、`WINDOWS_PACKAGE_PUBLISHER`、`WINDOWS_PACKAGE_PUBLISHER_DISPLAY_NAME` 和 `WINDOWS_PHONE_PUBLISHER_ID`（如有）。工作流在打包时应用非空变量。
+3. 取工作流产物 `yuntodo-windows-release` 中的 `yuntodo-windows.msixbundle`，在 Partner Center 上传并将商店价格设为免费。提交前核对包标识、应用图标与商店信息。Microsoft Store 在认证流程中负责签名。[Microsoft Store 提交说明](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/publish-first-app)
+
+### GitHub Releases
+
+- 推送 `windows-v*` 标签会发布到 [GitHub Releases](https://github.com/YunLeFun/todo/releases)。例如 `windows-v0.2.0` 对应包版本 `0.2.0.0`。手动运行 `.github/workflows/release-windows.yml` 默认只生成产物，启用 `publish_release` 时必须提供 `tag`。可通过 `version` 覆盖为四段版本号，标签未提供版本时默认 `0.2.0.0`。
+- 发布产物包括 `yuntodo-windows.msixbundle`、带标签或版本后缀的 Bundle 副本、`yuntodo-windows-x64.msix`、`yuntodo-windows-arm64.msix` 和 `SHA256SUMS-windows.txt`。安装包内含 .NET 10 运行时，校验文件记录最终产物的 SHA-256。
+- 同时配置 `WINDOWS_CERT_PFX_BASE64` 与 `WINDOWS_CERT_PASSWORD` 两个仓库 secrets 可启用 Authenticode 签名。签名证书的 Subject 必须与包的 Publisher 完全一致，侧载设备必须信任证书。可通过 `WINDOWS_TIMESTAMP_URL` 仓库变量覆盖时间戳服务。未签名产物可用于商店提交，常规侧载需要先签名，并按需安装 Windows App SDK 运行时依赖。[MSIX 签名说明](https://learn.microsoft.com/en-us/windows/msix/package/sign-msix-package-guide)
+
+### Web 和产品落地页
+
+商店上架后，将 `https://apps.microsoft.com/detail/<Store 产品 ID>` 填入 Web 构建变量 `VITE_TODO_WINDOWS_STORE_URL`。签名安装包可用后，将 `https://github.com/YunLeFun/todo/releases/download/<Windows 标签>/yuntodo-windows.msixbundle` 填入 `VITE_TODO_WINDOWS_MSIX_URL`。重建并部署 Web 客户端后，下载弹窗会显示对应入口，并提供 GitHub Releases 链接。另在 [云待办产品落地页](https://www.yunle.fun/apps/todo) 同步更新商店、安装包和 GitHub Releases 链接。
