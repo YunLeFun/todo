@@ -1,6 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { describe, expect, it } from 'vitest'
 import {
+  activateTagColors,
   applyTagAutocomplete,
   detectTrailingTagQuery,
   getTagAutocompleteCandidates,
@@ -13,10 +14,29 @@ import {
   normalizeTags,
   parseQuickAddTags,
   readTaskValueTags,
+  selectedTagColor,
+  setTagColor,
 } from '@/features/sync'
 import { useTodoStore } from '../store'
 
 describe('tags', () => {
+  it('persists color per account and restores automatic colors without changing tag identity', () => {
+    activateTagColors('test', 'a')
+    const automatic = getTagColorStyle('Work').index
+    const chosen = (automatic + 1) % 6
+    setTagColor('Work', chosen)
+    expect(getTagColorStyle('WORK').index).toBe(chosen)
+    expect(selectedTagColor('#Work')).toBe(-1)
+    activateTagColors('test', 'b')
+    expect(selectedTagColor('Work')).toBe(-1)
+    activateTagColors('test', 'a')
+    expect(selectedTagColor('Work')).toBe(chosen)
+    setTagColor('work', -1)
+    activateTagColors('test', 'a')
+    expect(getTagColorStyle('Work').index).toBe(automatic)
+    expect(selectedTagColor('Work')).toBe(-1)
+  })
+
   it('normalizes whitespace, deduplicates case-insensitively, clamps length and max count', () => {
     const longTag = 'a'.repeat(40)
     const raw = [

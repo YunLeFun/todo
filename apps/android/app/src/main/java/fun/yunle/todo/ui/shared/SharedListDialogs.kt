@@ -1,5 +1,6 @@
 package `fun`.yunle.todo.ui.shared
 
+import `fun`.yunle.todo.ui.tagAccent
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -1955,7 +1956,7 @@ fun SharedGroupTagsDialog(
                                         modifier = Modifier
                                             .size(8.dp)
                                             .clip(CircleShape)
-                                            .background(Color(TodoTagHelper.accentColorHex(tag))),
+                                            .background(tagAccent(tag)),
                                     )
                                     Text(
                                         text = tag,

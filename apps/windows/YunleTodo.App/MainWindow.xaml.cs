@@ -697,6 +697,7 @@ public sealed partial class MainWindow : Window
         if (scopes == UiRefreshScope.None)
             return;
 
+        TodoViewTheme.ActivateTagColors(TagColorScope);
         var isDark = IsDarkTheme;
         var today = ViewModel.Today;
         var currentViewKey = ComputeCurrentViewKey();
@@ -2037,7 +2038,10 @@ public sealed partial class MainWindow : Window
             canDelete ? "删除此共享待办" : "仅清单拥有者或该待办创建者可删（拥有者可在管理设置中开启协作者删除权限）");
     }
 
-    private static void RebuildInspectorTagsPreview(StackPanel panel, string rawTags, bool isDark)
+    private string TagColorScope =>
+        $"{_app.Deployment.DeploymentKey}\0{_app.Coordinator.AuthClient.CurrentSnapshot.Subject}";
+
+    private void RebuildInspectorTagsPreview(StackPanel panel, string rawTags, bool isDark)
     {
         panel.Children.Clear();
         var parsed = TodoRepository.NormalizeTags(
@@ -2054,13 +2058,48 @@ public sealed partial class MainWindow : Window
             var inner = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
             inner.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = badge.DotBrush, VerticalAlignment = VerticalAlignment.Center });
             inner.Children.Add(new TextBlock { Text = badge.Label, FontSize = 11, Foreground = badge.ForegroundBrush, VerticalAlignment = VerticalAlignment.Center });
-            panel.Children.Add(new Border
+            var tag = badge.Label[1..];
+            var button = new Button
             {
                 CornerRadius = new CornerRadius(10),
                 Padding = new Thickness(7, 2, 7, 2),
                 Background = badge.BackgroundBrush,
-                Child = inner,
-            });
+                BorderThickness = new Thickness(0),
+                Content = inner,
+            };
+            panel.Children.Add(button);
+            if (TodoTagHelper.Presets.Contains(tag))
+            {
+                button.IsHitTestVisible = false;
+                button.IsTabStop = false;
+                continue;
+            }
+
+            var owner = TagColorScope;
+            var menu = new MenuFlyout();
+            string[] choices = ["自动", "红色", "橙色", "黄色", "绿色", "蓝色", "紫色"];
+            for (var i = 0; i < choices.Length; i++)
+            {
+                var index = i - 1;
+                var item = new ToggleMenuFlyoutItem
+                {
+                    Text = choices[i],
+                    IsChecked = TodoViewTheme.SelectedTagColor(tag) == index,
+                };
+                item.Click += (_, _) =>
+                {
+                    if (owner != TagColorScope) return;
+                    TodoViewTheme.SetTagColor(tag, index);
+                    _tagsStructureSignature = null;
+                    _lastTagFilterStripSignature = null;
+                    RebuildInspectorTagsPreview(panel, rawTags, isDark);
+                    FlushScopeImmediate(UiRefreshScope.SidebarStructure | UiRefreshScope.TaskList
+                        | UiRefreshScope.TagFilterStrip | UiRefreshScope.Autocomplete | UiRefreshScope.HeaderAndTheme);
+                };
+                menu.Items.Add(item);
+            }
+            ToolTipService.SetToolTip(button, "设置本机同名标签的颜色");
+            button.Flyout = menu;
         }
         panel.Visibility = Visibility.Visible;
     }

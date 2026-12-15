@@ -1527,7 +1527,7 @@ private fun TaskListPane(
                     }
                     chipsToRender.forEach { (tag, count) ->
                         val isSelected = selectedTagKey != null && TodoTagHelper.tagKey(tag) == selectedTagKey
-                        val dotColor = Color(TodoTagHelper.accentColorHex(tag))
+                        val dotColor = tagAccent(tag)
                         FilterChip(
                             selected = isSelected,
                             onClick = {
@@ -1671,7 +1671,7 @@ private fun TaskListPane(
                                                 modifier = Modifier
                                                     .size(8.dp)
                                                     .clip(CircleShape)
-                                                    .background(Color(TodoTagHelper.accentColorHex(groupTag))),
+                                                    .background(tagAccent(groupTag)),
                                             )
                                         }
                                         Text(
@@ -2162,7 +2162,7 @@ internal fun TaskRowCard(
             taskTags.take(3).forEach { tag ->
                 TaskTagChip(
                     tag = tag,
-                    dotColor = Color(TodoTagHelper.accentColorHex(tag)),
+                    dotColor = tagAccent(tag),
                     onClick = if (onClickTag != null) {
                         { onClickTag(tag) }
                     } else {
@@ -2249,7 +2249,7 @@ private fun DockedQuickAddBar(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     autocompleteTags.forEach { candidate ->
-                        val dotColor = Color(TodoTagHelper.accentColorHex(candidate))
+                        val dotColor = tagAccent(candidate)
                         FilterChip(
                             selected = false,
                             onClick = {
@@ -2316,7 +2316,7 @@ private fun DockedQuickAddBar(
                         },
                     )
                     parsedPreview.tags.take(3).forEach { tag ->
-                        val dotColor = Color(TodoTagHelper.accentColorHex(tag))
+                        val dotColor = tagAccent(tag)
                         FilterChip(
                             selected = true,
                             onClick = {},

@@ -11,6 +11,10 @@
 - `apps/windows`：原生 Windows 客户端（.NET 10 LTS + WinUI 3 Single-Project MSIX，支持 x64 / ARM64，应用名 `YunTodo` / `YunTodo.exe`）：核心业务分层为平台无关的 `YunleTodo.Core`（可在 macOS / Linux / Windows 运行 `dotnet test`）与原生桌面壳 `YunleTodo.App`，支持个人待办离线 WAL SQLite 同步、**共享项目清单**、COS 图片附件、**我的一天与智能建议**、轻量标签、自定义重复任务、`yunlefun/todo-backup` v1 导出/导入、本地 Toast 提醒（完成/推迟 15 分钟）、Win11 Adaptive Card 桌面小组件、系统托盘 + `Ctrl+Alt+T` 全局快捷键 + 可选开机自启动，并复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`（DPAPI 本机存储、OAuth2 PKCE `todo-windows` 与 RFC 9470 Step-Up 账号注销）
 - `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**，提供个人同步 (`/v1/todos/*`)、共享项目清单 (`/v1/shared-lists/*`) 与外部集成调度层（如 Dot. Text API 墨水屏推送，凭据经 AES-256-GCM 加密存储）
 
+## 自定义标签颜色
+
+新标签默认自动配色，快速添加时无需选色。点按待办详情里的自定义标签名，可以选择红、橙、黄、绿、蓝、紫，也可以选「自动」恢复默认配色。修改立即应用于当前设备、当前账号下的同名标签。颜色偏好不随待办同步或导出，也不会改变共享清单中其他成员看到的颜色。
+
 ## 本地开发
 
 ### Web 客户端

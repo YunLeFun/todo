@@ -1177,23 +1177,10 @@ fun TaskDetailSheet(
                     ) {
                         tags.forEach { tag ->
                             val key = TodoTagHelper.tagKey(tag)
-                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
-                            FilterChip(
-                                selected = true,
-                                onClick = {
-                                    val next = tags.filter { TodoTagHelper.tagKey(it) != key }
-                                    updateDraft { it.copy(tags = next, tagsDirty = true) }
-                                },
-                                leadingIcon = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor),
-                                    )
-                                },
-                                label = { Text("#$tag ×") },
-                            )
+                            EditableTagChip(tag) {
+                                val next = tags.filter { TodoTagHelper.tagKey(it) != key }
+                                updateDraft { it.copy(tags = next, tagsDirty = true) }
+                            }
                         }
                     }
                 }
@@ -1273,7 +1260,7 @@ fun TaskDetailSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         tagSuggestions.forEach { tag ->
-                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
+                            val dotColor = tagAccent(tag)
                             FilterChip(
                                 selected = false,
                                 onClick = { addDraftTag(tag, true) },

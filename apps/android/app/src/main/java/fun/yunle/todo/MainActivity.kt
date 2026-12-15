@@ -1,5 +1,7 @@
 package `fun`.yunle.todo
 
+import androidx.compose.runtime.collectAsState
+import `fun`.yunle.todo.ui.ProvideTagColors
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -30,34 +32,37 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             TodoTheme {
-                TodoHomeScreen(
-                    repository = app.repository,
-                    authManager = app.authManager,
-                    sharedListsRepository = app.sharedListsRepository,
-                    attachmentManager = app.attachmentManager,
-                    pendingGuestMigrationPrompt = app.pendingGuestMigrationPrompt,
-                    initialTaskId = requestedTaskId,
-                    onConsumedInitialTask = { requestedTaskId = null },
-                    initialFilterKey = requestedFilterKey,
-                    onConsumedInitialFilter = { requestedFilterKey = null },
-                    initialSharedInviteInput = requestedSharedInviteInput,
-                    onConsumedInitialSharedInvite = { requestedSharedInviteInput = null },
-                    onStartLogin = { switchAccount ->
-                        app.authManager.launchCustomTab(this, switchAccount = switchAccount)
-                    },
-                    onConfirmGuestMigration = {
-                        app.confirmGuestMigrationPrompt()
-                    },
-                    onDismissGuestMigration = {
-                        app.dismissGuestMigrationPrompt()
-                    },
-                    onSyncNow = {
-                        app.triggerBackgroundSync(debounceMs = 0L)
-                    },
-                    onSignOut = {
-                        app.signOut()
-                    },
-                )
+                val snapshot = app.repository.snapshot.collectAsState()
+                ProvideTagColors(snapshot.value.activeUid) {
+                    TodoHomeScreen(
+                        repository = app.repository,
+                        authManager = app.authManager,
+                        sharedListsRepository = app.sharedListsRepository,
+                        attachmentManager = app.attachmentManager,
+                        pendingGuestMigrationPrompt = app.pendingGuestMigrationPrompt,
+                        initialTaskId = requestedTaskId,
+                        onConsumedInitialTask = { requestedTaskId = null },
+                        initialFilterKey = requestedFilterKey,
+                        onConsumedInitialFilter = { requestedFilterKey = null },
+                        initialSharedInviteInput = requestedSharedInviteInput,
+                        onConsumedInitialSharedInvite = { requestedSharedInviteInput = null },
+                        onStartLogin = { switchAccount ->
+                            app.authManager.launchCustomTab(this, switchAccount = switchAccount)
+                        },
+                        onConfirmGuestMigration = {
+                            app.confirmGuestMigrationPrompt()
+                        },
+                        onDismissGuestMigration = {
+                            app.dismissGuestMigrationPrompt()
+                        },
+                        onSyncNow = {
+                            app.triggerBackgroundSync(debounceMs = 0L)
+                        },
+                        onSignOut = {
+                            app.signOut()
+                        },
+                    )
+                }
             }
         }
     }

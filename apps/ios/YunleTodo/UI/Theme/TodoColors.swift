@@ -95,8 +95,8 @@ nonisolated enum TodoColors {
         adaptiveColor(light: 0x7C3AED, dark: 0xA78BFA, highContrastLight: 0x5B21B6, highContrastDark: 0xC4B5FD),
     ]
 
-    static func tagAccentColor(for name: String) -> Color {
-        tagPalette[TodoTagHelper.colorIndex(for: name)]
+    @MainActor static func tagAccentColor(for name: String) -> Color {
+        tagPalette[TagColorPreferences.shared.selection(name) ?? TodoTagHelper.colorIndex(for: name)]
     }
 
     static let memberAvatarPalette: [Color] = [
@@ -163,5 +163,92 @@ nonisolated enum TodoColors {
             return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
         })
         #endif
+    }
+}
+
+@MainActor @Observable
+final class TagColorPreferences {
+    static let shared = TagColorPreferences()
+    private let defaults: UserDefaults
+    private(set) var uid: String?
+    private var colors: [String: Int] = [:]
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func activate(_ uid: String) {
+        guard self.uid != uid else { return }
+        self.uid = uid
+        colors = defaults.dictionary(forKey: "tagColors.v1.\(uid)") as? [String: Int] ?? [:]
+    }
+
+    func selection(_ tag: String) -> Int? {
+        guard let index = colors[TodoTagHelper.tagKey(tag)],
+              TodoColors.tagPalette.indices.contains(index) else { return nil }
+        return index
+    }
+
+    func set(_ index: Int?, for tag: String, owner: String?) {
+        guard let uid, owner == uid else { return }
+        colors[TodoTagHelper.tagKey(tag)] = index
+        defaults.set(colors, forKey: "tagColors.v1.\(uid)")
+    }
+}
+
+struct TagColorMenu: View {
+    let tag: String
+    private let preferences = TagColorPreferences.shared
+    private let names = ["红色", "橙色", "黄色", "绿色", "蓝色", "紫色"]
+
+    var body: some View {
+        if TodoTagHelper.presets.contains(tag) {
+            label
+        } else {
+            let owner = preferences.uid
+            Menu {
+                Picker("标签颜色", selection: Binding(
+                    get: { preferences.selection(tag) },
+                    set: { preferences.set($0, for: tag, owner: owner) }
+                )) {
+                    Text("自动").tag(nil as Int?)
+                    ForEach(names.indices, id: \.self) { index in
+                        Label {
+                            Text(names[index])
+                        } icon: {
+                            Image(systemName: "circle.fill")
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(TodoColors.tagPalette[index])
+                        }
+                        .tag(Optional(index))
+                    }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                label
+            }
+            #if os(macOS)
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            #endif
+            .menuIndicator(.hidden)
+            .buttonStyle(.plain)
+            .accessibilityLabel("设置标签 \(tag) 的颜色")
+            .accessibilityValue(preferences.selection(tag).map { names[$0] } ?? "自动")
+            .help("设置本机同名标签的颜色")
+        }
+    }
+
+    private var label: some View {
+        HStack(spacing: 5) {
+            Circle().fill(TodoColors.tagAccentColor(for: tag)).frame(width: 8, height: 8)
+            Text(tag.hasPrefix("#") ? tag : "#\(tag)")
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+        }
+        #if os(iOS)
+        .frame(minHeight: 32)
+        #endif
+        .contentShape(Rectangle())
     }
 }

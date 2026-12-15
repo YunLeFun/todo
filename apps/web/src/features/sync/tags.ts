@@ -1,3 +1,5 @@
+import { shallowRef } from 'vue'
+
 export const MAX_TASK_TAGS = 10
 export const MAX_TASK_TAG_LENGTH = 32
 export const MAX_PERSONAL_IMPORT_TAGS = 20
@@ -306,8 +308,47 @@ export function getTagColorIndex(name: string): number {
   return hash % TAG_COLOR_STYLES.length
 }
 
+const colors = shallowRef(new Map<string, number>())
+let colorStorageKey = ''
+
+export function activateTagColors(deployment: string, uid: string) {
+  colorStorageKey = JSON.stringify(['tagColors.v1', deployment, uid])
+  const next = new Map<string, number>()
+  try {
+    const saved = JSON.parse(localStorage.getItem(colorStorageKey) ?? '{}')
+    for (const [key, index] of Object.entries(saved)) {
+      if (typeof index === 'number' && Number.isInteger(index) && TAG_COLOR_STYLES[index])
+        next.set(key, index)
+    }
+  }
+  catch {
+    // Storage may be unavailable in private browsing.
+  }
+  colors.value = next
+}
+
+export function selectedTagColor(tag: string) {
+  return colors.value.get(tagLookupKey(tag)) ?? -1
+}
+
+export function setTagColor(tag: string, index: number) {
+  const next = new Map(colors.value)
+  const key = tagLookupKey(tag)
+  if (Number.isInteger(index) && TAG_COLOR_STYLES[index])
+    next.set(key, index)
+  else
+    next.delete(key)
+  colors.value = next
+  try {
+    localStorage.setItem(colorStorageKey, JSON.stringify(Object.fromEntries(next)))
+  }
+  catch {
+    // Keep the preference for this session.
+  }
+}
+
 export function getTagColorStyle(name: string): TagColorStyle {
-  return TAG_COLOR_STYLES[getTagColorIndex(name)]!
+  return TAG_COLOR_STYLES[selectedTagColor(name)] ?? TAG_COLOR_STYLES[getTagColorIndex(name)]!
 }
 
 export const MAX_SHARED_GROUP_TAGS = 50

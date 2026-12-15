@@ -1,5 +1,7 @@
 package `fun`.yunle.todo.ui.shared
 
+import `fun`.yunle.todo.ui.tagAccent
+import `fun`.yunle.todo.ui.EditableTagChip
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
@@ -432,24 +434,11 @@ fun SharedTaskDetailSheet(
                     ) {
                         tags.forEach { tag ->
                             val key = TodoTagHelper.tagKey(tag)
-                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
-                            FilterChip(
-                                selected = true,
-                                onClick = {
-                                    tags = tags.filter { TodoTagHelper.tagKey(it) != key }
-                                    tagsDirty = true
-                                    isDirty = true
-                                },
-                                leadingIcon = {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(8.dp)
-                                            .clip(CircleShape)
-                                            .background(dotColor),
-                                    )
-                                },
-                                label = { Text("#$tag ×") },
-                            )
+                            EditableTagChip(tag) {
+                                tags = tags.filter { TodoTagHelper.tagKey(it) != key }
+                                tagsDirty = true
+                                isDirty = true
+                            }
                         }
                     }
                 }
@@ -526,7 +515,7 @@ fun SharedTaskDetailSheet(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         tagSuggestions.forEach { tag ->
-                            val dotColor = Color(TodoTagHelper.accentColorHex(tag))
+                            val dotColor = tagAccent(tag)
                             FilterChip(
                                 selected = false,
                                 onClick = { addSharedTag(tag, true) },

@@ -10,6 +10,7 @@ import { consumeMsFlashToast, scrubLegacyMsRefreshTokens } from '@/features/micr
 import { savePendingInvite } from '@/features/shared/pending-invite'
 import { useSharedListsStore } from '@/features/shared/store'
 import { createReminderScheduler, createTodoRealtimeClient, getNotificationPermission } from '@/features/sync'
+import { activateTagColors } from '../sync/tags'
 import { parseActionDeepLink, stripActionDeepLinkQuery } from './action-deep-link'
 import AppSidebar from './AppSidebar.vue'
 import MobileTabBar from './MobileTabBar.vue'
@@ -53,6 +54,7 @@ async function refreshMicrosoftServerStatus(options?: { force?: boolean }) {
 
 const todoConfig = getTodoConfig()
 const deploymentId = getDeploymentId(todoConfig)
+watch(() => store.activeUid, uid => activateTagColors(deploymentId, uid), { immediate: true, flush: 'sync' })
 
 const reminderScheduler = createReminderScheduler({
   scopeKey: () => `${deploymentId}:${uid.value || 'local'}`,

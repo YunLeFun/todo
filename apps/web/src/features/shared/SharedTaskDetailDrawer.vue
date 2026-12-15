@@ -15,6 +15,7 @@ import {
 } from '@/features/sync'
 import { STATUS_LABELS } from '@/features/todos/store'
 import { useToast } from '@/features/todos/use-toast'
+import TagColorMenu from '../todos/TagColorMenu.vue'
 import MemberAvatar from './MemberAvatar.vue'
 import { canDeleteSharedTask, useSharedListsStore } from './store'
 
@@ -676,8 +677,7 @@ async function handleOverwriteFromConflict() {
             class="text-xs px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1.5 max-w-full items-center"
             :class="getTagColorStyle(tag).pill"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
-            <span class="truncate">{{ tag }}</span>
+            <TagColorMenu :tag="tag" />
             <button
               type="button"
               :aria-label="`移除标签 ${tag}`"

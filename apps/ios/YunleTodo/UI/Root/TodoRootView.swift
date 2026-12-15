@@ -90,6 +90,9 @@ struct TodoRootView: View {
                 selectRoute(.personal(.today))
             }
         }
+        .onChange(of: snapshot.activeUid, initial: true) { _, uid in
+            TagColorPreferences.shared.activate(uid)
+        }
         .onChange(of: snapshot.activeUid) { _, _ in
             undoDismissTask?.cancel()
             undoPayload = nil

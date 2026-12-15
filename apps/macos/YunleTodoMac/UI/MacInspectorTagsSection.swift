@@ -42,10 +42,7 @@ struct MacInspectorTagsSection: View {
                 FlowLayout(spacing: 6, lineSpacing: 6) {
                     ForEach(customTags, id: \.self) { tag in
                         HStack(spacing: 5) {
-                            Text(tag.hasPrefix("#") ? tag : "#\(tag)")
-                                .font(.caption.weight(.medium))
-                                .lineLimit(1)
-                                .help(tag)
+                            TagColorMenu(tag: tag)
                             Button {
                                 remove(tag)
                             } label: {

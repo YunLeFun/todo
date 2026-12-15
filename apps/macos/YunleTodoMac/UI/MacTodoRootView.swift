@@ -288,6 +288,9 @@ struct MacTodoRootView: View {
                 activeRoute = .personal(.today)
             }
         }
+        .onChange(of: snapshot.activeUid, initial: true) { _, uid in
+            TagColorPreferences.shared.activate(uid)
+        }
         .onChange(of: snapshot.activeUid) { _, _ in
             searchText = ""
             undoDismissTask?.cancel()

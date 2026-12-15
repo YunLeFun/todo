@@ -1,5 +1,6 @@
 package `fun`.yunle.todo.ui.shared
 
+import `fun`.yunle.todo.ui.tagAccent
 import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -407,7 +408,7 @@ fun SharedListPane(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 autocompleteTags.forEach { candidate ->
-                                    val dotColor = Color(TodoTagHelper.accentColorHex(candidate))
+                                    val dotColor = tagAccent(candidate)
                                     FilterChip(
                                         selected = false,
                                         onClick = {
@@ -438,7 +439,7 @@ fun SharedListPane(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
                                 parsedPreview.tags.take(3).forEach { tag ->
-                                    val dotColor = Color(TodoTagHelper.accentColorHex(tag))
+                                    val dotColor = tagAccent(tag)
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -691,7 +692,7 @@ fun SharedListPane(
                                 }
                                 chipsToRender.forEach { (tag, count) ->
                                     val isSelected = selectedTagKey != null && TodoTagHelper.tagKey(tag) == selectedTagKey
-                                    val dotColor = Color(TodoTagHelper.accentColorHex(tag))
+                                    val dotColor = tagAccent(tag)
                                     FilterChip(
                                         selected = isSelected,
                                         onClick = {
@@ -791,7 +792,7 @@ fun SharedListPane(
                                                     modifier = Modifier
                                                         .size(8.dp)
                                                         .clip(CircleShape)
-                                                        .background(Color(TodoTagHelper.accentColorHex(groupTag))),
+                                                        .background(tagAccent(groupTag)),
                                                 )
                                             }
                                             Text(
@@ -1291,7 +1292,7 @@ private fun SharedTaskCard(
             taskTags.take(3).forEach { tag ->
                 TaskTagChip(
                     tag = tag,
-                    dotColor = Color(TodoTagHelper.accentColorHex(tag)),
+                    dotColor = tagAccent(tag),
                     onClick = if (onClickTag != null) {
                         { onClickTag(tag) }
                     } else {

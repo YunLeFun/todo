@@ -217,24 +217,22 @@ struct SharedTaskDetailSheet: View {
                     if !tags.isEmpty {
                         FlowLayout(spacing: 8, lineSpacing: 6) {
                             ForEach(tags, id: \.self) { tag in
-                                HStack(spacing: 5) {
-                                    Circle()
-                                        .fill(TodoColors.tagAccentColor(for: tag))
-                                        .frame(width: 7, height: 7)
-                                    Text("#\(tag)")
-                                        .font(.caption.weight(.medium))
+                                HStack(spacing: 2) {
+                                    TagColorMenu(tag: tag)
                                     Button {
                                         removeTag(tag)
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
-                                            .font(.caption2)
+                                            .font(.caption)
+                                            .frame(width: 30, height: 32)
+                                            .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.borderless)
                                     .accessibilityLabel("移除标签 \(tag)")
                                 }
                                 .foregroundStyle(.primary)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
+                                .padding(.leading, 10)
+                                .padding(.trailing, 2)
                                 .background(Color(.secondarySystemBackground), in: Capsule())
                             }
                         }

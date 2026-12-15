@@ -122,9 +122,45 @@ public static class TodoViewTheme
         return isDark ? pair.Dark : pair.Light;
     }
 
+    private static readonly Dictionary<string, int> TagColors = new();
+    private static string? tagColorScope;
+
+    public static void ActivateTagColors(string scope)
+    {
+        if (tagColorScope == scope) return;
+        tagColorScope = scope;
+        TagColors.Clear();
+        s_tagBadgeCache?.Clear();
+    }
+
+    private static string TagColorKey(string key) =>
+        "tagColor.v1." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes($"{tagColorScope}\0{key}")));
+
+    public static int SelectedTagColor(string tag)
+    {
+        if (tagColorScope is null) return -1;
+        var key = TodoTagHelper.TagKey(tag);
+        if (TagColors.TryGetValue(key, out var index)) return index;
+        var settings = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+        return TagColors[key] = settings.TryGetValue(TagColorKey(key), out var saved)
+            && saved is int value && value >= 0 && value < TagPalette.Length ? value : -1;
+    }
+
+    public static void SetTagColor(string tag, int index)
+    {
+        var key = TodoTagHelper.TagKey(tag);
+        var settings = Windows.Storage.ApplicationData.Current.LocalSettings.Values;
+        if (index < 0) settings.Remove(TagColorKey(key));
+        else settings[TagColorKey(key)] = index;
+        TagColors[key] = index;
+        s_tagBadgeCache?.Clear();
+    }
+
     public static Color GetTagColor(string tagName, bool isDark)
     {
-        var idx = TodoTagHelper.ColorIndex(tagName);
+        var idx = SelectedTagColor(tagName);
+        if (idx < 0) idx = TodoTagHelper.ColorIndex(tagName);
         var pair = TagPalette[idx % TagPalette.Length];
         return isDark ? pair.Dark : pair.Light;
     }

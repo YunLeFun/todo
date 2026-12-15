@@ -629,3 +629,24 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
         XCTAssertEqual(buckets.map(\.isUncategorized), [false, false, false, true])
     }
 }
+
+extension TodoJsonAndDateTests {
+    @MainActor
+    func testTagColorPreferenceFollowsAccountAndCanReset() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let prefs = TagColorPreferences(defaults: defaults)
+        prefs.activate("a")
+        XCTAssertNil(prefs.selection("Work"))
+        prefs.set(0, for: "Work", owner: "a")
+        XCTAssertEqual(prefs.selection("work"), 0)
+        prefs.activate("b")
+        prefs.set(3, for: "Work", owner: "a")
+        XCTAssertNil(prefs.selection("work"))
+        prefs.activate("a")
+        XCTAssertEqual(prefs.selection("WORK"), 0)
+        prefs.set(nil, for: "work", owner: "a")
+        XCTAssertNil(prefs.selection("Work"))
+    }
+}

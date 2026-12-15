@@ -54,6 +54,7 @@ import {
   tagsEqual,
   TODO_STATUSES,
 } from '@/features/sync'
+import TagColorMenu from '../todos/TagColorMenu.vue'
 import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNextMondayKey } from './date-utils'
 import { parseListTitle } from './list-title'
 import { isTaskInMyDay, STATUS_LABELS, useTodoStore } from './store'
@@ -1005,8 +1006,7 @@ async function handleDeleteTask() {
             class="text-xs px-2 py-0.5 border rounded-ylf-pill inline-flex gap-1.5 max-w-full items-center"
             :class="getTagColorStyle(tag).pill"
           >
-            <span class="rounded-full shrink-0 h-1.5 w-1.5" :class="getTagColorStyle(tag).dot" aria-hidden="true" />
-            <span class="truncate">{{ tag }}</span>
+            <TagColorMenu :tag="tag" />
             <button
               type="button"
               :aria-label="`移除标签 ${tag}`"
