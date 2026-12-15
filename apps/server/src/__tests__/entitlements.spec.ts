@@ -847,7 +847,7 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
             contract: 'file-quota-membership/v1',
             uid: body.uid,
             nonce: responseNonce,
-            tenant: 'yunlefun-8g7ybcxc7345c490',
+            tenant: 'yunlefun-prod',
             authority: 'native',
           }
           if (authorityMode === 'null')
@@ -993,7 +993,7 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
           contract: 'membership-authority/v1',
           uid: body.uid,
           nonce: body.nonce,
-          tenant: 'yunlefun-8g7ybcxc7345c490',
+          tenant: 'yunlefun-prod',
           authority: 'native',
           membershipActive: true,
           membership: {
