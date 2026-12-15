@@ -3043,7 +3043,9 @@ public sealed partial class MainWindow : Window
 
         IReadOnlyList<string> resolvedPreset = presetTags is { Count: > 0 }
             ? presetTags
-            : (_sharedTagFilter.SelectedTagString is { } activeFilterTag ? [activeFilterTag] : []);
+            : (_sharedTagFilter.SelectedTagString is { } activeFilterTag
+                ? new[] { activeFilterTag }
+                : Array.Empty<string>());
         var parsed = TodoTagHelper.ParseQuickAddTags(rawInput, resolvedPreset);
         if (string.IsNullOrWhiteSpace(parsed.Title))
             return;
@@ -3707,7 +3709,7 @@ public sealed partial class MainWindow : Window
                 },
                 onInlineQuickAdd: group.IsUncategorized
                     ? null
-                    : text => ViewModel.QuickAddTaskAsync(text, [group.Label]));
+                    : text => ViewModel.QuickAddTaskAsync(text, new[] { group.Label }));
             PersonalGroupedTasksPanel.Children.Add(card);
         }
     }
@@ -3743,7 +3745,7 @@ public sealed partial class MainWindow : Window
                 },
                 onInlineQuickAdd: group.IsUncategorized
                     ? null
-                    : text => CreateSharedTaskAsync(text, [group.Label]));
+                    : text => CreateSharedTaskAsync(text, new[] { group.Label }));
             SharedGroupedTasksPanel.Children.Add(card);
         }
     }
