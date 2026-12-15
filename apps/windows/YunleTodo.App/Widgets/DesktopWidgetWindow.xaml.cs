@@ -45,6 +45,7 @@ public sealed partial class DesktopWidgetWindow : Window
     private bool _pendingAnimateSwitch;
 
     public bool IsWidgetVisible => _isWidgetVisible;
+    internal bool HasQuickAddDraft => !string.IsNullOrWhiteSpace(WidgetQuickAddBox.Text);
 
     private bool IsDarkTheme => WidgetRootGrid.ActualTheme == ElementTheme.Dark;
 

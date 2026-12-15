@@ -112,6 +112,12 @@ public sealed partial class MainWindow : Window
     private bool _suppressTaskSelectionEvents;
     private bool _isSharedMode;
     private bool _allowExit;
+    private readonly Updates.UpdateCoordinator _updates;
+    internal bool ReadyForUpdate => !_isDetached && !ViewModel.IsSyncing && !_savingForNavigation &&
+        _desktopWidget?.HasQuickAddDraft != true && !_inspectorHasUnsavedEdits &&
+        !_sharedInspectorHasUnsavedEdits && _groupedQuickAddDrafts.Count == 0 &&
+        new[] { QuickAddBox, NewListBox, NewStepBox }.All(box => string.IsNullOrWhiteSpace(box.Text));
+    internal void ExitForUpdate() => ExitApplication();
     private bool _isSharedSectionPromoted;
     private bool _isSharedSectionCollapsed;
     private SharedListSnapshot? _activeSharedSnapshot;
@@ -243,6 +249,7 @@ public sealed partial class MainWindow : Window
             _desktopShell = null;
         }
 
+        _updates = new(this);
         Closed += OnWindowClosed;
         _ = InitializeOnLoadAsync();
     }
@@ -397,6 +404,7 @@ public sealed partial class MainWindow : Window
         }
 
         _isDetached = true;
+        _updates.Stop();
         _searchDebounceTimer?.Stop();
         ViewModel.PropertyChanged -= OnViewModelPropertyChanged;
         ViewModel.SnapshotReloaded -= OnViewModelSnapshotReloaded;
@@ -2542,6 +2550,9 @@ public sealed partial class MainWindow : Window
             XamlRoot = RootGrid.XamlRoot,
         };
 
+        var originalApi = apiBox.Text;
+        var originalIssuer = issuerBox.Text;
+        panel.Children.Insert(4, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
         deletionBtn.Click += async (_, _) =>
         {
             dialog.Hide();

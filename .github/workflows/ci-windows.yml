@@ -73,6 +73,14 @@ jobs:
       - name: Build YunleTodo.App (${{ matrix.platform }})
         run: dotnet build todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=false
 
+      - name: Build portable client and updater
+        shell: pwsh
+        run: |
+          $arch = '${{ matrix.platform }}'.ToLowerInvariant()
+          dotnet build todo/apps/windows/YunleTodo.App -c Release -p:Platform=${{ matrix.platform }} -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false
+          if ($LASTEXITCODE) { throw 'Portable build failed.' }
+          dotnet publish todo/apps/windows/YunleTodo.Updater -c Release -r "win-$arch" --self-contained
+
       - name: Dump XAML compiler output on failure
         if: failure()
         shell: pwsh

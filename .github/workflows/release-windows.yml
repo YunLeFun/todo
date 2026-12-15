@@ -78,6 +78,10 @@ jobs:
             }
           }
 
+          if ($tag -cmatch '^windows-v([0-9]+\.[0-9]+\.[0-9]+)(?:\.([0-9]+))?$') {
+            $tagVersion = "$($Matches[1]).$($Matches[2] ?? '0')"
+            if ([version]$tagVersion -ne [version]$version) { throw 'Windows update tag and package version disagree.' }
+          }
           $assetVersion = if ($tag) { $tag -creplace '[^A-Za-z0-9._-]', '-' } else { $version }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
@@ -236,6 +240,7 @@ jobs:
       - name: Publish self-contained Windows desktop client
         shell: pwsh
         env:
+          UPDATE_PUBLIC_KEY: ${{ vars.WINDOWS_UPDATE_PUBLIC_KEY }}
           PLATFORM: ${{ matrix.platform }}
           VERSION: ${{ needs.windows-core.outputs.version }}
         run: |
@@ -245,6 +250,18 @@ jobs:
             --self-contained -p:Platform=$env:PLATFORM -p:Version=$env:VERSION -p:WindowsPackageType=None `
             -p:WindowsAppSDKSelfContained=true -p:GenerateAppxPackageOnBuild=false -p:DebugType=None -o $dir
           if ($LASTEXITCODE) { throw 'Standalone publish failed.' }
+          $helper = Join-Path $env:RUNNER_TEMP 'updater'
+          dotnet publish todo/apps/windows/YunleTodo.Updater -c Release -r "win-$arch" --self-contained -p:DebugType=None -o $helper
+          if ($LASTEXITCODE) { throw 'Updater publish failed.' }
+          Copy-Item "$helper/YunTodo.Updater.*" -Destination $dir
+          $publicKey = (Get-Content todo/apps/windows/YunTodo.update-key -Raw).Trim()
+          if ($env:UPDATE_PUBLIC_KEY -and $env:UPDATE_PUBLIC_KEY -cne $publicKey) {
+            throw 'The signing key does not match the pinned Windows update key.'
+          }
+          Set-Content -LiteralPath "$dir/YunTodo.update-key" -Value $publicKey -Encoding ascii
+          Get-ChildItem -LiteralPath $dir -File -Recurse | ForEach-Object {
+            [IO.Path]::GetRelativePath($dir, $_.FullName)
+          } | Set-Content -LiteralPath "$dir/YunTodo.files" -Encoding utf8NoBOM
           foreach ($file in 'YunTodo.exe','YunTodo.dll','YunTodo.pri','Microsoft.UI.Xaml.dll','coreclr.dll') {
             if (!(Test-Path -LiteralPath (Join-Path $dir $file))) { throw "Missing $file" }
           }
@@ -364,6 +381,30 @@ jobs:
           }
           $checksums | Set-Content -LiteralPath 'release-assets/SHA256SUMS-windows.txt' -Encoding utf8NoBOM
 
+      - name: Sign standalone updates
+        shell: pwsh
+        env:
+          UPDATE_PUBLIC_KEY: ${{ vars.WINDOWS_UPDATE_PUBLIC_KEY }}
+          UPDATE_PRIVATE_KEY: ${{ secrets.WINDOWS_UPDATE_PRIVATE_KEY }}
+          RELEASE_TAG: ${{ needs.windows-core.outputs.tag }}
+        run: |
+          if (!$env:UPDATE_PUBLIC_KEY -and !$env:UPDATE_PRIVATE_KEY) {
+            Write-Host 'Using the offline release signing process. Publish the signed index after checking both ZIPs.'
+            exit 0
+          }
+          $rsa = [Security.Cryptography.RSA]::Create()
+          $rsa.ImportPkcs8PrivateKey([Convert]::FromBase64String($env:UPDATE_PRIVATE_KEY), [ref]$null)
+          if ($rsa.KeySize -lt 2048 -or [Convert]::ToBase64String($rsa.ExportSubjectPublicKeyInfo()) -cne $env:UPDATE_PUBLIC_KEY) {
+            throw 'Invalid or mismatched Windows update key pair.'
+          }
+          foreach ($zip in Get-ChildItem 'release-assets/*.zip') {
+            $digest = (Get-FileHash $zip.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $message = [Text.Encoding]::UTF8.GetBytes("$env:RELEASE_TAG`n$($zip.Name)`nsha256:$digest")
+            $signature = $rsa.SignData($message, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pss)
+            [IO.File]::WriteAllBytes("$($zip.FullName).sig", $signature)
+          }
+          $rsa.Dispose()
+
       - name: Upload Windows release assets
         uses: actions/upload-artifact@v4
         with:
@@ -390,7 +431,8 @@ jobs:
           $notes = @"
           <!-- windows-assets:start -->
           - Windows 10 2004 及以上版本可下载独立版 ZIP。Intel / AMD 设备选择 ``yuntodo-windows-x64.zip``，ARM 设备选择 ``yuntodo-windows-arm64.zip``。完整解压后运行 ``YunTodo.exe``，无需单独安装 .NET 或 Windows App SDK。
-          - ZIP 版未签名，Windows 可能提示未知发布者。首次登录时会注册浏览器回调。小组件和开机启动依赖 MSIX。
+          - 在「设置与数据管理 → 应用更新」中可关闭每日检查或手动检查，发现新版本后可立即升级、稍后升级或跳过。旧版请先手动下载安装一次。
+          - ZIP 版程序无 Authenticode 签名，Windows 可能提示未知发布者。应用内升级会验证发布签名和 SHA-256。首次登录时会注册浏览器回调。小组件和开机启动依赖 MSIX。
           - ``yuntodo-windows.msixbundle`` 包含 x64 和 ARM64，可用于 Partner Center 的 Microsoft Store 提交。另附带版本标记的副本。
           - 可按设备架构下载 ``yuntodo-windows-x64.msix`` 或 ``yuntodo-windows-arm64.msix``。侧载时如缺少依赖，请安装适用架构的 Windows App SDK 1.8 运行时。
           - 使用 ``SHA256SUMS-windows.txt`` 校验下载文件。$signingNotes

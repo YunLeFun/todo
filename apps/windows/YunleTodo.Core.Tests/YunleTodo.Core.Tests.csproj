@@ -15,6 +15,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\YunleTodo.Updater\YunleTodo.Updater.csproj" />
     <ProjectReference Include="..\YunleTodo.Core\YunleTodo.Core.csproj" />
   </ItemGroup>
 </Project>
