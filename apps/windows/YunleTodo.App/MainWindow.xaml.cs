@@ -2347,38 +2347,92 @@ public sealed partial class MainWindow : Window
     private async void OnSignInClick(object sender, RoutedEventArgs e) =>
         await RunSignInFlowAsync(AuthSignInMode.Standard);
 
-    private async Task<Uri> AuthenticateInBrowserAsync(Uri authorizationUri)
+    private CancellationTokenSource? _signInCancellation;
+    private bool _retrySignIn;
+    private string? _signInNotice;
+
+    private void OnRetrySignInClick(object sender, RoutedEventArgs e) => StopBrowserSignIn(retry: true);
+    private void OnCancelSignInClick(object sender, RoutedEventArgs e) => StopBrowserSignIn(retry: false);
+
+    private void StopBrowserSignIn(bool retry)
     {
-#if YUNTODO_UNPACKAGED
-        // ZIP distributions have no manifest to register the browser callback.
-        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("无法获取应用路径");
-        Microsoft.Windows.AppLifecycle.ActivationRegistrationManager.RegisterForProtocolActivation(
-            TodoDeploymentConfig.WindowsRedirectScheme, executable + ",0", "云待办", executable);
-#endif
-        return await _app.AuthBroker.AuthenticateAsync(authorizationUri);
+        if (_signInCancellation is not { IsCancellationRequested: false } cancellation
+            || SignInActions.Visibility != Visibility.Visible)
+            return;
+
+        _retrySignIn = retry;
+        SignInActions.Visibility = Visibility.Collapsed;
+        SignInStatus.Text = retry ? "正在重新登录…" : "正在取消登录…";
+        cancellation.Cancel();
+    }
+
+    private async Task<Uri> AuthenticateInBrowserAsync(PendingSignInRequest pending, CancellationToken token)
+    {
+        SignInStatus.Text = "请在浏览器中完成登录";
+        SignInActions.Visibility = Visibility.Visible;
+        var callback = await _app.AuthenticateAsync(pending.AuthorizationUri, pending.Redirect, pending.State, token);
+        token.ThrowIfCancellationRequested();
+        SignInActions.Visibility = Visibility.Collapsed;
+        SignInStatus.Text = "正在验证账号…";
+        return callback;
     }
 
     private async Task RunSignInFlowAsync(AuthSignInMode mode)
     {
-        SignInButton.IsEnabled = false;
-        AccountCardButton.IsEnabled = false;
+        if (_signInCancellation is not null)
+            return;
+
+        if (_signInNotice is not null && ViewModel.StatusBannerMessage == _signInNotice)
+            ViewModel.StatusBannerMessage = null;
+        _signInNotice = null;
+        AccountActions.Visibility = Visibility.Collapsed;
+        SignInPanel.Visibility = Visibility.Visible;
+        SignInProgress.IsActive = true;
+        AuthSnapshot? snapshot = null;
         try
         {
-            var pending = await _app.Coordinator.AuthClient.BeginSignInAsync(mode);
-            var callbackUri = await AuthenticateInBrowserAsync(pending.AuthorizationUri);
-            var snapshot = await _app.Coordinator.AuthClient.CompleteCallbackAsync(callbackUri, pending.AttemptId);
+            while (snapshot is null)
+            {
+                using var cancellation = new CancellationTokenSource();
+                _signInCancellation = cancellation;
+                _retrySignIn = false;
+                SignInStatus.Text = "正在打开浏览器…";
+                SignInActions.Visibility = Visibility.Collapsed;
+                try
+                {
+                    snapshot = await _app.Coordinator.SignInWithBrowserAsync(
+                        mode, AuthenticateInBrowserAsync, cancellation.Token);
+                }
+                catch (Exception ex) when (cancellation.IsCancellationRequested &&
+                    ex is OperationCanceledException or YunleAuthException { Code: YunleAuthErrorCode.Canceled })
+                {
+                    if (!_retrySignIn)
+                        return;
+                }
+            }
+            SignInStatus.Text = "正在加载账号数据…";
             ResetWorkspaceUiCachesForAccountSwitch();
             await _app.HandleAuthStateTransitionAsync(snapshot, triggerSync: true);
             await RefreshSharedListsAsync();
         }
+        catch (YunleAuthException ex) when (snapshot is null && ex.Code == YunleAuthErrorCode.Canceled)
+        {
+            _signInNotice = "已取消登录，可随时重新登录。";
+        }
         catch (Exception ex)
         {
-            ViewModel.StatusBannerMessage = $"登录失败：{ex.Message}";
+            _signInNotice = snapshot is null
+                ? $"登录失败：{ex.Message}"
+                : $"登录成功，加载账号数据失败：{ex.Message}";
         }
         finally
         {
-            SignInButton.IsEnabled = true;
-            AccountCardButton.IsEnabled = true;
+            _signInCancellation = null;
+            SignInProgress.IsActive = false;
+            SignInPanel.Visibility = Visibility.Collapsed;
+            AccountActions.Visibility = Visibility.Visible;
+            if (_signInNotice is not null)
+                ViewModel.StatusBannerMessage = _signInNotice;
         }
     }
 
@@ -2593,7 +2647,7 @@ public sealed partial class MainWindow : Window
         {
             var accountClient = _app.Coordinator.CreateAccountClient();
             var pending = accountClient.BeginStepUpAuthorization();
-            var callbackUri = await AuthenticateInBrowserAsync(pending.AuthorizationUri);
+            var callbackUri = await _app.AuthenticateAsync(pending.AuthorizationUri, pending.Redirect, pending.State);
             var stepUp = await accountClient.CompleteStepUpAuthorizationAsync(callbackUri, pending, subject);
             var status = await accountClient.GetDeletionStatusAsync(stepUp.AccessToken);
 

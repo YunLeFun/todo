@@ -19,7 +19,8 @@ public partial class App : Application
 {
     private readonly DeploymentConfigStore _deploymentStore = new();
     private readonly DpapiAuthSessionStorage _authStorage = new();
-    private readonly WinUiProtocolAuthBroker _authBroker = new();
+    private sealed record BrowserAttempt(AuthRedirect Redirect, string State, string Issuer, WinUiProtocolAuthBroker Broker);
+    private volatile BrowserAttempt? _browserAttempt;
     private readonly TodoRepository _repository = new();
     private readonly WindowsReminderScheduler _reminderScheduler = new();
     private readonly string _appCacheRoot = Path.Combine(
@@ -63,7 +64,6 @@ public partial class App : Application
 
     public TodoDeploymentConfig Deployment => _deployment;
     public TodoAuthCoordinator Coordinator => _coordinator;
-    public WinUiProtocolAuthBroker AuthBroker => _authBroker;
     public TodoWorkspaceViewModel ViewModel => _viewModel;
     public HttpSharedListApiClient SharedApiClient => _sharedApiClient;
     public HttpTodoAttachmentApiClient AttachmentClient => _attachmentClient;
@@ -166,6 +166,29 @@ public partial class App : Application
         _initialActivation = activation;
     }
 
+    internal async Task<Uri> AuthenticateAsync(
+        Uri authorizationUri, AuthRedirect redirect, string state, CancellationToken token = default)
+    {
+#if YUNTODO_UNPACKAGED
+        // ZIP distributions have no manifest to register the browser callback.
+        var executable = Environment.ProcessPath ?? throw new InvalidOperationException("无法获取应用路径");
+        Microsoft.Windows.AppLifecycle.ActivationRegistrationManager.RegisterForProtocolActivation(
+            TodoDeploymentConfig.WindowsRedirectScheme, executable + ",0", "云待办", executable);
+#endif
+        var attempt = new BrowserAttempt(redirect, state, _deployment.AuthIssuerUrl, new WinUiProtocolAuthBroker());
+        _browserAttempt?.Broker.CancelPending();
+        _browserAttempt = attempt;
+        try
+        {
+            return await attempt.Broker.AuthenticateAsync(authorizationUri, cancellationToken: token);
+        }
+        finally
+        {
+            if (ReferenceEquals(_browserAttempt, attempt))
+                _browserAttempt = null;
+        }
+    }
+
     internal void HandleActivation(AppActivationArguments activation)
     {
         if (activation.Kind == ExtendedActivationKind.Protocol
@@ -174,8 +197,10 @@ public partial class App : Application
             var uri = protocolArgs.Uri;
             if (string.Equals(uri.Scheme, TodoDeploymentConfig.WindowsRedirectScheme, StringComparison.OrdinalIgnoreCase))
             {
-                _authBroker.TryDeliverActivationUri(uri);
-                _window?.RestoreAndActivate();
+                if (_browserAttempt is { } attempt
+                    && TodoAuthCoordinator.MatchesBrowserAttempt(attempt.Redirect, attempt.State, uri, attempt.Issuer)
+                    && attempt.Broker.TryDeliverActivationUri(uri))
+                    _window?.RestoreAndActivate();
                 return;
             }
 

@@ -53,6 +53,40 @@ public sealed class TodoAuthCoordinator : IDisposable
         _ = SessionTrackers.GetValue(AuthClient, static c => new AuthSessionTracker(c));
     }
 
+    public async Task<AuthSnapshot> SignInWithBrowserAsync(
+        AuthSignInMode mode,
+        Func<PendingSignInRequest, CancellationToken, Task<Uri>> openBrowser,
+        CancellationToken cancellationToken)
+    {
+        var pending = await AuthClient.BeginSignInAsync(mode, cancellationToken);
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var callback = await openBrowser(pending, cancellationToken);
+            // Cancel may win while the browser result is queued on the UI thread.
+            cancellationToken.ThrowIfCancellationRequested();
+            return await AuthClient.CompleteCallbackAsync(callback, pending.AttemptId, cancellationToken);
+        }
+        catch
+        {
+            await AuthClient.CancelSignInAsync(pending.AttemptId);
+            throw;
+        }
+    }
+
+    public static bool MatchesBrowserAttempt(AuthRedirect redirect, string expectedState, Uri callback, string issuer)
+    {
+        // A late denial from an older tab must not consume the new broker's waiter.
+        var result = OAuthProtocol.ParseNativeCallbackUri(callback.OriginalString, redirect, issuer);
+        var state = result switch
+        {
+            CallbackParseResult.Success success => success.State,
+            CallbackParseResult.Failure failure => failure.State,
+            _ => null,
+        };
+        return string.Equals(state, expectedState, StringComparison.Ordinal);
+    }
+
     public static async Task<string> AcquireAccessTokenForSubjectAsync(
         YunleAuthClient authClient,
         string expectedSubject,

@@ -16,6 +16,57 @@ public sealed class TodoAuthCoordinatorTests
     }
 
     [Fact]
+    public async Task BrowserLaunchFailureClearsPendingAttempt()
+    {
+        var storage = new InMemoryAuthSessionStorage();
+        using var coordinator = new TodoAuthCoordinator(TodoDeploymentConfig.Official, storage);
+        await coordinator.AuthClient.InitializeAsync();
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => coordinator.SignInWithBrowserAsync(
+            AuthSignInMode.Standard, (_, _) => throw new InvalidOperationException("No browser"),
+            CancellationToken.None));
+
+        Assert.Null(await storage.LoadPendingFlowAsync(coordinator.AuthClient.Config.StorageNamespace));
+        Assert.Equal(AuthSessionStatus.Guest, coordinator.AuthClient.CurrentSnapshot.Status);
+    }
+
+    [Fact]
+    public async Task CancelWinsAgainstQueuedCallbackAndRetryIgnoresOldTabs()
+    {
+        var storage = new InMemoryAuthSessionStorage();
+        using var coordinator = new TodoAuthCoordinator(TodoDeploymentConfig.Official, storage);
+        await coordinator.AuthClient.InitializeAsync();
+        using var cancellation = new CancellationTokenSource();
+        var issuer = TodoDeploymentConfig.OfficialAuthIssuerUrl;
+        Uri Callback(string state, string result) =>
+            new($"fun.yunle.todo.windows:/oauth/callback?{result}&state={state}&iss={Uri.EscapeDataString(issuer)}");
+
+        string previousState = "";
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => coordinator.SignInWithBrowserAsync(
+            AuthSignInMode.Standard, (pending, _) =>
+            {
+                previousState = pending.State;
+                cancellation.Cancel();
+                return Task.FromResult(Callback(previousState, "code=old"));
+            }, cancellation.Token));
+        Assert.Null(await storage.LoadPendingFlowAsync(coordinator.AuthClient.Config.StorageNamespace));
+
+        var error = await Assert.ThrowsAsync<YunleAuthException>(() => coordinator.SignInWithBrowserAsync(
+            AuthSignInMode.Standard, (pending, _) =>
+            {
+                Assert.NotEqual(previousState, pending.State);
+                foreach (var result in new[] { "code=old", "error=access_denied" })
+                {
+                    Assert.False(TodoAuthCoordinator.MatchesBrowserAttempt(pending.Redirect, pending.State, Callback(previousState, result), issuer));
+                    Assert.True(TodoAuthCoordinator.MatchesBrowserAttempt(pending.Redirect, pending.State, Callback(pending.State, result), issuer));
+                }
+                return Task.FromResult(Callback(pending.State, "error=access_denied"));
+            }, CancellationToken.None));
+        Assert.Equal(YunleAuthErrorCode.Canceled, error.Code);
+        Assert.Null(await storage.LoadPendingFlowAsync(coordinator.AuthClient.Config.StorageNamespace));
+    }
+
+    [Fact]
     public async Task EstablishesAuthoritativeSubjectFromYunleTodoSubjectHeader()
     {
         var storage = new InMemoryAuthSessionStorage();
@@ -54,9 +105,9 @@ public sealed class TodoAuthCoordinatorTests
         await coordinator.AuthClient.InitializeAsync();
         Assert.Equal("guest", coordinator.GetActivePartition().Subject);
 
-        var pending = await coordinator.AuthClient.BeginSignInAsync();
-        var callback = new Uri($"fun.yunle.todo.windows:/oauth/callback?code=c1&state={Uri.EscapeDataString(pending.State)}&iss={Uri.EscapeDataString(TodoDeploymentConfig.OfficialAuthIssuerUrl)}");
-        var snapshot = await coordinator.AuthClient.CompleteCallbackAsync(callback, pending.AttemptId);
+        var snapshot = await coordinator.SignInWithBrowserAsync(AuthSignInMode.Standard,
+            (pending, _) => Task.FromResult(new Uri($"fun.yunle.todo.windows:/oauth/callback?code=c1&state={Uri.EscapeDataString(pending.State)}&iss={Uri.EscapeDataString(TodoDeploymentConfig.OfficialAuthIssuerUrl)}")),
+            CancellationToken.None);
 
         Assert.Equal(AuthSessionStatus.Authenticated, snapshot.Status);
         Assert.Equal("Canonical-UID.01", snapshot.Subject);
