@@ -3,6 +3,13 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoAuthManagerTests: XCTestCase {
+    func testAdmissionErrorsUseTrustedRecoveryMessages() {
+        let error = OAuthTokenError(status: 403, code: "ADMISSION_INCONSISTENT", message: "raw")
+        XCTAssertTrue(error.localizedDescription.contains("无需更换手机号"))
+        XCTAssertFalse(OAuthTokenError(status: 403, code: "unknown", message: "raw").message.contains("手机号"))
+        XCTAssertEqual(OAuthTokenError(status: 503, code: "unknown", message: "retry").message, "retry")
+    }
+
     func testPkceChallengeMatchesRfc7636TestVector() {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
         let expected = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"

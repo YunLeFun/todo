@@ -6,6 +6,7 @@ import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.auth.CallbackParseResult
 import `fun`.yunle.todo.auth.KeystoreAuthSessionStorage
 import `fun`.yunle.todo.auth.OAuthClient
+import `fun`.yunle.todo.auth.OAuthTokenException
 import `fun`.yunle.todo.auth.PendingAuthFlow
 import `fun`.yunle.todo.auth.PersistedAuthSession
 import `fun`.yunle.todo.auth.PkceUtils
@@ -29,6 +30,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -47,6 +49,13 @@ import java.net.URL
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class TodoAuthManagerTest {
+    @Test
+    fun admissionErrorsUseTrustedRecoveryMessages() {
+        assertTrue(OAuthTokenException(403, "ADMISSION_INCONSISTENT", "raw").message.contains("无需更换手机号"))
+        assertFalse(OAuthTokenException(403, "unknown", "raw").message.contains("手机号"))
+        assertEquals("retry", OAuthTokenException(503, "unknown", "retry").message)
+    }
+
 
     @Test
     fun pkceChallengeMatchesRfc7636TestVector() {

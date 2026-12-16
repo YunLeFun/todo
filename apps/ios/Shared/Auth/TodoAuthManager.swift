@@ -423,7 +423,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         return SessionSwitchedError()
                     }
                     if allowReauthOnFailure,
-                       tokenError.status == 400 || tokenError.status == 401 || tokenError.code == "invalid_grant" || tokenError.code == "unauthorized_client"
+                       tokenError.status == 400 || tokenError.status == 401 || tokenError.status == 403 || tokenError.code == "invalid_grant" || tokenError.code == "unauthorized_client"
                     {
                         markReauthRequiredLocked(
                             errorMessage: tokenError.message,

@@ -36,6 +36,13 @@ pnpm docs:openapi
 
 ## 2. 认证与授权（OAuth 2.0 + S256 PKCE）
 
+### 云乐坊账号准入
+
+官方签发器在授权码换票与刷新时按同一策略检查账号。手机号验证以账号当前绑定和验证状态为准，账号类型、显式拒绝、生命周期和客户端授权独立校验。客户端读取令牌端点 403 的 `error`，仅 `PHONE_VERIFICATION_REQUIRED` 提示绑定手机。遇到 `ADMISSION_INCONSISTENT` 提示核对验证记录，遇到 `ACCOUNT_DISABLED` 提示查看账号状态。其余拒绝（含 `ACCESS_DENIED`）可切换账号或联系管理员。不得从描述文字推断绑定状态。OAuth 用户取消、会话失效和服务不可用沿用标准错误，不新增自定义会话过期码。
+
+首次授权还须通过同步服务的主体校验。授权失败不切换分区，Web 静默登录被拒绝时返回原页面。刷新被拒绝时保留原账号和本地数据，要求重新授权。503 或网络超时不清空会话。自建实例保持独立账号策略。
+
+
 | 环境 | 授权端点 (`authOrigin`) | 同步 API (`apiOrigin` / `resource`) |
 |---|---|---|
 | 官方生产 | `https://auth.yunle.fun` | `https://todo-api.yunle.fun` |

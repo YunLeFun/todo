@@ -15,6 +15,17 @@ public sealed class TodoAuthCoordinatorTests
             Task.FromResult(handler(request));
     }
 
+    [Theory]
+    [InlineData("PHONE_VERIFICATION_REQUIRED", "绑定")]
+    [InlineData("ADMISSION_INCONSISTENT", "无需更换手机号")]
+    [InlineData("ACCOUNT_DISABLED", "账号状态")]
+    [InlineData("unknown", "切换账号")]
+    public void AdmissionFailureUsesTrustedRecoveryMessage(string code, string expected)
+    {
+        var error = new YunleAuthException(YunleAuthErrorCode.TokenRequestFailed, "raw", 403, code);
+        Assert.Contains(expected, TodoAuthCoordinator.LoginFailureMessage(error));
+    }
+
     [Fact]
     public async Task BrowserLaunchFailureClearsPendingAttempt()
     {

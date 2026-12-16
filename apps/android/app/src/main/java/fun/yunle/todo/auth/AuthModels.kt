@@ -56,8 +56,15 @@ data class OAuthTokenResponse(
 class OAuthTokenException(
     val status: Int,
     val code: String,
-    override val message: String,
-) : RuntimeException(message)
+    message: String,
+) : RuntimeException(message) {
+    override val message: String = if (status != 403) message else when (code) {
+        "PHONE_VERIFICATION_REQUIRED" -> "请在云乐坊安全设置中绑定中国大陆手机号，再重新授权。"
+        "ADMISSION_INCONSISTENT" -> "账号验证记录异常，请联系云乐坊客服核对，无需更换手机号。"
+        "ACCOUNT_DISABLED" -> "此账号已停用或受限，请在云乐坊查看账号状态。"
+        else -> "请切换账号，或联系管理员确认云待办访问权限。"
+    }
+}
 
 class ReauthRequiredException(
     override val message: String = "需要重新授权云乐坊账号",

@@ -157,7 +157,7 @@ class OAuthClient(
             val status = conn.responseCode
             if (status !in 200..299) {
                 if (status == 403) {
-                    throw OAuthTokenException(403, "forbidden", "当前账号尚未开通云待办访问权限，请确认账号准入状态")
+                    throw OAuthTokenException(403, "ACCESS_DENIED", "")
                 }
                 throw OAuthTokenException(status, "probe_failed", "核对账号主体失败（HTTP $status）")
             }

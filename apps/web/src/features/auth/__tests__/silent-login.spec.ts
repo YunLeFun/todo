@@ -65,7 +65,15 @@ describe('hint-based silent auto-login', () => {
     expect(assignSpy).toHaveBeenCalledTimes(1)
   })
 
-  it('ignores silent auth errors gracefully during completeCallback', async () => {
+  it('does not restart silent login when returning from a failed manual login', async () => {
+    document.cookie = 'ylf_auth_hint=1; path=/'
+    const { startLogin, trySilentLogin } = useAuth()
+    await startLogin()
+    expect(await trySilentLogin()).toBe(false)
+    expect(assignSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['login_required', 'access_denied'])('ignores silent %s once for the matching callback', async (error) => {
     const { config, completeCallback } = useAuth()
     const state = 'silent-state-1234567890'
     savePendingAuthFlow({
@@ -80,7 +88,7 @@ describe('hint-based silent auto-login', () => {
     }, window.sessionStorage, getDeploymentStorageSuffix(config))
 
     const result = await completeCallback(new URLSearchParams({
-      error: 'login_required',
+      error,
       state,
     }))
 
@@ -88,6 +96,7 @@ describe('hint-based silent auto-login', () => {
       outcome: 'silent_ignored',
       returnTo: '/important',
     })
+    await expect(completeCallback(new URLSearchParams({ error, state }))).rejects.toThrow('授权会话已过期')
   })
 
   it('clears local session, sets logged_out flag, and redirects to authOrigin logout on signOutGlobal', async () => {

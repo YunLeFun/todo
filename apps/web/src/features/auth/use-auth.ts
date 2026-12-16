@@ -85,6 +85,13 @@ export class UpgradeAuthAbortedError extends Error {
   }
 }
 
+export class AccountAccessDeniedError extends Error {
+  constructor(message: string, readonly title = '此账号暂无访问权限') {
+    super(message)
+    this.name = 'AccountAccessDeniedError'
+  }
+}
+
 export class PhoneVerificationRequiredError extends Error {
   readonly settingsUrl: string
 
@@ -261,9 +268,9 @@ export function useAuth() {
     if (isRuntimeConfigDegraded())
       throw new Error('未能加载服务端运行配置，请刷新页面后重试')
     const isSilent = extra?.silent === true || prompt === 'none'
-    if (!isSilent)
-      clearAutoLoginFlag()
 
+    // Returning to local mode after a manual denial must not launch another silent flow.
+    writeAutoLoginFlag('attempted')
     const redirectUri = `${window.location.origin}/auth/callback`
     const state = generateRandomToken(24)
     const nonce = generateRandomToken(24)
@@ -325,7 +332,6 @@ export function useAuth() {
         return false
     }
 
-    writeAutoLoginFlag('attempted')
     await beginAuthFlow('none', {
       silent: true,
       returnTo: options?.returnTo,
@@ -355,29 +361,9 @@ export function useAuth() {
 
     const oauthError = searchParams.get('error')
     const state = searchParams.get('state') || ''
-    if (oauthError) {
-      if (state && isSilentAuthError(oauthError)) {
-        const silentFlow = consumePendingAuthFlow(
-          state,
-          window.sessionStorage,
-          Date.now(),
-          getDeploymentStorageSuffix(config),
-          getDeploymentId(config),
-        )
-        if (silentFlow?.silent) {
-          return {
-            outcome: 'silent_ignored',
-            returnTo: resolveSafeReturnTo(silentFlow.returnTo),
-          }
-        }
-      }
-      const description = searchParams.get('error_description') || oauthError
-      throw new Error(`授权未完成：${description}`)
-    }
-
     const code = searchParams.get('code') || ''
-    if (!code || !state)
-      throw new Error('回调参数缺少授权码或状态校验')
+    if (!state || (!code && !oauthError) || (code && oauthError))
+      throw new Error('授权回调参数无效，请重新发起登录。')
 
     const flow = consumePendingAuthFlow(
       state,
@@ -389,6 +375,29 @@ export function useAuth() {
     if (!flow)
       throw new Error('授权会话已过期或状态不匹配，请重新发起登录')
 
+    const returnTo = resolveSafeReturnTo(flow.returnTo)
+    if (oauthError) {
+      if (flow.silent && (isSilentAuthError(oauthError) || oauthError === 'access_denied'))
+        return { outcome: 'silent_ignored', returnTo }
+      throw new Error(oauthError === 'access_denied'
+        ? '此次授权已取消。你可以重新授权或返回待办。'
+        : '登录会话未能完成，请重新授权。')
+    }
+
+    function handleForbidden(error?: OAuthTokenError): CallbackResult {
+      if (flow?.silent)
+        return { outcome: 'silent_ignored', returnTo }
+      if (error?.code === 'PHONE_VERIFICATION_REQUIRED')
+        throw new PhoneVerificationRequiredError('请在云乐坊绑定中国大陆手机号，完成后回到此页重新授权。')
+      if (error?.code === 'ADMISSION_INCONSISTENT')
+        throw new AccountAccessDeniedError('请联系云乐坊客服核对验证记录，无需更换手机号。', '账号验证记录异常')
+      if (error?.code === 'ACCOUNT_DISABLED')
+        throw new AccountAccessDeniedError('请在云乐坊查看账号状态，或切换账号后继续。', '此账号已停用或受限')
+      throw new AccountAccessDeniedError(returnTo === '/join'
+        ? '请切换到受邀账号，或联系清单发起人确认访问权限。'
+        : '请切换账号，或联系管理员确认云待办访问权限。权限开通后可重新授权。')
+    }
+
     let tokens
     try {
       tokens = await exchangeAuthorizationCode(config, {
@@ -398,14 +407,8 @@ export function useAuth() {
       })
     }
     catch (error) {
-      if (error instanceof OAuthTokenError && error.status === 403) {
-        if (error.code === 'PHONE_VERIFICATION_REQUIRED' || /phone verification required/i.test(error.message)) {
-          throw new PhoneVerificationRequiredError(
-            '当前云乐坊账号尚未绑定中国大陆手机号，云待办同步需先完成手机号验证后方可使用。',
-          )
-        }
-        throw new Error('当前账号暂未开通云待办访问权限，请确认已在云乐坊绑定中国大陆手机号且账号状态正常。')
-      }
+      if (error instanceof OAuthTokenError && error.status === 403)
+        return handleForbidden(error)
       throw error
     }
 
@@ -419,12 +422,8 @@ export function useAuth() {
     })
 
     if (!probe.ok) {
-      if (probe.status === 403) {
-        const isJoinFlow = resolveSafeReturnTo(flow.returnTo) === '/join'
-        throw new Error(isJoinFlow
-          ? '当前账号尚未开通该云待办实例的访问权限，请联系清单发起人或管理员将该账号加入访问白名单后重试'
-          : '当前账号尚未开通云待办访问权限，请确认生产白名单或账号状态')
-      }
+      if (probe.status === 403)
+        return handleForbidden()
       throw new Error(`核对账号主体失败（HTTP ${probe.status}）`)
     }
 
@@ -483,7 +482,7 @@ export function useAuth() {
     return {
       outcome: 'authenticated',
       subject,
-      returnTo: resolveSafeReturnTo(flow.returnTo),
+      returnTo,
       silent: flow.silent === true,
     }
   }

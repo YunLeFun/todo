@@ -318,7 +318,7 @@ class TodoAuthManager(
                     }
                     if (
                         allowReauthOnFailure &&
-                        (e.status == 400 || e.status == 401 || e.code == "invalid_grant" || e.code == "unauthorized_client")
+                        (e.status == 400 || e.status == 401 || e.status == 403 || e.code == "invalid_grant" || e.code == "unauthorized_client")
                     ) {
                         markReauthRequiredLocked(
                             errorMessage = e.message,

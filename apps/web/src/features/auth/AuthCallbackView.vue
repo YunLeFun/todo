@@ -1,104 +1,139 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { getTodoConfig } from '@/config/env'
 import { readPendingInvite } from '@/features/shared/pending-invite'
-import { PhoneVerificationRequiredError, UpgradeAuthAbortedError, useAuth } from './use-auth'
+import { AccountAccessDeniedError, PhoneVerificationRequiredError, UpgradeAuthAbortedError, useAuth } from './use-auth'
 
 const router = useRouter()
-const { completeCallback, startLogin } = useAuth()
+const { completeCallback, startLogin, switchAccount, uid } = useAuth()
+const failure = ref<Error>()
+const redirecting = ref(false)
+const bindingUrl = computed(() => failure.value instanceof PhoneVerificationRequiredError
+  ? failure.value.settingsUrl
+  : null)
+const denied = computed(() => failure.value instanceof AccountAccessDeniedError)
+const aborted = computed(() => failure.value instanceof UpgradeAuthAbortedError)
+const title = computed(() => {
+  if (!failure.value)
+    return '正在登录云待办'
+  if (bindingUrl.value)
+    return '需要验证手机号'
+  if (failure.value instanceof AccountAccessDeniedError)
+    return failure.value.title
+  if (aborted.value)
+    return '已取消账号切换'
+  return '授权未完成'
+})
 
-async function handleRetryLogin() {
-  const pendingInvite = readPendingInvite(getTodoConfig())
-  await startLogin(pendingInvite
-    ? { returnTo: '/join' }
-    : undefined)
+async function authorize(changeAccount = false) {
+  if (redirecting.value)
+    return
+  redirecting.value = true
+  try {
+    const returnTo = readPendingInvite(getTodoConfig())
+      ? '/join'
+      : '/'
+    await (changeAccount ? switchAccount : startLogin)({ returnTo })
+  }
+  catch (error) {
+    failure.value = error instanceof Error
+      ? error
+      : new Error('暂时无法打开云乐坊，请稍后重试。')
+    redirecting.value = false
+  }
 }
-
-const errorMessage = ref<string | null>(null)
-const isUpgradeAborted = ref(false)
-const phoneBindingUrl = ref<string | null>(null)
-const loading = ref(true)
 
 onMounted(async () => {
   try {
     const params = new URLSearchParams(window.location.search)
-    window.history.replaceState({}, '', '/auth/callback')
+    window.history.replaceState({ ...window.history.state, current: '/auth/callback' }, '', '/auth/callback')
     const result = await completeCallback(params)
     await router.replace(result.returnTo || '/')
   }
   catch (error) {
-    isUpgradeAborted.value = error instanceof UpgradeAuthAbortedError
-    phoneBindingUrl.value = error instanceof PhoneVerificationRequiredError
-      ? error.settingsUrl
-      : null
-    errorMessage.value = error instanceof Error
-      ? error.message
-      : '登录回调处理失败'
-  }
-  finally {
-    loading.value = false
+    failure.value = error instanceof Error
+      ? error
+      : new Error('暂时无法登录，请稍后重试。')
   }
 })
 </script>
 
 <template>
   <main class="text-fg px-4 py-8 bg-bg-soft grid place-items-center min-h-svh">
-    <section class="p-7 border border-border rounded-ylf-lg bg-surface max-w-420px w-full shadow-panel">
-      <div class="mb-4 flex gap-3 items-center">
-        <span class="text-brand rounded-ylf bg-brand-soft grid h-10 w-10 place-items-center">
-          <span v-if="loading" class="i-lucide-loader-2 size-5 animate-spin" />
-          <span v-else-if="errorMessage" class="i-lucide-alert-circle text-danger size-5" />
-          <span v-else class="i-lucide-check size-5" />
+    <section class="p-6 border border-border rounded-ylf-xl bg-surface max-w-420px w-full shadow-panel sm:p-8" aria-labelledby="auth-title">
+      <header class="text-sm font-semibold flex gap-2.5 items-center">
+        <img class="rounded-ylf-sm" src="/todo-app-icon.svg" alt="" width="32" height="32">
+        云待办
+        <span class="text-xs text-fg-muted font-normal ml-auto flex gap-1.5 items-center">
+          <span class="i-lucide-shield-check size-4" />
+          云乐坊账号
         </span>
-        <div>
-          <h1 class="text-base text-fg font-semibold">
-            {{ loading ? '正在完成云乐坊授权…' : errorMessage ? '授权未能完成' : '授权成功' }}
-          </h1>
-          <p class="text-xs text-fg-muted">
-            {{ loading ? '正在核对账号主体并切换本地待办分区' : '你可以返回待办或重新发起授权' }}
-          </p>
-        </div>
+      </header>
+
+      <div class="mt-6 pt-5 border-t border-border" aria-live="polite">
+        <h1 id="auth-title" class="text-xl font-semibold flex gap-2 items-center">
+          <span v-if="!failure" class="i-lucide-loader-2 text-brand size-5 motion-safe:animate-spin" />
+          {{ title }}
+        </h1>
+        <p class="text-sm text-fg-muted leading-relaxed mt-2 [overflow-wrap:anywhere]">
+          {{ failure?.message || '正在确认账号和同步权限，请稍候。' }}
+        </p>
       </div>
 
-      <p v-if="errorMessage" class="text-sm text-danger-text mb-5 px-3.5 py-2.5 border border-danger/25 rounded-ylf-sm bg-danger-soft">
-        {{ errorMessage }}
-      </p>
-
-      <div v-if="!loading" class="flex flex-wrap gap-2.5 items-center">
-        <a
-          v-if="phoneBindingUrl"
-          :href="phoneBindingUrl"
-          target="_blank"
-          rel="noopener noreferrer"
-          class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
-        >
-          <span class="i-lucide-smartphone size-4.5" />
+      <div v-if="failure" class="mt-6 flex flex-col gap-2">
+        <a v-if="bindingUrl" :href="bindingUrl" target="_blank" rel="noopener noreferrer" class="action primary">
           前往绑定手机号
+          <span class="i-lucide-external-link size-4" />
         </a>
-        <button
-          v-if="!isUpgradeAborted"
-          type="button"
-          class="text-sm font-medium px-4 py-2.5 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center justify-center"
-          :class="phoneBindingUrl
-            ? 'border border-border bg-surface text-fg hover:bg-bg-soft'
-            : 'flex-1 bg-brand text-fg-onAccent hover:bg-brand-hover'"
-          @click="handleRetryLogin"
-        >
-          <span class="i-lucide-refresh-cw size-4.5" />
+        <button v-if="denied" class="action primary" :disabled="redirecting" @click="authorize(true)">
+          <span class="i-lucide-users size-4" />
+          切换云乐坊账号
+        </button>
+        <button v-if="!aborted" class="action" :class="bindingUrl || denied ? 'secondary' : 'primary'" :disabled="redirecting" @click="authorize()">
+          <span class="i-lucide-refresh-cw size-4" />
           重新授权
         </button>
-        <button
-          type="button"
-          class="text-sm font-medium px-4 py-2.5 rounded-ylf-sm inline-flex cursor-pointer transition items-center justify-center"
-          :class="isUpgradeAborted
-            ? 'bg-brand text-fg-onAccent flex-1 hover:bg-brand-hover'
-            : 'border border-border bg-surface text-fg hover:bg-bg-soft'"
-          @click="router.replace('/')"
-        >
-          {{ isUpgradeAborted ? '返回待办' : '返回本地模式' }}
+        <button class="action" :class="aborted ? 'primary' : 'quiet'" :disabled="redirecting" @click="router.replace('/')">
+          {{ aborted || uid ? '返回待办' : '返回本地模式' }}
         </button>
       </div>
     </section>
   </main>
 </template>
+
+<style scoped>
+.action {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  border-radius: var(--ylf-radius);
+  font-size: 0.875rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+.action:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+.primary {
+  color: var(--ylf-c-text-on-accent, #fff);
+  background: var(--ylf-c-brand);
+}
+.primary:hover {
+  background: var(--ylf-c-brand-hover);
+}
+.secondary {
+  background: var(--ylf-c-bg-soft);
+}
+.quiet {
+  color: var(--ylf-c-text-2);
+}
+.secondary:hover,
+.quiet:hover {
+  color: var(--ylf-c-brand);
+  background: var(--ylf-c-brand-soft);
+}
+</style>

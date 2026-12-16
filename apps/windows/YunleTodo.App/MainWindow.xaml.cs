@@ -2422,7 +2422,7 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             _signInNotice = snapshot is null
-                ? $"登录失败：{ex.Message}"
+                ? $"登录失败：{TodoAuthCoordinator.LoginFailureMessage(ex)}"
                 : $"登录成功，加载账号数据失败：{ex.Message}";
         }
         finally

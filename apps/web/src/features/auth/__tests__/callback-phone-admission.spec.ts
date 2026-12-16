@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { getDeploymentId, getDeploymentStorageSuffix } from '@/config/env'
 import { savePendingAuthFlow } from '../pkce'
-import { PhoneVerificationRequiredError, sharedTokenManager, useAuth } from '../use-auth'
+import { AccountAccessDeniedError, PhoneVerificationRequiredError, sharedTokenManager, useAuth } from '../use-auth'
 
 describe('auth callback 403 admission handling', () => {
   const originalFetch = globalThis.fetch
@@ -16,7 +16,7 @@ describe('auth callback 403 admission handling', () => {
     vi.restoreAllMocks()
   })
 
-  function seedPendingFlow(state: string) {
+  function seedPendingFlow(state: string, silent = false) {
     const { config } = useAuth()
     savePendingAuthFlow({
       state,
@@ -24,7 +24,8 @@ describe('auth callback 403 admission handling', () => {
       codeVerifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
       redirectUri: 'https://todo.yunle.fun/auth/callback',
       deploymentId: getDeploymentId(config),
-      returnTo: '/',
+      silent,
+      returnTo: '/important',
       createdAt: Date.now(),
     }, window.sessionStorage, getDeploymentStorageSuffix(config))
   }
@@ -45,7 +46,7 @@ describe('auth callback 403 admission handling', () => {
 
     await expect(promise).rejects.toBeInstanceOf(PhoneVerificationRequiredError)
     await expect(promise).rejects.toMatchObject({
-      message: '当前云乐坊账号尚未绑定中国大陆手机号，云待办同步需先完成手机号验证后方可使用。',
+      message: '请在云乐坊绑定中国大陆手机号，完成后回到此页重新授权。',
       settingsUrl: 'https://www.yunle.fun/settings?tab=security',
     })
   })
@@ -64,6 +65,47 @@ describe('auth callback 403 admission handling', () => {
     const { completeCallback } = useAuth()
     await expect(completeCallback(new URLSearchParams({ code: 'auth-code-2', state })))
       .rejects
-      .toThrow('当前账号暂未开通云待办访问权限，请确认已在云乐坊绑定中国大陆手机号且账号状态正常。')
+      .toBeInstanceOf(AccountAccessDeniedError)
+  })
+
+  it.each([
+    ['ACCOUNT_DISABLED', '此账号已停用或受限'],
+    ['ADMISSION_INCONSISTENT', '账号验证记录异常'],
+    ['ACCESS_DENIED', '此账号暂无访问权限'],
+    ['unrecognized', '此账号暂无访问权限'],
+  ])('uses the trusted code and ignores misleading text for %s', async (error, title) => {
+    const state = 'denied-state-12345678'
+    seedPendingFlow(state)
+    globalThis.fetch = vi.fn(async () => Response.json({
+      error,
+      error_description: 'Phone verification required',
+    }, { status: 403 }))
+    await expect(useAuth().completeCallback(new URLSearchParams({ code: 'test-code', state })))
+      .rejects
+      .toMatchObject({ name: 'AccountAccessDeniedError', title })
+    expect(sharedTokenManager.getSnapshot().status).toBe('guest')
+  })
+
+  it.each(['token', 'sync'])('returns silently to the original page after %s admission denial', async (step) => {
+    const state = 'silent-forbidden-state-1234'
+    seedPendingFlow(state, true)
+    const request = vi.fn().mockResolvedValue(new Response(JSON.stringify({ code: 'FORBIDDEN' }), { status: 403 }))
+    if (step === 'sync') {
+      request.mockResolvedValueOnce(new Response(JSON.stringify({
+        access_token: 'test-access-token',
+        token_type: 'Bearer',
+        expires_in: 300,
+      }), {
+        headers: { 'Content-Type': 'application/json' },
+      }))
+    }
+    globalThis.fetch = request
+    await expect(useAuth().completeCallback(new URLSearchParams({ code: 'test-code', state })))
+      .resolves
+      .toEqual({ outcome: 'silent_ignored', returnTo: '/important' })
+    expect(sharedTokenManager.getSnapshot().status).toBe('guest')
+    expect(request).toHaveBeenCalledTimes(step === 'sync'
+      ? 2
+      : 1)
   })
 })

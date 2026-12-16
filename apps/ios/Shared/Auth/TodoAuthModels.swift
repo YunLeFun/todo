@@ -81,6 +81,21 @@ nonisolated struct OAuthTokenError: Error, LocalizedError, Sendable {
     let code: String
     let message: String
 
+    init(status: Int, code: String, message: String) {
+        self.status = status
+        self.code = code
+        guard status == 403 else {
+            self.message = message
+            return
+        }
+        self.message = switch code {
+        case "PHONE_VERIFICATION_REQUIRED": "请在云乐坊安全设置中绑定中国大陆手机号，再重新授权。"
+        case "ADMISSION_INCONSISTENT": "账号验证记录异常，请联系云乐坊客服核对，无需更换手机号。"
+        case "ACCOUNT_DISABLED": "此账号已停用或受限，请在云乐坊查看账号状态。"
+        default: "请切换账号，或联系管理员确认云待办访问权限。"
+        }
+    }
+
     var errorDescription: String? { message }
 }
 

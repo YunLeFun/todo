@@ -14,6 +14,17 @@ namespace YunleTodo.Core.Auth;
 /// </summary>
 public sealed class TodoAuthCoordinator : IDisposable
 {
+    public static string LoginFailureMessage(Exception error) =>
+        error is YunleAuthException { HttpStatus: 403 } denial
+            ? denial.OAuthError switch
+            {
+                "PHONE_VERIFICATION_REQUIRED" => "请在云乐坊安全设置中绑定中国大陆手机号，再重新授权。",
+                "ADMISSION_INCONSISTENT" => "账号验证记录异常，请联系云乐坊客服核对，无需更换手机号。",
+                "ACCOUNT_DISABLED" => "此账号已停用或受限，请在云乐坊查看账号状态。",
+                _ => "请切换账号，或联系管理员确认云待办访问权限。",
+            }
+            : error.Message;
+
     public const string SubjectHeaderName = "Yunle-Todo-Subject";
 
     private static readonly ConditionalWeakTable<YunleAuthClient, AuthSessionTracker> SessionTrackers = new();
