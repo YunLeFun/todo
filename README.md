@@ -150,7 +150,7 @@ pnpm windows:test           # Windows Core 单元测试（需 .NET 10 SDK）
 
 ## 待办图片附件直传（腾讯云 COS + 配额控制）
 
-服务端内建零 CloudBase 依赖的腾讯云 COS V5 预签名与两阶段提交（直传私有 `staging/*` 后服务端读取校验真实图片魔数、尺寸与 SHA-256，并由服务端将已校验字节以 `x-cos-acl: private` 直接写入只写一次的 `todo/*` 路径），支持每用户默认 100 MiB、会员 1 GiB 及外部统一配额查询（`TODO_ATTACHMENT_QUOTA_URL` 需显式返回 `quotaBytes` 与 `externalUsedBytes`；Todo 服务在本地事务内基于 `quotaBytes - externalUsedBytes` 原子扣减 Todo 占用；跨多服务严格共享上限时需由外部账本统一协调）。
+服务端内建腾讯云 COS V5 预签名与两阶段提交（直传私有 `staging/*` 后服务端读取校验真实图片魔数、尺寸与 SHA-256，并由服务端将已校验字节以 `x-cos-acl: private` 直接写入只写一次的 `todo/*` 路径），支持每用户默认 100 MiB、会员 1 GiB 及外部统一配额查询（`TODO_ATTACHMENT_QUOTA_URL` 需显式返回 `quotaBytes` 与 `externalUsedBytes`；Todo 服务在本地事务内基于 `quotaBytes - externalUsedBytes` 原子扣减 Todo 占用；跨多服务严格共享上限时需由外部账本统一协调）。
 
 ```bash
 # 1. 一键初始化私有 COS 桶（私有 ACL + AES256 加密 + staging/ 1 天清理 + CORS）

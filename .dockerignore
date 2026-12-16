@@ -3,7 +3,6 @@ node_modules
 apps/web/dist
 apps/server/dist
 apps/server/.wrangler
-apps/server/.cloudbase-artifact
 apps/android
 apps/ios
 .git
