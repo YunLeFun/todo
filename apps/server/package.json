@@ -25,7 +25,7 @@
   },
   "dependencies": {
     "@hono/node-server": "^2.1.12",
-    "@yunlefun/auth": "^0.3.0",
+    "@yunlefun/auth": "0.4.0",
     "hono": "^5.0.3",
     "jose": "^6.3.1",
     "pg": "^8.23.1"

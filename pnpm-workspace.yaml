@@ -1,3 +1,5 @@
+minimumReleaseAgeExclude:
+  - '@yunlefun/auth@0.4.0'
 minimumReleaseAgeExcludePrune: true
 
 trustPolicy: no-downgrade
