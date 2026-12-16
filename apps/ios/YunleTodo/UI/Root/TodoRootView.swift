@@ -20,13 +20,12 @@ struct TodoRootView: View {
     @State private var isSharedHelpSheetPresented: Bool = false
     @State private var joinSharedInitialInput: String = ""
 
-    var body: some View {
+    private var navigationContent: some View {
         let repo = container.repository
         let snapshot = repo.snapshot
-        let syncState = repo.syncState
         let authSnapshot = container.authSnapshot
 
-        primaryNavigationView(repo: repo, snapshot: snapshot)
+        return primaryNavigationView(repo: repo, snapshot: snapshot)
         .alert("操作失败", isPresented: Binding(
             get: { repo.lastActionError != nil },
             set: { if !$0 { repo.clearActionError() } }
@@ -128,6 +127,13 @@ struct TodoRootView: View {
                 quickCopyBannerListId = nil
             }
         }
+    }
+
+    private var sharingPresentation: some View {
+        let repo = container.repository
+        let snapshot = repo.snapshot
+
+        return navigationContent
         .sheet(item: $createSharedRequest) { req in
             CreateSharedListSheet(
                 store: container.sharedListsStore,
@@ -172,6 +178,14 @@ struct TodoRootView: View {
         } message: {
             Text(container.sharedListsStore.removedListNotice ?? "")
         }
+    }
+
+    private var detailPresentation: some View {
+        let repo = container.repository
+        let snapshot = repo.snapshot
+        let authSnapshot = container.authSnapshot
+
+        return sharingPresentation
         .sheet(item: $selectedTaskForDetail) { task in
             let sheetUid = repo.activeUid
             let latest = repo.getTask(taskId: task.id) ?? task
@@ -243,6 +257,15 @@ struct TodoRootView: View {
                 }
             )
         }
+    }
+
+    private var taskSheets: some View {
+        let repo = container.repository
+        let snapshot = repo.snapshot
+        let syncState = repo.syncState
+        let authSnapshot = container.authSnapshot
+
+        return detailPresentation
         .sheet(isPresented: Binding(
             get: { container.storageUnavailableError == nil && container.isAccountSheetPresented },
             set: { container.isAccountSheetPresented = $0 }
@@ -337,6 +360,13 @@ struct TodoRootView: View {
                 }
             )
         }
+    }
+
+    var body: some View {
+        let repo = container.repository
+        let snapshot = repo.snapshot
+
+        return taskSheets
         .alert("重命名清单", isPresented: Binding(
             get: { renamingListId != nil },
             set: { if !$0 { renamingListId = nil } }
