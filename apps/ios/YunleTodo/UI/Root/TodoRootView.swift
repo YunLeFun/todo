@@ -343,7 +343,7 @@ struct TodoRootView: View {
         )) {
             let sheetUid = repo.activeUid
             let defaultListId: String? = if case let .personal(.customList(id)) = activeRoute { id } else { nil }
-            QuickAddSheet(lists: snapshot.lists, defaultListId: defaultListId) { title, listId, important, dueDateKey, myDayDate, noteText in
+            QuickAddSheet(container: container, lists: snapshot.lists, defaultListId: defaultListId) { title, listId, important, dueDateKey, myDayDate, noteText in
                 guard repo.activeUid == sheetUid else {
                     return "账号已切换，请重新添加待办"
                 }

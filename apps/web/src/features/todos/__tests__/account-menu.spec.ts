@@ -40,6 +40,7 @@ function getActiveMenu(container: HTMLElement): HTMLElement | null {
 
 describe('action deep link helpers', () => {
   it('parses supported action values and rejects unknown actions', () => {
+    expect(parseActionDeepLink('?action=smart-add')).toBe('smart-add')
     expect(parseActionDeepLink('?action=microsoft-import')).toBe('microsoft-import')
     expect(parseActionDeepLink('?action=integrations')).toBe('integrations')
     expect(parseActionDeepLink('?foo=bar&action=integrations')).toBe('integrations')

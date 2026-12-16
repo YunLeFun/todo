@@ -463,6 +463,8 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   app.route('/v1/todos', todoRoutes)
 
   const entitlementRoutes = createEntitlementRoutes({
+    deepSeekApiKey: config.deepSeekApiKey,
+    fetchImpl: options.fetchImpl,
     store,
     authVerifier,
     entitlementResolver: resolvedEntitlementResolver,

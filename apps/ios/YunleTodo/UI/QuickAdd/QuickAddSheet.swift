@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct QuickAddSheet: View {
+    let container: TodoAppContainer
     let lists: [TodoListItem]
     let defaultListId: String?
     let onCreate: (
@@ -24,6 +25,7 @@ struct QuickAddSheet: View {
     @FocusState private var isTitleFocused: Bool
 
     init(
+        container: TodoAppContainer,
         lists: [TodoListItem],
         defaultListId: String? = nil,
         onCreate: @escaping (
@@ -35,6 +37,7 @@ struct QuickAddSheet: View {
             _ noteText: String?
         ) -> String?
     ) {
+        self.container = container
         self.lists = lists
         self.defaultListId = defaultListId
         self.onCreate = onCreate
@@ -53,6 +56,11 @@ struct QuickAddSheet: View {
                 }
 
                 Section("待办内容") {
+                    NavigationLink {
+                        SmartAddView(container: container, text: title) { dismiss() }
+                    } label: {
+                        Label("智能添加 · 会员", systemImage: "sparkles")
+                    }
                     TextField("准备做什么？", text: $title, axis: .vertical)
                         .font(.headline)
                         .lineLimit(1...4)

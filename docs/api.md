@@ -140,3 +140,11 @@ pnpm docs:openapi
 - **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
 - **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。
+
+## 会员智能添加
+
+`POST /v1/todos/smart-add` 需要 `todos:write` 和有效的 `member` 身份。服务端用 Secret 或环境变量 `DEEPSEEK_API_KEY` 启用云端识别。请勿将密钥放到 Web 或原生客户端。客户端在用户主动选择 DeepSeek 后发送输入文字和本地日期。服务端调用 DeepSeek 的 `deepseek-flash`，不保存原文或草稿。每账号在单个服务实例内冷却 10 秒，多实例部署应在网关另设全局限额。
+
+请求示例为 `{"text":"明早九点开会，买牛奶","today":"2026-12-17"}`。输入上限为 2000 个 UTF-16 码元，请求体最多 16 KiB。成功响应携带 `Yunle-Todo-Subject`，例如 `{"tasks":[{"title":"开会","date":"2026-12-18","time":"09:00"},{"title":"买牛奶","date":"","time":""}]}`。最多 20 项，无具体时间时不设置提醒。400 表示输入无效，403 表示无权限，413 表示超限，429 表示冷却中，502 表示未得到有效结果，503 表示未配置或无法核验权益。
+
+iOS 和 macOS 26 及以上可在系统模型可用时使用 Apple Foundation Models，只调用权益接口验证会员，不向云端模型发送原文。不会自动切换至 DeepSeek。Android 和 Windows 通过 `/?action=smart-add` 打开 Web，需登录同一账号。确认后使用已有个人待办写入与同步流程保存到收集箱，不写入系统日历。

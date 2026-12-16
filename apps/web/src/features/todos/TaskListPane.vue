@@ -37,6 +37,7 @@ withDefaults(defineProps<Props>(), {
 })
 
 const emit = defineEmits<{
+  openSmartAdd: []
   openSidebar: []
   copyCurrentListToShared: [listId: string]
 }>()
@@ -734,6 +735,15 @@ defineExpose({
         </div>
 
         <div class="flex shrink-0 gap-1.5 items-center sm:gap-2">
+          <button
+            type="button"
+            title="智能添加 · 会员"
+            aria-label="智能添加"
+            class="text-fg-muted rounded-ylf-sm grid h-8.5 w-8.5 cursor-pointer place-items-center hover:bg-fg/5"
+            @click="emit('openSmartAdd')"
+          >
+            <span class="i-lucide-sparkles size-4.5" />
+          </button>
           <button
             type="button"
             aria-label="搜索待办"

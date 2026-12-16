@@ -2500,6 +2500,11 @@ public sealed partial class MainWindow : Window
         };
         var dataAndIntegrationsBody = new StackPanel { Spacing = 8 };
         dataAndIntegrationsBody.Children.Add(backupRow);
+        dataAndIntegrationsBody.Children.Add(new HyperlinkButton
+        {
+            Content = "智能添加 · 会员（网页版）",
+            NavigateUri = new Uri($"{_app.Deployment.WebOrigin.TrimEnd('/')}/?action=smart-add"),
+        });
         dataAndIntegrationsBody.Children.Add(openMicrosoftImportBtn);
         dataAndIntegrationsBody.Children.Add(openIntegrationsBtn);
         var dataAndIntegrationsExpander = new Expander

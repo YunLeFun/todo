@@ -89,6 +89,7 @@ export interface ServerConfig {
   enforceMembership: boolean
   freeMaxTasks: number
   dotFreeManualPushCooldownSeconds: number
+  deepSeekApiKey?: string
   membershipUrl: string
   membershipAuthorityUrl: string
   membershipAuthoritySecret: string
@@ -497,6 +498,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     enforceMembership,
     freeMaxTasks,
     dotFreeManualPushCooldownSeconds,
+    deepSeekApiKey: env.DEEPSEEK_API_KEY?.trim(),
     membershipUrl,
     membershipAuthorityUrl,
     membershipAuthoritySecret,

@@ -34,11 +34,26 @@ struct MacTodoRootView: View {
     @State private var isJoinSharedSheetPresented: Bool = false
     @State private var joinSharedInitialInput: String = ""
 
+    @State private var smartAddOpen = false
+
     var body: some View {
+        workspace
+            .toolbar {
+                ToolbarItem {
+                    Button("智能添加 · 会员", systemImage: "sparkles") { smartAddOpen = true }
+                }
+            }
+            .sheet(isPresented: $smartAddOpen) {
+                SmartAddView(container: container, text: "") { smartAddOpen = false }
+                    .frame(width: 510, height: 540)
+            }
+    }
+
+    private var workspace: some View {
         let repo = container.repository
         let snapshot = repo.snapshot
 
-        NavigationSplitView(columnVisibility: $columns) {
+        return NavigationSplitView(columnVisibility: $columns) {
             MacTodoSidebarView(
                 container: container,
                 activeRoute: $activeRoute,

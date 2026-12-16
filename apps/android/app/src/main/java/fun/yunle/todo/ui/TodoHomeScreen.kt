@@ -3641,6 +3641,12 @@ private fun DataAndIntegrationsSheetContent(
             }
         }
 
+        TodoConfig.webActionUrl("smart-add")?.let { url ->
+            OutlinedButton(onClick = { onOpenWebUrl(url) }, modifier = Modifier.fillMaxWidth()) {
+                Text("智能添加 · 会员（网页版）")
+            }
+        }
+
         if (microsoftImportUrl != null) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 

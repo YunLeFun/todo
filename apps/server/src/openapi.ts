@@ -936,6 +936,70 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/v1/todos/smart-add': {
+        post: {
+          tags: ['Sync'],
+          summary: '会员通过 DeepSeek 生成待办草稿，不写入待办',
+          operationId: 'suggestTodoDrafts',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['text', 'today'],
+                  properties: {
+                    text: { type: 'string', minLength: 1, maxLength: 2000 },
+                    today: { type: 'string', format: 'date' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '待确认的个人待办，未知日期和时间为空字符串',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['tasks'],
+                    properties: {
+                      tasks: {
+                        type: 'array',
+                        minItems: 1,
+                        maxItems: 20,
+                        items: {
+                          type: 'object',
+                          required: ['title', 'date', 'time'],
+                          properties: {
+                            title: { type: 'string', maxLength: 200 },
+                            date: { type: 'string' },
+                            time: { type: 'string' },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            400: { description: '输入无效' },
+            413: { description: '请求体过大' },
+            429: { description: '请求过于频繁' },
+            502: { description: '识别失败或结果不合法' },
+            ...standardAuthErrors,
+            403: { description: '需要会员及写入权限' },
+            503: { description: '会员校验不可用或未配置 DeepSeek' },
+          },
+        },
+      },
       '/v1/todos/entitlements': {
         get: {
           tags: ['Sync'],

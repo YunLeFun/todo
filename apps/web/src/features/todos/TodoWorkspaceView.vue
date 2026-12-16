@@ -23,6 +23,8 @@ const TaskDetailDrawer = defineAsyncComponent(() => import('./TaskDetailDrawer.v
 const ShortcutsDialog = defineAsyncComponent(() => import('./ShortcutsDialog.vue'))
 const ClientDownloadsDialog = defineAsyncComponent(() => import('./ClientDownloadsDialog.vue'))
 const AboutDialog = defineAsyncComponent(() => import('./AboutDialog.vue'))
+const SmartAddDialog = defineAsyncComponent(() => import('./SmartAddDialog.vue'))
+const smartAddOpen = ref(false)
 const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
 const IntegrationsDialog = defineAsyncComponent(() => import('@/features/integrations/IntegrationsDialog.vue'))
 const SharedListPane = defineAsyncComponent(() => import('@/features/shared/SharedListPane.vue'))
@@ -334,7 +336,9 @@ function handleActionDeepLinkQuery() {
     return
   const nextUrl = stripActionDeepLinkQuery(window.location.pathname, window.location.search)
   window.history.replaceState({}, '', nextUrl)
-  if (action === 'microsoft-import')
+  if (action === 'smart-add')
+    smartAddOpen.value = true
+  else if (action === 'microsoft-import')
     microsoftImportOpen.value = true
   else if (action === 'integrations')
     integrationsOpen.value = true
@@ -717,6 +721,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       v-else
       ref="listPaneRef"
       :keyboard-task-id="keyboardTaskId"
+      @open-smart-add="smartAddOpen = true"
       @open-sidebar="mobileSidebarOpen = true"
       @copy-current-list-to-shared="openCreateSharedList"
     />
@@ -773,6 +778,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       v-model:shortcuts-enabled="shortcutsEnabled"
     />
 
+    <SmartAddDialog v-if="smartAddOpen" v-model:open="smartAddOpen" />
     <MicrosoftImportDialog
       v-if="microsoftImportOpen"
       v-model:open="microsoftImportOpen"

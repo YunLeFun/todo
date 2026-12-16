@@ -6,12 +6,16 @@ import type { TodoStore } from '../todo/store.js'
 import type { TodoTaskValue } from '../todo/types.js'
 import type { EntitlementResolver, TodoEntitlementsSnapshot, TodoUsageSummary } from './types.js'
 import { Hono } from 'hono'
+import { bodyLimit } from 'hono/body-limit'
 import { AttachmentQuotaUnavailableError } from '../attachments/quota.js'
 import { MAX_ATTACHMENT_UPLOAD_BYTES, MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { AuthVerificationError } from '../auth/types.js'
 import { StoreUnavailableError } from '../todo/store.js'
+import { suggestTasks, validDay } from './smart-add.js'
 
 export interface CreateEntitlementRoutesOptions {
+  deepSeekApiKey?: string
+  fetchImpl?: typeof fetch
   store: TodoStore
   authVerifier: AuthVerifier
   entitlementResolver: EntitlementResolver
@@ -90,6 +94,41 @@ export function createEntitlementRoutes(options: CreateEntitlementRoutesOptions)
       return sendJsonError(c, 503, 'auth_unavailable', '认证服务暂不可用')
     }
   }
+
+  const cooldown = new Map<string, number>()
+  app.post('/smart-add', bodyLimit({ maxSize: 16384 }), async (c) => {
+    c.header('Cache-Control', 'private, no-store')
+    const principal = await requireAuth(c, 'todos:write')
+    if (principal instanceof Response)
+      return principal
+    const { uid, clientId } = principal
+    const access = await options.entitlementResolver.resolve(uid, clientId, { bypassCache: true }).catch(() => null)
+    if (!access || access.membershipStatus === 'unavailable')
+      return sendJsonError(c, 503, 'entitlements_unavailable', '暂时无法验证会员身份')
+    if (access.tier !== 'member' || !access.membershipActive)
+      return sendJsonError(c, 403, 'membership_required', '智能添加仅限会员使用')
+    if (!options.deepSeekApiKey)
+      return sendJsonError(c, 503, 'ai_unavailable', '服务端暂未配置 DeepSeek')
+    const input = await c.req.json<{ today?: unknown, text?: unknown }>().catch(() => null)
+    if (!input || !validDay(input.today) || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 2000)
+      return c.json({ message: '请输入 1 到 2000 个字符和有效日期' }, 400)
+    const now = nowFn()
+    for (const [id, until] of cooldown) {
+      if (until <= now)
+        cooldown.delete(id)
+    }
+    if (cooldown.has(uid))
+      return c.json({ message: '请稍后再试' }, 429)
+    cooldown.set(uid, now + 10000)
+    try {
+      const tasks = await suggestTasks(options.fetchImpl ?? fetch, options.deepSeekApiKey, input.text, input.today)
+      c.header('Yunle-Todo-Subject', uid)
+      return c.json({ tasks })
+    }
+    catch {
+      return c.json({ message: '未能识别有效待办，请缩短内容或稍后重试' }, 502)
+    }
+  })
 
   app.get('/entitlements', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:read')

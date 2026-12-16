@@ -3,6 +3,23 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoJsonAndDateTests: XCTestCase {
+    func testSmartDraftRequiresValidLocalDateForReminder() throws {
+        var draft = try JSONDecoder().decode(SmartDraft.self, from: Data(
+            #"{"title":"开会","date":"","time":""}"#.utf8
+        ))
+        XCTAssertTrue(draft.valid)
+        XCTAssertNil(draft.reminder)
+        draft.time = "09:00"
+        XCTAssertFalse(draft.valid)
+        draft.date = "2026-02-29"
+        XCTAssertFalse(draft.valid)
+        draft.date = "2028-02-29"
+        XCTAssertTrue(draft.valid)
+        XCTAssertEqual(draft.reminder?.dateTime, "2028-02-29T09:00:00")
+        draft.time = "24:00"
+        XCTAssertFalse(draft.valid)
+    }
+
     func testParsesAndUpdatesChecklistItemsWhilePreservingUnknownFields() throws {
         let raw = """
         {

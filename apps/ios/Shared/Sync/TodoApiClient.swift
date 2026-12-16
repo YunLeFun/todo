@@ -265,6 +265,22 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         let subjectHeader: String?
     }
 
+    func smartAdd(text: String, today: String, uid: String, sessionId: String) async throws -> Data {
+        let response = try await requestWithAuth(
+            url: URL(string: "\(normalizedApiOrigin)/v1/todos/smart-add")!,
+            method: "POST",
+            jsonBody: try JSONEncoder().encode(["text": text, "today": today]),
+            expectedUid: uid, expectedSessionId: sessionId
+        )
+        guard response.status == 200 else {
+            throw parseApiError(status: response.status, data: response.data)
+        }
+        guard response.subjectHeader == uid else {
+            throw SubjectMismatchError(expectedUid: uid, actualUid: response.subjectHeader)
+        }
+        return response.data
+    }
+
     private func requestWithAuth(
         url: URL,
         method: String,
@@ -294,7 +310,9 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
     ) async throws -> HttpResponseData {
         var request = URLRequest(url: url)
         request.httpMethod = method
-        request.timeoutInterval = 20
+        // A timed-out AI request may already have consumed provider tokens.
+        let isSmartAdd = url.path.hasSuffix("/v1/todos/smart-add")
+        request.timeoutInterval = isSmartAdd ? 35 : 20
         request.assumesHTTP3Capable = false
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -305,7 +323,7 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         let finalRequest = request
         let currentTransport = transport
         let (data, response) = try await TransientNetworkRetry.run(
-            delaysNanoseconds: retryDelaysNanoseconds,
+            delaysNanoseconds: isSmartAdd ? [] : retryDelaysNanoseconds,
             onResetConnections: resetConnections
         ) {
             try await currentTransport(finalRequest)

@@ -112,6 +112,63 @@ function makeTestApp(
 }
 
 describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (driver) => {
+  it('only sends member text to DeepSeek, validates drafts and never writes on preview', async () => {
+    const tasks = [
+      { title: '开会', date: '2026-12-18', time: '09:00' },
+    ]
+    const provider = vi.fn(() => Response.json({
+      choices: [
+        {
+          finish_reason: 'stop',
+          message: {
+            content: JSON.stringify({ tasks }),
+          },
+        },
+      ],
+    }))
+    const { app, store, cleanup } = makeTestApp(driver, {
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        DEEPSEEK_API_KEY: 'test-only',
+      },
+      fetchImpl: async (input, init) => {
+        if (String(input) === 'https://api.deepseek.com/chat/completions')
+          return provider()
+        const { uid, clientId } = JSON.parse(String(init?.body))
+        return Response.json({
+          uid,
+          clientId,
+          active: true,
+          membershipActive: uid.startsWith('uid-member'),
+        })
+      },
+    })
+    function preview(uid: string, today = '2026-12-17') {
+      return app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '明早九点开会', today }),
+      })
+    }
+    try {
+      expect((await preview('uid-free')).status).toBe(403)
+      expect((await preview('uid-member', '2026-02-30')).status).toBe(400)
+      expect(provider).not.toHaveBeenCalled()
+      const response = await preview('uid-member')
+      expect(response.headers.get('Yunle-Todo-Subject')).toBe('uid-member')
+      expect(await response.json()).toEqual({ tasks })
+      expect(await store.exportLiveRecords('uid-member')).toEqual([])
+      expect((await preview('uid-member')).status).toBe(429)
+      tasks[0]!.time = '25:60'
+      expect((await preview('uid-member2')).status).toBe(502)
+      expect(provider).toHaveBeenCalledTimes(2)
+    }
+    finally {
+      cleanup()
+    }
+  })
+
   it('unlocks all features in self-hosted mode and enforces 1000/configured active task cap for free users only', async () => {
     // 1. Self-hosted mode returns self_hosted tier with unlimited tasks
     const selfHosted = makeTestApp(driver, { authMode: 'self-hosted', serveRuntimeConfig: true })
