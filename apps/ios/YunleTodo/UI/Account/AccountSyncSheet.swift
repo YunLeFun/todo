@@ -4,6 +4,7 @@ import YunleAuth
 import YunleSupportUI
 
 struct AccountSyncSheet: View {
+    let container: TodoAppContainer
     let authSnapshot: AuthSnapshot
     var sharedHint: YunleSharedAccountHint? = nil
     var onReloadSharedHint: (() -> Void)? = nil
@@ -40,6 +41,7 @@ struct AccountSyncSheet: View {
             List {
                 profileSection
                 SyncServerSettings()
+                CalendarSyncSection(container: container, sync: container.calendarSync, uid: snapshot.activeUid)
 
                 Section("云同步与数据") {
                     if authSnapshot.status == .authenticated {

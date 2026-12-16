@@ -658,3 +658,34 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         _ = listA
     }
 }
+
+extension TodoRepositoryTests {
+    @MainActor
+    func testCalendarEditsPreserveIndependentDueDateAndQueueChanges() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        repo.setActiveSession(uid: "calendar-user", sessionId: "calendar-session")
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let task = try XCTUnwrap(repo.createTask(
+            title: "提交", dueDateKey: "2027-01-22", noteText: "保留备注",
+            reminderDateTime: TodoDateUtils.encodeLocalReminderDateTime(date), isReminderOn: true
+        ))
+        let move = CalendarEdit(title: "提交终稿", schedule: .minute(30_000_060))
+        XCTAssertTrue(move.apply(to: task.id, repository: repo))
+        let edited = try XCTUnwrap(repo.getTask(taskId: task.id)).value
+        XCTAssertEqual(edited.title, "提交终稿")
+        XCTAssertEqual(edited.dueDateKey, "2027-01-22")
+        XCTAssertEqual(edited.body?.content, "保留备注")
+        XCTAssertEqual(TodoDateUtils.parseLocalDateTime(edited.reminderDateTime), date.addingTimeInterval(3600))
+        XCTAssertTrue(edited.isReminderOn)
+        XCTAssertGreaterThan(repo.snapshot.pendingMutationCount, 0)
+        let day = try XCTUnwrap(repo.createTask(title: "归档", dueDateKey: "2027-01-23"))
+        XCTAssertTrue(CalendarEdit(title: nil, schedule: .day("2027-01-24")).apply(to: day.id, repository: repo))
+        let updated = try XCTUnwrap(repo.getTask(taskId: day.id)).value
+        XCTAssertEqual(updated.dueDateKey, "2027-01-24")
+        XCTAssertFalse(updated.isReminderOn)
+    }
+}

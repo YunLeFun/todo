@@ -1,4 +1,6 @@
 import SwiftUI
+import EventKit
+import Combine
 
 struct TodoRootView: View {
     @Bindable var container: TodoAppContainer
@@ -19,6 +21,15 @@ struct TodoRootView: View {
     @State private var isJoinSharedSheetPresented: Bool = false
     @State private var isSharedHelpSheetPresented: Bool = false
     @State private var joinSharedInitialInput: String = ""
+
+    @State private var calendarOfferUid: String?
+
+    private func offerCalendar(_ task: TodoTaskItem?) {
+        let uid = container.repository.activeUid
+        guard let task, CalendarEntry(task.value) != nil, container.calendarSync.shouldOffer(uid),
+              container.authSnapshot.status != .reauthRequired else { return }
+        calendarOfferUid = uid
+    }
 
     private var navigationContent: some View {
         let repo = container.repository
@@ -239,6 +250,8 @@ struct TodoRootView: View {
                         repo.clearActionError()
                         return msg
                     }
+                    if case .set = dueDateKey { offerCalendar(saved) }
+                    if case .set = reminderDateTime { offerCalendar(saved) }
                     return nil
                 },
                 onDelete: { taskId in
@@ -271,6 +284,7 @@ struct TodoRootView: View {
             set: { container.isAccountSheetPresented = $0 }
         )) {
             AccountSyncSheet(
+                container: container,
                 authSnapshot: authSnapshot,
                 sharedHint: container.sharedHint,
                 onReloadSharedHint: { container.reloadSharedHint() },
@@ -346,6 +360,7 @@ struct TodoRootView: View {
                     repo.clearActionError()
                     return msg
                 }
+                offerCalendar(created)
                 return nil
             }
         }
@@ -465,6 +480,18 @@ struct TodoRootView: View {
                 .id(undoPayload.id)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+        }
+        .safeAreaInset(edge: .top) {
+            if let uid = calendarOfferUid, uid == repo.activeUid, container.calendarSync.shouldOffer(uid) {
+                CalendarOffer(container: container, uid: uid) { calendarOfferUid = nil }
+            }
+        }
+        .onChange(of: repo.activeUid) { calendarOfferUid = nil }
+        .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)
+            .debounce(for: .seconds(1), scheduler: RunLoop.main)) { _ in
+            guard !TodoConfig.isRunningUnderXCTest, container.storageUnavailableError == nil,
+                  container.calendarSync.enabled(for: repo.activeUid) else { return }
+            Task { await container.calendarSync.reconcile(container: container) }
         }
         .completionFireworksHost()
     }
@@ -668,14 +695,16 @@ struct TodoRootView: View {
                 selectedTaskForDetail = task
             },
             onQuickAdd: { title, listId, important, dueDateKey, myDayDate, tags in
-                repo.createTask(
+                let created = repo.createTask(
                     title: title,
                     listId: listId,
                     important: important,
                     dueDateKey: dueDateKey,
                     myDayDate: myDayDate,
                     tags: tags
-                ) != nil
+                )
+                offerCalendar(created)
+                return created != nil
             },
             onRenameCustomList: { listId in
                 renameListText = repo.snapshot.listTitle(byId: listId) ?? ""
@@ -780,5 +809,35 @@ struct TodoRootView: View {
         if horizontalSizeClass != .regular {
             compactPath = [route]
         }
+    }
+}
+
+private struct CalendarOffer: View {
+    let container: TodoAppContainer
+    let uid: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Label("在系统日历中查看待办", systemImage: "calendar").font(.headline)
+            Text("将当前账号所有带日期的未完成待办写入独立日历。需要完全访问权限来更新或移除日程。")
+                .font(.subheadline).foregroundStyle(.secondary)
+            HStack {
+                Button("开启日历联动") {
+                    dismiss()
+                    Task {
+                        guard uid == container.repository.activeUid else { return }
+                        await container.calendarSync.setEnabled(true, uid: uid, container: container)
+                    }
+                }.buttonStyle(.borderedProminent)
+                Button("暂不开启") {
+                    container.calendarSync.dismissOffer(uid)
+                    dismiss()
+                }.buttonStyle(.bordered)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(.regularMaterial)
     }
 }

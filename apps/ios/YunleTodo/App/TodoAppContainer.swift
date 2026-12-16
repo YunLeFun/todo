@@ -98,6 +98,9 @@ final class TodoAppContainer {
     private(set) var apiClient: URLSessionTodoApiClient?
     private(set) var syncEngine: TodoSyncEngine?
     let notificationScheduler = TodoNotificationScheduler()
+    #if os(iOS)
+    let calendarSync = TodoCalendarSync()
+    #endif
     private(set) var repository: TodoRepository
     private(set) var sharedListsStore: SharedListsStore
     private(set) var attachmentManager: TodoAttachmentManager
@@ -522,6 +525,11 @@ final class TodoAppContainer {
         let uid = repository.activeUid
         let tasks = repository.snapshot.tasks
         await notificationScheduler.reconcileReminders(for: tasks, uid: uid)
+        #if os(iOS)
+        if !isXCTest, storageUnavailableError == nil {
+            await calendarSync.reconcile(container: self)
+        }
+        #endif
     }
 
     private func startExternalStoreObserver() {

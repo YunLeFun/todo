@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>将待办标题和时间写入专属日历，并读取关联日程的修改以更新待办。完成或删除待办时移除对应日程。</string>
   <key>TodoAppGroup</key>
   <string>$(TODO_APP_GROUP)</string>
   <key>TodoAuthOrigin</key>
