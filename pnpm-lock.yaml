@@ -73,8 +73,8 @@ importers:
         specifier: ^15.1.0
         version: 15.1.0(vue@3.5.47(typescript@6.0.3))
       '@yunlefun/auth':
-        specifier: ^0.2.0
-        version: 0.2.0
+        specifier: ^0.3.1
+        version: 0.3.1
       '@yunlefun/ui':
         specifier: ^0.5.0
         version: 0.5.0
@@ -2162,11 +2162,11 @@ packages:
     peerDependencies:
       vue: ^3.5.0
 
-  '@yunlefun/auth@0.2.0':
-    resolution: {integrity: sha512-mRB9kgJ6Qgac+j09xWcueNr7tkF85Yr3Ewv74sHY2hIwKaYT970nT8X1sTq9j4/IDzZe47FB4+ih95qVWJNVkg==}
-
   '@yunlefun/auth@0.3.0':
     resolution: {integrity: sha512-YvWDfp5qlpxysxREC40Txt/SnWqeocA3cwplqNJQ4oktXgQNAjUv4RCohlozqQwwANedACue+80g6K96bnVkpg==}
+
+  '@yunlefun/auth@0.3.1':
+    resolution: {integrity: sha512-HghKWUiWUrWC1iOaCg3aubMLszpRd3CsTcm+r5Z5PWZTGxiHCMG1NKQcgH5/JcYJY+/dmJ9k0AKbaAzIFH4ENA==}
 
   '@yunlefun/ui@0.5.0':
     resolution: {integrity: sha512-AnyuyEkHYXMlYuPfeYSKa/n0F50DxUBVosFuHA78Pf63M7ruFVQN2LKwaP1F2YQuN5Rak/UCykfsCJmvDNt1lA==}
@@ -6716,11 +6716,11 @@ snapshots:
     dependencies:
       vue: 3.5.47(typescript@6.0.3)
 
-  '@yunlefun/auth@0.2.0':
+  '@yunlefun/auth@0.3.0':
     dependencies:
       jose: 6.3.1
 
-  '@yunlefun/auth@0.3.0':
+  '@yunlefun/auth@0.3.1':
     dependencies:
       jose: 6.3.1
 
