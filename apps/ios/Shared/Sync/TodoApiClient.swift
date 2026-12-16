@@ -1,5 +1,5 @@
 import Foundation
-#if canImport(YunleFeedback)
+#if os(macOS) || TODO_FEEDBACK
 import YunleFeedback
 nonisolated let todoFailures = FeedbackFailures(host: "todo-api.yunle.fun")
 #endif
@@ -313,7 +313,7 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         guard let http = response as? HTTPURLResponse else {
             throw TodoApiError(status: 502, code: "invalid_response", message: "网络响应格式无效")
         }
-        #if canImport(YunleFeedback)
+        #if os(macOS) || TODO_FEEDBACK
         if let sessionId { todoFailures.record(http, scope: sessionId) }
         #endif
         return HttpResponseData(

@@ -45,6 +45,7 @@ targets:
       - sdk: libsqlite3.tbd
     settings:
       base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) TODO_FEEDBACK"
         PRODUCT_NAME: YunTodo
         TARGETED_DEVICE_FAMILY: '1,2'
         GENERATE_INFOPLIST_FILE: YES
