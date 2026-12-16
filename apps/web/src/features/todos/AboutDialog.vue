@@ -127,6 +127,16 @@ async function copyOfficialAccount(account = OFFICIAL_WECHAT_ACCOUNT): Promise<v
               <span class="i-lucide-external-link text-fg-subtle shrink-0 size-3.5" />
             </a>
             <a
+              href="https://support.yunle.fun/contact?product=todo&amp;source=todo-web"
+              target="_blank"
+              rel="noopener noreferrer"
+              class="text-sm text-fg px-3.5 py-2.5 flex gap-3 transition-colors items-center hover:bg-bg-soft"
+            >
+              <span class="i-lucide-message-square text-brand shrink-0 size-4.5" />
+              <span class="flex-1">反馈与建议</span>
+              <span class="i-lucide-external-link text-fg-subtle shrink-0 size-3.5" />
+            </a>
+            <a
               :href="DEFAULT_PRIVACY_POLICY_URL"
               target="_blank"
               rel="noopener noreferrer"

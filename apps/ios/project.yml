@@ -10,6 +10,8 @@ configFiles:
   Debug: Config/Debug.xcconfig
   Release: Config/Release.xcconfig
 packages:
+  YunleFeedback:
+    path: ../apple/YunleFeedback
   YunleApple:
     url: https://github.com/YunLeFun/ylf.git
     revision: 2dd5149274bc6cf4d11410e57161967cd4e8d802
@@ -27,6 +29,7 @@ targets:
       - path: YunleTodo
       - path: Shared
     dependencies:
+      - package: YunleFeedback
       - package: YunleApple
         product: YunleAuth
       - package: YunleApple

@@ -214,6 +214,22 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   }
 
   const corsMiddleware = buildCorsMiddleware(config.corsOrigins)
+  app.use('/v1/*', async (c, next) => {
+    const started = Date.now()
+    const requestId = crypto.randomUUID()
+    await next()
+    c.header('X-Request-Id', requestId)
+    if (c.res.status >= 400) {
+      // Never log user-supplied path segments, task text, query strings or headers.
+      console.warn(JSON.stringify({
+        service: 'todo-api',
+        requestId,
+        status: c.res.status,
+        method: c.req.method,
+        durationMs: Date.now() - started,
+      }))
+    }
+  })
   app.use('/v1/*', corsMiddleware)
   app.use('/v1/*', async (c, next) => {
     await next()
@@ -565,9 +581,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       return c.json({ statusCode: 400, error: err.code, message: err.message }, 400)
     if (err instanceof BodyTooLargeError)
       return c.json({ statusCode: 413, error: err.code, message: err.message }, 413)
-    console.error('[todo-server] unhandled error:', err instanceof Error
-      ? err.message
-      : String(err))
+    // The request middleware records the status and ID. Error messages may contain user data.
     return c.json({ error: 'internal_error', message: '服务端内部错误' }, 500)
   })
 

@@ -1,4 +1,8 @@
 import Foundation
+#if canImport(YunleFeedback)
+import YunleFeedback
+nonisolated let todoFailures = FeedbackFailures(host: "todo-api.yunle.fun")
+#endif
 
 nonisolated struct SubjectMismatchError: Error, LocalizedError, Sendable {
     let expectedUid: String
@@ -271,12 +275,12 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         guard let token = try await tokenProvider(false, expectedUid, expectedSessionId), !token.isEmpty else {
             throw TodoApiError(status: 401, code: "unauthenticated", message: "尚未登录云乐坊账号")
         }
-        let first = try await execute(url: url, method: method, token: token, jsonBody: jsonBody)
+        let first = try await execute(url: url, method: method, token: token, jsonBody: jsonBody, sessionId: expectedSessionId)
         if first.status == 401 {
             guard let refreshed = try await tokenProvider(true, expectedUid, expectedSessionId), !refreshed.isEmpty else {
                 return first
             }
-            return try await execute(url: url, method: method, token: refreshed, jsonBody: jsonBody)
+            return try await execute(url: url, method: method, token: refreshed, jsonBody: jsonBody, sessionId: expectedSessionId)
         }
         return first
     }
@@ -285,7 +289,8 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         url: URL,
         method: String,
         token: String,
-        jsonBody: Data?
+        jsonBody: Data?,
+        sessionId: String?
     ) async throws -> HttpResponseData {
         var request = URLRequest(url: url)
         request.httpMethod = method
@@ -308,6 +313,9 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         guard let http = response as? HTTPURLResponse else {
             throw TodoApiError(status: 502, code: "invalid_response", message: "网络响应格式无效")
         }
+        #if canImport(YunleFeedback)
+        if let sessionId { todoFailures.record(http, scope: sessionId) }
+        #endif
         return HttpResponseData(
             status: http.statusCode,
             data: data,

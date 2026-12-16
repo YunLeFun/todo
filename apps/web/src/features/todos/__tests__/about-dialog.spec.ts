@@ -48,6 +48,7 @@ describe('aboutDialog', () => {
       ]
       const hrefs = links.map(link => link.getAttribute('href'))
       expect(hrefs).toContain(DEFAULT_LANDING_URL)
+      expect(hrefs).toContain('https://support.yunle.fun/contact?product=todo&source=todo-web')
       expect(hrefs).toContain(DEFAULT_PRIVACY_POLICY_URL)
       expect(hrefs).toContain(DEFAULT_GITHUB_REPO_URL)
       expect(hrefs).toContain('https://apps.yunle.fun')

@@ -28,6 +28,7 @@ private struct TodoBackupJsonDocument: FileDocument {
 }
 
 struct MacAccountSettingsView: View {
+    @State private var showingFeedback = false
     @Bindable var container: TodoAppContainer
 
     @Environment(\.openURL) private var openURL
@@ -413,6 +414,14 @@ struct MacAccountSettingsView: View {
             Section("云待办 macOS") {
                 LabeledContent("版本", value: "\(version) (\(build))")
 
+                Button("问题反馈") { showingFeedback = true }
+                    .sheet(isPresented: $showingFeedback) {
+                        VStack {
+                            TodoSupportView(sessionId: container.authSnapshot.sessionId)
+                                .id(container.authSnapshot.sessionId)
+                            Button("关闭") { showingFeedback = false }
+                        }.padding().frame(width: 480, height: 500)
+                    }
                 if let url = URL(string: TodoConfig.webOrigin), let host = url.host {
                     aboutLink("打开网页版", subtitle: host, icon: .system("safari"), url: url)
                 }

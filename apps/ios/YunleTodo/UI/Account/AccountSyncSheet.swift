@@ -182,6 +182,11 @@ struct AccountSyncSheet: View {
 
                 Section {
                     NavigationLink {
+                        TodoSupportView(sessionId: authSnapshot.sessionId).id(authSnapshot.sessionId)
+                    } label: {
+                        Label("问题反馈", systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                    }
+                    NavigationLink {
                         AboutView()
                     } label: {
                         HStack(spacing: 12) {

@@ -10,6 +10,8 @@ configFiles:
   Debug: Config/Debug.xcconfig
   Release: Config/Release.xcconfig
 packages:
+  YunleFeedback:
+    path: ../apple/YunleFeedback
   YunleApple:
     url: https://github.com/YunLeFun/ylf.git
     revision: 2dd5149274bc6cf4d11410e57161967cd4e8d802
@@ -36,6 +38,7 @@ targets:
       - path: ../ios/YunleTodo/App/WebAuthSessionPresenter.swift
       - path: ../ios/YunleTodo/UI/Theme/TodoColors.swift
       - path: ../ios/YunleTodo/UI/Feedback/TodoFeedbackEngine.swift
+      - path: ../ios/YunleTodo/UI/Feedback/TodoSupportView.swift
       - path: ../ios/YunleTodo/UI/Tasks/CompletionFireworks.swift
       - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCheckbox.swift
       - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCoordinator.swift
@@ -45,6 +48,7 @@ targets:
       - path: ../ios/YunleTodo/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
+      - package: YunleFeedback
       - package: YunleApple
         product: YunleAuth
       - package: YunleApple

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
 import { buildOpenApiSpec, SCALAR_SCRIPT_URL } from '../openapi.js'
@@ -91,12 +91,25 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
         hasMore: false,
       })
 
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
       const unauthErr = await app.request('/v1/todos/sync?cursor=0&limit=1', {
         headers: {
           Origin: 'https://todo.example.com',
         },
       })
+      const messages = warning.mock.calls.map(args => args[0])
+      warning.mockRestore()
+      expect(messages).toHaveLength(1)
+      expect(JSON.parse(messages[0])).toEqual({
+        service: 'todo-api',
+        requestId: unauthErr.headers.get('x-request-id'),
+        status: 401,
+        method: 'GET',
+        durationMs: expect.any(Number),
+      })
       expect(unauthErr.status).toBe(401)
+      expect(unauthErr.headers.get('x-request-id')).toMatch(/^[a-f0-9-]{36}$/)
+      expect(unauthErr.headers.get('x-request-id')).not.toBe(okSync.headers.get('x-request-id'))
       expect(unauthErr.headers.get('Access-Control-Allow-Origin')).toBe('https://todo.example.com')
     }
     finally {

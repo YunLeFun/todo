@@ -2584,6 +2584,11 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(shortcutsExpander);
         panel.Children.Add(dataAndIntegrationsExpander);
         panel.Children.Add(deletionBtn);
+        panel.Children.Add(new HyperlinkButton
+        {
+            Content = "反馈与建议",
+            NavigateUri = new Uri("https://support.yunle.fun/contact?product=todo&source=todo-windows"),
+        });
         panel.Children.Add(openWebBtn);
         panel.Children.Add(openAccountBtn);
 

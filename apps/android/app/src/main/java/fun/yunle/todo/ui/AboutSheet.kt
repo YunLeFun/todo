@@ -261,6 +261,16 @@ internal fun AboutSheetContent(
                         )
                     }
 
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    AboutActionRow(
+                        iconRes = R.drawable.ic_globe,
+                        iconTint = MaterialTheme.colorScheme.primary,
+                        title = "反馈与建议",
+                        subtitle = "support.yunle.fun",
+                        trailingRes = R.drawable.ic_open_in_new,
+                        onClick = { openExternalUrl("https://support.yunle.fun/contact?product=todo&source=todo-android") },
+                    )
+
                     if (TodoConfig.PRIVACY_POLICY_URL.isNotEmpty()) {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         AboutActionRow(
