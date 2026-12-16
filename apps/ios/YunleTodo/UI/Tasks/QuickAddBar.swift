@@ -13,6 +13,8 @@ struct QuickAddBar: View {
     var availableTags: [String] = []
     let onSubmit: (_ title: String, _ listId: String?, _ important: Bool, _ dueDateKey: String?, _ myDayDate: String?, _ tags: [String]) -> Bool
 
+    @Environment(TodoAppContainer.self) private var container
+    @State private var showingSmartAdd = false
     @State private var title: String = ""
     @State private var dueDateKey: String?
     @State private var myDay: Bool = false
@@ -69,6 +71,26 @@ struct QuickAddBar: View {
 
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
+                    Button {
+                        isFocused = false
+                        showingSmartAdd = true
+                    } label: {
+                        Image(systemName: "sparkles")
+                            .font(.body.weight(.medium))
+                            .foregroundStyle(TodoColors.accent)
+                            .frame(width: 32, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("智能添加")
+                    .sheet(isPresented: $showingSmartAdd) {
+                        NavigationStack {
+                            SmartAddView(container: container, text: title, onSaved: { title = "" }) {
+                                showingSmartAdd = false
+                            }
+                        }
+                        .presentationDragIndicator(.visible)
+                    }
                     TextField("添加一条待办（支持 #标签）…", text: $title)
                         .textFieldStyle(.plain)
                         .submitLabel(.done)

@@ -720,6 +720,7 @@ struct TodoRootView: View {
                 repo.reorderTasks(orderedTasks: orderedTasks, fromOffsets: fromOffsets, toOffset: toOffset)
             }
         )
+        .environment(container)
     }
 
     @discardableResult

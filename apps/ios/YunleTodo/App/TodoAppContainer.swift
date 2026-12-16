@@ -659,11 +659,11 @@ final class TodoAppContainer {
         await performWebAuth(url: url, ephemeral: switchAccount)
     }
 
-    func upgradeProfileScope() async {
+    func upgradeProfileScope(aiPoints: Bool = false) async {
         authManager.clearError()
         authManager.setBusy(true)
         defer { authManager.setBusy(false) }
-        guard let url = authManager.beginProfileUpgradeAuthUrl() else { return }
+        guard let url = authManager.beginProfileUpgradeAuthUrl(aiPoints: aiPoints) else { return }
         await performWebAuth(url: url, ephemeral: false)
     }
 

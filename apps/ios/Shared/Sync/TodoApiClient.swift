@@ -249,13 +249,21 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
             quota: quota
         )
 
+        var points: SmartAddPoints?
+        if let raw = obj["smartAddPoints"] {
+            guard let value = raw as? [String: Any], let authorized = value["authorized"] as? Bool,
+                  let cap = value["maxMicroPoints"] as? Int, cap > 0 else {
+                throw TodoApiError(status: 502, code: "invalid_quote", message: "无法核对 AI 点数上限")
+            }
+            points = SmartAddPoints(authorized: authorized, maxMicroPoints: cap)
+        }
         return TodoEntitlementsSnapshot(
             tier: tier,
             membershipActive: (obj["membershipActive"] as? Bool) ?? false,
             membershipStatus: membershipStatus,
             limits: limits,
             usage: usage,
-            attachments: attachments
+            attachments: attachments, smartAddPoints: points
         )
     }
 
@@ -265,11 +273,16 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         let subjectHeader: String?
     }
 
-    func smartAdd(text: String, today: String, uid: String, sessionId: String) async throws -> Data {
+    func smartAdd(text: String, today: String, uid: String, sessionId: String, maxMicroPoints: Int? = nil) async throws -> Data {
+        var body: [String: Any] = ["text": text, "today": today]
+        if let maxMicroPoints {
+            body["requestId"] = UUID().uuidString.lowercased()
+            body["maxMicroPoints"] = maxMicroPoints
+        }
         let response = try await requestWithAuth(
             url: URL(string: "\(normalizedApiOrigin)/v1/todos/smart-add")!,
             method: "POST",
-            jsonBody: try JSONEncoder().encode(["text": text, "today": today]),
+            jsonBody: try JSONSerialization.data(withJSONObject: body),
             expectedUid: uid, expectedSessionId: sessionId
         )
         guard response.status == 200 else {
@@ -312,7 +325,7 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         request.httpMethod = method
         // A timed-out AI request may already have consumed provider tokens.
         let isSmartAdd = url.path.hasSuffix("/v1/todos/smart-add")
-        request.timeoutInterval = isSmartAdd ? 35 : 20
+        request.timeoutInterval = isSmartAdd ? 45 : 20
         request.assumesHTTP3Capable = false
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")

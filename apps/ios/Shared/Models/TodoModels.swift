@@ -970,6 +970,15 @@ nonisolated struct TodoEntitlementsUsage: Equatable, Sendable {
     var totalLiveLists: Int
 }
 
+nonisolated struct SmartAddPoints: Equatable, Sendable {
+    static func display(_ units: Int) -> String {
+        (Decimal(units) / 1000).formatted(.number.precision(.fractionLength(0...3)).grouping(.never))
+    }
+
+    let authorized: Bool
+    let maxMicroPoints: Int
+}
+
 nonisolated struct TodoEntitlementsSnapshot: Equatable, Sendable {
     var tier: String // "self_hosted" | "member" | "free"
     var membershipActive: Bool
@@ -977,4 +986,5 @@ nonisolated struct TodoEntitlementsSnapshot: Equatable, Sendable {
     var limits: TodoEntitlementsLimits
     var usage: TodoEntitlementsUsage
     var attachments: TodoEntitlementsAttachments
+    var smartAddPoints: SmartAddPoints? = nil
 }

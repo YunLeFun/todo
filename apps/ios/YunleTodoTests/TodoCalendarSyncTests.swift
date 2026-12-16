@@ -3,6 +3,25 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoCalendarSyncTests: XCTestCase {
+    func testSmartDraftDateAndTimeEditsDriveCalendarPreview() throws {
+        var draft = try JSONDecoder().decode(SmartDraft.self, from: Data(
+            #"{"title":"开会","date":"2026-12-18","time":"09:00"}"#.utf8
+        ))
+        let day = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-19"))
+        draft.setDate(day)
+        XCTAssertEqual(draft.time, "09:00")
+        draft.setTime(day.addingTimeInterval(15 * 3600 + 5 * 60))
+        XCTAssertEqual(draft.time, "15:05")
+        var task = TodoTaskValue(title: draft.title, rawJson: "{}")
+        task.isReminderOn = true
+        task.reminderDateTime = draft.reminder
+        XCTAssertEqual(CalendarEntry(task)?.start, day.addingTimeInterval(15 * 3600 + 5 * 60))
+        draft.setDate(nil)
+        XCTAssertNil(draft.reminder)
+        XCTAssertTrue(draft.time.isEmpty)
+        XCTAssertTrue(draft.valid)
+    }
+
     func testOnlyScheduledIncompleteTasksAppear() {
         var task = TodoTaskValue(title: "交稿", rawJson: "{}")
         XCTAssertNil(CalendarEntry(task))
