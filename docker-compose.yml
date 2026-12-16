@@ -9,6 +9,8 @@ services:
     ports:
       - '${PORT:-8787}:8787'
     environment:
+      TODO_AI_SIGNING_SECRET: ${TODO_AI_SIGNING_SECRET:-}
+      TODO_AI_MAX_MICRO_POINTS: ${TODO_AI_MAX_MICRO_POINTS:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       AUTH_MODE: ${AUTH_MODE:-self-hosted}
       PORT: '8787'

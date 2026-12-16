@@ -173,6 +173,7 @@ export type EntitlementTier = 'self_hosted' | 'member' | 'free'
 export type MembershipCheckStatus = 'not_applicable' | 'active' | 'inactive' | 'unavailable'
 
 export interface TodoEntitlementsSnapshot {
+  smartAddPoints?: { authorized: boolean, maxMicroPoints: number }
   tier: EntitlementTier
   membershipActive: boolean
   membershipStatus: MembershipCheckStatus

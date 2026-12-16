@@ -464,6 +464,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
 
   const entitlementRoutes = createEntitlementRoutes({
     deepSeekApiKey: config.deepSeekApiKey,
+    todoPoints: config.todoPoints,
     fetchImpl: options.fetchImpl,
     store,
     authVerifier,

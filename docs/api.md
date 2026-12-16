@@ -143,8 +143,19 @@ pnpm docs:openapi
 
 ## 会员智能添加
 
-`POST /v1/todos/smart-add` 需要 `todos:write` 和有效的 `member` 身份。服务端用 Secret 或环境变量 `DEEPSEEK_API_KEY` 启用云端识别。请勿将密钥放到 Web 或原生客户端。客户端在用户主动选择 DeepSeek 后发送输入文字和本地日期。服务端调用 DeepSeek 的 `deepseek-flash`，不保存原文或草稿。每账号在单个服务实例内冷却 10 秒，多实例部署应在网关另设全局限额。
+`POST /v1/todos/smart-add` 需要 `todos:write` 和有效的 `member` 身份。直连模式用服务端环境变量 `DEEPSEEK_API_KEY` 启用云端识别。请勿将密钥放到 Web 或原生客户端。客户端在用户主动选择 DeepSeek 后发送输入文字和本地日期。服务端调用 DeepSeek 的 `deepseek-flash`，不保存原文或草稿。单个实例内，同一账号同时只能识别一次，两次请求开始时间至少间隔 10 秒。服务端通过 OpenAI 官方 SDK 调用 DeepSeek，禁用自动重试，超时为 25 秒。此直连模式使用部署方密钥，不扣用户 AI 点数。多实例部署应在网关另设全局限额。
 
-请求示例为 `{"text":"明早九点开会，买牛奶","today":"2026-12-17"}`。输入上限为 2000 个 UTF-16 码元，请求体最多 16 KiB。成功响应携带 `Yunle-Todo-Subject`，例如 `{"tasks":[{"title":"开会","date":"2026-12-18","time":"09:00"},{"title":"买牛奶","date":"","time":""}]}`。最多 20 项，无具体时间时不设置提醒。400 表示输入无效，403 表示无权限，413 表示超限，429 表示冷却中，502 表示未得到有效结果，503 表示未配置或无法核验权益。
+### 公共 AI 点数模式
 
-iOS 和 macOS 26 及以上可在系统模型可用时使用 Apple Foundation Models，只调用权益接口验证会员，不向云端模型发送原文。不会自动切换至 DeepSeek。Android 和 Windows 通过 `/?action=smart-add` 打开 Web，需登录同一账号。确认后使用已有个人待办写入与同步流程保存到收集箱，不写入系统日历。
+官方 external 部署可以选择公共计费。待办与 AI Runtime 通过隔离网络共享独立的 `TODO_AI_SIGNING_SECRET`（至少 32 个字符），待办另设正整数 `TODO_AI_MAX_MICRO_POINTS`。禁止同时配置直连密钥。内网地址固定为 `http://yunlefun-ai-runtime:3000/internal/v1/ai/generate`，需要部署侧提供 DNS 和隔离网络。签名只保护完整性，跨主机传输需由加密网络保护。禁止公开该路径或记录请求正文。先发布认证服务、Runtime 和支持确认的客户端，再启用待办计费配置。
+
+1. `GET /v1/todos/entitlements?refresh=1` 在点数模式返回 `smartAddPoints`，包含 `authorized` 和 `maxMicroPoints`。1000 单位为 1 点。确认上限和实际扣费保留最多三位小数，省略末尾的零。例如 1 单位显示为 0.001 点，250 单位显示为 0.25 点。普通登录不申请 `todos:ai`。官方客户端按需追加该权限并显式请求同一账号授权，授权后不自动发起识别。
+2. 展示单次费用上限，用户确认后在识别请求中增加小写 UUID `requestId` 和确认的 `maxMicroPoints`。服务端核对会员、官方客户端、写入与扣点权限及当前上限。旧客户端缺少这些字段时无法扣点。客户端不能选择计费账号、模型或提示词。待办服务端通过 [generate](../apps/server/src/ai-runtime.ts) 签名调用公共入口，固定 `appId=todo` 和 `capability=smart-add`，仅将 text 和 today 放进 input。
+3. Runtime 在预留前校验策略上限，成功校验草稿后按实际用量结算。响应额外返回 `operationId` 和 `chargedMicroPoints`。用户丢弃草稿不退费，编辑与保存不重复扣点。
+4. 402 表示余额不足，409 表示重复请求或配置变化，422 表示无效草稿已释放预留。超时或 503 时结算状态可能未知，请先核对点数明细。同一请求标识可防重复扣点，不保证能重放草稿。客户端禁止自动用新标识重试或切换渠道。
+
+### 通用请求与草稿
+
+请求示例为 `{"text":"明早九点开会并标为重要，买牛奶","today":"2026-12-17"}`。输入上限为 2000 个 UTF-16 码元，请求体最多 16 KiB。成功响应携带 `Yunle-Todo-Subject`，例如 `{"tasks":[{"title":"开会","date":"2026-12-18","time":"09:00","important":true},{"title":"买牛奶","date":"","time":"","important":false}]}`。最多 20 项，无具体时间时不设置提醒。仅在明确要求加星或标为重要时将对应项的 `important` 设为 `true`。旧版响应缺少该字段时默认不加星，用户可在确认前逐项调整。400 表示输入无效，403 表示无权限，413 表示超限，429 表示冷却中，502 表示未得到有效结果，503 表示未配置或无法核验权益。
+
+iOS 和 macOS 26 及以上可在系统模型可用时使用 Apple Foundation Models，只调用权益接口验证会员，不向云端模型发送原文。不会自动切换至 DeepSeek。Android 和 Windows 通过 `/?action=smart-add` 打开 Web，需登录同一账号。确认后使用已有个人待办写入与同步流程保存到收集箱。识别和预览不会写日历。iOS 开启「同步到系统日历」并授权后，保存或同步到本机的未完成待办会联动到「云待办」日历。有提醒时间的显示为 30 分钟日程，只有截止日期的显示为全天，无日期的不写入。提醒通知由云待办安排，需另行允许通知。建议同一日历账户仅在一台设备开启。

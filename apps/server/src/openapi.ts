@@ -941,6 +941,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           tags: ['Sync'],
           summary: '会员通过 DeepSeek 生成待办草稿，不写入待办',
           operationId: 'suggestTodoDrafts',
+          description: '点数模式另需官方客户端、todos:ai 授权、requestId 和当前用户确认的 maxMicroPoints。',
           security: [
             { bearerAuth: [] },
             {
@@ -957,6 +958,8 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                   properties: {
                     text: { type: 'string', minLength: 1, maxLength: 2000 },
                     today: { type: 'string', format: 'date' },
+                    requestId: { type: 'string', format: 'uuid', description: '点数模式必填，同一次识别使用同一个小写 UUID' },
+                    maxMicroPoints: { type: 'integer', minimum: 1, description: '点数模式必填，用户确认的预留上限，1000 单位为 1 点' },
                   },
                 },
               },
@@ -971,17 +974,20 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                     type: 'object',
                     required: ['tasks'],
                     properties: {
+                      chargedMicroPoints: { type: 'integer', minimum: 0 },
+                      operationId: { type: 'string' },
                       tasks: {
                         type: 'array',
                         minItems: 1,
                         maxItems: 20,
                         items: {
                           type: 'object',
-                          required: ['title', 'date', 'time'],
+                          required: ['title', 'date', 'time', 'important'],
                           properties: {
                             title: { type: 'string', maxLength: 200 },
                             date: { type: 'string' },
                             time: { type: 'string' },
+                            important: { type: 'boolean' },
                           },
                         },
                       },
@@ -995,7 +1001,10 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             429: { description: '请求过于频繁' },
             502: { description: '识别失败或结果不合法' },
             ...standardAuthErrors,
-            403: { description: '需要会员及写入权限' },
+            402: { description: '点数不足' },
+            409: { description: '请求已处理、渠道或预留上限变化' },
+            422: { description: '识别结果无效，未扣点' },
+            403: { description: '需要会员及写入权限，点数模式另需 todos:ai 授权' },
             503: { description: '会员校验不可用或未配置 DeepSeek' },
           },
         },
@@ -2190,6 +2199,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 'offline_access': '签发轮换 Refresh Token',
                 'todos:read': '读取增量同步与导出全量快照',
                 'todos:write': '提交变更与执行批量导入',
+                'todos:ai': '允许云待办使用 AI 点数识别待办',
               },
             },
           },
@@ -2839,6 +2849,14 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             'attachments',
           ],
           properties: {
+            smartAddPoints: {
+              type: 'object',
+              required: ['maxMicroPoints', 'authorized'],
+              properties: {
+                maxMicroPoints: { type: 'integer', minimum: 1 },
+                authorized: { type: 'boolean' },
+              },
+            },
             tier: {
               type: 'string',
               enum: ['self_hosted', 'member', 'free'],

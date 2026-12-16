@@ -1,4 +1,5 @@
 import type { Context } from 'hono'
+import type { AiPointsConfig } from '../ai-runtime.js'
 import type { AttachmentQuotaResolver } from '../attachments/quota.js'
 import type { TodoAttachmentStore } from '../attachments/types.js'
 import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
@@ -7,14 +8,16 @@ import type { TodoTaskValue } from '../todo/types.js'
 import type { EntitlementResolver, TodoEntitlementsSnapshot, TodoUsageSummary } from './types.js'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
+import { generate } from '../ai-runtime.js'
 import { AttachmentQuotaUnavailableError } from '../attachments/quota.js'
 import { MAX_ATTACHMENT_UPLOAD_BYTES, MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { AuthVerificationError } from '../auth/types.js'
 import { StoreUnavailableError } from '../todo/store.js'
-import { suggestTasks, validDay } from './smart-add.js'
+import { parseDrafts, suggestTasks, validDay } from './smart-add.js'
 
 export interface CreateEntitlementRoutesOptions {
   deepSeekApiKey?: string
+  todoPoints?: AiPointsConfig
   fetchImpl?: typeof fetch
   store: TodoStore
   authVerifier: AuthVerifier
@@ -107,11 +110,28 @@ export function createEntitlementRoutes(options: CreateEntitlementRoutesOptions)
       return sendJsonError(c, 503, 'entitlements_unavailable', '暂时无法验证会员身份')
     if (access.tier !== 'member' || !access.membershipActive)
       return sendJsonError(c, 403, 'membership_required', '智能添加仅限会员使用')
-    if (!options.deepSeekApiKey)
+    const points = options.todoPoints
+    if (points && (!principal.scopes.includes('todos:ai') || ![
+      'todo-web',
+      'todo-ios',
+      'todo-macos',
+      'todo-android',
+      'todo-windows',
+    ].includes(clientId))) {
+      return sendJsonError(c, 403, 'ai_authorization_required', '请先授权云待办使用 AI 点数')
+    }
+    if (!points && !options.deepSeekApiKey)
       return sendJsonError(c, 503, 'ai_unavailable', '服务端暂未配置 DeepSeek')
-    const input = await c.req.json<{ today?: unknown, text?: unknown }>().catch(() => null)
+    const input = await c.req.json<{ today?: unknown, text?: unknown, requestId?: unknown, maxMicroPoints?: unknown }>().catch(() => null)
     if (!input || !validDay(input.today) || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 2000)
       return c.json({ message: '请输入 1 到 2000 个字符和有效日期' }, 400)
+    const requestId = input.requestId
+    if (points && (input.maxMicroPoints !== points.maxMicroPoints || typeof requestId !== 'string'
+      || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(requestId))) {
+      return c.json({ message: '请确认本次 AI 点数上限' }, 400)
+    }
+    if (!points && (requestId !== undefined || input.maxMicroPoints !== undefined))
+      return c.json({ message: '识别渠道已变化，请重新确认' }, 409)
     const now = nowFn()
     for (const [id, until] of cooldown) {
       if (until <= now)
@@ -119,14 +139,44 @@ export function createEntitlementRoutes(options: CreateEntitlementRoutesOptions)
     }
     if (cooldown.has(uid))
       return c.json({ message: '请稍后再试' }, 429)
-    cooldown.set(uid, now + 10000)
+    // Keep one in-flight request per account even if the model outlasts the cooldown.
+    cooldown.set(uid, Number.POSITIVE_INFINITY)
     try {
-      const tasks = await suggestTasks(options.fetchImpl ?? fetch, options.deepSeekApiKey, input.text, input.today)
+      if (points && typeof requestId === 'string') {
+        const response = await generate(options.fetchImpl ?? fetch, points, {
+          appId: 'todo',
+          capability: 'smart-add',
+          uid,
+          requestId,
+          input: {
+            text: input.text.trim(),
+            today: input.today,
+          },
+        })
+        if (response.status !== 200) {
+          const messages = {
+            402: 'AI 点数不足，无法预留本次识别费用',
+            409: '请求已处理或价格上限已变化，请先核对点数明细',
+            422: '未识别到有效待办，未扣点',
+            429: '请求过于频繁，请稍后再试',
+          }
+          return c.json({ message: messages[response.status] }, response.status)
+        }
+        const tasks = parseDrafts(JSON.stringify(response.result))
+        c.header('Yunle-Todo-Subject', uid)
+        return c.json({ tasks, chargedMicroPoints: response.chargedMicroPoints, operationId: response.operationId })
+      }
+      const tasks = await suggestTasks(options.fetchImpl ?? fetch, options.deepSeekApiKey!, input.text, input.today)
       c.header('Yunle-Todo-Subject', uid)
       return c.json({ tasks })
     }
     catch {
+      if (points)
+        return c.json({ message: '无法确认本次识别结果，请先核对 AI 点数明细，避免重复扣点' }, 503)
       return c.json({ message: '未能识别有效待办，请缩短内容或稍后重试' }, 502)
+    }
+    finally {
+      cooldown.set(uid, now + 10000)
     }
   })
 
@@ -207,6 +257,14 @@ export function createEntitlementRoutes(options: CreateEntitlementRoutesOptions)
 
       const payload: TodoEntitlementsSnapshot = {
         ...entitlements,
+        ...(options.todoPoints
+          ? {
+              smartAddPoints: {
+                maxMicroPoints: options.todoPoints.maxMicroPoints,
+                authorized: principalOrResp.scopes.includes('todos:ai'),
+              },
+            }
+          : {}),
         usage,
         attachments,
       }

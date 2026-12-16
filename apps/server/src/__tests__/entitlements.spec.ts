@@ -1,5 +1,6 @@
 import type { IntegrationProvider } from '../integrations/types.js'
 import type { PgClientLike, PgPoolLike } from '../storage/postgres-store.js'
+import { createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
@@ -102,6 +103,9 @@ function makeTestApp(
             'profile',
             'todos:read',
             'todos:write',
+            ...(uid === 'uid-points'
+              ? ['todos:ai']
+              : []),
           ],
         }
       },
@@ -112,11 +116,108 @@ function makeTestApp(
 }
 
 describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (driver) => {
+  it('requires a dedicated grant and current cap before signing a points request', async () => {
+    const secret = 'test-only-independent-signing-key-12345678'
+    const requestId = makeUuid(1)
+    const path = '/internal/v1/ai/generate'
+    const runtime = vi.fn((init?: RequestInit) => {
+      const body = String(init?.body)
+      const headers = new Headers(init?.headers)
+      expect(init?.redirect).toBe('error')
+      expect(headers.has('authorization')).toBe(false)
+      expect(headers.get('x-ai-signature')).toBe(createHmac('sha256', secret).update(['POST', path, body].join('\n')).digest('hex'))
+      expect(JSON.parse(body)).toEqual({
+        uid: 'uid-points',
+        appId: 'todo',
+        capability: 'smart-add',
+        input: { text: '会议', today: '2026-12-17' },
+        requestId,
+        timestamp: expect.any(Number),
+        maxMicroPoints: 5000,
+      })
+      return Response.json({
+        result: {
+          tasks: [
+            {
+              title: '会议',
+              date: '',
+              time: '',
+              important: false,
+            },
+          ],
+        },
+        operationId: 'op1',
+        chargedMicroPoints: 120,
+      })
+    })
+    const { app, cleanup } = makeTestApp(driver, {
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        TODO_AI_SIGNING_SECRET: secret,
+        TODO_AI_MAX_MICRO_POINTS: '5000',
+      },
+      fetchImpl: async (input, init) => {
+        if (String(input) === 'https://status.internal/check') {
+          const { uid, clientId } = JSON.parse(String(init?.body))
+          return Response.json({
+            uid,
+            clientId,
+            active: true,
+            membershipActive: true,
+          })
+        }
+        expect(String(input)).toBe(`http://yunlefun-ai-runtime:3000${path}`)
+        return runtime(init)
+      },
+    })
+    const submit = (uid: string, maxMicroPoints?: number) => app.request('/v1/todos/smart-add', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: '会议',
+        today: '2026-12-17',
+        uid: 'other',
+        requestId,
+        maxMicroPoints,
+      }),
+    })
+    try {
+      expect((await submit('uid-member', 5000)).status).toBe(403)
+      expect((await submit('uid-points')).status).toBe(400)
+      expect((await submit('uid-points', 6000)).status).toBe(400)
+      expect(runtime).not.toHaveBeenCalled()
+      const access = await app.request('/v1/todos/entitlements', {
+        headers: { Authorization: 'Bearer uid-points.todo-web' },
+      })
+      expect(await access.json()).toMatchObject({
+        smartAddPoints: { authorized: true, maxMicroPoints: 5000 },
+      })
+      const response = await submit('uid-points', 5000)
+      expect(await response.json()).toMatchObject({ chargedMicroPoints: 120, operationId: 'op1' })
+      expect(runtime).toHaveBeenCalledTimes(1)
+    }
+    finally {
+      cleanup()
+    }
+  })
+
   it('only sends member text to DeepSeek, validates drafts and never writes on preview', async () => {
     const tasks = [
-      { title: '开会', date: '2026-12-18', time: '09:00' },
+      {
+        title: '开会',
+        date: '2026-12-18',
+        time: '09:00',
+        important: true,
+      },
+      { title: '买牛奶', date: '', time: '' },
     ]
-    const provider = vi.fn(() => Response.json({
+    let now = Date.now()
+    let finish!: () => void
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const provider = vi.fn((_init?: RequestInit) => Response.json({
       choices: [
         {
           finish_reason: 'stop',
@@ -127,14 +228,19 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
       ],
     }))
     const { app, store, cleanup } = makeTestApp(driver, {
+      now: () => now,
       env: {
         EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
         EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
         DEEPSEEK_API_KEY: 'test-only',
       },
       fetchImpl: async (input, init) => {
-        if (String(input) === 'https://api.deepseek.com/chat/completions')
-          return provider()
+        if (String(input) === 'https://api.deepseek.com/chat/completions') {
+          const response = provider(init)
+          if (provider.mock.calls.length === 1)
+            await pending
+          return response
+        }
         const { uid, clientId } = JSON.parse(String(init?.body))
         return Response.json({
           uid,
@@ -148,21 +254,48 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
       return app.request('/v1/todos/smart-add', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: '明早九点开会', today }),
+        body: JSON.stringify({ text: '明早九点开会并标为重要，再买牛奶', today }),
       })
     }
     try {
       expect((await preview('uid-free')).status).toBe(403)
       expect((await preview('uid-member', '2026-02-30')).status).toBe(400)
       expect(provider).not.toHaveBeenCalled()
-      const response = await preview('uid-member')
+      const first = preview('uid-member')
+      await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(1))
+      const init = provider.mock.calls[0]![0]!
+      expect(init.redirect).toBe('error')
+      expect(new Headers(init.headers).get('authorization')).toBe('Bearer test-only')
+      expect(JSON.parse(String(init.body))).toMatchObject({
+        model: 'deepseek-flash',
+        thinking: { type: 'disabled' },
+        response_format: { type: 'json_object' },
+        messages: [
+          expect.objectContaining({ role: 'system' }),
+          expect.objectContaining({ role: 'user' }),
+        ],
+      })
+      now += 11000
+      expect((await preview('uid-member')).status).toBe(429)
+      expect(provider).toHaveBeenCalledTimes(1)
+      finish()
+      const response = await first
       expect(response.headers.get('Yunle-Todo-Subject')).toBe('uid-member')
-      expect(await response.json()).toEqual({ tasks })
+      expect(await response.json()).toEqual({
+        tasks: [
+          tasks[0],
+          { ...tasks[1], important: false },
+        ],
+      })
       expect(await store.exportLiveRecords('uid-member')).toEqual([])
+      provider.mockReturnValueOnce(new Response(null, { status: 503 }))
+      expect((await preview('uid-member')).status).toBe(502)
       expect((await preview('uid-member')).status).toBe(429)
       tasks[0]!.time = '25:60'
       expect((await preview('uid-member2')).status).toBe(502)
-      expect(provider).toHaveBeenCalledTimes(2)
+      Object.assign(tasks[0]!, { time: '09:00', important: 'false' })
+      expect((await preview('uid-member3')).status).toBe(502)
+      expect(provider).toHaveBeenCalledTimes(4)
     }
     finally {
       cleanup()

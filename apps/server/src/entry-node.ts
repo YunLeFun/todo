@@ -299,6 +299,10 @@ export async function runNodeBootCheck(): Promise<void> {
     const syncRes = await app.request('/v1/todos/sync')
     if (syncRes.status !== 401)
       throw new Error(`Boot check anonymous /v1/todos/sync returned HTTP ${syncRes.status}, expected 401`)
+
+    const preview = await app.request('/v1/todos/smart-add', { method: 'POST' })
+    if (preview.status !== 401)
+      throw new Error(`Boot check anonymous /v1/todos/smart-add returned HTTP ${preview.status}, expected 401`)
   }
   finally {
     db.close()

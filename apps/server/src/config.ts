@@ -1,3 +1,4 @@
+import type { AiPointsConfig } from './ai-runtime.js'
 import {
   DEFAULT_ATTACHMENT_MEMBER_QUOTA_BYTES,
   DEFAULT_ATTACHMENT_USER_QUOTA_BYTES,
@@ -90,6 +91,7 @@ export interface ServerConfig {
   freeMaxTasks: number
   dotFreeManualPushCooldownSeconds: number
   deepSeekApiKey?: string
+  todoPoints?: AiPointsConfig
   membershipUrl: string
   membershipAuthorityUrl: string
   membershipAuthoritySecret: string
@@ -305,7 +307,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     || `${defaultMsCallbackOrigin}/v1/integrations/microsoft-todo/callback`
   const msTodoEnabled = Boolean(msTodoClientId && msTodoClientSecret && msTodoTokenEncryptionKey)
 
-  // COS attachments & per-user storage quota (optional, CloudBase-free)
+  // COS attachments & per-user storage quota (optional)
   const attachmentCosBucket = (env.TODO_COS_BUCKET || '').trim()
   const attachmentCosRegion = (env.TODO_COS_REGION || 'ap-guangzhou').trim() || 'ap-guangzhou'
   const attachmentCosSecretId = (env.TODO_COS_SECRET_ID || '').trim()
@@ -420,6 +422,16 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     },
   ]
 
+  const secret = env.TODO_AI_SIGNING_SECRET?.trim()
+  const maxMicroPoints = Number(env.TODO_AI_MAX_MICRO_POINTS)
+  if (secret || env.TODO_AI_MAX_MICRO_POINTS?.trim()) {
+    if (!secret || secret.length < 32 || /\s/.test(secret) || !Number.isSafeInteger(maxMicroPoints) || maxMicroPoints < 1
+      || authMode !== 'external' || externalAuthIssuer !== OFFICIAL_EXTERNAL_ISSUER || todoResource !== OFFICIAL_TODO_RESOURCE
+      || env.DEEPSEEK_API_KEY?.trim() || [membershipAuthoritySecret, integrationEncryptionKey, env.EXTERNAL_ACCOUNT_STATUS_SECRET].includes(secret)) {
+      throw new Error('Invalid or conflicting Todo AI points configuration')
+    }
+  }
+
   const sharedListsMaxOwned = parsePositiveInt(env.TODO_SHARED_MAX_OWNED_LISTS, 20)
   const sharedListsMaxJoined = parsePositiveInt(env.TODO_SHARED_MAX_JOINED_LISTS, 50)
   const sharedListsMaxMembersPerList = parsePositiveInt(env.TODO_SHARED_MAX_MEMBERS_PER_LIST, 20)
@@ -499,6 +511,9 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     freeMaxTasks,
     dotFreeManualPushCooldownSeconds,
     deepSeekApiKey: env.DEEPSEEK_API_KEY?.trim(),
+    todoPoints: secret
+      ? { secret, maxMicroPoints }
+      : undefined,
     membershipUrl,
     membershipAuthorityUrl,
     membershipAuthoritySecret,

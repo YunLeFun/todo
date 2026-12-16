@@ -1630,6 +1630,7 @@
         ],
         "summary": "会员通过 DeepSeek 生成待办草稿，不写入待办",
         "operationId": "suggestTodoDrafts",
+        "description": "点数模式另需官方客户端、todos:ai 授权、requestId 和当前用户确认的 maxMicroPoints。",
         "security": [
           {
             "bearerAuth": []
@@ -1659,6 +1660,16 @@
                   "today": {
                     "type": "string",
                     "format": "date"
+                  },
+                  "requestId": {
+                    "type": "string",
+                    "format": "uuid",
+                    "description": "点数模式必填，同一次识别使用同一个小写 UUID"
+                  },
+                  "maxMicroPoints": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "点数模式必填，用户确认的预留上限，1000 单位为 1 点"
                   }
                 }
               }
@@ -1676,6 +1687,13 @@
                     "tasks"
                   ],
                   "properties": {
+                    "chargedMicroPoints": {
+                      "type": "integer",
+                      "minimum": 0
+                    },
+                    "operationId": {
+                      "type": "string"
+                    },
                     "tasks": {
                       "type": "array",
                       "minItems": 1,
@@ -1685,7 +1703,8 @@
                         "required": [
                           "title",
                           "date",
-                          "time"
+                          "time",
+                          "important"
                         ],
                         "properties": {
                           "title": {
@@ -1697,6 +1716,9 @@
                           },
                           "time": {
                             "type": "string"
+                          },
+                          "important": {
+                            "type": "boolean"
                           }
                         }
                       }
@@ -1719,11 +1741,20 @@
               }
             }
           },
+          "402": {
+            "description": "点数不足"
+          },
           "403": {
-            "description": "需要会员及写入权限"
+            "description": "需要会员及写入权限，点数模式另需 todos:ai 授权"
+          },
+          "409": {
+            "description": "请求已处理、渠道或预留上限变化"
           },
           "413": {
             "description": "请求体过大"
+          },
+          "422": {
+            "description": "识别结果无效，未扣点"
           },
           "429": {
             "description": "请求过于频繁"
@@ -4006,7 +4037,8 @@
               "profile": "读取显示昵称与头像（/oauth2/userinfo；自建模式返回昵称与用户名，不含头像）",
               "offline_access": "签发轮换 Refresh Token",
               "todos:read": "读取增量同步与导出全量快照",
-              "todos:write": "提交变更与执行批量导入"
+              "todos:write": "提交变更与执行批量导入",
+              "todos:ai": "允许云待办使用 AI 点数识别待办"
             }
           }
         }
@@ -5102,6 +5134,22 @@
           "attachments"
         ],
         "properties": {
+          "smartAddPoints": {
+            "type": "object",
+            "required": [
+              "maxMicroPoints",
+              "authorized"
+            ],
+            "properties": {
+              "maxMicroPoints": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "authorized": {
+                "type": "boolean"
+              }
+            }
+          },
           "tier": {
             "type": "string",
             "enum": [

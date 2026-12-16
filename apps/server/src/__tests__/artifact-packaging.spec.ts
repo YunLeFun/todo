@@ -62,6 +62,7 @@ describe('artifact packaging and runtime boot check', () => {
       '@yunlefun/auth',
       'hono',
       'jose',
+      'openai',
       'pg',
     ])
     expect(dockerfile).toContain('USER node\nRUN node dist/entry-node.js --check\n')
