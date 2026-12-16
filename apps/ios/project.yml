@@ -14,7 +14,7 @@ packages:
     path: ../apple/YunleFeedback
   YunleApple:
     url: https://github.com/YunLeFun/ylf.git
-    revision: 2dd5149274bc6cf4d11410e57161967cd4e8d802
+    revision: cf3abd34ecca8f48bd0b394c1d310518374ac89c
 settings:
   base:
     SWIFT_VERSION: '6.0'
