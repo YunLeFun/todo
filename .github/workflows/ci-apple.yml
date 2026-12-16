@@ -1,0 +1,64 @@
+name: Apple CI
+
+on:
+  push:
+    branches: [main]
+    paths: &apple-paths
+      - 'apps/apple/**'
+      - 'apps/ios/**'
+      - 'apps/macos/**'
+      - 'scripts/apple/**'
+      - '.github/workflows/*-apple.yml'
+  pull_request:
+    paths: *apple-paths
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.platform }} build and tests
+    runs-on: macos-26
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ios, macos]
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Prepare Xcode and local signing
+        run: |
+          xcodebuild -version
+          command -v xcodegen || brew install xcodegen
+          xcodegen --version
+          printf 'CODE_SIGN_IDENTITY = -\nDEVELOPMENT_TEAM =\n' > "$RUNNER_TEMP/ci.xcconfig"
+          echo "XCODE_XCCONFIG_FILE=$RUNNER_TEMP/ci.xcconfig" >> "$GITHUB_ENV"
+      - name: Build debug app and run tests
+        run: |
+          set -euo pipefail
+          if [[ "$PLATFORM" == ios ]]; then
+            script=apps/ios/scripts/ios-sim.sh
+            product=Debug-iphonesimulator
+            xcrun simctl list runtimes
+            xcrun simctl list devices available
+          else
+            script=apps/macos/scripts/macos-app.sh
+            product=Debug
+          fi
+          bash "$script" build
+          app="apps/$PLATFORM/build/DerivedData/Build/Products/$product/YunTodo.app"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/YunTodo-$product.zip"
+          bash "$script" test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yuntodo-${{ matrix.platform }}-debug
+          path: ${{ runner.temp }}/YunTodo-*.zip
+          if-no-files-found: error
+          retention-days: 7
