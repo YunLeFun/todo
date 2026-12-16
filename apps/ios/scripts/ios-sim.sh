@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 PROJECT_PATH="$IOS_DIR/YunleTodo.xcodeproj"
 PBXPROJ_PATH="$PROJECT_PATH/project.pbxproj"
-DERIVED_DATA="$IOS_DIR/build/DerivedData"
+DERIVED_DATA="${TODO_IOS_DERIVED_DATA:-$IOS_DIR/build/DerivedData}"
 
 needs_xcodegen() {
   if [ "${FORCE_XCODEGEN:-0}" = "1" ] || [ ! -f "$PBXPROJ_PATH" ]; then

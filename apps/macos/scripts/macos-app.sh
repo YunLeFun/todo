@@ -7,7 +7,7 @@ MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IOS_DIR="$(cd "$MACOS_DIR/../ios" && pwd)"
 PROJECT_PATH="$MACOS_DIR/YunleTodoMac.xcodeproj"
 PBXPROJ_PATH="$PROJECT_PATH/project.pbxproj"
-DERIVED_DATA="$MACOS_DIR/build/DerivedData"
+DERIVED_DATA="${TODO_MACOS_DERIVED_DATA:-$MACOS_DIR/build/DerivedData}"
 
 needs_xcodegen() {
   if [ "${FORCE_XCODEGEN:-0}" = "1" ] || [ ! -f "$PBXPROJ_PATH" ]; then
