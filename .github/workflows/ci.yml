@@ -32,6 +32,14 @@ jobs:
       - name: Run lint, typecheck, tests, and builds
         run: pnpm check
 
+      - name: Upload Web build
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunle-todo-web
+          path: apps/web/dist/
+          if-no-files-found: error
+          retention-days: 7
+
   android:
     name: Android Unit Tests & Debug APK
     runs-on: ubuntu-latest

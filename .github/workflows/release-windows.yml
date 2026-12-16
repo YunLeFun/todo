@@ -430,6 +430,7 @@ jobs:
           }
           $notes = @"
           <!-- windows-assets:start -->
+          - [统一下载入口](https://www.yunle.fun/apps/todo) · [自建指南](https://docs.yunle.fun/apps/todo)。在「设置与数据管理 → 同步服务」中填写可信地址，通过检查后切换。
           - Windows 10 2004 及以上版本可下载独立版 ZIP。Intel / AMD 设备选择 ``yuntodo-windows-x64.zip``，ARM 设备选择 ``yuntodo-windows-arm64.zip``。完整解压后运行 ``YunTodo.exe``，无需单独安装 .NET 或 Windows App SDK。
           - 在「设置与数据管理 → 应用更新」中可关闭每日检查或手动检查，发现新版本后可立即升级、稍后升级或跳过。旧版请先手动下载安装一次。
           - ZIP 版程序无 Authenticode 签名，Windows 可能提示未知发布者。应用内升级会验证发布签名和 SHA-256。首次登录时会注册浏览器回调。小组件和开机启动依赖 MSIX。

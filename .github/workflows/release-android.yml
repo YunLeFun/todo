@@ -44,8 +44,8 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${INPUT_TAG}"
           fi
-          if [ -z "${TAG}" ]; then
-            echo "Release tag is empty" >&2
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || ! grep -Fq "versionName = \"${TAG#v}\"" apps/android/app/build.gradle.kts; then
+            echo "Release tag must match Android versionName" >&2
             exit 1
           fi
           if [ -z "${KEYSTORE_B64}" ] || [ -z "${KEYSTORE_PW}" ] || [ -z "${KEY_ALIAS}" ] || [ -z "${KEY_PW}" ]; then
@@ -89,6 +89,14 @@ jobs:
           cp "${APK_PATH}" "release-assets/yunle-todo-${{ steps.meta.outputs.tag }}.apk"
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
 
+      - name: Retain signed APK and checksums for this run
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunle-todo-android-${{ steps.meta.outputs.tag }}
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -99,5 +107,5 @@ jobs:
           else
             gh release create "${TAG}" release-assets/* \
               --title "云待办 ${TAG}" \
-              --generate-notes
+              --notes "在账号面板打开「同步服务」，填写自建 HTTPS 地址，检查并保存后完全重启应用。各服务数据独立保留。[下载其他平台](https://www.yunle.fun/apps/todo) · [自建指南](https://docs.yunle.fun/apps/todo)"
           fi
