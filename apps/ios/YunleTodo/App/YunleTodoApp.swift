@@ -1,4 +1,5 @@
 import BackgroundTasks
+import YunleFeedback
 import SwiftUI
 import UIKit
 
@@ -20,6 +21,7 @@ final class YunleTodoAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         if !TodoConfig.isRunningUnderXCTest {
+            AutomaticIncidents.shared.start(.todo)
             SystemBackgroundSyncScheduler.shared.register(
                 identifier: TodoConfig.backgroundSyncTaskIdentifier
             ) { [weak self] task in

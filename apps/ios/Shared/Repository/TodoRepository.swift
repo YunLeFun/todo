@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if os(iOS) && TODO_FEEDBACK
+import YunleFeedback
+#endif
 import Observation
 #if canImport(WidgetKit)
 import WidgetKit
@@ -120,6 +123,9 @@ final class TodoRepository {
         TodoConfig.writeSharedActiveUidUnresolved(defaults: activeUidDefaults)
         activeUid = TodoConfig.localUid
         activeSessionId = nil
+        #if os(iOS) && TODO_FEEDBACK
+        AutomaticIncidents.shared.syncFailed(false)
+        #endif
         syncState = SyncUiState()
         lastActionError = nil
         snapshot = TodoUiSnapshot(activeUid: TodoConfig.localUid)
@@ -139,6 +145,9 @@ final class TodoRepository {
         }
         activeUid = targetUid
         activeSessionId = normalizedSessionId
+        #if os(iOS) && TODO_FEEDBACK
+        AutomaticIncidents.shared.syncFailed(false)
+        #endif
         syncState = SyncUiState()
         lastActionError = nil
         snapshot = buildSnapshot(uid: targetUid)
@@ -187,6 +196,9 @@ final class TodoRepository {
         do {
             let result = try await syncEngine.syncPartition(uid: uid, expectedSessionId: sessionId)
             if activeUid == uid && activeSessionId == sessionId {
+                #if os(iOS) && TODO_FEEDBACK
+                AutomaticIncidents.shared.syncFailed(false)
+                #endif
                 snapshot = buildSnapshot(uid: uid)
                 syncState = SyncUiState(
                     isSyncing: false,
@@ -219,6 +231,9 @@ final class TodoRepository {
             } else if let apiError = underlying as? TodoApiError, apiError.status == 401 {
                 onReauthRequired(apiError.message, uid, sessionId)
             }
+            #if os(iOS) && TODO_FEEDBACK
+            recordSyncIncident(underlying, uid: uid, sessionId: sessionId)
+            #endif
             updateSyncFailureIfActive(
                 uid: uid,
                 sessionId: sessionId,
@@ -243,11 +258,24 @@ final class TodoRepository {
             updateSyncFailureIfActive(uid: uid, sessionId: sessionId, errorMessage: error.message)
             return .failure(error)
         } catch {
+            #if os(iOS) && TODO_FEEDBACK
+            recordSyncIncident(error, uid: uid, sessionId: sessionId)
+            #endif
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
             updateSyncFailureIfActive(uid: uid, sessionId: sessionId, errorMessage: message)
             return .failure(error)
         }
     }
+
+    #if os(iOS) && TODO_FEEDBACK
+    private func recordSyncIncident(_ error: Error, uid: String, sessionId: String?) {
+        guard activeUid == uid, activeSessionId == sessionId,
+              !(error is ReauthRequiredError), !(error is SubjectMismatchError),
+              (error as? TodoApiError)?.status != 401,
+              (error as? URLError)?.code != .notConnectedToInternet else { return }
+        AutomaticIncidents.shared.syncFailed(true)
+    }
+    #endif
 
     private func updateSyncFailureIfActive(
         uid: String,

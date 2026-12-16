@@ -39,3 +39,27 @@ public struct FeedbackDiagnosticsSection: View {
         }
     }
 }
+
+#if os(iOS)
+import YunleDiagnostics
+
+@available(iOSApplicationExtension, unavailable)
+public typealias AutomaticIncidents = YunleDiagnostics.IncidentMonitor
+
+@available(iOSApplicationExtension, unavailable)
+@MainActor
+public struct IncidentConsentSection: View {
+    @ObservedObject private var monitor = AutomaticIncidents.shared
+
+    public init() {}
+
+    public var body: some View {
+        Section {
+            Toggle("自动发送异常摘要", isOn: Binding(get: { monitor.enabled }, set: monitor.setEnabled))
+                .accessibilityIdentifier("diagnostics.automatic")
+        } footer: {
+            Text("开启后，本设备会向云乐坊发送崩溃、卡顿和严重故障的类别、应用名称、版本、构建号及随机事件编号。崩溃或卡顿可包含构建 UUID 和最多 3 个应用代码位置，用于定位故障。无账号、业务内容或完整堆栈。离线最多暂存 24 小时，服务端保留 14 天。关闭会清除待发摘要并停止发送。")
+        }
+    }
+}
+#endif

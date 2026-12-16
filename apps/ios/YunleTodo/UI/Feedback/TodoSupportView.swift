@@ -24,6 +24,9 @@ struct TodoSupportView: View {
 
     var body: some View {
         Form {
+            #if os(iOS)
+            IncidentConsentSection()
+            #endif
             if let receipt {
                 Section("反馈已提交") {
                     Text("反馈编号 \(receipt.ticketId ?? receipt.id)").textSelection(.enabled)

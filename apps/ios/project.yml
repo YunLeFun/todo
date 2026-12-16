@@ -134,3 +134,12 @@ schemes:
       targets:
         - YunleTodoTests
       gatherCoverageData: false
+    archive:
+      config: Release
+      postActions:
+        - name: Preserve verified app symbols
+          settingsTarget: YunleTodo
+          script: |
+            if [ -z "$CI" ]; then
+              bash "$SRCROOT/../apple/YunleFeedback/Tools/store-symbols.sh" "$ARCHIVE_PATH" YunTodo
+            fi

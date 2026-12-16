@@ -94,6 +94,16 @@ jobs:
         run: bash scripts/apple/signing.sh
       - name: Archive Release and verify bundle
         run: bash scripts/apple/archive.sh
+      - name: Encrypt verified iOS symbols
+        if: inputs.mode == 'publish' && inputs.platform == 'ios'
+        run: bash apps/apple/YunleFeedback/Tools/store-symbols.sh "$RUNNER_TEMP/apple/app.xcarchive" YunTodo
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: inputs.mode == 'publish' && inputs.platform == 'ios'
+        with:
+          name: ios-symbols-${{ env.VERSION }}-${{ env.BUILD }}
+          path: ${{ runner.temp }}/YunTodo-*.dwarf.gz.cms
+          if-no-files-found: error
+          retention-days: 90
       - name: Validate and upload TestFlight or notarize DMG
         if: inputs.mode == 'publish'
         env:
