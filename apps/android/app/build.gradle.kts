@@ -62,8 +62,8 @@ android {
         applicationId = todoApplicationId
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "0.1.1"
 
         manifestPlaceholders["todoCallbackScheme"] = todoCallbackScheme
         buildConfigField("String", "TODO_AUTH_ORIGIN", "\"${escapeJavaLiteral(todoAuthOrigin)}\"")
@@ -136,7 +136,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
-    implementation("fun.yunle:auth:0.2.0")
+    implementation("fun.yunle:auth:0.3.1")
     implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.glance:glance-appwidget:1.1.1")
     implementation("androidx.glance:glance-material3:1.1.1")
