@@ -50,6 +50,8 @@ pnpm android:install       # 安装 Debug APK 到已连接的设备或模拟器
 
 ### iOS 客户端
 
+[Apple 自动构建与发布](docs/apple-release.md)涵盖 iOS 模拟器与 macOS 测试产物、TestFlight 内外测和 macOS 公证 DMG。
+
 iOS 与 macOS 的「关于」页复用 [YunleSupportUI 推荐作品组件](https://github.com/YunLeFun/ylf/blob/main/docs/guide/apple-recommendations.md)，传入 `currentProductID: "todo"` 排除自身。推荐名单、顺序和图标由 [ylf 统一目录](https://github.com/YunLeFun/ylf/blob/main/packages/apple-support/Sources/YunleSupportUI/Resources/recommendations.json) 管理。
 
 需配置 Xcode 与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），`YunleTodo.xcodeproj` 由 `apps/ios/project.yml` 生成（不提交）。支持自适应 iPhone / iPad 布局、WidgetKit 交互式待办小组件与快速添加小组件（含锁屏组件）、Siri / 快捷指令 `AppIntent`、Keychain 令牌存储与 App Group 共享 SQLite 离线同步：
