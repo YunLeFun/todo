@@ -17,10 +17,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: apple-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
 jobs:
   test:
     name: ${{ matrix.platform }} build and tests
-    runs-on: macos-26
+    runs-on: macos-latest
     timeout-minutes: 35
     strategy:
       fail-fast: false
