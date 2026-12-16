@@ -134,7 +134,7 @@ final class TodoAppContainer {
         macBadgeSnapshotURL: URL? = nil
     ) {
         let resolvedAuthStorage: AuthSessionStorage = authStorage ?? (isXCTest ? InMemoryAuthStorage() : KeychainAuthStorage())
-        let resolvedSharedHintStore: any YunleSharedAccountHintStorage = sharedHintStore ?? ((authStorage == nil && !isXCTest) ? KeychainSharedAccountHintStore() : InMemorySharedAccountHintStorage())
+        let resolvedSharedHintStore: any YunleSharedAccountHintStorage = sharedHintStore ?? ((authStorage == nil && !isXCTest && SyncServer.active == nil) ? KeychainSharedAccountHintStore() : InMemorySharedAccountHintStorage())
         self.sharedHintStore = resolvedSharedHintStore
         #if os(iOS)
         let resolvedBackgroundScheduler: BackgroundSyncScheduling = backgroundSyncScheduler ?? SystemBackgroundSyncScheduler.shared

@@ -40,6 +40,11 @@ data class GuestMigrationPrompt(
 )
 
 class TodoApplication : Application() {
+    override fun attachBaseContext(base: android.content.Context) {
+        super.attachBaseContext(base)
+        TodoConfig.initialize(base)
+    }
+
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var debouncedSyncJob: Job? = null
 
@@ -137,7 +142,7 @@ class TodoApplication : Application() {
         )
         val manager = TodoAttachmentManager(
             api = attachmentApi,
-            cacheRootDir = File(cacheDir, "todo_attachments"),
+            cacheRootDir = File(cacheDir, "todo_attachments/" + TodoConfig.DATABASE_NAME),
         )
         val initialAuth = authManager.snapshot.value
         if (initialAuth.status == AuthStatus.AUTHENTICATED && !initialAuth.uid.isNullOrBlank()) {

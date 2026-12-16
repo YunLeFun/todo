@@ -53,6 +53,21 @@ public sealed record TodoDeploymentConfig
         AllowLocalhostHttp = false,
     };
 
+    public static TodoDeploymentConfig FromSettings(string address, string issuer)
+    {
+        var raw = address.Trim();
+        if (raw.Length == 0)
+            return Official;
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri)
+            || uri.AbsolutePath != "/" || uri.UserInfo.Length != 0 || uri.Port <= 0
+            || raw.IndexOfAny(['?', '#', '@', '\\', '%']) >= 0
+            || !raw.TrimEnd('/').Equals(uri.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)
+                && !raw.TrimEnd('/').Equals($"{uri.Scheme}://{uri.Host}:{uri.Port}", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("请填写 HTTPS 地址，可带端口，不含路径、账号或参数。");
+
+        return CreateSelfHosted(raw, authIssuerUrl: issuer.Trim(), allowLocalhostHttp: uri.Scheme == "http" && uri.IsLoopback);
+    }
+
     public static TodoDeploymentConfig CreateSelfHosted(
         string apiOrigin,
         string? authIssuerUrl = null,

@@ -2,6 +2,8 @@
 
 离线优先的云待办跨端工作台（Monorepo：`apps/web` + `apps/android` + `apps/ios` + `apps/macos` + `apps/windows` + `apps/server`），默认接入[云乐坊官方同步与开发者文档（docs.yunle.fun/apps/todo）](https://docs.yunle.fun/apps/todo)描述的 OAuth2 PKCE 授权与增量同步服务，同时支持完整自建部署。
 
+**[统一下载入口](https://www.yunle.fun/apps/todo)** · **免编译接入自建服务**：打开自建 Web，在账号菜单复制同步服务地址，再粘贴到 Android、iOS、macOS 或 Windows 客户端的「同步服务」设置。详见[接入步骤与生效时间](docs/self-hosting.md#客户端免编译接入)。
+
 ## 仓库结构
 
 - `apps/web`：纯静态离线优先 Web 客户端（Vue 3 + Vite + Pinia + UnoCSS + Reka UI + PWA），支持个人待办、**共享项目清单（链接邀请协作）**、我的一天与智能推荐、轻量标签与筛选、自定义重复任务、图片附件、标签页内提醒通知、微软 To Do 单向搬家、Dot. 墨水屏外部集成配置与实时预览、离线数据合并与 JSON 备份导出/导入，部署于 EdgeOne Pages（产物 `apps/web/dist/`）
@@ -106,7 +108,7 @@ pnpm windows:test           # Windows Core 单元测试（需 .NET 10 SDK）
 - [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 静态规范 (openapi.json)](docs/openapi.json)
 - [共享项目清单使用与协作指南](docs/shared-lists.md)
 - [会员与普通用户权益设计规范](docs/membership.md)
-- [自建部署指南（Docker / Cloudflare Workers + D1 / 四端覆写 / 官方生产配置）](docs/self-hosting.md)
+- [自建部署指南（Docker / Cloudflare Workers + D1 / 五端接入与切换 / 官方生产配置）](docs/self-hosting.md)
 
 ## 共享项目清单（跨端多人协作）
 

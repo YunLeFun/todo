@@ -1,6 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
+import { useAuth } from '@/features/auth'
 import AccountMenu from '../AccountMenu.vue'
 import { parseActionDeepLink, stripActionDeepLinkQuery } from '../action-deep-link'
 
@@ -56,6 +57,34 @@ describe('action deep link helpers', () => {
 describe('accountMenu data & integrations submenu', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+  })
+
+  it('copies only the configured API origin on a self-hosted instance', async () => {
+    const { config } = useAuth()
+    const original = config.apiOrigin
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', {
+      clipboard: { writeText },
+      onLine: true,
+    })
+    config.apiOrigin = 'https://nas.example:8443'
+    const { container, cleanup } = mountAccountMenu()
+    try {
+      container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click()
+      await nextTick()
+      const menu = getActiveMenu(container)!
+      expect(menu.textContent).toContain('登录自建账号同步')
+      const copy = [
+        ...menu.querySelectorAll('button'),
+      ].find(button => button.textContent?.includes('复制同步服务地址'))!
+      copy.click()
+      expect(writeText).toHaveBeenCalledWith('https://nas.example:8443')
+    }
+    finally {
+      cleanup()
+      config.apiOrigin = original
+      vi.unstubAllGlobals()
+    }
   })
 
   it('moves backup, Microsoft migration, and Dot. e-ink into a secondary submenu and resets on reopen', async () => {

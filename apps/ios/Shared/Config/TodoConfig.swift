@@ -36,19 +36,19 @@ nonisolated enum TodoConfig {
     }
 
     static var authOrigin: String {
-        requiredInfoString("TodoAuthOrigin", default: "https://auth.yunle.fun", trimTrailingSlash: true)
+        SyncServer.active ?? requiredInfoString("TodoAuthOrigin", default: "https://auth.yunle.fun", trimTrailingSlash: true)
     }
 
     static var apiOrigin: String {
-        requiredInfoString("TodoApiOrigin", default: "https://todo-api.yunle.fun", trimTrailingSlash: true)
+        SyncServer.active ?? requiredInfoString("TodoApiOrigin", default: "https://todo-api.yunle.fun", trimTrailingSlash: true)
     }
 
     static var platformApiOrigin: String {
-        requiredInfoString("TodoPlatformApiOrigin", default: "https://api.yunle.fun", trimTrailingSlash: true)
+        SyncServer.active ?? requiredInfoString("TodoPlatformApiOrigin", default: "https://api.yunle.fun", trimTrailingSlash: true)
     }
 
     static var todoResource: String {
-        requiredInfoString("TodoResource", default: apiOrigin)
+        SyncServer.active ?? requiredInfoString("TodoResource", default: apiOrigin)
     }
 
     static let todoScopes = "openid profile offline_access todos:read todos:write"
@@ -98,7 +98,7 @@ nonisolated enum TodoConfig {
     }
 
     static var webOrigin: String {
-        infoString("TodoWebOrigin", default: "https://todo.yunle.fun", trimTrailingSlash: true)
+        SyncServer.active ?? infoString("TodoWebOrigin", default: "https://todo.yunle.fun", trimTrailingSlash: true)
     }
 
     static func webActionUrl(action: String, origin: String = webOrigin) -> URL? {
@@ -127,7 +127,7 @@ nonisolated enum TodoConfig {
     }
 
     static var accountManagementUrl: String {
-        infoString("TodoAccountManagementUrl", default: authOrigin)
+        SyncServer.active.map { $0 + "/api/auth/account" } ?? infoString("TodoAccountManagementUrl", default: authOrigin)
     }
 
     static let localUid = "local"
@@ -145,7 +145,7 @@ nonisolated enum TodoConfig {
 
     private static func deploymentShortHash(_ raw: String) -> String {
         let digest = SHA256.hash(data: Data(raw.utf8))
-        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+        return digest.prefix(SyncServer.active == nil ? 4 : 16).map { String(format: "%02x", $0) }.joined()
     }
 
     static var deploymentStorageScope: String {

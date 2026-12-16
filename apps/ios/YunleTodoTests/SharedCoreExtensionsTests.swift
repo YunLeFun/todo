@@ -3,6 +3,29 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class SharedCoreExtensionsTests: XCTestCase {
+    func testOnlyHostAppPromotesPendingServerForExtensions() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("https://a.example", forKey: SyncServer.preference)
+        XCTAssertNil(SyncServer.resolve(defaults: defaults, isExtension: true))
+        XCTAssertEqual(SyncServer.resolve(defaults: defaults, isExtension: false), "https://a.example")
+        defaults.set("https://b.example", forKey: SyncServer.preference)
+        XCTAssertEqual(SyncServer.resolve(defaults: defaults, isExtension: true), "https://a.example")
+        XCTAssertEqual(SyncServer.resolve(defaults: defaults, isExtension: false), "https://b.example")
+        defaults.set("", forKey: SyncServer.preference)
+        XCTAssertNil(SyncServer.resolve(defaults: defaults, isExtension: false))
+        XCTAssertNil(SyncServer.resolve(defaults: defaults, isExtension: true))
+    }
+
+    func testSyncServerRequiresHTTPSOrigin() {
+        XCTAssertEqual(SyncServer.normalize(" https://NAS.example:443/ "), "https://nas.example")
+        XCTAssertEqual(SyncServer.normalize("https://nas.example:8443"), "https://nas.example:8443")
+        for invalid in ["http://nas", "https://user@nas", "https://nas/api", "https://nas#x", "https://nas?x", "https://nas:65536"] {
+            XCTAssertNil(SyncServer.normalize(invalid))
+        }
+    }
+
     private actor MockAttachmentApi: TodoAttachmentApiProtocol {
         var uploadedBytesCount = 0
         var deletedIds: [String] = []

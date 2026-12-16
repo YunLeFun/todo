@@ -179,9 +179,9 @@ struct AccountDetailView: View {
                                 color: TodoColors.overdueRed
                             )
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("注销云乐坊账号")
+                                Text("注销账号")
                                     .foregroundStyle(TodoColors.overdueRed)
-                                Text("永久注销整个云乐坊统一账号（30 天冷静期）")
+                                Text(SyncServer.active == nil ? "永久注销整个云乐坊统一账号（30 天冷静期）" : "注销当前自建服务的账号")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -209,7 +209,7 @@ struct AccountDetailView: View {
         }
         .listStyle(.insetGrouped)
         .listSectionSpacing(.compact)
-        .navigationTitle("云乐坊账号")
+        .navigationTitle(SyncServer.active == nil ? "云乐坊账号" : "自建账号")
         .navigationBarTitleDisplayMode(.inline)
         .alert(
             "退出当前账号？",
@@ -289,7 +289,7 @@ struct AccountDetailView: View {
         if let name = authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
-        return "云乐坊账号"
+        return SyncServer.active == nil ? "云乐坊账号" : "自建账号"
     }
 
     private var statusSubtitle: String {
@@ -297,7 +297,7 @@ struct AccountDetailView: View {
         case .reauthRequired:
             return "需要重新授权以恢复云端同步"
         case .authenticated, .guest:
-            return "云乐坊账号"
+            return SyncServer.active == nil ? "云乐坊账号" : "自建账号"
         }
     }
 

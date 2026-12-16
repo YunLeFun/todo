@@ -103,19 +103,20 @@ struct MacAccountSettingsView: View {
         let guestCount = auth.status == .authenticated ? container.repository.localGuestMigratableCount() : 0
 
         return Form {
+            SyncServerSettings()
             Section("当前账号") {
                 if auth.status == .guest {
                     LabeledContent("运行模式", value: "本地离线模式")
-                    Text("所有待办默认保存在本机安全沙箱中；登录云乐坊账号后，可选择将本机离线数据合并同步到云端。")
+                    Text("所有待办默认保存在本机安全沙箱中；登录后，可选择将本机离线数据合并同步到云端。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("登录云乐坊账号") {
+                    Button(SyncServer.active == nil ? "登录云乐坊账号" : "登录自建账号") {
                         Task { await container.startLogin(switchAccount: false) }
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(auth.busy)
                 } else {
-                    LabeledContent("昵称", value: auth.displayName ?? "云乐坊账号")
+                    LabeledContent("昵称", value: auth.displayName ?? "当前账号")
                     if let uid = auth.uid, !uid.isEmpty {
                         LabeledContent("UID", value: uid)
                     }
@@ -229,7 +230,7 @@ struct MacAccountSettingsView: View {
                     if let url = URL(string: TodoConfig.accountManagementUrl), url.host != nil {
                         Link(destination: url) {
                             HStack {
-                                Text("管理云乐坊账号")
+                                Text("管理账号")
                                 Spacer()
                                 Image(systemName: "arrow.up.right")
                                     .foregroundStyle(.secondary)
@@ -241,7 +242,7 @@ struct MacAccountSettingsView: View {
                     }
 
                     if let uid = auth.uid, !uid.isEmpty {
-                        Button("注销云乐坊账号…", role: .destructive) {
+                        Button("注销账号…", role: .destructive) {
                             isAccountDeletionPresented = true
                         }
                         .disabled(auth.busy)

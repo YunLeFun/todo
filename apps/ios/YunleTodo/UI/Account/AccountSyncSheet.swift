@@ -39,6 +39,7 @@ struct AccountSyncSheet: View {
         NavigationStack {
             List {
                 profileSection
+                SyncServerSettings()
 
                 Section("云同步与数据") {
                     if authSnapshot.status == .authenticated {
@@ -315,7 +316,7 @@ struct AccountSyncSheet: View {
                                     size: 54
                                 )
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("登录云乐坊账号")
+                                    Text(SyncServer.active == nil ? "登录云乐坊账号" : "登录自建账号")
                                         .font(.headline)
                                         .foregroundStyle(TodoColors.accent)
                                     Text("开启 Web、Android 与 iOS 多端增量同步")
@@ -359,7 +360,7 @@ struct AccountSyncSheet: View {
                             Text(
                                 authSnapshot.needsProfileScopeUpgrade
                                     ? "建议升级授权以同步头像与昵称"
-                                    : "云乐坊账号 · 账号管理与切换"
+                                    : "账号管理与切换"
                             )
                             .font(.footnote)
                             .foregroundStyle(
@@ -481,7 +482,7 @@ struct AccountSyncSheet: View {
         if let name = authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
             return name
         }
-        return "云乐坊账号"
+        return SyncServer.active == nil ? "云乐坊账号" : "自建账号"
     }
 
     private var syncStatusSubtitle: String {

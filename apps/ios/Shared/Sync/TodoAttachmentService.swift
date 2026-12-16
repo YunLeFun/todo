@@ -428,7 +428,7 @@ final class TodoAttachmentManager {
         } else {
             let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
                 ?? FileManager.default.temporaryDirectory
-            self.cacheRootURL = caches.appendingPathComponent("YunleTodoAttachments", isDirectory: true)
+            self.cacheRootURL = caches.appendingPathComponent("YunleTodoAttachments" + TodoConfig.deploymentStorageScope, isDirectory: true)
         }
     }
 

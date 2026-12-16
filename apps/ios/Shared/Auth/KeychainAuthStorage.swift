@@ -34,7 +34,7 @@ nonisolated final class KeychainAuthStorage: AuthSessionStorage, @unchecked Send
         accessGroup: String? = nil,
         nowMs: @escaping @Sendable () -> Int64 = { TodoDateUtils.currentEpochMillis() }
     ) {
-        self.service = service
+        self.service = SyncServer.active == nil ? service : service + "." + TodoConfig.deploymentStorageScope
         self.accessGroup = accessGroup
         self.nowMs = nowMs
     }
@@ -47,7 +47,7 @@ nonisolated final class KeychainAuthStorage: AuthSessionStorage, @unchecked Send
         accessGroup: String? = nil,
         nowMs: @escaping @Sendable () -> Int64 = { TodoDateUtils.currentEpochMillis() }
     ) {
-        self.service = service
+        self.service = SyncServer.active == nil ? service : service + "." + TodoConfig.deploymentStorageScope
         self.accessGroup = accessGroup
         self.nowMs = nowMs
     }

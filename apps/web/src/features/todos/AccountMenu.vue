@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onClickOutside, useOnline } from '@vueuse/core'
 import { computed, nextTick, ref, watch } from 'vue'
-import { getTodoClientDownloadsConfig } from '@/config/env'
+import { DEFAULT_API_ORIGIN, getTodoClientDownloadsConfig, isRuntimeConfigDegraded } from '@/config/env'
 import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
 import { formatRelativeTimestamp } from './date-utils'
 import { GUEST_PARTITION, useTodoStore } from './store'
@@ -39,6 +39,23 @@ const {
 } = useAuth()
 const { showToast } = useToast()
 const isOnline = useOnline()
+const customServer = config.apiOrigin !== DEFAULT_API_ORIGIN
+const accountLabel = customServer ? '自建账号' : '云乐坊账号'
+const degraded = isRuntimeConfigDegraded()
+
+async function copyServer() {
+  try {
+    await navigator.clipboard.writeText(config.apiOrigin)
+    const compatible = config.apiOrigin.startsWith('https://') && config.apiOrigin === config.authOrigin && config.resource === config.apiOrigin
+    showToast({
+      message: compatible ? '已复制同步服务地址，可粘贴到客户端的「同步服务」设置' : '已复制 API 地址。移动端快速接入需要 HTTPS 同源部署。',
+      tone: 'success',
+    })
+  }
+  catch {
+    showToast({ message: `请手动复制同步服务地址：${config.apiOrigin}`, tone: 'warning' })
+  }
+}
 const { entitlements, loading: entitlementsLoading, refreshEntitlements } = useEntitlements()
 const accountRefreshing = computed(() => entitlementsLoading.value || refreshingProfile.value)
 
@@ -144,7 +161,7 @@ const avatarInitial = computed(() => {
 
 const accountTitle = computed(() => {
   if (isAuthenticated.value)
-    return displayName.value || uid.value || '云乐坊账号'
+    return displayName.value || uid.value || accountLabel
   if (needsReauth.value)
     return '授权已过期'
   return '本地离线模式'
@@ -490,15 +507,33 @@ async function handleUpgradeProfileScope() {
             <span>同步昵称与头像（升级授权）</span>
           </button>
 
+          <div v-if="degraded" class="text-xs text-warning-text px-2.5 py-2">
+            无法读取同步服务配置，请检查 /runtime-config.json 后刷新页面。
+          </div>
+          <button
+            v-else-if="customServer"
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left rounded-ylf-sm flex gap-2 w-full cursor-pointer items-center hover:bg-bg-soft"
+            @click="copyServer"
+          >
+            <span class="i-lucide-server shrink-0 size-4.5" />
+            <span class="flex-1 min-w-0">
+              复制同步服务地址
+              <span class="text-xs text-fg-muted block select-text break-all">{{ config.apiOrigin }}</span>
+            </span>
+            <span class="i-lucide-copy shrink-0 size-4" />
+          </button>
           <button
             v-if="!isAuthenticated"
+            :disabled="degraded"
             type="button"
             role="menuitem"
             class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:text-brand hover:text-brand focus-visible:bg-brand-soft hover:bg-brand-soft"
             @click="closeMenu(); startLogin()"
           >
             <span class="i-lucide-log-in shrink-0 size-4.5" />
-            <span>{{ needsReauth ? '重新授权云乐坊账号' : '登录云乐坊账号同步' }}</span>
+            <span>{{ needsReauth ? `重新授权${accountLabel}` : `登录${accountLabel}同步` }}</span>
           </button>
 
           <button
@@ -551,7 +586,7 @@ async function handleUpgradeProfileScope() {
             @click="closeMenu(); switchAccount()"
           >
             <span class="i-lucide-arrow-left-right shrink-0 size-4.5" />
-            <span>切换云乐坊账号</span>
+            <span>切换{{ accountLabel }}</span>
           </button>
 
           <div class="my-1 bg-border h-px" role="separator" />

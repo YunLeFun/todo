@@ -2,7 +2,7 @@
 
 > 相关入口：[在线 Web 应用 (`todo.yunle.fun`)](https://todo.yunle.fun) · [云乐坊开发者文档 (`docs.yunle.fun/apps/todo`)](https://docs.yunle.fun/apps/todo) · [API 协议与 OpenAPI 接入指南](./api.md) · [在线交互文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs)
 
-`@yunlefun/todo` 的全部客户端（Web、Android、iOS、macOS）均支持通过构建/运行时参数指向自建后端；`apps/server` 提供了一个轻量、无外部数据库依赖的可复用 TypeScript 后端，支持两种部署形态：
+`@yunlefun/todo` 的五端客户端（Web、Android、iOS、macOS、Windows）均支持接入自建后端；`apps/server` 提供了一个轻量、无外部数据库依赖的可复用 TypeScript 后端，支持两种部署形态：
 
 1. **Docker All-in-One（单容器 `Node 24 + node:sqlite` + 静态 Web）**：一条命令即可运行完整 Web + 同步 + OAuth2 PKCE 认证服务，数据持久化在单个 SQLite 文件 `/data/todo.sqlite`。
 2. **Cloudflare Workers + D1**：无服务器边缘部署（Worker + D1 SQLite），适合零运维低成本个人/家庭托管，前端可托管于 Cloudflare Pages / EdgeOne / Vercel。
@@ -10,6 +10,32 @@
 > 官方云服务（`todo.yunle.fun` / `auth.yunle.fun` / `todo-api.yunle.fun`）仍然作为零配置默认值保留在各客户端中；不传递任何覆盖参数即可直接构建官方版本。
 
 ---
+
+## 客户端免编译接入
+
+从[云待办官网](https://www.yunle.fun/apps/todo)选择设备对应的客户端。Android 下载签名 APK，macOS 下载通用 DMG，Windows 选择 x64 或 ARM64 ZIP 并完整解压，iOS 通过 TestFlight 安装（新构建以 Apple 审核和实际可用版本为准）。
+
+推荐使用下方 Docker 单域名部署。将 `PUBLIC_ORIGIN` 设为所有设备都能访问的 HTTPS 地址，例如 `https://todo.home.example`。使用各设备信任的证书，保留默认原生客户端 ID 和 OAuth 回调地址。
+
+1. 在浏览器打开自建 Web，点击账号菜单里的「复制同步服务地址」。也可以手动填写服务地址，可带端口，省略路径、查询参数和片段。只连接你信任的服务。
+2. 按下表设置，确认「当前服务」显示目标地址后再登录自建账号。首次切换时新服务的本地清单为空，登录后会同步该账号已有的数据。
+3. 要切回官方，在原入口选择「恢复默认服务」并按下表应用。自行构建的版本会恢复该版本的构建配置。切换不会自动迁移旧实例的待办、凭据或待同步记录。切回原服务可继续使用原分区，如需迁移个人待办，请自行导出和导入 JSON 备份。
+
+| 客户端 | 入口 | 生效时间 |
+| --- | --- | --- |
+| Web | 直接访问目标实例的网址。Docker 通过 `/runtime-config.json` 下发配置 | 页面加载时，切换实例请打开另一实例的网址 |
+| Android | 账号面板 → 同步服务 → 检查并保存 | 下次进程启动。若重新打开仍显示旧服务，可在系统应用信息中停止应用再打开，无需清除数据 |
+| iOS | 账号与同步 → 同步服务 → 展开当前服务 → 检查并保存 | 从应用切换器完全退出后重新打开 |
+| macOS | 设置 → 账号与同步 → 同步服务 → 检查并保存 | 用 ⌘Q 退出后重新打开 |
+| Windows | 设置与数据管理 → 同步服务 → 检查并切换 | 检查通过后立即生效，可展开「独立认证服务」指定 OAuth Issuer |
+
+Android、iOS 和 macOS 在重启前仍使用原服务，此时可点「撤销切换」。请先完成正在进行的登录或同步。客户端仅检查服务可达性和模式，账号、回调和同步权限仍须登录验证。
+
+### 连接排查
+
+- 在设备上打开 `https://todo.home.example/health`，应直接返回 HTTP 200 和 `{"ok":true,"mode":"self-hosted"}`。若返回登录页、重定向或证书错误，请检查反向代理和证书链。
+- Android、iOS 和 macOS 的快速接入使用同一个 HTTPS 地址作为认证、API、OAuth resource 和 Web 地址，适用于内置认证。分域名或自定义 resource 请参考下方构建参数。Windows 另支持 `external` 模式及本机回环 HTTP 调试。
+- Web 运行时配置加载失败且没有可用缓存时，账号菜单会提示检查配置。检查 `/runtime-config.json` 是否返回正确的 JSON，修复后刷新。静态前端分离部署参见方式二。
 
 ## 认证模式与 `api.yunle.fun` 复用说明
 
@@ -114,9 +140,9 @@ pnpm web:build
 
 ---
 
-## 移动端（Android / iOS）接入自建后端
+## 高级配置（Android / iOS / macOS 构建参数）
 
-移动端支持零改动源码，通过构建参数覆盖全部后端与网页端点（未传参数时保持官方默认域名）：
+需要自定义认证域名、回调或网页地址时，可通过构建参数覆盖后端与网页端点（未传参数时保持官方默认域名）：
 
 ### Android
 

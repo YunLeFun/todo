@@ -2455,15 +2455,16 @@ public sealed partial class MainWindow : Window
     {
         var apiBox = new TextBox
         {
-            Header = "自建服务 Origin（留空恢复官方 todo-api.yunle.fun）",
+            Header = "同步服务 · 自建服务地址（留空恢复默认）",
             PlaceholderText = "https://todo.example.com",
             Text = _app.Deployment.DeploymentKey == "official" ? "" : _app.Deployment.ApiOrigin,
         };
         var issuerBox = new TextBox
         {
-            Header = "可选 OAuth Issuer（默认 <ApiOrigin>/api/auth）",
+            Header = "高级设置 · OAuth Issuer（留空自动推导）",
             PlaceholderText = "https://todo.example.com/api/auth",
-            Text = _app.Deployment.DeploymentKey == "official" ? "" : _app.Deployment.AuthIssuerUrl,
+            Text = _app.Deployment.DeploymentKey == "official" || _app.Deployment.AuthIssuerUrl == $"{_app.Deployment.ApiOrigin}/api/auth"
+                ? "" : _app.Deployment.AuthIssuerUrl,
         };
 
         var startupStatus = await WindowsStartupService.GetStatusAsync();
@@ -2517,7 +2518,7 @@ public sealed partial class MainWindow : Window
         };
         var openAccountBtn = new HyperlinkButton
         {
-            Content = "管理云乐坊账号",
+            Content = "管理账号",
             NavigateUri = new Uri(_app.Deployment.AccountManagementUrl),
         };
 
@@ -2578,7 +2579,23 @@ public sealed partial class MainWindow : Window
         // Reserve the right gutter for the overlay scrollbar.
         var panel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 16, 0) };
         panel.Children.Add(apiBox);
-        panel.Children.Add(issuerBox);
+        var resetService = new Button { Content = "恢复默认服务" };
+        resetService.Click += (_, _) => { apiBox.Text = ""; issuerBox.Text = ""; };
+        panel.Children.Add(resetService);
+        panel.Children.Add(new Expander
+        {
+            Header = "独立认证服务",
+            Content = issuerBox,
+            IsExpanded = issuerBox.Text.Length > 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        });
+        var serviceHint = new TextBlock
+        {
+            Text = $"当前服务：{_app.Deployment.ApiOrigin}。仅填写可信地址。切换后各服务的数据独立保留，不会自动迁移。",
+            TextWrapping = TextWrapping.Wrap,
+        };
+        panel.Children.Add(serviceHint);
         panel.Children.Add(startupToggle);
         panel.Children.Add(widgetToggle);
         panel.Children.Add(shortcutsExpander);
@@ -2603,7 +2620,7 @@ public sealed partial class MainWindow : Window
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             },
-            PrimaryButtonText = "保存部署设置",
+            PrimaryButtonText = "检查并切换",
             CloseButtonText = "关闭",
             DefaultButton = ContentDialogButton.Close,
             XamlRoot = RootGrid.XamlRoot,
@@ -2611,27 +2628,51 @@ public sealed partial class MainWindow : Window
 
         var originalApi = apiBox.Text;
         var originalIssuer = issuerBox.Text;
-        panel.Children.Insert(4, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
+        panel.Children.Insert(6, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
         deletionBtn.Click += async (_, _) =>
         {
             dialog.Hide();
             await OpenAccountDeletionDialogAsync();
         };
 
+        TodoDeploymentConfig? next = null;
+        dialog.PrimaryButtonClick += async (_, args) =>
+        {
+            var deferral = args.GetDeferral();
+            try
+            {
+                next = TodoDeploymentConfig.FromSettings(apiBox.Text, issuerBox.Text);
+                if (next != _app.Deployment && next != TodoDeploymentConfig.Official)
+                {
+                    serviceHint.Text = "正在检查同步服务…";
+                    using var client = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false })
+                    {
+                        Timeout = TimeSpan.FromSeconds(8),
+                        MaxResponseContentBufferSize = 16384,
+                    };
+                    using var health = JsonDocument.Parse(await client.GetStringAsync($"{next.ApiOrigin}/health"));
+                    var mode = health.RootElement.GetProperty("mode").GetString();
+                    if (!health.RootElement.GetProperty("ok").GetBoolean() || mode is not ("self-hosted" or "external"))
+                        throw new InvalidOperationException();
+                }
+            }
+            catch (Exception ex)
+            {
+                args.Cancel = true;
+                next = null;
+                serviceHint.Text = ex is ArgumentException ? ex.Message : "无法确认同步服务，请检查地址、证书和 /health 响应。";
+            }
+            finally
+            {
+                deferral.Complete();
+            }
+        };
+
         var result = await dialog.ShowAsync();
-        if (result == ContentDialogResult.Primary)
+        if (result == ContentDialogResult.Primary && next is not null && next != _app.Deployment)
         {
             try
             {
-                var rawApi = apiBox.Text.Trim();
-                var rawIssuer = issuerBox.Text.Trim();
-                var next = string.IsNullOrEmpty(rawApi)
-                    ? TodoDeploymentConfig.Official
-                    : TodoDeploymentConfig.CreateSelfHosted(
-                        rawApi,
-                        authIssuerUrl: string.IsNullOrEmpty(rawIssuer) ? null : rawIssuer,
-                        allowLocalhostHttp: rawApi.StartsWith("http://", StringComparison.OrdinalIgnoreCase));
-
                 ResetWorkspaceUiCachesForAccountSwitch();
                 await _app.SwitchDeploymentAsync(next);
             }
@@ -2667,7 +2708,7 @@ public sealed partial class MainWindow : Window
             var isPending = string.Equals(status.Status, "pending_deletion", StringComparison.OrdinalIgnoreCase);
             var confirmDialog = new ContentDialog
             {
-                Title = "云乐坊账号注销",
+                Title = "账号注销",
                 Content = info,
                 PrimaryButtonText = isPending ? "撤销注销请求" : "申请注销账号",
                 CloseButtonText = "关闭",
@@ -4892,7 +4933,7 @@ public sealed partial class MainWindow : Window
         var subject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         if (ViewModel.AuthStatus != AuthSessionStatus.Authenticated || string.IsNullOrWhiteSpace(subject))
         {
-            ViewModel.StatusBannerMessage = "请先登录云乐坊账号后再加入共享清单";
+            ViewModel.StatusBannerMessage = "请先登录后再加入共享清单";
             return;
         }
 
@@ -4900,7 +4941,7 @@ public sealed partial class MainWindow : Window
         {
             Header = "邀请链接或邀请口令（#token=...）",
             Text = prefillInput ?? "",
-            PlaceholderText = "https://todo.yunle.fun/join#token=... 或 fun.yunle.todo://join#token=...",
+            PlaceholderText = $"{_app.Deployment.WebOrigin}/join#token=... 或 fun.yunle.todo://join#token=...",
         };
         var previewText = new TextBlock { TextWrapping = TextWrapping.Wrap, Text = "粘贴邀请链接后点击「加入共享清单」" };
         var stack = new StackPanel { Spacing = 8 };

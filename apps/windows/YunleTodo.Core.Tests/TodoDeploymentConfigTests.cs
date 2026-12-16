@@ -39,6 +39,26 @@ public sealed class TodoDeploymentConfigTests
     }
 
     [Fact]
+    public void SettingsResetAndNormalizeOrigin()
+    {
+        Assert.Same(TodoDeploymentConfig.Official, TodoDeploymentConfig.FromSettings(" ", "https://old.example/api/auth"));
+        var deployment = TodoDeploymentConfig.FromSettings(" https://NAS.example:443/ ", "");
+        Assert.Equal("https://nas.example/api/auth", deployment.AuthIssuerUrl);
+        Assert.Equal("https://nas.example:8443", TodoDeploymentConfig.FromSettings("https://nas.example:8443", "").ApiOrigin);
+    }
+
+    [Theory]
+    [InlineData("https://nas/api")]
+    [InlineData("https://user@nas")]
+    [InlineData("https://nas?x")]
+    [InlineData("https://nas#x")]
+    [InlineData("http://nas")]
+    public void SettingsRejectInvalidOrigin(string input)
+    {
+        Assert.Throws<ArgumentException>(() => TodoDeploymentConfig.FromSettings(input, ""));
+    }
+
+    [Fact]
     public void SelfHostedRejectsInsecureNonLoopbackHttp()
     {
         Assert.Throws<ArgumentException>(() =>

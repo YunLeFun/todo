@@ -2966,7 +2966,7 @@ private fun SyncInfoSheet(
                             Spacer(Modifier.width(8.dp))
                             Text("正在验证授权…")
                         } else {
-                            Text("登录云乐坊账号同步")
+                            Text(if (TodoConfig.activeServer == null) "登录云乐坊账号同步" else "登录自建账号同步")
                         }
                     }
                 }
@@ -3065,7 +3065,7 @@ private fun SyncInfoSheet(
                                         text = if (accountDisplay != activeUid) {
                                             "UID：$activeUid"
                                         } else {
-                                            "已连接云乐坊账号"
+                                            if (TodoConfig.activeServer == null) "已连接云乐坊账号" else "已连接自建账号"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -3301,6 +3301,8 @@ private fun SyncInfoSheet(
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            SyncServerSettings()
 
             Surface(
                 shape = RoundedCornerShape(12.dp),
