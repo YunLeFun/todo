@@ -30,8 +30,8 @@ importers:
         specifier: ^2.1.12
         version: 2.1.12(hono@5.0.3)
       '@yunlefun/auth':
-        specifier: 0.4.0
-        version: 0.4.0
+        specifier: 0.7.0
+        version: 0.7.0
       hono:
         specifier: ^5.0.3
         version: 5.0.3
@@ -2164,9 +2164,6 @@ packages:
     engines: {node: '>=22'}
     peerDependencies:
       vue: ^3.5.0
-
-  '@yunlefun/auth@0.4.0':
-    resolution: {integrity: sha512-f++MPD0RY8LAYHYBLtPnREG2zArUEIb4eqdrvzoTU5Ta0tQCSLXAZmTZAkCazvaP3NYZjDXCq7EygMUg7dBTiA==}
 
   '@yunlefun/auth@0.7.0':
     resolution: {integrity: sha512-jdQZnS8TBTRb/rjpJ+3xUuupFAS7+fBFevRnMx9hNRWbjuJVMtxDujfKoyZ3xAuKZsbyf4IViU4gjaA7Laj1XQ==}
@@ -6748,10 +6745,6 @@ snapshots:
   '@vueuse/shared@15.1.0(vue@3.5.47(typescript@6.0.3))':
     dependencies:
       vue: 3.5.47(typescript@6.0.3)
-
-  '@yunlefun/auth@0.4.0':
-    dependencies:
-      jose: 6.3.1
 
   '@yunlefun/auth@0.7.0':
     dependencies:

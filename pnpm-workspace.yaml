@@ -1,6 +1,4 @@
 minimumReleaseAgeExcludePrune: true
-minimumReleaseAgeExclude:
-  - '@yunlefun/auth@0.4.0'
 
 trustPolicy: no-downgrade
 # 兼容 apps/web 现有 workbox-build@7.4.1 已锁定的旧版传递依赖（hash 未变）；待 workbox-build 升级其依赖后即可移除
