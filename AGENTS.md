@@ -1,5 +1,29 @@
 # 仓库协作规范（AGENTS.md）
 
+## 仓库导航地图
+
+| 路径 | 职责说明 |
+| :--- | :--- |
+| `apps/server/src/app.ts` | Hono 路由与中间件入口 |
+| `apps/server/src/config.ts` | 环境变量解析与多部署配置校验 |
+| `apps/server/src/openapi.ts` | OpenAPI 3.1.0 规范定义（唯一接口文档源） |
+| `apps/server/src/storage/` | SQLite/D1 与 PostgreSQL 双栈存储适配 |
+| `apps/server/src/todo/`、`shared/` | 个人待办同步与共享清单核心领域逻辑 |
+| `apps/server/src/entitlements/`、`attachments/`、`integrations/` | 会员权益/点数、COS 附件、微软待办与 Dot. 集成 |
+| `apps/web/` | Web 客户端（Vue 3 + UnoCSS + Pinia + Reka UI + VitePWA） |
+| `apps/ios/`、`apps/macos/` | Apple 双端 SwiftUI 工程（共享 `apps/ios/Shared/` 与 `YunLeFun/ylf`） |
+| `apps/android/` | Android 客户端（Jetpack Compose + Material 3） |
+| `apps/windows/` | Windows 客户端（.NET 10 LTS + WinUI 3 Single-Project MSIX） |
+| `docs/` | API、会员契约、自建部署、共享清单与工程模板规范（`docs/ai-repo-template.md`） |
+| `scripts/` | OpenAPI 生成校验（`generate-openapi.mjs`）、PG 迁移（`migrate-postgres.mjs`）等脚本 |
+
+## 变更联动矩阵与架构不变量
+
+- **HTTP 接口 / Schema 变更**：必须同步更新 `apps/server/src/openapi.ts` 与 `docs/api.md`，并运行 `pnpm docs:openapi` 刷新 `docs/openapi.json`（`pnpm check` 会执行 `pnpm docs:openapi:check` 校验零漂移），同步检查五端客户端适配。
+- **会员权益 / 配额 / 点数变更**：必须同步更新 `docs/membership.md` 与 `apps/server/src/entitlements/`，严格保持上游不可用时的 `fail-closed` / `fail-open` 契约，不静默降级为普通用户。
+- **存储表结构变更**：必须同步更新 SQLite/D1 与 PostgreSQL 迁移（含 `scripts/migrate-postgres.mjs`），并在 `apps/server/src/__tests__/` 中补充 `@electric-sql/pglite` 验证。
+- **跨产品隔离铁律**：禁止其他云乐坊服务（如小云 Bot `YunLeFun/bot`）直接读写云待办数据库；跨产品协作一律通过授权 HTTP API 或标准 MCP 接口完成。
+
 ## 默认五端同步开发与验证
 
 - 除非用户明确限定只在单一端改动（或属于平台专属能力，例如 iOS/Android/Windows 桌面小组件、系统通知/Intent、Web/macOS/Windows 键盘快捷键或托盘行为等），否则**所有新功能、交互改进以及认证/同步/数据行为变更默认在五端同步实现**：
@@ -15,6 +39,11 @@
 
 - **Apple（iOS / macOS）外链与审核规范**：App 内跳往网页版等外部链接（如放在「设置 → 关于」）必须使用中性文案，避免出现会员购买、扩容或付费导流表述，确保符合 App Store / Mac App Store 审核规范（3.1.1 / 3.1.3）。支持账号系统时，必须在应用内保留账号注销入口（`YunleAccountDeletionView`）。
 
+## AI 调试与验收约定
+
+- 服务端改动后务必确认 `pnpm docs:openapi:check` 与 `pnpm check` 通过。
+- 移动端与桌面端新增关键交互控件时，应补充稳定的 `accessibilityIdentifier` / `data-testid`；复杂端侧行为的自动化验收范式见 `docs/ai-repo-template.md` 中的 `#if DEBUG` 启动参数直达与非敏感 JSON 验收回执模式。
+
 ## 交付前验证命令
 
 改动对应端后，应在完成前执行并确认以下检查通过：
@@ -28,6 +57,7 @@
   - `pnpm server:typecheck`
   - `pnpm server:test`
   - `pnpm server:build`
+  - `pnpm docs:openapi:check`
 - **Android**：
   - `pnpm android:test`
   - `pnpm android:build`
