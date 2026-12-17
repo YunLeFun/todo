@@ -133,6 +133,7 @@ import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.BackupImportOutcome
+import `fun`.yunle.todo.data.shouldKeepRestoredSmartAddSheet
 import `fun`.yunle.todo.data.GuestMigrationOutcome
 import `fun`.yunle.todo.data.SyncUiState
 import `fun`.yunle.todo.data.TodoDateUtils
@@ -268,6 +269,49 @@ fun TodoHomeScreen(
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
     var showSyncSheet by rememberSaveable { mutableStateOf(false) }
     var showMyDaySuggestions by rememberSaveable { mutableStateOf(false) }
+    var showSmartAddSheet by rememberSaveable { mutableStateOf(false) }
+    var smartAddInitialText by rememberSaveable { mutableStateOf("") }
+    var smartAddOwnerUid by rememberSaveable { mutableStateOf<String?>(null) }
+    var smartAddOwnerSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var smartAddOnSavedClear by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    fun clearSmartAddState() {
+        showSmartAddSheet = false
+        smartAddInitialText = ""
+        smartAddOwnerUid = null
+        smartAddOwnerSessionId = null
+        smartAddOnSavedClear = null
+    }
+
+    fun openSmartAdd(initialText: String = "", onClearInput: (() -> Unit)? = null) {
+        smartAddOwnerUid = authSnapshot.uid
+        smartAddOwnerSessionId = authSnapshot.sessionId
+        smartAddInitialText = initialText
+        smartAddOnSavedClear = onClearInput
+        showSmartAddSheet = true
+    }
+
+    LaunchedEffect(
+        showSmartAddSheet,
+        smartAddOwnerUid,
+        smartAddOwnerSessionId,
+        authSnapshot.status,
+        authSnapshot.uid,
+        authSnapshot.sessionId,
+        snapshot.activeUid,
+    ) {
+        if (showSmartAddSheet && !shouldKeepRestoredSmartAddSheet(
+                ownerUid = smartAddOwnerUid,
+                ownerSessionId = smartAddOwnerSessionId,
+                authStatus = authSnapshot.status,
+                currentUid = authSnapshot.uid,
+                currentSessionId = authSnapshot.sessionId,
+                activeUid = snapshot.activeUid,
+            )
+        ) {
+            clearSmartAddState()
+        }
+    }
     var createSharedSeq by remember { mutableStateOf(0L) }
     var createSharedRequest by remember { mutableStateOf<AndroidCreateSharedRequest?>(null) }
     var quickCopyBannerListId by remember { mutableStateOf<String?>(null) }
@@ -692,6 +736,9 @@ fun TodoHomeScreen(
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
+                        onOpenSmartAdd = { initialText, onClearInput ->
+                            openSmartAdd(initialText, onClearInput)
+                        },
                     )
                     }
                 }
@@ -842,6 +889,9 @@ fun TodoHomeScreen(
                                 tags = activeTag,
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        },
+                        onOpenSmartAdd = { initialText, onClearInput ->
+                            openSmartAdd(initialText, onClearInput)
                         },
                     )
                 }
@@ -1125,6 +1175,32 @@ fun TodoHomeScreen(
                     onSignOut()
                     showSyncSheet = false
                 },
+                onOpenSmartAdd = {
+                    showSyncSheet = false
+                    openSmartAdd()
+                },
+            )
+        }
+
+        if (showSmartAddSheet) {
+            SmartAddSheet(
+                repository = repository,
+                authManager = authManager,
+                initialText = smartAddInitialText,
+                expectedUid = smartAddOwnerUid,
+                expectedSessionId = smartAddOwnerSessionId,
+                onStartLogin = { onStartLogin(false) },
+                onDismiss = {
+                    clearSmartAddState()
+                },
+                onSaved = { count ->
+                    smartAddOnSavedClear?.invoke()
+                    clearSmartAddState()
+                    onSyncNow()
+                    scope.launch {
+                        snackbarHostState.showSnackbar("已添加 $count 条待办到收集箱")
+                    }
+                },
             )
         }
 
@@ -1261,6 +1337,7 @@ private fun TaskListPane(
     onClickTask: (String) -> Unit,
     onReorderTasks: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
     onCreateTask: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean, tags: List<String>) -> Unit,
+    onOpenSmartAdd: (initialText: String, onClearInput: () -> Unit) -> Unit = { _, _ -> },
 ) {
     val selectedTag = tagFilter.selectedTagString
     var showSortMenu by remember { mutableStateOf(false) }
@@ -1278,6 +1355,7 @@ private fun TaskListPane(
                 selectedTag = selectedTag,
                 availableTags = allWorkspaceTags,
                 onSubmit = onCreateTask,
+                onOpenSmartAdd = onOpenSmartAdd,
             )
         },
     ) { innerPadding ->
@@ -2193,6 +2271,7 @@ private fun DockedQuickAddBar(
     selectedTag: String? = null,
     availableTags: List<String> = emptyList(),
     onSubmit: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean, tags: List<String>) -> Unit,
+    onOpenSmartAdd: (initialText: String, onClearInput: () -> Unit) -> Unit = { _, _ -> },
 ) {
     var text by rememberSaveable { mutableStateOf("") }
     var isFocused by remember { mutableStateOf(false) }
@@ -2346,8 +2425,20 @@ private fun DockedQuickAddBar(
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                IconButton(
+                    onClick = { onOpenSmartAdd(text) { text = "" } },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_sparkles),
+                        contentDescription = "智能添加",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -2763,6 +2854,7 @@ private fun SyncInfoSheet(
     onCheckLegacyMicrosoft: suspend () -> Boolean = { false },
     onDisconnectLegacyMicrosoft: suspend (expectedUid: String, expectedSessionId: String?) -> Result<Unit> = { _, _ -> Result.success(Unit) },
     onSignOut: () -> Unit,
+    onOpenSmartAdd: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -2912,6 +3004,7 @@ private fun SyncInfoSheet(
                     },
                     onBack = { sheetPage = "main" },
                     onDismiss = onDismiss,
+                    onOpenSmartAdd = onOpenSmartAdd,
                 )
                 return@ModalBottomSheet
             }
@@ -3565,6 +3658,7 @@ private fun DataAndIntegrationsSheetContent(
     onRequestDisconnectLegacyMs: () -> Unit,
     onBack: () -> Unit,
     onDismiss: () -> Unit,
+    onOpenSmartAdd: () -> Unit = {},
 ) {
     BackHandler(onBack = onBack)
 
@@ -3641,10 +3735,14 @@ private fun DataAndIntegrationsSheetContent(
             }
         }
 
-        TodoConfig.webActionUrl("smart-add")?.let { url ->
-            OutlinedButton(onClick = { onOpenWebUrl(url) }, modifier = Modifier.fillMaxWidth()) {
-                Text("智能添加 · 会员（网页版）")
-            }
+        OutlinedButton(onClick = onOpenSmartAdd, modifier = Modifier.fillMaxWidth()) {
+            Icon(
+                painter = painterResource(R.drawable.ic_sparkles),
+                contentDescription = null,
+                modifier = Modifier.size(18.dp),
+            )
+            Spacer(Modifier.width(8.dp))
+            Text("智能添加")
         }
 
         if (microsoftImportUrl != null) {

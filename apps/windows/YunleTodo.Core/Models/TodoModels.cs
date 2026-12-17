@@ -399,6 +399,153 @@ public sealed record MutationResponse
     public required SyncRecord Record { get; init; }
 }
 
+public sealed record SmartAddImageCapability
+{
+    [JsonPropertyName("enabled")]
+    public bool Enabled { get; init; }
+
+    [JsonPropertyName("maxImageBytes")]
+    public long MaxImageBytes { get; init; } = 1_048_576;
+}
+
+public sealed record TodoEntitlementsSnapshot
+{
+    [JsonPropertyName("tier")]
+    public string Tier { get; init; } = "free";
+
+    [JsonPropertyName("membershipActive")]
+    public bool MembershipActive { get; init; }
+
+    [JsonPropertyName("membershipStatus")]
+    public string MembershipStatus { get; init; } = "inactive";
+
+    [JsonPropertyName("smartAddImage")]
+    public SmartAddImageCapability? SmartAddImage { get; init; }
+}
+
+public sealed record SmartAddRequest
+{
+    [JsonPropertyName("text")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Text { get; init; }
+
+    [JsonPropertyName("image")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Image { get; init; }
+
+    [JsonPropertyName("today")]
+    public required string Today { get; init; }
+
+    [JsonPropertyName("requestId")]
+    public required string RequestId { get; init; }
+}
+
+public static class SmartAddImageOutputValidator
+{
+    public const long ClientMaxImageBytes = 1_048_576;
+    public const long MinServerImageBytes = 65_536;
+    private const string JpegDataUrlPrefix = "data:image/jpeg;base64,";
+
+    public static long ResolveEffectiveMaxBytes(long? serverMaxBytes) =>
+        serverMaxBytes is >= MinServerImageBytes
+            ? Math.Min(ClientMaxImageBytes, serverMaxBytes.Value)
+            : ClientMaxImageBytes;
+
+    public static bool IsValidDataUrl(string? dataUrl, long? serverMaxBytes = null)
+    {
+        if (string.IsNullOrEmpty(dataUrl) || !dataUrl.StartsWith(JpegDataUrlPrefix, StringComparison.Ordinal))
+            return false;
+
+        var encoded = dataUrl.AsSpan(JpegDataUrlPrefix.Length);
+        if (encoded.IsEmpty || encoded.Length % 4 != 0)
+            return false;
+
+        var padding = encoded.EndsWith("==") ? 2 : encoded.EndsWith("=") ? 1 : 0;
+        var estimatedBytes = (encoded.Length / 4L) * 3L - padding;
+        return estimatedBytes >= 32 && estimatedBytes <= ResolveEffectiveMaxBytes(serverMaxBytes);
+    }
+}
+
+public sealed record SmartAddResponse
+{
+    [JsonPropertyName("tasks")]
+    public IReadOnlyList<SmartAddDraft> Tasks { get; init; } = [];
+}
+
+public sealed record SmartAddDraft
+{
+    [JsonIgnore]
+    public string Id { get; init; } = Guid.NewGuid().ToString("D");
+
+    [JsonPropertyName("title")]
+    public string Title { get; init; } = "";
+
+    [JsonPropertyName("date")]
+    public string Date { get; init; } = "";
+
+    [JsonPropertyName("time")]
+    public string Time { get; init; } = "";
+
+    [JsonPropertyName("important")]
+    public bool Important { get; init; }
+}
+
+public static class SmartAddDraftValidator
+{
+    public static bool IsValid(SmartAddDraft draft)
+    {
+        var trimmed = draft.Title?.Trim() ?? "";
+        if (trimmed.Length == 0 || trimmed.Length > 200)
+            return false;
+
+        if (string.IsNullOrEmpty(draft.Date))
+            return string.IsNullOrEmpty(draft.Time);
+
+        if (!DateOnly.TryParseExact(draft.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
+            return false;
+
+        if (string.IsNullOrEmpty(draft.Time))
+            return true;
+
+        return TryParseHourMinute(draft.Time, out _);
+    }
+
+    public static bool TryParseHourMinute(string? raw, out TimeSpan time)
+    {
+        time = default;
+        if (string.IsNullOrEmpty(raw) || raw.Length != 5 || raw[2] != ':')
+            return false;
+
+        if (!TimeOnly.TryParseExact(raw, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+            return false;
+
+        time = parsed.ToTimeSpan();
+        return true;
+    }
+
+    public static TodoDateTime? TryBuildUtcReminder(SmartAddDraft draft, TimeZoneInfo? localZone = null)
+    {
+        if (!IsValid(draft) || string.IsNullOrEmpty(draft.Date) || string.IsNullOrEmpty(draft.Time))
+            return null;
+
+        if (!DateOnly.TryParseExact(draft.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+            return null;
+
+        if (!TimeOnly.TryParseExact(draft.Time, "HH:mm", CultureInfo.InvariantCulture, DateTimeStyles.None, out var time))
+            return null;
+
+        var zone = localZone ?? TimeZoneInfo.Local;
+        var localDateTime = date.ToDateTime(time, DateTimeKind.Unspecified);
+        var offset = zone.GetUtcOffset(localDateTime);
+        var utc = new DateTimeOffset(localDateTime, offset).ToUniversalTime();
+        return new TodoDateTime
+        {
+            DateTime = utc.ToString("O"),
+            TimeZone = "UTC",
+        };
+    }
+}
+
 public enum SyncNoticeKind
 {
     Info,
@@ -424,6 +571,47 @@ public sealed record GuestMigrationOutcome(
     int ListsMigrated,
     int TasksMigrated
 );
+
+public sealed record SmartAddSaveResult(
+    int SavedCount,
+    bool RefreshFailed,
+    string? ErrorMessage
+);
+
+public readonly record struct SmartAddImageTicket(
+    int Epoch,
+    string Subject
+);
+
+public sealed class SmartAddImageCoordinator
+{
+    public int Epoch { get; private set; }
+    public bool IsProcessing { get; private set; }
+
+    public SmartAddImageTicket BeginAcquisition(string subject)
+    {
+        Epoch++;
+        IsProcessing = true;
+        return new SmartAddImageTicket(Epoch, subject);
+    }
+
+    public bool IsCurrent(SmartAddImageTicket ticket, string? currentSubject) =>
+        ticket.Epoch == Epoch && string.Equals(ticket.Subject, currentSubject, StringComparison.Ordinal);
+
+    public bool CompleteProcessing(SmartAddImageTicket ticket, string? currentSubject)
+    {
+        var stillCurrent = IsCurrent(ticket, currentSubject);
+        if (ticket.Epoch == Epoch)
+            IsProcessing = false;
+        return stillCurrent;
+    }
+
+    public void Reset()
+    {
+        Epoch++;
+        IsProcessing = false;
+    }
+}
 
 public static class TodoJson
 {

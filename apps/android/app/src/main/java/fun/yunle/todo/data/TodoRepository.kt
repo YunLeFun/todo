@@ -172,6 +172,59 @@ class TodoRepository(
         }
     }
 
+    suspend fun fetchFreshEntitlements(
+        expectedUid: String,
+        expectedSessionId: String?,
+    ): `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot {
+        val client = apiClient
+            ?: throw IllegalStateException("同步接口未就绪")
+        val stillSame = synchronized(lock) {
+            activeUid == expectedUid && activeSessionId == expectedSessionId
+        }
+        if (!stillSame || expectedUid == TodoConfig.LOCAL_UID) {
+            throw IllegalStateException("账号会话已切换，请重试")
+        }
+        val fetched = client.getEntitlements(
+            refresh = true,
+            expectedUid = expectedUid,
+            expectedSessionId = expectedSessionId,
+        )
+        val stillSameAfter = synchronized(lock) {
+            activeUid == expectedUid && activeSessionId == expectedSessionId
+        }
+        if (!stillSameAfter) {
+            throw IllegalStateException("账号会话已切换，请重试")
+        }
+        _entitlements.value = fetched
+        return fetched
+    }
+
+    suspend fun smartAdd(
+        text: String?,
+        today: String,
+        requestId: String,
+        expectedUid: String,
+        expectedSessionId: String?,
+        image: String? = null,
+    ): List<`fun`.yunle.todo.data.model.SmartAddDraft> {
+        val client = apiClient
+            ?: throw IllegalStateException("同步接口未就绪")
+        val stillSame = synchronized(lock) {
+            activeUid == expectedUid && activeSessionId == expectedSessionId
+        }
+        if (!stillSame || expectedUid == TodoConfig.LOCAL_UID) {
+            throw IllegalStateException("账号会话已切换，请重试")
+        }
+        return client.smartAdd(
+            text = text,
+            today = today,
+            requestId = requestId,
+            expectedUid = expectedUid,
+            expectedSessionId = expectedSessionId,
+            image = image,
+        )
+    }
+
     suspend fun fetchLegacyMicrosoftConnected(): Boolean {
         val client = apiClient ?: return false
         val uid: String

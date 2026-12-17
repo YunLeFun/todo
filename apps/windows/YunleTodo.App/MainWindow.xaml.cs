@@ -2488,6 +2488,10 @@ public sealed partial class MainWindow : Window
         backupRow.Children.Add(exportBtn);
         backupRow.Children.Add(importBtn);
 
+        var openSmartAddSettingsBtn = new Button
+        {
+            Content = "智能添加",
+        };
         var openMicrosoftImportBtn = new HyperlinkButton
         {
             Content = "从微软 To Do 搬家（网页版）",
@@ -2500,11 +2504,7 @@ public sealed partial class MainWindow : Window
         };
         var dataAndIntegrationsBody = new StackPanel { Spacing = 8 };
         dataAndIntegrationsBody.Children.Add(backupRow);
-        dataAndIntegrationsBody.Children.Add(new HyperlinkButton
-        {
-            Content = "智能添加 · 会员（网页版）",
-            NavigateUri = new Uri($"{_app.Deployment.WebOrigin.TrimEnd('/')}/?action=smart-add"),
-        });
+        dataAndIntegrationsBody.Children.Add(openSmartAddSettingsBtn);
         dataAndIntegrationsBody.Children.Add(openMicrosoftImportBtn);
         dataAndIntegrationsBody.Children.Add(openIntegrationsBtn);
         var dataAndIntegrationsExpander = new Expander
@@ -2633,11 +2633,17 @@ public sealed partial class MainWindow : Window
 
         var originalApi = apiBox.Text;
         var originalIssuer = issuerBox.Text;
+        var openSmartAddAfterClose = false;
         panel.Children.Insert(6, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
         deletionBtn.Click += async (_, _) =>
         {
             dialog.Hide();
             await OpenAccountDeletionDialogAsync();
+        };
+        openSmartAddSettingsBtn.Click += (_, _) =>
+        {
+            openSmartAddAfterClose = true;
+            dialog.Hide();
         };
 
         TodoDeploymentConfig? next = null;
@@ -2674,6 +2680,11 @@ public sealed partial class MainWindow : Window
         };
 
         var result = await dialog.ShowAsync();
+        if (openSmartAddAfterClose)
+        {
+            await OpenSmartAddDialogAsync();
+            return;
+        }
         if (result == ContentDialogResult.Primary && next is not null && next != _app.Deployment)
         {
             try
@@ -2864,6 +2875,26 @@ public sealed partial class MainWindow : Window
             ViewSwitchScopes,
             allowViewTransition: true);
     }
+
+    private async void OnSmartAddClick(object sender, RoutedEventArgs e) =>
+        await OpenSmartAddDialogAsync();
+
+    private async void OnQuickAddSmartAddClick(object sender, RoutedEventArgs e)
+    {
+        var seed = QuickAddBox.Text;
+        await OpenSmartAddDialogAsync(seed, () => QuickAddBox.Text = "");
+    }
+
+    private Task OpenSmartAddDialogAsync(string initialText = "", Action? onSaved = null) =>
+        SmartAddDialogHelper.ShowAsync(
+            _app,
+            ViewModel,
+            RootGrid.XamlRoot,
+            DispatcherQueue,
+            WindowNative.GetWindowHandle(this),
+            () => RunSignInFlowAsync(AuthSignInMode.Standard),
+            initialText,
+            onSaved);
 
     private async void OnMyDaySuggestionsClick(object sender, RoutedEventArgs e)
     {

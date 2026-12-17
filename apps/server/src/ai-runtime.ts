@@ -11,11 +11,12 @@ interface Generation {
   uid: string
   requestId: string
   input: Record<string, unknown>
+  timeoutMs?: number
 }
 
 // This is a server-only protocol. Never spread HTTP request fields into the envelope.
 export async function generate(fetchImpl: typeof fetch, config: AiPointsConfig, command: Generation) {
-  const { appId, capability, uid, requestId, input } = command
+  const { appId, capability, uid, requestId, input, timeoutMs } = command
   const body = JSON.stringify({
     appId,
     capability,
@@ -33,7 +34,7 @@ export async function generate(fetchImpl: typeof fetch, config: AiPointsConfig, 
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-AI-Signature': hex },
     redirect: 'error',
-    signal: AbortSignal.timeout(35000),
+    signal: AbortSignal.timeout(timeoutMs ?? 35000),
     body,
   })
   const status = response.status

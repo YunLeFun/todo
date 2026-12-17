@@ -75,7 +75,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         )
     }
 
-    func beginProfileUpgradeAuthUrl(aiPoints: Bool = false) -> URL? {
+    func beginProfileUpgradeAuthUrl() -> URL? {
         let target: (uid: String, sessionId: String)? = withLock {
             guard let session = try? readMatchingSessionLocked(),
                   !session.reauthRequired,
@@ -90,14 +90,14 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         return beginAuthUrlInternal(
             switchAccount: false,
             expectedUpgradeUid: target.uid,
-            expectedUpgradeSessionId: target.sessionId, aiPoints: aiPoints
+            expectedUpgradeSessionId: target.sessionId
         )
     }
 
     private func beginAuthUrlInternal(
         switchAccount: Bool,
         expectedUpgradeUid: String?,
-        expectedUpgradeSessionId: String?, aiPoints: Bool = false
+        expectedUpgradeSessionId: String?
     ) -> URL? {
         let state = PkceUtils.generateRandomToken(byteCount: 24)
         let nonce = PkceUtils.generateRandomToken(byteCount: 24)
@@ -135,7 +135,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
             state: state,
             nonce: nonce,
             codeChallenge: codeChallenge,
-            prompt: prompt, aiPoints: aiPoints
+            prompt: prompt
         )
     }
 

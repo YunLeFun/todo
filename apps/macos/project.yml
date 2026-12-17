@@ -33,6 +33,7 @@ targets:
       - path: ../ios/YunleTodo/SharedLists/SharedListsStore.swift
       - path: ../ios/YunleTodo/Notifications/TodoNotificationScheduler.swift
       - path: ../ios/YunleTodo/UI/QuickAdd/SmartAddView.swift
+      - path: ../ios/YunleTodo/UI/QuickAdd/SmartAddImageProcessor.swift
       - path: ../ios/YunleTodo/App/TodoAppContainer.swift
       - path: ../ios/YunleTodo/App/WebAuthSessionPresenter.swift
       - path: ../ios/YunleTodo/UI/Theme/TodoColors.swift

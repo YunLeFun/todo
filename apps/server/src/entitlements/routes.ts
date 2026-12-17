@@ -12,12 +12,31 @@ import { generate } from '../ai-runtime.js'
 import { AttachmentQuotaUnavailableError } from '../attachments/quota.js'
 import { MAX_ATTACHMENT_UPLOAD_BYTES, MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { AuthVerificationError } from '../auth/types.js'
+import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
 import { StoreUnavailableError } from '../todo/store.js'
-import { parseDrafts, suggestTasks, validDay } from './smart-add.js'
+import {
+  MAX_SMART_ADD_IMAGE_BODY_BYTES,
+  MAX_SMART_ADD_IMAGE_BYTES,
+  MAX_SMART_ADD_TEXT_BODY_BYTES,
+  parseDrafts,
+  suggestTasks,
+  suggestTasksFromImage,
+  TODO_VISION_APP_ID,
+  validateSmartAddImage,
+  validDay,
+} from './smart-add.js'
+
+export interface SmartAddVisionOptions {
+  apiKey: string
+  baseUrl: string
+  model: string
+}
 
 export interface CreateEntitlementRoutesOptions {
   deepSeekApiKey?: string
   todoPoints?: AiPointsConfig
+  todoVisionPoints?: AiPointsConfig
+  smartAddVision?: SmartAddVisionOptions
   fetchImpl?: typeof fetch
   store: TodoStore
   authVerifier: AuthVerifier
@@ -28,6 +47,16 @@ export interface CreateEntitlementRoutesOptions {
   now?: () => number
 }
 
+const SMART_ADD_OFFICIAL_CLIENTS = new Set([
+  'todo-web',
+  'todo-ios',
+  'todo-macos',
+  'todo-android',
+  'todo-windows',
+])
+
+const LOWERCASE_UUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/
+
 function extractBearerToken(headerValue: string | undefined): string | null {
   if (!headerValue)
     return null
@@ -37,7 +66,7 @@ function extractBearerToken(headerValue: string | undefined): string | null {
 
 function sendJsonError(
   c: Context,
-  status: 401 | 403 | 503,
+  status: 400 | 401 | 402 | 403 | 409 | 413 | 422 | 429 | 502 | 503,
   error: string,
   message: string,
 ) {
@@ -48,6 +77,15 @@ function sendJsonError(
     message,
   }, status)
 }
+
+const textEncoder = new TextEncoder()
+const ALLOWED_SMART_ADD_KEYS = new Set([
+  'text',
+  'image',
+  'today',
+  'requestId',
+  'maxMicroPoints',
+])
 
 async function computeTodoUsage(store: TodoStore, uid: string): Promise<TodoUsageSummary> {
   if (store.getUsageSummary)
@@ -99,86 +137,179 @@ export function createEntitlementRoutes(options: CreateEntitlementRoutesOptions)
   }
 
   const cooldown = new Map<string, number>()
-  app.post('/smart-add', bodyLimit({ maxSize: 16384 }), async (c) => {
-    c.header('Cache-Control', 'private, no-store')
-    const principal = await requireAuth(c, 'todos:write')
-    if (principal instanceof Response)
-      return principal
-    const { uid, clientId } = principal
-    const access = await options.entitlementResolver.resolve(uid, clientId, { bypassCache: true }).catch(() => null)
-    if (!access || access.membershipStatus === 'unavailable')
-      return sendJsonError(c, 503, 'entitlements_unavailable', '暂时无法验证会员身份')
-    if (access.tier !== 'member' || !access.membershipActive)
-      return sendJsonError(c, 403, 'membership_required', '智能添加仅限会员使用')
-    const points = options.todoPoints
-    if (points && (!principal.scopes.includes('todos:ai') || ![
-      'todo-web',
-      'todo-ios',
-      'todo-macos',
-      'todo-android',
-      'todo-windows',
-    ].includes(clientId))) {
-      return sendJsonError(c, 403, 'ai_authorization_required', '请先授权云待办使用 AI 点数')
-    }
-    if (!points && !options.deepSeekApiKey)
-      return sendJsonError(c, 503, 'ai_unavailable', '服务端暂未配置 DeepSeek')
-    const input = await c.req.json<{ today?: unknown, text?: unknown, requestId?: unknown, maxMicroPoints?: unknown }>().catch(() => null)
-    if (!input || !validDay(input.today) || typeof input.text !== 'string' || !input.text.trim() || input.text.length > 2000)
-      return c.json({ message: '请输入 1 到 2000 个字符和有效日期' }, 400)
-    const requestId = input.requestId
-    if (points && (input.maxMicroPoints !== points.maxMicroPoints || typeof requestId !== 'string'
-      || !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(requestId))) {
-      return c.json({ message: '请确认本次 AI 点数上限' }, 400)
-    }
-    if (!points && (requestId !== undefined || input.maxMicroPoints !== undefined))
-      return c.json({ message: '识别渠道已变化，请重新确认' }, 409)
-    const now = nowFn()
-    for (const [id, until] of cooldown) {
-      if (until <= now)
-        cooldown.delete(id)
-    }
-    if (cooldown.has(uid))
-      return c.json({ message: '请稍后再试' }, 429)
-    // Keep one in-flight request per account even if the model outlasts the cooldown.
-    cooldown.set(uid, Number.POSITIVE_INFINITY)
-    try {
-      if (points && typeof requestId === 'string') {
-        const response = await generate(options.fetchImpl ?? fetch, points, {
-          appId: 'todo',
-          capability: 'smart-add',
-          uid,
-          requestId,
-          input: {
-            text: input.text.trim(),
-            today: input.today,
-          },
-        })
-        if (response.status !== 200) {
-          const messages = {
-            402: 'AI 点数不足，无法预留本次识别费用',
-            409: '请求已处理或价格上限已变化，请先核对点数明细',
-            422: '未识别到有效待办，未扣点',
-            429: '请求过于频繁，请稍后再试',
-          }
-          return c.json({ message: messages[response.status] }, response.status)
-        }
-        const tasks = parseDrafts(JSON.stringify(response.result))
-        c.header('Yunle-Todo-Subject', uid)
-        return c.json({ tasks, chargedMicroPoints: response.chargedMicroPoints, operationId: response.operationId })
+  app.post(
+    '/smart-add',
+    bodyLimit({
+      maxSize: MAX_SMART_ADD_IMAGE_BODY_BYTES,
+      onError: c => sendJsonError(c, 413, 'payload_too_large', '请求体超出大小限制'),
+    }),
+    async (c) => {
+      c.header('Cache-Control', 'private, no-store')
+      const principal = await requireAuth(c, 'todos:write')
+      if (principal instanceof Response)
+        return principal
+      const { uid, clientId } = principal
+      const access = await options.entitlementResolver.resolve(uid, clientId, { bypassCache: true }).catch(() => null)
+      if (!access || access.membershipStatus === 'unavailable')
+        return sendJsonError(c, 503, 'entitlements_unavailable', '暂时无法验证会员身份')
+      if (access.tier !== 'member' || !access.membershipActive)
+        return sendJsonError(c, 403, 'membership_required', '智能添加仅限会员使用')
+
+      let rawBody: string
+      try {
+        rawBody = await readTextWithLimit(c.req.raw, MAX_SMART_ADD_IMAGE_BODY_BYTES)
       }
-      const tasks = await suggestTasks(options.fetchImpl ?? fetch, options.deepSeekApiKey!, input.text, input.today)
-      c.header('Yunle-Todo-Subject', uid)
-      return c.json({ tasks })
-    }
-    catch {
-      if (points)
-        return c.json({ message: '无法确认本次识别结果，请先核对 AI 点数明细，避免重复扣点' }, 503)
-      return c.json({ message: '未能识别有效待办，请缩短内容或稍后重试' }, 502)
-    }
-    finally {
-      cooldown.set(uid, now + 10000)
-    }
-  })
+      catch (error) {
+        if (error instanceof BodyTooLargeError)
+          return sendJsonError(c, 413, error.code, error.message)
+        if (error instanceof InvalidBodyEncodingError)
+          return sendJsonError(c, 400, error.code, error.message)
+        return sendJsonError(c, 400, 'invalid_input', '无法读取请求内容')
+      }
+
+      let parsedInput: unknown
+      try {
+        parsedInput = JSON.parse(rawBody)
+      }
+      catch {
+        return sendJsonError(c, 400, 'invalid_input', '请求体必须是有效 JSON')
+      }
+      if (!parsedInput || typeof parsedInput !== 'object' || Array.isArray(parsedInput))
+        return sendJsonError(c, 400, 'invalid_input', '请求体必须是 JSON 对象')
+
+      const input = parsedInput as Record<string, unknown>
+      if (Object.keys(input).some(key => !ALLOWED_SMART_ADD_KEYS.has(key)))
+        return sendJsonError(c, 400, 'invalid_input', '请求包含不支持的字段')
+
+      const hasImage = input.image !== undefined
+      if (!hasImage && textEncoder.encode(rawBody).byteLength > MAX_SMART_ADD_TEXT_BODY_BYTES)
+        return sendJsonError(c, 413, 'payload_too_large', '文本请求体超出大小限制')
+
+      if (!validDay(input.today))
+        return sendJsonError(c, 400, 'invalid_input', '请输入 1 到 2000 个字符和有效日期')
+      const today = input.today
+
+      if (input.requestId !== undefined && (typeof input.requestId !== 'string' || !LOWERCASE_UUID_RE.test(input.requestId)))
+        return sendJsonError(c, 400, 'invalid_request_id', '请求标识格式无效')
+
+      const points = hasImage ? options.todoVisionPoints : options.todoPoints
+      const directTextKey = !hasImage
+        ? options.deepSeekApiKey
+        : undefined
+      const directVision = hasImage ? options.smartAddVision : undefined
+
+      if (points && !SMART_ADD_OFFICIAL_CLIENTS.has(clientId))
+        return sendJsonError(c, 403, 'ai_authorization_required', '请使用云待办官方客户端使用智能添加')
+
+      if (hasImage && !points && !directVision)
+        return sendJsonError(c, 503, 'smart_add_image_unavailable', '服务端暂未开启云端识图功能')
+      if (!hasImage && !points && !directTextKey)
+        return sendJsonError(c, 503, 'ai_unavailable', '服务端暂未配置 DeepSeek')
+
+      if (points && typeof input.requestId !== 'string')
+        return sendJsonError(c, 400, 'invalid_request_id', '点数模式下请提供有效的请求标识')
+      const requestId = typeof input.requestId === 'string'
+        ? input.requestId
+        : ''
+
+      if (points && input.maxMicroPoints !== undefined && input.maxMicroPoints !== points.maxMicroPoints)
+        return sendJsonError(c, 400, 'billing_policy_changed', '计费配置已更新，请重试')
+      if (!points && input.maxMicroPoints !== undefined)
+        return sendJsonError(c, 409, 'channel_changed', '识别渠道已变化，请重新尝试')
+
+      let trimmedText = ''
+      if (hasImage) {
+        if (input.text !== undefined) {
+          if (typeof input.text !== 'string' || input.text.length > 2000)
+            return sendJsonError(c, 400, 'invalid_input', '补充说明长度不能超过 2000 个字符')
+          trimmedText = input.text.trim()
+        }
+      }
+      else {
+        if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 2000)
+          return sendJsonError(c, 400, 'invalid_input', '请输入 1 到 2000 个字符和有效日期')
+        trimmedText = input.text.trim()
+      }
+
+      const now = nowFn()
+      for (const [id, until] of cooldown) {
+        if (until <= now)
+          cooldown.delete(id)
+      }
+      if (cooldown.has(uid))
+        return sendJsonError(c, 429, 'rate_limited', '请稍后再试')
+
+      let validatedImageDataUrl: string | undefined
+      if (hasImage) {
+        try {
+          validateSmartAddImage(input.image)
+          validatedImageDataUrl = input.image as string
+        }
+        catch {
+          return sendJsonError(c, 400, 'invalid_image', '请上传不超过 1 MB 的有效 JPEG 图片')
+        }
+      }
+
+      // Keep one in-flight request per account across text and image modes.
+      cooldown.set(uid, Number.POSITIVE_INFINITY)
+      try {
+        if (points) {
+          const response = await generate(options.fetchImpl ?? fetch, points, {
+            appId: hasImage ? TODO_VISION_APP_ID : 'todo',
+            capability: hasImage ? 'smart-add-image' : 'smart-add',
+            uid,
+            requestId,
+            input: hasImage
+              ? {
+                  image: validatedImageDataUrl!,
+                  ...(trimmedText
+                    ? { text: trimmedText }
+                    : {}),
+                  today,
+                }
+              : {
+                  text: trimmedText,
+                  today,
+                },
+            ...(hasImage
+              ? { timeoutMs: 55_000 }
+              : {}),
+          })
+          if (response.status !== 200) {
+            const mapped = {
+              402: { error: 'ai_points_insufficient', message: '当前账号 AI 点数不足，暂无法使用智能添加' },
+              409: { error: 'idempotency_conflict', message: '本次识别请求已处理，请稍后重试' },
+              422: { error: 'invalid_tasks', message: '未能识别到有效待办，请补充描述后重试' },
+              429: { error: 'rate_limited', message: '操作过于频繁，请稍后再试' },
+            } as const
+            const entry = mapped[response.status]
+            return sendJsonError(c, response.status, entry.error, entry.message)
+          }
+          const tasks = parseDrafts(JSON.stringify(response.result))
+          c.header('Yunle-Todo-Subject', uid)
+          return c.json({ tasks, chargedMicroPoints: response.chargedMicroPoints, operationId: response.operationId })
+        }
+
+        const tasks = hasImage
+          ? await suggestTasksFromImage(options.fetchImpl ?? fetch, directVision!, {
+              image: validatedImageDataUrl!,
+              text: trimmedText || undefined,
+              today,
+            })
+          : await suggestTasks(options.fetchImpl ?? fetch, directTextKey!, trimmedText, today)
+        c.header('Yunle-Todo-Subject', uid)
+        return c.json({ tasks })
+      }
+      catch {
+        if (points)
+          return sendJsonError(c, 503, 'runtime_unavailable', '云端识别超时或暂不可用，请稍后重试')
+        return sendJsonError(c, 502, 'provider_failed', hasImage ? '图片识别失败，请更换更清晰的图片或稍后重试' : '未能识别有效待办，请缩短内容或稍后重试')
+      }
+      finally {
+        cooldown.set(uid, now + 10000)
+      }
+    },
+  )
 
   app.get('/entitlements', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:read')
@@ -255,16 +386,25 @@ export function createEntitlementRoutes(options: CreateEntitlementRoutesOptions)
         }
       }
 
+      const visionEnabled = Boolean(
+        (options.todoVisionPoints && SMART_ADD_OFFICIAL_CLIENTS.has(principalOrResp.clientId))
+        || options.smartAddVision,
+      )
+
       const payload: TodoEntitlementsSnapshot = {
         ...entitlements,
         ...(options.todoPoints
           ? {
               smartAddPoints: {
                 maxMicroPoints: options.todoPoints.maxMicroPoints,
-                authorized: principalOrResp.scopes.includes('todos:ai'),
+                authorized: SMART_ADD_OFFICIAL_CLIENTS.has(principalOrResp.clientId),
               },
             }
           : {}),
+        smartAddImage: {
+          enabled: visionEnabled,
+          maxImageBytes: MAX_SMART_ADD_IMAGE_BYTES,
+        },
         usage,
         attachments,
       }

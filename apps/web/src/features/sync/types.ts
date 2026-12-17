@@ -174,6 +174,7 @@ export type MembershipCheckStatus = 'not_applicable' | 'active' | 'inactive' | '
 
 export interface TodoEntitlementsSnapshot {
   smartAddPoints?: { authorized: boolean, maxMicroPoints: number }
+  smartAddImage?: { enabled: boolean, maxImageBytes: number }
   tier: EntitlementTier
   membershipActive: boolean
   membershipStatus: MembershipCheckStatus

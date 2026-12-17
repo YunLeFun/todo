@@ -1,5 +1,6 @@
 import type { IntegrationProvider } from '../integrations/types.js'
 import type { PgClientLike, PgPoolLike } from '../storage/postgres-store.js'
+import { Buffer } from 'node:buffer'
 import { createHmac } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,6 +9,12 @@ import { describe, expect, it, vi } from 'vitest'
 import { createServerApp } from '../app.js'
 import { createCosAttachmentClient } from '../attachments/cos-client.js'
 import { resolveServerConfig } from '../config.js'
+import {
+  MAX_SMART_ADD_IMAGE_BYTES,
+  MAX_SMART_ADD_IMAGE_DIMENSION,
+  parseDrafts,
+  validateSmartAddImage,
+} from '../entitlements/smart-add.js'
 import { createD1Store } from '../storage/d1-store.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 import { createPostgresTodoStore } from '../storage/postgres-store.js'
@@ -103,9 +110,6 @@ function makeTestApp(
             'profile',
             'todos:read',
             'todos:write',
-            ...(uid === 'uid-points'
-              ? ['todos:ai']
-              : []),
           ],
         }
       },
@@ -116,7 +120,7 @@ function makeTestApp(
 }
 
 describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (driver) => {
-  it('requires a dedicated grant and current cap before signing a points request', async () => {
+  it('allows official clients without todos:ai or maxMicroPoints and validates requestId and official clientId in points mode', async () => {
     const secret = 'test-only-independent-signing-key-12345678'
     const requestId = makeUuid(1)
     const path = '/internal/v1/ai/generate'
@@ -126,15 +130,15 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
       expect(init?.redirect).toBe('error')
       expect(headers.has('authorization')).toBe(false)
       expect(headers.get('x-ai-signature')).toBe(createHmac('sha256', secret).update(['POST', path, body].join('\n')).digest('hex'))
-      expect(JSON.parse(body)).toEqual({
-        uid: 'uid-points',
+      const parsed = JSON.parse(body) as Record<string, unknown>
+      expect(parsed).toMatchObject({
         appId: 'todo',
         capability: 'smart-add',
         input: { text: '会议', today: '2026-12-17' },
-        requestId,
         timestamp: expect.any(Number),
         maxMicroPoints: 5000,
       })
+      expect(typeof parsed.requestId).toBe('string')
       return Response.json({
         result: {
           tasks: [
@@ -171,31 +175,49 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
         return runtime(init)
       },
     })
-    const submit = (uid: string, maxMicroPoints?: number) => app.request('/v1/todos/smart-add', {
+    const submit = (
+      uid: string,
+      clientId = 'todo-web',
+      extra: Record<string, unknown> = { requestId },
+    ) => app.request('/v1/todos/smart-add', {
       method: 'POST',
-      headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
+      headers: { 'Authorization': `Bearer ${uid}.${clientId}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
         text: '会议',
         today: '2026-12-17',
-        uid: 'other',
-        requestId,
-        maxMicroPoints,
+        ...extra,
       }),
     })
     try {
-      expect((await submit('uid-member', 5000)).status).toBe(403)
-      expect((await submit('uid-points')).status).toBe(400)
-      expect((await submit('uid-points', 6000)).status).toBe(400)
+      // Unofficial client is rejected with 403 and reports authorized=false in entitlements
+      expect((await submit('uid-member', 'augma-todo-macos')).status).toBe(403)
+      const unofficialAccess = await app.request('/v1/todos/entitlements', {
+        headers: { Authorization: 'Bearer uid-member.augma-todo-macos' },
+      })
+      expect(await unofficialAccess.json()).toMatchObject({
+        smartAddPoints: { authorized: false, maxMicroPoints: 5000 },
+        smartAddImage: { enabled: false, maxImageBytes: MAX_SMART_ADD_IMAGE_BYTES },
+      })
+
+      // Unknown body fields, invalid requestId, and mismatched legacy maxMicroPoints return 400
+      expect((await submit('uid-member', 'todo-web', { requestId, uid: 'other' })).status).toBe(400)
+      expect((await submit('uid-member', 'todo-web', { requestId: 'NOT-UUID' })).status).toBe(400)
+      expect((await submit('uid-member', 'todo-web', { requestId, maxMicroPoints: 6000 })).status).toBe(400)
       expect(runtime).not.toHaveBeenCalled()
-      const access = await app.request('/v1/todos/entitlements', {
-        headers: { Authorization: 'Bearer uid-points.todo-web' },
-      })
-      expect(await access.json()).toMatchObject({
-        smartAddPoints: { authorized: true, maxMicroPoints: 5000 },
-      })
-      const response = await submit('uid-points', 5000)
-      expect(await response.json()).toMatchObject({ chargedMicroPoints: 120, operationId: 'op1' })
-      expect(runtime).toHaveBeenCalledTimes(1)
+
+      // Official clients without todos:ai succeed without passing maxMicroPoints
+      for (const clientId of ['todo-web', 'todo-android', 'todo-windows'] as const) {
+        const access = await app.request('/v1/todos/entitlements', {
+          headers: { Authorization: `Bearer uid-${clientId}.${clientId}` },
+        })
+        expect(await access.json()).toMatchObject({
+          smartAddPoints: { authorized: true, maxMicroPoints: 5000 },
+        })
+        const response = await submit(`uid-${clientId}`, clientId, { requestId })
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({ chargedMicroPoints: 120, operationId: 'op1' })
+      }
+      expect(runtime).toHaveBeenCalledTimes(3)
     }
     finally {
       cleanup()
@@ -250,18 +272,21 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
         })
       },
     })
-    function preview(uid: string, today = '2026-12-17') {
+    function preview(uid: string, today = '2026-12-17', extra: Record<string, unknown> = {}) {
       return app.request('/v1/todos/smart-add', {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${uid}.todo-web`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: '明早九点开会并标为重要，再买牛奶', today }),
+        body: JSON.stringify({ text: '明早九点开会并标为重要，再买牛奶', today, ...extra }),
       })
     }
     try {
       expect((await preview('uid-free')).status).toBe(403)
       expect((await preview('uid-member', '2026-02-30')).status).toBe(400)
+      expect((await preview('uid-member', '2026-12-17', { maxMicroPoints: 5000 })).status).toBe(409)
       expect(provider).not.toHaveBeenCalled()
-      const first = preview('uid-member')
+      const first = preview('uid-member', '2026-12-17', {
+        requestId: makeUuid(99),
+      })
       await vi.waitFor(() => expect(provider).toHaveBeenCalledTimes(1))
       const init = provider.mock.calls[0]![0]!
       expect(init.redirect).toBe('error')
@@ -1296,5 +1321,947 @@ describe('postgresStore entitlements limit config', () => {
       'select set_config(\'yunlefun.max_tasks\', $1, true)',
       ['1000'],
     )
+  })
+})
+
+function buildSyntheticJpeg(options: {
+  width?: number
+  height?: number
+  sofMarker?: number
+  omitSof?: boolean
+  omitSos?: boolean
+  trailingBytes?: number[]
+  extraPaddingBytes?: number
+} = {}): Uint8Array {
+  const width = options.width ?? 640
+  const height = options.height ?? 480
+  const sofMarker = options.sofMarker ?? 0xC0
+  const chunks: number[] = [
+    0xFF,
+    0xD8, // SOI
+    0xFF,
+    0xE0,
+    0x00,
+    0x10,
+    0x4A,
+    0x46,
+    0x49,
+    0x46,
+    0x00,
+    0x01,
+    0x01,
+    0x00,
+    0x00,
+    0x01,
+    0x00,
+    0x01,
+    0x00,
+    0x00, // APP0 JFIF
+    // Minimal 8-bit DQT (id=0, 64 bytes)
+    0xFF,
+    0xDB,
+    0x00,
+    0x43,
+    0x00,
+    ...Array.from<number>({ length: 64 }).fill(0x10),
+    // Minimal DC DHT (tc=0, th=0, 16 counts + 1 symbol)
+    0xFF,
+    0xC4,
+    0x00,
+    0x14,
+    0x00,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    // Minimal AC DHT (tc=1, th=0, 16 counts + 1 symbol)
+    0xFF,
+    0xC4,
+    0x00,
+    0x14,
+    0x10,
+    0x01,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
+  ]
+  if (!options.omitSof) {
+    chunks.push(
+      0xFF,
+      sofMarker,
+      0x00,
+      0x11, // length 17 (8 + 3*3 components)
+      0x08, // 8-bit precision
+      (height >> 8) & 0xFF,
+      height & 0xFF,
+      (width >> 8) & 0xFF,
+      width & 0xFF,
+      0x03, // 3 components
+      0x01,
+      0x11,
+      0x00,
+      0x02,
+      0x11,
+      0x00,
+      0x03,
+      0x11,
+      0x00,
+    )
+  }
+  if (!options.omitSos) {
+    const se = sofMarker === 0xC2
+      ? 0x00
+      : 0x3F
+    chunks.push(
+      0xFF,
+      0xDA,
+      0x00,
+      0x0C,
+      0x03,
+      0x01,
+      0x00,
+      0x02,
+      0x00,
+      0x03,
+      0x00,
+      0x00,
+      se,
+      0x00, // SOS header (length 12, scanning all 3 components)
+      0x00,
+      0x01,
+      0x02,
+      0x03, // minimal entropy bytes
+    )
+    if (options.extraPaddingBytes && options.extraPaddingBytes > 0) {
+      for (let i = 0; i < options.extraPaddingBytes; i++)
+        chunks.push(0x00)
+    }
+    chunks.push(0xFF, 0xD9) // EOI
+  }
+  if (options.trailingBytes?.length)
+    chunks.push(...options.trailingBytes)
+  return Uint8Array.from(chunks)
+}
+
+function toJpegDataUrl(bytes: Uint8Array): string {
+  return `data:image/jpeg;base64,${Buffer.from(bytes).toString('base64')}`
+}
+
+describe('smart-add vision config, image validation, and modality routing', () => {
+  it('enforces strict configuration matrix for points vision, direct vision, and conflicts', () => {
+    const baseExternalEnv = {
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.yunle.fun',
+      INTEGRATION_ENCRYPTION_KEY: TEST_KEY,
+      EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-12345678901234567890',
+      TODO_MEMBERSHIP_AUTHORITY_URL: 'https://member.internal/check',
+      TODO_MEMBERSHIP_AUTHORITY_SECRET: 'member-secret-12345678901234567890',
+    }
+    const textSecret = 'text-signing-secret-123456789012345678'
+    const visionSecret = 'vision-signing-secret-1234567890123456'
+
+    // Points vision + points text together is valid
+    const pairedPoints = resolveServerConfig({
+      ...baseExternalEnv,
+      TODO_AI_SIGNING_SECRET: textSecret,
+      TODO_AI_MAX_MICRO_POINTS: '5000',
+      TODO_AI_VISION_SIGNING_SECRET: visionSecret,
+      TODO_AI_VISION_MAX_MICRO_POINTS: '20000',
+    })
+    expect(pairedPoints.todoPoints).toEqual({ secret: textSecret, maxMicroPoints: 5000 })
+    expect(pairedPoints.todoVisionPoints).toEqual({ secret: visionSecret, maxMicroPoints: 20000 })
+
+    // Vision-only direct mode with loopback HTTP is valid (trailing slash normalized)
+    const directLoopback = resolveServerConfig({
+      ...baseExternalEnv,
+      SMART_ADD_VISION_API_KEY: 'vision-key',
+      SMART_ADD_VISION_BASE_URL: 'http://127.0.0.1:8080/v1/',
+      SMART_ADD_VISION_MODEL: 'gpt-5-mini',
+    })
+    expect(directLoopback.smartAddVision).toEqual({
+      apiKey: 'vision-key',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      model: 'gpt-5-mini',
+    })
+
+    // Mixed direct-text + points-vision is allowed on config if both valid
+    const mixed = resolveServerConfig({
+      ...baseExternalEnv,
+      DEEPSEEK_API_KEY: 'ds-key',
+      TODO_AI_VISION_SIGNING_SECRET: visionSecret,
+      TODO_AI_VISION_MAX_MICRO_POINTS: '20000',
+    })
+    expect(mixed.deepSeekApiKey).toBe('ds-key')
+    expect(mixed.todoVisionPoints?.maxMicroPoints).toBe(20000)
+
+    // Reused secret, incomplete vision pair, self-hosted points vision, and direct+points conflicts throw
+    expect(() => resolveServerConfig({
+      ...baseExternalEnv,
+      TODO_AI_SIGNING_SECRET: textSecret,
+      TODO_AI_MAX_MICRO_POINTS: '5000',
+      TODO_AI_VISION_SIGNING_SECRET: textSecret,
+      TODO_AI_VISION_MAX_MICRO_POINTS: '20000',
+    })).toThrow()
+
+    expect(() => resolveServerConfig({
+      ...baseExternalEnv,
+      TODO_AI_VISION_SIGNING_SECRET: visionSecret,
+    })).toThrow()
+
+    expect(() => resolveServerConfig({
+      AUTH_MODE: 'self-hosted',
+      PUBLIC_ORIGIN: 'https://todo.home.example',
+      JWT_SECRET: TEST_KEY,
+      TODO_AI_VISION_SIGNING_SECRET: visionSecret,
+      TODO_AI_VISION_MAX_MICRO_POINTS: '20000',
+    })).toThrow()
+
+    expect(() => resolveServerConfig({
+      ...baseExternalEnv,
+      TODO_AI_SIGNING_SECRET: textSecret,
+      TODO_AI_MAX_MICRO_POINTS: '5000',
+      SMART_ADD_VISION_API_KEY: 'vision-key',
+      SMART_ADD_VISION_BASE_URL: 'https://vision.example.com/v1',
+      SMART_ADD_VISION_MODEL: 'vision-model',
+    })).toThrow()
+
+    // Direct vision rejects missing trio field, non-HTTPS non-loopback URL, credentials/query in URL
+    expect(() => resolveServerConfig({
+      ...baseExternalEnv,
+      SMART_ADD_VISION_API_KEY: 'vision-key',
+      SMART_ADD_VISION_BASE_URL: 'https://vision.example.com/v1',
+    })).toThrow()
+
+    expect(() => resolveServerConfig({
+      ...baseExternalEnv,
+      SMART_ADD_VISION_API_KEY: 'vision-key',
+      SMART_ADD_VISION_BASE_URL: 'http://vision.example.com/v1',
+      SMART_ADD_VISION_MODEL: 'vision-model',
+    })).toThrow()
+
+    expect(() => resolveServerConfig({
+      ...baseExternalEnv,
+      SMART_ADD_VISION_API_KEY: 'vision-key',
+      SMART_ADD_VISION_BASE_URL: 'https://user:pass@vision.example.com/v1?foo=1',
+      SMART_ADD_VISION_MODEL: 'vision-model',
+    })).toThrow()
+  })
+
+  it('validates baseline/progressive JPEGs strictly and rejects malformed, oversized, or non-canonical inputs', () => {
+    const baseline = toJpegDataUrl(buildSyntheticJpeg({ width: 1200, height: 800, sofMarker: 0xC0 }))
+    expect(validateSmartAddImage(baseline)).toMatchObject({ mimeType: 'image/jpeg', width: 1200, height: 800 })
+
+    const progressive = toJpegDataUrl(buildSyntheticJpeg({ width: 800, height: 1536, sofMarker: 0xC2 }))
+    expect(validateSmartAddImage(progressive)).toMatchObject({ mimeType: 'image/jpeg', width: 800, height: 1536 })
+
+    // Exact 1 MiB boundary passes; 1 MiB + 1 byte fails
+    const baseHeaderOverhead = buildSyntheticJpeg().byteLength
+    const exact1MiB = buildSyntheticJpeg({ extraPaddingBytes: MAX_SMART_ADD_IMAGE_BYTES - baseHeaderOverhead })
+    expect(exact1MiB.byteLength).toBe(MAX_SMART_ADD_IMAGE_BYTES)
+    expect(validateSmartAddImage(toJpegDataUrl(exact1MiB)).byteLength).toBe(MAX_SMART_ADD_IMAGE_BYTES)
+
+    const over1MiB = buildSyntheticJpeg({ extraPaddingBytes: MAX_SMART_ADD_IMAGE_BYTES - baseHeaderOverhead + 1 })
+    expect(() => validateSmartAddImage(toJpegDataUrl(over1MiB))).toThrow('invalid_image')
+
+    // Reject non-JPEG, external URL, oversized dimensions, missing SOF, trailing bytes, non-canonical base64 padding
+    expect(() => validateSmartAddImage('https://example.com/photo.jpg')).toThrow('invalid_image')
+    expect(() => validateSmartAddImage(`data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4E, 0x47]).toString('base64')}`)).toThrow('invalid_image')
+    expect(() => validateSmartAddImage(toJpegDataUrl(Uint8Array.from([
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      ...(Array.from({ length: 40 }).fill(0) as number[]),
+    ])))).toThrow('invalid_image')
+    expect(() => validateSmartAddImage(toJpegDataUrl(buildSyntheticJpeg({ width: MAX_SMART_ADD_IMAGE_DIMENSION + 1, height: 100 })))).toThrow('invalid_image')
+    expect(() => validateSmartAddImage(toJpegDataUrl(buildSyntheticJpeg({ omitSof: true })))).toThrow('invalid_image')
+    expect(() => validateSmartAddImage(toJpegDataUrl(buildSyntheticJpeg({ omitSos: true })))).toThrow('invalid_image')
+    expect(() => validateSmartAddImage(toJpegDataUrl(buildSyntheticJpeg({
+      trailingBytes: [0x00],
+    })))).toThrow('invalid_image')
+    // Non-zero canonical padding bit in trailing quantum ('/' = index 63 -> bottom 2 bits = 11 for single '=')
+    expect(() => validateSmartAddImage('data:image/jpeg;base64,//////////////////////////////////////////8/')).toThrow('invalid_image')
+
+    // parseDrafts only unwraps a single complete markdown JSON fence
+    expect(parseDrafts('```json\n{"tasks":[{"title":"交月报","date":"2026-12-18","time":"","important":false}]}\n```')).toEqual([
+      {
+        title: '交月报',
+        date: '2026-12-18',
+        time: '',
+        important: false,
+      },
+    ])
+    expect(() => parseDrafts('Here is the result:\n```json\n{"tasks":[{"title":"交月报","date":"","time":"","important":false}]}\n```')).toThrow()
+  })
+
+  it('routes vision points requests to todo-vision / smart-add-image, enforces payload/cooldown guards, and rejects unconfigured vision with 503', async () => {
+    const sampleImage = toJpegDataUrl(buildSyntheticJpeg({ width: 640, height: 480 }))
+    const requestId = makeUuid(501)
+
+    // 1. Text-only server reports smartAddImage.enabled = false and returns 503 smart_add_image_unavailable
+    const textOnly = makeTestApp('node-sqlite', {
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        DEEPSEEK_API_KEY: 'ds-only',
+      },
+      fetchImpl: async (_input, init) => {
+        const { uid, clientId } = JSON.parse(String(init?.body))
+        return Response.json({
+          uid,
+          clientId,
+          active: true,
+          membershipActive: true,
+        })
+      },
+    })
+    try {
+      const ent = await textOnly.app.request('/v1/todos/entitlements', {
+        headers: { Authorization: 'Bearer uid-member.todo-web' },
+      })
+      expect(await ent.json()).toMatchObject({
+        smartAddImage: { enabled: false, maxImageBytes: MAX_SMART_ADD_IMAGE_BYTES },
+      })
+      const unavail = await textOnly.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: sampleImage, today: '2026-12-17', requestId }),
+      })
+      expect(unavail.status).toBe(503)
+      expect(await unavail.json()).toMatchObject({ error: 'smart_add_image_unavailable' })
+
+      // Empty request without text/image returns 400; text-only > 16 KiB returns 413
+      const emptyReq = await textOnly.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ today: '2026-12-17' }),
+      })
+      expect(emptyReq.status).toBe(400)
+
+      const hugeTextOnly = await textOnly.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: 'a'.repeat(17_000),
+          today: '2026-12-17',
+        }),
+      })
+      expect(hugeTextOnly.status).toBe(413)
+    }
+    finally {
+      textOnly.cleanup()
+    }
+
+    // 2. Vision points signed runtime contract + distinct limits/secrets + shared cooldown
+    const textSecret = 'text-signing-secret-123456789012345678'
+    const visionSecret = 'vision-signing-secret-1234567890123456'
+    let now = 1_700_000_000_000
+    let runtimeStatus = 200
+    const runtimeCalls: Array<{ appId: string, capability: string, input: Record<string, unknown>, maxMicroPoints: number }> = []
+    const pointsCtx = makeTestApp('node-sqlite', {
+      now: () => now,
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        TODO_AI_SIGNING_SECRET: textSecret,
+        TODO_AI_MAX_MICRO_POINTS: '5000',
+        TODO_AI_VISION_SIGNING_SECRET: visionSecret,
+        TODO_AI_VISION_MAX_MICRO_POINTS: '20000',
+      },
+      fetchImpl: async (input, init) => {
+        if (String(input) === 'https://status.internal/check') {
+          const { uid, clientId } = JSON.parse(String(init?.body))
+          return Response.json({
+            uid,
+            clientId,
+            active: true,
+            membershipActive: true,
+          })
+        }
+        expect(String(input)).toBe('http://yunlefun-ai-runtime:3000/internal/v1/ai/generate')
+        const rawBody = String(init?.body)
+        const parsed = JSON.parse(rawBody) as { appId: string, capability: string, uid: string, requestId: string, input: Record<string, unknown>, maxMicroPoints: number }
+        expect(new Headers(init?.headers).get('x-ai-signature')).toBe(
+          createHmac('sha256', visionSecret).update(['POST', '/internal/v1/ai/generate', rawBody].join('\n')).digest('hex'),
+        )
+        runtimeCalls.push({
+          appId: parsed.appId,
+          capability: parsed.capability,
+          input: parsed.input,
+          maxMicroPoints: parsed.maxMicroPoints,
+        })
+        if (runtimeStatus !== 200)
+          return Response.json({ code: 'ERR' }, { status: runtimeStatus })
+        return Response.json({
+          result: {
+            tasks: [
+              {
+                title: '周会纪要整理',
+                date: '2026-12-18',
+                time: '10:00',
+                important: true,
+              },
+            ],
+          },
+          operationId: 'op_vision_1',
+          chargedMicroPoints: 450,
+        })
+      },
+    })
+    try {
+      const unofficialEnt = await pointsCtx.app.request('/v1/todos/entitlements', {
+        headers: { Authorization: 'Bearer uid-member.augma-todo-macos' },
+      })
+      expect(await unofficialEnt.json()).toMatchObject({
+        smartAddImage: { enabled: false, maxImageBytes: MAX_SMART_ADD_IMAGE_BYTES },
+      })
+
+      const officialEnt = await pointsCtx.app.request('/v1/todos/entitlements', {
+        headers: { Authorization: 'Bearer uid-member.todo-ios' },
+      })
+      expect(await officialEnt.json()).toMatchObject({
+        smartAddImage: { enabled: true, maxImageBytes: MAX_SMART_ADD_IMAGE_BYTES },
+      })
+
+      // Unofficial client rejected even with valid image
+      const unoffRes = await pointsCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.augma-todo-macos', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: sampleImage, today: '2026-12-17', requestId }),
+      })
+      expect(unoffRes.status).toBe(403)
+
+      // Vision uses vision maxMicroPoints (20000), not text maxMicroPoints (5000)
+      const mismatchedLegacy = await pointsCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-ios', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: sampleImage,
+          today: '2026-12-17',
+          requestId,
+          maxMicroPoints: 5000,
+        }),
+      })
+      expect(mismatchedLegacy.status).toBe(400)
+
+      // Bad image rejected with 400 before invoking runtime
+      const badImg = await pointsCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-ios', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: 'data:image/png;base64,iVBORw0KGgo=', today: '2026-12-17', requestId }),
+      })
+      expect(badImg.status).toBe(400)
+      expect(runtimeCalls).toHaveLength(0)
+
+      const okRes = await pointsCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-ios', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: sampleImage,
+          text: '只提取明天上午',
+          today: '2026-12-17',
+          requestId,
+        }),
+      })
+      expect(okRes.status).toBe(200)
+      expect(okRes.headers.get('Yunle-Todo-Subject')).toBe('uid-member')
+      expect(await okRes.json()).toEqual({
+        tasks: [
+          {
+            title: '周会纪要整理',
+            date: '2026-12-18',
+            time: '10:00',
+            important: true,
+          },
+        ],
+        chargedMicroPoints: 450,
+        operationId: 'op_vision_1',
+      })
+      expect(runtimeCalls).toEqual([
+        {
+          appId: 'todo-vision',
+          capability: 'smart-add-image',
+          input: { image: sampleImage, text: '只提取明天上午', today: '2026-12-17' },
+          maxMicroPoints: 20000,
+        },
+      ])
+
+      // Cooldown shared across image and text for same uid
+      const textDuringCooldown = await pointsCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-ios', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          text: '买牛奶',
+          today: '2026-12-17',
+          requestId: makeUuid(502),
+        }),
+      })
+      expect(textDuringCooldown.status).toBe(429)
+
+      // Runtime 402/409/422 propagation after cooldown expires
+      for (const [idx, code] of [
+        [503, 402],
+        [504, 409],
+        [505, 422],
+      ] as const) {
+        now += 11_000
+        runtimeStatus = code
+        const errRes = await pointsCtx.app.request('/v1/todos/smart-add', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer uid-member.todo-ios', 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            image: sampleImage,
+            today: '2026-12-17',
+            requestId: makeUuid(idx),
+          }),
+        })
+        expect(errRes.status).toBe(code)
+      }
+    }
+    finally {
+      pointsCtx.cleanup()
+    }
+
+    // 3. Direct OpenAI-compatible vision mode + markdown JSON fence normalization
+    const directRequests: unknown[] = []
+    const directCtx = makeTestApp('d1', {
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        SMART_ADD_VISION_API_KEY: 'vision-direct-key',
+        SMART_ADD_VISION_BASE_URL: 'https://vision.example.com/v1',
+        SMART_ADD_VISION_MODEL: 'gpt-vision-mini',
+      },
+      fetchImpl: async (input, init) => {
+        if (String(input) === 'https://status.internal/check') {
+          const { uid, clientId } = JSON.parse(String(init?.body))
+          return Response.json({
+            uid,
+            clientId,
+            active: true,
+            membershipActive: true,
+          })
+        }
+        expect(String(input)).toBe('https://vision.example.com/v1/chat/completions')
+        expect(init?.redirect).toBe('error')
+        expect(new Headers(init?.headers).get('authorization')).toBe('Bearer vision-direct-key')
+        const parsed = JSON.parse(String(init?.body))
+        directRequests.push(parsed)
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: '```json\n{"tasks":[{"title":"缴纳水电费","date":"2026-12-20","time":"","important":false}]}\n```',
+              },
+            },
+          ],
+        })
+      },
+    })
+    try {
+      const directRes = await directCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-android', 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          image: sampleImage,
+          today: '2026-12-17',
+          requestId: makeUuid(601),
+        }),
+      })
+      expect(directRes.status).toBe(200)
+      expect(await directRes.json()).toEqual({
+        tasks: [
+          {
+            title: '缴纳水电费',
+            date: '2026-12-20',
+            time: '',
+            important: false,
+          },
+        ],
+      })
+      expect(directRequests[0]).toMatchObject({
+        model: 'gpt-vision-mini',
+        response_format: { type: 'json_object' },
+        messages: [
+          expect.objectContaining({ role: 'system' }),
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: '请提取图片中的待办事项。' },
+              {
+                type: 'image_url',
+                image_url: { url: sampleImage },
+              },
+            ],
+          },
+        ],
+      })
+    }
+    finally {
+      directCtx.cleanup()
+    }
+  })
+
+  it('accepts real baseline/progressive JPEGs, rejects malformed JPEG markers, and requires requestId in points mode', async () => {
+    const realBaseline = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDrNFtbd9EsGeCJma2jJJQEk7RRRRXnT+Jnk1Pjfqf/2Q=='
+    const realProgressive = 'data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wgARCAACAAIDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAX/xAAUAQEAAAAAAAAAAAAAAAAAAAAE/9oADAMBAAIQAxAAAAGsDE//xAAWEAEBAQAAAAAAAAAAAAAAAAACAxP/2gAIAQEAAQUCiTj/AP/EABYRAAMAAAAAAAAAAAAAAAAAAAACMf/aAAgBAwEBPwFqf//EABYRAAMAAAAAAAAAAAAAAAAAAAABMf/aAAgBAgEBPwF0/8QAGBAAAgMAAAAAAAAAAAAAAAAAAAECITL/2gAIAQEABj8ChSyj/8QAFxABAAMAAAAAAAAAAAAAAAAAAQBBYf/aAAgBAQABPyFzrLRk/9oADAMBAAIAAwAAABAL/8QAFhEAAwAAAAAAAAAAAAAAAAAAADFx/9oACAEDAQE/EG0//8QAFREBAQAAAAAAAAAAAAAAAAAAADH/2gAIAQIBAT8Qs//EABYQAQEBAAAAAAAAAAAAAAAAAAEAEf/aAAgBAQABPxBHcSpVcX//2Q=='
+    expect(validateSmartAddImage(realBaseline)).toMatchObject({ mimeType: 'image/jpeg', width: 2, height: 2 })
+    expect(validateSmartAddImage(realProgressive)).toMatchObject({ mimeType: 'image/jpeg', width: 2, height: 2 })
+
+    // Codex Cycle 1 M1 32-byte malformed payload reproduction
+    const codexMalformed = Uint8Array.from([
+      0xFF,
+      0xD8,
+      0xFF,
+      0xC0,
+      0x00,
+      0x08,
+      0x08,
+      0x00,
+      0x01,
+      0x00,
+      0x01,
+      0x03,
+      0xFF,
+      0xDA,
+      0x00,
+      0x02,
+      0x00,
+      0x01,
+      0x02,
+      0x03,
+      0x04,
+      0x05,
+      0x06,
+      0x07,
+      0xFF,
+      0xD9,
+      0x41,
+      0x42,
+      0x43,
+      0x44,
+      0xFF,
+      0xD9,
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(codexMalformed))).toThrow('invalid_image')
+
+    // Wrong SOF length (nf=3 requires len = 8 + 3*3 = 17, not 16)
+    const badSofLen = Uint8Array.from([
+      0xFF,
+      0xD8,
+      0xFF,
+      0xC0,
+      0x00,
+      0x10,
+      0x08,
+      0x00,
+      0x10,
+      0x00,
+      0x10,
+      0x03,
+      0x01,
+      0x11,
+      0x00,
+      0x02,
+      0x11,
+      0x00,
+      0x03,
+      0x11,
+      0xFF,
+      0xDA,
+      0x00,
+      0x08,
+      0x01,
+      0x01,
+      0x00,
+      0x00,
+      0x3F,
+      0x00,
+      0xFF,
+      0xD9,
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(badSofLen))).toThrow('invalid_image')
+
+    // Truncated SOS header (len = 2) and mismatched SOS length (ns=1 requires len = 8, not 4)
+    const badSosLen2 = Uint8Array.from([
+      0xFF,
+      0xD8,
+      0xFF,
+      0xC0,
+      0x00,
+      0x0B,
+      0x08,
+      0x00,
+      0x10,
+      0x00,
+      0x10,
+      0x01,
+      0x01,
+      0x11,
+      0x00,
+      0xFF,
+      0xDA,
+      0x00,
+      0x02,
+      0xFF,
+      0xD9,
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(badSosLen2))).toThrow('invalid_image')
+
+    const badSosLen4 = Uint8Array.from([
+      0xFF,
+      0xD8,
+      0xFF,
+      0xC0,
+      0x00,
+      0x0B,
+      0x08,
+      0x00,
+      0x10,
+      0x00,
+      0x10,
+      0x01,
+      0x01,
+      0x11,
+      0x00,
+      0xFF,
+      0xDA,
+      0x00,
+      0x04,
+      0x01,
+      0x00,
+      0x00,
+      0xFF,
+      0xD9,
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(badSosLen4))).toThrow('invalid_image')
+
+    // Missing DQT/DHT even with valid SOF+SOS+EOI
+    const missingTables = Uint8Array.from([
+      0xFF,
+      0xD8,
+      0xFF,
+      0xC0,
+      0x00,
+      0x0B,
+      0x08,
+      0x00,
+      0x08,
+      0x00,
+      0x08,
+      0x01,
+      0x01,
+      0x11,
+      0x00,
+      0xFF,
+      0xDA,
+      0x00,
+      0x08,
+      0x01,
+      0x01,
+      0x00,
+      0x00,
+      0x3F,
+      0x00,
+      0x00,
+      0x01,
+      0x02,
+      0x03,
+      0xFF,
+      0xD9,
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(missingTables))).toThrow('invalid_image')
+
+    // Trailing bytes after EOI and truncated 0xFF in entropy stream
+    expect(() => validateSmartAddImage(toJpegDataUrl(buildSyntheticJpeg({
+      trailingBytes: [0x01, 0x02],
+    })))).toThrow('invalid_image')
+    const validJpeg = buildSyntheticJpeg()
+    const truncatedEntropy = Uint8Array.from([
+      ...validJpeg.slice(0, -2),
+      0xFF,
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(truncatedEntropy))).toThrow('invalid_image')
+
+    // Cycle 2 M1 regressions against mutations of the real cjpeg baseline fixture:
+    const baselineRaw = Uint8Array.from(Buffer.from(realBaseline.slice('data:image/jpeg;base64,'.length), 'base64'))
+    const mutate = (fn: (b: Uint8Array) => void) => {
+      const copy = Uint8Array.from(baselineRaw)
+      fn(copy)
+      return copy
+    }
+    // 1. Undefined quantization table selector (comp 0 qtSelector = 3)
+    expect(() => validateSmartAddImage(toJpegDataUrl(mutate((b) => {
+      b[168] = 0x03
+    })))).toThrow('invalid_image')
+    // 2. Zero quantization coefficient in DQT
+    expect(() => validateSmartAddImage(toJpegDataUrl(mutate((b) => {
+      b[25] = 0x00
+    })))).toThrow('invalid_image')
+    // 3. SOF0 with 12-bit precision
+    expect(() => validateSmartAddImage(toJpegDataUrl(mutate((b) => {
+      b[160] = 12
+    })))).toThrow('invalid_image')
+    // 4. SOF1 with spectral end = 255
+    expect(() => validateSmartAddImage(toJpegDataUrl(mutate((b) => {
+      b[159] = 0xC1
+      b[621] = 0xFF
+    })))).toThrow('invalid_image')
+    // 5. Undefined Huffman table selector in SOS
+    expect(() => validateSmartAddImage(toJpegDataUrl(mutate((b) => {
+      b[614] = 0x20
+    })))).toThrow('invalid_image')
+    // 6. RST7 without DRI in entropy stream
+    const withRst7 = Uint8Array.from([
+      ...baselineRaw.slice(0, -2),
+      0xFF,
+      0xD7,
+      0x00,
+      0xFF,
+      0xD9,
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(withRst7))).toThrow('invalid_image')
+    // 7. Incomplete scan (declares 3 components in SOF but scans only 1)
+    const incompleteScan = Uint8Array.from([
+      ...baselineRaw.slice(0, 611),
+      0x00,
+      0x08,
+      0x01,
+      0x01,
+      0x00,
+      0x00,
+      0x3F,
+      0x00,
+      ...baselineRaw.slice(623),
+    ])
+    expect(() => validateSmartAddImage(toJpegDataUrl(incompleteScan))).toThrow('invalid_image')
+
+    let pointsRuntimeCalls = 0
+    const pointsReqCtx = makeTestApp('node-sqlite', {
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        TODO_AI_SIGNING_SECRET: 'x'.repeat(32),
+        TODO_AI_MAX_MICRO_POINTS: '5000',
+        TODO_AI_VISION_SIGNING_SECRET: 'v'.repeat(32),
+        TODO_AI_VISION_MAX_MICRO_POINTS: '20000',
+      },
+      fetchImpl: async (input, init) => {
+        if (String(input) === 'https://status.internal/check') {
+          const { uid, clientId } = JSON.parse(String(init?.body))
+          return Response.json({
+            uid,
+            clientId,
+            active: true,
+            membershipActive: true,
+          })
+        }
+        pointsRuntimeCalls++
+        return new Response('unexpected runtime call', { status: 500 })
+      },
+    })
+    try {
+      const textNoReqId = await pointsReqCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '买牛奶', today: '2026-12-17' }),
+      })
+      expect(textNoReqId.status).toBe(400)
+      expect((await textNoReqId.json() as { error: string }).error).toBe('invalid_request_id')
+
+      const imgNoReqId = await pointsReqCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image: realBaseline, today: '2026-12-17' }),
+      })
+      expect(imgNoReqId.status).toBe(400)
+      expect((await imgNoReqId.json() as { error: string }).error).toBe('invalid_request_id')
+      expect(pointsRuntimeCalls).toBe(0)
+    }
+    finally {
+      pointsReqCtx.cleanup()
+    }
+
+    // Direct mode preserves optional requestId for backward compatibility
+    const directOptionalCtx = makeTestApp('node-sqlite', {
+      env: {
+        EXTERNAL_ACCOUNT_STATUS_URL: 'https://status.internal/check',
+        EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-123',
+        DEEPSEEK_API_KEY: 'ds-direct-key',
+      },
+      fetchImpl: async (input, init) => {
+        if (String(input) === 'https://status.internal/check') {
+          const { uid, clientId } = JSON.parse(String(init?.body))
+          return Response.json({
+            uid,
+            clientId,
+            active: true,
+            membershipActive: true,
+          })
+        }
+        return Response.json({
+          choices: [
+            {
+              finish_reason: 'stop',
+              message: {
+                content: JSON.stringify({
+                  tasks: [
+                    {
+                      title: '买牛奶',
+                      date: '',
+                      time: '',
+                      important: false,
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+        })
+      },
+    })
+    try {
+      const directNoReqId = await directOptionalCtx.app.request('/v1/todos/smart-add', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer uid-member.todo-web', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '买牛奶', today: '2026-12-17' }),
+      })
+      expect(directNoReqId.status).toBe(200)
+    }
+    finally {
+      directOptionalCtx.cleanup()
+    }
   })
 })

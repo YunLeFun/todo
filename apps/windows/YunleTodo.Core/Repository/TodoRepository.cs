@@ -701,7 +701,9 @@ public sealed class TodoRepository : IAsyncDisposable
         DateOnly? dueDate = null,
         bool addToMyDay = false,
         DateOnly? today = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        TodoDateTime? reminderDateTime = null,
+        bool isReminderOn = false)
     {
         var trimmed = title.Trim();
         if (string.IsNullOrEmpty(trimmed))
@@ -711,6 +713,7 @@ public sealed class TodoRepository : IAsyncDisposable
         var resolvedToday = today ?? DateOnly.FromDateTime(DateTime.Now);
         var taskId = Guid.NewGuid().ToString("D").ToLowerInvariant();
         var (createdAtMs, nowIso) = AllocateStamp();
+        var hasReminder = isReminderOn && reminderDateTime is not null;
 
         var taskValue = new TodoTaskValue
         {
@@ -719,6 +722,8 @@ public sealed class TodoRepository : IAsyncDisposable
             Importance = important ? TodoImportance.High : TodoImportance.Normal,
             ListId = string.IsNullOrWhiteSpace(listId) ? null : listId.Trim().ToLowerInvariant(),
             DueDateTime = dueDate.HasValue ? TodoJson.EncodeDueDate(dueDate.Value) : null,
+            ReminderDateTime = hasReminder ? reminderDateTime : null,
+            IsReminderOn = hasReminder ? true : null,
             MyDayDate = addToMyDay ? TodoJson.FormatDateKey(resolvedToday) : null,
         };
 

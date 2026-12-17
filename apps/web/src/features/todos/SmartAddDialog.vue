@@ -1,114 +1,506 @@
 <script setup lang="ts">
-import { DialogClose, DialogContent, DialogDescription, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
-import { onBeforeUnmount, ref, watch } from 'vue'
+import type { PreparedSmartAddImage } from './smart-add-image'
+import {
+  DialogClose,
+  DialogContent,
+  DialogDescription,
+  DialogOverlay,
+  DialogPortal,
+  DialogRoot,
+  DialogTitle,
+} from 'reka-ui'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { getTodoConfig } from '@/config/env'
 import { sharedTokenManager, useAuth } from '@/features/auth'
 import { createTodoApiClient } from '@/features/sync/api-client'
+import {
+  compressImageForSmartAdd,
+  extractImageFileFromTransfer,
+  resolveEffectiveImageLimit,
+} from './smart-add-image'
 import { useTodoStore } from './store'
 import TaskStarButton from './TaskStarButton.vue'
 import { useToast } from './use-toast'
 
-interface Draft { title: string, date: string, time: string, important: boolean }
+interface Draft {
+  title: string
+  date: string
+  time: string
+  important: boolean
+}
 
-// Keep all three ledger decimals without floating point rounding or trailing zeros.
-function formatPoints(units: number) {
-  const fraction = String(units % 1000).padStart(3, '0').replace(/0+$/, '')
-  return String(Math.floor(units / 1000)) + (fraction
-    ? `.${fraction}`
-    : '')
+type MembershipCheckState = 'unknown' | 'checking' | 'member' | 'non_member' | 'unavailable'
+interface CloudImageCapability {
+  enabled: boolean
+  maxImageBytes: number
+}
+
+const MAX_INPUT_LENGTH = 2000
+const EXAMPLES = [
+  '明早 9 点开会并标为重要，顺便买牛奶',
+  '本周五前交月报，周六上午 10 点看牙医',
+  '今晚 8 点跑步，给妈妈打个电话',
+] as const
+
+async function readJsonWithSignal(response: Response, signal: AbortSignal): Promise<Record<string, unknown>> {
+  if (signal.aborted)
+    throw new DOMException('Aborted', 'AbortError')
+  return await new Promise<Record<string, unknown>>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException('Aborted', 'AbortError'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    response.json()
+      .then(
+        data => resolve((data && typeof data === 'object'
+          ? data
+          : {}) as Record<string, unknown>),
+        (err) => {
+          if (signal.aborted) {
+            reject(err instanceof Error
+              ? err
+              : new DOMException('Aborted', 'AbortError'))
+          }
+          else {
+            resolve({})
+          }
+        },
+      )
+      .finally(() => signal.removeEventListener('abort', onAbort))
+  })
 }
 
 const open = defineModel<boolean>('open', { required: true })
 const store = useTodoStore()
 const { showToast } = useToast()
-const { uid, sessionId, isAuthenticated, startLogin, authorizeSmartAdd, displayName } = useAuth()
+const { uid, sessionId, isAuthenticated, startLogin, displayName } = useAuth()
+
 const text = ref('')
-const quote = ref<{ authorized: boolean, maxMicroPoints: number }>()
-const charged = ref<number>()
 const drafts = ref<Draft[]>([])
 const busy = ref(false)
 const error = ref('')
-const controller = new AbortController()
-onBeforeUnmount(() => controller.abort())
+const membershipState = ref<MembershipCheckState>('unknown')
+const cloudImageCapability = ref<CloudImageCapability | null>(null)
+const attachedImage = ref<PreparedSmartAddImage | null>(null)
+const imageProcessing = ref(false)
+const isDraggingOver = ref(false)
+const textareaRef = shallowRef<HTMLTextAreaElement | null>(null)
+const fileInputRef = shallowRef<HTMLInputElement | null>(null)
+
+let sessionController = new AbortController()
+let preflightEpoch = 0
+let preflightPromise: Promise<MembershipCheckState> | null = null
+let imageEpoch = 0
+
+function getLocalTodayKey(): string {
+  const now = new Date()
+  return new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
+}
+
+function revokePreviewUrl(image: PreparedSmartAddImage | null) {
+  if (image?.previewUrl.startsWith('blob:') && typeof URL.revokeObjectURL === 'function')
+    URL.revokeObjectURL(image.previewUrl)
+}
+
+function clearImage() {
+  imageEpoch += 1
+  imageProcessing.value = false
+  revokePreviewUrl(attachedImage.value)
+  attachedImage.value = null
+  if (fileInputRef.value)
+    fileInputRef.value.value = ''
+}
+
+function formatBytesKb(bytes: number): string {
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`
+}
+
+const textLength = computed(() => text.value.length)
+const trimmedText = computed(() => text.value.trim())
+const cloudImageEnabled = computed(() =>
+  membershipState.value === 'member' && cloudImageCapability.value?.enabled === true,
+)
+const hasImage = computed(() => attachedImage.value !== null)
+const canRecognize = computed(() =>
+  !busy.value
+  && !imageProcessing.value
+  && isAuthenticated.value
+  && membershipState.value !== 'non_member'
+  && textLength.value <= MAX_INPUT_LENGTH
+  && (trimmedText.value.length > 0 || (hasImage.value && cloudImageEnabled.value)),
+)
+const draftsInvalid = computed(() =>
+  !drafts.value.length
+  || drafts.value.some(d => !d.title.trim() || d.title.trim().length > 200 || (Boolean(d.time) && !d.date)),
+)
+
+function resetDialogSession() {
+  preflightEpoch += 1
+  preflightPromise = null
+  cloudImageCapability.value = null
+  sessionController.abort()
+  sessionController = new AbortController()
+  clearImage()
+}
+
+onBeforeUnmount(() => {
+  resetDialogSession()
+})
+
 watch([uid, sessionId], () => {
-  controller.abort()
+  resetDialogSession()
+  drafts.value = []
+  error.value = ''
   open.value = false
 }, { flush: 'sync' })
 
-async function submit() {
+async function runPreflight(options: { force?: boolean } = {}): Promise<MembershipCheckState> {
+  if (!open.value || sessionController.signal.aborted || !isAuthenticated.value || !uid.value || !sessionId.value) {
+    membershipState.value = 'unknown'
+    cloudImageCapability.value = null
+    return 'unknown'
+  }
+  if (!options.force && preflightPromise)
+    return preflightPromise
+
+  const epoch = ++preflightEpoch
+  const expectedUid = uid.value
+  const expectedSessionId = sessionId.value
+  membershipState.value = 'checking'
+
+  const task = (async (): Promise<MembershipCheckState> => {
+    try {
+      const { apiOrigin } = getTodoConfig()
+      const client = createTodoApiClient({ apiOrigin, tokenManager: sharedTokenManager })
+      const access = await client.getEntitlements({ refresh: true, expectedUid, expectedSessionId })
+      if (epoch !== preflightEpoch || sessionController.signal.aborted || uid.value !== expectedUid || sessionId.value !== expectedSessionId)
+        return 'unknown'
+
+      let resolved: MembershipCheckState
+      if (access.tier === 'member' && access.membershipActive) {
+        resolved = 'member'
+        cloudImageCapability.value = access.smartAddImage
+          ? { enabled: access.smartAddImage.enabled === true, maxImageBytes: access.smartAddImage.maxImageBytes }
+          : {
+              enabled: false,
+              maxImageBytes: resolveEffectiveImageLimit(),
+            }
+      }
+      else if (access.membershipStatus === 'unavailable') {
+        resolved = 'unavailable'
+        cloudImageCapability.value = null
+      }
+      else {
+        resolved = 'non_member'
+        cloudImageCapability.value = null
+      }
+
+      if (cloudImageCapability.value?.enabled !== true && attachedImage.value)
+        clearImage()
+
+      membershipState.value = resolved
+      return resolved
+    }
+    catch {
+      if (epoch === preflightEpoch && !sessionController.signal.aborted) {
+        membershipState.value = 'unavailable'
+        cloudImageCapability.value = null
+      }
+      preflightPromise = null
+      return 'unavailable'
+    }
+  })()
+
+  preflightPromise = task
+  return task
+}
+
+watch(
+  [open, isAuthenticated, uid, sessionId],
+  async ([isOpen, authed]) => {
+    if (!isOpen) {
+      preflightEpoch += 1
+      preflightPromise = null
+      cloudImageCapability.value = null
+      sessionController.abort()
+      sessionController = new AbortController()
+      clearImage()
+      return
+    }
+    error.value = ''
+    if (authed) {
+      void runPreflight({ force: true })
+      await nextTick()
+      if (!drafts.value.length && membershipState.value !== 'non_member')
+        textareaRef.value?.focus()
+    }
+    else {
+      membershipState.value = 'unknown'
+      cloudImageCapability.value = null
+      clearImage()
+    }
+  },
+  { immediate: true },
+)
+
+async function handleSelectImage(file: File | Blob, filename?: string) {
   if (busy.value)
     return
   error.value = ''
-  busy.value = true
-  let pendingCharge = false
+
+  if (!isAuthenticated.value || !uid.value || !sessionId.value) {
+    error.value = '请先登录会员账号'
+    return
+  }
+
+  let currentMembership = membershipState.value
+  if (currentMembership === 'unknown' || currentMembership === 'checking') {
+    currentMembership = preflightPromise
+      ? await preflightPromise
+      : await runPreflight({ force: true })
+  }
+
+  if (currentMembership === 'non_member') {
+    error.value = '智能添加仅对会员账号开放'
+    return
+  }
+  if (currentMembership !== 'member' || cloudImageCapability.value?.enabled !== true) {
+    error.value = '当前服务端暂未开启云端识图功能'
+    return
+  }
+
+  const epoch = ++imageEpoch
   const expectedUid = uid.value
   const expectedSessionId = sessionId.value
-  function checkSession() {
-    if (!open.value || controller.signal.aborted || !isAuthenticated.value || uid.value !== expectedUid || sessionId.value !== expectedSessionId || store.activeUid !== expectedUid)
-      throw new Error('请确认已登录正确账号并完成同步')
+  const maxBytes = resolveEffectiveImageLimit(cloudImageCapability.value?.maxImageBytes)
+  imageProcessing.value = true
+
+  try {
+    const prepared = await compressImageForSmartAdd(file, {
+      maxBytes,
+      filename: filename || (file instanceof File
+        ? file.name
+        : 'clipboard.jpg'),
+    })
+    if (
+      !open.value
+      || sessionController.signal.aborted
+      || epoch !== imageEpoch
+      || uid.value !== expectedUid
+      || sessionId.value !== expectedSessionId
+    ) {
+      revokePreviewUrl(prepared)
+      return
+    }
+    revokePreviewUrl(attachedImage.value)
+    attachedImage.value = prepared
   }
+  catch (e) {
+    if (epoch === imageEpoch && open.value) {
+      error.value = e instanceof Error
+        ? e.message
+        : '图片处理失败，请更换图片重试'
+    }
+  }
+  finally {
+    if (epoch === imageEpoch)
+      imageProcessing.value = false
+  }
+}
+
+function handleFileInputChange(event: Event) {
+  const input = event.target as HTMLInputElement
+  const file = input.files?.[0] ?? null
+  input.value = ''
+  if (file)
+    void handleSelectImage(file, file.name)
+}
+
+function handlePaste(event: ClipboardEvent) {
+  const file = extractImageFileFromTransfer(event.clipboardData?.items ?? null, event.clipboardData?.files ?? null)
+  if (!file)
+    return
+  event.preventDefault()
+  void handleSelectImage(file, file.name || 'clipboard-image')
+}
+
+function handleDrop(event: DragEvent) {
+  isDraggingOver.value = false
+  const file = extractImageFileFromTransfer(event.dataTransfer?.items ?? null, event.dataTransfer?.files ?? null)
+  if (!file)
+    return
+  void handleSelectImage(file, file.name || 'dropped-image')
+}
+
+function applyExample(sample: string) {
+  text.value = sample
+  error.value = ''
+  void nextTick(() => textareaRef.value?.focus())
+}
+
+function addBlankDraft() {
+  if (drafts.value.length >= 20)
+    return
+  drafts.value.push({
+    title: '',
+    date: '',
+    time: '',
+    important: false,
+  })
+}
+
+function handleDraftDateChange(draft: Draft) {
+  if (!draft.date)
+    draft.time = ''
+}
+
+function handleDraftTimeChange(draft: Draft) {
+  if (draft.time && !draft.date)
+    draft.date = getLocalTodayKey()
+}
+
+function clearDraftDate(draft: Draft) {
+  draft.date = ''
+  draft.time = ''
+}
+
+async function submit() {
+  if (busy.value || imageProcessing.value)
+    return
+
+  error.value = ''
+  const expectedUid = uid.value
+  const expectedSessionId = sessionId.value
+  const activeSessionSignal = sessionController.signal
+  const imageSnapshot = attachedImage.value?.dataUrl ?? null
+  const textSnapshot = trimmedText.value
+  const rawLengthSnapshot = textLength.value
+
+  function checkSession() {
+    if (
+      !open.value
+      || activeSessionSignal.aborted
+      || !isAuthenticated.value
+      || uid.value !== expectedUid
+      || sessionId.value !== expectedSessionId
+      || store.activeUid !== expectedUid
+    ) {
+      throw new Error('请确认已登录正确账号并完成同步')
+    }
+  }
+
+  busy.value = true
   try {
     if (!expectedUid || !expectedSessionId)
       throw new Error('请先登录会员账号')
     checkSession()
-    const { apiOrigin } = getTodoConfig()
-    const client = createTodoApiClient({ apiOrigin, tokenManager: sharedTokenManager })
-    const access = await client.getEntitlements({ refresh: true, expectedUid, expectedSessionId })
-    if (access.membershipStatus === 'unavailable')
-      throw new Error('暂时无法验证会员身份')
-    if (access.tier !== 'member' || !access.membershipActive)
-      throw new Error('智能添加仅限会员使用')
-    checkSession()
+
     if (!drafts.value.length) {
-      const points = access.smartAddPoints
-      if (points && (!points.authorized || !quote.value?.authorized || points.maxMicroPoints !== quote.value.maxMicroPoints)) {
-        quote.value = points
-        return
+      if (membershipState.value === 'non_member')
+        throw new Error('智能添加仅限会员使用')
+
+      let currentMembership: MembershipCheckState = membershipState.value
+      if (currentMembership !== 'member') {
+        currentMembership = preflightPromise
+          ? await preflightPromise
+          : await runPreflight({ force: true })
       }
-      if (!points && quote.value) {
-        quote.value = undefined
-        throw new Error('识别渠道已变化，请重新确认')
-      }
-      quote.value = undefined
-      charged.value = undefined
+      checkSession()
+
+      if (currentMembership === 'unavailable')
+        throw new Error('暂时无法验证会员身份，请稍后重试')
+      if (currentMembership !== 'member')
+        throw new Error('智能添加仅限会员使用')
+
+      if (imageSnapshot !== null && cloudImageCapability.value?.enabled !== true)
+        throw new Error('当前服务端暂未开启云端识图功能')
+
+      if (rawLengthSnapshot > MAX_INPUT_LENGTH)
+        throw new Error(`补充说明长度不能超过 ${MAX_INPUT_LENGTH} 个字符`)
+      if (imageSnapshot === null && !textSnapshot)
+        throw new Error(`请输入 1 到 ${MAX_INPUT_LENGTH} 个字符`)
+
       const token = await sharedTokenManager.getAccessToken({ expectedUid, expectedSessionId })
       checkSession()
-      const now = new Date()
-      const today = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 10)
-      const confirmation = points
-        ? {
-            requestId: crypto.randomUUID(),
-            maxMicroPoints: points.maxMicroPoints,
-          }
-        : {}
-      pendingCharge = !!points
-      const response = await fetch(`${apiOrigin}/v1/todos/smart-add`, {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: text.value.trim(),
-          today,
-          ...confirmation,
-        }),
-        signal: controller.signal,
-        redirect: 'error',
-      })
-      const result = await response.json()
-      checkSession()
-      if (!response.ok && response.status < 500)
-        pendingCharge = false
-      if (!response.ok)
-        throw new Error(result.message || '识别失败，请稍后重试')
-      if (response.headers.get('Yunle-Todo-Subject') !== expectedUid || !Array.isArray(result.tasks) || !result.tasks.length || result.tasks.length > 20)
-        throw new Error('无法核对识别结果，请重试')
-      if (points) {
-        if (!Number.isSafeInteger(result.chargedMicroPoints) || result.chargedMicroPoints < 0 || result.chargedMicroPoints > points.maxMicroPoints)
-          throw new Error('无法核对点数')
-        charged.value = result.chargedMicroPoints
+
+      const requestController = new AbortController()
+      let timedOut = false
+      const onSessionAbort = () => requestController.abort()
+      activeSessionSignal.addEventListener('abort', onSessionAbort, { once: true })
+      const timer = globalThis.setTimeout(
+        () => {
+          timedOut = true
+          requestController.abort()
+        },
+        imageSnapshot !== null
+          ? 65_000
+          : 45_000,
+      )
+
+      const { apiOrigin } = getTodoConfig()
+      const requestBody: Record<string, string> = {
+        today: getLocalTodayKey(),
+        requestId: crypto.randomUUID(),
       }
-      drafts.value = result.tasks.map((task: Draft) => ({ ...task, important: task.important === true }))
+      if (textSnapshot)
+        requestBody.text = textSnapshot
+      if (imageSnapshot !== null)
+        requestBody.image = imageSnapshot
+
+      let response: Response
+      let result: Record<string, unknown>
+      try {
+        response = await fetch(`${apiOrigin}/v1/todos/smart-add`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify(requestBody),
+          signal: requestController.signal,
+          redirect: 'error',
+        })
+        result = await readJsonWithSignal(response, requestController.signal)
+      }
+      catch (err) {
+        if (timedOut)
+          throw new Error('识别超时，请稍后重试')
+        if (activeSessionSignal.aborted)
+          throw new Error('登录状态已变化，请重新尝试')
+        throw err
+      }
+      finally {
+        globalThis.clearTimeout(timer)
+        activeSessionSignal.removeEventListener('abort', onSessionAbort)
+      }
+      checkSession()
+
+      if (!response.ok) {
+        throw new Error(typeof result.message === 'string' && result.message
+          ? result.message
+          : '识别失败，请稍后重试')
+      }
+
+      if (
+        response.headers.get('Yunle-Todo-Subject') !== expectedUid
+        || !Array.isArray(result.tasks)
+        || !result.tasks.length
+        || result.tasks.length > 20
+      ) {
+        throw new Error('未能识别有效待办，请调整内容后重试')
+      }
+
+      drafts.value = result.tasks.map((task: Draft) => ({
+        title: String(task.title ?? ''),
+        date: typeof task.date === 'string'
+          ? task.date
+          : '',
+        time: typeof task.time === 'string'
+          ? task.time
+          : '',
+        important: task.important === true,
+      }))
       return
     }
+
+    if (draftsInvalid.value)
+      throw new Error('请检查待办标题和日期设置')
+
     const count = drafts.value.length
     while (drafts.value.length) {
       checkSession()
@@ -117,26 +509,22 @@ async function submit() {
         ? { dateTime: `${draft.date}T${draft.time}:00`, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
         : null
       const saved = await store.createTask({
-        title: draft.title,
+        title: draft.title.trim(),
         listId: '',
         important: draft.important,
         myDayDate: null,
         dueDate: draft.date || undefined,
         reminderDateTime: reminder,
-        isReminderOn: !!reminder,
+        isReminderOn: Boolean(reminder),
       })
       if (!saved)
         throw new Error('保存失败，请检查剩余待办后重试')
       drafts.value.shift()
     }
-    showToast({ message: `已添加 ${count} 项到收集箱`, tone: 'success' })
+    showToast({ message: `已添加 ${count} 条待办到收集箱`, tone: 'success' })
     open.value = false
   }
   catch (e) {
-    if (pendingCharge) {
-      error.value = '无法确认本次识别结果，请先核对 AI 点数明细，避免重复扣点'
-      return
-    }
     error.value = e instanceof Error
       ? e.message
       : '操作失败，请重试'
@@ -151,65 +539,314 @@ async function submit() {
   <DialogRoot :open="open" @update:open="value => { if (!busy) open = value }">
     <DialogPortal>
       <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
-      <DialogContent class="text-fg p-5 border border-border rounded-ylf-lg bg-surface max-h-[85dvh] max-w-520px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed overflow-y-auto z-ylf-modal -translate-x-1/2 -translate-y-1/2">
-        <div class="flex items-center justify-between">
-          <DialogTitle class="text-lg font-bold">
-            智能添加 · 会员
-          </DialogTitle>
-          <DialogClose :disabled="busy" aria-label="关闭" class="i-lucide-x size-5" />
-        </div>
-        <DialogDescription class="text-sm text-fg-muted my-3">
-          {{ drafts.length ? '请核对后添加到收集箱。填写具体时间会开启提醒。' : '将输入文字和今天的日期发送给 DeepSeek，识别后由你确认。' }}
-        </DialogDescription>
-        <button v-if="!isAuthenticated" @click="startLogin()">
-          登录会员账号
-        </button>
-        <form v-else @submit.prevent="submit">
-          <fieldset :disabled="busy" class="flex flex-col gap-3 min-w-0">
-            <span class="text-xs text-fg-muted">当前账号 · {{ displayName || uid }}</span>
-            <textarea v-if="!drafts.length" v-model="text" maxlength="2000" rows="6" required aria-label="待办内容" placeholder="明早九点开会并标为重要，再买点牛奶…" />
-            <div v-for="(draft, i) in drafts" :key="i" class="flex flex-col gap-2">
+      <DialogContent
+        class="text-fg p-5 border border-border rounded-ylf-lg bg-surface max-h-[88dvh] max-w-540px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed overflow-y-auto z-ylf-modal sm:p-6 focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        @interact-outside="e => { if (busy) e.preventDefault() }"
+        @escape-key-down="e => { if (busy) e.preventDefault() }"
+      >
+        <div class="flex gap-3 items-start justify-between">
+          <div class="flex gap-2.5 items-center">
+            <span class="text-brand rounded-ylf-sm bg-brand-soft shrink-0 grid size-9 place-items-center">
+              <span class="i-lucide-sparkles size-4.5" />
+            </span>
+            <div>
               <div class="flex gap-2 items-center">
-                <input v-model="draft.title" aria-label="待办标题" required maxlength="200">
-                <TaskStarButton class="opacity-100!" :important="draft.important" @toggle="draft.important = !draft.important" />
+                <DialogTitle class="text-base font-semibold">
+                  智能添加
+                </DialogTitle>
+                <span class="text-[11px] text-brand font-medium px-2 py-0.5 rounded-full bg-brand-soft">
+                  会员
+                </span>
               </div>
-              <div class="flex gap-2 items-center">
-                <input v-model="draft.date" type="date" aria-label="日期" :required="!!draft.time">
-                <input v-model="draft.time" type="time" aria-label="提醒时间">
-                <button type="button" class="text-sm shrink-0" @click="drafts.splice(i, 1)">
-                  移除
+              <DialogDescription class="text-xs text-fg-muted mt-0.5">
+                {{ drafts.length ? '核对并调整后添加到收集箱' : '输入文字、语音听写或粘贴 / 拖拽图片，自动拆分为待办' }}
+              </DialogDescription>
+            </div>
+          </div>
+
+          <DialogClose
+            :disabled="busy"
+            aria-label="关闭"
+            class="text-fg-muted rounded-ylf-sm shrink-0 grid size-8 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/6 disabled:opacity-40"
+          >
+            <span class="i-lucide-x size-4.5" />
+          </DialogClose>
+        </div>
+
+        <div v-if="!isAuthenticated" class="mt-5 p-5 text-center border border-border/80 rounded-ylf-sm bg-bg-soft/60 space-y-3">
+          <p class="text-sm text-fg-muted">
+            智能添加仅限云乐坊会员使用，请先登录后继续。
+          </p>
+          <button
+            type="button"
+            class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand cursor-pointer transition hover:bg-brand-hover"
+            @click="startLogin()"
+          >
+            登录云乐坊账号
+          </button>
+        </div>
+
+        <form v-else class="mt-4" @submit.prevent="submit">
+          <fieldset :disabled="busy" class="flex flex-col gap-3.5 min-w-0">
+            <div
+              v-if="membershipState === 'non_member' && !drafts.length"
+              class="p-3.5 border border-warning/30 rounded-ylf-sm bg-warning-soft/50 flex flex-wrap gap-3 items-center justify-between"
+            >
+              <div class="space-y-0.5">
+                <p class="text-sm text-fg font-medium">
+                  智能添加仅对会员账号开放
+                </p>
+                <p class="text-xs text-fg-muted">
+                  当前账号：{{ displayName || uid }}。开通或续费会员后可点击重新检查。
+                </p>
+              </div>
+              <button
+                type="button"
+                class="text-xs text-fg font-medium px-3 py-1.5 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
+                @click="runPreflight({ force: true })"
+              >
+                重新检查
+              </button>
+            </div>
+
+            <template v-if="!drafts.length">
+              <div
+                class="border border-border rounded-ylf-sm bg-[var(--todo-well-bg)] transition focus-within:border-brand focus-within:bg-surface"
+                :class="isDraggingOver ? 'ring-2 ring-brand/45 bg-brand-soft/15' : ''"
+                @dragover.prevent="isDraggingOver = true"
+                @dragleave.self="isDraggingOver = false"
+                @drop.prevent="handleDrop"
+              >
+                <input
+                  ref="fileInputRef"
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/*"
+                  class="hidden"
+                  @change="handleFileInputChange"
+                >
+
+                <textarea
+                  ref="textareaRef"
+                  v-model="text"
+                  maxlength="2000"
+                  :required="!attachedImage"
+                  rows="4"
+                  aria-label="待办内容"
+                  :placeholder="attachedImage ? '补充说明（可选），如「只保留本周」…' : '输入待办，或粘贴 / 拖拽图片…'"
+                  class="text-sm text-fg leading-relaxed px-3.5 pb-2 pt-3 outline-none bg-transparent w-full resize-y"
+                  @paste="handlePaste"
+                  @keydown.meta.enter.prevent="canRecognize && submit()"
+                  @keydown.ctrl.enter.prevent="canRecognize && submit()"
+                />
+
+                <div
+                  v-if="attachedImage"
+                  class="px-3 pb-2.5 flex gap-2.5 items-center justify-between"
+                >
+                  <div class="p-1.5 rounded-ylf-xs bg-bg-soft/80 flex flex-1 gap-2.5 min-w-0 items-center">
+                    <img
+                      :src="attachedImage.previewUrl || attachedImage.dataUrl"
+                      :alt="attachedImage.name"
+                      class="rounded-ylf-2xs bg-surface shrink-0 size-10 object-cover"
+                    >
+                    <div class="min-w-0 space-y-0.5">
+                      <p class="text-xs text-fg font-medium truncate">
+                        {{ attachedImage.name }}
+                      </p>
+                      <p class="text-[11px] text-fg-muted tabular-nums">
+                        {{ attachedImage.width }} × {{ attachedImage.height }} · {{ formatBytesKb(attachedImage.sizeBytes) }}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="移除图片"
+                    class="text-xs text-fg-muted rounded-ylf-xs shrink-0 grid size-7 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft/60"
+                    @click="clearImage()"
+                  >
+                    <span class="i-lucide-x size-3.5" />
+                  </button>
+                </div>
+
+                <div class="text-xs text-fg-muted px-3 py-2 border-t border-border/50 flex flex-wrap gap-2 items-center justify-between">
+                  <div class="flex flex-wrap gap-2 items-center">
+                    <button
+                      type="button"
+                      :disabled="!cloudImageEnabled || imageProcessing"
+                      :title="cloudImageEnabled ? '上传截图或日程表（也支持 Ctrl/⌘+V 粘贴或拖拽）' : '暂未开启识图'"
+                      class="text-xs text-fg px-2.5 py-1 rounded-ylf-xs bg-fg/5 inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-fg/10 disabled:opacity-45 disabled:cursor-not-allowed"
+                      @click="fileInputRef?.click()"
+                    >
+                      <span v-if="imageProcessing" class="i-lucide-loader-2 size-3.5 motion-safe:animate-spin" />
+                      <span v-else class="i-lucide-image-plus text-brand size-3.5" />
+                      <span>{{ imageProcessing ? '压缩中…' : attachedImage ? '更换图片' : '识图添加' }}</span>
+                    </button>
+                    <span v-if="cloudImageCapability && !cloudImageCapability.enabled" class="text-[11px] text-fg-muted">
+                      暂未开启识图
+                    </span>
+                  </div>
+                  <div class="flex gap-2.5 items-center">
+                    <span v-if="textLength > 0" :class="textLength > MAX_INPUT_LENGTH ? 'text-danger-text font-medium tabular-nums' : 'tabular-nums'">
+                      {{ textLength }} / {{ MAX_INPUT_LENGTH }}
+                    </span>
+                    <span class="text-[11px] text-fg-muted/80">
+                      ⌘/Ctrl ↵
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div v-if="!trimmedText && !attachedImage" class="space-y-1.5">
+                <p class="text-[11px] text-fg-muted">
+                  示例
+                </p>
+                <div class="flex flex-wrap gap-1.5">
+                  <button
+                    v-for="sample in EXAMPLES"
+                    :key="sample"
+                    type="button"
+                    class="text-xs text-fg-muted px-2.5 py-1 text-left border border-transparent rounded-full bg-bg-soft/65 cursor-pointer transition hover:text-fg hover:border-border/80 hover:bg-brand-soft/35"
+                    @click="applyExample(sample)"
+                  >
+                    {{ sample }}
+                  </button>
+                </div>
+              </div>
+            </template>
+
+            <template v-else>
+              <div class="flex gap-2 items-center justify-between">
+                <div class="flex gap-2 items-center">
+                  <span class="text-sm font-medium">
+                    已识别 {{ drafts.length }} 条待办
+                  </span>
+                  <span class="text-xs text-fg-muted px-2 py-0.5 rounded-full bg-bg-soft">
+                    收集箱
+                  </span>
+                </div>
+                <button
+                  v-if="drafts.length < 20"
+                  type="button"
+                  class="text-xs text-brand font-medium px-2.5 py-1 rounded-ylf-xs cursor-pointer transition hover:bg-brand-soft/60"
+                  @click="addBlankDraft()"
+                >
+                  + 加一条
+                </button>
+              </div>
+
+              <div class="space-y-2.5">
+                <div
+                  v-for="(draft, i) in drafts"
+                  :key="i"
+                  class="p-3 border border-border/80 rounded-ylf-sm bg-bg-soft/45 space-y-2.5"
+                >
+                  <div class="flex gap-1.5 items-center">
+                    <input
+                      v-model="draft.title"
+                      aria-label="待办标题"
+                      placeholder="输入待办标题…"
+                      required
+                      maxlength="200"
+                      class="text-sm text-fg px-2.5 py-1.5 outline-none border border-border/75 rounded-ylf-xs bg-surface flex-1 min-w-0 focus:border-brand"
+                    >
+                    <TaskStarButton
+                      class="opacity-100!"
+                      :important="draft.important"
+                      @toggle="draft.important = !draft.important"
+                    />
+                    <button
+                      type="button"
+                      aria-label="移除"
+                      class="text-fg-muted rounded-ylf-xs shrink-0 grid size-8 cursor-pointer transition place-items-center hover:text-danger-text hover:bg-danger-soft/60"
+                      @click="drafts.splice(i, 1)"
+                    >
+                      <span class="i-lucide-trash-2 size-4" />
+                    </button>
+                  </div>
+
+                  <div class="flex flex-wrap gap-2 items-center">
+                    <div class="flex gap-1 items-center">
+                      <input
+                        v-model="draft.date"
+                        type="date"
+                        aria-label="日期"
+                        :required="Boolean(draft.time)"
+                        class="text-xs text-fg px-2.5 py-1.5 outline-none border border-border/75 rounded-ylf-xs bg-surface focus:border-brand"
+                        @change="handleDraftDateChange(draft)"
+                      >
+                      <button
+                        v-if="draft.date"
+                        type="button"
+                        aria-label="清除日期"
+                        class="text-fg-muted rounded-ylf-xs grid size-7 cursor-pointer transition place-items-center hover:text-fg hover:bg-fg/6"
+                        @click="clearDraftDate(draft)"
+                      >
+                        <span class="i-lucide-x size-3.5" />
+                      </button>
+                    </div>
+                    <input
+                      v-model="draft.time"
+                      type="time"
+                      aria-label="提醒时间"
+                      class="text-xs text-fg px-2.5 py-1.5 outline-none border border-border/75 rounded-ylf-xs bg-surface focus:border-brand"
+                      @change="handleDraftTimeChange(draft)"
+                    >
+                  </div>
+                </div>
+              </div>
+            </template>
+
+            <p v-if="error" role="alert" class="text-xs text-danger-text px-3 py-2 border border-danger/25 rounded-ylf-xs bg-danger-soft">
+              {{ error }}
+            </p>
+
+            <div class="pt-1 flex flex-wrap gap-2 items-center justify-between">
+              <p class="text-[11px] text-fg-muted">
+                <template v-if="!drafts.length && attachedImage">
+                  图片已去除元数据，仅用于云端识别，不保存原图
+                </template>
+                <template v-else-if="!drafts.length">
+                  云端拆解，保存前可逐项核对
+                </template>
+                <template v-else>
+                  填写具体时间将自动开启提醒
+                </template>
+              </p>
+
+              <div class="ml-auto flex gap-2 items-center">
+                <button
+                  v-if="drafts.length"
+                  type="button"
+                  class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
+                  @click="drafts = []; error = ''"
+                >
+                  返回修改
+                </button>
+                <DialogClose v-else as-child>
+                  <button
+                    type="button"
+                    class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
+                  >
+                    取消
+                  </button>
+                </DialogClose>
+
+                <button
+                  type="submit"
+                  :disabled="busy || imageProcessing || (!drafts.length ? !canRecognize : draftsInvalid)"
+                  class="text-xs text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-50 disabled:cursor-not-allowed"
+                >
+                  <span v-if="busy" class="i-lucide-loader-2 size-3.5 motion-safe:animate-spin" />
+                  <span v-else-if="!drafts.length" class="i-lucide-sparkles size-3.5" />
+                  <span>
+                    {{ busy ? (drafts.length ? '正在添加…' : '正在拆解…') : drafts.length ? `添加 ${drafts.length} 条待办` : '开始识别' }}
+                  </span>
                 </button>
               </div>
             </div>
-            <p v-if="quote?.authorized">
-              本次最多使用 {{ formatPoints(quote.maxMicroPoints) }} AI 点。识别成功即按用量扣点，是否保存不影响费用。
-            </p>
-            <p v-else-if="quote">
-              授权将跳转到登录页，当前输入不会保留。
-            </p>
-            <p v-if="charged != null && drafts.length">
-              本次识别已扣 {{ formatPoints(charged) }} AI 点。
-            </p>
-            <p v-if="error" role="alert" class="text-sm text-danger-text">
-              {{ error }}
-            </p>
-            <button v-if="drafts.length" type="button" @click="drafts = []; error = ''">
-              重新输入
-            </button>
-            <button v-if="quote && !quote.authorized" type="button" @click="authorizeSmartAdd()">
-              授权使用 AI 点数
-            </button>
-            <button v-else type="submit" class="text-white font-medium py-2 rounded-ylf-sm bg-blue-600 disabled:opacity-50" :disabled="busy || (!drafts.length && !text.trim()) || drafts.some(t => !t.title.trim())">
-              {{ busy ? '处理中…' : drafts.length ? `添加 ${drafts.length} 项` : quote ? '确认使用 AI 点数识别' : '发送给 DeepSeek 识别' }}
-            </button>
           </fieldset>
         </form>
       </DialogContent>
     </DialogPortal>
   </DialogRoot>
 </template>
-
-<style scoped>
-input, textarea { min-width: 0; padding: 8px; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 8px; background: transparent; }
-input { flex: 1; }
-</style>

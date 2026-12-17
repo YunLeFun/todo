@@ -153,11 +153,9 @@ nonisolated final class OAuthClient: Sendable {
         state: String,
         nonce: String,
         codeChallenge: String,
-        prompt: String? = nil,
-        aiPoints: Bool = false
+        prompt: String? = nil
     ) -> URL {
         var configForBuild = sdkConfig
-        if aiPoints { configForBuild.scopes.append("todos:ai") }
         if redirectUri != sdkConfig.redirect.uriString {
             configForBuild.redirect = Self.parseRedirect(redirectUri, fallback: sdkConfig.redirect)
         }

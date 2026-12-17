@@ -26,7 +26,7 @@
 | **清单 / 清单分组 / 子步骤** | **不限** | **不限** | **不限** |
 | **云乐坊共享云盘容量** | 对齐主站动态下发（默认 **100 MiB**，与云乐坊其他 App 共享额度） | 对齐主站动态下发（默认 **1 GiB** + 扩容/赠送叠加，全站共享） | 由实例 `TODO_ATTACHMENT_*` 或外部账本配置 |
 | **待办图片附件** | 单图上限 **10 MiB**、每任务 **20 张**（受共享云盘余额约束） | 同左 | 同左 |
-| **智能添加** | 不可用 | Apple 本机识别不扣点。云端按部署配置，公共点数模式须单独授权并逐次确认上限，详见[智能添加](api.md#公共-ai-点数模式) | 不可用 |
+| **智能添加** | 不可用 | 五端原生可用（支持文本与识图添加）：Apple 本机识别与 OCR 不上传云端，云端识别按部署配置执行，详见[智能添加](api.md#会员智能添加) | 不可用 |
 | **微软 To Do 搬家** | **Web 端短效只读授权并可重复单向搬家（免费、自动去重；默认不勾选已完成、受 1,000 条防滥用上限校验）** | 在免费单向搬家基础上，额外开放**搬家时无状态一次性图片附件转存云盘**（不保存微软刷新令牌） | 已配置即全开放 |
 | **Dot. 墨水屏** | Web 配置保存、实时预览、**手动推送（默认 60 秒冷却）** | 任一端提交云端变更后**自动推送**（含微软托管导入后的变更） | 已配置即全开放 |
 
@@ -43,6 +43,7 @@
   - `membershipStatus`: `'not_applicable' | 'active' | 'inactive' | 'unavailable'`
   - `limits.maxTasks`: `number | null`（普通用户默认 `1000`，会员/自建/上游不可用时为 `null`）
   - `features`: `microsoftManagedSync`、`microsoftAttachmentImport`、`dotAutoPush`、`dotManualPush`、`dotManualPushCooldownSeconds`
+  - `smartAddImage`: `{ enabled: boolean, maxImageBytes: number }`（云端识图可用状态与单图字节上限；客户端按 `enabled === true` fail-closed 启用云端图片直传）
   - `usage`: `{ activeTasks, totalLiveTasks, totalLiveLists }`
   - `attachments`: `{ enabled, maxUploadBytes, maxPerTask, quotaUnavailable?, quota: { quotaBytes, usedBytes, todoUsedBytes, externalUsedBytes, reservedBytes, availableBytes, isOverQuota } | null }`
 

@@ -40,12 +40,14 @@ struct MacTodoRootView: View {
         workspace
             .toolbar {
                 ToolbarItem {
-                    Button("智能添加 · 会员", systemImage: "sparkles") { smartAddOpen = true }
+                    Button("智能添加", systemImage: "sparkles") { smartAddOpen = true }
+                        .help("智能添加（⌘⇧K）")
+                        .keyboardShortcut("k", modifiers: [.command, .shift])
                 }
             }
             .sheet(isPresented: $smartAddOpen) {
                 SmartAddView(container: container, text: "") { smartAddOpen = false }
-                    .frame(width: 510, height: 540)
+                    .frame(minWidth: 480, idealWidth: 520, minHeight: 480, idealHeight: 560)
             }
     }
 

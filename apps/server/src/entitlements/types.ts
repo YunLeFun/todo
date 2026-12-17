@@ -27,6 +27,14 @@ export interface ResolvedUserEntitlements {
 }
 
 export interface TodoEntitlementsSnapshot extends ResolvedUserEntitlements {
+  smartAddPoints?: {
+    maxMicroPoints: number
+    authorized: boolean
+  }
+  smartAddImage?: {
+    enabled: boolean
+    maxImageBytes: number
+  }
   usage: TodoUsageSummary
   attachments: {
     enabled: boolean

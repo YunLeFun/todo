@@ -259,7 +259,6 @@ export function useAuth() {
   async function beginAuthFlow(
     prompt?: AuthPrompt,
     extra?: {
-      aiPoints?: boolean
       expectedUpgradeUid?: string
       expectedUpgradeSessionId?: string
       silent?: boolean
@@ -300,9 +299,7 @@ export function useAuth() {
       createdAt: Date.now(),
     }, window.sessionStorage, getDeploymentStorageSuffix(config))
 
-    window.location.assign(buildAuthorizeUrl(extra?.aiPoints
-      ? { ...config, scopes: `${config.scopes} todos:ai` }
-      : config, {
+    window.location.assign(buildAuthorizeUrl(config, {
       redirectUri,
       state,
       nonce,
@@ -340,18 +337,6 @@ export function useAuth() {
       returnTo: options?.returnTo,
     })
     return true
-  }
-
-  async function authorizeSmartAdd() {
-    const { uid, sessionId } = snapshot.value
-    if (!uid || !sessionId)
-      return
-    return beginAuthFlow('login consent', {
-      aiPoints: true,
-      expectedUpgradeUid: uid,
-      expectedUpgradeSessionId: sessionId,
-      returnTo: '/?action=smart-add',
-    })
   }
 
   async function upgradeProfileScope(): Promise<void> {
@@ -685,7 +670,6 @@ export function useAuth() {
     canGlobalSignOut,
     startLogin,
     trySilentLogin,
-    authorizeSmartAdd,
     upgradeProfileScope,
     switchAccount,
     completeCallback,

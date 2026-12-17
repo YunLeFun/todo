@@ -970,13 +970,9 @@ nonisolated struct TodoEntitlementsUsage: Equatable, Sendable {
     var totalLiveLists: Int
 }
 
-nonisolated struct SmartAddPoints: Equatable, Sendable {
-    static func display(_ units: Int) -> String {
-        (Decimal(units) / 1000).formatted(.number.precision(.fractionLength(0...3)).grouping(.never))
-    }
-
-    let authorized: Bool
-    let maxMicroPoints: Int
+nonisolated struct TodoSmartAddImageCapability: Equatable, Sendable {
+    var enabled: Bool
+    var maxImageBytes: Int
 }
 
 nonisolated struct TodoEntitlementsSnapshot: Equatable, Sendable {
@@ -984,7 +980,25 @@ nonisolated struct TodoEntitlementsSnapshot: Equatable, Sendable {
     var membershipActive: Bool
     var membershipStatus: String // "not_applicable" | "active" | "inactive" | "unavailable"
     var limits: TodoEntitlementsLimits
+    var smartAddImage: TodoSmartAddImageCapability?
     var usage: TodoEntitlementsUsage
     var attachments: TodoEntitlementsAttachments
-    var smartAddPoints: SmartAddPoints? = nil
+
+    init(
+        tier: String,
+        membershipActive: Bool,
+        membershipStatus: String,
+        limits: TodoEntitlementsLimits,
+        smartAddImage: TodoSmartAddImageCapability? = nil,
+        usage: TodoEntitlementsUsage,
+        attachments: TodoEntitlementsAttachments
+    ) {
+        self.tier = tier
+        self.membershipActive = membershipActive
+        self.membershipStatus = membershipStatus
+        self.limits = limits
+        self.smartAddImage = smartAddImage
+        self.usage = usage
+        self.attachments = attachments
+    }
 }

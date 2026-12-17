@@ -737,9 +737,9 @@ defineExpose({
         <div class="flex shrink-0 gap-1.5 items-center sm:gap-2">
           <button
             type="button"
-            title="智能添加 · 会员"
+            title="智能添加"
             aria-label="智能添加"
-            class="text-fg-muted rounded-ylf-sm grid h-8.5 w-8.5 cursor-pointer place-items-center hover:bg-fg/5"
+            class="text-fg-muted rounded-ylf-sm grid h-8.5 w-8.5 cursor-pointer transition place-items-center hover:text-brand hover:bg-brand-soft/60"
             @click="emit('openSmartAdd')"
           >
             <span class="i-lucide-sparkles size-4.5" />

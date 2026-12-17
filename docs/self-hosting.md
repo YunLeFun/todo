@@ -209,7 +209,7 @@ pnpm macos:build
 广州生产环境由 Dokploy 的 `yunlefun-auth-hhup5l` 项目管理，Compose 文件位于 `/etc/dokploy/compose/yunlefun-auth-hhup5l/code/docker-compose.yml`。自 2026-12-16 起，认证与待办分别拥有独立网络空间。发布前核对 Dokploy 部署源和当前镜像，发布后从网关检查 `/health` 返回 200、匿名请求 `/v1/todos/sync` 返回 401，并验证账号状态查询。详见[认证发布与待办联动操作手册](https://github.com/YunLeFun/infra/blob/main/docs/runbook.md#广州认证发布与待办-api-联动)。
 
 - `issuer` 和 `resource` 同时加入 ingress 和项目专用的内部 status 网络。待办通过 `http://auth-status:3001/internal/account-status` 查询账号状态。私网别名仅配置在 status 上。认证重建无需重建待办，认证不可用期间依赖状态查询的请求仍可能失败。
-- Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 的统一域名路由（优先级 130，TLS `letsencrypt`）将请求转发至 `http://yunlefun-todo:9000`；若启用了内部存储聚合接口 `GET /internal/storage/usage`（供主站服务使用 `TODO_ATTACHMENT_QUOTA_SECRET` Bearer 鉴权调用），建议同步在 Traefik / 网关层拦截来自公网的 `/internal/*` 路径作为纵深防御。
+- Traefik 通过 `/etc/dokploy/traefik/dynamic/todo-api.yml` 的统一域名路由（优先级 130，TLS `letsencrypt`）将请求转发至 `http://yunlefun-todo:9000`；若启用了内部存储聚合接口 `GET /internal/storage/usage`（供主站服务使用 `TODO_ATTACHMENT_QUOTA_SECRET` Bearer 鉴权调用），建议同步在 Traefik / 网关层拦截来自公网的 `/internal/*` 路径作为纵深防御。如开启会员云端识图添加，还须确保反向代理允许 `/v1/todos/smart-add` 接收最大 **1.5 MB（1,500,000 字节）** 请求体并配置适当限流；若使用 `yunlefun-ai-runtime` 识图通道（`TODO_AI_VISION_SIGNING_SECRET` / `TODO_AI_VISION_MAX_MICRO_POINTS`），须确保待办容器加入同一内网，且需在 `yunlefun-ai-runtime` 上线并验证 `todo-vision` / `smart-add-image` 能力后再开启。注意在当前会员政策下，自建无真实会员权威的服务端默认返回 `tier = "self_hosted"`，不会放行需要真实会员身份的智能添加。
 
 构建独立部署产物（生产镜像统一命名为 `yunlefun/todo:<tag>`，生成的 `Dockerfile` 会在构建阶段执行 `RUN node dist/entry-node.js --check` 以校验运行时依赖与启动链路，避免缺包镜像上线）：
 

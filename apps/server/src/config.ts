@@ -16,6 +16,12 @@ export interface OAuthClientRegistration {
   displayName: string
 }
 
+export interface SmartAddVisionConfig {
+  apiKey: string
+  baseUrl: string
+  model: string
+}
+
 export interface ServerConfig {
   authMode: AuthMode
   publicOrigin: string
@@ -92,6 +98,8 @@ export interface ServerConfig {
   dotFreeManualPushCooldownSeconds: number
   deepSeekApiKey?: string
   todoPoints?: AiPointsConfig
+  todoVisionPoints?: AiPointsConfig
+  smartAddVision?: SmartAddVisionConfig
   membershipUrl: string
   membershipAuthorityUrl: string
   membershipAuthoritySecret: string
@@ -427,8 +435,66 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   if (secret || env.TODO_AI_MAX_MICRO_POINTS?.trim()) {
     if (!secret || secret.length < 32 || /\s/.test(secret) || !Number.isSafeInteger(maxMicroPoints) || maxMicroPoints < 1
       || authMode !== 'external' || externalAuthIssuer !== OFFICIAL_EXTERNAL_ISSUER || todoResource !== OFFICIAL_TODO_RESOURCE
-      || env.DEEPSEEK_API_KEY?.trim() || [membershipAuthoritySecret, integrationEncryptionKey, env.EXTERNAL_ACCOUNT_STATUS_SECRET].includes(secret)) {
+      || env.DEEPSEEK_API_KEY?.trim()
+      || [
+        membershipAuthoritySecret,
+        integrationEncryptionKey,
+        externalAccountStatusSecret,
+        env.EXTERNAL_ACCOUNT_STATUS_SECRET,
+      ].includes(secret)) {
       throw new Error('Invalid or conflicting Todo AI points configuration')
+    }
+  }
+
+  const visionSecret = env.TODO_AI_VISION_SIGNING_SECRET?.trim()
+  const visionMaxMicroPointsRaw = env.TODO_AI_VISION_MAX_MICRO_POINTS?.trim()
+  const visionMaxMicroPoints = Number(visionMaxMicroPointsRaw)
+  const visionApiKey = env.SMART_ADD_VISION_API_KEY?.trim() || ''
+  const visionBaseUrlRaw = env.SMART_ADD_VISION_BASE_URL?.trim() || ''
+  const visionModel = env.SMART_ADD_VISION_MODEL?.trim() || ''
+  const hasDirectVisionInput = Boolean(visionApiKey || visionBaseUrlRaw || visionModel)
+
+  if (visionSecret || visionMaxMicroPointsRaw) {
+    if (!visionSecret || visionSecret.length < 32 || /\s/.test(visionSecret)
+      || !visionMaxMicroPointsRaw || !Number.isSafeInteger(visionMaxMicroPoints) || visionMaxMicroPoints < 1
+      || authMode !== 'external' || externalAuthIssuer !== OFFICIAL_EXTERNAL_ISSUER || todoResource !== OFFICIAL_TODO_RESOURCE
+      || hasDirectVisionInput
+      || [
+        secret,
+        membershipAuthoritySecret,
+        integrationEncryptionKey,
+        externalAccountStatusSecret,
+        env.EXTERNAL_ACCOUNT_STATUS_SECRET,
+      ].includes(visionSecret)) {
+      throw new Error('Invalid or conflicting Todo AI vision configuration')
+    }
+  }
+
+  let smartAddVision: SmartAddVisionConfig | undefined
+  if (hasDirectVisionInput) {
+    if (secret || visionSecret)
+      throw new Error('Invalid or conflicting Todo AI vision configuration')
+    if (!visionApiKey || !visionBaseUrlRaw || !visionModel)
+      throw new Error('SMART_ADD_VISION_API_KEY, SMART_ADD_VISION_BASE_URL, and SMART_ADD_VISION_MODEL must be configured together')
+    let parsedVisionUrl: URL
+    try {
+      parsedVisionUrl = new URL(visionBaseUrlRaw)
+    }
+    catch {
+      throw new Error('SMART_ADD_VISION_BASE_URL must be a valid URL')
+    }
+    if (parsedVisionUrl.username || parsedVisionUrl.password || parsedVisionUrl.search || parsedVisionUrl.hash)
+      throw new Error('SMART_ADD_VISION_BASE_URL must not contain credentials, query strings, or fragments')
+    const isLoopbackHttp = parsedVisionUrl.protocol === 'http:'
+      && (parsedVisionUrl.hostname === '127.0.0.1' || parsedVisionUrl.hostname === 'localhost' || parsedVisionUrl.hostname === '[::1]')
+    if (parsedVisionUrl.protocol !== 'https:' && !isLoopbackHttp)
+      throw new Error('SMART_ADD_VISION_BASE_URL must use https or loopback http')
+    if (visionModel.length > 128 || !/^[\w./:-]+$/.test(visionModel))
+      throw new Error('SMART_ADD_VISION_MODEL is invalid')
+    smartAddVision = {
+      apiKey: visionApiKey,
+      baseUrl: parsedVisionUrl.toString().replace(/\/+$/, ''),
+      model: visionModel,
     }
   }
 
@@ -514,6 +580,10 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     todoPoints: secret
       ? { secret, maxMicroPoints }
       : undefined,
+    todoVisionPoints: visionSecret
+      ? { secret: visionSecret, maxMicroPoints: visionMaxMicroPoints }
+      : undefined,
+    smartAddVision,
     membershipUrl,
     membershipAuthorityUrl,
     membershipAuthoritySecret,

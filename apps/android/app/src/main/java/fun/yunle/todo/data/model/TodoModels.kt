@@ -4,7 +4,9 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import java.net.URI
 import java.text.Normalizer
 import java.time.LocalDate
+import java.time.ZoneId
 import java.util.Locale
+import java.util.UUID
 
 enum class TodoStatus(val wireValue: String) {
     NOT_STARTED("notStarted"),
@@ -828,11 +830,65 @@ data class TodoEntitlementsUsage(
     val totalLiveLists: Int,
 )
 
+data class TodoSmartAddImageCapability(
+    val enabled: Boolean,
+    val maxImageBytes: Long,
+)
+
 data class TodoEntitlementsSnapshot(
     val tier: String,
     val membershipActive: Boolean,
     val membershipStatus: String,
     val limits: TodoEntitlementsLimits,
+    val smartAddImage: TodoSmartAddImageCapability? = null,
     val usage: TodoEntitlementsUsage,
     val attachments: TodoEntitlementsAttachments,
 )
+
+data class SmartAddDraft(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val date: String = "",
+    val time: String = "",
+    val important: Boolean = false,
+) {
+    fun isValid(): Boolean {
+        val trimmed = title.trim()
+        if (trimmed.isEmpty() || trimmed.length > 200) return false
+        if (date.isEmpty()) return time.isEmpty()
+        val parsedDate = runCatching { LocalDate.parse(date) }.getOrNull() ?: return false
+        if (parsedDate.toString() != date) return false
+        if (time.isEmpty()) return true
+        return TIME_REGEX.matches(time)
+    }
+
+    fun withDate(dateKey: String?): SmartAddDraft {
+        val normalized = dateKey?.trim().orEmpty()
+        return if (normalized.isEmpty()) {
+            copy(date = "", time = "")
+        } else {
+            copy(date = normalized)
+        }
+    }
+
+    fun withTime(timeText: String?, fallbackTodayKey: String): SmartAddDraft {
+        val normalized = timeText?.trim().orEmpty()
+        if (normalized.isEmpty()) {
+            return copy(time = "")
+        }
+        val nextDate = date.ifEmpty { fallbackTodayKey }
+        return copy(date = nextDate, time = normalized)
+    }
+
+    fun toReminderDateTime(zoneId: ZoneId = ZoneId.systemDefault()): TodoDateTime? {
+        if (!isValid() || date.isEmpty() || time.isEmpty()) return null
+        return TodoDateTime(
+            dateTime = "${date}T${time}:00",
+            timeZone = zoneId.id,
+        )
+    }
+
+    companion object {
+        private val TIME_REGEX = Regex("^([01]\\d|2[0-3]):[0-5]\\d$")
+    }
+}

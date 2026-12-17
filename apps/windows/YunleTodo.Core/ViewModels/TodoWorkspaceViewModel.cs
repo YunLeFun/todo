@@ -689,6 +689,107 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         return createdId;
     }
 
+    public static async Task<SmartAddSaveResult> SaveSmartAddDraftsCoreAsync(
+        IReadOnlyList<SmartAddDraft> drafts,
+        Func<bool> isExpectedSubject,
+        Func<SmartAddDraft, CancellationToken, Task> createTaskAsync,
+        Func<Task> reloadSnapshotAsync,
+        CancellationToken cancellationToken = default)
+    {
+        if (drafts.Count == 0)
+            return new SmartAddSaveResult(0, RefreshFailed: false, ErrorMessage: null);
+
+        if (!isExpectedSubject())
+            return new SmartAddSaveResult(0, RefreshFailed: false, ErrorMessage: "当前账号分区已变更，请重新打开智能添加");
+
+        foreach (var draft in drafts)
+        {
+            if (!SmartAddDraftValidator.IsValid(draft))
+                return new SmartAddSaveResult(0, RefreshFailed: false, ErrorMessage: "请确保待办标题与日期时间格式有效");
+        }
+
+        var createdCount = 0;
+        string? persistenceError = null;
+        try
+        {
+            foreach (var draft in drafts)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!isExpectedSubject())
+                    throw new InvalidOperationException("账号已切换，已中止保存剩余待办");
+
+                await createTaskAsync(draft, cancellationToken);
+                createdCount++;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            persistenceError = "保存已取消，请检查剩余待办";
+        }
+        catch (Exception ex)
+        {
+            persistenceError = string.IsNullOrWhiteSpace(ex.Message) ? "保存失败，请检查剩余待办后重试" : ex.Message;
+        }
+
+        var refreshFailed = false;
+        if (createdCount > 0)
+        {
+            try
+            {
+                await reloadSnapshotAsync();
+            }
+            catch
+            {
+                refreshFailed = true;
+            }
+        }
+
+        return new SmartAddSaveResult(createdCount, refreshFailed, persistenceError);
+    }
+
+    public Task<SmartAddSaveResult> SaveSmartAddTasksAsync(
+        IReadOnlyList<SmartAddDraft> drafts,
+        string expectedSubject,
+        CancellationToken cancellationToken = default)
+    {
+        var today = _todayProvider();
+        return SaveSmartAddDraftsCoreAsync(
+            drafts,
+            isExpectedSubject: () => string.Equals(_repository.ActivePartition.Subject, expectedSubject, StringComparison.Ordinal),
+            createTaskAsync: (draft, ct) =>
+            {
+                DateOnly? dueDate = string.IsNullOrEmpty(draft.Date)
+                    ? null
+                    : DateOnly.ParseExact(draft.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var reminder = SmartAddDraftValidator.TryBuildUtcReminder(draft);
+                return _repository.CreateTaskAsync(
+                    title: draft.Title.Trim(),
+                    listId: null,
+                    important: draft.Important,
+                    dueDate: dueDate,
+                    addToMyDay: false,
+                    today: today,
+                    cancellationToken: ct,
+                    reminderDateTime: reminder,
+                    isReminderOn: reminder is not null);
+            },
+            reloadSnapshotAsync: () => ReloadSnapshotAsync(CancellationToken.None),
+            cancellationToken: cancellationToken);
+    }
+
+    public async Task<int> CreateSmartAddTasksAsync(
+        IReadOnlyList<SmartAddDraft> drafts,
+        string expectedSubject,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await SaveSmartAddTasksAsync(drafts, expectedSubject, cancellationToken);
+        if (!string.IsNullOrEmpty(result.ErrorMessage))
+            throw new InvalidOperationException(result.ErrorMessage);
+        if (result.RefreshFailed)
+            throw new InvalidOperationException("已保存待办，但刷新列表失败");
+        return result.SavedCount;
+    }
+
     public async Task ToggleTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
     {
         await _repository.ToggleTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);

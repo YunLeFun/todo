@@ -3,22 +3,18 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoAuthManagerTests: XCTestCase {
-    func testSmartAddRequiresExplicitScopeUpgrade() throws {
+    func testStandardLoginDoesNotRequestAiScope() throws {
         let client = OAuthClient()
-        func scopes(_ points: Bool) throws -> [Substring] {
-            let url = client.buildAuthorizeUrl(
-                state: PkceUtils.generateRandomToken(byteCount: 24),
-                nonce: PkceUtils.generateRandomToken(byteCount: 24),
-                codeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
-                prompt: "consent", aiPoints: points
-            )
-            let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
-            XCTAssertEqual(items.first { $0.name == "prompt" }?.value, "consent")
-            return try XCTUnwrap(items.first { $0.name == "scope" }?.value).split(separator: " ")
-        }
-        XCTAssertFalse(try scopes(false).contains("todos:ai"))
-        XCTAssertTrue(try scopes(true).contains("todos:ai"))
-        XCTAssertFalse(try scopes(false).contains("todos:ai"))
+        let url = client.buildAuthorizeUrl(
+            state: PkceUtils.generateRandomToken(byteCount: 24),
+            nonce: PkceUtils.generateRandomToken(byteCount: 24),
+            codeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            prompt: "consent"
+        )
+        let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems)
+        XCTAssertEqual(items.first { $0.name == "prompt" }?.value, "consent")
+        let scopes = try XCTUnwrap(items.first { $0.name == "scope" }?.value).split(separator: " ")
+        XCTAssertFalse(scopes.contains("todos:ai"))
     }
 
     func testAdmissionErrorsUseTrustedRecoveryMessages() {

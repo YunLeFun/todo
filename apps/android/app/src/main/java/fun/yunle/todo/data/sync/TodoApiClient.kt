@@ -3,6 +3,7 @@ package `fun`.yunle.todo.data.sync
 import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.QueuedMutation
+import `fun`.yunle.todo.data.model.SmartAddDraft
 import `fun`.yunle.todo.data.model.SyncPageResponse
 import `fun`.yunle.todo.data.model.TodoAttachmentQuota
 import `fun`.yunle.todo.data.model.TodoEntitlementsAttachments
@@ -11,6 +12,7 @@ import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoEntitlementsUsage
 import `fun`.yunle.todo.data.model.TodoJson
 import `fun`.yunle.todo.data.model.TodoRecord
+import `fun`.yunle.todo.data.model.TodoSmartAddImageCapability
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -64,6 +66,17 @@ interface TodoApiClient {
         expectedUid: String? = null,
         expectedSessionId: String? = null,
     ) {}
+
+    suspend fun smartAdd(
+        text: String?,
+        today: String,
+        requestId: String,
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+        image: String? = null,
+    ): List<SmartAddDraft> {
+        throw UnsupportedOperationException("smartAdd not implemented")
+    }
 }
 
 class HttpTodoApiClient(
@@ -152,6 +165,8 @@ class HttpTodoApiClient(
         val attObj = obj.getJSONObject("attachments")
         val quotaObj = if (attObj.isNull("quota")) null else attObj.optJSONObject("quota")
 
+        val smartAddImage = parseSmartAddImageCapability(obj)
+
         TodoEntitlementsSnapshot(
             tier = obj.getString("tier"),
             membershipActive = obj.optBoolean("membershipActive", false),
@@ -159,6 +174,7 @@ class HttpTodoApiClient(
             limits = TodoEntitlementsLimits(
                 maxTasks = if (limitsObj.isNull("maxTasks")) null else limitsObj.optInt("maxTasks"),
             ),
+            smartAddImage = smartAddImage,
             usage = TodoEntitlementsUsage(
                 activeTasks = usageObj.optInt("activeTasks", 0),
                 totalLiveTasks = usageObj.optInt("totalLiveTasks", 0),
@@ -215,19 +231,85 @@ class HttpTodoApiClient(
         }
     }
 
+    override suspend fun smartAdd(
+        text: String?,
+        today: String,
+        requestId: String,
+        expectedUid: String?,
+        expectedSessionId: String?,
+        image: String?,
+    ): List<SmartAddDraft> = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            val trimmed = text?.trim()
+            if (!trimmed.isNullOrEmpty()) {
+                put("text", trimmed)
+            }
+            if (!image.isNullOrEmpty()) {
+                put("image", image)
+            }
+            put("today", today)
+            put("requestId", requestId)
+        }.toString()
+
+        val response = requestWithAuth(
+            path = "/v1/todos/smart-add",
+            method = "POST",
+            jsonBody = payload,
+            expectedUid = expectedUid,
+            expectedSessionId = expectedSessionId,
+            readTimeoutMs = if (!image.isNullOrEmpty()) 65_000 else 45_000,
+            retryOnIoException = false,
+            followRedirects = false,
+        )
+        if (response.status !in 200..299) {
+            throw parseApiError(response.status, response.body)
+        }
+        val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedUid != null && subject != expectedUid) {
+            throw SubjectMismatchException(expectedUid, subject)
+        }
+        val arr = try {
+            JSONObject(response.body).optJSONArray("tasks")
+        } catch (_: Exception) {
+            null
+        }
+        if (arr == null || arr.length() == 0 || arr.length() > 20) {
+            throw TodoApiException(502, "invalid_response", "未能识别有效待办，请稍后重试")
+        }
+        buildList(arr.length()) {
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i)
+                    ?: throw TodoApiException(502, "invalid_response", "未能识别有效待办，请稍后重试")
+                val draft = SmartAddDraft(
+                    title = item.optString("title", ""),
+                    date = if (item.isNull("date")) "" else item.optString("date", ""),
+                    time = if (item.isNull("time")) "" else item.optString("time", ""),
+                    important = item.optBoolean("important", false),
+                )
+                if (!draft.isValid()) {
+                    throw TodoApiException(502, "invalid_response", "未能识别有效待办，请稍后重试")
+                }
+                add(draft)
+            }
+        }
+    }
+
     private suspend fun requestWithAuth(
         path: String,
         method: String,
         jsonBody: String?,
         expectedUid: String?,
         expectedSessionId: String?,
+        readTimeoutMs: Int = 20_000,
+        retryOnIoException: Boolean = true,
+        followRedirects: Boolean = true,
     ): HttpResponse {
         val token = tokenProvider(false, expectedUid, expectedSessionId)
             ?: throw TodoApiException(401, "unauthenticated", "尚未登录云乐坊账号")
-        val first = executeWithRetry(path, method, token, jsonBody)
+        val first = executeWithRetry(path, method, token, jsonBody, readTimeoutMs, retryOnIoException, followRedirects)
         if (first.status == 401) {
             val refreshed = tokenProvider(true, expectedUid, expectedSessionId) ?: return first
-            return executeWithRetry(path, method, refreshed, jsonBody)
+            return executeWithRetry(path, method, refreshed, jsonBody, readTimeoutMs, retryOnIoException, followRedirects)
         }
         return first
     }
@@ -237,15 +319,18 @@ class HttpTodoApiClient(
         method: String,
         token: String,
         jsonBody: String?,
+        readTimeoutMs: Int = 20_000,
+        retryOnIoException: Boolean = true,
+        followRedirects: Boolean = true,
     ): HttpResponse {
         var attempt = 0
         while (true) {
             try {
-                return execute(path, method, token, jsonBody)
+                return execute(path, method, token, jsonBody, readTimeoutMs, followRedirects)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                if (attempt >= retryDelaysMs.size) {
+                if (!retryOnIoException || attempt >= retryDelaysMs.size) {
                     throw e
                 }
                 val delayMs = retryDelaysMs[attempt]
@@ -262,12 +347,15 @@ class HttpTodoApiClient(
         method: String,
         token: String,
         jsonBody: String?,
+        readTimeoutMs: Int = 20_000,
+        followRedirects: Boolean = true,
     ): HttpResponse {
         val url = URL("${apiOrigin.trimEnd('/')}$path")
         val conn = connectionFactory(url).apply {
             requestMethod = method
+            instanceFollowRedirects = followRedirects
             connectTimeout = 12_000
-            readTimeout = 20_000
+            readTimeout = readTimeoutMs
             setRequestProperty("Authorization", "Bearer $token")
             setRequestProperty("Accept", "application/json")
             if (jsonBody != null) {
@@ -280,6 +368,9 @@ class HttpTodoApiClient(
                 conn.outputStream.use { it.write(jsonBody.toByteArray(Charsets.UTF_8)) }
             }
             val code = conn.responseCode
+            if (!followRedirects && code in 300..399) {
+                throw TodoApiException(code, "redirect_not_allowed", "服务端重定向已被拒绝")
+            }
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
             val subjectHeader = conn.getHeaderField("Yunle-Todo-Subject")
@@ -309,4 +400,17 @@ class HttpTodoApiClient(
         val body: String,
         val subjectHeader: String?,
     )
+
+    companion object {
+        internal fun parseSmartAddImageCapability(obj: JSONObject): TodoSmartAddImageCapability? {
+            val img = obj.opt("smartAddImage") as? JSONObject ?: return null
+            val enabled = img.opt("enabled") == true
+            val rawMaxBytes: Any? = img.opt("maxImageBytes")
+            val maxImageBytes = (rawMaxBytes as? Number)?.takeIf { it is Int || it is Long }?.toLong() ?: 1_048_576L
+            return TodoSmartAddImageCapability(
+                enabled = enabled,
+                maxImageBytes = maxImageBytes,
+            )
+        }
+    }
 }

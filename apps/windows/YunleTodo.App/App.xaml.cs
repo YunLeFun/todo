@@ -65,6 +65,7 @@ public partial class App : Application
     public TodoDeploymentConfig Deployment => _deployment;
     public TodoAuthCoordinator Coordinator => _coordinator;
     public TodoWorkspaceViewModel ViewModel => _viewModel;
+    public HttpTodoApiClient ApiClient => _apiClient;
     public HttpSharedListApiClient SharedApiClient => _sharedApiClient;
     public HttpTodoAttachmentApiClient AttachmentClient => _attachmentClient;
     public string AttachmentCacheRoot => Path.Combine(_appCacheRoot, "attachments");

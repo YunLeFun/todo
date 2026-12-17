@@ -143,19 +143,37 @@ pnpm docs:openapi
 
 ## 会员智能添加
 
-`POST /v1/todos/smart-add` 需要 `todos:write` 和有效的 `member` 身份。直连模式用服务端环境变量 `DEEPSEEK_API_KEY` 启用云端识别。请勿将密钥放到 Web 或原生客户端。客户端在用户主动选择 DeepSeek 后发送输入文字和本地日期。服务端调用 DeepSeek 的 `deepseek-flash`，不保存原文或草稿。单个实例内，同一账号同时只能识别一次，两次请求开始时间至少间隔 10 秒。服务端通过 OpenAI 官方 SDK 调用 DeepSeek，禁用自动重试，超时为 25 秒。此直连模式使用部署方密钥，不扣用户 AI 点数。多实例部署应在网关另设全局限额。
+`POST /v1/todos/smart-add` 需要 `todos:write` 和有效的 `member` 身份，统一支持**纯文本识别**与 **JPEG 识图添加**，且两种形态共用单账号并发互斥与 10 秒冷却控制（多实例部署应在网关或反向代理另设全局限流与请求体大小限制）。请勿将模型密钥放到 Web 或原生客户端。
 
-### 公共 AI 点数模式
+### 纯文本智能添加
 
-官方 external 部署可以选择公共计费。待办与 AI Runtime 通过隔离网络共享独立的 `TODO_AI_SIGNING_SECRET`（至少 32 个字符），待办另设正整数 `TODO_AI_MAX_MICRO_POINTS`。禁止同时配置直连密钥。内网地址固定为 `http://yunlefun-ai-runtime:3000/internal/v1/ai/generate`，需要部署侧提供 DNS 和隔离网络。签名只保护完整性，跨主机传输需由加密网络保护。禁止公开该路径或记录请求正文。先发布认证服务、Runtime 和支持确认的客户端，再启用待办计费配置。
+- 直连模式通过服务端环境变量 `DEEPSEEK_API_KEY` 启用，调用 DeepSeek 的 `deepseek-flash`（禁用思考、OpenAI SDK 无自动重试、超时 25 秒），使用部署方密钥，不扣用户 AI 点数。
+- 请求示例：`{"text":"明早九点开会并标为重要，买牛奶","today":"2026-12-17","requestId":"00000000-0000-4000-8000-000000000001"}`。输入上限为 2000 个 UTF-16 码元，纯文本请求体上限仍为 **16 KiB**，且拒绝未知 JSON 字段。
 
-1. `GET /v1/todos/entitlements?refresh=1` 在点数模式返回 `smartAddPoints`，包含 `authorized` 和 `maxMicroPoints`。1000 单位为 1 点。确认上限和实际扣费保留最多三位小数，省略末尾的零。例如 1 单位显示为 0.001 点，250 单位显示为 0.25 点。普通登录不申请 `todos:ai`。官方客户端按需追加该权限并显式请求同一账号授权，授权后不自动发起识别。
-2. 展示单次费用上限，用户确认后在识别请求中增加小写 UUID `requestId` 和确认的 `maxMicroPoints`。服务端核对会员、官方客户端、写入与扣点权限及当前上限。旧客户端缺少这些字段时无法扣点。客户端不能选择计费账号、模型或提示词。待办服务端通过 [generate](../apps/server/src/ai-runtime.ts) 签名调用公共入口，固定 `appId=todo` 和 `capability=smart-add`，仅将 text 和 today 放进 input。
-3. Runtime 在预留前校验策略上限，成功校验草稿后按实际用量结算。响应额外返回 `operationId` 和 `chargedMicroPoints`。用户丢弃草稿不退费，编辑与保存不重复扣点。
-4. 402 表示余额不足，409 表示重复请求或配置变化，422 表示无效草稿已释放预留。超时或 503 时结算状态可能未知，请先核对点数明细。同一请求标识可防重复扣点，不保证能重放草稿。客户端禁止自动用新标识重试或切换渠道。
+### 云端识图与端侧识别
 
-### 通用请求与草稿
+- `GET /v1/todos/entitlements` 返回 `smartAddImage: { enabled, maxImageBytes }`（`maxImageBytes` 默认 `1048576` = 1 MiB）。客户端须采取 **fail-closed** 策略：仅当当前会话已成功拉取到 `smartAddImage.enabled === true` 时才向 `/v1/todos/smart-add` 直接上传图片（请求体允许附带 `image` 与可选补充说明 `text` 0~2000 字符）。
+- 服务端严格校验 `image` 为合法的 `data:image/jpeg;base64,...` 内联 JPEG（解码体积 32 B ~ 1 MiB、宽高各 ≤ `4096` px、像素总数 ≤ `16,777,216`、不含尾随垃圾字节），整个识图 JSON 请求体上限为 **1.5 MB（1,500,000 字节）**。客户端会在本地剥离 EXIF 位置等元数据并将长边缩放到 ≤ 1536px、扁平化透明背景后做自适应 JPEG 质量压缩，不上传或持久化原始图片文件。
+- 直连多模态模式通过 `SMART_ADD_VISION_API_KEY`、`SMART_ADD_VISION_BASE_URL`（仅允许 `https://` 或本机回环 `http://`，禁止内嵌凭据/查询/片段）与 `SMART_ADD_VISION_MODEL` 三元组启用；调用 OpenAI 兼容 `chat/completions` 多模态接口（禁用重试与重定向，超时 45 秒）。
+- 五端原生客户端（Web、iOS、macOS、Android、Windows）均内置识图与草稿编辑体验。其中 iOS 与 macOS 支持在本机系统语言模型（Apple Foundation Models，iOS/macOS 26+）可用时于**本机完成 Apple Vision OCR + 结构化拆解**（全程不上传图片与文字到云端，仍遵循登录会员门禁）；当本机模式不可用、处于云端模式且服务端暂未启用云端识图时，Apple 端可先在本地执行 Vision OCR 并将文字摘要交由云端纯文本解析（超过 2000 UTF-16 码元时回填输入框供用户精简确认，不静默截断）。
 
-请求示例为 `{"text":"明早九点开会并标为重要，买牛奶","today":"2026-12-17"}`。输入上限为 2000 个 UTF-16 码元，请求体最多 16 KiB。成功响应携带 `Yunle-Todo-Subject`，例如 `{"tasks":[{"title":"开会","date":"2026-12-18","time":"09:00","important":true},{"title":"买牛奶","date":"","time":"","important":false}]}`。最多 20 项，无具体时间时不设置提醒。仅在明确要求加星或标为重要时将对应项的 `important` 设为 `true`。旧版响应缺少该字段时默认不加星，用户可在确认前逐项调整。400 表示输入无效，403 表示无权限，413 表示超限，429 表示冷却中，502 表示未得到有效结果，503 表示未配置或无法核验权益。
+### 公共 AI 点数模式与 `yunlefun-ai-runtime` 识图上线门禁
 
-iOS 和 macOS 26 及以上可在系统模型可用时使用 Apple Foundation Models，只调用权益接口验证会员，不向云端模型发送原文。不会自动切换至 DeepSeek。Android 和 Windows 通过 `/?action=smart-add` 打开 Web，需登录同一账号。确认后使用已有个人待办写入与同步流程保存到收集箱。识别和预览不会写日历。iOS 开启「同步到系统日历」并授权后，保存或同步到本机的未完成待办会联动到「云待办」日历。有提醒时间的显示为 30 分钟日程，只有截止日期的显示为全天，无日期的不写入。提醒通知由云待办安排，需另行允许通知。建议同一日历账户仅在一台设备开启。
+官方 external 部署可以选择公共计费（文本模式与识图模式各自独立校验开关、独立随机密钥、独立预留上限与独立异常映射；直连视觉环境变量 `SMART_ADD_VISION_*` 与 `TODO_AI_SIGNING_SECRET` / `TODO_AI_VISION_SIGNING_SECRET` 互斥，禁止混配绕过点数账本）：
+
+1. **纯文本点数通道**：通过 `TODO_AI_SIGNING_SECRET`（至少 32 字符）与正整数 `TODO_AI_MAX_MICRO_POINTS` 启用；待办服务端通过 [generate](../apps/server/src/ai-runtime.ts) 签名调用 `http://yunlefun-ai-runtime:3000/internal/v1/ai/generate`（`appId: "todo"`、`capability: "smart-add"`、超时 35 秒）。
+2. **识图点数通道（上线门禁）**：通过独立密钥 `TODO_AI_VISION_SIGNING_SECRET` 与正整数 `TODO_AI_VISION_MAX_MICRO_POINTS` 启用，固定签名调用 `appId: "todo-vision"`、`capability: "smart-add-image"`（`input: { image, text?, today }`、内部请求超时 55 秒）。**必须先确认内网 `yunlefun-ai-runtime` 已注册并上线 `todo-vision` / `smart-add-image` 能力及 ≥ 1.5 MB 请求体上限、策略预算与幂等结算，再于生产注入 `TODO_AI_VISION_*` 环境变量**。
+3. 客户端无需额外申请 `todos:ai` 二次授权，也无需在界面展示或逐次确认 AI 点数上限。计费点数模式下请求体**必填**小写 UUID `requestId` 保证幂等（非计费直连模式可选）；失败或超时后不得自动用新 `requestId` 重试或切换识别渠道。
+
+### 草稿响应与状态码
+
+成功响应携带 `Yunle-Todo-Subject`，例如 `{"tasks":[{"title":"开会","date":"2026-12-18","time":"09:00","important":true},{"title":"买牛奶","date":"","time":"","important":false}]}`（点数模式另附 `operationId` 与 `chargedMicroPoints`）。最多 20 项，无具体时间时不设置提醒；识别与预览均不直接写入待办或系统日历。
+
+- `400`：输入格式无效、未知 JSON 字段、非 JPEG 或超限图片、`requestId` 无效
+- `402` / `409` / `422` / `429`：AI 点数不足 / 重复请求或渠道变化 / 识别结果无效（未扣点） / 冷却中
+- `403`：需要会员、写入权限，点数模式另需使用官方客户端（`todo-web` / `todo-ios` / `todo-macos` / `todo-android` / `todo-windows`）
+- `413`：请求体超出限制（纯文本 16 KiB / 识图 1.5 MB）
+- `502`：直连模型调用失败或输出不合法
+- `503`：会员校验不可用、DeepSeek 未配置或云端识图未开启（`error: "smart_add_image_unavailable"`）
+
+iOS 开启「同步到系统日历」并授权后，保存或同步到本机的未完成待办会联动到「云待办」日历。有提醒时间的显示为 30 分钟日程，只有截止日期的显示为全天，无日期的不写入。提醒通知由云待办安排，需另行允许通知。建议同一日历账户仅在一台设备开启。

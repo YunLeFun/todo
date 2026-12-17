@@ -536,6 +536,13 @@
                                     </StackPanel>
                                 </Button>
 
+                                <Button x:Name="SmartAddHeaderButton" Style="{StaticResource HeaderActionButtonStyle}" Click="OnSmartAddClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE945;" FontSize="13" />
+                                        <TextBlock Text="智能添加" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
                                 <Button x:Name="SharedManageButton" Style="{StaticResource HeaderActionButtonStyle}" Visibility="Collapsed" Click="OnManageSharedListClick">
                                     <StackPanel Orientation="Horizontal" Spacing="6">
                                         <FontIcon Glyph="&#xE716;" FontSize="13" />
@@ -601,7 +608,7 @@
                                 Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
                                 BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}"
                                 BorderThickness="1">
-                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="8">
                                     <FontIcon x:Name="QuickAddLeadingIcon" Grid.Column="0" Glyph="&#xE710;" FontSize="15" VerticalAlignment="Center" />
                                     <TextBox
                                         x:Name="QuickAddBox"
@@ -612,9 +619,18 @@
                                         TextChanged="OnQuickAddTextChanged"
                                         KeyDown="OnQuickAddKeyDown" />
                                     <Button
+                                        x:Name="QuickAddSmartAddBtn"
+                                        Grid.Column="2"
+                                        Style="{StaticResource SubtleIconButtonStyle}"
+                                        AutomationProperties.Name="智能添加"
+                                        ToolTipService.ToolTip="智能添加（自然语言拆解多条待办）"
+                                        Click="OnQuickAddSmartAddClick">
+                                        <FontIcon Glyph="&#xE945;" FontSize="14" />
+                                    </Button>
+                                    <Button
                                         x:Name="QuickAddSubmitBtn"
                                         ToolTipService.ToolTip="按 Ctrl+N 聚焦添加框，输入待办后按 Enter 创建"
-                                        Grid.Column="2"
+                                        Grid.Column="3"
                                         Content="添加"
                                         Style="{ThemeResource AccentButtonStyle}"
                                         Padding="14,6"

@@ -60,12 +60,32 @@ extension TodoApiClientProtocol {
     }
 }
 
+private final class RejectSmartAddRedirects: NSObject, URLSessionTaskDelegate, Sendable {
+    nonisolated func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        completionHandler(nil)
+    }
+}
+
 nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable {
     typealias TokenProvider = @Sendable (_ forceRefresh: Bool, _ expectedUid: String?, _ expectedSessionId: String?) async throws -> String?
+
+    private static let smartAddNoRedirectDelegate = RejectSmartAddRedirects()
+    private static let smartAddNoRedirectSession = URLSession(
+        configuration: .ephemeral,
+        delegate: smartAddNoRedirectDelegate,
+        delegateQueue: nil
+    )
 
     private let normalizedApiOrigin: String
     private let tokenProvider: TokenProvider
     private let transport: HttpTransport
+    private let usesCustomTransport: Bool
     private let retryDelaysNanoseconds: [UInt64]
     private let resetConnections: @Sendable () async -> Void
 
@@ -78,6 +98,7 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
     ) {
         self.normalizedApiOrigin = apiOrigin.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         self.tokenProvider = tokenProvider
+        self.usesCustomTransport = transport != nil
         self.transport = transport ?? { request in
             try await SharedHttpSession.ephemeral.data(for: request)
         }
@@ -249,22 +270,46 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
             quota: quota
         )
 
-        var points: SmartAddPoints?
-        if let raw = obj["smartAddPoints"] {
-            guard let value = raw as? [String: Any], let authorized = value["authorized"] as? Bool,
-                  let cap = value["maxMicroPoints"] as? Int, cap > 0 else {
-                throw TodoApiError(status: 502, code: "invalid_quote", message: "无法核对 AI 点数上限")
-            }
-            points = SmartAddPoints(authorized: authorized, maxMicroPoints: cap)
-        }
+        let smartAddImage = Self.decodeSmartAddImageCapability(from: response.data)
+
         return TodoEntitlementsSnapshot(
             tier: tier,
             membershipActive: (obj["membershipActive"] as? Bool) ?? false,
             membershipStatus: membershipStatus,
             limits: limits,
+            smartAddImage: smartAddImage,
             usage: usage,
-            attachments: attachments, smartAddPoints: points
+            attachments: attachments
         )
+    }
+
+    private nonisolated struct SmartAddImageEnvelope: Decodable {
+        let smartAddImage: RawSmartAddImageCapability?
+    }
+
+    private nonisolated struct RawSmartAddImageCapability: Decodable {
+        let enabled: Bool
+        let maxImageBytes: Int
+
+        private enum CodingKeys: String, CodingKey {
+            case enabled
+            case maxImageBytes
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            // Fail-closed strict boolean decoding: reject numbers (1) and strings ("true").
+            enabled = (try? container.decode(Bool.self, forKey: .enabled)) ?? false
+            maxImageBytes = (try? container.decode(Int.self, forKey: .maxImageBytes)) ?? 1_048_576
+        }
+    }
+
+    nonisolated static func decodeSmartAddImageCapability(from responseData: Data) -> TodoSmartAddImageCapability? {
+        guard let envelope = try? JSONDecoder().decode(SmartAddImageEnvelope.self, from: responseData),
+              let raw = envelope.smartAddImage else {
+            return nil
+        }
+        return TodoSmartAddImageCapability(enabled: raw.enabled, maxImageBytes: raw.maxImageBytes)
     }
 
     private struct HttpResponseData {
@@ -273,19 +318,34 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         let subjectHeader: String?
     }
 
-    func smartAdd(text: String, today: String, uid: String, sessionId: String, maxMicroPoints: Int? = nil) async throws -> Data {
-        var body: [String: Any] = ["text": text, "today": today]
-        if let maxMicroPoints {
-            body["requestId"] = UUID().uuidString.lowercased()
-            body["maxMicroPoints"] = maxMicroPoints
+    func smartAdd(
+        text: String?,
+        imageDataURL: String? = nil,
+        today: String,
+        uid: String,
+        sessionId: String,
+        requestId: String = UUID().uuidString.lowercased()
+    ) async throws -> Data {
+        var body: [String: Any] = [
+            "today": today,
+            "requestId": requestId,
+        ]
+        if let trimmedText = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmedText.isEmpty {
+            body["text"] = trimmedText
         }
+        if let imageDataURL, !imageDataURL.isEmpty {
+            body["image"] = imageDataURL
+        }
+        let jsonBody = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         let response = try await requestWithAuth(
             url: URL(string: "\(normalizedApiOrigin)/v1/todos/smart-add")!,
             method: "POST",
-            jsonBody: try JSONSerialization.data(withJSONObject: body),
-            expectedUid: uid, expectedSessionId: sessionId
+            jsonBody: jsonBody,
+            expectedUid: uid,
+            expectedSessionId: sessionId,
+            isImageSmartAdd: imageDataURL != nil
         )
-        guard response.status == 200 else {
+        guard (200 ..< 300).contains(response.status) else {
             throw parseApiError(status: response.status, data: response.data)
         }
         guard response.subjectHeader == uid else {
@@ -299,17 +359,32 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         method: String,
         jsonBody: Data?,
         expectedUid: String?,
-        expectedSessionId: String?
+        expectedSessionId: String?,
+        isImageSmartAdd: Bool = false
     ) async throws -> HttpResponseData {
         guard let token = try await tokenProvider(false, expectedUid, expectedSessionId), !token.isEmpty else {
             throw TodoApiError(status: 401, code: "unauthenticated", message: "尚未登录云乐坊账号")
         }
-        let first = try await execute(url: url, method: method, token: token, jsonBody: jsonBody, sessionId: expectedSessionId)
+        let first = try await execute(
+            url: url,
+            method: method,
+            token: token,
+            jsonBody: jsonBody,
+            sessionId: expectedSessionId,
+            isImageSmartAdd: isImageSmartAdd
+        )
         if first.status == 401 {
             guard let refreshed = try await tokenProvider(true, expectedUid, expectedSessionId), !refreshed.isEmpty else {
                 return first
             }
-            return try await execute(url: url, method: method, token: refreshed, jsonBody: jsonBody, sessionId: expectedSessionId)
+            return try await execute(
+                url: url,
+                method: method,
+                token: refreshed,
+                jsonBody: jsonBody,
+                sessionId: expectedSessionId,
+                isImageSmartAdd: isImageSmartAdd
+            )
         }
         return first
     }
@@ -319,13 +394,14 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
         method: String,
         token: String,
         jsonBody: Data?,
-        sessionId: String?
+        sessionId: String?,
+        isImageSmartAdd: Bool = false
     ) async throws -> HttpResponseData {
         var request = URLRequest(url: url)
         request.httpMethod = method
         // A timed-out AI request may already have consumed provider tokens.
         let isSmartAdd = url.path.hasSuffix("/v1/todos/smart-add")
-        request.timeoutInterval = isSmartAdd ? 45 : 20
+        request.timeoutInterval = isSmartAdd ? (isImageSmartAdd ? 65 : 45) : 20
         request.assumesHTTP3Capable = false
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
@@ -334,15 +410,23 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         }
         let finalRequest = request
-        let currentTransport = transport
+        let smartAddSession = Self.smartAddNoRedirectSession
+        let defaultTransport = transport
+        let forceNoRedirect = isSmartAdd && !usesCustomTransport
         let (data, response) = try await TransientNetworkRetry.run(
             delaysNanoseconds: isSmartAdd ? [] : retryDelaysNanoseconds,
             onResetConnections: resetConnections
         ) {
-            try await currentTransport(finalRequest)
+            if forceNoRedirect {
+                return try await smartAddSession.data(for: finalRequest)
+            }
+            return try await defaultTransport(finalRequest)
         }
         guard let http = response as? HTTPURLResponse else {
             throw TodoApiError(status: 502, code: "invalid_response", message: "网络响应格式无效")
+        }
+        if isSmartAdd, (300 ..< 400).contains(http.statusCode) {
+            throw TodoApiError(status: http.statusCode, code: "redirect_not_allowed", message: "服务端重定向已被拒绝")
         }
         #if os(macOS) || TODO_FEEDBACK
         if let sessionId { todoFailures.record(http, scope: sessionId) }

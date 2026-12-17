@@ -59,7 +59,17 @@ struct QuickAddSheet: View {
                     NavigationLink {
                         SmartAddView(container: container, text: title) { dismiss() }
                     } label: {
-                        Label("智能添加 · 会员", systemImage: "sparkles")
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles")
+                                .foregroundStyle(TodoColors.accent)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("智能添加")
+                                    .font(.subheadline.weight(.medium))
+                                Text("一段话拆分多条待办")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     TextField("准备做什么？", text: $title, axis: .vertical)
                         .font(.headline)

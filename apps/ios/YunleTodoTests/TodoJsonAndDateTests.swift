@@ -1,14 +1,22 @@
+import CoreGraphics
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoJsonAndDateTests: XCTestCase {
-    func testPointsKeepExactChargesWithoutTrailingZeros() {
-        let separator = Locale.current.decimalSeparator ?? "."
-        XCTAssertEqual(SmartAddPoints.display(0), "0")
-        XCTAssertEqual(SmartAddPoints.display(1), "0" + separator + "001")
-        XCTAssertEqual(SmartAddPoints.display(250), "0" + separator + "25")
-        XCTAssertEqual(SmartAddPoints.display(5000), "5")
+    func testSmartDraftEnableReminderAutoFillsDateAndValidatesWhitespace() throws {
+        var draft = SmartDraft(title: "   ", date: "", time: "")
+        XCTAssertFalse(draft.valid)
+        draft.title = "  开会  "
+        XCTAssertTrue(draft.valid)
+        let day = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-18"))
+        draft.enableReminder(defaultDate: day)
+        XCTAssertEqual(draft.date, "2026-12-18")
+        XCTAssertEqual(draft.time, "09:00")
+        XCTAssertTrue(draft.valid)
+        XCTAssertEqual(draft.reminder?.dateTime, "2026-12-18T09:00:00")
     }
 
     func testSmartDraftImportanceCanBeOverridden() throws {
@@ -683,5 +691,366 @@ extension TodoJsonAndDateTests {
         XCTAssertEqual(prefs.selection("WORK"), 0)
         prefs.set(nil, for: "work", owner: "a")
         XCTAssertNil(prefs.selection("Work"))
+    }
+
+    private func makeTestPngData(width: Int, height: Int) throws -> Data {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("Failed to allocate test CGContext")
+            return Data()
+        }
+        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        ctx.setFillColor(CGColor(red: 0.1, green: 0.4, blue: 0.9, alpha: 0.8))
+        ctx.fill(CGRect(x: 40, y: 40, width: width - 80, height: height - 80))
+        guard let image = ctx.makeImage() else {
+            XCTFail("Failed to make test CGImage")
+            return Data()
+        }
+        let mutable = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(mutable, UTType.png.identifier as CFString, 1, nil) else {
+            XCTFail("Failed to create PNG destination")
+            return Data()
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        XCTAssertTrue(CGImageDestinationFinalize(dest))
+        return mutable as Data
+    }
+
+    func testSmartAddImageProcessorPreparesTransparentPngAndHonorsServerMaxBytes() throws {
+        XCTAssertEqual(SmartAddImageProcessor.resolveEffectiveMaxBytes(serverMaxBytes: nil), 1_048_576)
+        XCTAssertEqual(SmartAddImageProcessor.resolveEffectiveMaxBytes(serverMaxBytes: 512_000), 512_000)
+        XCTAssertEqual(SmartAddImageProcessor.resolveEffectiveMaxBytes(serverMaxBytes: 9_999_999), 1_048_576)
+
+        XCTAssertThrowsError(try SmartAddImageProcessor.prepareJPEG(from: Data()))
+        XCTAssertThrowsError(try SmartAddImageProcessor.prepareJPEG(from: Data("not-an-image".utf8)))
+
+        let png = try makeTestPngData(width: 2400, height: 1200)
+        let prepared = try SmartAddImageProcessor.prepareJPEG(from: png, maxBytes: 512_000)
+        XCTAssertEqual(prepared.width, 1536)
+        XCTAssertEqual(prepared.height, 768)
+        XCTAssertTrue(prepared.dataURL.hasPrefix("data:image/jpeg;base64,"))
+        XCTAssertLessThanOrEqual(prepared.sizeBytes, 512_000)
+        XCTAssertEqual([prepared.jpegData[0], prepared.jpegData[1]], [0xFF, 0xD8])
+        XCTAssertEqual([prepared.jpegData[prepared.jpegData.count - 2], prepared.jpegData[prepared.jpegData.count - 1]], [0xFF, 0xD9])
+    }
+
+    func testSmartAddImageProcessorComposeOcrText() {
+        XCTAssertEqual(
+            SmartAddImageProcessor.composeOcrText(ocrText: "  \n ", userNote: "   "),
+            .empty
+        )
+        XCTAssertEqual(
+            SmartAddImageProcessor.composeOcrText(
+                ocrText: "明早九点开会\n明早九点开会\n  周五交月报  ",
+                userNote: "只提取紧急事项"
+            ),
+            .ready("只提取紧急事项\n\n图片文字内容：\n明早九点开会\n周五交月报")
+        )
+
+        let hugeOcr = String(repeating: "待办", count: 1100)
+        let overflow = SmartAddImageProcessor.composeOcrText(
+            ocrText: hugeOcr,
+            userNote: "保留标题",
+            maxUTF16Length: 2000
+        )
+        if case let .needsReview(suggested, count) = overflow {
+            XCTAssertGreaterThan(count, 2000)
+            XCTAssertTrue(suggested.contains("保留标题"))
+            XCTAssertTrue(suggested.contains(hugeOcr))
+        } else {
+            XCTFail("Expected needsReview for oversized OCR text")
+        }
+    }
+
+    func testSmartAddApiClientImagePayloadEntitlementsAndRedirectRejection() async throws {
+        nonisolated final class Recorder: @unchecked Sendable {
+            private let lock = NSLock()
+            private var requests: [(path: String, body: Data?)] = []
+
+            func append(path: String, body: Data?) -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                requests.append((path, body))
+                return requests.count
+            }
+
+            func all() -> [(path: String, body: Data?)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return requests
+            }
+        }
+        let recorder = Recorder()
+
+        let entitlementsJson = #"""
+        {
+          "tier": "member",
+          "membershipActive": true,
+          "membershipStatus": "active",
+          "limits": { "maxTasks": null },
+          "smartAddImage": { "enabled": true, "maxImageBytes": 900000 },
+          "usage": { "activeTasks": 1, "totalLiveTasks": 1, "totalLiveLists": 0 },
+          "attachments": { "enabled": false, "maxUploadBytes": 10485760, "maxPerTask": 20, "quota": null }
+        }
+        """#
+
+        let client = URLSessionTodoApiClient(
+            apiOrigin: "https://todo-api.example.com",
+            tokenProvider: { forceRefresh, _, _ in
+                forceRefresh ? "refreshed-token" : "initial-token"
+            },
+            transport: { request in
+                let callIndex = recorder.append(path: request.url?.path ?? "", body: request.httpBody)
+
+                let url = request.url!
+                if url.path == "/v1/todos/entitlements" {
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Yunle-Todo-Subject": "u1"])!
+                    return (Data(entitlementsJson.utf8), resp)
+                }
+                if callIndex == 2 {
+                    let resp = HTTPURLResponse(url: url, statusCode: 401, httpVersion: nil, headerFields: nil)!
+                    return (Data(#"{"error":"unauthorized","message":"expired"}"#.utf8), resp)
+                }
+                if callIndex == 3 {
+                    let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: ["Yunle-Todo-Subject": "u1"])!
+                    return (Data(#"{"tasks":[{"title":"交月报","date":"2026-12-18","time":"","important":false}]}"#.utf8), resp)
+                }
+                let redirectResp = HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil, headerFields: ["Location": "https://evil.example.com"])!
+                return (Data(), redirectResp)
+            }
+        )
+
+        let access = try await client.getEntitlements(refresh: true, expectedUid: "u1", expectedSessionId: "s1")
+        XCTAssertEqual(access.smartAddImage, TodoSmartAddImageCapability(enabled: true, maxImageBytes: 900_000))
+
+        // 401 refresh preserves immutable payload and requestId without slash escaping
+        _ = try await client.smartAdd(
+            text: "   ",
+            imageDataURL: "data:image/jpeg;base64,/9j/4AAQ",
+            today: "2026-12-17",
+            uid: "u1",
+            sessionId: "s1",
+            requestId: "00000000-0000-4000-8000-000000000123"
+        )
+        let recorded = recorder.all()
+        XCTAssertEqual(recorded.count, 3)
+        XCTAssertEqual(recorded[1].body, recorded[2].body)
+        let sentBodyText = try XCTUnwrap(recorded[1].body.flatMap { String(data: $0, encoding: .utf8) })
+        XCTAssertFalse(sentBodyText.contains(#"\/"#))
+        XCTAssertFalse(sentBodyText.contains(#""text""#))
+        XCTAssertTrue(sentBodyText.contains(#""image":"data:image/jpeg;base64,/9j/4AAQ""#))
+
+        // 307 redirect is explicitly rejected
+        do {
+            _ = try await client.smartAdd(
+                text: "测试",
+                imageDataURL: nil,
+                today: "2026-12-17",
+                uid: "u1",
+                sessionId: "s1"
+            )
+            XCTFail("Expected redirect rejection")
+        } catch let apiError as TodoApiError {
+            XCTAssertEqual(apiError.code, "redirect_not_allowed")
+            XCTAssertEqual(apiError.status, 307)
+        }
+    }
+
+    func testSmartAddImageCapabilityStrictDecoding() {
+        let cases: [(String, TodoSmartAddImageCapability?)] = [
+            (#"{"smartAddImage":{"enabled":true,"maxImageBytes":900000}}"#, TodoSmartAddImageCapability(enabled: true, maxImageBytes: 900_000)),
+            (#"{"smartAddImage":{"enabled":false,"maxImageBytes":1048576}}"#, TodoSmartAddImageCapability(enabled: false, maxImageBytes: 1_048_576)),
+            (#"{"smartAddImage":{"enabled":1,"maxImageBytes":900000}}"#, TodoSmartAddImageCapability(enabled: false, maxImageBytes: 900_000)),
+            (#"{"smartAddImage":{"enabled":"true","maxImageBytes":900000}}"#, TodoSmartAddImageCapability(enabled: false, maxImageBytes: 900_000)),
+            (#"{"smartAddImage":{"enabled":0}}"#, TodoSmartAddImageCapability(enabled: false, maxImageBytes: 1_048_576)),
+            (#"{"smartAddImage":null}"#, nil),
+            (#"{}"#, nil),
+            (#"{"smartAddImage":"true"}"#, nil),
+            (#"{"smartAddImage":[true]}"#, nil),
+        ]
+
+        for (json, expected) in cases {
+            let decoded = URLSessionTodoApiClient.decodeSmartAddImageCapability(from: Data(json.utf8))
+            XCTAssertEqual(decoded, expected, "Mismatch for JSON: \(json)")
+        }
+    }
+
+    func testSmartAddSubmissionPolicyFailClosedAndNoLocalFallback() {
+        XCTAssertFalse(SmartAddSubmissionPolicy.canRecognize(
+            busy: false,
+            imageProcessing: false,
+            isAuthenticated: true,
+            isNotMember: false,
+            textCount: 0,
+            maxInputLength: 2000,
+            hasTrimmedText: false,
+            hasImage: true,
+            mode: .cloud,
+            localAvailable: false,
+            cloudImageState: .unknown
+        ))
+        let pendingDisclosure = SmartAddSubmissionPolicy.disclosureText(
+            draftsEmpty: true,
+            mode: .cloud,
+            localAvailable: false,
+            hasImage: true,
+            cloudImageState: .unknown
+        )
+        XCTAssertFalse(pendingDisclosure.contains("先在本机识别图片文字"))
+        XCTAssertTrue(pendingDisclosure.contains("正在确认服务端识图能力"))
+
+        if case .blocked = SmartAddSubmissionPolicy.decideSubmission(
+            mode: .cloud,
+            localAvailable: false,
+            hasImage: true,
+            cloudImageState: .unknown
+        ) {
+            // expected
+        } else {
+            XCTFail("Unknown cloud capability must block image submission")
+        }
+
+        if case .blocked = SmartAddSubmissionPolicy.decideSubmission(
+            mode: .cloud,
+            localAvailable: false,
+            hasImage: true,
+            cloudImageState: .unavailable
+        ) {
+            // expected
+        } else {
+            XCTFail("Unavailable cloud capability must block image submission")
+        }
+
+        XCTAssertEqual(
+            SmartAddSubmissionPolicy.decideSubmission(
+                mode: .cloud,
+                localAvailable: false,
+                hasImage: true,
+                cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: false, maxImageBytes: 1_048_576))
+            ),
+            .proceed(.cloudOcrText)
+        )
+        XCTAssertEqual(
+            SmartAddSubmissionPolicy.decideSubmission(
+                mode: .cloud,
+                localAvailable: false,
+                hasImage: true,
+                cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: true, maxImageBytes: 1_048_576))
+            ),
+            .proceed(.cloudDirectImage)
+        )
+
+        // When user explicitly selected .local and availability flips to false, never silently fall back to cloud.
+        XCTAssertFalse(SmartAddSubmissionPolicy.canRecognize(
+            busy: false,
+            imageProcessing: false,
+            isAuthenticated: true,
+            isNotMember: false,
+            textCount: 4,
+            maxInputLength: 2000,
+            hasTrimmedText: true,
+            hasImage: true,
+            mode: .local,
+            localAvailable: false,
+            cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: true, maxImageBytes: 1_048_576))
+        ))
+        if case .blocked(let msg) = SmartAddSubmissionPolicy.decideSubmission(
+            mode: .local,
+            localAvailable: false,
+            hasImage: true,
+            cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: true, maxImageBytes: 1_048_576))
+        ) {
+            XCTAssertTrue(msg.contains("云端识别"))
+        } else {
+            XCTFail("Unavailable local model must block instead of falling back to cloud")
+        }
+        let localUnavailableDisclosure = SmartAddSubmissionPolicy.disclosureText(
+            draftsEmpty: true,
+            mode: .local,
+            localAvailable: false,
+            hasImage: true,
+            cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: true, maxImageBytes: 1_048_576))
+        )
+        XCTAssertTrue(localUnavailableDisclosure.contains("不会自动切换云端"))
+    }
+
+    func testSmartAddImageSelectionStateHandlesAcquisitionRacesAndCancellation() {
+        var state = SmartAddImageSelectionState()
+        let imgA = PreparedSmartAddImage(jpegData: Data([0x01]), dataURL: "data:image/jpeg;base64,AQ==", width: 10, height: 10, sizeBytes: 1)
+        let imgB = PreparedSmartAddImage(jpegData: Data([0x02]), dataURL: "data:image/jpeg;base64,Ag==", width: 20, height: 20, sizeBytes: 1)
+
+        // Out-of-order acquisition: A starts, B starts, B completes, A arrives late.
+        let ticketA = state.beginAcquisition(uid: "u1", sessionId: "s1")
+        XCTAssertTrue(state.isProcessing)
+        let ticketB = state.beginAcquisition(uid: "u1", sessionId: "s1")
+        XCTAssertFalse(state.isValid(ticketA, currentUid: "u1", currentSessionId: "s1"))
+        XCTAssertTrue(state.completeAcquisition(ticketB, image: imgB, name: "B", currentUid: "u1", currentSessionId: "s1"))
+        XCTAssertFalse(state.completeAcquisition(ticketA, image: imgA, name: "A", currentUid: "u1", currentSessionId: "s1"))
+        XCTAssertEqual(state.attachedImage, imgB)
+        XCTAssertEqual(state.attachedImageName, "B")
+        XCTAssertFalse(state.isProcessing)
+
+        // Removal / clear during pending acquisition prevents resurrection.
+        let ticketC = state.beginAcquisition(uid: "u1", sessionId: "s1")
+        state.clear()
+        XCTAssertFalse(state.isProcessing)
+        XCTAssertNil(state.attachedImage)
+        XCTAssertFalse(state.completeAcquisition(ticketC, image: imgA, name: "C", currentUid: "u1", currentSessionId: "s1"))
+        XCTAssertNil(state.attachedImage)
+
+        // Session change rejects completion and suppresses error surfacing.
+        let ticketD = state.beginAcquisition(uid: "u1", sessionId: "s1")
+        XCTAssertFalse(state.completeAcquisition(ticketD, image: imgA, name: "D", currentUid: "u2", currentSessionId: "s1"))
+        XCTAssertFalse(state.failOrCancelAcquisition(ticketD, currentUid: "u2", currentSessionId: "s1"))
+        XCTAssertFalse(state.isProcessing)
+    }
+
+    func testSmartAddFrozenSubmissionValidationAcrossCapabilityAndAvailabilityChanges() {
+        // If user saw OCR-only disclosure (.cloudOcrText) and capability flips to enabled during preflight,
+        // never silently upgrade to direct image upload — OCR-only stays valid.
+        XCTAssertNil(SmartAddSubmissionPolicy.validateFrozenSubmissionAfterPreflight(
+            frozenMode: .cloudOcrText,
+            processingMode: .cloud,
+            localAvailable: false,
+            cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: true, maxImageBytes: 1_048_576))
+        ))
+
+        // If user authorized direct image upload and capability turns disabled/unavailable mid-flight, reject cleanly.
+        XCTAssertNotNil(SmartAddSubmissionPolicy.validateFrozenSubmissionAfterPreflight(
+            frozenMode: .cloudDirectImage,
+            processingMode: .cloud,
+            localAvailable: false,
+            cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: false, maxImageBytes: 1_048_576))
+        ))
+        XCTAssertNotNil(SmartAddSubmissionPolicy.validateFrozenSubmissionAfterPreflight(
+            frozenMode: .cloudDirectImage,
+            processingMode: .cloud,
+            localAvailable: false,
+            cloudImageState: .unavailable
+        ))
+        XCTAssertNil(SmartAddSubmissionPolicy.validateFrozenSubmissionAfterPreflight(
+            frozenMode: .cloudDirectImage,
+            processingMode: .cloud,
+            localAvailable: false,
+            cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: true, maxImageBytes: 1_048_576))
+        ))
+
+        // If user selected local model and availability turns false mid-flight, block instead of falling back to cloud.
+        let localErr = SmartAddSubmissionPolicy.validateFrozenSubmissionAfterPreflight(
+            frozenMode: .localFoundationModels,
+            processingMode: .local,
+            localAvailable: false,
+            cloudImageState: .resolved(TodoSmartAddImageCapability(enabled: true, maxImageBytes: 1_048_576))
+        )
+        XCTAssertNotNil(localErr)
+        XCTAssertTrue(localErr?.contains("云端识别") == true)
     }
 }

@@ -939,9 +939,9 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       '/v1/todos/smart-add': {
         post: {
           tags: ['Sync'],
-          summary: '会员通过 DeepSeek 生成待办草稿，不写入待办',
+          summary: '会员通过文字或图片识别生成待办草稿，不写入待办',
           operationId: 'suggestTodoDrafts',
-          description: '点数模式另需官方客户端、todos:ai 授权、requestId 和当前用户确认的 maxMicroPoints。',
+          description: '支持纯文本（请求体上限 16 KiB）或 JPEG 内联图片识图（可选附带补充说明，解码上限 1 MiB、最高 4096×4096 像素、请求体上限 1.5 MB）。点数模式需使用云待办官方客户端并必填小写 UUID requestId 保证幂等；直连模式 requestId 可选。',
           security: [
             { bearerAuth: [] },
             {
@@ -953,14 +953,36 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             content: {
               'application/json': {
                 schema: {
-                  type: 'object',
-                  required: ['text', 'today'],
-                  properties: {
-                    text: { type: 'string', minLength: 1, maxLength: 2000 },
-                    today: { type: 'string', format: 'date' },
-                    requestId: { type: 'string', format: 'uuid', description: '点数模式必填，同一次识别使用同一个小写 UUID' },
-                    maxMicroPoints: { type: 'integer', minimum: 1, description: '点数模式必填，用户确认的预留上限，1000 单位为 1 点' },
-                  },
+                  oneOf: [
+                    {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['text', 'today'],
+                      properties: {
+                        text: {
+                          type: 'string',
+                          minLength: 1,
+                          maxLength: 2000,
+                          description: '自然语言待办描述（须含至少 1 个非空白字符）',
+                        },
+                        today: { type: 'string', format: 'date' },
+                        requestId: { type: 'string', format: 'uuid', description: '点数模式必填，同一次识别使用同一个小写 UUID 保证幂等（直连模式可选）' },
+                        maxMicroPoints: { type: 'integer', minimum: 1, description: '可选（向后兼容旧客户端），若传入须与当前策略上限一致，1000 单位为 1 点' },
+                      },
+                    },
+                    {
+                      type: 'object',
+                      additionalProperties: false,
+                      required: ['image', 'today'],
+                      properties: {
+                        image: { type: 'string', pattern: '^data:image/jpeg;base64,', description: '内联 Base64 JPEG 图片 Data URL（解码后 32 B ~ 1 MiB，尺寸 ≤ 4096×4096 且总像素 ≤ 16,777,216）' },
+                        text: { type: 'string', maxLength: 2000, description: '可选，针对图片内容的补充说明' },
+                        today: { type: 'string', format: 'date' },
+                        requestId: { type: 'string', format: 'uuid', description: '点数模式必填，同一次识别使用同一个小写 UUID 保证幂等（直连模式可选）' },
+                        maxMicroPoints: { type: 'integer', minimum: 1, description: '可选（向后兼容旧客户端），若传入须与当前策略上限一致，1000 单位为 1 点' },
+                      },
+                    },
+                  ],
                 },
               },
             },
@@ -996,16 +1018,79 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 },
               },
             },
-            400: { description: '输入无效' },
-            413: { description: '请求体过大' },
-            429: { description: '请求过于频繁' },
-            502: { description: '识别失败或结果不合法' },
+            400: {
+              description: '输入无效（含非法 JSON、未知字段、无效日期、非 JPEG 或超尺寸图片）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            413: {
+              description: '请求体过大（纯文本超出 16 KiB 或识图超出 1.5 MB）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            429: {
+              description: '请求过于频繁（同账号正在识别或处于 10 秒冷却期）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            502: {
+              description: '直连模型识别失败或结果不合法',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
             ...standardAuthErrors,
-            402: { description: '点数不足' },
-            409: { description: '请求已处理、渠道或预留上限变化' },
-            422: { description: '识别结果无效，未扣点' },
-            403: { description: '需要会员及写入权限，点数模式另需 todos:ai 授权' },
-            503: { description: '会员校验不可用或未配置 DeepSeek' },
+            402: {
+              description: 'AI 点数不足',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            409: {
+              description: '请求已处理或渠道变更',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            422: {
+              description: '识别结果无效，未扣点',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            403: {
+              description: '需要会员及写入权限，点数模式另需使用官方客户端',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            503: {
+              description: '会员校验不可用、未配置 DeepSeek，或服务端未开启云端识图（smart_add_image_unavailable）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
           },
         },
       },
@@ -2199,7 +2284,6 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 'offline_access': '签发轮换 Refresh Token',
                 'todos:read': '读取增量同步与导出全量快照',
                 'todos:write': '提交变更与执行批量导入',
-                'todos:ai': '允许云待办使用 AI 点数识别待办',
               },
             },
           },
@@ -2855,6 +2939,14 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
               properties: {
                 maxMicroPoints: { type: 'integer', minimum: 1 },
                 authorized: { type: 'boolean' },
+              },
+            },
+            smartAddImage: {
+              type: 'object',
+              required: ['enabled', 'maxImageBytes'],
+              properties: {
+                enabled: { type: 'boolean' },
+                maxImageBytes: { type: 'integer', minimum: 1 },
               },
             },
             tier: {
