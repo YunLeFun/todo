@@ -39,8 +39,10 @@ struct SmartAddButton: View {
             .sheet(isPresented: $presented) {
                 #if os(iOS)
                 NavigationStack { editor }
+                    .presentationDragIndicator(.visible)
                 #else
                 editor
+                    .frame(minWidth: 480, idealWidth: 520, minHeight: 480, idealHeight: 560)
                 #endif
             }
     }
@@ -53,21 +55,16 @@ struct SmartAddButton: View {
 
 nonisolated struct SmartDraft: Decodable, Identifiable {
     let id = UUID()
-    let mutationId = UUID().uuidString.lowercased()
+    var taskId: String = UUID().uuidString.lowercased()
+    var mutationId: String = UUID().uuidString.lowercased()
     var listId: String?
     var membership: String?
     var inherited: [String] = []
 
     static func matches(_ title: String, _ name: String) -> Bool {
-        let topics = [
-            ["购物", "采购", "买", "超市"], ["工作", "开会", "会议", "周报", "月报", "季度报告", "汇报"],
-            ["运动", "健身", "跑步", "游泳", "训练"], ["bug", "闪退", "崩溃", "修复"], ["学习", "复习", "背单词", "课程"],
-        ]
-        let text = title.lowercased()
-        return text.contains(name.lowercased()) || topics.contains { words in
-            words.contains(name.lowercased()) && words.contains { text.contains($0) }
-        }
+        SmartAddRouting.matchesTopic(title, name)
     }
+
     private enum CodingKeys: String, CodingKey { case title, date, time, important }
     var title: String
     var date: String
@@ -89,8 +86,23 @@ nonisolated struct SmartDraft: Decodable, Identifiable {
     var valid: Bool {
         let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && trimmed.utf16.count <= 200
-            && (date.isEmpty ? time.isEmpty : TodoDateUtils.date(fromKey: date) != nil)
-            && (time.isEmpty || time.wholeMatch(of: /([01][0-9]|2[0-3]):[0-5][0-9]/) != nil)
+            && (date.isEmpty ? (membership != nil || time.isEmpty) : TodoDateUtils.date(fromKey: date) != nil)
+            && (membership != nil || time.isEmpty || time.wholeMatch(of: /([01][0-9]|2[0-3]):[0-5][0-9]/) != nil)
+    }
+
+    mutating func markContentEdited() {
+        mutationId = UUID().uuidString.lowercased()
+    }
+
+    mutating func applyTarget(listId: String?, membership: String?) {
+        self.listId = listId
+        self.membership = membership
+        inherited = []
+        if membership != nil {
+            time = ""
+        }
+        taskId = UUID().uuidString.lowercased()
+        mutationId = UUID().uuidString.lowercased()
     }
 
     mutating func setDate(_ value: Date?) {
@@ -157,6 +169,8 @@ struct SmartAddView: View {
     @State private var busy = false
     @State private var insufficient = false
     @State private var feedback = ""
+    @State private var totalSavedCount = 0
+    @State private var anyDatedPersonalSaved = false
     @State private var showingCloudAccessAlert = false
     @State private var session: String?
     @State private var uid: String?
@@ -727,6 +741,8 @@ struct SmartAddView: View {
                         Button("返回修改") {
                             drafts = []
                             feedback = ""
+                            totalSavedCount = 0
+                            anyDatedPersonalSaved = false
                         }
                         .buttonStyle(.bordered)
                         .smartAddSecondaryAction()
@@ -1367,6 +1383,8 @@ struct SmartAddView: View {
         typing = false
         busy = true
         feedback = ""
+        totalSavedCount = 0
+        anyDatedPersonalSaved = false
 
         Task {
             defer { busy = false }
@@ -1534,25 +1552,35 @@ struct SmartAddView: View {
 
     private func route(_ input: SmartDraft) -> SmartDraft {
         var draft = input
+        let parsed = TodoTagHelper.parseQuickAddTags(input.title)
         var candidates: [String] = []
         let shared = container.sharedListsStore
         switch origin {
         case .shared(let id):
             draft.listId = id
             draft.membership = shared.currentMembershipInstanceId(for: id) ?? ""
+            draft.time = ""
             let snapshot = shared.snapshotsByListId[id]
             candidates = (snapshot?.list.groupTags ?? []) + (snapshot?.tasks.flatMap { $0.value?.tags ?? [] } ?? [])
         default:
             if case let .personal(.customList(id)) = origin {
                 draft.listId = id
             } else {
-                let matches = container.repository.snapshot.lists.filter { SmartDraft.matches(input.title, $0.value.title) }
-                if matches.count == 1 { draft.listId = matches.first?.id }
+                draft.listId = SmartAddRouting.suggestList(
+                    title: input.title,
+                    personalLists: container.repository.snapshot.lists.map { ($0.id, $0.value.title) }
+                )
             }
-            candidates = container.repository.snapshot.tasks.filter { $0.value.listId == draft.listId }.flatMap { $0.value.tags }
+            candidates = container.repository.snapshot.tasks
+                .filter { $0.value.listId == draft.listId }
+                .flatMap { $0.value.tags }
         }
-        let suggestions = TodoTagHelper.readTaskTags(candidates).filter { SmartDraft.matches(input.title, $0) }
-        draft.inherited = TodoTagHelper.readTaskTags((preset.map { [$0] } ?? []) + suggestions.prefix(2))
+        draft.inherited = SmartAddRouting.suggestTags(
+            title: input.title,
+            candidateTags: candidates,
+            explicitTags: parsed.tags,
+            presetTag: preset
+        )
         return draft
     }
 
@@ -1572,58 +1600,128 @@ struct SmartAddView: View {
             }
             guard isCurrentSession(uid: uid, session: session) else { return }
 
-            var savedCount = 0
-            var hasDatedTask = false
+            var attemptSaved = 0
+            var attemptPersonalSaved = 0
+            defer {
+                if attemptPersonalSaved > 0 && isCurrentSession(uid: uid, session: session) {
+                    container.reconcileLocalReminders()
+                    container.scheduleSync(debounced: false)
+                }
+            }
             while let draft = drafts.first {
                 guard isCurrentSession(uid: uid, session: session) else { return }
                 let parsed = TodoTagHelper.parseQuickAddTags(draft.title)
-                let tags = Array(TodoTagHelper.readTaskTags(parsed.tags + draft.inherited).prefix(10))
-                guard !parsed.title.isEmpty else { feedback = "请输入待办标题"; return }
+                let tags = SmartAddRouting.normalizeCombinedTags(
+                    explicitTags: parsed.tags,
+                    inheritedTags: draft.inherited
+                )
+                guard !parsed.title.isEmpty else {
+                    feedback = SmartAddRouting.formatPartialSaveError(
+                        savedCount: attemptSaved,
+                        remainingCount: drafts.count,
+                        detail: "请输入待办标题"
+                    )
+                    return
+                }
                 if let membership = draft.membership {
                     let shared = container.sharedListsStore
-                    guard let id = draft.listId, shared.currentMembershipInstanceId(for: id) == membership else {
-                        feedback = "共享清单成员状态已改变，请重新选择清单"; return
+                    guard let id = draft.listId,
+                          !membership.isEmpty,
+                          shared.currentMembershipInstanceId(for: id) == membership
+                    else {
+                        feedback = SmartAddRouting.formatPartialSaveError(
+                            savedCount: attemptSaved,
+                            remainingCount: drafts.count,
+                            detail: "共享清单成员状态已改变，请重新选择清单"
+                        )
+                        return
                     }
-                    let value = SharedTaskValue(title: parsed.title, status: "notStarted",
-                        importance: draft.isImportant ? "high" : "normal", body: nil,
+                    let value = SharedTaskValue(
+                        title: parsed.title,
+                        status: "notStarted",
+                        importance: draft.isImportant ? "high" : "normal",
+                        body: nil,
                         dueDateTime: draft.date.isEmpty ? nil : SharedTaskDueDate(dateTime: draft.date + "T00:00:00.0000000", timeZone: "UTC"),
-                        checklistItems: nil, linkedResources: nil, assigneeUid: nil, tags: tags)
+                        checklistItems: nil,
+                        linkedResources: nil,
+                        assigneeUid: nil,
+                        tags: tags
+                    )
                     do {
-                        _ = try await shared.mutateTask(listId: id, taskId: draft.id.uuidString.lowercased(),
-                            expectedVersion: 0, value: value, mutationId: draft.mutationId,
-                            expectedUid: uid, expectedSessionId: session)
-                    } catch { feedback = error.localizedDescription; return }
+                        _ = try await shared.mutateTask(
+                            listId: id,
+                            taskId: draft.taskId,
+                            expectedVersion: 0,
+                            value: value,
+                            mutationId: draft.mutationId,
+                            expectedUid: uid,
+                            expectedSessionId: session,
+                            expectedMembershipInstanceId: membership
+                        )
+                    } catch let apiError as SharedApiError {
+                        guard isCurrentSession(uid: uid, session: session) else { return }
+                        feedback = SmartAddRouting.formatPartialSaveError(
+                            savedCount: attemptSaved,
+                            remainingCount: drafts.count,
+                            detail: apiError.message
+                        )
+                        return
+                    } catch {
+                        guard isCurrentSession(uid: uid, session: session) else { return }
+                        feedback = SmartAddRouting.formatPartialSaveError(
+                            savedCount: attemptSaved,
+                            remainingCount: drafts.count,
+                            detail: error.localizedDescription
+                        )
+                        return
+                    }
                     guard isCurrentSession(uid: uid, session: session), drafts.first?.id == draft.id else { return }
                     drafts.removeFirst()
-                    savedCount += 1
+                    attemptSaved += 1
+                    totalSavedCount += 1
                     continue
                 }
                 if let id = draft.listId, !container.repository.snapshot.lists.contains(where: { $0.id == id }) {
-                    feedback = "清单已移除，请重新选择"; return
+                    feedback = SmartAddRouting.formatPartialSaveError(
+                        savedCount: attemptSaved,
+                        remainingCount: drafts.count,
+                        detail: "清单已移除，请重新选择"
+                    )
+                    return
                 }
                 let hasDate = !draft.date.isEmpty || draft.reminder != nil
                 guard container.repository.createTask(
-                    title: parsed.title, listId: draft.listId,
+                    title: parsed.title,
+                    listId: draft.listId,
                     important: draft.isImportant,
                     dueDateKey: draft.date.isEmpty ? nil : draft.date,
                     reminderDateTime: draft.reminder,
-                    isReminderOn: draft.reminder != nil, tags: tags
+                    isReminderOn: draft.reminder != nil,
+                    tags: tags
                 ) != nil else {
-                    feedback = container.repository.lastActionError ?? "保存失败，请检查剩余待办后重试"
+                    feedback = SmartAddRouting.formatPartialSaveError(
+                        savedCount: attemptSaved,
+                        remainingCount: drafts.count,
+                        detail: container.repository.lastActionError ?? "保存失败，请检查剩余待办后重试"
+                    )
                     return
                 }
-                savedCount += 1
+                attemptSaved += 1
+                attemptPersonalSaved += 1
+                totalSavedCount += 1
                 if hasDate {
-                    hasDatedTask = true
+                    anyDatedPersonalSaved = true
                 }
                 drafts.removeFirst()
             }
-            if savedCount > 0 {
+            let finalSaved = totalSavedCount
+            let finalHasDate = anyDatedPersonalSaved
+            totalSavedCount = 0
+            anyDatedPersonalSaved = false
+            if finalSaved > 0 {
                 TodoFeedbackEngine.shared.playMediumTap()
-                container.notifySmartAddSaved(count: savedCount, hasDatedTask: hasDatedTask, uid: uid)
+                container.notifySmartAddSaved(count: finalSaved, hasDatedTask: finalHasDate, uid: uid)
             }
-            container.reconcileLocalReminders()
-            container.scheduleSync(debounced: false)
             onSaved?()
             close()
         }
@@ -1640,29 +1738,92 @@ private struct SmartDraftCard: View {
     let container: TodoAppContainer
 
     private func choose(_ id: String?, _ membership: String? = nil) {
-        draft.listId = id
-        draft.membership = membership
-        draft.inherited = []
+        draft.applyTarget(listId: id, membership: membership)
         activePicker = nil
+    }
+
+    private var targetDisplay: (label: String, isInvalid: Bool) {
+        let shared = container.sharedListsStore.lists
+        let personal = container.repository.snapshot.lists
+        if let membership = draft.membership {
+            guard let id = draft.listId, let list = shared.first(where: { $0.id == id }) else {
+                return ("共享清单不可用", true)
+            }
+            let currentMembership = container.sharedListsStore.currentMembershipInstanceId(for: id) ?? list.membershipInstanceId
+            if membership.isEmpty || currentMembership != membership {
+                return ("共享 · \(list.title)（成员已变更）", true)
+            }
+            return ("共享 · \(list.title)", false)
+        }
+        if let id = draft.listId {
+            if let list = personal.first(where: { $0.id == id }) {
+                return (list.value.title, false)
+            }
+            return ("清单不可用", true)
+        }
+        return ("收集箱", false)
     }
 
     private var targetMenu: some View {
         let shared = container.sharedListsStore.lists
         let personal = container.repository.snapshot.lists
-        let title = draft.membership != nil
-            ? "共享 · " + (shared.first { $0.id == draft.listId }?.title ?? "不可用")
-            : personal.first { $0.id == draft.listId }?.value.title ?? (draft.listId == nil ? "收集箱" : "清单不可用")
-        return VStack(alignment: .leading, spacing: 4) {
+        let display = targetDisplay
+        return VStack(alignment: .leading, spacing: 6) {
             Menu {
                 Button("收集箱") { choose(nil) }
                 ForEach(personal) { list in Button(list.value.title) { choose(list.id) } }
-                ForEach(shared) { list in Button("共享 · " + list.title) { choose(list.id, list.membershipInstanceId) } }
-            } label: { Label(title, systemImage: "list.bullet") }
-            ForEach(draft.inherited, id: \.self) { tag in
-                Button("#" + tag + " ×") { draft.inherited.removeAll { $0 == tag } }.buttonStyle(.borderless)
+                ForEach(shared) { list in
+                    let membership = container.sharedListsStore.currentMembershipInstanceId(for: list.id) ?? list.membershipInstanceId
+                    Button("共享 · " + list.title) { choose(list.id, membership) }
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: draft.membership != nil ? "person.2" : "list.bullet")
+                    Text(display.label)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.caption2)
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(display.isInvalid ? TodoColors.overdueRed : .primary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    (display.isInvalid ? TodoColors.overdueRed.opacity(0.14) : Color.primary.opacity(0.06)),
+                    in: Capsule()
+                )
             }
-            if draft.membership != nil { Text("成员可见 · 仅保存日期，不设提醒").foregroundStyle(.secondary) }
-        }.font(.caption)
+            if !draft.inherited.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(draft.inherited, id: \.self) { tag in
+                            Button {
+                                draft.inherited.removeAll { $0 == tag }
+                                draft.markContentEdited()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text("#\(tag)")
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 9, weight: .bold))
+                                }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(TodoColors.accent)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(TodoColors.accent.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除标签 \(tag)")
+                        }
+                    }
+                }
+            }
+            if draft.membership != nil {
+                Label("成员可见 · 仅保存日期，不设提醒", systemImage: "person.2")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
     let onRemove: () -> Void
     @State private var activePicker: ActivePicker? = nil
@@ -1675,12 +1836,25 @@ private struct SmartDraftCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                TextField("输入待办标题…", text: $draft.title, axis: .vertical)
+                TextField(
+                    "输入待办标题…",
+                    text: Binding(
+                        get: { draft.title },
+                        set: { next in
+                            if next != draft.title {
+                                draft.title = next
+                                draft.markContentEdited()
+                            }
+                        }
+                    ),
+                    axis: .vertical
+                )
                     .textFieldStyle(.plain)
                     .font(.body)
 
                 Button {
                     draft.isImportant.toggle()
+                    draft.markContentEdited()
                 } label: {
                     Image(systemName: draft.isImportant ? "star.fill" : "star")
                         .foregroundStyle(draft.isImportant ? TodoColors.importantAmber : Color.secondary)
@@ -1736,7 +1910,10 @@ private struct SmartDraftCard: View {
                         "日期",
                         selection: Binding(
                             get: { TodoDateUtils.date(fromKey: draft.date) ?? Date() },
-                            set: { draft.setDate($0) }
+                            set: {
+                                draft.setDate($0)
+                                draft.markContentEdited()
+                            }
                         ),
                         displayedComponents: .date
                     )
@@ -1759,7 +1936,10 @@ private struct SmartDraftCard: View {
                         "提醒时间",
                         selection: Binding(
                             get: { TodoDateUtils.parseLocalDateTime(draft.reminder) ?? Date() },
-                            set: { draft.setTime($0) }
+                            set: {
+                                draft.setTime($0)
+                                draft.markContentEdited()
+                            }
                         ),
                         displayedComponents: .hourAndMinute
                     )
@@ -1798,7 +1978,10 @@ private struct SmartDraftCard: View {
                     if activePicker == .date {
                         activePicker = nil
                     } else {
-                        if draft.date.isEmpty { draft.setDate(Date()) }
+                        if draft.date.isEmpty {
+                            draft.setDate(Date())
+                            draft.markContentEdited()
+                        }
                         activePicker = .date
                     }
                 }
@@ -1813,6 +1996,7 @@ private struct SmartDraftCard: View {
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {
                         draft.setDate(nil)
+                        draft.markContentEdited()
                         activePicker = nil
                     }
                 } label: {
@@ -1841,7 +2025,10 @@ private struct SmartDraftCard: View {
                     if activePicker == .time {
                         activePicker = nil
                     } else {
-                        if draft.time.isEmpty { draft.enableReminder() }
+                        if draft.time.isEmpty {
+                            draft.enableReminder()
+                            draft.markContentEdited()
+                        }
                         activePicker = .time
                     }
                 }
@@ -1859,6 +2046,7 @@ private struct SmartDraftCard: View {
                 Button {
                     withAnimation(.snappy(duration: 0.2)) {
                         draft.time = ""
+                        draft.markContentEdited()
                         if activePicker == .time { activePicker = nil }
                     }
                 } label: {

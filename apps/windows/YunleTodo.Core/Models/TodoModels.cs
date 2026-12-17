@@ -479,13 +479,48 @@ public sealed record SmartAddDraft
     [JsonIgnore] public IReadOnlyList<string> Inherited { get; init; } = [];
     [JsonIgnore] public string MutationId { get; init; } = Guid.NewGuid().ToString("D");
 
-    public static bool Matches(string title, string name)
+    public static bool Matches(string title, string name) =>
+        SmartAddRouting.MatchesTopic(title, name);
+
+    public SmartAddDraft WithEditedContent(
+        string? title = null,
+        string? date = null,
+        string? time = null,
+        bool? important = null,
+        IReadOnlyList<string>? inherited = null)
     {
-        string[][] topics = [["购物","采购","买","超市"], ["工作","开会","会议","周报","月报","季度报告","汇报"],
-            ["运动","健身","跑步","游泳","训练"], ["bug","闪退","崩溃","修复"], ["学习","复习","背单词","课程"]];
-        return title.Contains(name, StringComparison.OrdinalIgnoreCase) || topics.Any(words =>
-            words.Contains(name, StringComparer.OrdinalIgnoreCase) && words.Any(w => title.Contains(w, StringComparison.OrdinalIgnoreCase)));
+        var nextTitle = title ?? Title;
+        var nextDate = date ?? Date;
+        var nextTime = time ?? Time;
+        var nextImportant = important ?? Important;
+        var nextInherited = inherited ?? Inherited;
+        var changed = !string.Equals(nextTitle, Title, StringComparison.Ordinal)
+            || !string.Equals(nextDate, Date, StringComparison.Ordinal)
+            || !string.Equals(nextTime, Time, StringComparison.Ordinal)
+            || nextImportant != Important
+            || !nextInherited.SequenceEqual(Inherited, StringComparer.Ordinal);
+        if (!changed)
+            return this;
+        return this with
+        {
+            Title = nextTitle,
+            Date = nextDate,
+            Time = nextTime,
+            Important = nextImportant,
+            Inherited = nextInherited,
+            MutationId = Guid.NewGuid().ToString("D"),
+        };
     }
+
+    public SmartAddDraft WithTarget(string? listId, string? membership) => this with
+    {
+        ListId = listId,
+        Membership = membership,
+        Inherited = [],
+        Time = membership is not null ? "" : Time,
+        Id = Guid.NewGuid().ToString("D"),
+        MutationId = Guid.NewGuid().ToString("D"),
+    };
 
     [JsonIgnore]
     public string Id { get; init; } = Guid.NewGuid().ToString("D");
@@ -511,13 +546,14 @@ public static class SmartAddDraftValidator
         if (trimmed.Length == 0 || trimmed.Length > 200)
             return false;
 
+        var isShared = draft.Membership is not null;
         if (string.IsNullOrEmpty(draft.Date))
-            return string.IsNullOrEmpty(draft.Time);
+            return isShared || string.IsNullOrEmpty(draft.Time);
 
         if (!DateOnly.TryParseExact(draft.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _))
             return false;
 
-        if (string.IsNullOrEmpty(draft.Time))
+        if (isShared || string.IsNullOrEmpty(draft.Time))
             return true;
 
         return TryParseHourMinute(draft.Time, out _);

@@ -13,10 +13,18 @@ import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue
 import { getDeploymentId, getTodoConfig, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
 import { sharedTokenManager, useAuth } from '@/features/auth'
 import { useSharedListsStore } from '@/features/shared/store'
-import { normalizeTags, parseQuickAddTags } from '@/features/sync'
+import { parseQuickAddTags } from '@/features/sync'
 import { createTodoApiClient } from '@/features/sync/api-client'
 import AccountUsageDialog from './AccountUsageDialog.vue'
-import { matchesTopic, suggestList } from './add-routing'
+import {
+  encodePersonalTarget,
+  encodeSharedTarget,
+  formatPartialSaveError,
+  normalizeCombinedTags,
+  parseDraftTarget,
+  suggestList,
+  suggestTags,
+} from './add-routing'
 import {
   compressImageForSmartAdd,
   extractImageFileFromTransfer,
@@ -27,6 +35,7 @@ import TaskStarButton from './TaskStarButton.vue'
 import { useToast } from './use-toast'
 
 interface Draft {
+  uiId: string
   target: string
   inherited: string[]
   taskId: string
@@ -36,6 +45,8 @@ interface Draft {
   time: string
   important: boolean
 }
+
+type DraftTargetStatus = 'valid' | 'missing_personal' | 'missing_shared' | 'membership_changed'
 
 type MembershipCheckState = 'unknown' | 'checking' | 'member' | 'non_member' | 'unavailable'
 interface CloudImageCapability {
@@ -84,41 +95,96 @@ const { showToast } = useToast()
 const { uid, sessionId, isAuthenticated, startLogin, displayName } = useAuth()
 
 const shared = useSharedListsStore()
-const memberships = new Map(shared.lists.map(l => [l.id, l.membershipInstanceId]))
-const origin = store.activeNav.type === 'shared'
-  ? `s:${shared.activeSharedListId}`
-  : store.activeNav.type === 'list'
-    ? `p:${store.activeNav.listId}`
-    : ''
+
+function resolveSharedMembership(listId: string): string {
+  const summary = shared.lists.find(l => l.id === listId)
+  if (!summary)
+    return ''
+  return shared.snapshotsByListId?.get(listId)?.list.membershipInstanceId
+    ?? summary.membershipInstanceId
+    ?? ''
+}
+
+const origin = (() => {
+  if (store.activeNav.type === 'shared') {
+    const listId = store.activeNav.listId
+    return encodeSharedTarget(listId, resolveSharedMembership(listId))
+  }
+  if (store.activeNav.type === 'list')
+    return encodePersonalTarget(store.activeNav.listId)
+  return ''
+})()
 const preset = props.preset ?? (origin.startsWith('s:')
   ? shared.selectedTag
   : store.selectedTag)
 const text = ref(props.seed ?? '')
+const totalSavedInSession = ref(0)
 
 function route(title: string) {
-  const target = origin || `p:${suggestList(title, store.lists)}`
-  const id = target.slice(2)
-  const candidates = target.startsWith('s:')
+  const target = origin || encodePersonalTarget(suggestList(title, store.lists))
+  const parsedTarget = parseDraftTarget(target)
+  const parsedTitle = parseQuickAddTags(title)
+  const candidates = parsedTarget.kind === 'shared'
     ? [
-        ...(shared.activeSharedListId === id
-          ? shared.currentGroupTags
+        ...(shared.activeSharedListId === parsedTarget.listId
+          ? (shared.currentGroupTags ?? [])
           : []),
-        ...(shared.activeSnapshot?.list.id === id
-          ? shared.activeSnapshot.tasks
-          : []).flatMap(t => t.value?.tags ?? []),
+        ...(shared.snapshotsByListId?.get(parsedTarget.listId)?.tasks ?? [])
+          .flatMap(t => t.value?.tags ?? []),
       ]
-    : store.tasks.filter(t => (t.value.listId ?? '') === id).flatMap(t => t.value.tags ?? [])
-  const suggestions = [
-    ...new Set(candidates),
-  ].filter(tag => matchesTopic(title, tag)).slice(0, 2)
+    : store.tasks
+        .filter(t => (t.value.listId ?? '') === (parsedTarget.kind === 'personal'
+          ? parsedTarget.listId
+          : ''))
+        .flatMap(t => t.value.tags ?? [])
   return {
+    uiId: crypto.randomUUID(),
     target,
-    inherited: normalizeTags(preset
-      ? [preset, ...suggestions]
-      : suggestions),
+    inherited: suggestTags(title, candidates, parsedTitle.tags, preset),
     taskId: crypto.randomUUID(),
     mutationId: crypto.randomUUID(),
   }
+}
+
+function getDraftTargetStatus(draft: Draft): DraftTargetStatus {
+  const parsed = parseDraftTarget(draft.target)
+  if (parsed.kind === 'inbox')
+    return 'valid'
+  if (parsed.kind === 'personal') {
+    return store.lists.some(l => l.id === parsed.listId)
+      ? 'valid'
+      : 'missing_personal'
+  }
+  const currentMembership = resolveSharedMembership(parsed.listId)
+  if (!currentMembership)
+    return 'missing_shared'
+  return currentMembership === parsed.membershipInstanceId
+    ? 'valid'
+    : 'membership_changed'
+}
+
+function getInvalidTargetLabel(draft: Draft): string {
+  const status = getDraftTargetStatus(draft)
+  const parsed = parseDraftTarget(draft.target)
+  if (status === 'membership_changed' && parsed.kind === 'shared') {
+    const title = shared.lists.find(l => l.id === parsed.listId)?.title ?? '共享清单'
+    return `共享 · ${title}（成员已变更，请重选）`
+  }
+  if (status === 'missing_shared')
+    return '共享清单不可用，请重选'
+  return '清单不可用，请重选'
+}
+
+function markDraftContentEdited(draft: Draft) {
+  draft.mutationId = crypto.randomUUID()
+}
+
+function handleDraftTargetChange(draft: Draft) {
+  draft.inherited = []
+  if (parseDraftTarget(draft.target).kind === 'shared')
+    draft.time = ''
+  draft.taskId = crypto.randomUUID()
+  draft.mutationId = crypto.randomUUID()
 }
 
 const drafts = ref<Draft[]>([])
@@ -182,7 +248,10 @@ const canRecognize = computed(() =>
 )
 const draftsInvalid = computed(() =>
   !drafts.value.length
-  || drafts.value.some(d => !d.title.trim() || d.title.trim().length > 200 || (Boolean(d.time) && !d.date)),
+  || drafts.value.some((d) => {
+    const isShared = parseDraftTarget(d.target).kind === 'shared'
+    return !d.title.trim() || d.title.trim().length > 200 || (!isShared && Boolean(d.time) && !d.date)
+  }),
 )
 
 function resetDialogSession() {
@@ -201,6 +270,7 @@ onBeforeUnmount(() => {
 watch([uid, sessionId], () => {
   resetDialogSession()
   drafts.value = []
+  totalSavedInSession.value = 0
   error.value = ''
   open.value = false
 }, { flush: 'sync' })
@@ -273,6 +343,7 @@ watch(
       preflightEpoch += 1
       preflightPromise = null
       cloudImageCapability.value = null
+      totalSavedInSession.value = 0
       sessionController.abort()
       sessionController = new AbortController()
       clearImage()
@@ -404,16 +475,19 @@ function addBlankDraft() {
 function handleDraftDateChange(draft: Draft) {
   if (!draft.date)
     draft.time = ''
+  markDraftContentEdited(draft)
 }
 
 function handleDraftTimeChange(draft: Draft) {
   if (draft.time && !draft.date)
     draft.date = getLocalTodayKey()
+  markDraftContentEdited(draft)
 }
 
 function clearDraftDate(draft: Draft) {
   draft.date = ''
   draft.time = ''
+  markDraftContentEdited(draft)
 }
 
 async function submit() {
@@ -448,6 +522,7 @@ async function submit() {
     checkSession()
 
     if (!drafts.value.length) {
+      totalSavedInSession.value = 0
       if (membershipState.value === 'non_member')
         throw new Error('智能添加仅限会员使用')
 
@@ -540,86 +615,114 @@ async function submit() {
         throw new Error('未能识别有效待办，请调整内容后重试')
       }
 
-      drafts.value = result.tasks.map((task: Draft) => ({
-        ...route(String(task.title ?? '')),
-        title: String(task.title ?? ''),
-        date: typeof task.date === 'string'
-          ? task.date
-          : '',
-        time: typeof task.time === 'string'
-          ? task.time
-          : '',
-        important: task.important === true,
-      }))
+      drafts.value = result.tasks.map((task: Draft) => {
+        const title = String(task.title ?? '')
+        const routed = route(title)
+        const isShared = parseDraftTarget(routed.target).kind === 'shared'
+        return {
+          ...routed,
+          title,
+          date: typeof task.date === 'string'
+            ? task.date
+            : '',
+          time: !isShared && typeof task.time === 'string'
+            ? task.time
+            : '',
+          important: task.important === true,
+        }
+      })
       return
     }
 
     if (draftsInvalid.value)
       throw new Error('请检查待办标题和日期设置')
 
-    const count = drafts.value.length
-    while (drafts.value.length) {
-      checkSession()
-      const draft = drafts.value[0]!
-      const reminder = draft.date && draft.time
-        ? { dateTime: `${draft.date}T${draft.time}:00`, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
-        : null
-      const id = draft.target.slice(2)
-      const parsed = parseQuickAddTags(draft.title)
-      const tags = normalizeTags([
-        ...parsed.tags,
-        ...draft.inherited,
-      ])
-      if (!parsed.title)
-        throw new Error('请输入待办标题')
-      if (draft.target.startsWith('s:')) {
-        const membershipInstanceId = memberships.get(id)
-        const sessionScope = shared.currentSessionScope()
-        if (!membershipInstanceId || !sessionScope || sessionScope.uid !== expectedUid || sessionScope.sessionId !== expectedSessionId
-          || !shared.lists.some(l => l.id === id && l.membershipInstanceId === membershipInstanceId)) {
-          throw new Error('共享清单成员状态已改变，请重新选择清单')
-        }
-        const created = await shared.mutateTask(id, {
-          taskId: draft.taskId,
-          mutationId: draft.mutationId,
-          membershipInstanceId,
-          sessionScope,
-          expectedVersion: 0,
-          value: {
-            title: parsed.title,
-            tags,
-            status: 'notStarted',
-            importance: draft.important ? 'high' : 'normal',
-            dueDateTime: draft.date
-              ? { dateTime: `${draft.date}T00:00:00.0000000`, timeZone: 'UTC' }
-              : undefined,
-          },
-        })
+    let attemptSaved = 0
+    try {
+      while (drafts.value.length) {
         checkSession()
-        if (!created)
-          throw new Error('共享待办保存失败，请检查网络和权限后重试')
+        const draft = drafts.value[0]!
+        const target = parseDraftTarget(draft.target)
+        const parsed = parseQuickAddTags(draft.title)
+        const tags = normalizeCombinedTags(parsed.tags, draft.inherited)
+        if (!parsed.title)
+          throw new Error('请输入待办标题')
+
+        if (target.kind === 'shared') {
+          const targetStatus = getDraftTargetStatus(draft)
+          const sessionScope = shared.currentSessionScope()
+          if (
+            targetStatus !== 'valid'
+            || !target.membershipInstanceId
+            || !sessionScope
+            || sessionScope.uid !== expectedUid
+            || sessionScope.sessionId !== expectedSessionId
+          ) {
+            throw new Error('共享清单成员状态已改变，请重新选择清单')
+          }
+          const created = await shared.mutateTask(target.listId, {
+            taskId: draft.taskId,
+            mutationId: draft.mutationId,
+            membershipInstanceId: target.membershipInstanceId,
+            sessionScope,
+            expectedVersion: 0,
+            value: {
+              title: parsed.title,
+              tags,
+              status: 'notStarted',
+              importance: draft.important
+                ? 'high'
+                : 'normal',
+              dueDateTime: draft.date
+                ? { dateTime: `${draft.date}T00:00:00.0000000`, timeZone: 'UTC' }
+                : undefined,
+            },
+          })
+          checkSession()
+          if (!created)
+            throw new Error('共享待办保存失败，请检查网络和权限后重试')
+          drafts.value.shift()
+          attemptSaved += 1
+          totalSavedInSession.value += 1
+          continue
+        }
+
+        const listId = target.kind === 'personal'
+          ? target.listId
+          : ''
+        if (listId && !store.lists.some(l => l.id === listId))
+          throw new Error('清单已移除，请重新选择')
+        const reminder = draft.date && draft.time
+          ? { dateTime: `${draft.date}T${draft.time}:00`, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
+          : null
+        const saved = await store.createTask({
+          title: parsed.title,
+          tags,
+          listId,
+          important: draft.important,
+          myDayDate: null,
+          dueDate: draft.date || undefined,
+          reminderDateTime: reminder,
+          isReminderOn: Boolean(reminder),
+        })
+        if (!saved)
+          throw new Error('保存失败，请检查剩余待办后重试')
         drafts.value.shift()
-        continue
+        attemptSaved += 1
+        totalSavedInSession.value += 1
       }
-      if (id && !store.lists.some(l => l.id === id))
-        throw new Error('清单已移除，请重新选择')
-      const saved = await store.createTask({
-        title: parsed.title,
-        tags,
-        listId: id,
-        important: draft.important,
-        myDayDate: null,
-        dueDate: draft.date || undefined,
-        reminderDateTime: reminder,
-        isReminderOn: Boolean(reminder),
-      })
-      if (!saved)
-        throw new Error('保存失败，请检查剩余待办后重试')
-      drafts.value.shift()
+      const savedTotal = totalSavedInSession.value
+      totalSavedInSession.value = 0
+      emit('saved')
+      showToast({ message: `已添加 ${savedTotal} 条待办`, tone: 'success' })
+      open.value = false
     }
-    emit('saved')
-    showToast({ message: `已添加 ${count} 条待办`, tone: 'success' })
-    open.value = false
+    catch (saveErr) {
+      const detail = saveErr instanceof Error
+        ? saveErr.message
+        : '操作失败，请重试'
+      throw new Error(formatPartialSaveError(attemptSaved, drafts.value.length, detail))
+    }
   }
   catch (e) {
     error.value = e instanceof Error
@@ -835,7 +938,7 @@ async function submit() {
               <div class="space-y-2.5">
                 <div
                   v-for="(draft, i) in drafts"
-                  :key="draft.taskId"
+                  :key="draft.uiId"
                   :inert="busy"
                   class="p-3 border border-border/80 rounded-ylf-sm bg-bg-soft/45 space-y-2.5"
                 >
@@ -847,11 +950,12 @@ async function submit() {
                       required
                       maxlength="200"
                       class="text-sm text-fg px-2.5 py-1.5 outline-none border border-border/75 rounded-ylf-xs bg-surface flex-1 min-w-0 focus:border-brand"
+                      @input="markDraftContentEdited(draft)"
                     >
                     <TaskStarButton
                       class="opacity-100!"
                       :important="draft.important"
-                      @toggle="draft.important = !draft.important"
+                      @toggle="draft.important = !draft.important; markDraftContentEdited(draft)"
                     />
                     <button
                       type="button"
@@ -864,27 +968,44 @@ async function submit() {
                   </div>
 
                   <div class="flex flex-wrap gap-2 items-center">
-                    <select v-model="draft.target" aria-label="所属清单" class="text-xs px-2 py-1.5 rounded-ylf-xs bg-surface max-w-48" :disabled="busy" @change="draft.inherited = []">
-                      <option value="p:">
+                    <select
+                      v-model="draft.target"
+                      aria-label="所属清单"
+                      class="text-xs px-2.5 py-1.5 outline-none border rounded-ylf-xs bg-surface max-w-52 cursor-pointer transition focus:border-brand"
+                      :class="getDraftTargetStatus(draft) === 'valid' ? 'border-border/75 text-fg' : 'border-danger/60 text-danger-text'"
+                      :disabled="busy"
+                      @change="handleDraftTargetChange(draft)"
+                    >
+                      <option v-if="getDraftTargetStatus(draft) !== 'valid'" :value="draft.target" disabled>
+                        {{ getInvalidTargetLabel(draft) }}
+                      </option>
+                      <option :value="encodePersonalTarget()">
                         收集箱
                       </option>
-                      <option v-for="l in store.lists" :key="l.id" :value="`p:${l.id}`">
+                      <option v-for="l in store.lists" :key="l.id" :value="encodePersonalTarget(l.id)">
                         {{ l.title }}
                       </option>
-                      <option v-for="l in shared.lists" :key="`s:${l.id}`" :value="`s:${l.id}`">
+                      <option v-for="l in shared.lists" :key="`s:${l.id}`" :value="encodeSharedTarget(l.id, resolveSharedMembership(l.id))">
                         共享 · {{ l.title }}
                       </option>
                     </select>
-                    <button v-for="tag in draft.inherited" :key="tag" type="button" class="text-xs text-brand" @click="draft.inherited = draft.inherited.filter(t => t !== tag)">
-                      #{{ tag }} ×
+                    <button
+                      v-for="tag in draft.inherited"
+                      :key="tag"
+                      type="button"
+                      :aria-label="`移除标签 ${tag}`"
+                      class="text-xs text-brand px-2 py-0.5 rounded-full bg-brand-soft/60 inline-flex gap-1 cursor-pointer transition items-center hover:bg-brand-soft"
+                      @click="draft.inherited = draft.inherited.filter(t => t !== tag); markDraftContentEdited(draft)"
+                    >
+                      <span>#{{ tag }}</span>
+                      <span aria-hidden="true">×</span>
                     </button>
-                    <span v-if="draft.target.startsWith('s:')" class="text-xs text-fg-muted">成员可见 · 仅保存日期，不设提醒</span>
                     <div class="flex gap-1 items-center">
                       <input
                         v-model="draft.date"
                         type="date"
                         aria-label="日期"
-                        :required="Boolean(draft.time)"
+                        :required="parseDraftTarget(draft.target).kind !== 'shared' && Boolean(draft.time)"
                         class="text-xs text-fg px-2.5 py-1.5 outline-none border border-border/75 rounded-ylf-xs bg-surface focus:border-brand"
                         @change="handleDraftDateChange(draft)"
                       >
@@ -899,13 +1020,20 @@ async function submit() {
                       </button>
                     </div>
                     <input
-                      v-if="!draft.target.startsWith('s:')"
+                      v-if="parseDraftTarget(draft.target).kind !== 'shared'"
                       v-model="draft.time"
                       type="time"
                       aria-label="提醒时间"
                       class="text-xs text-fg px-2.5 py-1.5 outline-none border border-border/75 rounded-ylf-xs bg-surface focus:border-brand"
                       @change="handleDraftTimeChange(draft)"
                     >
+                    <span
+                      v-else
+                      class="text-[11px] text-fg-muted inline-flex gap-1 items-center"
+                    >
+                      <span class="i-lucide-users size-3" aria-hidden="true" />
+                      <span>成员可见 · 仅保存日期，不设提醒</span>
+                    </span>
                   </div>
                 </div>
               </div>
@@ -937,7 +1065,7 @@ async function submit() {
                   :disabled="busy"
                   type="button"
                   class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
-                  @click="drafts = []; error = ''"
+                  @click="drafts = []; error = ''; totalSavedInSession = 0"
                 >
                   返回修改
                 </button>

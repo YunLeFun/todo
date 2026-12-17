@@ -355,7 +355,14 @@ defineExpose({ focus })
         class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle disabled:opacity-55 disabled:cursor-not-allowed"
         @keydown="handleInputKeydown"
       >
-      <button type="button" aria-label="智能添加" class="text-brand p-1" @click="emit('smart', { text: title, clear: () => { title = '' } })">
+      <button
+        type="button"
+        aria-label="智能添加"
+        title="智能添加"
+        :disabled="disabled"
+        class="text-brand p-1 rounded-ylf-xs shrink-0 cursor-pointer transition hover:bg-brand-soft/60 disabled:opacity-45 disabled:cursor-not-allowed"
+        @click="emit('smart', { text: title, clear: () => { title = '' } })"
+      >
         <span class="i-lucide-sparkles size-4 block" />
       </button>
       <span

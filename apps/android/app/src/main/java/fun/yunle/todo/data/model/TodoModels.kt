@@ -854,34 +854,81 @@ data class SmartAddDraft(
     val targetList: String? = null,
     val membership: String? = null,
     val inherited: List<String> = emptyList(),
-    val mutationId: String = UUID.randomUUID().toString(),
+    val taskId: String = id.lowercase(Locale.ROOT),
+    val mutationId: String = UUID.randomUUID().toString().lowercase(Locale.ROOT),
 ) {
     fun isValid(): Boolean {
         val trimmed = title.trim()
         if (trimmed.isEmpty() || trimmed.length > 200) return false
-        if (date.isEmpty()) return time.isEmpty()
+        if (date.isEmpty()) return membership != null || time.isEmpty()
         val parsedDate = runCatching { LocalDate.parse(date) }.getOrNull() ?: return false
         if (parsedDate.toString() != date) return false
-        if (time.isEmpty()) return true
+        if (membership != null || time.isEmpty()) return true
         return TIME_REGEX.matches(time)
     }
 
     fun withDate(dateKey: String?): SmartAddDraft {
         val normalized = dateKey?.trim().orEmpty()
-        return if (normalized.isEmpty()) {
+        val next = if (normalized.isEmpty()) {
             copy(date = "", time = "")
         } else {
             copy(date = normalized)
+        }
+        return if (next.date != date || next.time != time) {
+            next.copy(mutationId = UUID.randomUUID().toString().lowercase(Locale.ROOT))
+        } else {
+            next
         }
     }
 
     fun withTime(timeText: String?, fallbackTodayKey: String): SmartAddDraft {
         val normalized = timeText?.trim().orEmpty()
-        if (normalized.isEmpty()) {
-            return copy(time = "")
+        val next = if (normalized.isEmpty()) {
+            copy(time = "")
+        } else {
+            val nextDate = date.ifEmpty { fallbackTodayKey }
+            copy(date = nextDate, time = normalized)
         }
-        val nextDate = date.ifEmpty { fallbackTodayKey }
-        return copy(date = nextDate, time = normalized)
+        return if (next.date != date || next.time != time) {
+            next.copy(mutationId = UUID.randomUUID().toString().lowercase(Locale.ROOT))
+        } else {
+            next
+        }
+    }
+
+    fun withTarget(targetList: String?, membership: String?): SmartAddDraft = copy(
+        targetList = targetList,
+        membership = membership,
+        inherited = emptyList(),
+        time = if (membership != null) "" else time,
+        taskId = UUID.randomUUID().toString().lowercase(Locale.ROOT),
+        mutationId = UUID.randomUUID().toString().lowercase(Locale.ROOT),
+    )
+
+    fun withEditedContent(
+        title: String = this.title,
+        date: String = this.date,
+        time: String = this.time,
+        important: Boolean = this.important,
+        inherited: List<String> = this.inherited,
+    ): SmartAddDraft {
+        val changed = title != this.title ||
+            date != this.date ||
+            time != this.time ||
+            important != this.important ||
+            inherited != this.inherited
+        return if (changed) {
+            copy(
+                title = title,
+                date = date,
+                time = time,
+                important = important,
+                inherited = inherited,
+                mutationId = UUID.randomUUID().toString().lowercase(Locale.ROOT),
+            )
+        } else {
+            this
+        }
     }
 
     fun toReminderDateTime(zoneId: ZoneId = ZoneId.systemDefault()): TodoDateTime? {
@@ -892,18 +939,9 @@ data class SmartAddDraft(
         )
     }
 
-    fun matches(name: String): Boolean = title.contains(name, ignoreCase = true) || topics.any { words ->
-        name.lowercase() in words && words.any { title.contains(it, ignoreCase = true) }
-    }
+    fun matches(name: String): Boolean = SmartAddRouting.matchesTopic(title, name)
 
     companion object {
-        private val topics = listOf(
-            listOf("购物", "采购", "买", "超市"),
-            listOf("工作", "开会", "会议", "周报", "月报", "季度报告", "汇报"),
-            listOf("运动", "健身", "跑步", "游泳", "训练"),
-            listOf("bug", "闪退", "崩溃", "修复"),
-            listOf("学习", "复习", "背单词", "课程"),
-        )
         private val TIME_REGEX = Regex("^([01]\\d|2[0-3]):[0-5]\\d$")
     }
 }

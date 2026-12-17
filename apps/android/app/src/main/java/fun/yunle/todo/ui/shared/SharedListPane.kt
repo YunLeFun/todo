@@ -490,7 +490,18 @@ fun SharedListPane(
                                     .weight(1f)
                                     .onFocusChanged { quickAddFocused = it.isFocused },
                             )
-                            TextButton(onClick = { onSmart(quickAddTitle, selectedTag) { quickAddTitle = "" } }) { Text("智能添加") }
+                            IconButton(
+                                onClick = { onSmart(quickAddTitle, selectedTag) { quickAddTitle = "" } },
+                                enabled = !isSubmittingQuickAdd,
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_sparkles),
+                                    contentDescription = "智能添加",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
                             IconButton(
                                 onClick = { submitQuickAdd() },
                                 enabled = quickAddTitle.trim().isNotEmpty() && !isSubmittingQuickAdd,
@@ -858,7 +869,18 @@ fun SharedListPane(
                                                     }),
                                                     modifier = Modifier.weight(1f),
                                                 )
-                                                TextButton(onClick = { onSmart(groupQuickAddTitle, bucket.tag) { groupQuickAddTitle = "" } }) { Text("智能添加") }
+                                                IconButton(
+                                                    onClick = { onSmart(groupQuickAddTitle, bucket.tag) { groupQuickAddTitle = "" } },
+                                                    enabled = !isSubmittingQuickAdd,
+                                                    modifier = Modifier.size(36.dp),
+                                                ) {
+                                                    Icon(
+                                                        painter = painterResource(R.drawable.ic_sparkles),
+                                                        contentDescription = "智能添加",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(20.dp),
+                                                    )
+                                                }
                                                 Button(
                                                     enabled = groupQuickAddTitle.trim().isNotEmpty() && !isSubmittingQuickAdd,
                                                     onClick = {

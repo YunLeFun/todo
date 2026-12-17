@@ -2933,18 +2933,108 @@ public sealed partial class MainWindow : Window
             return;
         }
         var start = _isSharedMode ? _activeSharedSnapshot : null;
-        await SmartAddDialogHelper.ShowAsync(
-            _app,
-            ViewModel,
-            RootGrid.XamlRoot,
-            DispatcherQueue,
-            WindowNative.GetWindowHandle(this),
-            () => RunSignInFlowAsync(AuthSignInMode.Standard),
-            _sharedLists.ToList(), start,
-            groupTag ?? (_isSharedMode ? _sharedTagFilter.SelectedTagString : ViewModel.InViewTagFilter.SelectedTagString),
-            initialText, onSaved);
-        if (start != null && HasMatchingSharedSnapshot() && _activeSharedSnapshot?.List.Id == start.List.Id)
-            await LoadSharedSnapshotAsync(start.List.Id, forceRefresh: true);
+        var expectedSubject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
+        var expectedDeploymentKey = _app.Deployment.DeploymentKey;
+        var preset = groupTag ?? (_isSharedMode
+            ? _sharedTagFilter.SelectedTagString
+            : (ViewModel.InViewTagFilter.SelectedTagString
+                ?? (ViewModel.CurrentFilter == TodoSmartFilter.Tag ? ViewModel.SelectedTagFilter : null)));
+        var touchedSharedListIds = new HashSet<string>(StringComparer.Ordinal);
+        var originStore = !string.IsNullOrWhiteSpace(expectedSubject)
+            ? _app.GetActiveSharedListsStoreForPartition(expectedDeploymentKey, expectedSubject)
+            : null;
+
+        async Task SaveSharedTaskFromSmartAddAsync(SmartAddDraft draft, CancellationToken ct)
+        {
+            if (string.IsNullOrWhiteSpace(expectedSubject)
+                || !IsCurrentPersonalAccount(expectedDeploymentKey, expectedSubject)
+                || string.IsNullOrWhiteSpace(draft.ListId)
+                || string.IsNullOrWhiteSpace(draft.Membership)
+                || !_sharedLists.Any(l =>
+                    string.Equals(l.Id, draft.ListId, StringComparison.Ordinal)
+                    && string.Equals(l.MembershipInstanceId, draft.Membership, StringComparison.Ordinal)))
+            {
+                throw new InvalidOperationException("共享清单成员状态已改变，请重新选择清单");
+            }
+
+            var value = new SharedTaskValue
+            {
+                Title = draft.Title,
+                Tags = draft.Inherited,
+                Importance = draft.Important ? TodoImportance.High : TodoImportance.Normal,
+                DueDateTime = draft.Date.Length == 0
+                    ? null
+                    : TodoJson.EncodeDueDate(DateOnly.ParseExact(draft.Date, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)),
+            };
+
+            var seq = _sharedCacheOrder.NextSequence();
+            try
+            {
+                _ = await _app.SharedApiClient.MutateTaskAsync(
+                    draft.ListId,
+                    draft.MutationId,
+                    draft.Id,
+                    draft.Membership,
+                    0,
+                    value,
+                    expectedSubject,
+                    ct);
+                touchedSharedListIds.Add(draft.ListId);
+            }
+            catch (SharedApiException ex) when (ex.Code == "not_a_member")
+            {
+                await HandleSharedMembershipRevokedAsync(
+                    draft.ListId,
+                    expectedDeploymentKey,
+                    expectedSubject,
+                    seq,
+                    bannerMessage: null,
+                    originStore: originStore);
+                throw;
+            }
+            catch (SharedApiException ex) when (ex.Code == "membership_changed")
+            {
+                await RefreshSharedListsAsync();
+                if (_isSharedMode && HasMatchingSharedSnapshot()
+                    && string.Equals(_activeSharedSnapshot?.List.Id, draft.ListId, StringComparison.Ordinal))
+                {
+                    await LoadSharedSnapshotAsync(draft.ListId, forceRefresh: true);
+                }
+                throw;
+            }
+        }
+
+        try
+        {
+            await SmartAddDialogHelper.ShowAsync(
+                _app,
+                ViewModel,
+                RootGrid.XamlRoot,
+                DispatcherQueue,
+                WindowNative.GetWindowHandle(this),
+                () => RunSignInFlowAsync(AuthSignInMode.Standard),
+                () => _sharedLists.ToList(),
+                start,
+                preset,
+                SaveSharedTaskFromSmartAddAsync,
+                initialText,
+                onSaved);
+        }
+        finally
+        {
+            if (touchedSharedListIds.Count > 0 && !string.IsNullOrWhiteSpace(expectedSubject)
+                && IsCurrentPersonalAccount(expectedDeploymentKey, expectedSubject))
+            {
+                await RefreshSharedListsAsync();
+                if (_isSharedMode
+                    && !string.IsNullOrWhiteSpace(_requestedSharedListId)
+                    && touchedSharedListIds.Contains(_requestedSharedListId)
+                    && IsCurrentPersonalAccount(expectedDeploymentKey, expectedSubject))
+                {
+                    await LoadSharedSnapshotAsync(_requestedSharedListId, forceRefresh: true);
+                }
+            }
+        }
     }
 
     private async void OnMyDaySuggestionsClick(object sender, RoutedEventArgs e)
@@ -6359,13 +6449,26 @@ public sealed partial class MainWindow : Window
             };
 
             quickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var smart = new Button { Content = "智能添加" };
-            smart.Click += async (_, _) => await OpenSmartAddDialogAsync(inlineBox.Text, () => inlineBox.Text = "", group.Label);
-            Grid.SetColumn(smart, 2);
-            quickGrid.Children.Add(smart);
+            var smart = new Button
+            {
+                Style = Application.Current.Resources["SubtleIconButtonStyle"] as Style,
+                Content = new FontIcon { Glyph = "\uE945", FontSize = 14 },
+            };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(smart, "智能添加");
+            ToolTipService.SetToolTip(smart, "智能添加（自然语言拆解多条待办）");
+            smart.Click += async (_, _) => await OpenSmartAddDialogAsync(
+                inlineBox.Text,
+                () =>
+                {
+                    _groupedQuickAddDrafts.Remove(draftKey);
+                    inlineBox.Text = "";
+                },
+                group.Tag);
             Grid.SetColumn(inlineBox, 0);
-            Grid.SetColumn(addBtn, 1);
+            Grid.SetColumn(smart, 1);
+            Grid.SetColumn(addBtn, 2);
             quickGrid.Children.Add(inlineBox);
+            quickGrid.Children.Add(smart);
             quickGrid.Children.Add(addBtn);
             content.Children.Add(quickGrid);
         }

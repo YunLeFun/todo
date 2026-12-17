@@ -403,6 +403,7 @@ class SharedListsRepository(
         allowVersionConflictQuickRetry: Boolean = false,
         expectedUid: String? = null,
         expectedSessionId: String? = null,
+        expectedMembershipInstanceId: String? = null,
     ): SharedMutationOutcome {
         val (uid, sessionId, initialMembership) = synchronized(lock) {
             val s = _state.value
@@ -410,7 +411,13 @@ class SharedListsRepository(
             if (expectedUid != null && (u != expectedUid || s.activeSessionId != expectedSessionId)) {
                 throw SharedApiException(409, "session_changed", "账号会话已切换，已取消操作")
             }
-            Triple(u, s.activeSessionId, currentMembershipInstanceIdLocked(listId))
+            val currentMembership = currentMembershipInstanceIdLocked(listId)
+            if (expectedMembershipInstanceId != null &&
+                (expectedMembershipInstanceId.isEmpty() || currentMembership != expectedMembershipInstanceId)
+            ) {
+                throw SharedApiException(409, "membership_changed", "共享清单成员状态已改变，请重新选择清单")
+            }
+            Triple(u, s.activeSessionId, currentMembership)
         }
         val membershipInstanceId = if (initialMembership != null) {
             initialMembership

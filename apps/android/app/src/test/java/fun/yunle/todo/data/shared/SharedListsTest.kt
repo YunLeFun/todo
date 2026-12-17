@@ -734,6 +734,52 @@ class SharedListsTest {
         assertEquals(2, attempts)
     }
 
+    @Test
+    fun mutateTaskRejectsMismatchedExpectedMembershipWithoutNetworkCall() = runTest {
+        var networkCalled = false
+        val fakeClient = FakeSharedListApiClient().apply {
+            listsToReturn = listOf(
+                SharedListSummary(
+                    id = "list-1",
+                    title = "团队",
+                    ownerUid = "u1",
+                    role = SharedListRole.EDITOR,
+                    membershipInstanceId = "m-2",
+                    listRevision = "1",
+                    activeTaskCount = 0,
+                    completedTaskCount = 0,
+                    memberCount = 2,
+                    membersPreview = emptyList(),
+                    updatedAt = "2026-12-14T00:00:00Z",
+                ),
+            )
+            mutateHandler = { _, _, _, _, _, _ ->
+                networkCalled = true
+                throw SharedApiException(500, "unexpected", "should not reach network")
+            }
+        }
+        val repo = SharedListsRepository(fakeClient)
+        repo.setSession(uid = "u1", sessionId = "s-1", displayName = "成员")
+        repo.refreshInventory()
+
+        var thrown: SharedApiException? = null
+        try {
+            repo.mutateTask(
+                listId = "list-1",
+                taskId = "t-1",
+                expectedVersion = 0,
+                value = SharedTaskValue(title = "测试", status = "notStarted"),
+                expectedUid = "u1",
+                expectedSessionId = "s-1",
+                expectedMembershipInstanceId = "m-1",
+            )
+        } catch (e: SharedApiException) {
+            thrown = e
+        }
+        assertEquals("membership_changed", thrown?.code)
+        assertFalse(networkCalled)
+    }
+
     private class FakeHttpURLConnection(
         url: URL,
         private val code: Int,

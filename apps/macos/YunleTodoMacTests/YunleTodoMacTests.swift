@@ -449,4 +449,13 @@ nonisolated final class YunleTodoMacTests: XCTestCase {
             "\(TodoConfig.webOrigin)/?action=integrations"
         )
     }
+
+    func testSmartAddRoutingWorksOnMacOS() {
+        XCTAssertTrue(SmartAddRouting.matchesTopic("修复macOS闪退", "Bug"))
+        XCTAssertFalse(SmartAddRouting.containsToken("build app", "UI"))
+        XCTAssertEqual(
+            SmartAddRouting.suggestList(title: "提交季度报告", personalLists: [("work", "工作"), ("shop", "购物")]),
+            "work"
+        )
+    }
 }

@@ -9,6 +9,7 @@ import `fun`.yunle.todo.data.SmartAddImageProcessor
 import `fun`.yunle.todo.data.launchWithGuaranteedCleanup
 import `fun`.yunle.todo.data.shouldKeepRestoredSmartAddSheet
 import `fun`.yunle.todo.data.model.SmartAddDraft
+import `fun`.yunle.todo.data.model.SmartAddRouting
 import `fun`.yunle.todo.data.model.TodoSmartAddImageCapability
 import `fun`.yunle.todo.data.sync.HttpTodoApiClient
 import `fun`.yunle.todo.data.sync.SubjectMismatchException
@@ -24,6 +25,7 @@ import kotlinx.coroutines.test.runTest
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -486,6 +488,68 @@ class SmartAddTest {
         assertFalse(shouldKeepRestoredSmartAddSheet("u1", "s1", AuthStatus.GUEST, null, null, null))
         assertFalse(shouldKeepRestoredSmartAddSheet("u1", "s1", AuthStatus.REAUTH_REQUIRED, "u1", "s1", "u1"))
         assertTrue(shouldKeepRestoredSmartAddSheet(null, null, AuthStatus.GUEST, null, null, null))
+    }
+
+    @Test
+    fun routingRulesAndDraftLifecycleWorkConsistently() {
+        assertFalse(SmartAddRouting.matchesTopic("", "工作"))
+        assertFalse(SmartAddRouting.matchesTopic("   ", "工作"))
+        assertFalse(SmartAddRouting.matchesTopic("买牛奶", "  "))
+        assertFalse(SmartAddRouting.containsToken("build app", "UI"))
+        assertTrue(SmartAddRouting.containsToken("优化UI界面", "UI"))
+        assertFalse(SmartAddRouting.containsToken("curious task", "iOS"))
+        assertTrue(SmartAddRouting.containsToken("修复iOS闪退", "iOS"))
+        assertTrue(SmartAddRouting.matchesTopic("修复iOS闪退", "Bug"))
+
+        val lists = listOf("a" to "工作", "b" to "购物")
+        assertEquals("b", SmartAddRouting.suggestList("买牛奶", lists))
+        assertEquals("a", SmartAddRouting.suggestList("提交季度报告", lists))
+        assertNull(SmartAddRouting.suggestList("买开会用的水", lists))
+        assertNull(SmartAddRouting.suggestList("工作", lists + ("c" to "工作")))
+
+        val longTag = "超".repeat(33)
+        val tags = SmartAddRouting.suggestTags(
+            title = "修复iOS闪退并优化性能 #Bug",
+            candidateTags = listOf("iOS", "Bug", "性能", "测试", longTag),
+            explicitTags = listOf("Bug"),
+            presetTag = "客户端",
+        )
+        assertEquals(listOf("客户端", "iOS", "性能"), tags)
+
+        val combined = SmartAddRouting.normalizeCombinedTags(
+            explicitTags = listOf("a", "b", "c", "d", "e", "f", "g", "h"),
+            inheritedTags = listOf("A", "i", "j", "k"),
+        )
+        assertEquals(listOf("a", "b", "c", "d", "e", "f", "g", "h", "i", "j"), combined)
+
+        val draft = SmartAddDraft(
+            title = "开会",
+            date = "2026-12-18",
+            time = "09:00",
+            important = true,
+            inherited = listOf("工作"),
+        )
+        val edited = draft.withEditedContent(title = "开周会")
+        assertEquals(draft.id, edited.id)
+        assertEquals(draft.taskId, edited.taskId)
+        assertNotEquals(draft.mutationId, edited.mutationId)
+
+        val unchanged = edited.withEditedContent(title = "开周会")
+        assertEquals(edited.mutationId, unchanged.mutationId)
+
+        val sharedDraft = edited.withTarget(targetList = "team", membership = "m-1")
+        assertEquals(draft.id, sharedDraft.id)
+        assertNotEquals(edited.taskId, sharedDraft.taskId)
+        assertNotEquals(edited.mutationId, sharedDraft.mutationId)
+        assertTrue(sharedDraft.inherited.isEmpty())
+        assertEquals("", sharedDraft.time)
+        assertTrue(sharedDraft.withDate(null).isValid())
+
+        assertEquals("网络异常", SmartAddRouting.formatPartialSaveError(0, 2, "网络异常"))
+        assertEquals(
+            "已保存前 1 条待办，剩余 2 条未保存：网络异常",
+            SmartAddRouting.formatPartialSaveError(1, 2, "网络异常"),
+        )
     }
 
     private open class FakeConnection(

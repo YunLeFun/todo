@@ -825,6 +825,51 @@ nonisolated final class SharedListsTests: XCTestCase {
         XCTAssertEqual(renameRes.toTag, "Defect")
         XCTAssertEqual(store.lists.first?.groupTags, ["Defect"])
     }
+
+    @MainActor
+    func testMutateTaskRejectsMismatchedExpectedMembershipWithoutNetworkCall() async throws {
+        let api = MockSharedListApiClient()
+        var networkCalled = false
+        api.listsToReturn = [
+            SharedListSummary(
+                id: "list-1",
+                title: "团队",
+                ownerUid: "u1",
+                role: .editor,
+                membershipInstanceId: "m-2",
+                listRevision: "1",
+                activeTaskCount: 0,
+                completedTaskCount: 0,
+                memberCount: 2,
+                membersPreview: [],
+                updatedAt: "2026-12-14T00:00:00Z"
+            ),
+        ]
+        api.mutateHandler = { _, _, _, _, _, _ in
+            networkCalled = true
+            throw SharedApiError(status: 500, code: "unexpected", message: "should not reach network")
+        }
+
+        let store = SharedListsStore(apiClient: api)
+        store.setSession(uid: "u1", sessionId: "s-1", displayName: "成员")
+        await store.refreshInventory()
+
+        do {
+            _ = try await store.mutateTask(
+                listId: "list-1",
+                taskId: "t-1",
+                expectedVersion: 0,
+                value: SharedTaskValue(title: "测试", status: "notStarted", importance: "normal"),
+                expectedUid: "u1",
+                expectedSessionId: "s-1",
+                expectedMembershipInstanceId: "m-1"
+            )
+            XCTFail("Expected membership_changed error")
+        } catch let error as SharedApiError {
+            XCTAssertEqual(error.code, "membership_changed")
+        }
+        XCTAssertFalse(networkCalled)
+    }
 }
 
 nonisolated private final class StubURLProtocol: URLProtocol, @unchecked Sendable {

@@ -55,6 +55,142 @@ public sealed class SmartAddTests : IAsyncLifetime
     }
 
     [Fact]
+    public void SmartAddRoutingRulesAndDraftLifecycleWorkConsistently()
+    {
+        Assert.False(SmartAddRouting.MatchesTopic("", "工作"));
+        Assert.False(SmartAddRouting.MatchesTopic("   ", "工作"));
+        Assert.False(SmartAddRouting.MatchesTopic("买牛奶", "  "));
+        Assert.False(SmartAddRouting.ContainsToken("build app", "UI"));
+        Assert.True(SmartAddRouting.ContainsToken("优化UI界面", "UI"));
+        Assert.False(SmartAddRouting.ContainsToken("curious task", "iOS"));
+        Assert.True(SmartAddRouting.ContainsToken("修复iOS闪退", "iOS"));
+        Assert.True(SmartAddRouting.MatchesTopic("修复iOS闪退", "Bug"));
+
+        var lists = new List<(string Id, string Title)> { ("a", "工作"), ("b", "购物") };
+        Assert.Equal("b", SmartAddRouting.SuggestList("买牛奶", lists));
+        Assert.Equal("a", SmartAddRouting.SuggestList("提交季度报告", lists));
+        Assert.Null(SmartAddRouting.SuggestList("买开会用的水", lists));
+        Assert.Null(SmartAddRouting.SuggestList("工作", [.. lists, ("c", "工作")]));
+
+        var longTag = new string('超', 33);
+        var tags = SmartAddRouting.SuggestTags(
+            title: "修复iOS闪退并优化性能 #Bug",
+            candidateTags: ["iOS", "Bug", "性能", "测试", longTag],
+            explicitTags: ["Bug"],
+            presetTag: "客户端");
+        Assert.Equal(["客户端", "iOS", "性能"], tags);
+
+        var combined = SmartAddRouting.NormalizeCombinedTags(
+            explicitTags: ["a", "b", "c", "d", "e", "f", "g", "h"],
+            inheritedTags: ["A", "i", "j", "k"]);
+        Assert.Equal(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"], combined);
+
+        var draft = new SmartAddDraft
+        {
+            Title = "开会",
+            Date = "2026-12-18",
+            Time = "09:00",
+            Important = true,
+            Inherited = ["工作"],
+        };
+        var edited = draft.WithEditedContent(title: "开周会");
+        Assert.Equal(draft.Id, edited.Id);
+        Assert.NotEqual(draft.MutationId, edited.MutationId);
+
+        var unchanged = edited.WithEditedContent(title: "开周会");
+        Assert.Equal(edited.MutationId, unchanged.MutationId);
+
+        var sharedDraft = edited.WithTarget("team", "m-1");
+        Assert.NotEqual(edited.Id, sharedDraft.Id);
+        Assert.NotEqual(edited.MutationId, sharedDraft.MutationId);
+        Assert.Empty(sharedDraft.Inherited);
+        Assert.Equal("", sharedDraft.Time);
+        Assert.True(SmartAddDraftValidator.IsValid(sharedDraft with { Date = "", Time = "09:00" }));
+
+        Assert.Equal("网络异常", SmartAddRouting.FormatPartialSaveError(0, 2, "网络异常"));
+        Assert.Equal(
+            "已保存前 1 条待办，剩余 2 条未保存：网络异常",
+            SmartAddRouting.FormatPartialSaveError(1, 2, "网络异常"));
+    }
+
+    [Fact]
+    public async Task MixedSaveRetryPreservesSharedIdsAndStopsOnPartitionSwitchOrMembershipFailure()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        var today = new DateOnly(2026, 12, 17);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.InitializeAsync(TodoDeploymentConfig.Official,
+            new AuthSnapshot(AuthSessionStatus.Authenticated, "member-1", new AuthProfile("member-1", "会员", null, 1000)));
+
+        var personal = new SmartAddDraft { Title = "写周报" };
+        var shared = new SmartAddDraft { Title = "同步团队进度", ListId = "team", Membership = "m-1" };
+        var attempts = new List<SmartAddDraft>();
+        var failFirst = true;
+
+        var firstResult = await vm.SaveSmartAddTasksAsync(
+            [personal, shared],
+            "member-1",
+            saveShared: (draft, _) =>
+            {
+                attempts.Add(draft);
+                if (failFirst)
+                {
+                    failFirst = false;
+                    throw new InvalidOperationException("共享清单成员状态已改变，请重新选择清单");
+                }
+                return Task.CompletedTask;
+            });
+
+        Assert.Equal(1, firstResult.SavedCount);
+        Assert.Equal("共享清单成员状态已改变，请重新选择清单", firstResult.ErrorMessage);
+        Assert.Single((await repo.LoadSnapshotAsync(today)).Tasks);
+
+        var retryResult = await vm.SaveSmartAddTasksAsync(
+            [shared],
+            "member-1",
+            saveShared: (draft, _) =>
+            {
+                attempts.Add(draft);
+                return Task.CompletedTask;
+            });
+
+        Assert.Equal(1, retryResult.SavedCount);
+        Assert.Null(retryResult.ErrorMessage);
+        Assert.Single((await repo.LoadSnapshotAsync(today)).Tasks);
+        Assert.Equal(2, attempts.Count);
+        Assert.Equal(attempts[0].Id, attempts[1].Id);
+        Assert.Equal(attempts[0].MutationId, attempts[1].MutationId);
+
+        // Switching account partition mid-batch aborts remaining drafts immediately.
+        var third = new SmartAddDraft { Title = "草稿 A" };
+        var fourth = new SmartAddDraft { Title = "草稿 B" };
+        var partitionSwitched = await vm.SaveSmartAddTasksAsync(
+            [third, fourth],
+            "member-1",
+            saveShared: null);
+        Assert.Equal(2, partitionSwitched.SavedCount);
+
+        var fifth = new SmartAddDraft { Title = "应保留草稿" };
+        var sixth = new SmartAddDraft { Title = "切号后不应保存" };
+        var createdWhileSwitching = 0;
+        var currentSubject = "member-1";
+        var abortedResult = await TodoWorkspaceViewModel.SaveSmartAddDraftsCoreAsync(
+            [fifth, sixth],
+            isExpectedSubject: () => currentSubject == "member-1",
+            createTaskAsync: (_, _) =>
+            {
+                createdWhileSwitching++;
+                currentSubject = "member-2";
+                return Task.CompletedTask;
+            },
+            reloadSnapshotAsync: () => Task.CompletedTask);
+
+        Assert.Equal(1, createdWhileSwitching);
+        Assert.Equal(1, abortedResult.SavedCount);
+        Assert.Equal("账号已切换，已中止保存剩余待办", abortedResult.ErrorMessage);
+    }
+
+    [Fact]
     public void DraftValidatorAndUtcReminderBuilderWorkCorrectly()
     {
         Assert.False(SmartAddDraftValidator.IsValid(new SmartAddDraft { Title = "   " }));

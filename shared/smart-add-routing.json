@@ -1,0 +1,82 @@
+{
+  "topics": [
+    [
+      "购物",
+      "采购",
+      "买",
+      "超市"
+    ],
+    [
+      "工作",
+      "开会",
+      "会议",
+      "周报",
+      "月报",
+      "季度报告",
+      "汇报"
+    ],
+    [
+      "运动",
+      "健身",
+      "跑步",
+      "游泳",
+      "训练"
+    ],
+    [
+      "bug",
+      "闪退",
+      "崩溃",
+      "修复"
+    ],
+    [
+      "学习",
+      "复习",
+      "背单词",
+      "课程"
+    ]
+  ],
+  "cases": [
+    {
+      "name": "empty-protection",
+      "title": "",
+      "candidate": "工作",
+      "expected": false
+    },
+    {
+      "name": "ascii-word-boundary-negative-ui",
+      "title": "build app",
+      "candidate": "UI",
+      "expected": false
+    },
+    {
+      "name": "ascii-word-boundary-positive-ui",
+      "title": "优化UI界面",
+      "candidate": "UI",
+      "expected": true
+    },
+    {
+      "name": "ascii-word-boundary-negative-ios",
+      "title": "curious task",
+      "candidate": "iOS",
+      "expected": false
+    },
+    {
+      "name": "ascii-word-boundary-positive-ios",
+      "title": "修复iOS闪退",
+      "candidate": "iOS",
+      "expected": true
+    },
+    {
+      "name": "topic-cluster-match",
+      "title": "修复iOS闪退",
+      "candidate": "Bug",
+      "expected": true
+    },
+    {
+      "name": "unique-personal-list-only",
+      "title": "买牛奶",
+      "lists": ["工作", "购物"],
+      "expectedList": "购物"
+    }
+  ]
+}

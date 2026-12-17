@@ -1192,7 +1192,14 @@ defineExpose({
                   :placeholder="group.tag ? `添加到 #${group.tag}…` : '添加未分类待办…'"
                   class="text-xs text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle"
                 >
-                <button type="button" aria-label="智能添加" class="text-brand p-1" @click="emit('openSmartAdd', { text: groupQuickAddTitle, tag: group.tag ?? undefined, clear: () => { groupQuickAddTitle = '' } })">
+                <button
+                  type="button"
+                  aria-label="智能添加"
+                  title="智能添加"
+                  :disabled="groupQuickAddSubmitting"
+                  class="text-brand p-1 rounded-ylf-xs shrink-0 cursor-pointer transition hover:bg-brand-soft/60 disabled:opacity-45 disabled:cursor-not-allowed"
+                  @click="emit('openSmartAdd', { text: groupQuickAddTitle, tag: group.tag ?? undefined, clear: () => { groupQuickAddTitle = '' } })"
+                >
                   <span class="i-lucide-sparkles size-4 block" />
                 </button>
                 <button

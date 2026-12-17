@@ -4,6 +4,7 @@ import * as smartAddImageModule from '../smart-add-image'
 import SmartAddDialog from '../SmartAddDialog.vue'
 
 const sessionId = ref('session-1')
+const activeUid = ref('member1')
 const createTask = vi.fn(async () => true)
 const getEntitlements = vi.fn<() => Promise<Record<string, unknown>>>(async () => ({
   tier: 'member',
@@ -13,25 +14,45 @@ const getEntitlements = vi.fn<() => Promise<Record<string, unknown>>>(async () =
 }))
 const showToast = vi.fn()
 const mutateTask = vi.fn()
+const sharedLists = ref([
+  { id: 'team', title: '团队', membershipInstanceId: 'm' },
+])
+const activeNav = ref<{ type: 'smart', key: string } | { type: 'shared', listId: string }>({ type: 'smart', key: 'today' })
 
 vi.mock('@/features/shared/store', () => ({
   useSharedListsStore: () => ({
-    lists: [
-      { id: 'team', title: '团队', membershipInstanceId: 'm' },
-    ],
-    currentSessionScope: () => ({ uid: 'member1', sessionId: sessionId.value }),
+    get lists() {
+      return sharedLists.value
+    },
+    get activeSharedListId() {
+      return activeNav.value.type === 'shared'
+        ? activeNav.value.listId
+        : null
+    },
+    currentSessionScope: () => ({ uid: activeUid.value, sessionId: sessionId.value }),
     selectedTag: null,
     mutateTask,
   }),
 }))
 vi.mock('../store', () => ({
   useTodoStore: () => ({
-    activeUid: 'member1',
-    activeNav: { type: 'smart', key: 'today' },
+    get activeUid() {
+      return activeUid.value
+    },
+    get activeNav() {
+      return activeNav.value
+    },
     lists: [
       { id: 'work', title: '工作' },
     ],
-    tasks: [],
+    tasks: [
+      {
+        value: {
+          listId: 'work',
+          tags: ['汇报', '会议'],
+        },
+      },
+    ],
     createTask,
   }),
 }))
@@ -78,6 +99,11 @@ let app: ReturnType<typeof createApp>
 afterEach(() => {
   vi.useRealTimers()
   sessionId.value = 'session-1'
+  activeUid.value = 'member1'
+  sharedLists.value = [
+    { id: 'team', title: '团队', membershipInstanceId: 'm' },
+  ]
+  activeNav.value = { type: 'smart', key: 'today' }
   app?.unmount()
   document.body.replaceChildren()
   vi.restoreAllMocks()
@@ -547,13 +573,14 @@ it('keeps the unsaved shared draft with stable IDs and does not repeat personal 
   await vi.waitFor(() => expect(targets()).toHaveLength(2))
   expect(targets()[0]!.value).toBe('p:work')
   expect(targets()[1]!.value).toBe('p:')
-  targets()[1]!.value = 's:team'
+  targets()[1]!.value = 's:team:m'
   targets()[1]!.dispatchEvent(new Event('change'))
   await nextTick()
   expect(document.body.textContent).toContain('成员可见')
   const submit = () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
   submit()
   await vi.waitFor(() => expect(targets()).toHaveLength(1))
+  expect(document.body.textContent).toContain('已保存前 1 条待办，剩余 1 条未保存')
   expect(createTask).toHaveBeenCalledWith(expect.objectContaining({ listId: 'work' }))
   submit()
   await vi.waitFor(() => expect(close).toHaveBeenCalledWith(false))
@@ -561,4 +588,151 @@ it('keeps the unsaved shared draft with stable IDs and does not repeat personal 
   expect(fetchMock).toHaveBeenCalledOnce()
   expect(mutateTask.mock.calls[0]).toEqual(mutateTask.mock.calls[1])
   expect(mutateTask.mock.calls[0]![1].value).not.toHaveProperty('reminderDateTime')
+  expect(showToast).toHaveBeenCalledWith({ message: '已添加 2 条待办', tone: 'success' })
+})
+
+it('rotates mutationId while keeping taskId when editing a failed shared draft', async () => {
+  mutateTask.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'ok' })
+  const close = await mount()
+  const targets = () => document.querySelectorAll<HTMLSelectElement>('select[aria-label="所属清单"]')
+  await vi.waitFor(() => expect(targets()).toHaveLength(2))
+  targets()[1]!.value = 's:team:m'
+  targets()[1]!.dispatchEvent(new Event('change'))
+  await nextTick()
+
+  const submit = () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  submit()
+  await vi.waitFor(() => expect(targets()).toHaveLength(1))
+
+  const titleInput = document.querySelector<HTMLInputElement>('input[aria-label="待办标题"]')!
+  titleInput.value = '买燕麦奶'
+  titleInput.dispatchEvent(new Event('input'))
+  await nextTick()
+
+  submit()
+  await vi.waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  expect(mutateTask).toHaveBeenCalledTimes(2)
+  expect(mutateTask.mock.calls[1]![1].taskId).toBe(mutateTask.mock.calls[0]![1].taskId)
+  expect(mutateTask.mock.calls[1]![1].mutationId).not.toBe(mutateTask.mock.calls[0]![1].mutationId)
+  expect(mutateTask.mock.calls[1]![1].value.title).toBe('买燕麦奶')
+})
+
+it('clears reminder time and inherited tags and rotates IDs when switching targets', async () => {
+  mutateTask.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'ok' })
+  const close = await mount()
+  const targets = () => document.querySelectorAll<HTMLSelectElement>('select[aria-label="所属清单"]')
+  await vi.waitFor(() => expect(targets()).toHaveLength(2))
+
+  // First draft matched 'work' and inherited '#汇报'. Switching it to shared clears inherited and time.
+  expect(document.body.textContent).toContain('#汇报')
+  targets()[0]!.value = 's:team:m'
+  targets()[0]!.dispatchEvent(new Event('change'))
+  await nextTick()
+  expect(document.body.textContent).not.toContain('#汇报')
+
+  // Clear date on the shared draft; hidden time must not block validation.
+  document.querySelector<HTMLButtonElement>('button[aria-label="清除日期"]')!.click()
+  await nextTick()
+
+  // Remove 2nd draft so only the shared draft submits.
+  document.querySelectorAll<HTMLButtonElement>('button[aria-label="移除"]')[1]!.click()
+  await nextTick()
+
+  const submit = () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  submit()
+  await vi.waitFor(() => expect(document.body.textContent).toContain('共享待办保存失败'))
+  const firstCall = mutateTask.mock.calls[0]![1]
+
+  // Switch to personal and back to shared to verify both taskId and mutationId rotate.
+  targets()[0]!.value = 'p:work'
+  targets()[0]!.dispatchEvent(new Event('change'))
+  await nextTick()
+  targets()[0]!.value = 's:team:m'
+  targets()[0]!.dispatchEvent(new Event('change'))
+  await nextTick()
+
+  submit()
+  await vi.waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  const secondCall = mutateTask.mock.calls[1]![1]
+  expect(secondCall.taskId).not.toBe(firstCall.taskId)
+  expect(secondCall.mutationId).not.toBe(firstCall.mutationId)
+})
+
+it('blocks stale membership and missing shared list until user reselects', async () => {
+  mutateTask.mockResolvedValue({ id: 'ok' })
+  const close = await mount()
+  const targets = () => document.querySelectorAll<HTMLSelectElement>('select[aria-label="所属清单"]')
+  await vi.waitFor(() => expect(targets()).toHaveLength(2))
+  document.querySelectorAll<HTMLButtonElement>('button[aria-label="移除"]')[0]!.click()
+  await nextTick()
+
+  targets()[0]!.value = 's:team:m'
+  targets()[0]!.dispatchEvent(new Event('change'))
+  await nextTick()
+
+  sharedLists.value = [
+    { id: 'team', title: '团队', membershipInstanceId: 'm2' },
+  ]
+  await nextTick()
+  expect(document.body.textContent).toContain('成员已变更，请重选')
+
+  const submit = () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  submit()
+  await vi.waitFor(() => expect(document.body.textContent).toContain('共享清单成员状态已改变'))
+  expect(mutateTask).not.toHaveBeenCalled()
+
+  targets()[0]!.value = 's:team:m2'
+  targets()[0]!.dispatchEvent(new Event('change'))
+  await nextTick()
+  submit()
+  await vi.waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  expect(mutateTask).toHaveBeenCalledWith('team', expect.objectContaining({ membershipInstanceId: 'm2' }))
+})
+
+it('shows unavailable shared list option when removed and recovers after switching to inbox', async () => {
+  const close = await mount()
+  const targets = () => document.querySelectorAll<HTMLSelectElement>('select[aria-label="所属清单"]')
+  await vi.waitFor(() => expect(targets()).toHaveLength(2))
+  document.querySelectorAll<HTMLButtonElement>('button[aria-label="移除"]')[0]!.click()
+  await nextTick()
+
+  targets()[0]!.value = 's:team:m'
+  targets()[0]!.dispatchEvent(new Event('change'))
+  await nextTick()
+
+  sharedLists.value = []
+  await nextTick()
+  expect(document.body.textContent).toContain('共享清单不可用，请重选')
+
+  const submit = () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  submit()
+  await vi.waitFor(() => expect(document.body.textContent).toContain('共享清单成员状态已改变'))
+  expect(mutateTask).not.toHaveBeenCalled()
+
+  targets()[0]!.value = 'p:'
+  targets()[0]!.dispatchEvent(new Event('change'))
+  await nextTick()
+  submit()
+  await vi.waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  expect(createTask).toHaveBeenCalledOnce()
+})
+
+it('aborts remaining draft saves immediately if session switches mid-batch', async () => {
+  let resolveFirst!: (value: boolean) => void
+  createTask.mockImplementationOnce(() => new Promise(resolve => (resolveFirst = resolve)))
+  const close = await mount()
+  const targets = () => document.querySelectorAll<HTMLSelectElement>('select[aria-label="所属清单"]')
+  await vi.waitFor(() => expect(targets()).toHaveLength(2))
+
+  document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(createTask).toHaveBeenCalledOnce())
+
+  sessionId.value = 'session-2'
+  await nextTick()
+  resolveFirst(true)
+  await Promise.resolve()
+  await nextTick()
+
+  expect(close).toHaveBeenCalledWith(false)
+  expect(createTask).toHaveBeenCalledOnce()
 })

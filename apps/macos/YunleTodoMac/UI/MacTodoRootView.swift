@@ -148,7 +148,6 @@ struct MacTodoRootView: View {
                 .padding(.bottom, 66)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if let notice = smartAddToast {
-                let hasSearchQuery = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 HStack(spacing: 10) {
                     Image(systemName: "checkmark.circle.fill")
                         .foregroundStyle(TodoColors.todayGreen)

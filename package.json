@@ -25,7 +25,7 @@
     "typecheck": "pnpm -r --if-present run typecheck",
     "lint": "eslint .",
     "test": "pnpm -r --if-present run test",
-    "check": "pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm server:build && node apps/server/dist/entry-node.js --check",
+    "check": "pnpm lint && node scripts/sync-smart-add-routing.mjs --check && pnpm typecheck && pnpm test && pnpm build && pnpm server:build && node apps/server/dist/entry-node.js --check",
     "android:build": "apps/android/gradlew -p apps/android :app:assembleDebug",
     "android:build:release": "apps/android/gradlew -p apps/android :app:assembleRelease",
     "android:test": "apps/android/gradlew -p apps/android :app:testDebugUnitTest",

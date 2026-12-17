@@ -740,9 +740,16 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         return new SmartAddSaveResult(createdCount, refreshFailed, persistenceError);
     }
 
-    public IReadOnlyList<string> SuggestedTags(string title, string? listId) =>
-        _allTasks.Where(t => t.ListId == listId).SelectMany(t => t.Tags)
-            .Distinct(StringComparer.OrdinalIgnoreCase).Where(tag => SmartAddDraft.Matches(title, tag)).Take(2).ToList();
+    public IReadOnlyList<string> SuggestedTags(
+        string title,
+        string? listId,
+        IEnumerable<string>? explicitTags = null,
+        string? presetTag = null) =>
+        SmartAddRouting.SuggestTags(
+            title,
+            _allTasks.Where(t => t.ListId == listId).SelectMany(t => t.Tags),
+            explicitTags,
+            presetTag);
 
     public Task<SmartAddSaveResult> SaveSmartAddTasksAsync(
         IReadOnlyList<SmartAddDraft> drafts,
@@ -758,7 +765,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             {
                 var parsed = TodoTagHelper.ParseQuickAddTags(draft.Title);
                 if (string.IsNullOrWhiteSpace(parsed.Title)) throw new InvalidOperationException("请输入待办标题");
-                var tags = TodoTagHelper.ReadTaskTags(parsed.Tags.Concat(draft.Inherited)).Take(10).ToList();
+                var tags = SmartAddRouting.NormalizeCombinedTags(parsed.Tags, draft.Inherited);
                 if (draft.Membership != null)
                     return saveShared?.Invoke(draft with { Title = parsed.Title, Inherited = tags }, ct)
                         ?? throw new InvalidOperationException("共享清单不可用");

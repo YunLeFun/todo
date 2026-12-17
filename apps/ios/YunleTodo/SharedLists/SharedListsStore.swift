@@ -381,7 +381,8 @@ final class SharedListsStore {
         mutationId: String = UUID().uuidString.lowercased(),
         allowVersionConflictQuickRetry: Bool = false,
         expectedUid: String? = nil,
-        expectedSessionId: String? = nil
+        expectedSessionId: String? = nil,
+        expectedMembershipInstanceId: String? = nil
     ) async throws -> SharedMutationOutcome {
         guard let uid = activeUid else {
             throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
@@ -389,6 +390,14 @@ final class SharedListsStore {
         let sessionId = activeSessionId
         if let expectedUid, expectedUid != uid || expectedSessionId != sessionId {
             throw SharedApiError(status: 409, code: "session_changed", message: "账号会话已切换，已取消操作")
+        }
+        if let expectedMembershipInstanceId {
+            guard let current = currentMembershipInstanceId(for: listId),
+                  !expectedMembershipInstanceId.isEmpty,
+                  current == expectedMembershipInstanceId
+            else {
+                throw SharedApiError(status: 409, code: "membership_changed", message: "共享清单成员状态已改变，请重新选择清单")
+            }
         }
         guard let membershipInstanceId = currentMembershipInstanceId(for: listId) else {
             await refreshSnapshot(listId: listId, force: true)

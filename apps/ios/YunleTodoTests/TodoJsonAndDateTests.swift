@@ -1133,4 +1133,63 @@ extension TodoJsonAndDateTests {
         XCTAssertNotNil(localErr)
         XCTAssertTrue(localErr?.contains("云端识别") == true)
     }
+
+    func testSmartAddRoutingAndDraftLifecycle() {
+        XCTAssertFalse(SmartAddRouting.matchesTopic("", "工作"))
+        XCTAssertFalse(SmartAddRouting.matchesTopic("   ", "工作"))
+        XCTAssertFalse(SmartAddRouting.matchesTopic("买牛奶", "  "))
+        XCTAssertFalse(SmartAddRouting.containsToken("build app", "UI"))
+        XCTAssertTrue(SmartAddRouting.containsToken("优化UI界面", "UI"))
+        XCTAssertFalse(SmartAddRouting.containsToken("curious task", "iOS"))
+        XCTAssertTrue(SmartAddRouting.containsToken("修复iOS闪退", "iOS"))
+        XCTAssertTrue(SmartAddRouting.matchesTopic("修复iOS闪退", "Bug"))
+
+        let personalLists = [("a", "工作"), ("b", "购物")]
+        XCTAssertEqual(SmartAddRouting.suggestList(title: "买牛奶", personalLists: personalLists), "b")
+        XCTAssertEqual(SmartAddRouting.suggestList(title: "提交季度报告", personalLists: personalLists), "a")
+        XCTAssertNil(SmartAddRouting.suggestList(title: "买开会用的水", personalLists: personalLists))
+        XCTAssertNil(SmartAddRouting.suggestList(title: "工作", personalLists: personalLists + [("c", "工作")]))
+
+        let longTag = String(repeating: "超", count: 33)
+        let tags = SmartAddRouting.suggestTags(
+            title: "修复iOS闪退并优化性能 #Bug",
+            candidateTags: ["iOS", "Bug", "性能", "测试", longTag],
+            explicitTags: ["Bug"],
+            presetTag: "客户端"
+        )
+        XCTAssertEqual(tags, ["客户端", "iOS", "性能"])
+
+        let combined = SmartAddRouting.normalizeCombinedTags(
+            explicitTags: ["a", "b", "c", "d", "e", "f", "g", "h"],
+            inheritedTags: ["A", "i", "j", "k"]
+        )
+        XCTAssertEqual(combined, ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+
+        var draft = SmartDraft(title: "开会", date: "2026-12-18", time: "09:00", important: true)
+        draft.inherited = ["工作"]
+        let uiId = draft.id
+        let originalTaskId = draft.taskId
+        let originalMutationId = draft.mutationId
+
+        draft.markContentEdited()
+        XCTAssertEqual(draft.id, uiId)
+        XCTAssertEqual(draft.taskId, originalTaskId)
+        XCTAssertNotEqual(draft.mutationId, originalMutationId)
+
+        let editedMutationId = draft.mutationId
+        draft.applyTarget(listId: "team", membership: "m-1")
+        XCTAssertEqual(draft.id, uiId)
+        XCTAssertNotEqual(draft.taskId, originalTaskId)
+        XCTAssertNotEqual(draft.mutationId, editedMutationId)
+        XCTAssertTrue(draft.inherited.isEmpty)
+        XCTAssertEqual(draft.time, "")
+        draft.setDate(nil)
+        XCTAssertTrue(draft.valid)
+
+        XCTAssertEqual(SmartAddRouting.formatPartialSaveError(savedCount: 0, remainingCount: 2, detail: "失败"), "失败")
+        XCTAssertEqual(
+            SmartAddRouting.formatPartialSaveError(savedCount: 1, remainingCount: 2, detail: "失败"),
+            "已保存前 1 条待办，剩余 2 条未保存：失败"
+        )
+    }
 }

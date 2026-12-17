@@ -273,7 +273,7 @@ fun TodoHomeScreen(
     var smartAddInitialText by rememberSaveable { mutableStateOf("") }
     var smartAddOwnerUid by rememberSaveable { mutableStateOf<String?>(null) }
     var smartAddOwnerSessionId by rememberSaveable { mutableStateOf<String?>(null) }
-    var smartPreset by remember { mutableStateOf<String?>(null) }
+    var smartPreset by rememberSaveable { mutableStateOf<String?>(null) }
     var smartAddOnSavedClear by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     fun clearSmartAddState() {
@@ -281,6 +281,7 @@ fun TodoHomeScreen(
         smartAddInitialText = ""
         smartAddOwnerUid = null
         smartAddOwnerSessionId = null
+        smartPreset = null
         smartAddOnSavedClear = null
     }
 
@@ -1202,6 +1203,9 @@ fun TodoHomeScreen(
                 onDismiss = {
                     clearSmartAddState()
                 },
+                onPartialSave = {
+                    onSyncNow()
+                },
                 onSaved = { count ->
                     smartAddOnSavedClear?.invoke()
                     clearSmartAddState()
@@ -1820,9 +1824,19 @@ private fun TaskListPane(
                                                 }),
                                                 modifier = Modifier.weight(1f),
                                             )
-                                            TextButton(onClick = {
-                                                onOpenSmartAdd(groupQuickAddTitle, { groupQuickAddTitle = "" }, bucket.tag)
-                                            }) { Text("智能添加") }
+                                            IconButton(
+                                                onClick = {
+                                                    onOpenSmartAdd(groupQuickAddTitle, { groupQuickAddTitle = "" }, bucket.tag)
+                                                },
+                                                modifier = Modifier.size(36.dp),
+                                            ) {
+                                                Icon(
+                                                    painter = painterResource(R.drawable.ic_sparkles),
+                                                    contentDescription = "智能添加",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(20.dp),
+                                                )
+                                            }
                                             Button(
                                                 enabled = groupQuickAddTitle.trim().isNotEmpty(),
                                                 onClick = {
