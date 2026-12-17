@@ -65,19 +65,19 @@ pnpm docs:openapi
 
 ## 3. 第三方应用接入说明
 
-**当前仅支持预注册白名单客户端，暂不开放任意第三方应用自助注册接入**：
+**默认仅允许预注册静态白名单客户端，显式开启委托开关后可接纳经官方认证中心审批的动态 OAuth2 客户端**：
 
 - **官方环境（`https://auth.yunle.fun` + `https://todo-api.yunle.fun`）**：
   - 官方待办服务严格遵循**单一入口域名 `https://todo-api.yunle.fun`**（不使用 `api.yunle.fun` 转发或双域名调用），对应 JWT 的单一受众 `resource`。
   - 默认静态客户端白名单为内置 7 个客户端 ID：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`。
-  - **动态客户端准入委托**：仅当未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS` 且同时满足官方发行方（`EXTERNAL_AUTH_ISSUER=https://auth.yunle.fun/api/auth`）、官方资源标识（`TODO_RESOURCE=https://todo-api.yunle.fun`）、启用实时状态校验（`EXTERNAL_REQUIRE_STATUS_CHECK=true` 且配置了 `EXTERNAL_ACCOUNT_STATUS_URL` + `EXTERNAL_ACCOUNT_STATUS_SECRET`）以及 `EXTERNAL_REQUIRE_AZP_MATCH=true` 时，待办服务端才会自动将客户端准入委托给 `auth.yunle.fun` 的实时状态校验端点（`['*']`），允许通过开放平台审批的新应用（如 `craft-hub-macos`）无需修改待办代码即可接入；管理员仍可随时设置 `EXTERNAL_ALLOWED_CLIENT_IDS` 显式锁定固定白名单。
-  - **吊销与故障隔离**：实时状态端点返回 HTTP `400`（未登记或已吊销客户端）或 `{ active: false }` 时按当前请求拒绝（`403`），不触发共享故障冷却；仅在 5xx、超时、网络故障或凭据失效时返回 `503` 并进入短时冷却保护。
-  - 第三方自定义 OIDC 部署或未开启上述完整校验条件的实例，一律保持静态 7 客户端白名单（不会自动启用通配放行）。
+  - **动态客户端准入委托**：仅当未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS`、显式声明 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`，且同时满足官方发行方（`EXTERNAL_AUTH_ISSUER=https://auth.yunle.fun/api/auth`）、官方资源标识（`TODO_RESOURCE=https://todo-api.yunle.fun`）、启用实时状态校验（`EXTERNAL_REQUIRE_STATUS_CHECK=true` 且配置了具备客户端级准入/吊销能力的 `EXTERNAL_ACCOUNT_STATUS_URL` + `EXTERNAL_ACCOUNT_STATUS_SECRET`）以及 `EXTERNAL_REQUIRE_AZP_MATCH=true` 时，待办服务端才会将客户端准入委托给所配置的状态校验端点（`['*']`），允许通过开放平台审批的新应用（如 `craft-hub-macos`）无需修改待办代码即可接入；管理员仍可随时设置 `EXTERNAL_ALLOWED_CLIENT_IDS` 显式锁定固定白名单。
+  - **吊销与故障隔离**：实时状态端点返回 HTTP `400`（未登记或已吊销客户端）或 `{ active: false }` 时按当前请求拒绝（`403`）；响应中的 `clientId` / `uid` 不匹配或状态字段无效时返回 `503`；以上情况均不会触发共享故障冷却。仅在 HTTP 5xx、请求超时、网络异常、凭据失效或响应非合法 JSON 时返回 `503` 并进入 1 秒短时冷却保护。
+  - 仅支持账号级检查而未按 `(uid, clientId)` 校验客户端授权的自建状态服务，禁止开启 `EXTERNAL_DELEGATE_CLIENT_ADMISSION=true`，应继续保留静态客户端白名单。
 - **自建实例（`AUTH_MODE=self-hosted`）**：
   - 默认内置客户端为 `todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`。
-- **后续开放第三方接入的可选扩展方式**：
-  - 若面向个人自动化脚本 / CLI / MCP 工具，建议后续为已登录用户增加可撤销、分 Scope（`todos:read` / `todos:write`）的 **Personal Access Token（PAT）**；
-  - 若面向多用户第三方 App，需在认证侧增加第三方 OAuth2 客户端登记、Consent 授权确认页及授权撤销界面。
+- **OAuth2 与自动化扩展说明**：
+  - 官方 `auth.yunle.fun` 与 Admin 开放平台已提供动态 OAuth2 客户端登记、Owner 审批、Consent 授权确认及终态吊销；
+  - 若面向无交互的个人自动化脚本 / CLI / MCP 工具，后续仍可按需补充可撤销、分 Scope（`todos:read` / `todos:write`）的 **Personal Access Token（PAT）**。
 
 ---
 

@@ -75,7 +75,7 @@ export function createHttpAccountStatusChecker(
       if (statusClient !== clientId)
         return 'unavailable'
       if (result?.uid !== uid || typeof result.active !== 'boolean')
-        throw new Error('Invalid status response')
+        return 'unavailable'
       options.onStatusResolved?.(
         uid,
         clientId,

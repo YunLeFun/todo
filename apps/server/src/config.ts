@@ -52,6 +52,7 @@ export interface ServerConfig {
   externalAccountStatusUrl: string
   externalAccountStatusSecret: string
   externalRequireStatusCheck: boolean
+  externalDelegateClientAdmission: boolean
   allowedSubjects: string[]
   requireSubjectAllowlist: boolean
 
@@ -504,8 +505,10 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     || Boolean(externalAccountStatusSecret),
   )
   const externalRequireAzpMatch = parseBool(env.EXTERNAL_REQUIRE_AZP_MATCH, true)
+  const externalDelegateClientAdmission = parseBool(env.EXTERNAL_DELEGATE_CLIENT_ADMISSION, false)
   const delegateClientAdmission
-    = externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
+    = externalDelegateClientAdmission
+      && externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
       && todoResource === OFFICIAL_TODO_RESOURCE
       && externalRequireStatusCheck
       && Boolean(externalAccountStatusUrl)
@@ -544,6 +547,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     externalAccountStatusUrl,
     externalAccountStatusSecret,
     externalRequireStatusCheck,
+    externalDelegateClientAdmission,
     allowedSubjects: parseCsvList(env.ALLOWED_SUBJECTS || env.TODO_SYNC_ALLOWED_UIDS),
     requireSubjectAllowlist: parseBool(env.REQUIRE_SUBJECT_ALLOWLIST, true),
     integrationEncryptionKey,
