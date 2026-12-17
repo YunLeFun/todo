@@ -6,6 +6,7 @@
   <array>
     <string>$(AppIdentifierPrefix)$(CFBundleIdentifier)</string>
     <string>$(AppIdentifierPrefix)fun.yunle.shared.account-hint</string>
+    <string>$(AppIdentifierPrefix)fun.yunle.shared.continuation</string>
   </array>
   <key>com.apple.security.application-groups</key>
   <array>

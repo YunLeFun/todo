@@ -3,6 +3,36 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoAuthManagerTests: XCTestCase {
+    @MainActor
+    func testNativeContinuationOnlySendsProofForOfficialGuestFlow() throws {
+        let manager = TodoAuthManager(storage: InMemoryAuthStorage())
+        let url = try XCTUnwrap(manager.beginAuthUrl(expectedLoginUid: "alice"))
+        let req = try YunleNativeContinuation.makeRequest(uid: "alice", ticket: "opaque", url: url)
+        XCTAssertEqual(req.url?.absoluteString, "https://auth.yunle.fun/api/auth/native/continue")
+        let body = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(req.httpBody))
+        XCTAssertEqual(Set(body.keys), ["uid", "ticket", "state", "nonce", "challenge"])
+        XCTAssertEqual(body["challenge"]?.count, 43)
+        let other = try XCTUnwrap(manager.beginAuthUrl(switchAccount: true))
+        XCTAssertThrowsError(try YunleNativeContinuation.makeRequest(uid: "alice", ticket: "opaque", url: other))
+    }
+
+    func testContinuationRejectsDifferentTodoSubjectBeforeSaving() async throws {
+        let storage = InMemoryAuthStorage()
+        let client = OAuthClient(transport: { request in
+            let url = request.url!
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                                           headerFields: ["Yunle-Todo-Subject": "bob"])!
+            return (Data(#"{"access_token":"acc","refresh_token":"ref","token_type":"Bearer","expires_in":300}"#.utf8), response)
+        })
+        let manager = TodoAuthManager(storage: storage, oauthClient: client)
+        let url = try XCTUnwrap(manager.beginAuthUrl(expectedLoginUid: "alice"))
+        let state = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "state" }?.value)
+        let callback = URL(string: "fun.yunle.todo:/oauth/callback?code=code&state=\(state)&iss=https%3A%2F%2Fauth.yunle.fun%2Fapi%2Fauth")!
+        let result = await manager.completeCallback(url: callback)
+        XCTAssertThrowsError(try result.get()) { XCTAssertTrue($0 is UpgradeAuthAbortedError) }
+        XCTAssertNil(try storage.readSession())
+    }
+
     func testStandardLoginDoesNotRequestAiScope() throws {
         let client = OAuthClient()
         let url = client.buildAuthorizeUrl(

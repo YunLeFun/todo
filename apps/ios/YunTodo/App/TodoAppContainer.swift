@@ -672,6 +672,42 @@ final class TodoAppContainer {
         await authManager.refreshProfileIfNeeded(force: force)
     }
 
+    #if os(iOS)
+    func continueLogin(with hint: YunleSharedAccountHint, native: Bool) async {
+        let manager = authManager
+        guard SyncServer.active == nil, manager.snapshot.status == .guest, !manager.snapshot.busy,
+              sharedHintStore.readHint()?.uid == hint.uid else {
+            reloadSharedHint()
+            return
+        }
+        manager.clearError()
+        manager.setBusy(true)
+        defer { manager.setBusy(false) }
+        guard let url = manager.beginAuthUrl(expectedLoginUid: hint.uid),
+              let state = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "state" })?.value
+        else { return }
+        defer { manager.cancelLogin(state: state) }
+        guard native else {
+            await performWebAuth(url: url, ephemeral: false)
+            return
+        }
+        do {
+            let callback = try await YunleNativeContinuation.redeem(uid: hint.uid, authorizationURL: url)
+            guard manager === authManager, SyncServer.active == nil, !Task.isCancelled,
+                  sharedHintStore.readHint()?.uid == hint.uid else { return }
+            _ = try await manager.completeCallback(url: callback).get()
+        } catch is CancellationError {
+            reloadSharedHint()
+        } catch {
+            guard manager === authManager, manager.snapshot.status == .guest else { return }
+            if manager.snapshot.errorMessage == nil {
+                manager.setAuthError(YunleNativeContinuation.available(uid: hint.uid)
+                    ? "快速登录未完成，请检查网络后重试。" : "快速登录已失效，请使用网页登录。")
+            }
+        }
+    }
+    #endif
+
     func startLogin(switchAccount: Bool = false) async {
         authManager.clearError()
         authManager.setBusy(true)

@@ -2,6 +2,8 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>YunleContinuationGroup</key>
+  <string>$(AppIdentifierPrefix)fun.yunle.shared.continuation</string>
   <key>NSCameraUsageDescription</key>
   <string>拍摄纸质笔记、日程表或活动海报以识别并提取待办。</string>
   <key>NSCalendarsFullAccessUsageDescription</key>

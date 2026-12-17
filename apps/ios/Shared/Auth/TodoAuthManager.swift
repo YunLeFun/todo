@@ -67,12 +67,17 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
         }
     }
 
-    func beginAuthUrl(switchAccount: Bool = false) -> URL? {
+    func beginAuthUrl(switchAccount: Bool = false, expectedLoginUid: String? = nil) -> URL? {
         beginAuthUrlInternal(
             switchAccount: switchAccount,
+            expectedLoginUid: switchAccount ? nil : expectedLoginUid,
             expectedUpgradeUid: nil,
             expectedUpgradeSessionId: nil
         )
+    }
+
+    func cancelLogin(state: String) {
+        withLock { _ = try? storage.consumePendingFlow(state: state) }
     }
 
     func beginProfileUpgradeAuthUrl() -> URL? {
@@ -96,6 +101,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
 
     private func beginAuthUrlInternal(
         switchAccount: Bool,
+        expectedLoginUid: String? = nil,
         expectedUpgradeUid: String?,
         expectedUpgradeSessionId: String?
     ) -> URL? {
@@ -115,6 +121,7 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                         codeVerifier: codeVerifier,
                         redirectUri: redirectUri,
                         deploymentId: deploymentId,
+                        expectedLoginUid: expectedLoginUid,
                         expectedUpgradeUid: expectedUpgradeUid,
                         expectedUpgradeSessionId: expectedUpgradeSessionId,
                         createdAt: nowMs()
@@ -210,6 +217,9 @@ nonisolated final class TodoAuthManager: @unchecked Sendable {
                     codeVerifier: prepared.flow.codeVerifier
                 )
                 let uid = try await oauthClient.probeSubject(accessToken: tokens.accessToken)
+                if let expected = prepared.flow.expectedLoginUid, expected != uid {
+                    throw UpgradeAuthAbortedError(message: "登录账号与所选账号不一致，已取消登录。请使用其他账号登录。")
+                }
                 if let expectedUid = prepared.flow.expectedUpgradeUid, expectedUid != uid {
                     throw UpgradeAuthAbortedError(
                         message: "当前云乐坊登录账号（\(uid)）与待升级账号（\(expectedUid)）不一致，已取消切换；请使用「切换账号」"

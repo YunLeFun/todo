@@ -63,6 +63,7 @@ nonisolated struct PendingAuthFlow: Codable, Equatable, Sendable {
     var codeVerifier: String
     var redirectUri: String
     var deploymentId: String?
+    var expectedLoginUid: String? = nil
     var expectedUpgradeUid: String? = nil
     var expectedUpgradeSessionId: String? = nil
     var createdAt: Int64

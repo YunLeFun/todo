@@ -32,6 +32,7 @@ struct AccountSyncSheet: View {
 
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedAccount: YunleSharedAccountHint?
     @State private var migrationToast: String?
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
     @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
@@ -269,8 +270,13 @@ struct AccountSyncSheet: View {
             case .guest:
                 Group {
                     if let hint = sharedHint {
+                        let native = SyncServer.active == nil && YunleNativeContinuation.available(uid: hint.uid)
                         Button {
-                            Task { await onStartLogin(false) }
+                            if native {
+                                selectedAccount = hint
+                            } else {
+                                Task { await container.continueLogin(with: hint, native: false) }
+                            }
                         } label: {
                             HStack(spacing: 14) {
                                 YunleAccountAvatar(
@@ -279,10 +285,10 @@ struct AccountSyncSheet: View {
                                     isAuthenticated: false
                                 )
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text("继续使用「\(hint.displayName)」")
+                                    Text(native ? "继续使用「\(hint.displayName)」" : "网页登录「\(hint.displayName)」")
                                         .font(.headline)
                                         .foregroundStyle(TodoColors.accent)
-                                    Text("已在本机其他云乐坊应用中登录")
+                                    Text(native ? "已获云生授权，可在本机快速登录" : "本机曾使用此账号，需要验证身份")
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
                                 }
@@ -300,6 +306,18 @@ struct AccountSyncSheet: View {
                             .contentShape(Rectangle())
                         }
                         .disabled(authSnapshot.busy)
+
+                        .alert("登录云待办", isPresented: Binding(
+                            get: { selectedAccount != nil },
+                            set: { if !$0 { selectedAccount = nil } }
+                        ), presenting: selectedAccount) { account in
+                            Button("确认登录") {
+                                Task { await container.continueLogin(with: account, native: true) }
+                            }
+                            Button("取消", role: .cancel) {}
+                        } message: { account in
+                            Text("使用「\(account.displayName)」登录，允许云待办获取个人资料、读写待办并保持登录。")
+                        }
 
                         Button("使用其他账号登录") {
                             Task { await onStartLogin(true) }
