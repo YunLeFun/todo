@@ -612,9 +612,20 @@ nonisolated final class TodoSyncEngineTests: XCTestCase {
             localOnly: false
         )
         let blockedResult = try await engine.syncPartition(uid: "u-cap")
-        XCTAssertTrue(blockedResult.notices.contains(where: { $0.kind == .error }))
+        let errorNotice = blockedResult.notices.first(where: { $0.kind == .error })
+        XCTAssertNotNil(errorNotice)
+        XCTAssertFalse(errorNotice?.message.contains("升级") ?? true)
+        XCTAssertFalse(errorNotice?.message.contains("会员") ?? true)
         XCTAssertEqual(try store.tryListMutations(uid: "u-cap").count, 1)
         XCTAssertNotNil(store.getRecord(uid: "u-cap", id: thirdId))
+    }
+
+    func testAttachmentQuotaExceededUsesNeutralMessageOnIOS() throws {
+        let payload = #"{"error":"quota_exceeded","message":"云盘空间已满，请删除旧附件或升级会员后继续"}"#
+        let err = URLSessionTodoAttachmentApi.parseError(status: 402, data: Data(payload.utf8))
+        XCTAssertEqual(err.code, "quota_exceeded")
+        XCTAssertFalse(err.message.contains("升级"))
+        XCTAssertFalse(err.message.contains("会员"))
     }
 
     func testHttpClientRetriesTransientNetworkLossOnSyncAndMutationWithConnectionReset() async throws {
@@ -750,7 +761,7 @@ private actor CapMockState {
     func handle(_ mut: QueuedMutation) throws -> MutationSuccessResponse {
         if mut.version == 0, mut.valueJson != nil {
             if usedSlots >= maxSlots {
-                throw TodoApiError(status: 402, code: "task_limit_exceeded", message: "普通用户待办条数已达 1000 条上限（含已完成）")
+                throw TodoApiError(status: 402, code: "task_limit_exceeded", message: "普通用户待办条数已达 1000 条上限（含已完成），请删除旧待办或升级云乐坊会员后继续")
             }
             usedSlots += 1
             return MutationSuccessResponse(

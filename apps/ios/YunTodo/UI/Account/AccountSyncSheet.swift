@@ -73,6 +73,7 @@ struct AccountSyncSheet: View {
                                 }
                             }
                         }
+                        .foregroundStyle(.primary)
                         .disabled(syncState.isSyncing)
                         .accessibilityLabel("立即云端同步")
 
@@ -110,6 +111,7 @@ struct AccountSyncSheet: View {
                                         .foregroundStyle(TodoColors.accent)
                                 }
                             }
+                            .foregroundStyle(.primary)
                         }
 
                         if let migrationToast {
@@ -189,7 +191,14 @@ struct AccountSyncSheet: View {
                     NavigationLink {
                         TodoSupportView(sessionId: authSnapshot.sessionId).id(authSnapshot.sessionId)
                     } label: {
-                        Label("问题反馈", systemImage: "bubble.left.and.exclamationmark.bubble.right")
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "exclamationmark.bubble.fill",
+                                color: TodoColors.accent
+                            )
+                            Text("问题反馈")
+                                .foregroundStyle(.primary)
+                        }
                     }
                     NavigationLink {
                         AboutView()
@@ -305,6 +314,7 @@ struct AccountSyncSheet: View {
                             .padding(.vertical, 4)
                             .contentShape(Rectangle())
                         }
+                        .foregroundStyle(.primary)
                         .disabled(authSnapshot.busy)
 
                         .alert("登录云待办", isPresented: Binding(
@@ -357,6 +367,7 @@ struct AccountSyncSheet: View {
                             .padding(.vertical, 4)
                             .contentShape(Rectangle())
                         }
+                        .foregroundStyle(.primary)
                         .disabled(authSnapshot.busy)
                     }
                 }
@@ -414,6 +425,7 @@ struct AccountSyncSheet: View {
                             }
                         }
                     }
+                    .foregroundStyle(.primary)
                     .disabled(authSnapshot.busy)
                 }
 
@@ -473,6 +485,7 @@ struct AccountSyncSheet: View {
                         }
                     }
                 }
+                .foregroundStyle(.primary)
                 .disabled(authSnapshot.busy)
             }
 

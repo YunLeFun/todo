@@ -78,6 +78,7 @@ struct AccountDetailView: View {
                             }
                         }
                     }
+                    .foregroundStyle(.primary)
                     .disabled(authSnapshot.busy)
                 }
 
@@ -99,6 +100,7 @@ struct AccountDetailView: View {
                             }
                         }
                     }
+                    .foregroundStyle(.primary)
                     .disabled(authSnapshot.busy)
                 }
 
@@ -191,6 +193,7 @@ struct AccountDetailView: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
+                    .foregroundStyle(.primary)
                     .disabled(authSnapshot.busy)
                 }
             }

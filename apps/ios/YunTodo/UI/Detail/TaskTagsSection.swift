@@ -98,6 +98,7 @@ struct TaskTagsSection: View {
                                 .background(Color(.secondarySystemBackground), in: Capsule())
                             }
                             .buttonStyle(.borderless)
+                            .foregroundStyle(.primary)
                         }
                     }
                 }

@@ -59,6 +59,7 @@ struct AboutView: View {
                             SettingsExternalLinkTrailing()
                         }
                     }
+                    .foregroundStyle(.primary)
                 }
 
                 if !TodoConfig.privacyPolicyUrl.isEmpty, let privacyUrl = URL(string: TodoConfig.privacyPolicyUrl) {
@@ -76,6 +77,7 @@ struct AboutView: View {
                             SettingsExternalLinkTrailing()
                         }
                     }
+                    .foregroundStyle(.primary)
                 }
             }
 

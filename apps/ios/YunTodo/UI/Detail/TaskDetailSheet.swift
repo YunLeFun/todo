@@ -437,6 +437,7 @@ struct TaskDetailSheet: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
+                    .foregroundStyle(.primary)
 
                     if showCustomRecurrenceEditor {
                         VStack(alignment: .leading, spacing: 10) {
@@ -581,6 +582,7 @@ struct TaskDetailSheet: View {
                                 .foregroundStyle(.tertiary)
                         }
                     }
+                    .foregroundStyle(.primary)
 
                     if showDatePicker {
                         DatePicker(
@@ -690,6 +692,7 @@ struct TaskDetailSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 }
+                                .foregroundStyle(.primary)
                             }
                         }
                     }

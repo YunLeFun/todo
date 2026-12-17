@@ -562,6 +562,7 @@ struct ListsOverviewView: View {
             }
             .contentShape(Rectangle())
         }
+        .foregroundStyle(.primary)
         .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
     }
 
@@ -742,12 +743,14 @@ struct ListsOverviewView: View {
                     Button {
                         presentNewList()
                     } label: {
-                        Image(systemName: "plus")
-                            .font(.body.weight(.medium))
-                            .frame(minWidth: 44, minHeight: 44)
+                        Image(systemName: "plus.circle")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28, height: 24)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.borderless)
+                    .tint(.secondary)
                     .accessibilityLabel("添加清单")
                 }
             }
@@ -880,6 +883,7 @@ struct ListsOverviewView: View {
                     }
                     .contentShape(Rectangle())
                 }
+                .foregroundStyle(.primary)
                 .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
             } else if sharedStore.isLoadingInventory {
                 HStack(spacing: 10) {
@@ -1082,6 +1086,7 @@ struct ListsOverviewView: View {
                 } label: {
                     content
                 }
+                .foregroundStyle(.primary)
             }
         }
         .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
@@ -1145,6 +1150,7 @@ struct ListsOverviewView: View {
                 } label: {
                     content
                 }
+                .foregroundStyle(.primary)
             }
         }
         .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))
@@ -1199,6 +1205,7 @@ struct ListsOverviewView: View {
                 } label: {
                     content
                 }
+                .foregroundStyle(.primary)
             }
         }
         .listRowInsets(EdgeInsets(top: 9, leading: 16, bottom: 9, trailing: 16))

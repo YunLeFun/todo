@@ -631,7 +631,7 @@ struct SmartAddView: View {
             if membershipState == .notMember || membershipState == .unavailable {
                 TodoInlineNotice(
                     message: membershipState == .notMember
-                        ? "智能添加仅限会员使用。刚开通会员？请重新检查。"
+                        ? "智能添加仅限会员使用。会员状态有更新？请重新检查。"
                         : "暂时无法验证会员身份，请检查网络连接。",
                     actionTitle: "重新检查"
                 ) {

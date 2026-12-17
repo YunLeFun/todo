@@ -32,6 +32,7 @@ struct DataBackupView: View {
                             Text("分享 / 保存备份文件")
                         }
                     }
+                    .foregroundStyle(.primary)
 
                     SettingsSectionNoticeRow(
                         systemImage: "checkmark.circle.fill",
@@ -51,6 +52,7 @@ struct DataBackupView: View {
                                 .foregroundStyle(.primary)
                         }
                     }
+                    .foregroundStyle(.primary)
                 }
 
                 Button {
@@ -66,6 +68,7 @@ struct DataBackupView: View {
                             .foregroundStyle(.primary)
                     }
                 }
+                .foregroundStyle(.primary)
 
                 if let importFeedbackMessage {
                     SettingsSectionNoticeRow(
@@ -109,6 +112,7 @@ struct DataBackupView: View {
                             SettingsExternalLinkTrailing()
                         }
                     }
+                    .foregroundStyle(.primary)
 
                     if authSnapshot.status == .authenticated,
                        let microsoftSyncStore,
@@ -158,6 +162,7 @@ struct DataBackupView: View {
                             SettingsExternalLinkTrailing()
                         }
                     }
+                    .foregroundStyle(.primary)
                 } header: {
                     Text("外部集成")
                 } footer: {

@@ -1,5 +1,8 @@
 import SwiftUI
 import YunleAuth
+#if os(iOS)
+import YunleSupportUI
+#endif
 
 struct AccountBalancesSection: View {
     let container: TodoAppContainer
@@ -28,12 +31,20 @@ private struct AccountBalanceRows: View {
     @State private var failed = false
     @State private var retry = 0
 
+    @ViewBuilder
     private var triggerButton: some View {
-        Button { presented = true } label: {
-            if actionOnly {
-                Text("查看账户余额")
-            } else {
-                HStack {
+        if actionOnly {
+            Button("查看账户余额") { presented = true }
+                .buttonStyle(.borderless)
+        } else {
+            Button { presented = true } label: {
+                HStack(spacing: 12) {
+                    #if os(iOS)
+                    SettingsIconBadge(
+                        systemImage: "sparkles",
+                        color: TodoColors.plannedPurple
+                    )
+                    #endif
                     Text("账户余额")
                         .foregroundStyle(.primary)
                     Spacer()
@@ -43,8 +54,13 @@ private struct AccountBalanceRows: View {
                 }
                 .contentShape(Rectangle())
             }
+            #if os(iOS)
+            .foregroundStyle(.primary)
+            #else
+            .buttonStyle(.borderless)
+            .foregroundStyle(.primary)
+            #endif
         }
-        .buttonStyle(.borderless)
     }
 
     var body: some View {

@@ -336,7 +336,7 @@ nonisolated final class URLSessionTodoAttachmentApi: TodoAttachmentApiProtocol, 
             result = try await executeAuthed(url: url, method: method, token: refreshed, body: body)
         }
         guard (200..<300).contains(result.status) else {
-            throw parseError(status: result.status, data: result.data)
+            throw Self.parseError(status: result.status, data: result.data)
         }
         if let expectedUid, result.subjectHeader != expectedUid {
             throw SubjectMismatchError(expectedUid: expectedUid, actualUid: result.subjectHeader)
@@ -374,9 +374,14 @@ nonisolated final class URLSessionTodoAttachmentApi: TodoAttachmentApiProtocol, 
         return (http.statusCode, data, http.value(forHTTPHeaderField: "Yunle-Todo-Subject")?.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private func parseError(status: Int, data: Data) -> TodoApiError {
+    static func parseError(status: Int, data: Data) -> TodoApiError {
         if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             let code = ((obj["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "http_\(status)"
+            #if os(iOS)
+            if status == 402 || code == "quota_exceeded" {
+                return TodoApiError(status: status, code: code, message: Self.friendlyMessage(status: status, code: code))
+            }
+            #endif
             let rawMsg = (obj["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let msg = (rawMsg?.isEmpty == false) ? rawMsg! : Self.friendlyMessage(status: status, code: code)
             return TodoApiError(status: status, code: code, message: msg)
@@ -391,7 +396,7 @@ nonisolated final class URLSessionTodoAttachmentApi: TodoAttachmentApiProtocol, 
         case (409, "attachment_limit_exceeded"):
             return "单条待办最多保留 20 个附件。"
         case (409, "quota_exceeded"), (402, _):
-            return "当前附件存储配额已满。"
+            return "当前附件存储配额已满，请删除旧附件后重试。"
         case (413, _):
             return "图片大小超过 10 MB 上限。"
         case (415, _):
