@@ -69,7 +69,10 @@ pnpm docs:openapi
 
 - **官方环境（`https://auth.yunle.fun` + `https://todo-api.yunle.fun`）**：
   - 官方待办服务严格遵循**单一入口域名 `https://todo-api.yunle.fun`**（不使用 `api.yunle.fun` 转发或双域名调用），对应 JWT 的单一受众 `resource`。
-  - 当前内置放行的第一方客户端 ID 为：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`（服务端由 `EXTERNAL_ALLOWED_CLIENT_IDS` 控制；上游认证中心 `auth.yunle.fun` 已为预登记的第一方客户端提供授权同意流程，但尚未开放第三方动态客户端注册与自主上架）。
+  - 默认静态客户端白名单为内置 7 个客户端 ID：`augma-todo-macos`、`life-todo-ios`、`todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`。
+  - **动态客户端准入委托**：仅当未显式配置 `EXTERNAL_ALLOWED_CLIENT_IDS` 且同时满足官方发行方（`EXTERNAL_AUTH_ISSUER=https://auth.yunle.fun/api/auth`）、官方资源标识（`TODO_RESOURCE=https://todo-api.yunle.fun`）、启用实时状态校验（`EXTERNAL_REQUIRE_STATUS_CHECK=true` 且配置了 `EXTERNAL_ACCOUNT_STATUS_URL` + `EXTERNAL_ACCOUNT_STATUS_SECRET`）以及 `EXTERNAL_REQUIRE_AZP_MATCH=true` 时，待办服务端才会自动将客户端准入委托给 `auth.yunle.fun` 的实时状态校验端点（`['*']`），允许通过开放平台审批的新应用（如 `craft-hub-macos`）无需修改待办代码即可接入；管理员仍可随时设置 `EXTERNAL_ALLOWED_CLIENT_IDS` 显式锁定固定白名单。
+  - **吊销与故障隔离**：实时状态端点返回 HTTP `400`（未登记或已吊销客户端）或 `{ active: false }` 时按当前请求拒绝（`403`），不触发共享故障冷却；仅在 5xx、超时、网络故障或凭据失效时返回 `503` 并进入短时冷却保护。
+  - 第三方自定义 OIDC 部署或未开启上述完整校验条件的实例，一律保持静态 7 客户端白名单（不会自动启用通配放行）。
 - **自建实例（`AUTH_MODE=self-hosted`）**：
   - 默认内置客户端为 `todo-web`、`todo-android`、`todo-ios`、`todo-macos`、`todo-windows`。
 - **后续开放第三方接入的可选扩展方式**：

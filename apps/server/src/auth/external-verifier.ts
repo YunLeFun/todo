@@ -5,19 +5,11 @@ import {
   AuthVerificationError as YunleAuthVerificationError,
 } from '@yunlefun/auth/server'
 import { createRemoteJWKSet, errors, jwtVerify } from 'jose'
+import { DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS } from './default-clients.js'
 import { AuthVerificationError } from './types.js'
 
+export { DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS }
 export type AccountStatusDecision = 'allow' | 'deny' | 'unavailable'
-
-export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
-  'augma-todo-macos',
-  'life-todo-ios',
-  'todo-web',
-  'todo-android',
-  'todo-ios',
-  'todo-macos',
-  'todo-windows',
-] as const
 
 export interface ExternalAuthVerifierOptions {
   issuer: string
@@ -68,6 +60,8 @@ export function createHttpAccountStatusChecker(
         },
         body: JSON.stringify({ uid, clientId }),
       })
+      if (response.status === 400)
+        return 'deny'
       if (!response.ok)
         throw new Error('Status service unavailable')
       const result = await response.json() as {

@@ -233,6 +233,34 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     expect(liveStatusCfg.externalRequireStatusCheck).toBe(true)
     expect(liveStatusCfg.externalAllowedClientIds).toEqual(['*'])
 
+    // Third-party issuers, loosened azp checks, or disabled status checks must keep the static allowlist.
+    const thirdPartyCfg = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.yunle.fun',
+      EXTERNAL_AUTH_ISSUER: 'https://sso.thirdparty.example/oauth',
+      EXTERNAL_ACCOUNT_STATUS_URL: 'http://127.0.0.1:3001/internal/account-status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-over-32-bytes-long-value',
+    })
+    expect(thirdPartyCfg.externalAllowedClientIds).toEqual([...DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS])
+
+    const relaxedAzpCfg = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.yunle.fun',
+      EXTERNAL_ACCOUNT_STATUS_URL: 'http://127.0.0.1:3001/internal/account-status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-over-32-bytes-long-value',
+      EXTERNAL_REQUIRE_AZP_MATCH: 'false',
+    })
+    expect(relaxedAzpCfg.externalAllowedClientIds).toEqual([...DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS])
+
+    const disabledStatusCfg = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.yunle.fun',
+      EXTERNAL_ACCOUNT_STATUS_URL: 'http://127.0.0.1:3001/internal/account-status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-over-32-bytes-long-value',
+      EXTERNAL_REQUIRE_STATUS_CHECK: 'false',
+    })
+    expect(disabledStatusCfg.externalAllowedClientIds).toEqual([...DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS])
+
     const explicitAllowCfg = resolveServerConfig({
       AUTH_MODE: 'external',
       PUBLIC_ORIGIN: 'https://todo-api.yunle.fun',
@@ -246,9 +274,11 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     const jwk = await exportJWK(publicKey)
     jwk.kid = 'k-dynamic-1'
     jwk.alg = 'EdDSA'
-    const jwks = createLocalJWKSet({ keys: [jwk] })
+    const jwks = createLocalJWKSet({
+      keys: [jwk],
+    })
 
-    let statusActive = true
+    let mode: 'allow' | 'inactive' | 'revoked_400' | 'wrong_client' | 'wrong_uid' | 'timeout' | 'server_503' = 'allow'
     const seenClientIds: string[] = []
     const statusChecker = createHttpAccountStatusChecker({
       url: liveStatusCfg.externalAccountStatusUrl,
@@ -256,9 +286,34 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
         seenClientIds.push(body.clientId ?? '')
+        if (mode === 'revoked_400' || body.clientId === 'revoked-client') {
+          return new Response(JSON.stringify({ error: 'client_not_allowed' }), {
+            status: 400,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        if (mode === 'server_503')
+          return new Response('unavailable', { status: 503 })
+        if (mode === 'timeout')
+          throw new Error('request timed out')
+        if (mode === 'wrong_client') {
+          return new Response(JSON.stringify({ uid: body.uid, clientId: 'other-client', active: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
+        if (mode === 'wrong_uid') {
+          return new Response(JSON.stringify({ uid: 'wrong-uid', clientId: body.clientId, active: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        }
         return new Response(
-          JSON.stringify({ uid: body.uid, clientId: body.clientId, active: statusActive }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
+          JSON.stringify({ uid: body.uid, clientId: body.clientId, active: mode === 'allow' }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
         )
       },
     })
@@ -269,30 +324,75 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
       todoResource: liveStatusCfg.todoResource,
       allowedClientIds: liveStatusCfg.externalAllowedClientIds,
       requireAccountStatusCheck: liveStatusCfg.externalRequireStatusCheck,
+      allowedSubjects: ['uid-craft-1'],
+      requireSubjectAllowlist: true,
       jwks,
       checkAccountStatus: statusChecker,
     })
 
-    const signDynamicToken = () => new SignJWT({
-      azp: 'craft-hub-macos',
-      client_id: 'craft-hub-macos',
+    const signDynamicToken = (clientId = 'craft-hub-macos', sub = 'uid-craft-1') => new SignJWT({
+      azp: clientId,
+      client_id: clientId,
       scope: 'openid profile offline_access todos:read todos:write',
     })
       .setProtectedHeader({ alg: 'EdDSA', kid: 'k-dynamic-1', typ: 'at+jwt' })
       .setIssuer(liveStatusCfg.externalAuthIssuer)
       .setAudience(liveStatusCfg.todoResource)
-      .setSubject('uid-craft-1')
+      .setSubject(sub)
       .setIssuedAt()
       .setExpirationTime('5m')
       .sign(privateKey)
 
     const token = await signDynamicToken()
+    const revokedToken = await signDynamicToken('revoked-client')
     const verified = await verifier.verifyAccessToken(token, 'todos:read')
     expect(verified.uid).toBe('uid-craft-1')
     expect(verified.clientId).toBe('craft-hub-macos')
     expect(seenClientIds).toEqual(['craft-hub-macos'])
 
-    statusActive = false
-    await expect(verifier.verifyAccessToken(token, 'todos:read')).rejects.toThrow(AuthVerificationError)
+    // Revoked/unregistered client returning HTTP 400 fails with 403 and NEVER triggers shared cooldown.
+    await expect(verifier.verifyAccessToken(revokedToken, 'todos:read')).rejects.toMatchObject({ status: 403 })
+    const immediatelyAfterRevoked = await verifier.verifyAccessToken(token, 'todos:read')
+    expect(immediatelyAfterRevoked.clientId).toBe('craft-hub-macos')
+
+    mode = 'inactive'
+    await expect(verifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 403 })
+
+    mode = 'wrong_client'
+    await expect(verifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 503 })
+
+    mode = 'wrong_uid'
+    await expect(verifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 503 })
+
+    // Subject outside allowlist -> 403; missing required allowlist -> 503.
+    mode = 'allow'
+    const excludedSubjectToken = await signDynamicToken('craft-hub-macos', 'uid-not-allowed')
+    await expect(verifier.verifyAccessToken(excludedSubjectToken, 'todos:read')).rejects.toMatchObject({ status: 403 })
+
+    const explicitAllowVerifier = createExternalAuthVerifier({
+      issuer: explicitAllowCfg.externalAuthIssuer,
+      jwksUrl: explicitAllowCfg.externalJwksUrl,
+      todoResource: explicitAllowCfg.todoResource,
+      allowedClientIds: ['todo-web'],
+      requireAccountStatusCheck: false,
+      jwks,
+    })
+    await expect(explicitAllowVerifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 401 })
+
+    const missingSubjectsVerifier = createExternalAuthVerifier({
+      issuer: liveStatusCfg.externalAuthIssuer,
+      jwksUrl: liveStatusCfg.externalJwksUrl,
+      todoResource: liveStatusCfg.todoResource,
+      allowedClientIds: ['*'],
+      requireSubjectAllowlist: true,
+      requireAccountStatusCheck: false,
+      jwks,
+    })
+    await expect(missingSubjectsVerifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 503 })
+
+    // Status timeout / 5xx -> 503 (tested last since it arms the 1s cooldown).
+    mode = 'timeout'
+    await expect(verifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 503 })
+    await expect(verifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 503 })
   })
 })

@@ -3,10 +3,13 @@ import {
   DEFAULT_ATTACHMENT_MEMBER_QUOTA_BYTES,
   DEFAULT_ATTACHMENT_USER_QUOTA_BYTES,
 } from './attachments/types.js'
+import { DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS } from './auth/default-clients.js'
 import {
   DEFAULT_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS,
   DEFAULT_FREE_MAX_TASKS,
 } from './entitlements/types.js'
+
+export { DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS }
 
 export type AuthMode = 'external' | 'self-hosted'
 
@@ -116,15 +119,6 @@ const DEFAULT_PUBLIC_ORIGIN = 'http://localhost:8787'
 const OFFICIAL_EXTERNAL_ISSUER = 'https://auth.yunle.fun/api/auth'
 const OFFICIAL_TODO_RESOURCE = 'https://todo-api.yunle.fun'
 const OFFICIAL_MEMBERSHIP_URL = 'https://www.yunle.fun/pricing'
-export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
-  'augma-todo-macos',
-  'life-todo-ios',
-  'todo-web',
-  'todo-android',
-  'todo-ios',
-  'todo-macos',
-  'todo-windows',
-] as const
 
 function parseCsvList(raw?: string): string[] {
   if (!raw)
@@ -509,6 +503,14 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     || Boolean(externalAccountStatusUrl)
     || Boolean(externalAccountStatusSecret),
   )
+  const externalRequireAzpMatch = parseBool(env.EXTERNAL_REQUIRE_AZP_MATCH, true)
+  const delegateClientAdmission
+    = externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
+      && todoResource === OFFICIAL_TODO_RESOURCE
+      && externalRequireStatusCheck
+      && Boolean(externalAccountStatusUrl)
+      && Boolean(externalAccountStatusSecret)
+      && externalRequireAzpMatch
 
   return {
     authMode,
@@ -533,11 +535,11 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
       const parsed = parseCsvList(env.EXTERNAL_ALLOWED_CLIENT_IDS)
       if (parsed.length)
         return parsed
-      return (externalRequireStatusCheck && Boolean(externalAccountStatusUrl) && Boolean(externalAccountStatusSecret))
+      return delegateClientAdmission
         ? ['*']
         : [...DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS]
     })(),
-    externalRequireAzpMatch: parseBool(env.EXTERNAL_REQUIRE_AZP_MATCH, true),
+    externalRequireAzpMatch,
     externalAllowUserinfoAud: parseBool(env.EXTERNAL_ALLOW_USERINFO_AUD, true),
     externalAccountStatusUrl,
     externalAccountStatusSecret,
