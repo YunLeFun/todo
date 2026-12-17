@@ -300,6 +300,15 @@ public sealed class SmartAddTests : IAsyncLifetime
                     Content = new StringContent("""{"sub":"member-1","name":"会员"}""", Encoding.UTF8, "application/json"),
                 };
             }
+            if (path.StartsWith("/v1/todos/sync", StringComparison.Ordinal))
+            {
+                var syncRes = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"records":[],"cursor":"0","hasMore":false}""", Encoding.UTF8, "application/json"),
+                };
+                syncRes.Headers.Add(TodoAuthCoordinator.SubjectHeaderName, "member-1");
+                return syncRes;
+            }
             capturedBodies.Add(request.Content is null ? "" : await request.Content.ReadAsStringAsync());
             if (firstSmartAddCall)
             {
