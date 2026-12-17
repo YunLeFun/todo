@@ -3,8 +3,8 @@
 set -euo pipefail
 : "${RUNNER_TEMP:?}" "${PLATFORM:?}" "${MODE:?}"
 case "$PLATFORM" in
-  ios) scheme=YunleTodo; destination=generic/platform=iOS ;;
-  macos) scheme=YunleTodoMac; destination=generic/platform=macOS ;;
+  ios) scheme=YunTodo; destination=generic/platform=iOS ;;
+  macos) scheme=YunTodoMac; destination=generic/platform=macOS ;;
   *) exit 2 ;;
 esac
 out="$RUNNER_TEMP/apple"
@@ -18,8 +18,8 @@ if [[ "$PLATFORM" == ios && "$MODE" == publish ]]; then
   # shellcheck disable=SC2016
   args+=(CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM=QT792GAY4C "CODE_SIGN_IDENTITY=Apple Distribution"
          'PROVISIONING_PROFILE_SPECIFIER=$(TODO_PROFILE_$(TARGET_NAME))'
-         "TODO_PROFILE_YunleTodo=${APP_UUID:?}" "TODO_PROFILE_YunleTodoShare=${SHARE_UUID:?}"
-         "TODO_PROFILE_YunleTodoWidgets=${WIDGETS_UUID:?}")
+         "TODO_PROFILE_YunTodo=${APP_UUID:?}" "TODO_PROFILE_YunTodoShare=${SHARE_UUID:?}"
+         "TODO_PROFILE_YunTodoWidgets=${WIDGETS_UUID:?}")
 else
   args+=(CODE_SIGNING_ALLOWED=NO)
 fi

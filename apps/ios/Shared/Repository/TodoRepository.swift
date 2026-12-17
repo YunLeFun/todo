@@ -185,7 +185,7 @@ final class TodoRepository {
         let uid = activeUid
         let sessionId = activeSessionId
         if uid == TodoConfig.localUid {
-            return .failure(NSError(domain: "YunleTodo", code: 0, userInfo: [NSLocalizedDescriptionKey: "当前处于本地离线模式"]))
+            return .failure(NSError(domain: "YunTodo", code: 0, userInfo: [NSLocalizedDescriptionKey: "当前处于本地离线模式"]))
         }
 
         syncGeneration += 1

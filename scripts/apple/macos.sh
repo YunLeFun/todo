@@ -9,7 +9,7 @@ identity=$(security find-identity -v -p codesigning "$RUNNER_TEMP/signing/ci.key
 mkdir "$disk"
 ditto "$out/app.xcarchive/Products/Applications/YunTodo.app" "$app"
 codesign --force --sign "$identity" --timestamp --options runtime \
-  --entitlements apps/macos/Config/YunleTodoMac.entitlements "$app"
+  --entitlements apps/macos/Config/YunTodoMac.entitlements "$app"
 codesign --verify --deep --strict "$app"
 codesign -d --entitlements - --xml "$app" > "$out/entitlements.plist"
 plutil -lint "$out/entitlements.plist"

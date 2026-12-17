@@ -1,4 +1,4 @@
-name: YunleTodoMac
+name: YunTodoMac
 options:
   bundleIdPrefix: fun.yunle
   deploymentTarget:
@@ -20,34 +20,34 @@ settings:
     SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
-  YunleTodoMac:
+  YunTodoMac:
     type: application
     platform: macOS
     sources:
-      - path: YunleTodoMac
+      - path: YunTodoMac
       - path: ../ios/Shared
         excludes:
           - Intents/ToggleTaskWidgetIntent.swift
-      - path: ../ios/YunleTodo/SharedLists/SharedListModels.swift
-      - path: ../ios/YunleTodo/SharedLists/SharedListApiClient.swift
-      - path: ../ios/YunleTodo/SharedLists/SharedListsStore.swift
-      - path: ../ios/YunleTodo/Notifications/TodoNotificationScheduler.swift
-      - path: ../ios/YunleTodo/UI/QuickAdd/SmartAddView.swift
-      - path: ../ios/YunleTodo/UI/QuickAdd/SmartAddImageProcessor.swift
-      - path: ../ios/YunleTodo/App/TodoAppContainer.swift
-      - path: ../ios/YunleTodo/App/WebAuthSessionPresenter.swift
-      - path: ../ios/YunleTodo/UI/Theme/TodoColors.swift
-      - path: ../ios/YunleTodo/UI/Account/AccountBalancesSection.swift
-      - path: ../ios/YunleTodo/UI/Feedback/TodoInlineNotice.swift
-      - path: ../ios/YunleTodo/UI/Feedback/TodoFeedbackEngine.swift
-      - path: ../ios/YunleTodo/UI/Feedback/TodoSupportView.swift
-      - path: ../ios/YunleTodo/UI/Tasks/CompletionFireworks.swift
-      - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCheckbox.swift
-      - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionCoordinator.swift
-      - path: ../ios/YunleTodo/UI/Tasks/TaskCompletionLinger.swift
-      - path: ../ios/YunleTodo/UI/Tasks/TaskRowChrome.swift
-      - path: ../ios/YunleTodo/UI/Detail/TodoAttachmentStripView.swift
-      - path: ../ios/YunleTodo/Resources/PrivacyInfo.xcprivacy
+      - path: ../ios/YunTodo/SharedLists/SharedListModels.swift
+      - path: ../ios/YunTodo/SharedLists/SharedListApiClient.swift
+      - path: ../ios/YunTodo/SharedLists/SharedListsStore.swift
+      - path: ../ios/YunTodo/Notifications/TodoNotificationScheduler.swift
+      - path: ../ios/YunTodo/UI/QuickAdd/SmartAddView.swift
+      - path: ../ios/YunTodo/UI/QuickAdd/SmartAddImageProcessor.swift
+      - path: ../ios/YunTodo/App/TodoAppContainer.swift
+      - path: ../ios/YunTodo/App/WebAuthSessionPresenter.swift
+      - path: ../ios/YunTodo/UI/Theme/TodoColors.swift
+      - path: ../ios/YunTodo/UI/Account/AccountBalancesSection.swift
+      - path: ../ios/YunTodo/UI/Feedback/TodoInlineNotice.swift
+      - path: ../ios/YunTodo/UI/Feedback/TodoFeedbackEngine.swift
+      - path: ../ios/YunTodo/UI/Feedback/TodoSupportView.swift
+      - path: ../ios/YunTodo/UI/Tasks/CompletionFireworks.swift
+      - path: ../ios/YunTodo/UI/Tasks/TaskCompletionCheckbox.swift
+      - path: ../ios/YunTodo/UI/Tasks/TaskCompletionCoordinator.swift
+      - path: ../ios/YunTodo/UI/Tasks/TaskCompletionLinger.swift
+      - path: ../ios/YunTodo/UI/Tasks/TaskRowChrome.swift
+      - path: ../ios/YunTodo/UI/Detail/TodoAttachmentStripView.swift
+      - path: ../ios/YunTodo/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
       - package: YunleApple
@@ -66,7 +66,7 @@ targets:
         PRODUCT_NAME: YunTodo
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Config/App-Info.plist
-        CODE_SIGN_ENTITLEMENTS: Config/YunleTodoMac.entitlements
+        CODE_SIGN_ENTITLEMENTS: Config/YunTodoMac.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: YunTodo
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.productivity
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: NO
@@ -75,13 +75,13 @@ targets:
         ENABLE_HARDENED_RUNTIME: YES
         MARKETING_VERSION: 1.0
         CURRENT_PROJECT_VERSION: 5
-  YunleTodoMacTests:
+  YunTodoMacTests:
     type: bundle.unit-test
     platform: macOS
     sources:
-      - path: YunleTodoMacTests
+      - path: YunTodoMacTests
     dependencies:
-      - target: YunleTodoMac
+      - target: YunTodoMac
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -89,12 +89,12 @@ targets:
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/YunTodo.app/Contents/MacOS/YunTodo
         BUNDLE_LOADER: $(TEST_HOST)
 schemes:
-  YunleTodoMac:
+  YunTodoMac:
     build:
       targets:
-        YunleTodoMac: all
-        YunleTodoMacTests: [test]
+        YunTodoMac: all
+        YunTodoMacTests: [test]
     test:
       targets:
-        - YunleTodoMacTests
+        - YunTodoMacTests
       gatherCoverageData: false

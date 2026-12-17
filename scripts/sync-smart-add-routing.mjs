@@ -78,7 +78,7 @@ const TARGETS = [
     format: formatKotlinTopics,
   },
   {
-    file: 'apps/windows/YunleTodo.Core/Models/SmartAddRouting.cs',
+    file: 'apps/windows/YunTodo.Core/Models/SmartAddRouting.cs',
     indent: '    ',
     format: formatCSharpTopics,
   },

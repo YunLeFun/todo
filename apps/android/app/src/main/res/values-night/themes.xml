@@ -1,9 +1,9 @@
 <resources>
-    <style name="Theme.YunleTodo" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.YunTodo" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#111318</item>
     </style>
 
-    <style name="Theme.YunleTodo.Translucent" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.YunTodo.Translucent" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowIsTranslucent">true</item>
         <item name="android:windowBackground">@android:color/transparent</item>
         <item name="android:colorBackgroundCacheHint">@null</item>

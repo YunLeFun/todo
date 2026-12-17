@@ -1,6 +1,0 @@
-<Solution>
-  <Project Path="YunleTodo.Updater/YunleTodo.Updater.csproj" />
-  <Project Path="YunleTodo.Core/YunleTodo.Core.csproj" />
-  <Project Path="YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj" />
-  <Project Path="YunleTodo.App/YunleTodo.App.csproj" />
-</Solution>

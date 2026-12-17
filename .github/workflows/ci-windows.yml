@@ -22,7 +22,7 @@ concurrency:
 
 jobs:
   windows-core:
-    name: YunleTodo.Core Tests (.NET 10)
+    name: YunTodo.Core Tests (.NET 10)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -42,8 +42,8 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Run YunleTodo.Core tests
-        run: dotnet test todo/apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release
+      - name: Run YunTodo.Core tests
+        run: dotnet test todo/apps/windows/YunTodo.Core.Tests/YunTodo.Core.Tests.csproj --configuration Release
 
   winui-build:
     name: WinUI 3 Build (${{ matrix.platform }})
@@ -70,26 +70,26 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Build YunleTodo.App (${{ matrix.platform }})
-        run: dotnet build todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=false
+      - name: Build YunTodo.App (${{ matrix.platform }})
+        run: dotnet build todo/apps/windows/YunTodo.App/YunTodo.App.csproj -c Release -p:Platform=${{ matrix.platform }} -p:GenerateAppxPackageOnBuild=false
 
       - name: Build portable client and updater
         shell: pwsh
         run: |
           $arch = '${{ matrix.platform }}'.ToLowerInvariant()
-          dotnet build todo/apps/windows/YunleTodo.App -c Release -p:Platform=${{ matrix.platform }} -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false
+          dotnet build todo/apps/windows/YunTodo.App -c Release -p:Platform=${{ matrix.platform }} -p:WindowsPackageType=None -p:GenerateAppxPackageOnBuild=false
           if ($LASTEXITCODE) { throw 'Portable build failed.' }
-          dotnet publish todo/apps/windows/YunleTodo.Updater -c Release -r "win-$arch" --self-contained
+          dotnet publish todo/apps/windows/YunTodo.Updater -c Release -r "win-$arch" --self-contained
 
       - name: Dump XAML compiler output on failure
         if: failure()
         shell: pwsh
         run: |
-          Get-ChildItem -Path todo/apps/windows/YunleTodo.App/obj -Recurse -Filter output.json -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-ChildItem -Path todo/apps/windows/YunTodo.App/obj -Recurse -Filter output.json -ErrorAction SilentlyContinue | ForEach-Object {
             Write-Host "=== $($_.FullName) ==="
             Get-Content $_.FullName -Raw
           }
 
-      - name: Run YunleTodo.Core tests on Windows x64
+      - name: Run YunTodo.Core tests on Windows x64
         if: matrix.platform == 'x64'
-        run: dotnet test todo/apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release
+        run: dotnet test todo/apps/windows/YunTodo.Core.Tests/YunTodo.Core.Tests.csproj --configuration Release

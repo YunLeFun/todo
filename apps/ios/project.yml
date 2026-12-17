@@ -1,4 +1,4 @@
-name: YunleTodo
+name: YunTodo
 options:
   bundleIdPrefix: fun.yunle
   deploymentTarget:
@@ -20,11 +20,11 @@ settings:
     SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
     ENABLE_USER_SCRIPT_SANDBOXING: YES
 targets:
-  YunleTodo:
+  YunTodo:
     type: application
     platform: iOS
     sources:
-      - path: YunleTodo
+      - path: YunTodo
       - path: Shared
     dependencies:
       - package: YunleApple
@@ -37,9 +37,9 @@ targets:
         product: YunleAccountUI
       - package: YunleApple
         product: YunleSupportUI
-      - target: YunleTodoWidgets
+      - target: YunTodoWidgets
         embed: true
-      - target: YunleTodoShare
+      - target: YunTodoShare
         embed: true
       - sdk: libsqlite3.tbd
     settings:
@@ -49,7 +49,7 @@ targets:
         TARGETED_DEVICE_FAMILY: '1,2'
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Config/App-Info.plist
-        CODE_SIGN_ENTITLEMENTS: Config/YunleTodo.entitlements
+        CODE_SIGN_ENTITLEMENTS: Config/YunTodo.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: YunTodo
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
@@ -60,13 +60,13 @@ targets:
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         MARKETING_VERSION: 1.0
         CURRENT_PROJECT_VERSION: 23
-  YunleTodoWidgets:
+  YunTodoWidgets:
     type: app-extension
     platform: iOS
     sources:
-      - path: YunleTodoWidgets
+      - path: YunTodoWidgets
       - path: Shared
-      - path: YunleTodo/Resources/PrivacyInfo.xcprivacy
+      - path: YunTodo/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
       - package: YunleApple
@@ -79,18 +79,18 @@ targets:
         TARGETED_DEVICE_FAMILY: '1,2'
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Config/Widget-Info.plist
-        CODE_SIGN_ENTITLEMENTS: Config/YunleTodoWidgets.entitlements
+        CODE_SIGN_ENTITLEMENTS: Config/YunTodoWidgets.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: 云待办小组件
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 1.0
         CURRENT_PROJECT_VERSION: 23
-  YunleTodoShare:
+  YunTodoShare:
     type: app-extension
     platform: iOS
     sources:
-      - path: YunleTodoShare
+      - path: YunTodoShare
       - path: Shared
-      - path: YunleTodo/Resources/PrivacyInfo.xcprivacy
+      - path: YunTodo/Resources/PrivacyInfo.xcprivacy
         buildPhase: resources
     dependencies:
       - package: YunleApple
@@ -103,18 +103,18 @@ targets:
         TARGETED_DEVICE_FAMILY: '1,2'
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_FILE: Config/Share-Info.plist
-        CODE_SIGN_ENTITLEMENTS: Config/YunleTodoShare.entitlements
+        CODE_SIGN_ENTITLEMENTS: Config/YunTodoShare.entitlements
         INFOPLIST_KEY_CFBundleDisplayName: 存为云待办
         APPLICATION_EXTENSION_API_ONLY: YES
         MARKETING_VERSION: 1.0
         CURRENT_PROJECT_VERSION: 23
-  YunleTodoTests:
+  YunTodoTests:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - path: YunleTodoTests
+      - path: YunTodoTests
     dependencies:
-      - target: YunleTodo
+      - target: YunTodo
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -122,22 +122,22 @@ targets:
         TEST_HOST: $(BUILT_PRODUCTS_DIR)/YunTodo.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/YunTodo
         BUNDLE_LOADER: $(TEST_HOST)
 schemes:
-  YunleTodo:
+  YunTodo:
     build:
       targets:
-        YunleTodo: all
-        YunleTodoWidgets: all
-        YunleTodoShare: all
-        YunleTodoTests: [test]
+        YunTodo: all
+        YunTodoWidgets: all
+        YunTodoShare: all
+        YunTodoTests: [test]
     test:
       targets:
-        - YunleTodoTests
+        - YunTodoTests
       gatherCoverageData: false
     archive:
       config: Release
       postActions:
         - name: Preserve verified app symbols
-          settingsTarget: YunleTodo
+          settingsTarget: YunTodo
           script: |
             if [ -z "$CI" ]; then
               bash "$SRCROOT/../apple/YunleFeedback/Tools/store-symbols.sh" "$ARCHIVE_PATH" YunTodo

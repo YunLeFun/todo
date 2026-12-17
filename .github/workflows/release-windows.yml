@@ -104,8 +104,8 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
-      - name: Run YunleTodo.Core tests
-        run: dotnet test todo/apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release
+      - name: Run YunTodo.Core tests
+        run: dotnet test todo/apps/windows/YunTodo.Core.Tests/YunTodo.Core.Tests.csproj --configuration Release
 
   package-msix:
     name: Build Unsigned MSIX (${{ matrix.platform }})
@@ -159,7 +159,7 @@ jobs:
             throw 'WINDOWS_PHONE_PUBLISHER_ID must be a hyphenated UUID.'
           }
 
-          $appxPath = 'todo/apps/windows/YunleTodo.App/Package.appxmanifest'
+          $appxPath = 'todo/apps/windows/YunTodo.App/Package.appxmanifest'
           [xml]$appx = Get-Content -LiteralPath $appxPath -Raw
           $appx.Package.Identity.Version = $env:PACKAGE_VERSION
           if ($identityName) { $appx.Package.Identity.Name = $identityName }
@@ -168,7 +168,7 @@ jobs:
           if ($phonePublisher) { $appx.Package.PhoneIdentity.PhonePublisherId = $phonePublisher }
           $appx.Save((Resolve-Path $appxPath))
 
-          $win32Path = 'todo/apps/windows/YunleTodo.App/app.manifest'
+          $win32Path = 'todo/apps/windows/YunTodo.App/app.manifest'
           [xml]$win32 = Get-Content -LiteralPath $win32Path -Raw
           $win32.assembly.assemblyIdentity.version = $env:PACKAGE_VERSION
           $win32.Save((Resolve-Path $win32Path))
@@ -181,7 +181,7 @@ jobs:
         run: |
           $packageDir = Join-Path $env:WORKSPACE 'msix-out\'
           $runtime = "win-$($env:PACKAGE_PLATFORM.ToLowerInvariant())"
-          dotnet publish todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release `
+          dotnet publish todo/apps/windows/YunTodo.App/YunTodo.App.csproj -c Release `
             --runtime $runtime --self-contained `
             "-p:Platform=$env:PACKAGE_PLATFORM" -p:GenerateAppxPackageOnBuild=true `
             -p:AppxBundle=Never -p:UapAppxPackageBuildMode=SideloadOnly `
@@ -246,12 +246,12 @@ jobs:
         run: |
           $arch = $env:PLATFORM.ToLowerInvariant()
           $dir = Join-Path $env:RUNNER_TEMP 'standalone'
-          dotnet publish todo/apps/windows/YunleTodo.App/YunleTodo.App.csproj -c Release -r "win-$arch" `
+          dotnet publish todo/apps/windows/YunTodo.App/YunTodo.App.csproj -c Release -r "win-$arch" `
             --self-contained -p:Platform=$env:PLATFORM -p:Version=$env:VERSION -p:WindowsPackageType=None `
             -p:WindowsAppSDKSelfContained=true -p:GenerateAppxPackageOnBuild=false -p:DebugType=None -o $dir
           if ($LASTEXITCODE) { throw 'Standalone publish failed.' }
           $helper = Join-Path $env:RUNNER_TEMP 'updater'
-          dotnet publish todo/apps/windows/YunleTodo.Updater -c Release -r "win-$arch" --self-contained -p:DebugType=None -o $helper
+          dotnet publish todo/apps/windows/YunTodo.Updater -c Release -r "win-$arch" --self-contained -p:DebugType=None -o $helper
           if ($LASTEXITCODE) { throw 'Updater publish failed.' }
           Copy-Item "$helper/YunTodo.Updater.*" -Destination $dir
           $publicKey = (Get-Content todo/apps/windows/YunTodo.update-key -Raw).Trim()

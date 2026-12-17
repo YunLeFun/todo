@@ -63,7 +63,7 @@ describe('clientDownloadsDialog', () => {
   it('renders iOS App Store, TestFlight, and Android APK download buttons when configured', async () => {
     setRuntimeConfigOverride({
       iosAppStoreUrl: 'https://apps.apple.com/app/id9999999999',
-      iosTestFlightUrl: 'https://testflight.apple.com/join/YunleTodo',
+      iosTestFlightUrl: 'https://testflight.apple.com/join/YunTodo',
       macosAppStoreUrl: 'https://apps.apple.com/app/id8888888888',
       macosDmgUrl: 'https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.dmg',
       androidApkUrl: 'https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.apk',
@@ -78,7 +78,7 @@ describe('clientDownloadsDialog', () => {
       const byText = (label: string) => links.find(link => link.textContent?.includes(label))
 
       expect(byText('前往 App Store')?.getAttribute('href')).toBe('https://apps.apple.com/app/id9999999999')
-      expect(byText('加入 TestFlight 内测')?.getAttribute('href')).toBe('https://testflight.apple.com/join/YunleTodo')
+      expect(byText('加入 TestFlight 内测')?.getAttribute('href')).toBe('https://testflight.apple.com/join/YunTodo')
       expect(byText('Mac App Store')?.getAttribute('href')).toBe('https://apps.apple.com/app/id8888888888')
       expect(byText('下载 DMG 安装包')?.getAttribute('href')).toBe('https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.dmg')
       expect(byText('下载最新 APK')?.getAttribute('href')).toBe('https://github.com/YunLeFun/todo/releases/latest/download/yunle-todo.apk')

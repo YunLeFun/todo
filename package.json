@@ -37,7 +37,7 @@
     "macos:build": "bash apps/macos/scripts/macos-app.sh build",
     "macos:test": "bash apps/macos/scripts/macos-app.sh test",
     "macos:install": "bash apps/macos/scripts/macos-app.sh install",
-    "windows:test": "dotnet test apps/windows/YunleTodo.Core.Tests/YunleTodo.Core.Tests.csproj --configuration Release"
+    "windows:test": "dotnet test apps/windows/YunTodo.Core.Tests/YunTodo.Core.Tests.csproj --configuration Release"
   },
   "devDependencies": {
     "@antfu/eslint-config": "^10.0.0",

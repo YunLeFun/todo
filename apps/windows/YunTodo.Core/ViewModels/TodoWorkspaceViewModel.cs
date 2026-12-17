@@ -1,0 +1,1305 @@
+using System.Collections.ObjectModel;
+using System.Globalization;
+using CommunityToolkit.Mvvm.ComponentModel;
+using Yunle.Auth;
+using YunTodo.Core.Backup;
+using YunTodo.Core.Config;
+using YunTodo.Core.Models;
+using YunTodo.Core.Repository;
+using YunTodo.Core.Storage;
+using YunTodo.Core.Sync;
+
+namespace YunTodo.Core.ViewModels;
+
+public enum TodoSmartFilter
+{
+    MyDay,
+    Important,
+    Planned,
+    All,
+    Inbox,
+    CustomList,
+    Tag,
+}
+
+public sealed class TodoWorkspaceViewModel : ObservableObject
+{
+    private readonly TodoRepository _repository;
+    private readonly Func<TodoSyncEngine?> _syncEngineProvider;
+    private readonly Func<DateOnly> _todayProvider;
+
+    private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
+    private string? _selectedListId;
+    private string? _selectedTagFilter;
+    private string _searchQuery = "";
+    private TodoTagFilter _inViewTagFilter = TodoTagFilter.All;
+    private readonly Dictionary<string, TodoTaskViewMode> _viewModeByKey = new(StringComparer.OrdinalIgnoreCase);
+    private int _uncategorizedCount;
+    private TodoTaskItem? _selectedTask;
+    private string _draftTitle = "";
+    private string _draftNote = "";
+    private DateTimeOffset? _draftDueDate;
+    private TodoRecurrencePreset _draftRecurrencePreset = TodoRecurrencePreset.None;
+    private string? _draftListId;
+    private string _draftTagsText = "";
+    private bool _draftReminderEnabled;
+    private DateTimeOffset? _draftReminderDate;
+    private TimeSpan _draftReminderTime = new(9, 0, 0);
+
+    private AuthSessionStatus _authStatus = AuthSessionStatus.Guest;
+    private string _accountDisplayName = "离线访客";
+    private string? _accountAvatarUrl;
+    private string _partitionLabel = "guest";
+    private string _deploymentOriginDisplay = TodoDeploymentConfig.OfficialApiOrigin;
+    private bool _isSyncing;
+    private string _lastSyncedText = "未同步";
+    private int _migratableGuestCount;
+    private int _pendingOutboxCount;
+    private int _myDayCount;
+    private int _importantCount;
+    private int _plannedCount;
+    private int _overdueCount;
+    private int _allActiveCount;
+    private int _inboxCount;
+    private string _currentViewTitle = "我的一天";
+    private string? _statusBannerMessage;
+
+    private List<TodoTaskItem> _allTasks = [];
+    private Dictionary<string, string> _listTitleById = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, int> _tagActiveCountByKey = new(StringComparer.OrdinalIgnoreCase);
+    private readonly object _syncCoalesceLock = new();
+    private Task<SyncRunResult?>? _inFlightSyncTask;
+    private bool _trailingSyncRequested;
+    private long _publishedSnapshotSequence;
+    private long _publishedPartitionGeneration = -1;
+
+    public event EventHandler? SnapshotReloaded;
+
+    public ObservableCollection<TodoListItem> CustomLists { get; } = [];
+    public ObservableCollection<TodoListGroupBucket> ListGroupBuckets { get; } = [];
+    public ObservableCollection<TodoListItem> UngroupedLists { get; } = [];
+    public ObservableCollection<TodoTaskItem> ActiveTasks { get; } = [];
+    public ObservableCollection<TodoTaskItem> CompletedTasks { get; } = [];
+    public ObservableCollection<TodoChecklistItem> SelectedChecklistItems { get; } = [];
+    public ObservableCollection<TodoCloudAttachment> SelectedAttachments { get; } = [];
+    public ObservableCollection<string> Tags { get; } = [];
+    public ObservableCollection<TodoTagCountItem> CurrentViewTags { get; } = [];
+    public ObservableCollection<SyncNotice> Notices { get; } = [];
+
+    public TodoTagFilter InViewTagFilter
+    {
+        get => _inViewTagFilter;
+        private set
+        {
+            if (SetProperty(ref _inViewTagFilter, value))
+                OnPropertyChanged(nameof(SelectedTagFilter));
+        }
+    }
+
+    public int UncategorizedCount
+    {
+        get => _uncategorizedCount;
+        private set => SetProperty(ref _uncategorizedCount, value);
+    }
+
+    public string ActiveViewKey => _currentFilter switch
+    {
+        TodoSmartFilter.CustomList => $"personal:list:{_selectedListId ?? ""}",
+        TodoSmartFilter.Tag => $"personal:tag:{_selectedTagFilter ?? ""}",
+        _ => $"personal:{_currentFilter}",
+    };
+
+    public string CurrentViewModeStorageKey => _currentFilter switch
+    {
+        TodoSmartFilter.CustomList when !string.IsNullOrWhiteSpace(_selectedListId) => $"personal:list:{_selectedListId}",
+        TodoSmartFilter.Tag when !string.IsNullOrWhiteSpace(_selectedTagFilter) => $"personal:tag:{_selectedTagFilter}",
+        _ => $"personal:{_currentFilter.ToString().ToLowerInvariant()}",
+    };
+
+    public TodoTaskViewMode CurrentViewMode =>
+        _viewModeByKey.TryGetValue(CurrentViewModeStorageKey, out var mode) ? mode : TodoTaskViewMode.Flat;
+
+    public void LoadViewModes(IReadOnlyDictionary<string, string>? saved)
+    {
+        if (saved is null)
+            return;
+        foreach (var kvp in saved)
+        {
+            if (Enum.TryParse<TodoTaskViewMode>(kvp.Value, ignoreCase: true, out var mode))
+                _viewModeByKey[kvp.Key] = mode;
+        }
+        OnPropertyChanged(nameof(CurrentViewMode));
+    }
+
+    public IReadOnlyDictionary<string, string> ExportViewModes() =>
+        _viewModeByKey.ToDictionary(kvp => kvp.Key, kvp => kvp.Value.ToString(), StringComparer.OrdinalIgnoreCase);
+
+    public void SetViewMode(TodoTaskViewMode mode)
+    {
+        _viewModeByKey[CurrentViewModeStorageKey] = mode;
+        OnPropertyChanged(nameof(CurrentViewMode));
+    }
+
+    public void SetInViewTagFilter(TodoTagFilter filter)
+    {
+        if (SetProperty(ref _inViewTagFilter, filter))
+            ApplyCurrentFilter();
+    }
+
+    public IReadOnlyList<TagGroupBucket<TodoTaskItem>> GetActiveTagGroups(string? searchQuery = null) =>
+        TodoTagHelper.GroupTasksByTag(
+            ActiveTasks,
+            t => t.Tags,
+            tagFilter: _inViewTagFilter,
+            searchQuery: searchQuery ?? _searchQuery);
+
+    public DateOnly Today => _todayProvider();
+
+    public string SearchQuery
+    {
+        get => _searchQuery;
+        set
+        {
+            var normalized = value ?? "";
+            if (SetProperty(ref _searchQuery, normalized))
+                ApplyCurrentFilter();
+        }
+    }
+
+    public string ResolveListTitle(string? listId)
+    {
+        if (string.IsNullOrWhiteSpace(listId))
+            return "任务";
+        return _listTitleById.TryGetValue(listId, out var title) ? title : "任务";
+    }
+
+    public int GetTagActiveCount(string tag)
+    {
+        var key = TodoTagHelper.TagKey(tag);
+        if (string.IsNullOrEmpty(key))
+            return 0;
+        return _tagActiveCountByKey.TryGetValue(key, out var count) ? count : 0;
+    }
+
+    public TodoSmartFilter CurrentFilter
+    {
+        get => _currentFilter;
+        private set
+        {
+            if (SetProperty(ref _currentFilter, value) && SelectedTask is not null)
+                SelectTask(null);
+        }
+    }
+
+    public string? SelectedListId
+    {
+        get => _selectedListId;
+        private set
+        {
+            if (SetProperty(ref _selectedListId, value) && SelectedTask is not null)
+                SelectTask(null);
+        }
+    }
+
+    public string? SelectedTagFilter
+    {
+        get => _selectedTagFilter;
+        private set
+        {
+            if (SetProperty(ref _selectedTagFilter, value) && SelectedTask is not null)
+                SelectTask(null);
+        }
+    }
+
+    public TodoTaskItem? SelectedTask
+    {
+        get => _selectedTask;
+        private set
+        {
+            if (SetProperty(ref _selectedTask, value))
+            {
+                OnPropertyChanged(nameof(HasSelectedTask));
+                OnPropertyChanged(nameof(IsSelectedTaskInMyDay));
+                OnPropertyChanged(nameof(IsSelectedTaskImportant));
+                OnPropertyChanged(nameof(IsSelectedTaskCompleted));
+            }
+        }
+    }
+
+    public bool HasSelectedTask => _selectedTask is not null;
+
+    public bool IsSelectedTaskInMyDay =>
+        _selectedTask is not null && string.Equals(_selectedTask.MyDayDate, TodoJson.FormatDateKey(_todayProvider()), StringComparison.Ordinal);
+
+    public bool IsSelectedTaskImportant => _selectedTask?.IsImportant == true;
+    public bool IsSelectedTaskCompleted => _selectedTask?.IsCompleted == true;
+
+    public string DraftTitle
+    {
+        get => _draftTitle;
+        set => SetProperty(ref _draftTitle, value);
+    }
+
+    public string DraftNote
+    {
+        get => _draftNote;
+        set => SetProperty(ref _draftNote, value);
+    }
+
+    public DateTimeOffset? DraftDueDate
+    {
+        get => _draftDueDate;
+        set => SetProperty(ref _draftDueDate, value);
+    }
+
+    public TodoRecurrencePreset DraftRecurrencePreset
+    {
+        get => _draftRecurrencePreset;
+        set => SetProperty(ref _draftRecurrencePreset, value);
+    }
+
+    public string? DraftListId
+    {
+        get => _draftListId;
+        set => SetProperty(ref _draftListId, value);
+    }
+
+    public string DraftTagsText
+    {
+        get => _draftTagsText;
+        set => SetProperty(ref _draftTagsText, value);
+    }
+
+    public bool DraftReminderEnabled
+    {
+        get => _draftReminderEnabled;
+        set => SetProperty(ref _draftReminderEnabled, value);
+    }
+
+    public DateTimeOffset? DraftReminderDate
+    {
+        get => _draftReminderDate;
+        set => SetProperty(ref _draftReminderDate, value);
+    }
+
+    public TimeSpan DraftReminderTime
+    {
+        get => _draftReminderTime;
+        set => SetProperty(ref _draftReminderTime, value);
+    }
+
+    public AuthSessionStatus AuthStatus
+    {
+        get => _authStatus;
+        private set => SetProperty(ref _authStatus, value);
+    }
+
+    public string AccountDisplayName
+    {
+        get => _accountDisplayName;
+        private set => SetProperty(ref _accountDisplayName, value);
+    }
+
+    public string? AccountAvatarUrl
+    {
+        get => _accountAvatarUrl;
+        private set => SetProperty(ref _accountAvatarUrl, value);
+    }
+
+    public string PartitionLabel
+    {
+        get => _partitionLabel;
+        private set => SetProperty(ref _partitionLabel, value);
+    }
+
+    public string DeploymentOriginDisplay
+    {
+        get => _deploymentOriginDisplay;
+        private set => SetProperty(ref _deploymentOriginDisplay, value);
+    }
+
+    public bool IsSyncing
+    {
+        get => _isSyncing;
+        private set => SetProperty(ref _isSyncing, value);
+    }
+
+    public string LastSyncedText
+    {
+        get => _lastSyncedText;
+        private set => SetProperty(ref _lastSyncedText, value);
+    }
+
+    public int MigratableGuestCount
+    {
+        get => _migratableGuestCount;
+        private set
+        {
+            if (SetProperty(ref _migratableGuestCount, value))
+                OnPropertyChanged(nameof(HasMigratableGuestData));
+        }
+    }
+
+    public bool HasMigratableGuestData => _migratableGuestCount > 0;
+
+    public int PendingOutboxCount
+    {
+        get => _pendingOutboxCount;
+        private set => SetProperty(ref _pendingOutboxCount, value);
+    }
+
+    public int MyDayCount
+    {
+        get => _myDayCount;
+        private set => SetProperty(ref _myDayCount, value);
+    }
+
+    public int ImportantCount
+    {
+        get => _importantCount;
+        private set => SetProperty(ref _importantCount, value);
+    }
+
+    public int PlannedCount
+    {
+        get => _plannedCount;
+        private set => SetProperty(ref _plannedCount, value);
+    }
+
+    public int OverdueCount
+    {
+        get => _overdueCount;
+        private set => SetProperty(ref _overdueCount, value);
+    }
+
+    public int AllActiveCount
+    {
+        get => _allActiveCount;
+        private set => SetProperty(ref _allActiveCount, value);
+    }
+
+    public int InboxCount
+    {
+        get => _inboxCount;
+        private set => SetProperty(ref _inboxCount, value);
+    }
+
+    public string CurrentViewTitle
+    {
+        get => _currentViewTitle;
+        private set => SetProperty(ref _currentViewTitle, value);
+    }
+
+    public string? StatusBannerMessage
+    {
+        get => _statusBannerMessage;
+        set => SetProperty(ref _statusBannerMessage, value);
+    }
+
+    public TodoWorkspaceViewModel(
+        TodoRepository repository,
+        Func<TodoSyncEngine?> syncEngineProvider,
+        Func<DateOnly>? todayProvider = null)
+    {
+        _repository = repository;
+        _syncEngineProvider = syncEngineProvider;
+        _todayProvider = todayProvider ?? (() => DateOnly.FromDateTime(DateTime.Now));
+    }
+
+    public async Task InitializeAsync(
+        TodoDeploymentConfig deployment,
+        AuthSnapshot authSnapshot,
+        CancellationToken cancellationToken = default)
+    {
+        ApplyAuthAndDeployment(deployment, authSnapshot);
+        var targetPartition = authSnapshot.Status == AuthSessionStatus.Guest || string.IsNullOrWhiteSpace(authSnapshot.Subject)
+            ? TodoPartitionKey.Guest()
+            : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
+
+        await _repository.InitializeAsync(targetPartition, cancellationToken);
+        _publishedPartitionGeneration = -1;
+        _publishedSnapshotSequence = 0;
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ApplyAuthChangeAsync(
+        TodoDeploymentConfig deployment,
+        AuthSnapshot authSnapshot,
+        bool triggerSync = true,
+        CancellationToken cancellationToken = default)
+    {
+        ApplyAuthAndDeployment(deployment, authSnapshot);
+        var targetPartition = authSnapshot.Status == AuthSessionStatus.Guest || string.IsNullOrWhiteSpace(authSnapshot.Subject)
+            ? TodoPartitionKey.Guest()
+            : new TodoPartitionKey(deployment.DeploymentKey, authSnapshot.Subject);
+
+        await _repository.SwitchPartitionAsync(targetPartition, cancellationToken);
+        _publishedPartitionGeneration = -1;
+        _publishedSnapshotSequence = 0;
+        SelectedTask = null;
+        await ReloadSnapshotAsync(cancellationToken);
+
+        if (triggerSync && authSnapshot.Status == AuthSessionStatus.Authenticated)
+            await SyncNowAsync(cancellationToken);
+    }
+
+    public TodoPartitionKey ActivePartition => _repository.ActivePartition;
+
+    public async Task ReloadSnapshotAsync(CancellationToken cancellationToken = default)
+    {
+        var today = _todayProvider();
+        var snapshot = await _repository.LoadSnapshotAsync(today, cancellationToken);
+        if (snapshot.Partition != _repository.ActivePartition)
+            return;
+        if (snapshot.PartitionGeneration != _repository.PartitionGeneration)
+            return;
+        if (snapshot.PartitionGeneration == _publishedPartitionGeneration
+            && snapshot.LoadSequence > 0
+            && snapshot.LoadSequence < _publishedSnapshotSequence)
+        {
+            return;
+        }
+
+        _publishedPartitionGeneration = snapshot.PartitionGeneration;
+        if (snapshot.LoadSequence > 0)
+            _publishedSnapshotSequence = snapshot.LoadSequence;
+
+        MyDayCount = snapshot.MyDayCount;
+        ImportantCount = snapshot.ImportantCount;
+        PlannedCount = snapshot.PlannedCount;
+        OverdueCount = snapshot.OverdueCount;
+        AllActiveCount = snapshot.AllActiveCount;
+        InboxCount = snapshot.InboxCount;
+        PendingOutboxCount = snapshot.PendingOutboxCount;
+        MigratableGuestCount = snapshot.MigratableGuestCount;
+        LastSyncedText = FormatLastSynced(snapshot.LastSyncedAtMs);
+
+        CustomLists.Clear();
+        var nextListTitles = new Dictionary<string, string>(snapshot.Lists.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var list in snapshot.Lists)
+        {
+            CustomLists.Add(list);
+            nextListTitles[list.Id] = list.Title;
+        }
+        _listTitleById = nextListTitles;
+
+        ListGroupBuckets.Clear();
+        foreach (var bucket in TodoListGroupBucket.BuildBuckets(snapshot.Lists, snapshot.ResolvedGroupPreferences))
+            ListGroupBuckets.Add(bucket);
+
+        UngroupedLists.Clear();
+        foreach (var list in snapshot.Lists.Where(l => l.Group is null || string.IsNullOrWhiteSpace(l.Group.Id) || string.IsNullOrWhiteSpace(l.Group.Name)))
+            UngroupedLists.Add(list);
+
+        if (CurrentFilter == TodoSmartFilter.CustomList
+            && !string.IsNullOrWhiteSpace(SelectedListId)
+            && !CustomLists.Any(l => string.Equals(l.Id, SelectedListId, StringComparison.OrdinalIgnoreCase)))
+        {
+            CurrentFilter = TodoSmartFilter.MyDay;
+            SelectedListId = null;
+        }
+
+        _allTasks = [.. snapshot.Tasks];
+
+        var nextTagCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var seenTagKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var task in _allTasks)
+        {
+            if (task.IsCompleted)
+                continue;
+            seenTagKeys.Clear();
+            foreach (var tag in TodoTagHelper.ReadTaskTags(task.Tags))
+            {
+                var key = TodoTagHelper.TagKey(tag);
+                if (!string.IsNullOrEmpty(key) && seenTagKeys.Add(key))
+                    nextTagCounts[key] = nextTagCounts.TryGetValue(key, out var existing) ? existing + 1 : 1;
+            }
+        }
+        _tagActiveCountByKey = nextTagCounts;
+
+        Tags.Clear();
+        foreach (var tag in _allTasks
+            .SelectMany(t => t.Tags)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(t => t, StringComparer.OrdinalIgnoreCase))
+        {
+            Tags.Add(tag);
+        }
+
+        if (CurrentFilter == TodoSmartFilter.Tag
+            && !string.IsNullOrWhiteSpace(SelectedTagFilter)
+            && !Tags.Any(t => string.Equals(t, SelectedTagFilter, StringComparison.OrdinalIgnoreCase)))
+        {
+            CurrentFilter = TodoSmartFilter.MyDay;
+            SelectedTagFilter = null;
+        }
+
+        ApplyCurrentFilter();
+
+        if (SelectedTask is not null)
+        {
+            var refreshed = _allTasks.FirstOrDefault(t => string.Equals(t.Id, SelectedTask.Id, StringComparison.OrdinalIgnoreCase));
+            SelectTask(refreshed);
+        }
+
+        SnapshotReloaded?.Invoke(this, EventArgs.Empty);
+    }
+
+    public void SelectSmartFilter(TodoSmartFilter filter)
+    {
+        if (filter is TodoSmartFilter.CustomList or TodoSmartFilter.Tag)
+            return;
+
+        var prevViewMode = CurrentViewMode;
+        var hadInViewTagFilter = !_inViewTagFilter.IsAll;
+
+        CurrentFilter = filter;
+        SelectedListId = null;
+        SelectedTagFilter = null;
+        _inViewTagFilter = TodoTagFilter.All;
+        if (hadInViewTagFilter)
+            OnPropertyChanged(nameof(InViewTagFilter));
+        if (CurrentViewMode != prevViewMode)
+            OnPropertyChanged(nameof(CurrentViewMode));
+        ApplyCurrentFilter();
+    }
+
+    public void SelectCustomList(string listId)
+    {
+        var prevViewMode = CurrentViewMode;
+        var hadInViewTagFilter = !_inViewTagFilter.IsAll;
+
+        CurrentFilter = TodoSmartFilter.CustomList;
+        SelectedListId = listId;
+        SelectedTagFilter = null;
+        _inViewTagFilter = TodoTagFilter.All;
+        if (hadInViewTagFilter)
+            OnPropertyChanged(nameof(InViewTagFilter));
+        if (CurrentViewMode != prevViewMode)
+            OnPropertyChanged(nameof(CurrentViewMode));
+        ApplyCurrentFilter();
+    }
+
+    public void SelectTagFilter(string tag)
+    {
+        if (string.IsNullOrWhiteSpace(tag))
+            return;
+
+        var prevViewMode = CurrentViewMode;
+        var hadInViewTagFilter = !_inViewTagFilter.IsAll;
+
+        CurrentFilter = TodoSmartFilter.Tag;
+        SelectedListId = null;
+        SelectedTagFilter = tag.Trim().TrimStart('#');
+        _inViewTagFilter = TodoTagFilter.All;
+        if (hadInViewTagFilter)
+            OnPropertyChanged(nameof(InViewTagFilter));
+        if (CurrentViewMode != prevViewMode)
+            OnPropertyChanged(nameof(CurrentViewMode));
+        ApplyCurrentFilter();
+    }
+
+    public IReadOnlyList<TodoTaskItem> GetMyDaySuggestions() =>
+        TodoRepository.ComputeMyDaySuggestions(_allTasks, _todayProvider());
+
+    public void SelectTask(TodoTaskItem? task)
+    {
+        SelectedTask = task;
+        SelectedChecklistItems.Clear();
+        SelectedAttachments.Clear();
+
+        if (task is null)
+        {
+            DraftTitle = "";
+            DraftNote = "";
+            DraftDueDate = null;
+            DraftRecurrencePreset = TodoRecurrencePreset.None;
+            DraftListId = null;
+            DraftTagsText = "";
+            DraftReminderEnabled = false;
+            DraftReminderDate = null;
+            DraftReminderTime = new TimeSpan(9, 0, 0);
+            return;
+        }
+
+        DraftTitle = task.Title;
+        DraftNote = task.NoteText;
+        DraftDueDate = task.DueDate.HasValue
+            ? new DateTimeOffset(task.DueDate.Value.ToDateTime(TimeOnly.MinValue))
+            : null;
+        DraftRecurrencePreset = TodoRecurrenceEngine.DetectPreset(task.Recurrence);
+        DraftListId = task.ListId;
+        DraftTagsText = string.Join(", ", task.Tags);
+        DraftReminderEnabled = task.IsReminderOn && task.ReminderDateTime is not null;
+        if (task.ReminderDateTime is { } rem
+            && DateTimeOffset.TryParse(rem.DateTime, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedRem))
+        {
+            var local = parsedRem.ToLocalTime();
+            DraftReminderDate = new DateTimeOffset(local.Date);
+            DraftReminderTime = local.TimeOfDay;
+        }
+        else
+        {
+            DraftReminderDate = DraftDueDate;
+            DraftReminderTime = new TimeSpan(9, 0, 0);
+        }
+
+        foreach (var step in task.ChecklistItems)
+            SelectedChecklistItems.Add(step);
+        foreach (var att in task.Attachments)
+            SelectedAttachments.Add(att);
+    }
+
+    public Task<string?> QuickAddTaskAsync(string rawTitle, CancellationToken cancellationToken = default) =>
+        QuickAddTaskAsync(rawTitle, presetTags: null, cancellationToken);
+
+    public async Task<string?> QuickAddTaskAsync(
+        string rawTitle,
+        IReadOnlyList<string>? presetTags,
+        CancellationToken cancellationToken = default)
+    {
+        IReadOnlyList<string> resolvedPreset = presetTags is { Count: > 0 }
+            ? presetTags
+            : (_inViewTagFilter.SelectedTagString is { } inViewTag
+                ? [inViewTag]
+                : (CurrentFilter == TodoSmartFilter.Tag && !string.IsNullOrWhiteSpace(SelectedTagFilter)
+                    ? [SelectedTagFilter]
+                    : []));
+
+        var parsed = TodoTagHelper.ParseQuickAddTags(rawTitle, resolvedPreset);
+        if (string.IsNullOrEmpty(parsed.Title))
+            return null;
+
+        var today = _todayProvider();
+        var listId = CurrentFilter == TodoSmartFilter.CustomList ? SelectedListId : null;
+        var important = CurrentFilter == TodoSmartFilter.Important;
+        var addToMyDay = CurrentFilter == TodoSmartFilter.MyDay;
+        DateOnly? dueDate = CurrentFilter == TodoSmartFilter.Planned ? today : null;
+
+        var createdId = await _repository.CreateTaskAsync(parsed.Title, listId, important, dueDate, addToMyDay, today,
+            cancellationToken, tags: parsed.Tags);
+        await ReloadSnapshotAsync(cancellationToken);
+        return createdId;
+    }
+
+    public static async Task<SmartAddSaveResult> SaveSmartAddDraftsCoreAsync(
+        IReadOnlyList<SmartAddDraft> drafts,
+        Func<bool> isExpectedSubject,
+        Func<SmartAddDraft, CancellationToken, Task> createTaskAsync,
+        Func<Task> reloadSnapshotAsync,
+        CancellationToken cancellationToken = default)
+    {
+        if (drafts.Count == 0)
+            return new SmartAddSaveResult(0, RefreshFailed: false, ErrorMessage: null);
+
+        if (!isExpectedSubject())
+            return new SmartAddSaveResult(0, RefreshFailed: false, ErrorMessage: "当前账号分区已变更，请重新打开智能添加");
+
+        foreach (var draft in drafts)
+        {
+            if (!SmartAddDraftValidator.IsValid(draft))
+                return new SmartAddSaveResult(0, RefreshFailed: false, ErrorMessage: "请确保待办标题与日期时间格式有效");
+        }
+
+        var createdCount = 0;
+        string? persistenceError = null;
+        try
+        {
+            foreach (var draft in drafts)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!isExpectedSubject())
+                    throw new InvalidOperationException("账号已切换，已中止保存剩余待办");
+
+                await createTaskAsync(draft, cancellationToken);
+                createdCount++;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            persistenceError = "保存已取消，请检查剩余待办";
+        }
+        catch (Exception ex)
+        {
+            persistenceError = string.IsNullOrWhiteSpace(ex.Message) ? "保存失败，请检查剩余待办后重试" : ex.Message;
+        }
+
+        var refreshFailed = false;
+        if (createdCount > 0)
+        {
+            try
+            {
+                await reloadSnapshotAsync();
+            }
+            catch
+            {
+                refreshFailed = true;
+            }
+        }
+
+        return new SmartAddSaveResult(createdCount, refreshFailed, persistenceError);
+    }
+
+    public IReadOnlyList<string> SuggestedTags(
+        string title,
+        string? listId,
+        IEnumerable<string>? explicitTags = null,
+        string? presetTag = null) =>
+        SmartAddRouting.SuggestTags(
+            title,
+            _allTasks.Where(t => t.ListId == listId).SelectMany(t => t.Tags),
+            explicitTags,
+            presetTag);
+
+    public Task<SmartAddSaveResult> SaveSmartAddTasksAsync(
+        IReadOnlyList<SmartAddDraft> drafts,
+        string expectedSubject,
+        CancellationToken cancellationToken = default,
+        Func<SmartAddDraft, CancellationToken, Task>? saveShared = null)
+    {
+        var today = _todayProvider();
+        return SaveSmartAddDraftsCoreAsync(
+            drafts,
+            isExpectedSubject: () => string.Equals(_repository.ActivePartition.Subject, expectedSubject, StringComparison.Ordinal),
+            createTaskAsync: (draft, ct) =>
+            {
+                var parsed = TodoTagHelper.ParseQuickAddTags(draft.Title);
+                if (string.IsNullOrWhiteSpace(parsed.Title)) throw new InvalidOperationException("请输入待办标题");
+                var tags = SmartAddRouting.NormalizeCombinedTags(parsed.Tags, draft.Inherited);
+                if (draft.Membership != null)
+                    return saveShared?.Invoke(draft with { Title = parsed.Title, Inherited = tags }, ct)
+                        ?? throw new InvalidOperationException("共享清单不可用");
+                if (draft.ListId != null && !CustomLists.Any(l => l.Id == draft.ListId))
+                    throw new InvalidOperationException("清单已移除，请重新选择");
+                DateOnly? dueDate = string.IsNullOrEmpty(draft.Date)
+                    ? null
+                    : DateOnly.ParseExact(draft.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture);
+                var reminder = SmartAddDraftValidator.TryBuildUtcReminder(draft);
+                return _repository.CreateTaskAsync(
+                    title: parsed.Title,
+                    listId: draft.ListId, tags: tags,
+                    important: draft.Important,
+                    dueDate: dueDate,
+                    addToMyDay: false,
+                    today: today,
+                    cancellationToken: ct,
+                    reminderDateTime: reminder,
+                    isReminderOn: reminder is not null);
+            },
+            reloadSnapshotAsync: () => ReloadSnapshotAsync(CancellationToken.None),
+            cancellationToken: cancellationToken);
+    }
+
+    public async Task<int> CreateSmartAddTasksAsync(
+        IReadOnlyList<SmartAddDraft> drafts,
+        string expectedSubject,
+        CancellationToken cancellationToken = default)
+    {
+        var result = await SaveSmartAddTasksAsync(drafts, expectedSubject, cancellationToken);
+        if (!string.IsNullOrEmpty(result.ErrorMessage))
+            throw new InvalidOperationException(result.ErrorMessage);
+        if (result.RefreshFailed)
+            throw new InvalidOperationException("已保存待办，但刷新列表失败");
+        return result.SavedCount;
+    }
+
+    public async Task ToggleTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        await _repository.ToggleTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<bool> MarkTaskCompletedAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        var modified = await _repository.MarkTaskCompletedAsync(taskId, _todayProvider(), cancellationToken);
+        if (modified)
+            await ReloadSnapshotAsync(cancellationToken);
+        return modified;
+    }
+
+    public async Task ToggleTaskImportantAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        await _repository.ToggleTaskImportantAsync(taskId, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ToggleSelectedTaskMyDayAsync(CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null)
+            return;
+
+        await _repository.ToggleTaskMyDayAsync(SelectedTask.Id, _todayProvider(), cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task SaveSelectedTaskDraftAsync(CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null)
+            return;
+
+        DateOnly? due = DraftDueDate.HasValue ? DateOnly.FromDateTime(DraftDueDate.Value.DateTime) : null;
+        var clearDue = !DraftDueDate.HasValue;
+        var moveToInbox = string.IsNullOrWhiteSpace(DraftListId);
+
+        var parsedTags = DraftTagsText
+            .Split([',', '，', ';', '；'], StringSplitOptions.RemoveEmptyEntries);
+
+        TodoDateTime? nextReminder = null;
+        if (DraftReminderEnabled)
+        {
+            var datePart = (DraftReminderDate ?? DraftDueDate ?? new DateTimeOffset(DateTime.Now.Date)).Date;
+            var localDt = DateTime.SpecifyKind(datePart.Add(DraftReminderTime), DateTimeKind.Local);
+            var utc = new DateTimeOffset(localDt).ToUniversalTime();
+            nextReminder = new TodoDateTime
+            {
+                DateTime = utc.ToString("O"),
+                TimeZone = "UTC",
+            };
+        }
+
+        await _repository.UpdateTaskDetailsAsync(
+            SelectedTask.Id,
+            title: DraftTitle,
+            note: DraftNote,
+            dueDate: due,
+            clearDueDate: clearDue,
+            recurrencePreset: DraftRecurrencePreset,
+            moveToListId: moveToInbox ? null : DraftListId,
+            moveToInbox: moveToInbox,
+            checklistItems: SelectedChecklistItems.ToList(),
+            tags: parsedTags,
+            reminderDateTime: nextReminder,
+            isReminderOn: DraftReminderEnabled,
+            clearReminder: !DraftReminderEnabled,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task AddTaskToMyDayAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        var existing = _allTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+        var todayKey = TodoJson.FormatDateKey(_todayProvider());
+        if (existing is not null && !string.Equals(existing.MyDayDate, todayKey, StringComparison.Ordinal))
+        {
+            await _repository.ToggleTaskMyDayAsync(taskId, _todayProvider(), cancellationToken);
+            await ReloadSnapshotAsync(cancellationToken);
+        }
+    }
+
+    public async Task SnoozeTaskReminderAsync(string taskId, TimeSpan duration, CancellationToken cancellationToken = default)
+    {
+        await _repository.SnoozeTaskReminderAsync(taskId, DateTimeOffset.UtcNow.Add(duration), cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task SetListGroupAsync(string listId, string? groupId, string? groupTitle, CancellationToken cancellationToken = default)
+    {
+        await _repository.SetListGroupAsync(listId, groupId, groupTitle, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ToggleListGroupCollapsedAsync(string groupId, CancellationToken cancellationToken = default)
+    {
+        await _repository.ToggleListGroupCollapsedAsync(groupId, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task MoveListGroupAsync(string groupId, int delta, CancellationToken cancellationToken = default)
+    {
+        await _repository.MoveListGroupAsync(groupId, delta, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ReorderListGroupsAsync(IReadOnlyList<string> orderedIds, CancellationToken cancellationToken = default)
+    {
+        await _repository.ReorderListGroupsAsync(orderedIds, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task RenameListGroupAsync(string groupId, string newName, CancellationToken cancellationToken = default)
+    {
+        await _repository.RenameListGroupAsync(groupId, newName, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task UngroupListsAsync(string groupId, CancellationToken cancellationToken = default)
+    {
+        await _repository.UngroupListsAsync(groupId, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ApplyAttachmentServerRecordAsync(SyncRecord serverRecord, CancellationToken cancellationToken = default)
+    {
+        await _repository.ApplyServerRecordAsync(serverRecord, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public Task<string> ExportBackupJsonAsync(CancellationToken cancellationToken = default) =>
+        _repository.ExportBackupJsonAsync(cancellationToken);
+
+    public async Task<TodoBackupImportOutcome> ImportBackupJsonAsync(string rawJson, CancellationToken cancellationToken = default)
+    {
+        var outcome = await _repository.ImportBackupJsonAsync(rawJson, cancellationToken);
+        StatusBannerMessage = $"已导入 {outcome.ListsImported} 个清单、{outcome.TasksImported} 条待办（跳过重复 {outcome.SkippedDuplicate} 条，无效 {outcome.SkippedInvalidOrDeleted} 条）。";
+        await ReloadSnapshotAsync(cancellationToken);
+        return outcome;
+    }
+
+    public IReadOnlyList<TodoTaskItem> GetActiveReminderTasks() =>
+        _allTasks.Where(t => !t.IsCompleted && t.IsReminderOn && t.ReminderDateTime is not null).ToList();
+
+    public IReadOnlyList<TodoTaskItem> GetAllTasksSnapshot() => _allTasks;
+
+    public IReadOnlyList<TodoTaskItem> GetWidgetTasks(TodoSmartFilter filter, int maxCount = 30) =>
+        GetWidgetTasksWithTotal(filter, maxCount).Tasks;
+
+    public (IReadOnlyList<TodoTaskItem> Tasks, int TotalCount) GetWidgetTasksWithTotal(TodoSmartFilter filter, int maxCount = 30)
+    {
+        var todayKey = TodoJson.FormatDateKey(_todayProvider());
+        IEnumerable<TodoTaskItem> query = filter switch
+        {
+            TodoSmartFilter.MyDay => _allTasks.Where(t => !t.IsCompleted && string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal)),
+            TodoSmartFilter.Important => _allTasks.Where(t => !t.IsCompleted && t.IsImportant),
+            TodoSmartFilter.Planned => _allTasks.Where(t => !t.IsCompleted && t.DueDate.HasValue),
+            _ => _allTasks.Where(t => !t.IsCompleted),
+        };
+
+        var matched = query.ToList();
+        var capped = matched
+            .OrderByDescending(t => t.IsImportant)
+            .ThenBy(t => t.DueDate ?? DateOnly.MaxValue)
+            .ThenBy(t => t.UpdatedAt, StringComparer.Ordinal)
+            .Take(Math.Max(1, maxCount))
+            .ToList();
+        return (capped, matched.Count);
+    }
+
+    public async Task<string?> QuickAddTaskForFilterAsync(
+        string rawTitle,
+        TodoSmartFilter targetFilter,
+        CancellationToken cancellationToken = default)
+    {
+        var parsed = TodoTagHelper.ParseQuickAddTags(rawTitle);
+        if (string.IsNullOrEmpty(parsed.Title))
+            return null;
+
+        var today = _todayProvider();
+        var important = targetFilter == TodoSmartFilter.Important;
+        var addToMyDay = targetFilter == TodoSmartFilter.MyDay;
+        DateOnly? dueDate = targetFilter == TodoSmartFilter.Planned ? today : null;
+
+        var createdId = await _repository.CreateTaskAsync(
+            parsed.Title,
+            listId: null,
+            important: important,
+            dueDate: dueDate,
+            addToMyDay: addToMyDay,
+            today: today,
+            cancellationToken: cancellationToken);
+
+        if (parsed.Tags.Count > 0)
+        {
+            await _repository.UpdateTaskDetailsAsync(
+                createdId,
+                tags: parsed.Tags,
+                today: today,
+                cancellationToken: cancellationToken);
+        }
+
+        await ReloadSnapshotAsync(cancellationToken);
+        return createdId;
+    }
+
+    public async Task AddChecklistStepAsync(string stepTitle, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null || string.IsNullOrWhiteSpace(stepTitle))
+            return;
+
+        var nextItems = SelectedChecklistItems.ToList();
+        nextItems.Add(new TodoChecklistItem
+        {
+            Id = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+            DisplayName = stepTitle.Trim(),
+            IsChecked = false,
+        });
+
+        await _repository.UpdateTaskDetailsAsync(
+            SelectedTask.Id,
+            checklistItems: nextItems,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task ToggleChecklistStepAsync(string stepId, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null)
+            return;
+
+        var nextItems = SelectedChecklistItems
+            .Select(item => string.Equals(item.Id, stepId, StringComparison.OrdinalIgnoreCase)
+                ? item with { IsChecked = !item.IsChecked }
+                : item)
+            .ToList();
+
+        await _repository.UpdateTaskDetailsAsync(
+            SelectedTask.Id,
+            checklistItems: nextItems,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task RemoveChecklistStepAsync(string stepId, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null)
+            return;
+
+        var nextItems = SelectedChecklistItems
+            .Where(item => !string.Equals(item.Id, stepId, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        await _repository.UpdateTaskDetailsAsync(
+            SelectedTask.Id,
+            checklistItems: nextItems,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task DeleteSelectedTaskAsync(CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null)
+            return;
+
+        await DeleteTaskAsync(SelectedTask.Id, cancellationToken);
+    }
+
+    public async Task DeleteTaskAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is not null && string.Equals(SelectedTask.Id, taskId, StringComparison.OrdinalIgnoreCase))
+            SelectedTask = null;
+
+        await _repository.DeleteTaskAsync(taskId, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<string?> CreateListAsync(string title, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(title))
+            return null;
+
+        var listId = await _repository.CreateListAsync(title, cancellationToken);
+        CurrentFilter = TodoSmartFilter.CustomList;
+        SelectedListId = listId;
+        await ReloadSnapshotAsync(cancellationToken);
+        return listId;
+    }
+
+    public async Task RenameListAsync(string listId, string newTitle, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(newTitle))
+            return;
+
+        await _repository.RenameListAsync(listId, newTitle, cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task DeleteListAsync(string listId, CancellationToken cancellationToken = default)
+    {
+        await _repository.DeleteListAsync(listId, cancellationToken);
+        if (string.Equals(SelectedListId, listId, StringComparison.OrdinalIgnoreCase))
+        {
+            CurrentFilter = TodoSmartFilter.MyDay;
+            SelectedListId = null;
+        }
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<GuestMigrationOutcome> MigrateGuestDataAsync(CancellationToken cancellationToken = default)
+    {
+        var outcome = await _repository.MigrateGuestDataToActiveAccountAsync(cancellationToken);
+        if (outcome.ListsMigrated > 0 || outcome.TasksMigrated > 0)
+            StatusBannerMessage = $"已合并 {outcome.ListsMigrated} 个清单与 {outcome.TasksMigrated} 条本机离线待办到云端队列。";
+        await ReloadSnapshotAsync(cancellationToken);
+        return outcome;
+    }
+
+    public Task<SyncRunResult?> SyncNowAsync(CancellationToken cancellationToken = default)
+    {
+        if (_repository.IsLocalOnly)
+            return Task.FromResult<SyncRunResult?>(null);
+
+        if (_syncEngineProvider() is null)
+            return Task.FromResult<SyncRunResult?>(null);
+
+        lock (_syncCoalesceLock)
+        {
+            if (_inFlightSyncTask is not null)
+            {
+                _trailingSyncRequested = true;
+                return _inFlightSyncTask;
+            }
+
+            _trailingSyncRequested = false;
+            _inFlightSyncTask = RunCoalescedSyncAsync(cancellationToken);
+            return _inFlightSyncTask;
+        }
+    }
+
+    private async Task<SyncRunResult?> RunCoalescedSyncAsync(CancellationToken cancellationToken)
+    {
+        IsSyncing = true;
+        SyncRunResult? lastResult = null;
+        try
+        {
+            while (true)
+            {
+                lock (_syncCoalesceLock)
+                    _trailingSyncRequested = false;
+
+                if (_repository.IsLocalOnly)
+                    break;
+
+                var syncEngine = _syncEngineProvider();
+                if (syncEngine is null)
+                    break;
+
+                try
+                {
+                    var result = await _repository.SyncNowAsync(syncEngine, cancellationToken);
+                    lastResult = result;
+                    if (result is not null)
+                    {
+                        foreach (var notice in result.Notices)
+                            Notices.Add(notice);
+                    }
+                    await ReloadSnapshotAsync(cancellationToken);
+                }
+                catch (SyncRunException ex)
+                {
+                    foreach (var notice in ex.Notices)
+                        Notices.Add(notice);
+                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
+                    await ReloadSnapshotAsync(cancellationToken);
+                    lastResult = null;
+                }
+                catch (Exception ex)
+                {
+                    Notices.Add(new SyncNotice(Guid.NewGuid().ToString("D"), SyncNoticeKind.Error, ex.Message));
+                    await ReloadSnapshotAsync(cancellationToken);
+                    lastResult = null;
+                }
+
+                lock (_syncCoalesceLock)
+                {
+                    if (!_trailingSyncRequested || cancellationToken.IsCancellationRequested)
+                        break;
+                }
+            }
+
+            return lastResult;
+        }
+        finally
+        {
+            lock (_syncCoalesceLock)
+            {
+                _inFlightSyncTask = null;
+                _trailingSyncRequested = false;
+            }
+            IsSyncing = false;
+        }
+    }
+
+    public void DismissNotice(string noticeId)
+    {
+        var target = Notices.FirstOrDefault(n => string.Equals(n.Id, noticeId, StringComparison.Ordinal));
+        if (target is not null)
+            Notices.Remove(target);
+    }
+
+    private void ApplyAuthAndDeployment(TodoDeploymentConfig deployment, AuthSnapshot authSnapshot)
+    {
+        AuthStatus = authSnapshot.Status;
+        DeploymentOriginDisplay = deployment.ApiOrigin;
+        if (authSnapshot.Status == AuthSessionStatus.Guest || string.IsNullOrWhiteSpace(authSnapshot.Subject))
+        {
+            AccountDisplayName = "离线访客";
+            AccountAvatarUrl = null;
+            PartitionLabel = "guest (本机离线)";
+        }
+        else
+        {
+            AccountDisplayName = authSnapshot.Profile?.DisplayName ?? authSnapshot.Subject;
+            AccountAvatarUrl = authSnapshot.Profile?.AvatarUrl;
+            PartitionLabel = $"{deployment.DeploymentKey}/{authSnapshot.Subject}";
+        }
+    }
+
+    private void ApplyCurrentFilter()
+    {
+        var todayKey = TodoJson.FormatDateKey(_todayProvider());
+
+        IEnumerable<TodoTaskItem> baseFiltered = CurrentFilter switch
+        {
+            TodoSmartFilter.MyDay => _allTasks.Where(t => string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal)),
+            TodoSmartFilter.Important => _allTasks.Where(t => t.IsImportant),
+            TodoSmartFilter.Planned => _allTasks.Where(t => t.DueDate.HasValue),
+            TodoSmartFilter.Inbox => _allTasks.Where(t => string.IsNullOrWhiteSpace(t.ListId)),
+            TodoSmartFilter.CustomList => _allTasks.Where(t => string.Equals(t.ListId, SelectedListId, StringComparison.OrdinalIgnoreCase)),
+            TodoSmartFilter.Tag => _allTasks.Where(t => !string.IsNullOrWhiteSpace(SelectedTagFilter) && t.Tags.Any(t2 => string.Equals(t2, SelectedTagFilter, StringComparison.OrdinalIgnoreCase))),
+            _ => _allTasks,
+        };
+
+        var baseList = baseFiltered.ToList();
+        CurrentViewTags.Clear();
+        foreach (var item in TodoTagHelper.TagCountsFromLists(baseList.Where(t => !t.IsCompleted).Select(t => t.Tags)))
+            CurrentViewTags.Add(item);
+        UncategorizedCount = baseList.Count(t => !t.IsCompleted && TodoTagHelper.ReadTaskTags(t.Tags).Count == 0);
+
+        IEnumerable<TodoTaskItem> filtered = _inViewTagFilter.IsAll
+            ? baseList
+            : baseList.Where(t => _inViewTagFilter.Matches(t.Tags));
+
+        if (!string.IsNullOrWhiteSpace(_searchQuery))
+        {
+            var needle = _searchQuery.Trim();
+            var tagNeedle = TodoTagHelper.NormalizeSingle(needle, maxLength: null);
+            filtered = filtered.Where(t =>
+                t.Title.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || t.NoteText.Contains(needle, StringComparison.OrdinalIgnoreCase)
+                || (!string.IsNullOrEmpty(tagNeedle) && t.Tags.Any(tag => tag.Contains(tagNeedle, StringComparison.OrdinalIgnoreCase)))
+                || (!string.IsNullOrWhiteSpace(t.ListId) && ResolveListTitle(t.ListId).Contains(needle, StringComparison.OrdinalIgnoreCase)));
+        }
+
+        CurrentViewTitle = CurrentFilter switch
+        {
+            TodoSmartFilter.MyDay => "我的一天",
+            TodoSmartFilter.Important => "重要",
+            TodoSmartFilter.Planned => "计划内",
+            TodoSmartFilter.Inbox => "任务",
+            TodoSmartFilter.CustomList => CustomLists.FirstOrDefault(l => string.Equals(l.Id, SelectedListId, StringComparison.OrdinalIgnoreCase))?.Title ?? "清单",
+            TodoSmartFilter.Tag => $"#{SelectedTagFilter}",
+            _ => "全部待办",
+        };
+
+        var filteredList = filtered.ToList();
+        ActiveTasks.Clear();
+        foreach (var task in filteredList.Where(t => !t.IsCompleted).OrderByDescending(t => t.IsImportant).ThenBy(t => t.DueDate ?? DateOnly.MaxValue).ThenBy(t => t.UpdatedAt, StringComparer.Ordinal))
+            ActiveTasks.Add(task);
+
+        CompletedTasks.Clear();
+        foreach (var task in filteredList.Where(t => t.IsCompleted).OrderByDescending(t => t.UpdatedAt, StringComparer.Ordinal))
+            CompletedTasks.Add(task);
+    }
+
+    private static string FormatLastSynced(long? epochMs)
+    {
+        if (!epochMs.HasValue)
+            return "尚未同步";
+        var local = DateTimeOffset.FromUnixTimeMilliseconds(epochMs.Value).ToLocalTime();
+        return $"上次同步 {local.ToString("HH:mm:ss", CultureInfo.InvariantCulture)}";
+    }
+}

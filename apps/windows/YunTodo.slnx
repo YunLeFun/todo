@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="YunTodo.Updater/YunTodo.Updater.csproj" />
+  <Project Path="YunTodo.Core/YunTodo.Core.csproj" />
+  <Project Path="YunTodo.Core.Tests/YunTodo.Core.Tests.csproj" />
+  <Project Path="YunTodo.App/YunTodo.App.csproj" />
+</Solution>

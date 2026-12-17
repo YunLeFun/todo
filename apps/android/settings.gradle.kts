@@ -15,7 +15,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "YunleTodo"
+rootProject.name = "YunTodo"
 include(":app")
 
 if (providers.gradleProperty("useLocalYlfAuth").orNull == "true") {

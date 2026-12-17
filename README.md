@@ -10,7 +10,7 @@
 - `apps/android`：原生 Android 客户端（Kotlin + Jetpack Compose + Material 3 + 3 个可拉伸 Jetpack Glance 桌面小组件 + SQLite 离线存储），支持个人待办、**共享项目清单（邀请链接加入与协作成员管理）**、我的一天与推荐、轻量标签与筛选、自定义重复任务、图片附件、本地定时提醒通知（通知栏完成/推迟 15 分钟）、应用内一键添加桌面小组件、系统分享接收与 JSON 备份导出
 - `apps/ios`：原生 iOS / iPadOS 客户端（Swift 6 + SwiftUI + WidgetKit 交互式桌面/锁屏小组件 + Share Extension 系统分享收集 + App Intents 快捷指令 + 本地提醒通知 / 完成与推迟 15 分钟 / 轻量标签 / 自定义重复任务 / 图片附件 / 我的一天 + JSON 备份导出 + SQLite3 离线存储），现已原生支持**共享项目清单**
 - `apps/macos`：原生独立 macOS 客户端（Swift 6 + SwiftUI 三栏与右侧 Inspector + App Sandbox / Hardened Runtime，直接共享 `apps/ios/Shared` 核心与 SQLite3 离线存储），支持未登录本机离线使用、登录后自动提示合并去重、**共享项目清单**、轻量标签、自定义重复任务、图片附件、快捷键、本地提醒通知、JSON 备份导出/导入与 `YunleApple` 统一账号/注销流程
-- `apps/windows`：原生 Windows 客户端（.NET 10 LTS + WinUI 3 Single-Project MSIX，支持 x64 / ARM64，应用名 `YunTodo` / `YunTodo.exe`）：核心业务分层为平台无关的 `YunleTodo.Core`（可在 macOS / Linux / Windows 运行 `dotnet test`）与原生桌面壳 `YunleTodo.App`，支持个人待办离线 WAL SQLite 同步、**共享项目清单**、COS 图片附件、**我的一天与智能建议**、轻量标签、自定义重复任务、`yunlefun/todo-backup` v1 导出/导入、本地 Toast 提醒（完成/推迟 15 分钟）、Win11 Adaptive Card 桌面小组件、系统托盘 + `Ctrl+Alt+T` 全局快捷键 + 可选开机自启动，并复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`（DPAPI 本机存储、OAuth2 PKCE `todo-windows` 与 RFC 9470 Step-Up 账号注销）
+- `apps/windows`：原生 Windows 客户端（.NET 10 LTS + WinUI 3 Single-Project MSIX，支持 x64 / ARM64，应用名 `YunTodo` / `YunTodo.exe`）：核心业务分层为平台无关的 `YunTodo.Core`（可在 macOS / Linux / Windows 运行 `dotnet test`）与原生桌面壳 `YunTodo.App`，支持个人待办离线 WAL SQLite 同步、**共享项目清单**、COS 图片附件、**我的一天与智能建议**、轻量标签、自定义重复任务、`yunlefun/todo-backup` v1 导出/导入、本地 Toast 提醒（完成/推迟 15 分钟）、Win11 Adaptive Card 桌面小组件、系统托盘 + `Ctrl+Alt+T` 全局快捷键 + 可选开机自启动，并复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`（DPAPI 本机存储、OAuth2 PKCE `todo-windows` 与 RFC 9470 Step-Up 账号注销）
 - `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**，提供个人同步 (`/v1/todos/*`)、共享项目清单 (`/v1/shared-lists/*`) 与外部集成调度层（如 Dot. Text API 墨水屏推送，凭据经 AES-256-GCM 加密存储）
 
 ## 自定义标签颜色
@@ -54,35 +54,35 @@ pnpm android:install       # 安装 Debug APK 到已连接的设备或模拟器
 
 iOS 与 macOS 的「关于」页复用 [YunleSupportUI 推荐作品组件](https://github.com/YunLeFun/ylf/blob/main/docs/guide/apple-recommendations.md)，传入 `currentProductID: "todo"` 排除自身。推荐名单、顺序和图标由 [ylf 统一目录](https://github.com/YunLeFun/ylf/blob/main/packages/apple-support/Sources/YunleSupportUI/Resources/recommendations.json) 管理。
 
-需配置 Xcode 与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），`YunleTodo.xcodeproj` 由 `apps/ios/project.yml` 生成（不提交）。支持自适应 iPhone / iPad 布局、WidgetKit 交互式待办小组件与快速添加小组件（含锁屏组件）、Siri / 快捷指令 `AppIntent`、Keychain 令牌存储与 App Group 共享 SQLite 离线同步：
+需配置 Xcode 与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），`YunTodo.xcodeproj` 由 `apps/ios/project.yml` 生成（不提交）。支持自适应 iPhone / iPad 布局、WidgetKit 交互式待办小组件与快速添加小组件（含锁屏组件）、Siri / 快捷指令 `AppIntent`、Keychain 令牌存储与 App Group 共享 SQLite 离线同步：
 
 ```bash
-pnpm ios:generate # 由 apps/ios/project.yml 生成 YunleTodo.xcodeproj
+pnpm ios:generate # 由 apps/ios/project.yml 生成 YunTodo.xcodeproj
 pnpm ios:build    # 构建 iOS Simulator Debug 应用（YunTodo.app）及 Widget 扩展
-pnpm ios:test     # 在现有 iOS Simulator 上运行 YunleTodoTests
+pnpm ios:test     # 在现有 iOS Simulator 上运行 YunTodoTests
 ```
 
 > 注：iOS 端使用 `ASWebAuthenticationSession` OAuth2 S256 PKCE（`todo-ios` / `fun.yunle.todo:/oauth/callback`），`apps/server` 的 `EXTERNAL_ALLOWED_CLIENT_IDS` 与官方认证库 `YunLeFun/api/services/auth/src/registry.ts` 均已预先登记并放行 `todo-ios`；未登录时可纯本地离线使用。真机签名配置位于 `apps/ios/Config/Base.xcconfig`，个人本地临时 Team / Bundle ID 覆盖可写入被 git 忽略的 `apps/ios/Config/Local.xcconfig`。
 
 ### macOS 客户端
 
-需配置 macOS 15+、Xcode 与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），`YunleTodoMac.xcodeproj` 由 `apps/macos/project.yml` 生成（不提交）。直接共享 `apps/ios/Shared` 核心存储、增量同步、本地提醒与共享项目清单能力，并启用 App Sandbox 与 Hardened Runtime：
+需配置 macOS 15+、Xcode 与 [XcodeGen](https://github.com/yonaskolb/XcodeGen)（`brew install xcodegen`），`YunTodoMac.xcodeproj` 由 `apps/macos/project.yml` 生成（不提交）。直接共享 `apps/ios/Shared` 核心存储、增量同步、本地提醒与共享项目清单能力，并启用 App Sandbox 与 Hardened Runtime：
 
 ```bash
-pnpm macos:generate # 由 apps/macos/project.yml 生成 YunleTodoMac.xcodeproj
+pnpm macos:generate # 由 apps/macos/project.yml 生成 YunTodoMac.xcodeproj
 pnpm macos:build    # 构建 Debug macOS YunTodo.app
 pnpm macos:install  # 构建并安全安装 YunTodo.app 到 ~/Applications/YunTodo.app
-pnpm macos:test     # 运行 YunleTodoMacTests 单元测试
+pnpm macos:test     # 运行 YunTodoMacTests 单元测试
 ```
 
-> 注：macOS 端使用独立 OAuth Client ID `todo-macos`（默认回调 `fun.yunle.todo.macos:/oauth/callback`），同时注册 `fun.yunle.todo://` 业务深链；默认开启 App Sandbox（`apps/macos/Config/YunleTodoMac.entitlements`），个人签名或自建覆盖可写入被 git 忽略的 `apps/macos/Config/Local.xcconfig`。
+> 注：macOS 端使用独立 OAuth Client ID `todo-macos`（默认回调 `fun.yunle.todo.macos:/oauth/callback`），同时注册 `fun.yunle.todo://` 业务深链；默认开启 App Sandbox（`apps/macos/Config/YunTodoMac.entitlements`），个人签名或自建覆盖可写入被 git 忽略的 `apps/macos/Config/Local.xcconfig`。
 
 ### Windows 客户端
 
 基于 **.NET 10 LTS + WinUI 3（Windows App SDK Single-Project MSIX，支持 x64 / ARM64）**，完整对齐离线优先 WAL SQLite 增量同步、共享项目清单、COS 图片附件、我的一天与建议、标签与清单分组、JSON 备份导出/导入、本地 Toast 提醒、Win11 桌面小组件、系统托盘、`Ctrl+Alt+T` 全局快捷键、可选开机自启动及 RFC 9470 Step-Up 账号注销（详见 [`apps/windows/README.md`](apps/windows/README.md)）：
 
 ```bash
-pnpm windows:test # 在 macOS / Linux / Windows 运行 YunleTodo.Core.Tests 单元测试（需 .NET 10 SDK）
+pnpm windows:test # 在 macOS / Linux / Windows 运行 YunTodo.Core.Tests 单元测试（需 .NET 10 SDK）
 ```
 
 Windows 通过 Microsoft Store 免费上架和 GitHub Releases 双渠道分发。`windows-v*` 标签生成 x64 / ARM64 MSIX 和用于商店提交的 Bundle，发布配置见 [Windows 双渠道发布](apps/windows/README.md#windows-双渠道发布)。

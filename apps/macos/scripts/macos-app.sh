@@ -5,7 +5,7 @@ ACTION="${1:-build}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 MACOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 IOS_DIR="$(cd "$MACOS_DIR/../ios" && pwd)"
-PROJECT_PATH="$MACOS_DIR/YunleTodoMac.xcodeproj"
+PROJECT_PATH="$MACOS_DIR/YunTodoMac.xcodeproj"
 PBXPROJ_PATH="$PROJECT_PATH/project.pbxproj"
 DERIVED_DATA="${TODO_MACOS_DERIVED_DATA:-$MACOS_DIR/build/DerivedData}"
 
@@ -19,7 +19,7 @@ needs_xcodegen() {
     -newer "$PBXPROJ_PATH" -print -quit | grep -q .; then
     return 0
   fi
-  if find "$IOS_DIR/Shared" "$IOS_DIR/YunleTodo/SharedLists" "$IOS_DIR/YunleTodo/Notifications" "$IOS_DIR/YunleTodo/App" "$IOS_DIR/YunleTodo/UI" \
+  if find "$IOS_DIR/Shared" "$IOS_DIR/YunTodo/SharedLists" "$IOS_DIR/YunTodo/Notifications" "$IOS_DIR/YunTodo/App" "$IOS_DIR/YunTodo/UI" \
     -type f -name "*.swift" -newer "$PBXPROJ_PATH" -print -quit | grep -q .; then
     return 0
   fi
@@ -34,7 +34,7 @@ case "$ACTION" in
   build)
     xcodebuild \
       -project "$PROJECT_PATH" \
-      -scheme YunleTodoMac \
+      -scheme YunTodoMac \
       -configuration Debug \
       -destination "platform=macOS" \
       -derivedDataPath "$DERIVED_DATA" \
@@ -45,7 +45,7 @@ case "$ACTION" in
     trap 'rm -rf "$RESULT_DIR"' EXIT
     xcodebuild \
       -project "$PROJECT_PATH" \
-      -scheme YunleTodoMac \
+      -scheme YunTodoMac \
       -configuration Debug \
       -destination "platform=macOS" \
       -derivedDataPath "$DERIVED_DATA" \
@@ -63,7 +63,7 @@ case "$ACTION" in
 
     xcodebuild \
       -project "$PROJECT_PATH" \
-      -scheme YunleTodoMac \
+      -scheme YunTodoMac \
       -configuration "$INSTALL_CONFIG" \
       -destination "platform=macOS" \
       -derivedDataPath "$DERIVED_DATA" \

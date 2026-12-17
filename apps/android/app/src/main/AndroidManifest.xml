@@ -13,7 +13,7 @@
         android:label="@string/app_name"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.YunleTodo">
+        android:theme="@style/Theme.YunTodo">
 
         <activity
             android:name=".MainActivity"
@@ -44,7 +44,7 @@
             android:label="@string/quick_add_label"
             android:launchMode="singleTask"
             android:taskAffinity=""
-            android:theme="@style/Theme.YunleTodo.Translucent">
+            android:theme="@style/Theme.YunTodo.Translucent">
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -56,7 +56,7 @@
             android:name=".widget.WidgetConfigActivity"
             android:exported="true"
             android:label="@string/widget_config_label"
-            android:theme="@style/Theme.YunleTodo">
+            android:theme="@style/Theme.YunTodo">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
             </intent-filter>

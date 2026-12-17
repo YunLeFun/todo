@@ -4,7 +4,7 @@ set -euo pipefail
 ACTION="${1:-build}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-PROJECT_PATH="$IOS_DIR/YunleTodo.xcodeproj"
+PROJECT_PATH="$IOS_DIR/YunTodo.xcodeproj"
 PBXPROJ_PATH="$PROJECT_PATH/project.pbxproj"
 DERIVED_DATA="${TODO_IOS_DERIVED_DATA:-$IOS_DIR/build/DerivedData}"
 
@@ -91,7 +91,7 @@ case "$ACTION" in
   build)
     xcodebuild \
       -project "$PROJECT_PATH" \
-      -scheme YunleTodo \
+      -scheme YunTodo \
       -configuration Debug \
       -destination "platform=iOS Simulator,id=$SIM_ID" \
       -derivedDataPath "$DERIVED_DATA" \
@@ -102,7 +102,7 @@ case "$ACTION" in
     trap 'rm -rf "$RESULT_DIR"' EXIT
     xcodebuild \
       -project "$PROJECT_PATH" \
-      -scheme YunleTodo \
+      -scheme YunTodo \
       -configuration Debug \
       -destination "platform=iOS Simulator,id=$SIM_ID" \
       -derivedDataPath "$DERIVED_DATA" \

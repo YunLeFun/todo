@@ -36,6 +36,6 @@ info = plistlib.loads((app / 'Info.plist').read_bytes())
 check(bool(info.get('TFInternalTestingOnly')) == (os.environ['AUDIENCE'] == 'internal'),
       'Incorrect TestFlight audience')
 check(info.get('ITSAppUsesNonExemptEncryption') is False, 'Check export compliance')
-manifest = Path('apps/ios/YunleTodo/Resources/PrivacyInfo.xcprivacy')
+manifest = Path('apps/ios/YunTodo/Resources/PrivacyInfo.xcprivacy')
 check(plistlib.loads((app / manifest.name).read_bytes()) == plistlib.loads(manifest.read_bytes()),
       'Privacy manifest mismatch')
