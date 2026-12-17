@@ -12,6 +12,12 @@ nonisolated enum TodoColors {
         highContrastLight: 0x1D4ED8,
         highContrastDark: 0x93C5FD
     )
+    static let prominentActionAccent = adaptiveColor(
+        light: 0x2563EB,
+        dark: 0x2563EB,
+        highContrastLight: 0x1D4ED8,
+        highContrastDark: 0x1D4ED8
+    )
     static let overdueRed = adaptiveColor(
         light: 0xDC2626,
         dark: 0xF87171,

@@ -147,6 +147,79 @@ private extension View {
         self
         #endif
     }
+
+    @ViewBuilder
+    func smartAddPrimaryButtonStyle() -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.glassProminent)
+                .tint(TodoColors.prominentActionAccent)
+        } else {
+            self.buttonStyle(.borderedProminent)
+                .tint(TodoColors.prominentActionAccent)
+        }
+        #else
+        self.buttonStyle(.borderedProminent)
+            .tint(TodoColors.prominentActionAccent)
+        #endif
+    }
+
+    @ViewBuilder
+    func smartAddSecondaryButtonStyle() -> some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            self.buttonStyle(.glass)
+                .foregroundStyle(.primary)
+        } else {
+            self.buttonStyle(.bordered)
+                .smartAddSecondaryAction()
+        }
+        #else
+        self.buttonStyle(.bordered)
+        #endif
+    }
+
+    #if os(iOS)
+    @ViewBuilder
+    func smartAddScrollEdgeEffect() -> some View {
+        if #available(iOS 26.0, *) {
+            self.scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+        } else {
+            self
+        }
+    }
+
+    @ViewBuilder
+    func smartAddBottomBarSurface() -> some View {
+        if #available(iOS 26.0, *) {
+            self
+        } else {
+            self.background(Color(uiColor: .systemGroupedBackground))
+                .overlay(alignment: .top) {
+                    Divider().opacity(0.6)
+                }
+        }
+    }
+    #endif
+}
+
+private struct SmartAddGlassGroup<Content: View>: View {
+    var spacing: CGFloat = 12
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        #if os(iOS)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
 }
 
 struct SmartAddView: View {
@@ -250,39 +323,51 @@ struct SmartAddView: View {
         !busy && !drafts.isEmpty && drafts.allSatisfy(\.valid)
     }
 
-    var body: some View {
-        VStack(spacing: 0) {
-            #if os(macOS)
-            macHeader
-            Divider()
-            #endif
+    private var scrollContent: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                if container.authSnapshot.status != .authenticated {
+                    unauthenticatedCard
+                } else if drafts.isEmpty {
+                    inputContent
+                } else {
+                    previewContent
+                }
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    if container.authSnapshot.status != .authenticated {
-                        unauthenticatedCard
-                    } else if drafts.isEmpty {
-                        inputContent
-                    } else {
-                        previewContent
-                    }
-
-                    if !feedback.isEmpty {
-                        TodoInlineNotice(message: feedback)
-                        if insufficient {
-                            AccountBalancesSection(container: container, actionOnly: true)
-                        }
+                if !feedback.isEmpty {
+                    TodoInlineNotice(message: feedback)
+                    if insufficient {
+                        AccountBalancesSection(container: container, actionOnly: true)
                     }
                 }
-                .padding(16)
             }
-            .onChange(of: feedback) { _, value in if value.isEmpty { insufficient = false } }
-            .scrollDismissesKeyboard(.interactively)
-            .disabled(busy)
+            .padding(16)
+        }
+        .onChange(of: feedback) { _, value in if value.isEmpty { insufficient = false } }
+        .scrollDismissesKeyboard(.interactively)
+        .disabled(busy)
+    }
 
-            if container.authSnapshot.status == .authenticated {
-                bottomActionBar
+    var body: some View {
+        Group {
+            #if os(iOS)
+            scrollContent
+                .smartAddScrollEdgeEffect()
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if container.authSnapshot.status == .authenticated {
+                        bottomActionBar
+                    }
+                }
+            #else
+            VStack(spacing: 0) {
+                macHeader
+                Divider()
+                scrollContent
+                if container.authSnapshot.status == .authenticated {
+                    bottomActionBar
+                }
             }
+            #endif
         }
         #if os(iOS)
         .background(Color(uiColor: .systemGroupedBackground))
@@ -518,12 +603,20 @@ struct SmartAddView: View {
             Button("登录云乐坊账号") {
                 Task { await container.startLogin() }
             }
-            .buttonStyle(.borderedProminent)
+            .smartAddPrimaryButtonStyle()
+            .controlSize(.large)
         }
         .frame(maxWidth: .infinity)
         .padding(24)
         #if os(iOS)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
         #else
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
@@ -575,6 +668,7 @@ struct SmartAddView: View {
 
                 #if os(iOS)
                 Divider()
+                    .opacity(0.45)
                 inputToolbar
                 #else
                 Divider()
@@ -612,12 +706,19 @@ struct SmartAddView: View {
             .padding(.horizontal, 16)
             .padding(.top, 16)
             .padding(.bottom, 6)
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
-            .overlay {
-                if textCount > Self.maxInputLength {
-                    RoundedRectangle(cornerRadius: 16).strokeBorder(TodoColors.overdueRed)
-                }
-            }
+            .background(
+                Color(uiColor: .secondarySystemGroupedBackground),
+                in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(
+                        textCount > Self.maxInputLength
+                            ? TodoColors.overdueRed
+                            : (typing ? TodoColors.accent.opacity(0.35) : Color.primary.opacity(0.06)),
+                        lineWidth: 1
+                    )
+            )
             #else
             .padding(12)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -657,6 +758,10 @@ struct SmartAddView: View {
                                         .padding(.vertical, 6)
                                         #if os(iOS)
                                         .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                        .overlay(
+                                            Capsule()
+                                                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+                                        )
                                         #else
                                         .background(Color.primary.opacity(0.04), in: Capsule())
                                         #endif
@@ -672,23 +777,31 @@ struct SmartAddView: View {
 
     private var previewContent: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text("已识别 \(drafts.count) 条待办")
-                    .font(.subheadline.weight(.semibold))
-                Text("可逐条调整清单")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.primary.opacity(0.06), in: Capsule())
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已识别 \(drafts.count) 条待办")
+                        .font(.subheadline.weight(.semibold).monospacedDigit())
+                    Text("可逐条调整清单与提醒")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
                 if drafts.count < 20 {
-                    Button("+ 加一条") {
-                        drafts.append(route(SmartDraft(title: "", date: "", time: "", important: false)))
+                    Button {
+                        withAnimation(.snappy(duration: 0.22)) {
+                            drafts.append(route(SmartDraft(title: "", date: "", time: "", important: false)))
+                        }
+                    } label: {
+                        Label("加一条", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(Color.primary.opacity(0.07), in: Capsule())
+                            .contentShape(Capsule())
                     }
-                    .font(.caption.weight(.medium))
-                    .buttonStyle(.borderless)
-                    .smartAddSecondaryAction()
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("smart_add.add_draft_button")
                 }
             }
 
@@ -699,7 +812,7 @@ struct SmartAddView: View {
             }
 
             if !drafts.allSatisfy(\.valid) {
-                Text("请确保每条待办标题非空且不超过 200 个字符。")
+                Label("请确保每条待办标题非空且不超过 200 个字符。", systemImage: "exclamationmark.circle")
                     .font(.caption)
                     .foregroundStyle(TodoColors.overdueRed)
             }
@@ -707,7 +820,7 @@ struct SmartAddView: View {
     }
 
     private var bottomActionBar: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 0) {
             #if os(macOS)
             Divider()
             #endif
@@ -715,65 +828,88 @@ struct SmartAddView: View {
                 Text(bottomDisclosureText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
 
                 if drafts.isEmpty {
-                    Button {
-                        recognize()
-                    } label: {
-                        Group {
-                            if busy {
-                                HStack(spacing: 8) {
-                                    ProgressView().controlSize(.small)
-                                    Text("正在拆解…")
-                                }
-                            } else {
-                                Label("开始识别", systemImage: "sparkles")
-                            }
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.large)
-                    .disabled(!canRecognize)
-                    .keyboardShortcut(.return, modifiers: .command)
-                } else {
-                    HStack(spacing: 10) {
-                        Button("返回修改") {
-                            drafts = []
-                            feedback = ""
-                            totalSavedCount = 0
-                            anyDatedPersonalSaved = false
-                        }
-                        .buttonStyle(.bordered)
-                        .smartAddSecondaryAction()
-                        .controlSize(.large)
-                        .disabled(busy)
-
+                    SmartAddGlassGroup {
                         Button {
-                            saveDrafts()
+                            recognize()
                         } label: {
                             Group {
                                 if busy {
                                     HStack(spacing: 8) {
                                         ProgressView().controlSize(.small)
-                                        Text("正在添加…")
+                                        Text("正在拆解…")
                                     }
                                 } else {
-                                    Text("添加 \(drafts.count) 条待办")
+                                    Label("开始识别", systemImage: "sparkles")
                                 }
                             }
+                            .font(.body.weight(.semibold))
                             .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .smartAddPrimaryButtonStyle()
                         .controlSize(.large)
-                        .disabled(!canSave)
+                        .disabled(!canRecognize)
                         .keyboardShortcut(.return, modifiers: .command)
+                        .accessibilityIdentifier("smart_add.recognize_button")
+                    }
+                } else {
+                    SmartAddGlassGroup(spacing: 12) {
+                        HStack(spacing: 12) {
+                            Button {
+                                withAnimation(.snappy(duration: 0.24)) {
+                                    drafts = []
+                                    feedback = ""
+                                    totalSavedCount = 0
+                                    anyDatedPersonalSaved = false
+                                }
+                            } label: {
+                                Text("返回修改")
+                                    .font(.body.weight(.medium))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                            .smartAddSecondaryButtonStyle()
+                            .controlSize(.large)
+                            .disabled(busy)
+                            .accessibilityIdentifier("smart_add.back_to_edit_button")
+
+                            Button {
+                                saveDrafts()
+                            } label: {
+                                Group {
+                                    if busy {
+                                        HStack(spacing: 8) {
+                                            ProgressView().controlSize(.small)
+                                            Text("正在添加…")
+                                        }
+                                    } else {
+                                        Text("添加 \(drafts.count) 条待办")
+                                            .monospacedDigit()
+                                    }
+                                }
+                                .font(.body.weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                            }
+                            .smartAddPrimaryButtonStyle()
+                            .controlSize(.large)
+                            .disabled(!canSave)
+                            .keyboardShortcut(.return, modifiers: .command)
+                            .accessibilityIdentifier("smart_add.save_drafts_button")
+                        }
                     }
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            #if os(macOS)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
+            #if os(iOS)
+            .smartAddBottomBarSurface()
+            #elseif os(macOS)
             .background(.bar)
             #endif
         }
@@ -1289,7 +1425,9 @@ struct SmartAddView: View {
     #endif
 
     private func remove(_ id: UUID) {
-        drafts.removeAll { $0.id == id }
+        withAnimation(.snappy(duration: 0.22)) {
+            drafts.removeAll { $0.id == id }
+        }
     }
 
     private func isCurrentSession(uid expectedUid: String, session expectedSession: String) -> Bool {
@@ -1531,7 +1669,9 @@ struct SmartAddView: View {
                     feedback = "未能识别有效待办，请缩短内容或明确日期后重试"
                     return
                 }
-                drafts = results.map(route)
+                withAnimation(.snappy(duration: 0.24)) {
+                    drafts = results.map(route)
+                }
             } catch let failure as SmartAddImageError {
                 feedback = failure.errorDescription ?? "图片文字识别失败，请重试"
             } catch let failure as TodoApiError {
@@ -1764,65 +1904,79 @@ private struct SmartDraftCard: View {
         return ("收集箱", false)
     }
 
-    private var targetMenu: some View {
+    private var targetMenuChip: some View {
         let shared = container.sharedListsStore.lists
         let personal = container.repository.snapshot.lists
         let display = targetDisplay
-        return VStack(alignment: .leading, spacing: 6) {
-            Menu {
-                Button("收集箱") { choose(nil) }
-                ForEach(personal) { list in Button(list.value.title) { choose(list.id) } }
-                ForEach(shared) { list in
-                    let membership = container.sharedListsStore.currentMembershipInstanceId(for: list.id) ?? list.membershipInstanceId
-                    Button("共享 · " + list.title) { choose(list.id, membership) }
-                }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: draft.membership != nil ? "person.2" : "list.bullet")
-                    Text(display.label)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2)
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(display.isInvalid ? TodoColors.overdueRed : .primary)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    (display.isInvalid ? TodoColors.overdueRed.opacity(0.14) : Color.primary.opacity(0.06)),
-                    in: Capsule()
-                )
+        let iconName = draft.membership != nil ? "person.2" : (draft.listId == nil ? "tray" : "list.bullet")
+
+        return Menu {
+            Button("收集箱") { choose(nil) }
+            ForEach(personal) { list in Button(list.value.title) { choose(list.id) } }
+            ForEach(shared) { list in
+                let membership = container.sharedListsStore.currentMembershipInstanceId(for: list.id) ?? list.membershipInstanceId
+                Button("共享 · " + list.title) { choose(list.id, membership) }
             }
-            if !draft.inherited.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        ForEach(draft.inherited, id: \.self) { tag in
-                            Button {
-                                draft.inherited.removeAll { $0 == tag }
-                                draft.markContentEdited()
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text("#\(tag)")
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 9, weight: .bold))
-                                }
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(TodoColors.accent)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 4)
-                                .background(TodoColors.accent.opacity(0.14), in: Capsule())
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: iconName)
+                Text(display.label)
+                    .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(display.isInvalid ? TodoColors.overdueRed : .primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(minHeight: 30)
+            .background(
+                (display.isInvalid ? TodoColors.overdueRed.opacity(0.14) : Color.primary.opacity(0.06)),
+                in: Capsule()
+            )
+        }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        #endif
+        .menuIndicator(.hidden)
+    }
+
+    @ViewBuilder
+    private var inheritedTagsStrip: some View {
+        if !draft.inherited.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(draft.inherited, id: \.self) { tag in
+                        Button {
+                            draft.inherited.removeAll { $0 == tag }
+                            draft.markContentEdited()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("#\(tag)")
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 9, weight: .bold))
                             }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("移除标签 \(tag)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(TodoColors.accent)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(TodoColors.accent.opacity(0.14), in: Capsule())
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("移除标签 \(tag)")
                     }
                 }
             }
-            if draft.membership != nil {
-                Label("成员可见 · 仅保存日期，不设提醒", systemImage: "person.2")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+        }
+    }
+
+    @ViewBuilder
+    private var sharedListNotice: some View {
+        if draft.membership != nil {
+            Label("成员可见 · 仅保存日期，不设提醒", systemImage: "person.2")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
     let onRemove: () -> Void
@@ -1850,61 +2004,55 @@ private struct SmartDraftCard: View {
                     axis: .vertical
                 )
                     .textFieldStyle(.plain)
-                    .font(.body)
+                    .font(.body.weight(.medium))
 
-                Button {
-                    draft.isImportant.toggle()
-                    draft.markContentEdited()
-                } label: {
-                    Image(systemName: draft.isImportant ? "star.fill" : "star")
-                        .foregroundStyle(draft.isImportant ? TodoColors.importantAmber : Color.secondary)
-                        #if os(iOS)
-                        .frame(minWidth: 36, minHeight: 36)
-                        #else
-                        .frame(width: 30, height: 30)
-                        #endif
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(draft.isImportant ? "取消重要标记" : "标记为重要")
+                HStack(spacing: 2) {
+                    Button {
+                        draft.isImportant.toggle()
+                        draft.markContentEdited()
+                    } label: {
+                        Image(systemName: draft.isImportant ? "star.fill" : "star")
+                            .foregroundStyle(draft.isImportant ? TodoColors.importantAmber : Color.secondary)
+                            #if os(iOS)
+                            .frame(minWidth: 36, minHeight: 36)
+                            #else
+                            .frame(width: 30, height: 30)
+                            #endif
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(draft.isImportant ? "取消重要标记" : "标记为重要")
 
-                Button(action: onRemove) {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary.opacity(0.65))
-                        #if os(iOS)
-                        .frame(minWidth: 36, minHeight: 36)
-                        #else
-                        .frame(width: 28, height: 28)
-                        #endif
-                        .contentShape(Rectangle())
+                    Button(action: onRemove) {
+                        Image(systemName: "xmark.circle.fill")
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.secondary.opacity(0.75))
+                            #if os(iOS)
+                            .frame(minWidth: 36, minHeight: 36)
+                            #else
+                            .frame(width: 28, height: 28)
+                            #endif
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("移除")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("移除")
             }
 
-            targetMenu
-            #if os(iOS)
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    dateCapsule
-                    if draft.membership == nil { timeCapsule }
-                    Spacer(minLength: 0)
-                }
-                VStack(alignment: .leading, spacing: 8) {
-                    dateCapsule
-                    if draft.membership == nil { timeCapsule }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            #else
-            HStack(spacing: 8) {
+            FlowLayout(spacing: 8, lineSpacing: 8) {
+                targetMenuChip
                 dateCapsule
-                if draft.membership == nil { timeCapsule }
-                Spacer()
+                if draft.membership == nil {
+                    timeCapsule
+                }
             }
-            #endif
+
+            inheritedTagsStrip
+            sharedListNotice
 
             if activePicker == .date {
+                Divider()
+                    .opacity(0.45)
                 VStack(alignment: .trailing, spacing: 6) {
                     DatePicker(
                         "日期",
@@ -1929,8 +2077,10 @@ private struct SmartDraftCard: View {
                     .buttonStyle(.borderless)
                     .smartAddSecondaryAction()
                 }
-                .padding(.top, 4)
+                .padding(.top, 2)
             } else if activePicker == .time {
+                Divider()
+                    .opacity(0.45)
                 VStack(alignment: .trailing, spacing: 6) {
                     DatePicker(
                         "提醒时间",
@@ -1956,17 +2106,30 @@ private struct SmartDraftCard: View {
                     .buttonStyle(.borderless)
                     .smartAddSecondaryAction()
                 }
-                .padding(.top, 4)
+                .padding(.top, 2)
             }
         }
-        .padding(12)
+        .padding(14)
         #if os(iOS)
-        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        .background(
+            Color(uiColor: .secondarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .strokeBorder(
+                    draft.valid ? Color.primary.opacity(0.06) : TodoColors.overdueRed.opacity(0.55),
+                    lineWidth: 1
+                )
+        )
         #else
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
+                .strokeBorder(
+                    draft.valid ? Color.primary.opacity(0.09) : TodoColors.overdueRed.opacity(0.55),
+                    lineWidth: 1
+                )
         )
         #endif
     }
@@ -2012,9 +2175,17 @@ private struct SmartDraftCard: View {
         .foregroundStyle(draft.date.isEmpty ? .secondary : TodoColors.accent)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .frame(minHeight: 30)
         .background(
             (draft.date.isEmpty ? Color.primary.opacity(0.05) : TodoColors.accent.opacity(0.14)),
             in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    activePicker == .date ? TodoColors.accent.opacity(0.45) : .clear,
+                    lineWidth: 1
+                )
         )
     }
 
@@ -2062,9 +2233,17 @@ private struct SmartDraftCard: View {
         .foregroundStyle(draft.time.isEmpty ? .secondary : TodoColors.plannedPurple)
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .frame(minHeight: 30)
         .background(
             (draft.time.isEmpty ? Color.primary.opacity(0.05) : TodoColors.plannedPurple.opacity(0.14)),
             in: Capsule()
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(
+                    activePicker == .time ? TodoColors.plannedPurple.opacity(0.45) : .clear,
+                    lineWidth: 1
+                )
         )
     }
 }
