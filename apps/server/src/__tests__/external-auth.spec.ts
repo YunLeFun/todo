@@ -188,7 +188,7 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     })
     expect(await legacyAugmaChecker('uid-yunle-1', 'augma-todo-macos')).toBe('allow')
 
-    // Non-2xx status response activates 1-second cooldown and stops hammering the dependency immediately.
+    // Non-2xx status responses (except HTTP 400 client rejection) activate 1-second cooldown and stop hammering immediately.
     let statusCalls = 0
     const cooldownChecker = createHttpAccountStatusChecker({
       url: 'https://status.example/check',
@@ -454,23 +454,25 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     try {
       vi.setSystemTime(Date.now())
       const timedToken = await signDynamicToken()
-      let fail503 = true
-      const srv = makeIsolatedVerifier(async () =>
-        fail503
-          ? new Response('unavailable', { status: 503 })
-          : new Response(JSON.stringify({ uid: 'uid-craft-1', clientId: 'craft-hub-macos', active: true }), {
-              status: 200,
-              headers: { 'Content-Type': 'application/json' },
-            }),
-      )
-      await expect(srv.isolatedVerifier.verifyAccessToken(timedToken, 'todos:read')).rejects.toMatchObject({ status: 503 })
-      expect(srv.getOutboundCount()).toBe(1)
-      fail503 = false
-      await expect(srv.isolatedVerifier.verifyAccessToken(timedToken, 'todos:read')).rejects.toMatchObject({ status: 503 })
-      expect(srv.getOutboundCount()).toBe(1)
-      vi.advanceTimersByTime(1001)
-      expect((await srv.isolatedVerifier.verifyAccessToken(timedToken, 'todos:read')).uid).toBe('uid-craft-1')
-      expect(srv.getOutboundCount()).toBe(2)
+      for (const failureStatus of [401, 403, 404, 429, 503] as const) {
+        let shouldFail = true
+        const srv = makeIsolatedVerifier(async () =>
+          shouldFail
+            ? new Response('unavailable', { status: failureStatus })
+            : new Response(JSON.stringify({ uid: 'uid-craft-1', clientId: 'craft-hub-macos', active: true }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+        )
+        await expect(srv.isolatedVerifier.verifyAccessToken(timedToken, 'todos:read')).rejects.toMatchObject({ status: 503 })
+        expect(srv.getOutboundCount()).toBe(1)
+        shouldFail = false
+        await expect(srv.isolatedVerifier.verifyAccessToken(timedToken, 'todos:read')).rejects.toMatchObject({ status: 503 })
+        expect(srv.getOutboundCount()).toBe(1)
+        vi.advanceTimersByTime(1001)
+        expect((await srv.isolatedVerifier.verifyAccessToken(timedToken, 'todos:read')).uid).toBe('uid-craft-1')
+        expect(srv.getOutboundCount()).toBe(2)
+      }
 
       let shouldTimeout = true
       const timeoutCase = makeIsolatedVerifier(async () => {
