@@ -1,11 +1,41 @@
 import BackgroundTasks
 import Foundation
 import XCTest
+import struct YunleAuth.YunleAccountUsageSummary
+import struct YunleAuth.YunleUsageTransactionPage
 import class YunleAuth.InMemorySharedAccountHintStorage
 import struct YunleAuth.YunleSharedAccountHint
 @testable import YunTodo
 
 nonisolated final class TodoAppContainerTests: XCTestCase {
+    @MainActor
+    func testOfficialUsageHistoryAndSessionBoundary() async throws {
+        XCTAssertFalse(TodoUsageHistory.isOfficial(deployment: "private", origin: "https://api.yunle.fun"))
+        XCTAssertFalse(TodoUsageHistory.isOfficial(deployment: TodoConfig.officialDeploymentId, origin: "https://private.example"))
+        let auth = AuthSnapshot(status: .authenticated, uid: "u", sessionId: "new")
+        XCTAssertFalse(TodoUsageHistory.accepts(auth, uid: "u", session: "old"))
+        let cancelled = Task { @MainActor in
+            TodoUsageHistory.accepts(auth, uid: "u", session: "new")
+        }
+        cancelled.cancel()
+        let accepted = await cancelled.value
+        XCTAssertFalse(accepted)
+        let decoder = JSONDecoder()
+        let month = try decoder.decode(YunleAccountUsageSummary.self, from: Data(#"{"uid":"u","schemaVersion":1,"business":"todo","period":{"kind":"month","timeZone":"Asia/Shanghai","startAt":1,"endAt":2},"aiPoints":{"chargedMicroPoints":30,"refundedMicroPoints":10,"netChargedMicroPoints":20,"transactionCount":2}}"#.utf8))
+        let json = #"{"uid":"u","schemaVersion":1,"business":"todo","items":[{"id":"i","type":"refund","scope":"s","taskId":null,"appId":"todo","chargedMicroPoints":-10,"availableDelta":10,"createdAt":1}],"nextCursor":"next"}"#
+        let page = try decoder.decode(YunleUsageTransactionPage.self, from: Data(json.utf8))
+        let last = try decoder.decode(YunleUsageTransactionPage.self, from: Data(json.replacingOccurrences(of: #""next""#, with: "null").utf8))
+        var history = TodoUsageHistory()
+        try history.apply(month, uid: "u")
+        XCTAssertEqual(history.summary, month.aiPoints.formattedPoints)
+        try history.append(page, uid: "u")
+        XCTAssertEqual(history.cursor, "next")
+        XCTAssertThrowsError(try history.append(last, uid: "other"))
+        try history.append(last, uid: "u")
+        XCTAssertEqual(history.items.count, 1)
+        XCTAssertNil(history.cursor)
+    }
+
     @MainActor
     private final class MockBackgroundSyncScheduler: BackgroundSyncScheduling {
         enum Event: Equatable {
@@ -373,6 +403,69 @@ nonisolated final class TodoAppContainerTests: XCTestCase {
         try await completeMockLogin(container: flowContainer)
         XCTAssertEqual(flowContainer.authSnapshot.status, .authenticated)
         XCTAssertNil(flowContainer.pendingGuestMigrationPrompt)
+    }
+
+    @MainActor
+    func testAddShortcutsAndWidgetRoutesPreserveOpenDraft() throws {
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            oauthClient: makeMockOAuthClient { "uid-shortcuts" },
+            apiClient: makeNoopTodoApiClient(),
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true
+        )
+        let items = try XCTUnwrap(Bundle.main.infoDictionary?["UIApplicationShortcutItems"] as? [[String: String]])
+        XCTAssertEqual(items.compactMap { $0["UIApplicationShortcutItemType"] }, ["smart-add", "quick-add"])
+        let types = try XCTUnwrap(Bundle.main.infoDictionary?["CFBundleURLTypes"] as? [[String: Any]])
+        XCTAssertTrue(types.contains { ($0["CFBundleURLSchemes"] as? [String])?.contains(TodoConfig.widgetScheme) == true })
+
+        XCTAssertFalse(container.openAddShortcut("unknown"))
+        container.handleIncomingURL(try XCTUnwrap(URL(string: "\(TodoConfig.widgetScheme)://smart-add")))
+        XCTAssertTrue(container.isSmartAddPresented)
+        XCTAssertFalse(container.openAddShortcut("quick-add"))
+        XCTAssertFalse(container.isQuickAddPresented)
+        container.isSmartAddPresented = false
+        container.handleIncomingURL(try XCTUnwrap(URL(string: "\(TodoConfig.widgetScheme)://quick-add")))
+        XCTAssertTrue(container.isQuickAddPresented)
+        XCTAssertFalse(container.openAddShortcut("smart-add"))
+        XCTAssertFalse(container.isSmartAddPresented)
+    }
+
+    @MainActor
+    func testSmartAddSavedNoticeMatchesActiveUidAndClearsOnAuthSwitch() async throws {
+        let container = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            oauthClient: makeMockOAuthClient { "uid-smart-notice-1" },
+            apiClient: makeNoopTodoApiClient(),
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true
+        )
+
+        container.notifySmartAddSaved(count: 0, hasDatedTask: false, uid: TodoConfig.localUid)
+        XCTAssertNil(container.smartAddSavedNotice)
+
+        container.notifySmartAddSaved(count: 2, hasDatedTask: true, uid: "mismatched-uid")
+        XCTAssertNil(container.smartAddSavedNotice)
+
+        container.notifySmartAddSaved(count: 2, hasDatedTask: true, uid: TodoConfig.localUid)
+        let localNotice = try XCTUnwrap(container.smartAddSavedNotice)
+        XCTAssertEqual(localNotice.count, 2)
+        XCTAssertTrue(localNotice.hasDatedTask)
+        XCTAssertEqual(localNotice.uid, TodoConfig.localUid)
+
+        try await completeMockLogin(container: container)
+        XCTAssertNil(container.smartAddSavedNotice)
+
+        let authedUid = try XCTUnwrap(container.authSnapshot.uid)
+        container.notifySmartAddSaved(count: 3, hasDatedTask: false, uid: authedUid)
+        let authedNotice = try XCTUnwrap(container.smartAddSavedNotice)
+        XCTAssertEqual(authedNotice.count, 3)
+        XCTAssertFalse(authedNotice.hasDatedTask)
+        XCTAssertEqual(authedNotice.uid, authedUid)
+
+        container.signOut()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertNil(container.smartAddSavedNotice)
     }
 }
 

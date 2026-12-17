@@ -40,6 +40,25 @@
   <array>
     <string>fetch</string>
   </array>
+  <key>UIApplicationShortcutItems</key>
+  <array>
+    <dict>
+      <key>UIApplicationShortcutItemType</key>
+      <string>smart-add</string>
+      <key>UIApplicationShortcutItemTitle</key>
+      <string>智能添加</string>
+      <key>UIApplicationShortcutItemIconSymbolName</key>
+      <string>sparkles</string>
+    </dict>
+    <dict>
+      <key>UIApplicationShortcutItemType</key>
+      <string>quick-add</string>
+      <key>UIApplicationShortcutItemTitle</key>
+      <string>新待办</string>
+      <key>UIApplicationShortcutItemIconType</key>
+      <string>UIApplicationShortcutIconTypeAdd</string>
+    </dict>
+  </array>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>
@@ -50,6 +69,7 @@
       <key>CFBundleURLSchemes</key>
       <array>
         <string>$(TODO_CALLBACK_SCHEME)</string>
+        <string>$(TODO_APP_GROUP).widget</string>
       </array>
     </dict>
   </array>

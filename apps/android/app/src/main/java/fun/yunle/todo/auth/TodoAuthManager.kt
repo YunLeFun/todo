@@ -217,6 +217,40 @@ class TodoAuthManager(
         }
     }
 
+    suspend fun fetchBalances(uid: String, sessionId: String) =
+        readAccount(uid, sessionId) { client, token -> client.fetchBalances(token, uid) }
+
+    suspend fun fetchUsageSummary(uid: String, sessionId: String) =
+        readAccount(uid, sessionId) { client, token ->
+            client.fetchUsageSummary(token, uid).also { check(it.business == "todo") }
+        }
+
+    suspend fun listUsageTransactions(uid: String, sessionId: String, cursor: String?) =
+        readAccount(uid, sessionId) { client, token ->
+            client.listUsageTransactions(token, uid, cursor).also { check(it.business == "todo") }
+        }
+
+    private suspend fun <T> readAccount(
+        uid: String, sessionId: String,
+        request: suspend (`fun`.yunle.auth.YunleAccountClient, String) -> T,
+    ): T {
+        check(deploymentId == TodoConfig.OFFICIAL_DEPLOYMENT_ID && TodoConfig.DEPLOYMENT_ID == deploymentId)
+        suspend fun read(refresh: Boolean): T {
+            val token = getAccessToken(refresh, uid, sessionId, allowReauthOnFailure = false)
+            val value = oauthClient.withAccountClient { client -> request(client, token) }
+            val current = snapshot.value
+            if (current.status != AuthStatus.AUTHENTICATED || current.uid != uid || current.sessionId != sessionId)
+                throw CancellationException("Session changed")
+            return value
+        }
+        return try {
+            read(false)
+        } catch (failure: `fun`.yunle.auth.YunleAuthException.TokenRequestFailed) {
+            if (failure.status != 401) throw failure
+            read(true)
+        }
+    }
+
     suspend fun getAccessToken(
         forceRefresh: Boolean = false,
         expectedUid: String? = null,

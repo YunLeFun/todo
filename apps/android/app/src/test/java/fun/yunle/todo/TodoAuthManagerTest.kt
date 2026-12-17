@@ -50,6 +50,39 @@ import java.net.URL
 @Config(sdk = [35])
 class TodoAuthManagerTest {
     @Test
+    fun accountUsageIsScopedToTheOfficialSession() = runTest {
+        val storage = InMemoryAuthSessionStorage { 1000L }
+        storage.writeSession(PersistedAuthSession(uid = "u", sessionId = "s", refreshToken = "r", updatedAt = 1000L))
+        var calls = 0
+        lateinit var manager: TodoAuthManager
+        var logout = false
+        val oauth = OAuthClient(connectionFactory = { url ->
+            FakeHttpConnection(url) {
+                calls++
+                when {
+                    url.path.endsWith("/oauth2/token") -> FakeResponse(200, """{"access_token":"a","refresh_token":"r","expires_in":300,"token_type":"Bearer"}""")
+                    url.path.endsWith("/summary") -> {
+                        if (logout) manager.signOut()
+                        FakeResponse(200, """{"uid":"u","schemaVersion":1,"business":"todo","period":{"kind":"month","timeZone":"Asia/Shanghai","startAt":1,"endAt":2},"aiPoints":{"chargedMicroPoints":30,"refundedMicroPoints":10,"netChargedMicroPoints":20,"transactionCount":2}}""")
+                    }
+                    else -> FakeResponse(200, if (url.query.contains("cursor=next")) """{"uid":"u","schemaVersion":1,"business":"todo","items":[{"id":"i","type":"refund","scope":"s","taskId":null,"appId":"todo","chargedMicroPoints":-10,"availableDelta":10,"createdAt":1}],"nextCursor":"next"}""".replace("\"next\"", "null") else """{"uid":"u","schemaVersion":1,"business":"todo","items":[{"id":"i","type":"refund","scope":"s","taskId":null,"appId":"todo","chargedMicroPoints":-10,"availableDelta":10,"createdAt":1}],"nextCursor":"next"}""")
+                }
+            }
+        })
+        val custom = TodoAuthManager(storage, oauth, deploymentId = "private")
+        assertTrue(runCatching { custom.fetchUsageSummary("u", "s") }.isFailure)
+        assertEquals(0, calls)
+        manager = TodoAuthManager(storage, oauth, nowMs = { 1000L })
+        assertEquals(20L, manager.fetchUsageSummary("u", "s").aiPoints.netChargedMicroPoints)
+        val first = `fun`.yunle.todo.ui.UsageHistory().append(manager.listUsageTransactions("u", "s", null), "u")
+        val last = first.append(manager.listUsageTransactions("u", "s", first.cursor), "u")
+        assertEquals(1, last.items.size)
+        assertNull(last.cursor)
+        logout = true
+        assertTrue(runCatching { manager.fetchUsageSummary("u", "s") }.exceptionOrNull() is CancellationException)
+    }
+
+    @Test
     fun admissionErrorsUseTrustedRecoveryMessages() {
         assertTrue(OAuthTokenException(403, "ADMISSION_INCONSISTENT", "raw").message.contains("无需更换手机号"))
         assertFalse(OAuthTokenException(403, "unknown", "raw").message.contains("手机号"))

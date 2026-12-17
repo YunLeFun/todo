@@ -15,6 +15,8 @@ struct MacTodoRootView: View {
 
     @State private var undoPayload: UndoBannerPayload?
     @State private var undoDismissTask: Task<Void, Never>?
+    @State private var smartAddToast: SmartAddSavedNotice?
+    @State private var smartAddToastDismissTask: Task<Void, Never>?
 
     @State private var isCreateListPresented: Bool = false
     @State private var newListTitle: String = ""
@@ -46,7 +48,7 @@ struct MacTodoRootView: View {
                 }
             }
             .sheet(isPresented: $smartAddOpen) {
-                SmartAddView(container: container, text: "") { smartAddOpen = false }
+                SmartAddView(container: container, text: "", origin: activeRoute) { smartAddOpen = false }
                     .frame(minWidth: 480, idealWidth: 520, minHeight: 480, idealHeight: 560)
             }
     }
@@ -139,6 +141,28 @@ struct MacTodoRootView: View {
                             .font(.caption)
                     }
                     .buttonStyle(.borderless)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .macGlassSurface(cornerRadius: 12)
+                .padding(.bottom, 66)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if let notice = smartAddToast {
+                let hasSearchQuery = !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 10) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(TodoColors.todayGreen)
+                    Text("已添加 \(notice.count) 条待办")
+                        .font(.subheadline)
+                    Button {
+                        smartAddToastDismissTask?.cancel()
+                        withAnimation { smartAddToast = nil }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("关闭添加提示")
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -319,8 +343,16 @@ struct MacTodoRootView: View {
             searchText = ""
             undoDismissTask?.cancel()
             undoPayload = nil
+            smartAddToastDismissTask?.cancel()
+            smartAddToast = nil
             selection = nil
             createSharedRequest = nil
+        }
+        .onChange(of: container.smartAddSavedNotice) { _, notice in
+            guard let notice else { return }
+            container.smartAddSavedNotice = nil
+            guard notice.uid == repo.activeUid else { return }
+            showSmartAddToast(notice)
         }
     }
 
@@ -368,6 +400,7 @@ struct MacTodoRootView: View {
             )
         case .shared(let listId):
             MacSharedListView(
+                container: container,
                 listId: listId,
                 store: container.sharedListsStore,
                 searchText: $searchText,
@@ -433,9 +466,29 @@ struct MacTodoRootView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private func showSmartAddToast(_ notice: SmartAddSavedNotice) {
+        undoDismissTask?.cancel()
+        smartAddToastDismissTask?.cancel()
+        withAnimation(.snappy) {
+            undoPayload = nil
+            smartAddToast = notice
+        }
+        smartAddToastDismissTask = Task {
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            withAnimation {
+                if smartAddToast?.id == notice.id {
+                    smartAddToast = nil
+                }
+            }
+        }
+    }
+
     private func showUndoBanner(_ payload: UndoBannerPayload) {
         undoDismissTask?.cancel()
+        smartAddToastDismissTask?.cancel()
         withAnimation(.snappy) {
+            smartAddToast = nil
             undoPayload = payload
         }
         undoDismissTask = Task {

@@ -474,6 +474,19 @@ public sealed record SmartAddResponse
 
 public sealed record SmartAddDraft
 {
+    [JsonIgnore] public string? ListId { get; init; }
+    [JsonIgnore] public string? Membership { get; init; }
+    [JsonIgnore] public IReadOnlyList<string> Inherited { get; init; } = [];
+    [JsonIgnore] public string MutationId { get; init; } = Guid.NewGuid().ToString("D");
+
+    public static bool Matches(string title, string name)
+    {
+        string[][] topics = [["购物","采购","买","超市"], ["工作","开会","会议","周报","月报","季度报告","汇报"],
+            ["运动","健身","跑步","游泳","训练"], ["bug","闪退","崩溃","修复"], ["学习","复习","背单词","课程"]];
+        return title.Contains(name, StringComparison.OrdinalIgnoreCase) || topics.Any(words =>
+            words.Contains(name, StringComparer.OrdinalIgnoreCase) && words.Any(w => title.Contains(w, StringComparison.OrdinalIgnoreCase)));
+    }
+
     [JsonIgnore]
     public string Id { get; init; } = Guid.NewGuid().ToString("D");
 

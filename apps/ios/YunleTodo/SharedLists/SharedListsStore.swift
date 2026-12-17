@@ -687,7 +687,7 @@ final class SharedListsStore {
             snapshotRequestSeqByListId[listId] == reqSeq
     }
 
-    private func currentMembershipInstanceId(for listId: String) -> String? {
+    func currentMembershipInstanceId(for listId: String) -> String? {
         snapshotsByListId[listId]?.list.membershipInstanceId
             ?? lists.first(where: { $0.id == listId })?.membershipInstanceId
     }

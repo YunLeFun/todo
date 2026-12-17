@@ -703,7 +703,8 @@ public sealed class TodoRepository : IAsyncDisposable
         DateOnly? today = null,
         CancellationToken cancellationToken = default,
         TodoDateTime? reminderDateTime = null,
-        bool isReminderOn = false)
+        bool isReminderOn = false,
+        IReadOnlyList<string>? tags = null)
     {
         var trimmed = title.Trim();
         if (string.IsNullOrEmpty(trimmed))
@@ -718,6 +719,7 @@ public sealed class TodoRepository : IAsyncDisposable
         var taskValue = new TodoTaskValue
         {
             Title = trimmed,
+            Tags = tags is { Count: > 0 } ? tags : null,
             Status = TodoStatus.NotStarted,
             Importance = important ? TodoImportance.High : TodoImportance.Normal,
             ListId = string.IsNullOrWhiteSpace(listId) ? null : listId.Trim().ToLowerInvariant(),

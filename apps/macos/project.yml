@@ -12,7 +12,7 @@ configFiles:
 packages:
   YunleApple:
     url: https://github.com/YunLeFun/ylf.git
-    revision: 1db79cfec2f85032f8e86cb5618412d73e5ba90a
+    revision: 95d2d0dfecb4670e0d6d4ccc219d6f8f4a703f87
 settings:
   base:
     SWIFT_VERSION: '6.0'
@@ -37,6 +37,8 @@ targets:
       - path: ../ios/YunleTodo/App/TodoAppContainer.swift
       - path: ../ios/YunleTodo/App/WebAuthSessionPresenter.swift
       - path: ../ios/YunleTodo/UI/Theme/TodoColors.swift
+      - path: ../ios/YunleTodo/UI/Account/AccountBalancesSection.swift
+      - path: ../ios/YunleTodo/UI/Feedback/TodoInlineNotice.swift
       - path: ../ios/YunleTodo/UI/Feedback/TodoFeedbackEngine.swift
       - path: ../ios/YunleTodo/UI/Feedback/TodoSupportView.swift
       - path: ../ios/YunleTodo/UI/Tasks/CompletionFireworks.swift

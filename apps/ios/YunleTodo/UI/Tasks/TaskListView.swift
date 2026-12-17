@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct TaskListView: View {
+    @Environment(TodoAppContainer.self) private var container
     let filter: TodoFilter
     let snapshot: TodoUiSnapshot
     let syncState: SyncUiState
@@ -264,6 +265,7 @@ struct TaskListView: View {
                     Section {
                         if activeGroupQuickAddId == bucket.id {
                             HStack(spacing: 8) {
+                                SmartAddButton(container: container, text: $groupQuickAddTitle, origin: .personal(filter), preset: bucket.tag)
                                 TextField(
                                     bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类待办…",
                                     text: $groupQuickAddTitle

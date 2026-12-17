@@ -12,9 +12,28 @@ const getEntitlements = vi.fn<() => Promise<Record<string, unknown>>>(async () =
   smartAddImage: { enabled: true, maxImageBytes: 1_048_576 },
 }))
 const showToast = vi.fn()
+const mutateTask = vi.fn()
 
+vi.mock('@/features/shared/store', () => ({
+  useSharedListsStore: () => ({
+    lists: [
+      { id: 'team', title: '团队', membershipInstanceId: 'm' },
+    ],
+    currentSessionScope: () => ({ uid: 'member1', sessionId: sessionId.value }),
+    selectedTag: null,
+    mutateTask,
+  }),
+}))
 vi.mock('../store', () => ({
-  useTodoStore: () => ({ activeUid: 'member1', createTask }),
+  useTodoStore: () => ({
+    activeUid: 'member1',
+    activeNav: { type: 'smart', key: 'today' },
+    lists: [
+      { id: 'work', title: '工作' },
+    ],
+    tasks: [],
+    createTask,
+  }),
 }))
 vi.mock('../use-toast', () => ({
   useToast: () => ({ showToast }),
@@ -82,6 +101,18 @@ async function mount(inputText = '明天九点开会并标为重要，再买牛�
   }
   return close
 }
+
+it.each([
+  [402, 'ai_points_insufficient', true],
+  [402, 'task_limit_exceeded', false],
+  [403, 'ai_points_insufficient', false],
+] as const)('only offers account usage for insufficient points (%i %s)', async (status, error, visible) => {
+  fetchMock.mockResolvedValueOnce(Response.json({ error, message: '识别未完成' }, { status }))
+  await mount()
+  await vi.waitFor(() => expect(document.body.textContent).toContain('识别未完成'))
+  expect(document.body.textContent?.includes('查看账户余额')).toBe(visible)
+  expect(fetchMock).toHaveBeenCalledOnce()
+})
 
 it('recognizes in one click without secondary OAuth grant or points UI', async () => {
   await mount()
@@ -507,4 +538,27 @@ it('revokes pending compressed image when session switches during compression', 
 
   expect(revokeSpy).toHaveBeenCalledWith('blob:late-after-switch')
   expect(document.body.textContent).not.toContain('switch-race.png')
+})
+
+it('keeps the unsaved shared draft with stable IDs and does not repeat personal saves or recognition', async () => {
+  mutateTask.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'ok' })
+  const close = await mount()
+  const targets = () => document.querySelectorAll<HTMLSelectElement>('select[aria-label="所属清单"]')
+  await vi.waitFor(() => expect(targets()).toHaveLength(2))
+  expect(targets()[0]!.value).toBe('p:work')
+  expect(targets()[1]!.value).toBe('p:')
+  targets()[1]!.value = 's:team'
+  targets()[1]!.dispatchEvent(new Event('change'))
+  await nextTick()
+  expect(document.body.textContent).toContain('成员可见')
+  const submit = () => document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  submit()
+  await vi.waitFor(() => expect(targets()).toHaveLength(1))
+  expect(createTask).toHaveBeenCalledWith(expect.objectContaining({ listId: 'work' }))
+  submit()
+  await vi.waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  expect(createTask).toHaveBeenCalledOnce()
+  expect(fetchMock).toHaveBeenCalledOnce()
+  expect(mutateTask.mock.calls[0]).toEqual(mutateTask.mock.calls[1])
+  expect(mutateTask.mock.calls[0]![1].value).not.toHaveProperty('reminderDateTime')
 })

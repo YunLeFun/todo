@@ -25,6 +25,11 @@ const ClientDownloadsDialog = defineAsyncComponent(() => import('./ClientDownloa
 const AboutDialog = defineAsyncComponent(() => import('./AboutDialog.vue'))
 const SmartAddDialog = defineAsyncComponent(() => import('./SmartAddDialog.vue'))
 const smartAddOpen = ref(false)
+const smartSeed = ref<{ text: string, tag?: string, clear: () => void }>()
+watch(smartAddOpen, (open) => {
+  if (!open)
+    smartSeed.value = undefined
+})
 const MicrosoftImportDialog = defineAsyncComponent(() => import('@/features/microsoft-import/MicrosoftImportDialog.vue'))
 const IntegrationsDialog = defineAsyncComponent(() => import('@/features/integrations/IntegrationsDialog.vue'))
 const SharedListPane = defineAsyncComponent(() => import('@/features/shared/SharedListPane.vue'))
@@ -715,13 +720,14 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       @open-sidebar="mobileSidebarOpen = true"
       @open-share-manage="shareManageOpen = true"
       @open-shared-help="sharedHelpOpen = true"
+      @open-smart-add="payload => { smartSeed = payload; smartAddOpen = true }"
       @dismiss-quick-copy-banner="quickCopyBannerListId = null"
     />
     <TaskListPane
       v-else
       ref="listPaneRef"
       :keyboard-task-id="keyboardTaskId"
-      @open-smart-add="smartAddOpen = true"
+      @open-smart-add="payload => { smartSeed = payload; smartAddOpen = true }"
       @open-sidebar="mobileSidebarOpen = true"
       @copy-current-list-to-shared="openCreateSharedList"
     />
@@ -778,7 +784,7 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
       v-model:shortcuts-enabled="shortcutsEnabled"
     />
 
-    <SmartAddDialog v-if="smartAddOpen" v-model:open="smartAddOpen" />
+    <SmartAddDialog v-if="smartAddOpen" v-model:open="smartAddOpen" :seed="smartSeed?.text" :preset="smartSeed?.tag" @saved="smartSeed?.clear()" />
     <MicrosoftImportDialog
       v-if="microsoftImportOpen"
       v-model:open="microsoftImportOpen"

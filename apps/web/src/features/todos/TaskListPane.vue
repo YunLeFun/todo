@@ -37,7 +37,7 @@ withDefaults(defineProps<Props>(), {
 })
 
 const emit = defineEmits<{
-  openSmartAdd: []
+  openSmartAdd: [payload?: { text: string, tag?: string, clear: () => void }]
   openSidebar: []
   copyCurrentListToShared: [listId: string]
 }>()
@@ -953,6 +953,7 @@ defineExpose({
             ref="quickAddRef"
             :disabled="store.loading || Boolean(store.loadError)"
             @blur-empty="handleQuickAddBlurEmpty"
+            @smart="emit('openSmartAdd', $event)"
           />
         </div>
 
@@ -1191,6 +1192,9 @@ defineExpose({
                   :placeholder="group.tag ? `添加到 #${group.tag}…` : '添加未分类待办…'"
                   class="text-xs text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle"
                 >
+                <button type="button" aria-label="智能添加" class="text-brand p-1" @click="emit('openSmartAdd', { text: groupQuickAddTitle, tag: group.tag ?? undefined, clear: () => { groupQuickAddTitle = '' } })">
+                  <span class="i-lucide-sparkles size-4 block" />
+                </button>
                 <button
                   v-if="groupQuickAddTitle.trim()"
                   type="submit"

@@ -32,6 +32,29 @@ public sealed class SmartAddTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task MixedDraftsRouteSeparatelyAndKeepExplicitTags()
+    {
+        await using var repo = new TodoRepository(_tempDir);
+        var today = new DateOnly(2026, 12, 17);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.InitializeAsync(TodoDeploymentConfig.Official,
+            new AuthSnapshot(AuthSessionStatus.Authenticated, "member-1", new AuthProfile("member-1", "会员", null, 1000)));
+        var personal = new SmartAddDraft { Title = "开会 #汇报", Inherited = ["周报"] };
+        var shared = new SmartAddDraft { Title = "修复闪退 #iOS", ListId = "team", Membership = "member" };
+        SmartAddDraft? submitted = null;
+        var result = await vm.SaveSmartAddTasksAsync([personal, shared], "member-1",
+            saveShared: (draft, _) => { submitted = draft; return Task.CompletedTask; });
+        Assert.Equal(2, result.SavedCount);
+        var saved = Assert.Single((await repo.LoadSnapshotAsync(today)).Tasks);
+        Assert.Equal("开会", saved.Title);
+        Assert.Equal(["汇报", "周报"], saved.Tags);
+        Assert.NotNull(submitted);
+        Assert.Equal(shared.MutationId, submitted.MutationId);
+        Assert.Equal(["iOS"], submitted.Inherited);
+        Assert.True(SmartAddDraft.Matches(submitted.Title, "Bug"));
+    }
+
+    [Fact]
     public void DraftValidatorAndUtcReminderBuilderWorkCorrectly()
     {
         Assert.False(SmartAddDraftValidator.IsValid(new SmartAddDraft { Title = "   " }));

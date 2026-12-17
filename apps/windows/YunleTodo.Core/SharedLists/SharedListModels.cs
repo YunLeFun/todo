@@ -15,6 +15,7 @@ public sealed record SharedMemberPreview
 
 public sealed record SharedListSummary
 {
+    public string MembershipInstanceId { get; init; } = "";
     private IReadOnlyList<string> _groupTags = [];
 
     public string Id { get; init; } = "";

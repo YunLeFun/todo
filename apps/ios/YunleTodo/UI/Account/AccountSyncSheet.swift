@@ -40,6 +40,7 @@ struct AccountSyncSheet: View {
         NavigationStack {
             List {
                 profileSection
+                AccountBalancesSection(container: container)
                 SyncServerSettings()
                 CalendarSyncSection(container: container, sync: container.calendarSync, uid: snapshot.activeUid)
 

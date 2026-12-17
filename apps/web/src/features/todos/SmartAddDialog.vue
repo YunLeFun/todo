@@ -10,9 +10,13 @@ import {
   DialogTitle,
 } from 'reka-ui'
 import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { getTodoConfig } from '@/config/env'
+import { getDeploymentId, getTodoConfig, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
 import { sharedTokenManager, useAuth } from '@/features/auth'
+import { useSharedListsStore } from '@/features/shared/store'
+import { normalizeTags, parseQuickAddTags } from '@/features/sync'
 import { createTodoApiClient } from '@/features/sync/api-client'
+import AccountUsageDialog from './AccountUsageDialog.vue'
+import { matchesTopic, suggestList } from './add-routing'
 import {
   compressImageForSmartAdd,
   extractImageFileFromTransfer,
@@ -23,6 +27,10 @@ import TaskStarButton from './TaskStarButton.vue'
 import { useToast } from './use-toast'
 
 interface Draft {
+  target: string
+  inherited: string[]
+  taskId: string
+  mutationId: string
   title: string
   date: string
   time: string
@@ -35,6 +43,8 @@ interface CloudImageCapability {
   maxImageBytes: number
 }
 
+const props = defineProps<{ seed?: string, preset?: string }>()
+const emit = defineEmits<{ saved: [] }>()
 const MAX_INPUT_LENGTH = 2000
 const EXAMPLES = [
   '明早 9 点开会并标为重要，顺便买牛奶',
@@ -73,10 +83,53 @@ const store = useTodoStore()
 const { showToast } = useToast()
 const { uid, sessionId, isAuthenticated, startLogin, displayName } = useAuth()
 
-const text = ref('')
+const shared = useSharedListsStore()
+const memberships = new Map(shared.lists.map(l => [l.id, l.membershipInstanceId]))
+const origin = store.activeNav.type === 'shared'
+  ? `s:${shared.activeSharedListId}`
+  : store.activeNav.type === 'list'
+    ? `p:${store.activeNav.listId}`
+    : ''
+const preset = props.preset ?? (origin.startsWith('s:')
+  ? shared.selectedTag
+  : store.selectedTag)
+const text = ref(props.seed ?? '')
+
+function route(title: string) {
+  const target = origin || `p:${suggestList(title, store.lists)}`
+  const id = target.slice(2)
+  const candidates = target.startsWith('s:')
+    ? [
+        ...(shared.activeSharedListId === id
+          ? shared.currentGroupTags
+          : []),
+        ...(shared.activeSnapshot?.list.id === id
+          ? shared.activeSnapshot.tasks
+          : []).flatMap(t => t.value?.tags ?? []),
+      ]
+    : store.tasks.filter(t => (t.value.listId ?? '') === id).flatMap(t => t.value.tags ?? [])
+  const suggestions = [
+    ...new Set(candidates),
+  ].filter(tag => matchesTopic(title, tag)).slice(0, 2)
+  return {
+    target,
+    inherited: normalizeTags(preset
+      ? [preset, ...suggestions]
+      : suggestions),
+    taskId: crypto.randomUUID(),
+    mutationId: crypto.randomUUID(),
+  }
+}
+
 const drafts = ref<Draft[]>([])
 const busy = ref(false)
 const error = ref('')
+const insufficient = ref(false)
+const usageOpen = ref(false)
+watch(error, (message) => {
+  if (!message)
+    insufficient.value = false
+}, { flush: 'sync' })
 const membershipState = ref<MembershipCheckState>('unknown')
 const cloudImageCapability = ref<CloudImageCapability | null>(null)
 const attachedImage = ref<PreparedSmartAddImage | null>(null)
@@ -340,6 +393,7 @@ function addBlankDraft() {
   if (drafts.value.length >= 20)
     return
   drafts.value.push({
+    ...route(''),
     title: '',
     date: '',
     time: '',
@@ -471,6 +525,7 @@ async function submit() {
       checkSession()
 
       if (!response.ok) {
+        insufficient.value = response.status === 402 && result.error === 'ai_points_insufficient' && getDeploymentId(getTodoConfig()) === OFFICIAL_DEPLOYMENT_ID
         throw new Error(typeof result.message === 'string' && result.message
           ? result.message
           : '识别失败，请稍后重试')
@@ -486,6 +541,7 @@ async function submit() {
       }
 
       drafts.value = result.tasks.map((task: Draft) => ({
+        ...route(String(task.title ?? '')),
         title: String(task.title ?? ''),
         date: typeof task.date === 'string'
           ? task.date
@@ -508,9 +564,49 @@ async function submit() {
       const reminder = draft.date && draft.time
         ? { dateTime: `${draft.date}T${draft.time}:00`, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone }
         : null
+      const id = draft.target.slice(2)
+      const parsed = parseQuickAddTags(draft.title)
+      const tags = normalizeTags([
+        ...parsed.tags,
+        ...draft.inherited,
+      ])
+      if (!parsed.title)
+        throw new Error('请输入待办标题')
+      if (draft.target.startsWith('s:')) {
+        const membershipInstanceId = memberships.get(id)
+        const sessionScope = shared.currentSessionScope()
+        if (!membershipInstanceId || !sessionScope || sessionScope.uid !== expectedUid || sessionScope.sessionId !== expectedSessionId
+          || !shared.lists.some(l => l.id === id && l.membershipInstanceId === membershipInstanceId)) {
+          throw new Error('共享清单成员状态已改变，请重新选择清单')
+        }
+        const created = await shared.mutateTask(id, {
+          taskId: draft.taskId,
+          mutationId: draft.mutationId,
+          membershipInstanceId,
+          sessionScope,
+          expectedVersion: 0,
+          value: {
+            title: parsed.title,
+            tags,
+            status: 'notStarted',
+            importance: draft.important ? 'high' : 'normal',
+            dueDateTime: draft.date
+              ? { dateTime: `${draft.date}T00:00:00.0000000`, timeZone: 'UTC' }
+              : undefined,
+          },
+        })
+        checkSession()
+        if (!created)
+          throw new Error('共享待办保存失败，请检查网络和权限后重试')
+        drafts.value.shift()
+        continue
+      }
+      if (id && !store.lists.some(l => l.id === id))
+        throw new Error('清单已移除，请重新选择')
       const saved = await store.createTask({
-        title: draft.title.trim(),
-        listId: '',
+        title: parsed.title,
+        tags,
+        listId: id,
         important: draft.important,
         myDayDate: null,
         dueDate: draft.date || undefined,
@@ -521,7 +617,8 @@ async function submit() {
         throw new Error('保存失败，请检查剩余待办后重试')
       drafts.value.shift()
     }
-    showToast({ message: `已添加 ${count} 条待办到收集箱`, tone: 'success' })
+    emit('saved')
+    showToast({ message: `已添加 ${count} 条待办`, tone: 'success' })
     open.value = false
   }
   catch (e) {
@@ -559,7 +656,7 @@ async function submit() {
                 </span>
               </div>
               <DialogDescription class="text-xs text-fg-muted mt-0.5">
-                {{ drafts.length ? '核对并调整后添加到收集箱' : '输入文字、语音听写或粘贴 / 拖拽图片，自动拆分为待办' }}
+                {{ drafts.length ? '核对清单和标签后添加' : '输入文字、语音听写或粘贴 / 拖拽图片，自动拆分为待办' }}
               </DialogDescription>
             </div>
           </div>
@@ -721,11 +818,12 @@ async function submit() {
                     已识别 {{ drafts.length }} 条待办
                   </span>
                   <span class="text-xs text-fg-muted px-2 py-0.5 rounded-full bg-bg-soft">
-                    收集箱
+                    可逐条调整清单
                   </span>
                 </div>
                 <button
                   v-if="drafts.length < 20"
+                  :disabled="busy"
                   type="button"
                   class="text-xs text-brand font-medium px-2.5 py-1 rounded-ylf-xs cursor-pointer transition hover:bg-brand-soft/60"
                   @click="addBlankDraft()"
@@ -737,7 +835,8 @@ async function submit() {
               <div class="space-y-2.5">
                 <div
                   v-for="(draft, i) in drafts"
-                  :key="i"
+                  :key="draft.taskId"
+                  :inert="busy"
                   class="p-3 border border-border/80 rounded-ylf-sm bg-bg-soft/45 space-y-2.5"
                 >
                   <div class="flex gap-1.5 items-center">
@@ -765,6 +864,21 @@ async function submit() {
                   </div>
 
                   <div class="flex flex-wrap gap-2 items-center">
+                    <select v-model="draft.target" aria-label="所属清单" class="text-xs px-2 py-1.5 rounded-ylf-xs bg-surface max-w-48" :disabled="busy" @change="draft.inherited = []">
+                      <option value="p:">
+                        收集箱
+                      </option>
+                      <option v-for="l in store.lists" :key="l.id" :value="`p:${l.id}`">
+                        {{ l.title }}
+                      </option>
+                      <option v-for="l in shared.lists" :key="`s:${l.id}`" :value="`s:${l.id}`">
+                        共享 · {{ l.title }}
+                      </option>
+                    </select>
+                    <button v-for="tag in draft.inherited" :key="tag" type="button" class="text-xs text-brand" @click="draft.inherited = draft.inherited.filter(t => t !== tag)">
+                      #{{ tag }} ×
+                    </button>
+                    <span v-if="draft.target.startsWith('s:')" class="text-xs text-fg-muted">成员可见 · 仅保存日期，不设提醒</span>
                     <div class="flex gap-1 items-center">
                       <input
                         v-model="draft.date"
@@ -785,6 +899,7 @@ async function submit() {
                       </button>
                     </div>
                     <input
+                      v-if="!draft.target.startsWith('s:')"
                       v-model="draft.time"
                       type="time"
                       aria-label="提醒时间"
@@ -798,6 +913,9 @@ async function submit() {
 
             <p v-if="error" role="alert" class="text-xs text-danger-text px-3 py-2 border border-danger/25 rounded-ylf-xs bg-danger-soft">
               {{ error }}
+              <button v-if="insufficient" type="button" class="text-brand ml-2 cursor-pointer" @click="usageOpen = true">
+                查看账户余额
+              </button>
             </p>
 
             <div class="pt-1 flex flex-wrap gap-2 items-center justify-between">
@@ -809,13 +927,14 @@ async function submit() {
                   云端拆解，保存前可逐项核对
                 </template>
                 <template v-else>
-                  填写具体时间将自动开启提醒
+                  个人待办填写时间后将开启提醒
                 </template>
               </p>
 
               <div class="ml-auto flex gap-2 items-center">
                 <button
                   v-if="drafts.length"
+                  :disabled="busy"
                   type="button"
                   class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
                   @click="drafts = []; error = ''"
@@ -846,6 +965,7 @@ async function submit() {
             </div>
           </fieldset>
         </form>
+        <AccountUsageDialog v-if="usageOpen" @close="usageOpen = false" />
       </DialogContent>
     </DialogPortal>
   </DialogRoot>

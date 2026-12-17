@@ -18,6 +18,19 @@ final class YunleTodoAppDelegate: NSObject, UIApplicationDelegate {
 
     func application(
         _ application: UIApplication,
+        configurationForConnecting session: UISceneSession,
+        options: UIScene.ConnectionOptions
+    ) -> UISceneConfiguration {
+        if let shortcut = options.shortcutItem {
+            container.openAddShortcut(shortcut.type)
+        }
+        let configuration = UISceneConfiguration(name: nil, sessionRole: session.role)
+        configuration.delegateClass = TodoShortcutSceneDelegate.self
+        return configuration
+    }
+
+    func application(
+        _ application: UIApplication,
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         if !TodoConfig.isRunningUnderXCTest {
@@ -31,9 +44,22 @@ final class YunleTodoAppDelegate: NSObject, UIApplicationDelegate {
                 }
                 self.container.handleBackgroundSyncTask(task)
             }
-            _ = container
+            TodoShortcutSceneDelegate.container = container
         }
         return true
+    }
+}
+
+// SwiftUI owns the scene delegate. All windows share the app's container.
+final class TodoShortcutSceneDelegate: NSObject, UIWindowSceneDelegate {
+    static weak var container: TodoAppContainer?
+
+    func windowScene(
+        _ windowScene: UIWindowScene,
+        performActionFor shortcutItem: UIApplicationShortcutItem,
+        completionHandler: @escaping (Bool) -> Void
+    ) {
+        completionHandler(Self.container?.openAddShortcut(shortcutItem.type) ?? false)
     }
 }
 

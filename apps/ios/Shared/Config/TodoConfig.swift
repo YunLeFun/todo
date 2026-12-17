@@ -69,6 +69,8 @@ nonisolated enum TodoConfig {
         #endif
     }
 
+    static var widgetScheme: String { "\(appGroupId).widget" }
+
     static let productDeepLinkScheme = "fun.yunle.todo"
 
     static var authStorageNamespace: String {

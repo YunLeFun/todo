@@ -1,11 +1,24 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+#if os(iOS)
+import UIKit
+#endif
 import UniformTypeIdentifiers
 import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoJsonAndDateTests: XCTestCase {
+    func testSmartAddCloudAccessDenialIsDistinctFromMembershipAndBalance() {
+        let denied = TodoApiError(status: 403, code: "ai_authorization_required", message: "请先授权云待办使用 AI 点数")
+        XCTAssertTrue(SmartAddSubmissionPolicy.isCloudAccessDenied(denied))
+        for (status, code) in [(403, "membership_required"), (402, "ai_points_insufficient"), (503, "ai_unavailable")] {
+            XCTAssertFalse(SmartAddSubmissionPolicy.isCloudAccessDenied(
+                TodoApiError(status: status, code: code, message: denied.message)
+            ))
+        }
+    }
+
     func testSmartDraftEnableReminderAutoFillsDateAndValidatesWhitespace() throws {
         var draft = SmartDraft(title: "   ", date: "", time: "")
         XCTAssertFalse(draft.valid)
@@ -17,6 +30,18 @@ nonisolated final class TodoJsonAndDateTests: XCTestCase {
         XCTAssertEqual(draft.time, "09:00")
         XCTAssertTrue(draft.valid)
         XCTAssertEqual(draft.reminder?.dateTime, "2026-12-18T09:00:00")
+    }
+
+    func testSmartDraftIgnoresModelDestinationAndUsesLocalMatching() throws {
+        let draft = try JSONDecoder().decode(SmartDraft.self, from: Data(
+            #"{"title":"修复 iOS 闪退","date":"","time":"","listId":"team","membership":"m","inherited":["私密"]}"#.utf8
+        ))
+        XCTAssertNil(draft.listId)
+        XCTAssertNil(draft.membership)
+        XCTAssertTrue(draft.inherited.isEmpty)
+        XCTAssertTrue(SmartDraft.matches(draft.title, "Bug"))
+        XCTAssertTrue(SmartDraft.matches(draft.title, "ios"))
+        XCTAssertFalse(SmartDraft.matches(draft.title, "购物"))
     }
 
     func testSmartDraftImportanceCanBeOverridden() throws {
@@ -693,8 +718,9 @@ extension TodoJsonAndDateTests {
         XCTAssertNil(prefs.selection("Work"))
     }
 
-    private func makeTestPngData(width: Int, height: Int) throws -> Data {
+    private func makeTestCGImage(width: Int, height: Int, opaque: Bool = false) throws -> CGImage {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = (opaque ? CGImageAlphaInfo.noneSkipLast : CGImageAlphaInfo.premultipliedLast).rawValue
         guard let ctx = CGContext(
             data: nil,
             width: width,
@@ -702,18 +728,28 @@ extension TodoJsonAndDateTests {
             bitsPerComponent: 8,
             bytesPerRow: 0,
             space: colorSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            bitmapInfo: bitmapInfo
         ) else {
             XCTFail("Failed to allocate test CGContext")
-            return Data()
+            throw SmartAddImageError.invalidImage
         }
-        ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
-        ctx.setFillColor(CGColor(red: 0.1, green: 0.4, blue: 0.9, alpha: 0.8))
-        ctx.fill(CGRect(x: 40, y: 40, width: width - 80, height: height - 80))
+        if opaque {
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        } else {
+            ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        ctx.setFillColor(CGColor(red: 0.1, green: 0.4, blue: 0.9, alpha: opaque ? 1.0 : 0.8))
+        ctx.fill(CGRect(x: min(40, width / 4), y: min(40, height / 4), width: max(1, width - 80), height: max(1, height - 80)))
         guard let image = ctx.makeImage() else {
             XCTFail("Failed to make test CGImage")
-            return Data()
+            throw SmartAddImageError.invalidImage
         }
+        return image
+    }
+
+    private func makeTestPngData(width: Int, height: Int) throws -> Data {
+        let image = try makeTestCGImage(width: width, height: height, opaque: false)
         let mutable = NSMutableData()
         guard let dest = CGImageDestinationCreateWithData(mutable, UTType.png.identifier as CFString, 1, nil) else {
             XCTFail("Failed to create PNG destination")
@@ -740,6 +776,50 @@ extension TodoJsonAndDateTests {
         XCTAssertLessThanOrEqual(prepared.sizeBytes, 512_000)
         XCTAssertEqual([prepared.jpegData[0], prepared.jpegData[1]], [0xFF, 0xD8])
         XCTAssertEqual([prepared.jpegData[prepared.jpegData.count - 2], prepared.jpegData[prepared.jpegData.count - 1]], [0xFF, 0xD9])
+    }
+
+    #if os(iOS)
+    func testSmartAddImageProcessorEncodesOpaqueAndTransparentUIImages() throws {
+        let opaqueCG = try makeTestCGImage(width: 2000, height: 1000, opaque: true)
+        let opaqueImage = UIImage(cgImage: opaqueCG)
+        let opaqueEncoded = try SmartAddImageProcessor.encodeUIImageForPreparation(opaqueImage)
+        XCTAssertEqual([opaqueEncoded[0], opaqueEncoded[1]], [0xFF, 0xD8])
+        let preparedOpaque = try SmartAddImageProcessor.prepareJPEG(from: opaqueEncoded)
+        XCTAssertEqual(preparedOpaque.width, 1536)
+        XCTAssertEqual(preparedOpaque.height, 768)
+
+        let smallAlphaCG = try makeTestCGImage(width: 200, height: 100, opaque: false)
+        let smallAlphaImage = UIImage(cgImage: smallAlphaCG)
+        let smallAlphaEncoded = try SmartAddImageProcessor.encodeUIImageForPreparation(smallAlphaImage)
+        let preparedSmallAlpha = try SmartAddImageProcessor.prepareJPEG(from: smallAlphaEncoded)
+        XCTAssertEqual(preparedSmallAlpha.width, 200)
+        XCTAssertEqual(preparedSmallAlpha.height, 100)
+        XCTAssertEqual([preparedSmallAlpha.jpegData[0], preparedSmallAlpha.jpegData[1]], [0xFF, 0xD8])
+
+        let largeAlphaCG = try makeTestCGImage(width: 2000, height: 1000, opaque: false)
+        let largeAlphaImage = UIImage(cgImage: largeAlphaCG)
+        let largeAlphaEncoded = try SmartAddImageProcessor.encodeUIImageForPreparation(largeAlphaImage)
+        XCTAssertEqual([largeAlphaEncoded[0], largeAlphaEncoded[1]], [0xFF, 0xD8])
+        let preparedLargeAlpha = try SmartAddImageProcessor.prepareJPEG(from: largeAlphaEncoded)
+        XCTAssertEqual(preparedLargeAlpha.width, 1536)
+        XCTAssertEqual(preparedLargeAlpha.height, 768)
+    }
+    #endif
+
+    func testSmartAddClipboardHelperMergePastedText() {
+        XCTAssertNil(SmartAddClipboardHelper.mergePastedText(existing: "", pasted: "  \n\t "))
+        XCTAssertEqual(
+            SmartAddClipboardHelper.mergePastedText(existing: "   ", pasted: "  明早买牛奶 \n"),
+            "明早买牛奶"
+        )
+        XCTAssertEqual(
+            SmartAddClipboardHelper.mergePastedText(existing: "买牛奶", pasted: "  取快递\n "),
+            "买牛奶\n取快递"
+        )
+        XCTAssertEqual(
+            SmartAddClipboardHelper.mergePastedText(existing: "买牛奶\n", pasted: "取快递"),
+            "买牛奶\n取快递"
+        )
     }
 
     func testSmartAddImageProcessorComposeOcrText() {

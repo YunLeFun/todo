@@ -273,6 +273,7 @@ fun TodoHomeScreen(
     var smartAddInitialText by rememberSaveable { mutableStateOf("") }
     var smartAddOwnerUid by rememberSaveable { mutableStateOf<String?>(null) }
     var smartAddOwnerSessionId by rememberSaveable { mutableStateOf<String?>(null) }
+    var smartPreset by remember { mutableStateOf<String?>(null) }
     var smartAddOnSavedClear by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     fun clearSmartAddState() {
@@ -283,7 +284,8 @@ fun TodoHomeScreen(
         smartAddOnSavedClear = null
     }
 
-    fun openSmartAdd(initialText: String = "", onClearInput: (() -> Unit)? = null) {
+    fun openSmartAdd(initialText: String = "", onClearInput: (() -> Unit)? = null, preset: String? = selectedTag) {
+        smartPreset = preset
         smartAddOwnerUid = authSnapshot.uid
         smartAddOwnerSessionId = authSnapshot.sessionId
         smartAddInitialText = initialText
@@ -653,6 +655,7 @@ fun TodoHomeScreen(
                 ) {
                     if (activeFilter is TodoFilter.SharedList && sharedListsRepository != null) {
                         SharedListPane(
+                            onSmart = { text, tag, clear -> openSmartAdd(text, clear, tag) },
                             listId = activeFilter.listId,
                             sharedState = sharedState,
                             repository = sharedListsRepository,
@@ -736,8 +739,8 @@ fun TodoHomeScreen(
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onOpenSmartAdd = { initialText, onClearInput ->
-                            openSmartAdd(initialText, onClearInput)
+                        onOpenSmartAdd = { initialText, onClearInput, tag ->
+                            openSmartAdd(initialText, onClearInput, tag)
                         },
                     )
                     }
@@ -807,6 +810,7 @@ fun TodoHomeScreen(
                     )
                 } else if (activeFilter is TodoFilter.SharedList && sharedListsRepository != null) {
                     SharedListPane(
+                            onSmart = { text, tag, clear -> openSmartAdd(text, clear, tag) },
                         listId = activeFilter.listId,
                         sharedState = sharedState,
                         repository = sharedListsRepository,
@@ -890,8 +894,8 @@ fun TodoHomeScreen(
                             )
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
-                        onOpenSmartAdd = { initialText, onClearInput ->
-                            openSmartAdd(initialText, onClearInput)
+                        onOpenSmartAdd = { initialText, onClearInput, tag ->
+                            openSmartAdd(initialText, onClearInput, tag)
                         },
                     )
                 }
@@ -1124,6 +1128,7 @@ fun TodoHomeScreen(
                 repository.localGuestMigratableCount()
             }
             SyncInfoSheet(
+                authManager = authManager,
                 authSnapshot = authSnapshot,
                 syncState = syncState,
                 activeUid = snapshot.activeUid,
@@ -1187,6 +1192,10 @@ fun TodoHomeScreen(
                 repository = repository,
                 authManager = authManager,
                 initialText = smartAddInitialText,
+                origin = activeFilter,
+                preset = smartPreset,
+                shared = sharedListsRepository,
+                inventory = sharedState,
                 expectedUid = smartAddOwnerUid,
                 expectedSessionId = smartAddOwnerSessionId,
                 onStartLogin = { onStartLogin(false) },
@@ -1198,7 +1207,7 @@ fun TodoHomeScreen(
                     clearSmartAddState()
                     onSyncNow()
                     scope.launch {
-                        snackbarHostState.showSnackbar("已添加 $count 条待办到收集箱")
+                        snackbarHostState.showSnackbar("已添加 $count 条待办")
                     }
                 },
             )
@@ -1337,7 +1346,7 @@ private fun TaskListPane(
     onClickTask: (String) -> Unit,
     onReorderTasks: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
     onCreateTask: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean, tags: List<String>) -> Unit,
-    onOpenSmartAdd: (initialText: String, onClearInput: () -> Unit) -> Unit = { _, _ -> },
+    onOpenSmartAdd: (String, () -> Unit, String?) -> Unit = { _, _, _ -> },
 ) {
     val selectedTag = tagFilter.selectedTagString
     var showSortMenu by remember { mutableStateOf(false) }
@@ -1355,7 +1364,7 @@ private fun TaskListPane(
                 selectedTag = selectedTag,
                 availableTags = allWorkspaceTags,
                 onSubmit = onCreateTask,
-                onOpenSmartAdd = onOpenSmartAdd,
+                onOpenSmartAdd = { text, clear -> onOpenSmartAdd(text, clear, selectedTag) },
             )
         },
     ) { innerPadding ->
@@ -1811,6 +1820,9 @@ private fun TaskListPane(
                                                 }),
                                                 modifier = Modifier.weight(1f),
                                             )
+                                            TextButton(onClick = {
+                                                onOpenSmartAdd(groupQuickAddTitle, { groupQuickAddTitle = "" }, bucket.tag)
+                                            }) { Text("智能添加") }
                                             Button(
                                                 enabled = groupQuickAddTitle.trim().isNotEmpty(),
                                                 onClick = {
@@ -2832,9 +2844,110 @@ private fun ManageListDialog(
     )
 }
 
+@Composable
+internal fun BalanceRow(authManager: TodoAuthManager, uid: String, session: String, actionOnly: Boolean = false) {
+    if (TodoConfig.DEPLOYMENT_ID != TodoConfig.OFFICIAL_DEPLOYMENT_ID) return
+    val context = LocalContext.current
+    var open by remember(uid, session) { mutableStateOf(false) }
+    var balances by remember(uid, session) { mutableStateOf<`fun`.yunle.auth.YunleAccountBalances?>(null) }
+    var refresh by remember { mutableStateOf(0) }
+    androidx.lifecycle.compose.LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh++ }
+    LaunchedEffect(uid, session, refresh, open) {
+        if (!actionOnly || open) {
+            balances = try {
+                authManager.fetchBalances(uid, session)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) { null }
+        }
+    }
+    val label = "AI 点数 ${balances?.formattedPoints ?: "—"} · 云币 ${balances?.coin ?: "—"}"
+    if (actionOnly) {
+        TextButton(onClick = { open = true }) { Text("查看账户余额") }
+    } else {
+        Row(Modifier.fillMaxWidth().clickable { open = true }.padding(vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("账户余额", modifier = Modifier.weight(1f))
+            Text("$label  ›", style = MaterialTheme.typography.bodySmall)
+        }
+    }
+    if (!open) return
+    var history by remember { mutableStateOf(UsageHistory()) }
+    var monthly by remember { mutableStateOf<Long?>(null) }
+    var request by remember { mutableStateOf(0) }
+    var failed by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    LaunchedEffect(uid, session, request) {
+        failed = false
+        loading = true
+        try {
+            if (monthly == null) monthly = authManager.fetchUsageSummary(uid, session).aiPoints.netChargedMicroPoints
+            history = history.append(authManager.listUsageTransactions(uid, session, history.cursor), uid)
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed = true
+        } finally { loading = false }
+    }
+    AlertDialog(
+        onDismissRequest = { open = false },
+        title = { Text("账户余额") },
+        text = {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                item {
+                    Text(label)
+                    if (balances == null) TextButton(onClick = { refresh++ }) { Text("刷新余额") }
+                }
+                item { Text("本月云待办消耗 · AI 点数 " + (monthly?.let(::usagePoints) ?: "—")) }
+                item { HorizontalDivider() }
+                item { Text("最近使用", style = MaterialTheme.typography.titleSmall) }
+                items(history.items, key = { it.id }) { row ->
+                    val refund = row.type == "refund"
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text((if (row.appId == "todo-vision") "图片智能识别" else "文字智能识别") + if (refund) " · 退回" else "")
+                            Text(java.text.DateFormat.getDateTimeInstance(2, 3).format(java.util.Date(row.createdAt)), style = MaterialTheme.typography.bodySmall)
+                        }
+                        Text((if (refund) "+" else "−") + usagePoints(kotlin.math.abs(row.chargedMicroPoints)))
+                    }
+                }
+                item {
+                    when {
+                        loading -> Text("正在加载…")
+                        failed -> TextButton(onClick = { request++ }) { Text("加载失败，重试") }
+                        history.cursor != null -> TextButton(onClick = { request++ }) { Text("查看更多记录") }
+                        history.items.isEmpty() -> Text("暂无使用记录")
+                    }
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = {
+                val uri = Uri.parse(`fun`.yunle.auth.YunleAccountBalances.HISTORY_URL)
+                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    .onFailure { android.widget.Toast.makeText(context, "无法打开浏览器", android.widget.Toast.LENGTH_SHORT).show() }
+            }) { Text("查看全部账户明细 ↗") }
+        },
+        confirmButton = { TextButton(onClick = { open = false }) { Text("完成") } },
+    )
+}
+
+internal fun usagePoints(value: Long) = java.math.BigDecimal.valueOf(value, 3).stripTrailingZeros().toPlainString()
+
+internal data class UsageHistory(
+    val items: List<`fun`.yunle.auth.YunleUsageTransaction> = emptyList(),
+    val cursor: String? = null,
+) {
+    fun append(page: `fun`.yunle.auth.YunleUsageTransactionPage, uid: String): UsageHistory {
+        require(page.business == "todo" && page.uid == uid)
+        return UsageHistory((items + page.items).distinctBy { it.id }, page.nextCursor)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SyncInfoSheet(
+    authManager: TodoAuthManager,
     authSnapshot: AuthSnapshot,
     syncState: SyncUiState,
     activeUid: String,
@@ -3177,6 +3290,16 @@ private fun SyncInfoSheet(
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
+
+                            if (TodoConfig.DEPLOYMENT_ID == TodoConfig.OFFICIAL_DEPLOYMENT_ID &&
+                                authSnapshot.status == AuthStatus.AUTHENTICATED && authSnapshot.uid == activeUid
+                            ) {
+                                authSnapshot.sessionId?.let { session ->
+                                    androidx.compose.runtime.key(activeUid, session) {
+                                        BalanceRow(authManager, activeUid, session)
+                                    }
+                                }
+                            }
 
                             if (entitlements != null) {
                                 HorizontalDivider(

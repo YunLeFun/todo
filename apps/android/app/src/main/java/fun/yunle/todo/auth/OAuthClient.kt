@@ -10,9 +10,13 @@ import `fun`.yunle.auth.YunleAuthConfig
 import `fun`.yunle.auth.YunleAuthException
 import `fun`.yunle.todo.config.TodoConfig
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.concurrent.atomic.AtomicReference
 
 sealed interface CallbackParseResult {
     data class Success(val code: String, val state: String) : CallbackParseResult
@@ -47,6 +51,26 @@ class OAuthClient(
         requireIss = false,
         allowLocalhostHttp = isLoopbackOrigin(normalizedAuthOrigin),
     )
+
+    // HttpURLConnection can block in read even after its coroutine is cancelled.
+    internal suspend fun <T> withAccountClient(
+        request: suspend (`fun`.yunle.auth.YunleAccountClient) -> T,
+    ): T = supervisorScope {
+        val active = AtomicReference<HttpURLConnection?>()
+        val client = `fun`.yunle.auth.YunleAccountClient(sdkConfig) { url ->
+            check(url.protocol == "https" && url.authority == "api.yunle.fun")
+            val connection = connectionFactory(url)
+            active.set(connection)
+            ensureActive()
+            connection
+        }
+        val read = async { request(client) }
+        try {
+            read.await()
+        } finally {
+            if (!read.isCompleted || read.isCancelled) active.getAndSet(null)?.disconnect()
+        }
+    }
 
     private val sdkHttpClient = OAuthHttpClient(
         config = sdkConfig,

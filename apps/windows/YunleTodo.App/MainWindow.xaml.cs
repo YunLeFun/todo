@@ -2300,6 +2300,46 @@ public sealed partial class MainWindow : Window
 
         var flyout = new MenuFlyout();
 
+        var balanceCoordinator = _app.Coordinator;
+        if (_app.Deployment == TodoDeploymentConfig.Official &&
+            ViewModel.AuthStatus == AuthSessionStatus.Authenticated &&
+            balanceCoordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
+        {
+            var row = new MenuFlyoutItem { Text = "账户余额    AI 点数 — · 云币 —" };
+            row.Click += async (_, _) => await AccountUsageDialog.ShowAsync(_app, RootGrid.XamlRoot, subject);
+            flyout.Items.Add(row);
+            flyout.Items.Add(new MenuFlyoutSeparator());
+            var lifetime = new CancellationTokenSource();
+            void OnSessionChanged(object? sender, AuthSnapshot snapshot)
+            {
+                lifetime.Cancel();
+                DispatcherQueue.TryEnqueue(() => { row.Text = "账户余额"; flyout.Hide(); });
+            }
+            balanceCoordinator.AccountSessionChanged += OnSessionChanged;
+            flyout.Closed += (_, _) =>
+            {
+                balanceCoordinator.AccountSessionChanged -= OnSessionChanged;
+                lifetime.Cancel();
+                lifetime.Dispose();
+            };
+            async Task RefreshAsync()
+            {
+                try
+                {
+                    var balance = await balanceCoordinator.FetchBalancesAsync(subject, lifetime.Token);
+                    if (!lifetime.IsCancellationRequested && ReferenceEquals(balanceCoordinator, _app.Coordinator) &&
+                        balanceCoordinator.AuthClient.CurrentSnapshot.Subject == subject)
+                        row.Text = $"账户余额    AI 点数 {balance.FormattedPoints}  ·  云币 {balance.Coin}";
+                }
+                catch (Exception) when (lifetime.IsCancellationRequested) { }
+                catch (Exception)
+                {
+                    row.Text = "账户余额    AI 点数 — · 云币 —";
+                }
+            }
+            flyout.Opened += async (_, _) => await RefreshAsync();
+        }
+
         var syncItem = new MenuFlyoutItem
         {
             Text = "立即同步",
@@ -2885,16 +2925,27 @@ public sealed partial class MainWindow : Window
         await OpenSmartAddDialogAsync(seed, () => QuickAddBox.Text = "");
     }
 
-    private Task OpenSmartAddDialogAsync(string initialText = "", Action? onSaved = null) =>
-        SmartAddDialogHelper.ShowAsync(
+    private async Task OpenSmartAddDialogAsync(string initialText = "", Action? onSaved = null, string? groupTag = null)
+    {
+        if (_isSharedMode && !HasMatchingSharedSnapshot())
+        {
+            ViewModel.StatusBannerMessage = "共享清单正在加载中，请稍候再添加待办";
+            return;
+        }
+        var start = _isSharedMode ? _activeSharedSnapshot : null;
+        await SmartAddDialogHelper.ShowAsync(
             _app,
             ViewModel,
             RootGrid.XamlRoot,
             DispatcherQueue,
             WindowNative.GetWindowHandle(this),
             () => RunSignInFlowAsync(AuthSignInMode.Standard),
-            initialText,
-            onSaved);
+            _sharedLists.ToList(), start,
+            groupTag ?? (_isSharedMode ? _sharedTagFilter.SelectedTagString : ViewModel.InViewTagFilter.SelectedTagString),
+            initialText, onSaved);
+        if (start != null && HasMatchingSharedSnapshot() && _activeSharedSnapshot?.List.Id == start.List.Id)
+            await LoadSharedSnapshotAsync(start.List.Id, forceRefresh: true);
+    }
 
     private async void OnMyDaySuggestionsClick(object sender, RoutedEventArgs e)
     {
@@ -6307,6 +6358,11 @@ public sealed partial class MainWindow : Window
                 }
             };
 
+            quickGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var smart = new Button { Content = "智能添加" };
+            smart.Click += async (_, _) => await OpenSmartAddDialogAsync(inlineBox.Text, () => inlineBox.Text = "", group.Label);
+            Grid.SetColumn(smart, 2);
+            quickGrid.Children.Add(smart);
             Grid.SetColumn(inlineBox, 0);
             Grid.SetColumn(addBtn, 1);
             quickGrid.Children.Add(inlineBox);

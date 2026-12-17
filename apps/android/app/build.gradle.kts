@@ -136,7 +136,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-tooling-preview")
     debugImplementation("androidx.compose.ui:ui-tooling")
 
-    implementation("fun.yunle:auth:0.3.1")
+    implementation("fun.yunle:auth:0.6.0")
     implementation("androidx.browser:browser:1.8.0")
     implementation("androidx.glance:glance-appwidget:1.1.1")
     implementation("androidx.glance:glance-material3:1.1.1")

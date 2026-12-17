@@ -8,7 +8,7 @@ struct QuickAddWidget: Widget {
         StaticConfiguration(kind: kind, provider: TodoWidgetTimelineProvider()) { entry in
             QuickAddWidgetView(entry: entry)
                 .containerBackground(.fill.tertiary, for: .widget)
-                .widgetURL(URL(string: "\(TodoConfig.callbackScheme)://quick-add"))
+                .widgetURL(URL(string: "\(TodoConfig.widgetScheme)://quick-add"))
         }
         .configurationDisplayName("快速添加待办")
         .description("一键打开云待办快速记录。")
@@ -16,8 +16,22 @@ struct QuickAddWidget: Widget {
     }
 }
 
+struct SmartAddWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "fun.yunle.todo.widget.smartadd", provider: TodoWidgetTimelineProvider()) { entry in
+            QuickAddWidgetView(entry: entry, smart: true)
+                .containerBackground(.fill.tertiary, for: .widget)
+                .widgetURL(URL(string: "\(TodoConfig.widgetScheme)://smart-add"))
+        }
+        .configurationDisplayName("智能添加")
+        .description("用文字、语音或图片一次添加多条待办。")
+        .supportedFamilies([.systemSmall, .accessoryCircular])
+    }
+}
+
 private struct QuickAddWidgetView: View {
     let entry: TodoWidgetEntry
+    var smart = false
     @Environment(\.widgetFamily) private var family
 
     var body: some View {
@@ -25,7 +39,7 @@ private struct QuickAddWidgetView: View {
             ZStack {
                 AccessoryWidgetBackground()
                 VStack(spacing: 1) {
-                    Image(systemName: "plus")
+                    Image(systemName: smart ? "sparkles" : "plus")
                         .font(.headline.weight(.bold))
                     Text("\(entry.totalRemaining)")
                         .font(.caption2.monospacedDigit())
@@ -34,7 +48,7 @@ private struct QuickAddWidgetView: View {
         } else {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Image(systemName: "plus.circle.fill")
+                    Image(systemName: smart ? "sparkles" : "plus.circle.fill")
                         .font(.title2)
                         .foregroundStyle(Color.accentColor)
                     Spacer()
@@ -48,9 +62,9 @@ private struct QuickAddWidgetView: View {
                     }
                 }
                 Spacer()
-                Text("快速记待办")
+                Text(smart ? "智能添加" : "快速记待办")
                     .font(.headline)
-                Text("轻点立即记录")
+                Text(smart ? "文字、语音或图片" : "轻点立即记录")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

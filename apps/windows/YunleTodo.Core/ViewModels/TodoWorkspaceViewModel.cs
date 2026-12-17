@@ -676,15 +676,8 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         var addToMyDay = CurrentFilter == TodoSmartFilter.MyDay;
         DateOnly? dueDate = CurrentFilter == TodoSmartFilter.Planned ? today : null;
 
-        var createdId = await _repository.CreateTaskAsync(parsed.Title, listId, important, dueDate, addToMyDay, today, cancellationToken);
-        if (parsed.Tags.Count > 0)
-        {
-            await _repository.UpdateTaskDetailsAsync(
-                createdId,
-                tags: parsed.Tags,
-                today: today,
-                cancellationToken: cancellationToken);
-        }
+        var createdId = await _repository.CreateTaskAsync(parsed.Title, listId, important, dueDate, addToMyDay, today,
+            cancellationToken, tags: parsed.Tags);
         await ReloadSnapshotAsync(cancellationToken);
         return createdId;
     }
@@ -747,10 +740,15 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         return new SmartAddSaveResult(createdCount, refreshFailed, persistenceError);
     }
 
+    public IReadOnlyList<string> SuggestedTags(string title, string? listId) =>
+        _allTasks.Where(t => t.ListId == listId).SelectMany(t => t.Tags)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Where(tag => SmartAddDraft.Matches(title, tag)).Take(2).ToList();
+
     public Task<SmartAddSaveResult> SaveSmartAddTasksAsync(
         IReadOnlyList<SmartAddDraft> drafts,
         string expectedSubject,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<SmartAddDraft, CancellationToken, Task>? saveShared = null)
     {
         var today = _todayProvider();
         return SaveSmartAddDraftsCoreAsync(
@@ -758,13 +756,21 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             isExpectedSubject: () => string.Equals(_repository.ActivePartition.Subject, expectedSubject, StringComparison.Ordinal),
             createTaskAsync: (draft, ct) =>
             {
+                var parsed = TodoTagHelper.ParseQuickAddTags(draft.Title);
+                if (string.IsNullOrWhiteSpace(parsed.Title)) throw new InvalidOperationException("请输入待办标题");
+                var tags = TodoTagHelper.ReadTaskTags(parsed.Tags.Concat(draft.Inherited)).Take(10).ToList();
+                if (draft.Membership != null)
+                    return saveShared?.Invoke(draft with { Title = parsed.Title, Inherited = tags }, ct)
+                        ?? throw new InvalidOperationException("共享清单不可用");
+                if (draft.ListId != null && !CustomLists.Any(l => l.Id == draft.ListId))
+                    throw new InvalidOperationException("清单已移除，请重新选择");
                 DateOnly? dueDate = string.IsNullOrEmpty(draft.Date)
                     ? null
                     : DateOnly.ParseExact(draft.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture);
                 var reminder = SmartAddDraftValidator.TryBuildUtcReminder(draft);
                 return _repository.CreateTaskAsync(
-                    title: draft.Title.Trim(),
-                    listId: null,
+                    title: parsed.Title,
+                    listId: draft.ListId, tags: tags,
                     important: draft.Important,
                     dueDate: dueDate,
                     addToMyDay: false,

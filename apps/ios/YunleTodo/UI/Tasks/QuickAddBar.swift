@@ -85,7 +85,7 @@ struct QuickAddBar: View {
                     .accessibilityLabel("智能添加")
                     .sheet(isPresented: $showingSmartAdd) {
                         NavigationStack {
-                            SmartAddView(container: container, text: title, onSaved: { title = "" }) {
+                            SmartAddView(container: container, text: title, origin: resolvedListId.map { .personal(.customList($0)) }, preset: selectedTag, onSaved: { title = "" }) {
                                 showingSmartAdd = false
                             }
                         }

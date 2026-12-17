@@ -23,11 +23,14 @@ struct ListsOverviewView: View {
     let onReorderGroups: (_ orderedIds: [String]) -> Void
     let onOpenAccountSheet: () -> Void
     let onOpenQuickAdd: () -> Void
+    let onOpenSmartAdd: () -> Void
     let onToggleComplete: (TodoTaskItem) -> Void
     let onToggleImportant: (TodoTaskItem) -> Void
     let onSelectTask: (TodoTaskItem) -> Void
 
     @State private var searchText: String = ""
+    @State private var isSearchPresented = false
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     @State private var isReorderingGroups: Bool = false
     @State private var reorderDraftGroups: [TodoListGroupRef] = []
@@ -107,6 +110,7 @@ struct ListsOverviewView: View {
         .overviewTopScrollEdgeEffect(enabled: !isSidebarMode)
         .searchable(
             text: $searchText,
+            isPresented: $isSearchPresented,
             placement: isSidebarMode ? .automatic : .navigationBarDrawer(displayMode: .always),
             prompt: "搜索待办、备注、标签或子步骤"
         )
@@ -115,21 +119,26 @@ struct ListsOverviewView: View {
         .toolbar {
             accountToolbarItem
 
-            ToolbarItemGroup(placement: .bottomBar) {
-                Button {
-                    onOpenQuickAdd()
-                } label: {
-                    Label("新待办", systemImage: "plus.circle.fill")
+            if !isSearchPresented {
+                ToolbarItemGroup(placement: .bottomBar) {
+                    Button("快速添加待办", systemImage: "plus", action: onOpenQuickAdd)
+                        .labelStyle(.iconOnly)
                         .fontWeight(.semibold)
-                }
-                .accessibilityLabel("快速添加待办")
 
-                Spacer()
+                    Spacer()
 
-                Button("添加清单") {
-                    newListTitle = ""
-                    newListGroupId = nil
-                    isCreatingList = true
+                    Button(action: onOpenSmartAdd) {
+                        ViewThatFits(in: .horizontal) {
+                            if !dynamicTypeSize.isAccessibilitySize {
+                                Label("智能添加", systemImage: "sparkles")
+                                    .labelStyle(.titleAndIcon)
+                                    .fixedSize()
+                            }
+                            Image(systemName: "sparkles")
+                        }
+                    }
+                    .accessibilityLabel("智能添加")
+                    .accessibilityIdentifier("overview.smartAdd")
                 }
             }
         }
@@ -329,6 +338,12 @@ struct ListsOverviewView: View {
                 }
             }
         )
+    }
+
+    private func presentNewList(groupId: String? = nil) {
+        newListTitle = ""
+        newListGroupId = groupId
+        isCreatingList = true
     }
 
     private func createListFromSheet(groupBuckets: [TodoListGroupBucket]) {
@@ -689,9 +704,7 @@ struct ListsOverviewView: View {
         Section {
             if snapshot.lists.isEmpty {
                 Button {
-                    newListTitle = ""
-                    newListGroupId = nil
-                    isCreatingList = true
+                    presentNewList()
                 } label: {
                     Label("新建第一个清单", systemImage: "plus.circle")
                         .font(.body)
@@ -725,6 +738,18 @@ struct ListsOverviewView: View {
                         .foregroundStyle(.tertiary)
                 }
                 Spacer()
+                if !snapshot.lists.isEmpty {
+                    Button {
+                        presentNewList()
+                    } label: {
+                        Image(systemName: "plus")
+                            .font(.body.weight(.medium))
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("添加清单")
+                }
             }
             .textCase(nil)
         }
@@ -772,9 +797,7 @@ struct ListsOverviewView: View {
 
             Menu {
                 Button("在此分组新建清单", systemImage: "plus") {
-                    newListTitle = ""
-                    newListGroupId = bucket.group.id
-                    isCreatingList = true
+                    presentNewList(groupId: bucket.group.id)
                 }
                 Divider()
                 if index > 0 {

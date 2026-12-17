@@ -22,6 +22,7 @@ struct QuickAddSheet: View {
     @State private var dueDateKey: String? = TodoDateUtils.todayKey()
     @State private var selectedListId: String?
     @State private var errorMessage: String?
+    @State private var selectedDetent: PresentationDetent = .medium
     @FocusState private var isTitleFocused: Bool
 
     init(
@@ -49,15 +50,16 @@ struct QuickAddSheet: View {
             Form {
                 if let errorMessage {
                     Section {
-                        Text(errorMessage)
-                            .font(.caption)
-                            .foregroundStyle(TodoColors.overdueRed)
+                        TodoInlineNotice(message: errorMessage)
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
                     }
                 }
 
                 Section("待办内容") {
                     NavigationLink {
-                        SmartAddView(container: container, text: title) { dismiss() }
+                        SmartAddView(container: container, text: title, origin: selectedListId.map { .personal(.customList($0)) }) { dismiss() }
+                            .onAppear { selectedDetent = .large }
                     } label: {
                         HStack(spacing: 10) {
                             Image(systemName: "sparkles")
@@ -65,7 +67,7 @@ struct QuickAddSheet: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("智能添加")
                                     .font(.subheadline.weight(.medium))
-                                Text("一段话拆分多条待办")
+                                Text("文字、语音或图片，自动拆分为待办")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                             }
@@ -135,7 +137,7 @@ struct QuickAddSheet: View {
                 isTitleFocused = true
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents([.medium, .large], selection: $selectedDetent)
         .presentationDragIndicator(.visible)
     }
 

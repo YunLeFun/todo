@@ -105,6 +105,7 @@ private data class PendingSharedQuickAdd(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun SharedListPane(
+    onSmart: (String, String?, () -> Unit) -> Unit,
     listId: String,
     sharedState: SharedListsUiState,
     repository: SharedListsRepository,
@@ -489,6 +490,7 @@ fun SharedListPane(
                                     .weight(1f)
                                     .onFocusChanged { quickAddFocused = it.isFocused },
                             )
+                            TextButton(onClick = { onSmart(quickAddTitle, selectedTag) { quickAddTitle = "" } }) { Text("智能添加") }
                             IconButton(
                                 onClick = { submitQuickAdd() },
                                 enabled = quickAddTitle.trim().isNotEmpty() && !isSubmittingQuickAdd,
@@ -856,6 +858,7 @@ fun SharedListPane(
                                                     }),
                                                     modifier = Modifier.weight(1f),
                                                 )
+                                                TextButton(onClick = { onSmart(groupQuickAddTitle, bucket.tag) { groupQuickAddTitle = "" } }) { Text("智能添加") }
                                                 Button(
                                                     enabled = groupQuickAddTitle.trim().isNotEmpty() && !isSubmittingQuickAdd,
                                                     onClick = {

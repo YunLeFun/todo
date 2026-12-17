@@ -48,6 +48,17 @@ import java.util.concurrent.atomic.AtomicInteger
 class SmartAddTest {
 
     @Test
+    fun draftMatchesLocalTopicsAndKeepsIdentityAcrossEdits() {
+        val draft = SmartAddDraft(title = "修复 iOS 闪退")
+        assertTrue(draft.matches("Bug"))
+        assertTrue(draft.matches("ios"))
+        assertFalse(draft.matches("购物"))
+        val edited = draft.copy(targetList = "project", membership = "member")
+        assertEquals(draft.mutationId, edited.mutationId)
+        assertEquals(draft.id, edited.id)
+    }
+
+    @Test
     fun draftValidationAndReminderHelpers() {
         assertFalse(SmartAddDraft(title = "   ").isValid())
         assertFalse(SmartAddDraft(title = "a".repeat(201)).isValid())

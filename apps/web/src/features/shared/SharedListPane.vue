@@ -40,6 +40,7 @@ withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
+  openSmartAdd: [payload: { text: string, tag?: string, clear: () => void }]
   openSidebar: []
   openShareManage: []
   openSharedHelp: []
@@ -933,6 +934,9 @@ async function confirmDeleteTask() {
             >
               +{{ parsedQuickAddPreview.tags.length - 3 }}
             </span>
+            <button type="button" aria-label="智能添加" class="text-brand p-1" @click="emit('openSmartAdd', { text: newTaskTitle, tag: sharedStore.selectedTag ?? undefined, clear: () => { newTaskTitle = '' } })">
+              <span class="i-lucide-sparkles size-4 block" />
+            </button>
             <button
               v-if="newTaskTitle.trim()"
               type="submit"
@@ -1125,6 +1129,9 @@ async function confirmDeleteTask() {
                   :placeholder="group.tag ? `添加到 #${group.tag}…` : '添加未分类共享待办…'"
                   class="text-xs text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle"
                 >
+                <button type="button" aria-label="智能添加" class="text-brand p-1" @click="emit('openSmartAdd', { text: groupQuickAddTitle, tag: group.tag ?? undefined, clear: () => { groupQuickAddTitle = '' } })">
+                  <span class="i-lucide-sparkles size-4 block" />
+                </button>
                 <button
                   v-if="groupQuickAddTitle.trim()"
                   type="submit"

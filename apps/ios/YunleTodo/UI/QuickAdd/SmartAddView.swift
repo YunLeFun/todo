@@ -2,6 +2,7 @@ import FoundationModels
 import SwiftUI
 import UniformTypeIdentifiers
 #if os(iOS)
+import AVFoundation
 import PhotosUI
 import UIKit
 #elseif os(macOS)
@@ -24,8 +25,49 @@ private struct LocalTaskBatch {
     var tasks: [Item]
 }
 
+struct SmartAddButton: View {
+    let container: TodoAppContainer
+    @Binding var text: String
+    let origin: WorkspaceRoute
+    let preset: String?
+    @State private var presented = false
+
+    var body: some View {
+        Button { presented = true } label: { Image(systemName: "sparkles") }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("智能添加")
+            .sheet(isPresented: $presented) {
+                #if os(iOS)
+                NavigationStack { editor }
+                #else
+                editor
+                #endif
+            }
+    }
+
+    private var editor: some View {
+        SmartAddView(container: container, text: text, origin: origin,
+            preset: preset, onSaved: { text = "" }) { presented = false }
+    }
+}
+
 nonisolated struct SmartDraft: Decodable, Identifiable {
     let id = UUID()
+    let mutationId = UUID().uuidString.lowercased()
+    var listId: String?
+    var membership: String?
+    var inherited: [String] = []
+
+    static func matches(_ title: String, _ name: String) -> Bool {
+        let topics = [
+            ["购物", "采购", "买", "超市"], ["工作", "开会", "会议", "周报", "月报", "季度报告", "汇报"],
+            ["运动", "健身", "跑步", "游泳", "训练"], ["bug", "闪退", "崩溃", "修复"], ["学习", "复习", "背单词", "课程"],
+        ]
+        let text = title.lowercased()
+        return text.contains(name.lowercased()) || topics.contains { words in
+            words.contains(name.lowercased()) && words.contains { text.contains($0) }
+        }
+    }
     private enum CodingKeys: String, CodingKey { case title, date, time, important }
     var title: String
     var date: String
@@ -84,6 +126,17 @@ private enum SmartAddMembershipState: Equatable {
     case unavailable
 }
 
+private extension View {
+    @ViewBuilder
+    func smartAddSecondaryAction() -> some View {
+        #if os(iOS)
+        self.tint(Color.primary.opacity(0.78))
+        #else
+        self
+        #endif
+    }
+}
+
 struct SmartAddView: View {
     private static let maxInputLength = 2000
     private static let examples: [String] = [
@@ -94,14 +147,20 @@ struct SmartAddView: View {
 
     let container: TodoAppContainer
     @State var text: String
+    var origin: WorkspaceRoute? = nil
+    var preset: String? = nil
     var onSaved: (() -> Void)? = nil
     let close: () -> Void
 
+    @Environment(\.openURL) private var openURL
     @State private var drafts: [SmartDraft] = []
     @State private var busy = false
+    @State private var insufficient = false
     @State private var feedback = ""
+    @State private var showingCloudAccessAlert = false
     @State private var session: String?
     @State private var uid: String?
+    @State private var hasInitializedSession = false
     @State private var processingMode: SmartAddProcessingMode = SmartAddView.defaultProcessingMode()
     @State private var membershipState: SmartAddMembershipState = .unknown
     @State private var cloudImageState: SmartAddCloudImageCapabilityState = .unknown
@@ -111,6 +170,8 @@ struct SmartAddView: View {
     @State private var selectedPhotoItem: PhotosPickerItem? = nil
     @State private var showingCameraPicker = false
     @State private var pendingCameraTicket: SmartAddImageAcquisitionTicket? = nil
+    @State private var requestingCameraAccess = false
+    @State private var showingCameraPermissionAlert = false
     #elseif os(macOS)
     @State private var showingFileImporter = false
     @State private var isDropTargeted = false
@@ -193,11 +254,15 @@ struct SmartAddView: View {
                     }
 
                     if !feedback.isEmpty {
-                        errorBanner(feedback)
+                        TodoInlineNotice(message: feedback)
+                        if insufficient {
+                            AccountBalancesSection(container: container, actionOnly: true)
+                        }
                     }
                 }
                 .padding(16)
             }
+            .onChange(of: feedback) { _, value in if value.isEmpty { insufficient = false } }
             .scrollDismissesKeyboard(.interactively)
             .disabled(busy)
 
@@ -206,18 +271,22 @@ struct SmartAddView: View {
             }
         }
         #if os(iOS)
+        .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle(drafts.isEmpty ? "智能添加" : "核对待办")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(busy)
         .toolbar {
             if onSaved != nil {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消", action: close).disabled(busy)
+                    Button("取消", action: close)
+                        .smartAddSecondaryAction()
+                        .disabled(busy)
                 }
             }
             if drafts.isEmpty && typing {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { typing = false }
+                        .smartAddSecondaryAction()
                 }
             }
         }
@@ -241,26 +310,59 @@ struct SmartAddView: View {
                 }
             }
         }
-        .fullScreenCover(isPresented: $showingCameraPicker) {
-            SmartAddCameraPicker { data in
+        .fullScreenCover(isPresented: $showingCameraPicker, onDismiss: {
+            if let leftover = pendingCameraTicket {
+                pendingCameraTicket = nil
+                _ = imageSelection.failOrCancelAcquisition(
+                    leftover,
+                    currentUid: container.authSnapshot.uid,
+                    currentSessionId: container.authSnapshot.sessionId
+                )
+            }
+        }) {
+            SmartAddCameraPicker { result in
                 showingCameraPicker = false
                 let ticket = pendingCameraTicket
                 pendingCameraTicket = nil
                 guard let ticket else { return }
-                if let data {
-                    guard isValidAcquisition(ticket) else { return }
-                    Task {
-                        await compressAndAttachImage(ticket: ticket, rawData: data, name: "拍照图片")
-                    }
-                } else {
+                switch result {
+                case .cancelled:
                     _ = imageSelection.failOrCancelAcquisition(
                         ticket,
                         currentUid: container.authSnapshot.uid,
                         currentSessionId: container.authSnapshot.sessionId
                     )
+                case .failed:
+                    handleAcquisitionFailure(
+                        ticket: ticket,
+                        error: nil,
+                        fallbackMessage: "无法读取拍摄的照片，请重试"
+                    )
+                case .captured(let uiImage):
+                    guard isValidAcquisition(ticket) else {
+                        _ = imageSelection.failOrCancelAcquisition(
+                            ticket,
+                            currentUid: container.authSnapshot.uid,
+                            currentSessionId: container.authSnapshot.sessionId
+                        )
+                        return
+                    }
+                    Task {
+                        await compressAndAttachUIImage(ticket: ticket, image: uiImage, name: "拍照图片")
+                    }
                 }
             }
             .ignoresSafeArea()
+        }
+        .alert("无法使用相机", isPresented: $showingCameraPermissionAlert) {
+            if let settingsURL = URL(string: UIApplication.openSettingsURLString) {
+                Button("前往系统设置") {
+                    openURL(settingsURL)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("请在系统设置中允许云待办访问相机，以便拍摄笔记或日程表图片。")
         }
         #elseif os(macOS)
         .fileImporter(
@@ -271,18 +373,39 @@ struct SmartAddView: View {
             handleImportedImageFile(result)
         }
         #endif
+        .alert("云端识别暂不可用", isPresented: $showingCloudAccessAlert) {
+            if localAvailable {
+                Button("改用本机识别") {
+                    processingMode = .local
+                    recognize()
+                }
+            }
+            Button("继续编辑", role: .cancel) {}
+        } message: {
+            Text(localAvailable
+                ? "云端未授予识别权限。可改用本机处理，无需消耗 AI 点数。"
+                : "云端未授予识别权限。输入内容已保留，请稍后再试。")
+        }
         .interactiveDismissDisabled(busy)
         .onAppear {
+            guard !hasInitializedSession else { return }
+            hasInitializedSession = true
             uid = container.authSnapshot.uid
             session = container.authSnapshot.sessionId
             if container.authSnapshot.status == .authenticated {
                 _ = startPreflight(force: true)
-                if drafts.isEmpty {
+                if drafts.isEmpty && attachedImage == nil && !imageProcessing {
                     typing = true
                 }
             }
         }
         .onDisappear {
+            #if os(iOS)
+            if showingCameraPicker {
+                return
+            }
+            #endif
+            hasInitializedSession = false
             preflightTask?.cancel()
             preflightTask = nil
             clearImage()
@@ -290,6 +413,10 @@ struct SmartAddView: View {
         }
         .onChange(of: container.authSnapshot.uid) { _, newUid in
             if let existingUid = uid, newUid != existingUid {
+                hasInitializedSession = false
+                #if os(iOS)
+                showingCameraPicker = false
+                #endif
                 clearImage()
                 cloudImageState = .unknown
                 close()
@@ -303,6 +430,10 @@ struct SmartAddView: View {
         }
         .onChange(of: container.authSnapshot.sessionId) { _, newSession in
             if let existingSession = session, newSession != existingSession {
+                hasInitializedSession = false
+                #if os(iOS)
+                showingCameraPicker = false
+                #endif
                 clearImage()
                 cloudImageState = .unknown
                 close()
@@ -338,7 +469,7 @@ struct SmartAddView: View {
                         .padding(.vertical, 2)
                         .background(TodoColors.accent.opacity(0.14), in: Capsule())
                 }
-                Text(drafts.isEmpty ? "文字、语音或图片，自动拆分为待办" : "核对后添加到收集箱")
+                Text(drafts.isEmpty ? "文字、语音或图片，自动拆分为待办" : "核对清单和标签后添加")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -377,59 +508,29 @@ struct SmartAddView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(24)
+        #if os(iOS)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        #else
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+        #endif
     }
 
     private var inputContent: some View {
         VStack(alignment: .leading, spacing: 14) {
-            if membershipState == .notMember {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("智能添加仅对会员账号开放")
-                            .font(.subheadline.weight(.semibold))
-                        Text("若账号权益刚刚更新，可点击重新检查。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Button("重新检查") {
-                        _ = startPreflight(force: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+            if membershipState == .notMember || membershipState == .unavailable {
+                TodoInlineNotice(
+                    message: membershipState == .notMember
+                        ? "智能添加仅限会员使用。刚开通会员？请重新检查。"
+                        : "暂时无法验证会员身份，请检查网络连接。",
+                    actionTitle: "重新检查"
+                ) {
+                    feedback = ""
+                    _ = startPreflight(force: true)
                 }
-                .padding(12)
-                .background(TodoColors.importantAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(TodoColors.importantAmber.opacity(0.28), lineWidth: 1)
-                )
-            } else if usingCloud && attachedImage != nil && cloudImageState == .unavailable {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("暂时无法确认服务端识图能力")
-                            .font(.subheadline.weight(.semibold))
-                        Text("请先检查网络连接后重新检查。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    Button("重新检查") {
-                        _ = startPreflight(force: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                .padding(12)
-                .background(TodoColors.importantAmber.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(TodoColors.importantAmber.opacity(0.28), lineWidth: 1)
-                )
             }
 
             if localAvailable || processingMode == .local {
@@ -458,6 +559,10 @@ struct SmartAddView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.98)))
                 }
 
+                #if os(iOS)
+                Divider()
+                inputToolbar
+                #else
                 Divider()
                     .opacity(0.45)
 
@@ -486,8 +591,20 @@ struct SmartAddView: View {
                             .foregroundStyle(textCount > Self.maxInputLength ? TodoColors.overdueRed : .secondary)
                     }
                 }
+                #endif
             }
             .animation(.easeInOut(duration: 0.18), value: attachedImage != nil)
+            #if os(iOS)
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 6)
+            .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+            .overlay {
+                if textCount > Self.maxInputLength {
+                    RoundedRectangle(cornerRadius: 16).strokeBorder(TodoColors.overdueRed)
+                }
+            }
+            #else
             .padding(12)
             .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(
@@ -501,7 +618,6 @@ struct SmartAddView: View {
                         lineWidth: imageDropHighlighted ? 1.5 : 1
                     )
             )
-            #if os(macOS)
             .onDrop(of: [.image, .fileURL], isTargeted: $isDropTargeted) { providers in
                 handleDroppedProviders(providers)
             }
@@ -525,7 +641,11 @@ struct SmartAddView: View {
                                         .foregroundStyle(.secondary)
                                         .padding(.horizontal, 11)
                                         .padding(.vertical, 6)
+                                        #if os(iOS)
+                                        .background(Color(uiColor: .secondarySystemGroupedBackground), in: Capsule())
+                                        #else
                                         .background(Color.primary.opacity(0.04), in: Capsule())
+                                        #endif
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -541,7 +661,7 @@ struct SmartAddView: View {
             HStack(spacing: 8) {
                 Text("已识别 \(drafts.count) 条待办")
                     .font(.subheadline.weight(.semibold))
-                Text("收集箱")
+                Text("可逐条调整清单")
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 8)
@@ -550,15 +670,16 @@ struct SmartAddView: View {
                 Spacer()
                 if drafts.count < 20 {
                     Button("+ 加一条") {
-                        drafts.append(SmartDraft(title: "", date: "", time: "", important: false))
+                        drafts.append(route(SmartDraft(title: "", date: "", time: "", important: false)))
                     }
                     .font(.caption.weight(.medium))
                     .buttonStyle(.borderless)
+                    .smartAddSecondaryAction()
                 }
             }
 
             ForEach($drafts) { $draft in
-                SmartDraftCard(draft: $draft) {
+                SmartDraftCard(draft: $draft, container: container) {
                     remove(draft.id)
                 }
             }
@@ -573,7 +694,9 @@ struct SmartAddView: View {
 
     private var bottomActionBar: some View {
         VStack(alignment: .leading, spacing: 8) {
+            #if os(macOS)
             Divider()
+            #endif
             VStack(alignment: .leading, spacing: 10) {
                 Text(bottomDisclosureText)
                     .font(.caption)
@@ -606,6 +729,7 @@ struct SmartAddView: View {
                             feedback = ""
                         }
                         .buttonStyle(.bordered)
+                        .smartAddSecondaryAction()
                         .controlSize(.large)
                         .disabled(busy)
 
@@ -633,25 +757,10 @@ struct SmartAddView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
+            #if os(macOS)
             .background(.bar)
+            #endif
         }
-    }
-
-    private func errorBanner(_ message: String) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundStyle(TodoColors.overdueRed)
-            Text(message)
-                .font(.caption)
-                .foregroundStyle(TodoColors.overdueRed)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(10)
-        .background(TodoColors.overdueRed.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(TodoColors.overdueRed.opacity(0.25), lineWidth: 1)
-        )
     }
 
     private var imageDropHighlighted: Bool {
@@ -672,36 +781,85 @@ struct SmartAddView: View {
         )
     }
 
+    #if os(iOS)
+    private var inputToolbar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                imageActionRow.labelStyle(.titleAndIcon)
+                inputStatus
+            }
+            HStack(spacing: 8) {
+                imageActionRow.labelStyle(.iconOnly)
+                inputStatus
+            }
+            VStack(alignment: .trailing, spacing: 0) {
+                imageActionRow.labelStyle(.iconOnly)
+                inputStatus
+            }
+        }
+        .lineLimit(1)
+    }
+
+    @ViewBuilder
+    private var inputStatus: some View {
+        if !text.isEmpty {
+            HStack(spacing: 0) {
+                Text("\(textCount, format: .number.grouping(.never)) / \(Self.maxInputLength, format: .number.grouping(.never))")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(textCount > Self.maxInputLength ? TodoColors.overdueRed : .secondary)
+                Button {
+                    text = ""
+                    feedback = ""
+                } label: {
+                    Label("清空", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .foregroundStyle(.secondary)
+            }
+            .minimumScaleFactor(0.75)
+        }
+    }
+
+    private var imageActionRow: some View {
+        HStack(spacing: 12) {
+            imageActionControls
+            if imageProcessing {
+                ProgressView().controlSize(.mini)
+            }
+            Spacer(minLength: 0)
+        }
+        .font(.subheadline)
+        .buttonStyle(.borderless)
+        .smartAddSecondaryAction()
+        .disabled(busy || imageProcessing || requestingCameraAccess)
+    }
+    #endif
+
     @ViewBuilder
     private var imageActionControls: some View {
         #if os(iOS)
         PhotosPicker(selection: $selectedPhotoItem, matching: .images) {
-            SmartAddToolbarChip(title: attachedImage == nil ? "相册" : "换图", systemImage: "photo")
+            Label(attachedImage == nil ? "相册" : "换图", systemImage: "photo")
+                .frame(minWidth: 44, minHeight: 44)
         }
-        .buttonStyle(.plain)
-        .disabled(busy || imageProcessing)
 
         if UIImagePickerController.isSourceTypeAvailable(.camera) {
             Button {
-                typing = false
-                if let ticket = beginImageAcquisition() {
-                    pendingCameraTicket = ticket
-                    showingCameraPicker = true
-                }
+                openCamera()
             } label: {
-                SmartAddToolbarChip(title: "拍照", systemImage: "camera")
+                Label("拍照", systemImage: "camera")
+                    .frame(minWidth: 44, minHeight: 44)
             }
-            .buttonStyle(.plain)
-            .disabled(busy || imageProcessing)
         }
 
         Button {
-            pasteImageFromClipboard()
+            pasteFromClipboard()
         } label: {
-            SmartAddToolbarChip(title: "粘贴", systemImage: "doc.on.clipboard")
+            Label("粘贴", systemImage: "doc.on.clipboard")
+                .frame(minWidth: 44, minHeight: 44)
         }
-        .buttonStyle(.plain)
-        .disabled(busy || imageProcessing)
         #elseif os(macOS)
         Button {
             showingFileImporter = true
@@ -712,7 +870,7 @@ struct SmartAddView: View {
         .disabled(busy || imageProcessing)
 
         Button {
-            pasteImageFromClipboard()
+            pasteFromClipboard()
         } label: {
             SmartAddToolbarChip(title: "粘贴", systemImage: "doc.on.clipboard")
         }
@@ -721,6 +879,7 @@ struct SmartAddView: View {
         #endif
     }
 
+    #if os(macOS)
     private struct SmartAddToolbarChip: View {
         let title: String
         let systemImage: String
@@ -734,6 +893,7 @@ struct SmartAddView: View {
                 .background(Color.primary.opacity(0.06), in: Capsule())
         }
     }
+    #endif
 
     @ViewBuilder
     private func imagePreviewCard(_ image: PreparedSmartAddImage) -> some View {
@@ -758,7 +918,12 @@ struct SmartAddView: View {
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .foregroundStyle(.secondary)
+                    #if os(iOS)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(Rectangle())
+                    #else
                     .frame(width: 24, height: 24)
+                    #endif
             }
             .buttonStyle(.plain)
             .accessibilityLabel("移除图片")
@@ -832,6 +997,82 @@ struct SmartAddView: View {
         }
     }
 
+    #if os(iOS)
+    private func openCamera() {
+        guard !busy, !imageProcessing, !requestingCameraAccess else { return }
+        typing = false
+        feedback = ""
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            presentCameraPicker()
+        case .notDetermined:
+            requestingCameraAccess = true
+            let expectedUid = uid
+            let expectedSession = session
+            Task {
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                requestingCameraAccess = false
+                guard hasInitializedSession,
+                      let expectedUid,
+                      let expectedSession,
+                      isCurrentSession(uid: expectedUid, session: expectedSession)
+                else { return }
+                if granted {
+                    presentCameraPicker()
+                } else {
+                    showingCameraPermissionAlert = true
+                }
+            }
+        case .denied:
+            showingCameraPermissionAlert = true
+        case .restricted:
+            feedback = "当前设备受限制，无法使用相机"
+        @unknown default:
+            showingCameraPermissionAlert = true
+        }
+    }
+
+    private func presentCameraPicker() {
+        if let ticket = beginImageAcquisition() {
+            pendingCameraTicket = ticket
+            showingCameraPicker = true
+        }
+    }
+
+    private func compressAndAttachUIImage(
+        ticket: SmartAddImageAcquisitionTicket,
+        image: UIImage,
+        name: String
+    ) async {
+        let limit = SmartAddImageProcessor.resolveEffectiveMaxBytes(
+            serverMaxBytes: cloudImageState.capability?.maxImageBytes
+        )
+        do {
+            let prepared = try await Task.detached(priority: .userInitiated) {
+                let encoded = try SmartAddImageProcessor.encodeUIImageForPreparation(image)
+                return try SmartAddImageProcessor.prepareJPEG(from: encoded, maxBytes: limit)
+            }.value
+            guard isValidAcquisition(ticket) else {
+                _ = imageSelection.failOrCancelAcquisition(
+                    ticket,
+                    currentUid: container.authSnapshot.uid,
+                    currentSessionId: container.authSnapshot.sessionId
+                )
+                return
+            }
+            _ = imageSelection.completeAcquisition(
+                ticket,
+                image: prepared,
+                name: name,
+                currentUid: container.authSnapshot.uid,
+                currentSessionId: container.authSnapshot.sessionId
+            )
+        } catch {
+            handleAcquisitionFailure(ticket: ticket, error: error, fallbackMessage: "图片处理失败，请更换图片重试")
+        }
+    }
+    #endif
+
     private func compressAndAttachImage(
         ticket: SmartAddImageAcquisitionTicket,
         rawData: Data,
@@ -864,20 +1105,31 @@ struct SmartAddView: View {
         }
     }
 
-    private func pasteImageFromClipboard() {
+    private func pasteFromClipboard() {
         #if os(iOS)
-        guard UIPasteboard.general.hasImages, let image = UIPasteboard.general.image else {
-            feedback = "剪贴板中没有可用图片"
-            return
-        }
-        guard let ticket = beginImageAcquisition() else { return }
-        feedback = ""
-        if let pngData = image.pngData() {
-            Task { await compressAndAttachImage(ticket: ticket, rawData: pngData, name: "剪贴板图片") }
-        } else if let jpgData = image.jpegData(compressionQuality: 0.92) {
-            Task { await compressAndAttachImage(ticket: ticket, rawData: jpgData, name: "剪贴板图片") }
+        let pasteboard = UIPasteboard.general
+        if pasteboard.hasImages {
+            guard let image = pasteboard.image else {
+                feedback = "未能读取剪贴板图片，请允许粘贴权限后重试"
+                return
+            }
+            guard let ticket = beginImageAcquisition() else { return }
+            feedback = ""
+            Task { await compressAndAttachUIImage(ticket: ticket, image: image, name: "剪贴板图片") }
+        } else if pasteboard.hasStrings {
+            guard let rawString = pasteboard.string else {
+                feedback = "未能读取剪贴板文字，请允许粘贴权限后重试"
+                return
+            }
+            guard let merged = SmartAddClipboardHelper.mergePastedText(existing: text, pasted: rawString) else {
+                feedback = "剪贴板中没有可用文字或图片"
+                return
+            }
+            text = merged
+            feedback = ""
+            TodoFeedbackEngine.shared.playLightTap()
         } else {
-            handleAcquisitionFailure(ticket: ticket, error: nil, fallbackMessage: "无法读取剪贴板中的图片")
+            feedback = "剪贴板中没有可用文字或图片"
         }
         #elseif os(macOS)
         let pasteboard = NSPasteboard.general
@@ -919,7 +1171,15 @@ struct SmartAddView: View {
             }
             return
         }
-        feedback = "剪贴板中没有可用图片"
+        if let pasted = pasteboard.string(forType: .string),
+           let merged = SmartAddClipboardHelper.mergePastedText(existing: text, pasted: pasted)
+        {
+            text = merged
+            feedback = ""
+            TodoFeedbackEngine.shared.playLightTap()
+            return
+        }
+        feedback = "剪贴板中没有可用文字或图片"
         #endif
     }
 
@@ -1134,7 +1394,8 @@ struct SmartAddView: View {
                 return
             }
             guard resolvedMembership == .member else {
-                feedback = resolvedMembership == .unavailable ? "暂时无法验证会员身份" : "智能添加仅限会员使用"
+                // The membership notice already offers a fresh check.
+                if resolvedMembership == .unknown { feedback = "请先登录会员账号" }
                 return
             }
 
@@ -1252,15 +1513,47 @@ struct SmartAddView: View {
                     feedback = "未能识别有效待办，请缩短内容或明确日期后重试"
                     return
                 }
-                drafts = results
+                drafts = results.map(route)
             } catch let failure as SmartAddImageError {
                 feedback = failure.errorDescription ?? "图片文字识别失败，请重试"
             } catch let failure as TodoApiError {
-                feedback = failure.message
+                guard isCurrentSession(uid: uid, session: session) else { return }
+                if SmartAddSubmissionPolicy.isCloudAccessDenied(failure) {
+                    showingCloudAccessAlert = true
+                } else if failure.code == "membership_required" {
+                    membershipState = .notMember
+                } else {
+                    insufficient = failure.status == 402 && failure.code == "ai_points_insufficient"
+                    feedback = failure.message
+                }
             } catch {
                 feedback = "验证或识别失败，请检查网络或缩短内容后重试"
             }
         }
+    }
+
+    private func route(_ input: SmartDraft) -> SmartDraft {
+        var draft = input
+        var candidates: [String] = []
+        let shared = container.sharedListsStore
+        switch origin {
+        case .shared(let id):
+            draft.listId = id
+            draft.membership = shared.currentMembershipInstanceId(for: id) ?? ""
+            let snapshot = shared.snapshotsByListId[id]
+            candidates = (snapshot?.list.groupTags ?? []) + (snapshot?.tasks.flatMap { $0.value?.tags ?? [] } ?? [])
+        default:
+            if case let .personal(.customList(id)) = origin {
+                draft.listId = id
+            } else {
+                let matches = container.repository.snapshot.lists.filter { SmartDraft.matches(input.title, $0.value.title) }
+                if matches.count == 1 { draft.listId = matches.first?.id }
+            }
+            candidates = container.repository.snapshot.tasks.filter { $0.value.listId == draft.listId }.flatMap { $0.value.tags }
+        }
+        let suggestions = TodoTagHelper.readTaskTags(candidates).filter { SmartDraft.matches(input.title, $0) }
+        draft.inherited = TodoTagHelper.readTaskTags((preset.map { [$0] } ?? []) + suggestions.prefix(2))
+        return draft
     }
 
     private func saveDrafts() {
@@ -1274,24 +1567,60 @@ struct SmartAddView: View {
                 close()
                 return
             }
-            if drafts.contains(where: { !$0.time.isEmpty }) {
+            if drafts.contains(where: { $0.membership == nil && !$0.time.isEmpty }) {
                 _ = await container.notificationScheduler.requestAuthorizationIfNeeded()
             }
             guard isCurrentSession(uid: uid, session: session) else { return }
 
+            var savedCount = 0
+            var hasDatedTask = false
             while let draft = drafts.first {
-                let cleanTitle = draft.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard isCurrentSession(uid: uid, session: session) else { return }
+                let parsed = TodoTagHelper.parseQuickAddTags(draft.title)
+                let tags = Array(TodoTagHelper.readTaskTags(parsed.tags + draft.inherited).prefix(10))
+                guard !parsed.title.isEmpty else { feedback = "请输入待办标题"; return }
+                if let membership = draft.membership {
+                    let shared = container.sharedListsStore
+                    guard let id = draft.listId, shared.currentMembershipInstanceId(for: id) == membership else {
+                        feedback = "共享清单成员状态已改变，请重新选择清单"; return
+                    }
+                    let value = SharedTaskValue(title: parsed.title, status: "notStarted",
+                        importance: draft.isImportant ? "high" : "normal", body: nil,
+                        dueDateTime: draft.date.isEmpty ? nil : SharedTaskDueDate(dateTime: draft.date + "T00:00:00.0000000", timeZone: "UTC"),
+                        checklistItems: nil, linkedResources: nil, assigneeUid: nil, tags: tags)
+                    do {
+                        _ = try await shared.mutateTask(listId: id, taskId: draft.id.uuidString.lowercased(),
+                            expectedVersion: 0, value: value, mutationId: draft.mutationId,
+                            expectedUid: uid, expectedSessionId: session)
+                    } catch { feedback = error.localizedDescription; return }
+                    guard isCurrentSession(uid: uid, session: session), drafts.first?.id == draft.id else { return }
+                    drafts.removeFirst()
+                    savedCount += 1
+                    continue
+                }
+                if let id = draft.listId, !container.repository.snapshot.lists.contains(where: { $0.id == id }) {
+                    feedback = "清单已移除，请重新选择"; return
+                }
+                let hasDate = !draft.date.isEmpty || draft.reminder != nil
                 guard container.repository.createTask(
-                    title: cleanTitle,
+                    title: parsed.title, listId: draft.listId,
                     important: draft.isImportant,
                     dueDateKey: draft.date.isEmpty ? nil : draft.date,
                     reminderDateTime: draft.reminder,
-                    isReminderOn: draft.reminder != nil
+                    isReminderOn: draft.reminder != nil, tags: tags
                 ) != nil else {
                     feedback = container.repository.lastActionError ?? "保存失败，请检查剩余待办后重试"
                     return
                 }
+                savedCount += 1
+                if hasDate {
+                    hasDatedTask = true
+                }
                 drafts.removeFirst()
+            }
+            if savedCount > 0 {
+                TodoFeedbackEngine.shared.playMediumTap()
+                container.notifySmartAddSaved(count: savedCount, hasDatedTask: hasDatedTask, uid: uid)
             }
             container.reconcileLocalReminders()
             container.scheduleSync(debounced: false)
@@ -1308,6 +1637,33 @@ private struct SmartDraftCard: View {
     }
 
     @Binding var draft: SmartDraft
+    let container: TodoAppContainer
+
+    private func choose(_ id: String?, _ membership: String? = nil) {
+        draft.listId = id
+        draft.membership = membership
+        draft.inherited = []
+        activePicker = nil
+    }
+
+    private var targetMenu: some View {
+        let shared = container.sharedListsStore.lists
+        let personal = container.repository.snapshot.lists
+        let title = draft.membership != nil
+            ? "共享 · " + (shared.first { $0.id == draft.listId }?.title ?? "不可用")
+            : personal.first { $0.id == draft.listId }?.value.title ?? (draft.listId == nil ? "收集箱" : "清单不可用")
+        return VStack(alignment: .leading, spacing: 4) {
+            Menu {
+                Button("收集箱") { choose(nil) }
+                ForEach(personal) { list in Button(list.value.title) { choose(list.id) } }
+                ForEach(shared) { list in Button("共享 · " + list.title) { choose(list.id, list.membershipInstanceId) } }
+            } label: { Label(title, systemImage: "list.bullet") }
+            ForEach(draft.inherited, id: \.self) { tag in
+                Button("#" + tag + " ×") { draft.inherited.removeAll { $0 == tag } }.buttonStyle(.borderless)
+            }
+            if draft.membership != nil { Text("成员可见 · 仅保存日期，不设提醒").foregroundStyle(.secondary) }
+        }.font(.caption)
+    }
     let onRemove: () -> Void
     @State private var activePicker: ActivePicker? = nil
 
@@ -1328,7 +1684,11 @@ private struct SmartDraftCard: View {
                 } label: {
                     Image(systemName: draft.isImportant ? "star.fill" : "star")
                         .foregroundStyle(draft.isImportant ? TodoColors.importantAmber : Color.secondary)
+                        #if os(iOS)
+                        .frame(minWidth: 36, minHeight: 36)
+                        #else
                         .frame(width: 30, height: 30)
+                        #endif
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1337,97 +1697,38 @@ private struct SmartDraftCard: View {
                 Button(action: onRemove) {
                     Image(systemName: "xmark.circle.fill")
                         .foregroundStyle(.secondary.opacity(0.65))
+                        #if os(iOS)
+                        .frame(minWidth: 36, minHeight: 36)
+                        #else
                         .frame(width: 28, height: 28)
+                        #endif
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("移除")
             }
 
+            targetMenu
+            #if os(iOS)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    dateCapsule
+                    if draft.membership == nil { timeCapsule }
+                    Spacer(minLength: 0)
+                }
+                VStack(alignment: .leading, spacing: 8) {
+                    dateCapsule
+                    if draft.membership == nil { timeCapsule }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            #else
             HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            if activePicker == .date {
-                                activePicker = nil
-                            } else {
-                                if draft.date.isEmpty { draft.setDate(Date()) }
-                                activePicker = .date
-                            }
-                        }
-                    } label: {
-                        Label(dateLabel, systemImage: "calendar")
-                            .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.plain)
-
-                    if !draft.date.isEmpty {
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                draft.setDate(nil)
-                                activePicker = nil
-                            }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
-                                .padding(2)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除日期")
-                    }
-                }
-                .foregroundStyle(draft.date.isEmpty ? .secondary : TodoColors.accent)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    (draft.date.isEmpty ? Color.primary.opacity(0.05) : TodoColors.accent.opacity(0.14)),
-                    in: Capsule()
-                )
-
-                HStack(spacing: 5) {
-                    Button {
-                        withAnimation(.snappy(duration: 0.2)) {
-                            if activePicker == .time {
-                                activePicker = nil
-                            } else {
-                                if draft.time.isEmpty { draft.enableReminder() }
-                                activePicker = .time
-                            }
-                        }
-                    } label: {
-                        Label(
-                            draft.time.isEmpty ? "添加提醒" : draft.time,
-                            systemImage: draft.time.isEmpty ? "bell" : "bell.fill"
-                        )
-                        .font(.caption.weight(.medium))
-                    }
-                    .buttonStyle(.plain)
-
-                    if !draft.time.isEmpty {
-                        Button {
-                            withAnimation(.snappy(duration: 0.2)) {
-                                draft.time = ""
-                                if activePicker == .time { activePicker = nil }
-                            }
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption2.weight(.semibold))
-                                .padding(2)
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("清除提醒")
-                    }
-                }
-                .foregroundStyle(draft.time.isEmpty ? .secondary : TodoColors.plannedPurple)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    (draft.time.isEmpty ? Color.primary.opacity(0.05) : TodoColors.plannedPurple.opacity(0.14)),
-                    in: Capsule()
-                )
-
+                dateCapsule
+                if draft.membership == nil { timeCapsule }
                 Spacer()
             }
+            #endif
 
             if activePicker == .date {
                 VStack(alignment: .trailing, spacing: 6) {
@@ -1449,6 +1750,7 @@ private struct SmartDraftCard: View {
                     }
                     .font(.caption)
                     .buttonStyle(.borderless)
+                    .smartAddSecondaryAction()
                 }
                 .padding(.top, 4)
             } else if activePicker == .time {
@@ -1472,25 +1774,125 @@ private struct SmartDraftCard: View {
                     }
                     .font(.caption)
                     .buttonStyle(.borderless)
+                    .smartAddSecondaryAction()
                 }
                 .padding(.top, 4)
             }
         }
         .padding(12)
+        #if os(iOS)
+        .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        #else
         .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.09), lineWidth: 1)
         )
+        #endif
+    }
+
+    private var dateCapsule: some View {
+        HStack(spacing: 5) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    if activePicker == .date {
+                        activePicker = nil
+                    } else {
+                        if draft.date.isEmpty { draft.setDate(Date()) }
+                        activePicker = .date
+                    }
+                }
+            } label: {
+                Label(dateLabel, systemImage: "calendar")
+                    .font(.caption.weight(.medium))
+                    .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+
+            if !draft.date.isEmpty {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        draft.setDate(nil)
+                        activePicker = nil
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .padding(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除日期")
+            }
+        }
+        .foregroundStyle(draft.date.isEmpty ? .secondary : TodoColors.accent)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            (draft.date.isEmpty ? Color.primary.opacity(0.05) : TodoColors.accent.opacity(0.14)),
+            in: Capsule()
+        )
+    }
+
+    private var timeCapsule: some View {
+        HStack(spacing: 5) {
+            Button {
+                withAnimation(.snappy(duration: 0.2)) {
+                    if activePicker == .time {
+                        activePicker = nil
+                    } else {
+                        if draft.time.isEmpty { draft.enableReminder() }
+                        activePicker = .time
+                    }
+                }
+            } label: {
+                Label(
+                    draft.time.isEmpty ? "添加提醒" : draft.time,
+                    systemImage: draft.time.isEmpty ? "bell" : "bell.fill"
+                )
+                .font(.caption.weight(.medium))
+                .lineLimit(1)
+            }
+            .buttonStyle(.plain)
+
+            if !draft.time.isEmpty {
+                Button {
+                    withAnimation(.snappy(duration: 0.2)) {
+                        draft.time = ""
+                        if activePicker == .time { activePicker = nil }
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption2.weight(.semibold))
+                        .padding(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清除提醒")
+            }
+        }
+        .foregroundStyle(draft.time.isEmpty ? .secondary : TodoColors.plannedPurple)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(
+            (draft.time.isEmpty ? Color.primary.opacity(0.05) : TodoColors.plannedPurple.opacity(0.14)),
+            in: Capsule()
+        )
     }
 }
 
 #if os(iOS)
+private enum SmartAddCameraResult {
+    case captured(UIImage)
+    case cancelled
+    case failed
+}
+
 private struct SmartAddCameraPicker: UIViewControllerRepresentable {
-    let onPicked: (Data?) -> Void
+    let onResult: (SmartAddCameraResult) -> Void
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onPicked: onPicked)
+        Coordinator(onResult: onResult)
     }
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
@@ -1503,22 +1905,25 @@ private struct SmartAddCameraPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
 
     final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
-        let onPicked: (Data?) -> Void
+        let onResult: (SmartAddCameraResult) -> Void
 
-        init(onPicked: @escaping (Data?) -> Void) {
-            self.onPicked = onPicked
+        init(onResult: @escaping (SmartAddCameraResult) -> Void) {
+            self.onResult = onResult
         }
 
         func imagePickerController(
             _ picker: UIImagePickerController,
             didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]
         ) {
-            let image = info[.originalImage] as? UIImage
-            onPicked(image?.jpegData(compressionQuality: 0.92))
+            if let image = info[.originalImage] as? UIImage {
+                onResult(.captured(image))
+            } else {
+                onResult(.failed)
+            }
         }
 
         func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-            onPicked(nil)
+            onResult(.cancelled)
         }
     }
 }

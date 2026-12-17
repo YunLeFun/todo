@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct MacSharedListView: View {
+    let container: TodoAppContainer
     let listId: String
     @Bindable var store: SharedListsStore
     @Binding var searchText: String
@@ -230,6 +231,7 @@ struct MacSharedListView: View {
                                     Section {
                                         if activeGroupQuickAddId == bucket.id {
                                             HStack(spacing: 8) {
+                                                SmartAddButton(container: container, text: $groupQuickAddTitle, origin: .shared(listId), preset: bucket.tag)
                                                 TextField(
                                                     bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类共享待办…",
                                                     text: $groupQuickAddTitle
@@ -402,6 +404,7 @@ struct MacSharedListView: View {
                             Image(systemName: "plus.circle.fill")
                                 .font(.title3)
                                 .foregroundStyle(TodoColors.inboxTeal)
+                            SmartAddButton(container: container, text: $quickAddTitle, origin: .shared(listId), preset: selectedTag)
                             TextField("添加共享待办…", text: $quickAddTitle)
                                 .textFieldStyle(.plain)
                                 .focused($isQuickAddFocused)

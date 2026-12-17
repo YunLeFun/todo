@@ -205,6 +205,7 @@ struct MacTodoTaskListView: View {
                     Section {
                         if activeGroupQuickAddId == bucket.id {
                             HStack(spacing: 8) {
+                                SmartAddButton(container: container, text: $groupQuickAddTitle, origin: .personal(filter), preset: bucket.tag)
                                 TextField(
                                     bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类待办…",
                                     text: $groupQuickAddTitle
@@ -517,6 +518,7 @@ struct MacTodoTaskListView: View {
                     .font(.title3)
                     .foregroundStyle(MacTodoFilterHelper.tint(for: filter))
 
+                SmartAddButton(container: container, text: $quickAddTitle, origin: .personal(filter), preset: selectedTag)
                 TextField("添加待办…", text: $quickAddTitle)
                     .textFieldStyle(.plain)
                     .focused($isQuickAddFocused)

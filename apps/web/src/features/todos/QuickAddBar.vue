@@ -22,6 +22,7 @@ const props = withDefaults(defineProps<Props>(), {
 
 const emit = defineEmits<{
   blurEmpty: []
+  smart: [payload: { text: string, clear: () => void }]
 }>()
 
 const store = useTodoStore()
@@ -354,6 +355,9 @@ defineExpose({ focus })
         class="text-sm text-fg outline-none bg-transparent flex-1 min-w-0 placeholder:text-fg-subtle disabled:opacity-55 disabled:cursor-not-allowed"
         @keydown="handleInputKeydown"
       >
+      <button type="button" aria-label="智能添加" class="text-brand p-1" @click="emit('smart', { text: title, clear: () => { title = '' } })">
+        <span class="i-lucide-sparkles size-4 block" />
+      </button>
       <span
         v-for="tag in parsedPreview.tags.slice(0, 3)"
         :key="tag"

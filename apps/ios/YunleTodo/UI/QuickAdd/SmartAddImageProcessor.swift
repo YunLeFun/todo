@@ -1,6 +1,9 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+#if os(iOS)
+import UIKit
+#endif
 import UniformTypeIdentifiers
 import Vision
 
@@ -43,6 +46,10 @@ nonisolated enum SmartAddSubmissionDecision: Equatable, Sendable {
 }
 
 nonisolated enum SmartAddSubmissionPolicy {
+    static func isCloudAccessDenied(_ error: TodoApiError) -> Bool {
+        error.status == 403 && error.code == "ai_authorization_required"
+    }
+
     static func canRecognize(
         busy: Bool,
         imageProcessing: Bool,
@@ -99,11 +106,11 @@ nonisolated enum SmartAddSubmissionPolicy {
                 return "暂时无法确认服务端识图能力，请点击「重新检查」"
             case .resolved(let capability):
                 return capability.enabled
-                    ? "图片已去除位置等元数据，仅用于云端识别，不保存原图"
-                    : "先在本地提取图片文字，仅发送文字至云端拆解，不上传原图"
+                    ? "图片已移除位置等元数据，云端不保存原图。识别可能消耗 AI 点数"
+                    : "仅发送本机提取的文字，不上传原图。云端识别可能消耗 AI 点数"
             }
         }
-        return "云端拆解，保存前可逐项核对"
+        return "云端识别可能消耗 AI 点数，保存前可核对"
     }
 
     static func decideSubmission(
@@ -457,7 +464,7 @@ nonisolated enum SmartAddImageProcessor {
         return data as Data
     }
 
-    private static func finalize(data: Data, width: Int, height: Int) -> PreparedSmartAddImage {
+    static func finalize(data: Data, width: Int, height: Int) -> PreparedSmartAddImage {
         PreparedSmartAddImage(
             jpegData: data,
             dataURL: "data:image/jpeg;base64,\(data.base64EncodedString())",
@@ -465,5 +472,84 @@ nonisolated enum SmartAddImageProcessor {
             height: height,
             sizeBytes: data.count
         )
+    }
+
+    #if os(iOS)
+    static func encodeUIImageForPreparation(_ image: UIImage) throws -> Data {
+        let pixelWidth: Int
+        let pixelHeight: Int
+        let hasAlpha: Bool
+
+        if let cgImage = image.cgImage {
+            pixelWidth = cgImage.width
+            pixelHeight = cgImage.height
+            switch cgImage.alphaInfo {
+            case .none, .noneSkipFirst, .noneSkipLast:
+                hasAlpha = false
+            default:
+                hasAlpha = true
+            }
+        } else {
+            pixelWidth = Int((image.size.width * image.scale).rounded())
+            pixelHeight = Int((image.size.height * image.scale).rounded())
+            hasAlpha = false
+        }
+
+        guard pixelWidth >= 1, pixelHeight >= 1 else {
+            throw SmartAddImageError.invalidImage
+        }
+        if pixelWidth > maxSourceDimension || pixelHeight > maxSourceDimension || pixelWidth * pixelHeight > maxSourcePixels {
+            throw SmartAddImageError.dimensionsTooLarge
+        }
+
+        if !hasAlpha {
+            guard let jpeg = image.jpegData(compressionQuality: 0.90), !jpeg.isEmpty else {
+                throw SmartAddImageError.invalidImage
+            }
+            return jpeg
+        }
+
+        if max(pixelWidth, pixelHeight) <= targetMaxEdge,
+           let png = image.pngData(),
+           !png.isEmpty,
+           png.count <= maxSourceImageBytes
+        {
+            return png
+        }
+
+        let orientedWidth = image.size.width > 0 ? Double(image.size.width * image.scale) : Double(pixelWidth)
+        let orientedHeight = image.size.height > 0 ? Double(image.size.height * image.scale) : Double(pixelHeight)
+        let longest = max(orientedWidth, orientedHeight)
+        let scaleFactor = longest > Double(targetMaxEdge) ? Double(targetMaxEdge) / longest : 1.0
+        let targetSize = CGSize(
+            width: max(1, (orientedWidth * scaleFactor).rounded()),
+            height: max(1, (orientedHeight * scaleFactor).rounded())
+        )
+
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        format.opaque = true
+        let renderer = UIGraphicsImageRenderer(size: targetSize, format: format)
+        let jpeg = renderer.jpegData(withCompressionQuality: 0.90) { ctx in
+            ctx.cgContext.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.cgContext.fill(CGRect(origin: .zero, size: targetSize))
+            image.draw(in: CGRect(origin: .zero, size: targetSize))
+        }
+        guard !jpeg.isEmpty else {
+            throw SmartAddImageError.compressionFailed
+        }
+        return jpeg
+    }
+    #endif
+}
+
+nonisolated enum SmartAddClipboardHelper {
+    static func mergePastedText(existing: String, pasted: String) -> String? {
+        let trimmed = pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if existing.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return trimmed
+        }
+        return existing.hasSuffix("\n") ? "\(existing)\(trimmed)" : "\(existing)\n\(trimmed)"
     }
 }

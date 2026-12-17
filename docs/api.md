@@ -141,9 +141,35 @@ pnpm docs:openapi
 - **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。
 
+## 账户余额与明细
+
+官方五端登录后在账号菜单或设置页通过云乐坊 SDK 请求 `GET https://api.yunle.fun/v1/account/balances`。主站仅在余额和下述两个消耗只读接口接受具有 `todos:read` 的官方待办客户端令牌。返回当前用户的 `uid`、整数云币 `coin` 和扣除预留后的 `availableMicroPoints`（每 1000 单位为 1 AI 点数）。查询失败显示「—」，切换账号后丢弃旧请求。自建部署不请求主站余额。
+
+- `GET /v1/account/usage/summary` 按上海自然月（毫秒时间戳，左闭右开）统计，`aiPoints` 含实际扣款、退款、净消耗和交易笔数。净消耗为扣款减退款，最低为零。
+- `GET /v1/account/usage/transactions?limit=20&cursor=…` 按时间倒序返回正额结算和退款，排除预留、释放及零额结算。展示变化量为 `-chargedMicroPoints / 1000`。每页最多 50 条，使用返回的 `nextCursor` 继续，空值表示结束。
+
+两者均返回 `schemaVersion: 1`、`uid` 和 `business`。服务端按已验证的令牌确定业务，待办五端只能查看本人 `todo`（文字）和 `todo-vision`（图片），不能通过查询参数扩大范围。切换会话立即取消请求、清除缓存和游标。仅当智能添加返回 402 且错误码为 `ai_points_insufficient` 时显示查看余额入口。
+
+[账户明细](https://www.yunle.fun/wallet?view=history&asset=ai-points) 使用浏览器当前登录的云乐坊账号，支持切换 AI 点数和云币。链接不携带令牌。余额只供展示，智能添加的会员校验与扣点仍由服务端执行。
+
 ## 会员智能添加
 
 `POST /v1/todos/smart-add` 需要 `todos:write` 和有效的 `member` 身份，统一支持**纯文本识别**与 **JPEG 识图添加**，且两种形态共用单账号并发互斥与 10 秒冷却控制（多实例部署应在网关或反向代理另设全局限流与请求体大小限制）。请勿将模型密钥放到 Web 或原生客户端。
+
+### 草稿归属与确认
+
+五端在本地对识别后的标题做清单名、标签名和常用关键词匹配。识别请求不附带清单目录、标签库、成员信息或历史任务。用户输入和图片本身含有的内容仍按所选识别模式处理。客户端只读取模型返回的标题、日期、时间和重要程度，模型不能指定写入目标。
+
+| 场景 | 预期结果 |
+| --- | --- |
+| 已有「工作」「购物」，全局输入“开会、买牛奶” | 拆出两条后分别建议「工作」「购物」 |
+| “买开会用的水”同时匹配两张清单，或没有匹配 | 留在收集箱 |
+| 在具体清单添加 | 默认当前清单，全局匹配不自动选择共享清单 |
+| 从共享项目的 iOS 分组输入“修复闪退”，项目已有 Bug 标签 | 继承 iOS 并建议 Bug，确认前标明成员可见 |
+| 手动切换目标 | 清除继承和推荐标签，保留标题里显式填写的 `#标签` |
+| 保存时断网或权限变化 | 停在失败项，移除已成功项。同一弹窗内重试共享项复用任务 ID 和 `mutationId`，不重新请求识别 |
+
+每条草稿最多推荐两个已有标签，可移除。共享待办只保存截止日期，不写入个人提醒。手动选择共享清单后，保存前请检查标题和标签是否适合向成员公开。
 
 ### 纯文本智能添加
 

@@ -205,6 +205,8 @@ struct MacAccountSettingsView: View {
                 }
             }
 
+            AccountBalancesSection(container: container)
+
             if auth.status == .authenticated && guestCount > 0 {
                 Section("本机离线数据合并") {
                     Text("检测到本机离线分区中有 \(guestCount) 项清单或待办。")

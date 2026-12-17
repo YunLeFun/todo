@@ -1,5 +1,12 @@
 package `fun`.yunle.todo.ui
 
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import `fun`.yunle.todo.data.shared.SharedListsRepository
+import `fun`.yunle.todo.data.shared.SharedListsUiState
+import `fun`.yunle.todo.data.shared.SharedTaskValue
+import `fun`.yunle.todo.data.shared.SharedTaskDueDate
+import `fun`.yunle.todo.data.model.TodoTagHelper
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -119,6 +126,10 @@ private val SMART_ADD_EXAMPLES = listOf(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SmartAddSheet(
+    origin: TodoFilter,
+    preset: String?,
+    shared: SharedListsRepository?,
+    inventory: SharedListsUiState,
     repository: TodoRepository,
     authManager: TodoAuthManager,
     initialText: String = "",
@@ -134,11 +145,28 @@ fun SmartAddSheet(
     val authSnapshot by authManager.snapshot.collectAsState()
     val repoSnapshot by repository.snapshot.collectAsState()
 
+    val start = remember { origin }
+    val memberships = remember { inventory.lists.associate { it.id to it.membershipInstanceId } }
+
+    fun route(draft: SmartAddDraft): SmartAddDraft {
+        val sharedId = (start as? TodoFilter.SharedList)?.listId
+        val id = sharedId ?: (start as? TodoFilter.CustomList)?.listId
+            ?: repoSnapshot.lists.singleOrNull { draft.matches(it.value.title) }?.id
+        val candidates = if (sharedId != null) {
+            val snapshot = inventory.snapshotsByListId[sharedId]
+            snapshot?.list?.groupTags.orEmpty() + snapshot?.tasks.orEmpty().flatMap { it.value?.tags.orEmpty() }
+        } else repoSnapshot.tasks.filter { it.value.listId == id }.flatMap { it.value.tags }
+        val inherited = listOfNotNull(preset) + candidates.distinct().filter(draft::matches).take(2)
+        return draft.copy(targetList = id, membership = sharedId?.let { memberships[it].orEmpty() },
+            inherited = TodoTagHelper.readTaskTags(inherited))
+    }
+
     var targetUid by rememberSaveable { mutableStateOf(expectedUid ?: authSnapshot.uid) }
     var targetSessionId by rememberSaveable { mutableStateOf(expectedSessionId ?: authSnapshot.sessionId) }
     var text by remember { mutableStateOf(initialText) }
     var drafts by remember { mutableStateOf<List<SmartAddDraft>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
+    var insufficient by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var membershipState by remember { mutableStateOf(SmartAddMembershipState.UNKNOWN) }
     var cloudImageCapability by remember { mutableStateOf<TodoSmartAddImageCapability?>(null) }
@@ -450,9 +478,13 @@ fun SmartAddSheet(
                     dismissSheet()
                     return@launch
                 }
-                drafts = tasks
+                drafts = tasks.map(::route)
             } catch (e: Exception) {
+                if (!isCurrentSession(uid, sessionId)) return@launch
                 errorMessage = e.message?.takeIf { it.isNotBlank() } ?: "识别失败，请稍后重试"
+                insufficient = errorMessage.takeIf {
+                    e is `fun`.yunle.todo.data.sync.TodoApiException && e.status == 402 && e.code == "ai_points_insufficient"
+                }
             } finally {
                 busy = false
             }
@@ -473,34 +505,47 @@ fun SmartAddSheet(
 
         busy = true
         errorMessage = null
-        if (drafts.any { it.time.isNotEmpty() }) {
+        if (drafts.any { it.membership == null && it.time.isNotEmpty() }) {
             ensureNotificationPermissionIfNeeded()
         }
 
-        var remaining = drafts
-        var savedCount = 0
-        while (remaining.isNotEmpty()) {
-            val draft = remaining.first()
-            val reminder = draft.toReminderDateTime()
-            val created = repository.createTask(
-                title = draft.title.trim(),
-                listId = null,
-                important = draft.important,
-                dueDateKey = draft.date.ifEmpty { null },
-                reminderDateTime = reminder,
-                isReminderOn = reminder != null,
-            )
-            if (created == null) {
-                drafts = remaining
+        scope.launch {
+            var count = 0
+            try {
+                while (drafts.isNotEmpty()) {
+                    if (!isCurrentSession(uid, targetSessionId)) return@launch
+                    val draft = drafts.first()
+                    val parsed = TodoTagHelper.parseQuickAddTags(draft.title)
+                    require(parsed.title.isNotEmpty()) { "请输入待办标题" }
+                    val tags = TodoTagHelper.readTaskTags(parsed.tags + draft.inherited).take(10)
+                    val id = draft.targetList
+                    if (draft.membership != null) {
+                        require(shared != null && id != null && shared.state.value.lists.any {
+                            it.id == id && it.membershipInstanceId == draft.membership
+                        }) { "共享清单成员状态已改变，请重新选择清单" }
+                        val value = SharedTaskValue(title = parsed.title, status = "notStarted",
+                            importance = if (draft.important) "high" else "normal", tags = tags,
+                            dueDateTime = draft.date.takeIf { it.isNotEmpty() }?.let { SharedTaskDueDate(it + "T00:00:00", "UTC") })
+                        shared.mutateTask(id, draft.id, 0, value, draft.mutationId,
+                            expectedUid = uid, expectedSessionId = targetSessionId)
+                    } else {
+                        require(id == null || repository.snapshot.value.lists.any { it.id == id }) { "清单已移除，请重新选择" }
+                        val reminder = draft.toReminderDateTime()
+                        check(repository.createTask(title = parsed.title, listId = id, tags = tags,
+                            important = draft.important, dueDateKey = draft.date.ifEmpty { null },
+                            reminderDateTime = reminder, isReminderOn = reminder != null) != null) { "保存失败，请检查剩余待办后重试" }
+                    }
+                    if (!isCurrentSession(uid, targetSessionId)) return@launch
+                    drafts = drafts.drop(1)
+                    count++
+                }
+                onSaved(count)
+            } catch (e: Exception) {
+                errorMessage = e.message ?: "保存失败，请重试"
+            } finally {
                 busy = false
-                errorMessage = "保存失败，请检查剩余待办后重试"
-                return
             }
-            remaining = remaining.drop(1)
-            savedCount += 1
         }
-        busy = false
-        onSaved(savedCount)
     }
 
     ModalBottomSheet(
@@ -560,7 +605,7 @@ fun SmartAddSheet(
                         text = if (drafts.isEmpty()) {
                             "文字、语音或图片，自动拆分为待办"
                         } else {
-                            "核对后添加到收集箱"
+                            "核对清单和标签后添加"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -883,7 +928,7 @@ fun SmartAddSheet(
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                             ) {
                                 Text(
-                                    text = "收集箱",
+                                    text = "可逐条调整清单",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
@@ -893,7 +938,7 @@ fun SmartAddSheet(
                         if (drafts.size < 20) {
                             TextButton(
                                 onClick = {
-                                    drafts = drafts + SmartAddDraft(title = "")
+                                    drafts = drafts + route(SmartAddDraft(title = ""))
                                 },
                                 enabled = !busy,
                             ) {
@@ -903,6 +948,35 @@ fun SmartAddSheet(
                     }
 
                     drafts.forEach { draft ->
+                        var expanded by remember(draft.id) { mutableStateOf(false) }
+                        fun replace(next: SmartAddDraft) {
+                            drafts = drafts.map { if (it.id == draft.id) next else it }
+                            expanded = false
+                        }
+                        fun choose(id: String?, membership: String? = null) {
+                            replace(draft.copy(targetList = id, membership = membership, inherited = emptyList()))
+                        }
+                        Box {
+                            val label = if (draft.membership != null)
+                                "共享 · " + (inventory.lists.find { it.id == draft.targetList }?.title ?: "不可用")
+                            else repoSnapshot.lists.find { it.id == draft.targetList }?.value?.title
+                                ?: if (draft.targetList == null) "收集箱" else "清单不可用"
+                            TextButton(enabled = !busy, onClick = { expanded = true }) { Text("$label ▾") }
+                            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                                DropdownMenuItem(text = { Text("收集箱") }, onClick = { choose(null) })
+                                repoSnapshot.lists.forEach { list ->
+                                    DropdownMenuItem(text = { Text(list.value.title) }, onClick = { choose(list.id) })
+                                }
+                                inventory.lists.forEach { list ->
+                                    DropdownMenuItem(text = { Text("共享 · " + list.title) },
+                                        onClick = { choose(list.id, list.membershipInstanceId) })
+                                }
+                            }
+                        }
+                        draft.inherited.forEach { tag ->
+                            TextButton(enabled = !busy, onClick = { replace(draft.copy(inherited = draft.inherited - tag)) }) { Text("#$tag ×") }
+                        }
+                        if (draft.membership != null) Text("成员可见 · 仅保存日期，不设提醒")
                         SmartDraftCard(
                             draft = draft,
                             enabled = !busy,
@@ -937,6 +1011,13 @@ fun SmartAddSheet(
                 }
 
                 if (!errorMessage.isNullOrBlank()) {
+                    val owner = targetUid
+                    val ownerSession = targetSessionId
+                    if (insufficient == errorMessage && owner != null && ownerSession != null) {
+                        androidx.compose.runtime.key(targetUid, targetSessionId) {
+                            BalanceRow(authManager, owner, ownerSession, actionOnly = true)
+                        }
+                    }
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
@@ -967,7 +1048,7 @@ fun SmartAddSheet(
                             drafts.isEmpty() ->
                                 "云端拆解，保存前可逐项核对"
                             else ->
-                                "填写具体时间将自动开启本地提醒"
+                                "个人待办填写时间后将开启提醒"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1216,7 +1297,7 @@ private fun SmartDraftCard(
                     },
                 )
 
-                AssistChip(
+                if (draft.membership == null) AssistChip(
                     onClick = onPickTime,
                     enabled = enabled,
                     leadingIcon = {

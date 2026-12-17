@@ -39,7 +39,9 @@ function buildEdgeOneHeaders(authOrigin: string, apiOrigin: string, attachmentOr
       if (!directive.startsWith('connect-src '))
         return directive
       const tokens = directive.slice('connect-src '.length).split(/\s+/).filter(Boolean)
-      const filtered = tokens.filter(token => token !== DEFAULT_AUTH_ORIGIN && token !== DEFAULT_API_ORIGIN)
+      const official = authOrigin === DEFAULT_AUTH_ORIGIN && apiOrigin === DEFAULT_API_ORIGIN
+      const filtered = tokens.filter(token => token !== DEFAULT_AUTH_ORIGIN && token !== DEFAULT_API_ORIGIN
+        && (official || token !== 'https://api.yunle.fun'))
       if (!filtered.includes(authOrigin))
         filtered.splice(1, 0, authOrigin)
       if (!filtered.includes(apiOrigin))

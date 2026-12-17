@@ -1,7 +1,7 @@
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApp, nextTick } from 'vue'
-import { useAuth } from '@/features/auth'
+import { sharedTokenManager, useAuth } from '@/features/auth'
 import AccountMenu from '../AccountMenu.vue'
 import { parseActionDeepLink, stripActionDeepLinkQuery } from '../action-deep-link'
 
@@ -58,6 +58,153 @@ describe('action deep link helpers', () => {
 describe('accountMenu data & integrations submenu', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
+  })
+
+  it('shows the official account balance and drops it on sign-out', async () => {
+    const signals: AbortSignal[] = []
+    const request = vi.fn(async (url: string, init: RequestInit) => {
+      if (init.signal)
+        signals.push(init.signal)
+      const base = { schemaVersion: 1, business: 'todo', uid: 'balance-user' }
+      if (url.includes('/usage/summary')) {
+        return Response.json({
+          ...base,
+          period: {
+            kind: 'month',
+            timeZone: 'Asia/Shanghai',
+            startAt: 1,
+            endAt: 2,
+          },
+          aiPoints: {
+            netChargedMicroPoints: 1250,
+            chargedMicroPoints: 1500,
+            refundedMicroPoints: 250,
+            transactionCount: 2,
+          },
+        })
+      }
+      if (url.includes('/usage/transactions')) {
+        const first = {
+          id: '1',
+          appId: 'todo',
+          type: 'settle',
+          scope: 's',
+          chargedMicroPoints: 1500,
+          availableDelta: 0,
+          createdAt: 1,
+        }
+        const second = {
+          ...first,
+          id: '2',
+          appId: 'todo-vision',
+          type: 'refund',
+          chargedMicroPoints: -250,
+          availableDelta: 250,
+        }
+        return Response.json(url.includes('cursor=more')
+          ? {
+              ...base,
+              items: [first, second],
+              nextCursor: null,
+            }
+          : {
+              ...base,
+              items: [first],
+              nextCursor: 'more',
+            })
+      }
+      return Response.json({ uid: 'balance-user', coin: 23, availableMicroPoints: 12005 })
+    })
+    vi.stubGlobal('fetch', request)
+    sharedTokenManager.setSession('balance-user', {
+      access_token: 'test-token',
+      refresh_token: 'test-refresh',
+      expires_in: 3600,
+    })
+    const { container, cleanup } = mountAccountMenu()
+    try {
+      container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click()
+      await vi.waitFor(() => expect(container.textContent).toContain('AI 点数 12.005'))
+      expect(container.textContent).toContain('云币 23')
+      const button = (name: string) => [
+        ...document.querySelectorAll('button'),
+      ].find(el => el.textContent?.includes(name))
+      button('账户余额')!.click()
+      await vi.waitFor(() => expect(document.body.textContent).toContain('AI 点数 1.25'))
+      button('查看更多记录')!.click()
+      await vi.waitFor(() => expect(document.body.textContent).toContain('+0.25'))
+      expect(document.body.textContent?.match(/文字智能识别/g)).toHaveLength(1)
+      expect(document.querySelector('a[href*="view=history"]')?.getAttribute('href'))
+        .toBe('https://www.yunle.fun/wallet?view=history&asset=ai-points')
+      sharedTokenManager.clearSession()
+      await nextTick()
+      expect(document.body.textContent).not.toContain('12.005')
+      expect(signals.at(-1)?.aborted).toBe(true)
+    }
+    finally {
+      cleanup()
+      sharedTokenManager.clearSession()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('never displays a late response for the previous account when the next lookup fails', async () => {
+    let resolveFirst!: (value: Response) => void
+    const first = new Promise<Response>((resolve) => {
+      resolveFirst = resolve
+    })
+    const request = vi.fn((url: string, init: RequestInit) => {
+      if (url !== 'https://api.yunle.fun/v1/account/balances')
+        return Promise.resolve(new Response(null, { status: 503 }))
+      if (new Headers(init.headers).get('Authorization') === 'Bearer first')
+        return first
+      return Promise.resolve(new Response(null, { status: 503 }))
+    })
+    vi.stubGlobal('fetch', request)
+    const login = (id: string) => sharedTokenManager.setSession(id, {
+      access_token: id,
+      refresh_token: 'mock',
+      expires_in: 3600,
+    })
+    login('first')
+    const { container, cleanup } = mountAccountMenu()
+    try {
+      container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click()
+      await vi.waitFor(() => expect(request).toHaveBeenCalledWith('https://api.yunle.fun/v1/account/balances', expect.anything()))
+      login('second')
+      await nextTick()
+      resolveFirst(new Response(JSON.stringify({ uid: 'first', coin: 123, availableMicroPoints: 9000 })))
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(container.textContent).toContain('AI 点数 —')
+      expect(container.textContent).toContain('云币 —')
+    }
+    finally {
+      cleanup()
+      sharedTokenManager.clearSession()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not fetch account data for a signed-in self-hosted deployment', async () => {
+    const { config } = useAuth()
+    const original = config.apiOrigin
+    config.apiOrigin = 'https://nas.example'
+    const request = vi.fn().mockResolvedValue(new Response(null, { status: 503 }))
+    vi.stubGlobal('fetch', request)
+    sharedTokenManager.setSession('self', { access_token: 'test', refresh_token: 'test', expires_in: 3600 })
+    const { container, cleanup } = mountAccountMenu()
+    try {
+      container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!.click()
+      await nextTick()
+      expect(container.textContent).not.toContain('账户余额')
+      expect(request.mock.calls.some(([url]) => String(url).startsWith('https://api.yunle.fun/'))).toBe(false)
+    }
+    finally {
+      cleanup()
+      sharedTokenManager.clearSession()
+      config.apiOrigin = original
+      vi.unstubAllGlobals()
+    }
   })
 
   it('copies only the configured API origin on a self-hosted instance', async () => {

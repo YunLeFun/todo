@@ -17,6 +17,7 @@ using Windows.UI;
 using WinRT.Interop;
 using Yunle.Auth;
 using YunleTodo.Core.Models;
+using YunleTodo.Core.SharedLists;
 using YunleTodo.Core.Sync;
 using YunleTodo.Core.ViewModels;
 using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
@@ -46,6 +47,10 @@ internal static class SmartAddDialogHelper
     private sealed class MutableDraft
     {
         public string Id { get; init; } = Guid.NewGuid().ToString("D");
+        public string? ListId { get; set; }
+        public string? Membership { get; set; }
+        public List<string> Inherited { get; set; } = [];
+        public string MutationId { get; } = Guid.NewGuid().ToString("D");
         public string Title { get; set; } = "";
         public string Date { get; set; } = "";
         public string Time { get; set; } = "";
@@ -53,7 +58,7 @@ internal static class SmartAddDialogHelper
 
         public SmartAddDraft ToImmutable() => new()
         {
-            Id = Id,
+            Id = Id, ListId = ListId, Membership = Membership, Inherited = Inherited, MutationId = MutationId,
             Title = Title,
             Date = Date,
             Time = Time,
@@ -68,9 +73,26 @@ internal static class SmartAddDialogHelper
         DispatcherQueue dispatcherQueue,
         IntPtr windowHandle,
         Func<Task> onRequestSignIn,
+        IReadOnlyList<SharedListSummary> sharedLists,
+        SharedListSnapshot? start,
+        string? preset,
         string initialText = "",
         Action? onSaved = null)
     {
+        var fixedList = viewModel.CurrentFilter == TodoSmartFilter.CustomList ? viewModel.SelectedListId : null;
+        MutableDraft Route(MutableDraft draft)
+        {
+            var matches = viewModel.CustomLists.Where(l => SmartAddDraft.Matches(draft.Title, l.Title)).Take(2).ToList();
+            draft.ListId = start?.List.Id ?? fixedList ?? (matches.Count == 1 ? matches[0].Id : null);
+            draft.Membership = start?.List.MembershipInstanceId;
+            if (preset != null) draft.Inherited.Add(preset);
+            draft.Inherited.AddRange(start == null ? viewModel.SuggestedTags(draft.Title, draft.ListId)
+                : start.List.GroupTags.Concat(start.Tasks.SelectMany(t => t.Value?.Tags ?? []))
+                    .Distinct(StringComparer.OrdinalIgnoreCase).Where(t => SmartAddDraft.Matches(draft.Title, t)).Take(2));
+            draft.Inherited = TodoTagHelper.ReadTaskTags(draft.Inherited).ToList();
+            return draft;
+        }
+
         var initialAuth = app.Coordinator.AuthClient.CurrentSnapshot;
         var expectedDeploymentKey = app.Deployment.DeploymentKey;
         var isAuthenticated = initialAuth.Status == AuthSessionStatus.Authenticated
@@ -395,7 +417,7 @@ internal static class SmartAddDialogHelper
             VerticalAlignment = VerticalAlignment.Center,
             Child = new TextBlock
             {
-                Text = "收集箱",
+                Text = "可逐条调整清单",
                 Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
                 Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
             },
@@ -484,8 +506,12 @@ internal static class SmartAddDialogHelper
             XamlRoot = xamlRoot,
         };
 
+        var showUsage = false;
+        var usageButton = new Button { Content = "查看账户余额" };
+        usageButton.Click += (_, _) => { showUsage = true; dialog.Hide(); };
         void SetError(string? message)
         {
+            errorBar.ActionButton = null;
             if (string.IsNullOrWhiteSpace(message))
             {
                 errorBar.IsOpen = false;
@@ -797,6 +823,33 @@ internal static class SmartAddDialogHelper
                     Children = { datePicker, clearDateBtn, reminderCheck, timePicker },
                 };
 
+                var targets = new List<(string Label, string? Id, string? Membership)> { ("收集箱", null, null) };
+                foreach (var list in viewModel.CustomLists) targets.Add((list.Title, list.Id, null));
+                foreach (var list in sharedLists) targets.Add(("共享 · " + list.Title, list.Id, list.MembershipInstanceId));
+                var picker = new ComboBox { ItemsSource = targets.Select(t => t.Label).ToList(),
+                    SelectedIndex = targets.FindIndex(t => t.Id == currentDraft.ListId && t.Membership == currentDraft.Membership),
+                    PlaceholderText = "清单不可用", IsEnabled = !isBusy };
+                picker.SelectionChanged += (_, _) =>
+                {
+                    if (picker.SelectedIndex < 0) return;
+                    var next = targets[picker.SelectedIndex];
+                    currentDraft.ListId = next.Id;
+                    currentDraft.Membership = next.Membership;
+                    currentDraft.Inherited.Clear();
+                    RebuildDraftCards();
+                };
+                var targetPanel = new StackPanel { Spacing = 4, Children = { picker } };
+                foreach (var tag in currentDraft.Inherited)
+                {
+                    var remove = new Button { Content = "#" + tag + " ×", IsEnabled = !isBusy };
+                    remove.Click += (_, _) => { currentDraft.Inherited.Remove(tag); RebuildDraftCards(); };
+                    targetPanel.Children.Add(remove);
+                }
+                if (currentDraft.Membership != null)
+                {
+                    reminderCheck.Visibility = timePicker.Visibility = Visibility.Collapsed;
+                    targetPanel.Children.Add(new TextBlock { Text = "成员可见 · 仅保存日期，不设提醒" });
+                }
                 var card = new Border
                 {
                     CornerRadius = new CornerRadius(8),
@@ -807,7 +860,7 @@ internal static class SmartAddDialogHelper
                     Child = new StackPanel
                     {
                         Spacing = 8,
-                        Children = { row1, row2 },
+                        Children = { row1, targetPanel, row2 },
                     },
                 };
                 draftsListPanel.Children.Add(card);
@@ -874,14 +927,14 @@ internal static class SmartAddDialogHelper
             else
             {
                 titleText.Text = "核对待办";
-                subtitleText.Text = "核对后添加到收集箱";
+                subtitleText.Text = "核对清单和标签后添加";
                 nonMemberBar.IsOpen = false;
                 nonMemberBar.Visibility = Visibility.Collapsed;
                 guestPanel.Visibility = Visibility.Collapsed;
                 inputPanel.Visibility = Visibility.Collapsed;
                 draftsPanel.Visibility = Visibility.Visible;
                 footerHintText.Visibility = Visibility.Visible;
-                footerHintText.Text = "填写具体时间将在保存后安排本地提醒";
+                footerHintText.Text = "个人待办填写时间后将开启提醒";
                 RebuildDraftCards();
             }
 
@@ -1120,14 +1173,14 @@ internal static class SmartAddDialogHelper
                 if (!IsSessionStillValid())
                     return false;
 
-                drafts = result.Select(t => new MutableDraft
+                drafts = result.Select(t => Route(new MutableDraft
                 {
                     Id = t.Id,
                     Title = t.Title,
                     Date = t.Date,
                     Time = t.Time,
                     Important = t.Important,
-                }).ToList();
+                })).ToList();
                 return true;
             }
             catch (OperationCanceledException)
@@ -1137,6 +1190,9 @@ internal static class SmartAddDialogHelper
             catch (Exception ex)
             {
                 SetError(string.IsNullOrWhiteSpace(ex.Message) ? "识别失败，请稍后重试" : ex.Message);
+                if (ex is TodoApiException { StatusCode: 402, Code: "ai_points_insufficient" } &&
+                    app.Deployment == YunleTodo.Core.Config.TodoDeploymentConfig.Official)
+                    errorBar.ActionButton = usageButton;
                 return false;
             }
             finally
@@ -1167,7 +1223,21 @@ internal static class SmartAddDialogHelper
                 var result = await viewModel.SaveSmartAddTasksAsync(
                     immutableDrafts,
                     expectedSubject,
-                    dialogCts.Token);
+                    dialogCts.Token,
+                    async (draft, ct) =>
+                    {
+                        if (!IsSessionStillValid() || draft.ListId == null || string.IsNullOrEmpty(draft.Membership))
+                            throw new InvalidOperationException("共享清单成员状态已改变，请重新选择清单");
+                        var value = new SharedTaskValue
+                        {
+                            Title = draft.Title, Tags = draft.Inherited,
+                            Importance = draft.Important ? TodoImportance.High : TodoImportance.Normal,
+                            DueDateTime = draft.Date.Length == 0 ? null :
+                                TodoJson.EncodeDueDate(DateOnly.ParseExact(draft.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture)),
+                        };
+                        await app.SharedApiClient.MutateTaskAsync(draft.ListId, draft.MutationId, draft.Id,
+                            draft.Membership, 0, value, expectedSubject, ct);
+                    });
                 if (result.SavedCount > 0)
                 {
                     var removeCount = Math.Min(result.SavedCount, drafts.Count);
@@ -1188,8 +1258,8 @@ internal static class SmartAddDialogHelper
 
                 _ = viewModel.SyncNowAsync();
                 viewModel.StatusBannerMessage = result.RefreshFailed
-                    ? $"已添加 {result.SavedCount} 条待办到收集箱（列表稍后同步）"
-                    : $"已添加 {result.SavedCount} 条待办到收集箱";
+                    ? $"已添加 {result.SavedCount} 条待办（列表稍后同步）"
+                    : $"已添加 {result.SavedCount} 条待办";
                 onSaved?.Invoke();
                 return true;
             }
@@ -1375,7 +1445,7 @@ internal static class SmartAddDialogHelper
         {
             if (isBusy || drafts.Count >= 20)
                 return;
-            drafts.Add(new MutableDraft());
+            drafts.Add(Route(new MutableDraft()));
             SetError(null);
             RefreshUi();
         };
@@ -1479,6 +1549,8 @@ internal static class SmartAddDialogHelper
                 _ = StartPreflight(force: true);
 
             var dialogResult = await dialog.ShowAsync();
+            if (showUsage && expectedSubject != null && ReferenceEquals(app.Coordinator.AuthClient.CurrentSnapshot, initialAuth))
+                await AccountUsageDialog.ShowAsync(app, xamlRoot, expectedSubject);
             if (!isAuthenticated && dialogResult == ContentDialogResult.Primary)
                 await onRequestSignIn();
         }

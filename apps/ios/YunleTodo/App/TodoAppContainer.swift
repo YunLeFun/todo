@@ -81,6 +81,20 @@ nonisolated struct GuestMigrationPrompt: Equatable, Identifiable, Sendable {
     }
 }
 
+nonisolated struct SmartAddSavedNotice: Equatable, Identifiable, Sendable {
+    let id: UUID
+    let count: Int
+    let hasDatedTask: Bool
+    let uid: String
+
+    init(id: UUID = UUID(), count: Int, hasDatedTask: Bool, uid: String) {
+        self.id = id
+        self.count = count
+        self.hasDatedTask = hasDatedTask
+        self.uid = uid
+    }
+}
+
 @MainActor
 @Observable
 final class TodoAppContainer {
@@ -113,6 +127,7 @@ final class TodoAppContainer {
     private(set) var entitlements: TodoEntitlementsSnapshot?
     private(set) var isLoadingEntitlements: Bool = false
     private(set) var pendingGuestMigrationPrompt: GuestMigrationPrompt?
+    var smartAddSavedNotice: SmartAddSavedNotice?
     var pendingDeepLinkTaskId: String?
     var pendingSharedInviteInput: String?
     var isQuickAddPresented: Bool = false
@@ -423,6 +438,7 @@ final class TodoAppContainer {
         let previousStatus = lastAppliedAuthKey?.status
         lastAppliedAuthKey = nextKey
         pendingGuestMigrationPrompt = nil
+        smartAddSavedNotice = nil
         notificationScheduler.invalidatePendingPasses()
         entitlements = nil
 
@@ -591,6 +607,11 @@ final class TodoAppContainer {
         }
     }
     #endif
+
+    func notifySmartAddSaved(count: Int, hasDatedTask: Bool, uid: String) {
+        guard count > 0, repository.activeUid == uid else { return }
+        smartAddSavedNotice = SmartAddSavedNotice(count: count, hasDatedTask: hasDatedTask, uid: uid)
+    }
 
     func scheduleSync(debounced: Bool) {
         guard !isXCTest, storageUnavailableError == nil, authSnapshot.status == .authenticated else { return }
@@ -844,6 +865,25 @@ final class TodoAppContainer {
         return host == "localhost" || host == "127.0.0.1" || host == "::1" || host == "[::1]" || host.hasSuffix(".localhost")
     }
 
+    #if os(iOS)
+    var isSmartAddPresented = false
+
+    @discardableResult
+    func openAddShortcut(_ action: String) -> Bool {
+        guard storageUnavailableError == nil else { return false }
+        // Keep an open editor and its unsaved draft intact.
+        switch action {
+        case "smart-add" where !isQuickAddPresented:
+            isSmartAddPresented = true
+        case "quick-add" where !isSmartAddPresented:
+            isQuickAddPresented = true
+        default:
+            return false
+        }
+        return true
+    }
+    #endif
+
     func handleIncomingURL(_ url: URL) {
         if let token = SharedInviteTokenParser.extractToken(fromURL: url),
            (url.scheme?.caseInsensitiveCompare("https") == .orderedSame || url.scheme?.caseInsensitiveCompare("http") == .orderedSame)
@@ -855,6 +895,14 @@ final class TodoAppContainer {
         guard let scheme = url.scheme else {
             return
         }
+
+        #if os(iOS)
+        // Debug and Release share the OAuth scheme but have distinct widget targets.
+        if scheme.caseInsensitiveCompare(TodoConfig.widgetScheme) == .orderedSame {
+            openAddShortcut(url.host?.lowercased() ?? "")
+            return
+        }
+        #endif
 
         let isOAuthScheme = scheme.caseInsensitiveCompare(TodoConfig.callbackScheme) == .orderedSame
         let isProductScheme = scheme.caseInsensitiveCompare(TodoConfig.productDeepLinkScheme) == .orderedSame

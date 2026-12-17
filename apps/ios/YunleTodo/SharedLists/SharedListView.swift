@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SharedListView: View {
+    let container: TodoAppContainer
     let listId: String
     @Bindable var store: SharedListsStore
     let showSidebarTrigger: Bool
@@ -267,6 +268,7 @@ struct SharedListView: View {
                                 Section {
                                     if activeGroupQuickAddId == bucket.id {
                                         HStack(spacing: 8) {
+                                            SmartAddButton(container: container, text: $groupQuickAddTitle, origin: .shared(listId), preset: bucket.tag)
                                             TextField(
                                                 bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类共享待办…",
                                                 text: $groupQuickAddTitle
@@ -898,6 +900,7 @@ struct SharedListView: View {
 
             HStack(spacing: 8) {
                 HStack(spacing: 8) {
+                    SmartAddButton(container: container, text: $quickAddTitle, origin: .shared(listId), preset: selectedTag)
                     TextField("添加共享待办（支持 #标签）…", text: $quickAddTitle)
                         .textFieldStyle(.plain)
                         .submitLabel(.done)

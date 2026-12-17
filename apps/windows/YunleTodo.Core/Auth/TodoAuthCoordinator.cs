@@ -45,6 +45,10 @@ public sealed class TodoAuthCoordinator : IDisposable
 
     public TodoDeploymentConfig Deployment { get; }
     public YunleAuthClient AuthClient { get; }
+    public event EventHandler<AuthSnapshot>? AccountSessionChanged;
+
+    private void InvalidateAccountReads(object? sender, AuthSnapshot snapshot) =>
+        AccountSessionChanged?.Invoke(this, snapshot);
 
     public TodoAuthCoordinator(
         TodoDeploymentConfig deployment,
@@ -61,6 +65,7 @@ public sealed class TodoAuthCoordinator : IDisposable
             subjectValidator: (accessToken, userInfoSubject, ct) =>
                 ProbeAuthoritativeSubjectAsync(_httpClient, deployment, accessToken, userInfoSubject, ct),
             nowMs: nowMs);
+        AuthClient.SnapshotChanged += InvalidateAccountReads;
         _ = SessionTrackers.GetValue(AuthClient, static c => new AuthSessionTracker(c));
     }
 
@@ -76,7 +81,12 @@ public sealed class TodoAuthCoordinator : IDisposable
             var callback = await openBrowser(pending, cancellationToken);
             // Cancel may win while the browser result is queued on the UI thread.
             cancellationToken.ThrowIfCancellationRequested();
-            return await AuthClient.CompleteCallbackAsync(callback, pending.AttemptId, cancellationToken);
+            var before = AuthClient.CurrentSnapshot;
+            var result = await AuthClient.CompleteCallbackAsync(callback, pending.AttemptId, cancellationToken);
+            // The SDK suppresses equal snapshots even when a new login replaced the session.
+            if (ReferenceEquals(before, AuthClient.CurrentSnapshot))
+                InvalidateAccountReads(this, result);
+            return result;
         }
         catch
         {
@@ -170,6 +180,45 @@ public sealed class TodoAuthCoordinator : IDisposable
         return null;
     }
 
+    public Task<YunleAccountBalances> FetchBalancesAsync(string subject, CancellationToken cancellationToken) =>
+        ReadAccountAsync(subject, cancellationToken, (client, token, ct) => client.FetchBalancesAsync(token, subject, ct));
+
+    public async Task<YunleAccountUsageSummary> FetchUsageSummaryAsync(string subject, CancellationToken cancellationToken)
+    {
+        var result = await ReadAccountAsync(subject, cancellationToken, (client, token, ct) => client.FetchUsageSummaryAsync(token, subject, ct));
+        return result.Business == "todo" ? result : throw new InvalidDataException("Unexpected usage business");
+    }
+
+    public async Task<YunleUsageTransactionPage> ListUsageTransactionsAsync(string subject, string? cursor, CancellationToken cancellationToken)
+    {
+        var page = await ReadAccountAsync(subject, cancellationToken, (client, token, ct) =>
+            client.ListUsageTransactionsAsync(token, subject, cursor, cancellationToken: ct));
+        return page.Business == "todo" ? page : throw new InvalidDataException("Unexpected usage business");
+    }
+
+    private async Task<T> ReadAccountAsync<T>(string subject, CancellationToken cancellationToken,
+        Func<YunleAccountClient, string, CancellationToken, Task<T>> request)
+    {
+        if (Deployment != TodoDeploymentConfig.Official || Deployment.PlatformApiOrigin != YunleAccountClient.DefaultPlatformApiOrigin)
+            throw new InvalidOperationException("仅官方服务支持查询账户余额");
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        void Changed(object? sender, AuthSnapshot snapshot) => lifetime.Cancel();
+        AccountSessionChanged += Changed;
+        async Task<T> ReadAsync(bool refresh)
+        {
+            var token = await AcquireAccessTokenForSubjectAsync(AuthClient, subject, refresh, lifetime.Token);
+            var result = await request(CreateAccountClient(), token, lifetime.Token);
+            lifetime.Token.ThrowIfCancellationRequested();
+            return result;
+        }
+        try { return await ReadAsync(false); }
+        catch (YunleAccountDeletionException error) when (error.HttpStatus == 401)
+        {
+            return await ReadAsync(true);
+        }
+        finally { AccountSessionChanged -= Changed; }
+    }
+
     public YunleAccountClient CreateAccountClient() =>
         new(Deployment.ToYunleAuthConfig(), Deployment.PlatformApiOrigin, _httpClient);
 
@@ -223,6 +272,8 @@ public sealed class TodoAuthCoordinator : IDisposable
 
     public void Dispose()
     {
+        AuthClient.SnapshotChanged -= InvalidateAccountReads;
+        InvalidateAccountReads(this, AuthSnapshot.Guest);
         AuthClient.Dispose();
     }
 }

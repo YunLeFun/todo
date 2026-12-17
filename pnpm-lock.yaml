@@ -76,8 +76,8 @@ importers:
         specifier: ^15.1.0
         version: 15.1.0(vue@3.5.47(typescript@6.0.3))
       '@yunlefun/auth':
-        specifier: 0.4.0
-        version: 0.4.0
+        specifier: 0.7.0
+        version: 0.7.0
       '@yunlefun/ui':
         specifier: ^0.5.0
         version: 0.5.0
@@ -2167,6 +2167,12 @@ packages:
 
   '@yunlefun/auth@0.4.0':
     resolution: {integrity: sha512-f++MPD0RY8LAYHYBLtPnREG2zArUEIb4eqdrvzoTU5Ta0tQCSLXAZmTZAkCazvaP3NYZjDXCq7EygMUg7dBTiA==}
+
+  '@yunlefun/auth@0.7.0':
+    resolution: {integrity: sha512-jdQZnS8TBTRb/rjpJ+3xUuupFAS7+fBFevRnMx9hNRWbjuJVMtxDujfKoyZ3xAuKZsbyf4IViU4gjaA7Laj1XQ==}
+
+  '@yunlefun/types@0.2.1':
+    resolution: {integrity: sha512-KwfJo4efOA4yb5652Q6MHwSDd/wr4BsuFm4CPDQCLRQ6xpVmBMamgVmp+y1Ouh4CMhOHOcgGee1etflREG8ECg==}
 
   '@yunlefun/ui@0.5.0':
     resolution: {integrity: sha512-AnyuyEkHYXMlYuPfeYSKa/n0F50DxUBVosFuHA78Pf63M7ruFVQN2LKwaP1F2YQuN5Rak/UCykfsCJmvDNt1lA==}
@@ -6746,6 +6752,13 @@ snapshots:
   '@yunlefun/auth@0.4.0':
     dependencies:
       jose: 6.3.1
+
+  '@yunlefun/auth@0.7.0':
+    dependencies:
+      '@yunlefun/types': 0.2.1
+      jose: 6.3.1
+
+  '@yunlefun/types@0.2.1': {}
 
   '@yunlefun/ui@0.5.0': {}
 

@@ -16,6 +16,8 @@ struct TodoRootView: View {
     @State private var deletingListId: String?
     @State private var undoPayload: UndoBannerPayload?
     @State private var undoDismissTask: Task<Void, Never>?
+    @State private var smartAddToast: SmartAddSavedNotice?
+    @State private var smartAddToastDismissTask: Task<Void, Never>?
     @State private var createSharedRequest: CreateSharedListRequest?
     @State private var quickCopyBannerListId: String?
     @State private var isJoinSharedSheetPresented: Bool = false
@@ -106,6 +108,8 @@ struct TodoRootView: View {
         .onChange(of: snapshot.activeUid) { _, _ in
             undoDismissTask?.cancel()
             undoPayload = nil
+            smartAddToastDismissTask?.cancel()
+            smartAddToast = nil
             selectedTaskForDetail = nil
             isSuggestionsPresented = false
             renamingListId = nil
@@ -114,6 +118,7 @@ struct TodoRootView: View {
             quickCopyBannerListId = nil
             isJoinSharedSheetPresented = false
             container.isQuickAddPresented = false
+            container.isSmartAddPresented = false
             if case .shared = activeRoute {
                 selectRoute(.personal(.today))
             }
@@ -364,6 +369,14 @@ struct TodoRootView: View {
                 return nil
             }
         }
+        .sheet(isPresented: $container.isSmartAddPresented) {
+            NavigationStack {
+                SmartAddView(container: container, text: "") {
+                    container.isSmartAddPresented = false
+                }
+            }
+            .presentationDragIndicator(.visible)
+        }
         .sheet(isPresented: $isSuggestionsPresented) {
             let sheetUid = repo.activeUid
             MyDaySuggestionsSheet(
@@ -414,71 +427,100 @@ struct TodoRootView: View {
             Text("该清单中的待办不会被删除，将自动移回收集箱。")
         }
         .overlay(alignment: .bottom) {
+            let isShowingTaskList = (horizontalSizeClass == .regular) || !compactPath.isEmpty
             if let undoPayload {
-                let isShowingTaskList = (horizontalSizeClass == .regular) || !compactPath.isEmpty
-                HStack(spacing: 12) {
-                    Text(undoPayload.message)
-                        .font(.subheadline)
-                        .lineLimit(1)
-                    Spacer()
-                    Button("撤销") {
+                floatingBottomToast(
+                    id: undoPayload.id,
+                    isShowingTaskList: isShowingTaskList,
+                    onDismiss: {
                         undoDismissTask?.cancel()
                         withAnimation { self.undoPayload = nil }
-                        guard undoPayload.originatingUid == repo.activeUid else { return }
-                        switch undoPayload.restoreAction {
-                        case .status(let taskId, let previousStatus, let spawnedChildId):
-                            TodoFeedbackEngine.shared.playTaskUncompleted()
-                            withAnimation(.default) {
-                                _ = repo.undoStatusTransition(
-                                    taskId: taskId,
-                                    previousStatus: previousStatus,
-                                    spawnedChildId: spawnedChildId
-                                )
-                            }
-                        case .deletedTask(let deleted):
-                            TodoFeedbackEngine.shared.playLightTap()
-                            withAnimation(.default) {
-                                _ = repo.restoreDeletedTask(deleted)
+                    }
+                ) {
+                    HStack(spacing: 12) {
+                        Text(undoPayload.message)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("撤销") {
+                            undoDismissTask?.cancel()
+                            withAnimation { self.undoPayload = nil }
+                            guard undoPayload.originatingUid == repo.activeUid else { return }
+                            switch undoPayload.restoreAction {
+                            case .status(let taskId, let previousStatus, let spawnedChildId):
+                                TodoFeedbackEngine.shared.playTaskUncompleted()
+                                withAnimation(.default) {
+                                    _ = repo.undoStatusTransition(
+                                        taskId: taskId,
+                                        previousStatus: previousStatus,
+                                        spawnedChildId: spawnedChildId
+                                    )
+                                }
+                            case .deletedTask(let deleted):
+                                TodoFeedbackEngine.shared.playLightTap()
+                                withAnimation(.default) {
+                                    _ = repo.restoreDeletedTask(deleted)
+                                }
                             }
                         }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(TodoColors.accent)
+                        Button {
+                            undoDismissTask?.cancel()
+                            withAnimation { self.undoPayload = nil }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭撤销提示")
                     }
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(TodoColors.accent)
-                    Button {
-                        undoDismissTask?.cancel()
-                        withAnimation { self.undoPayload = nil }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("关闭撤销提示")
                 }
-                .padding(.leading, 16)
-                .padding(.trailing, 8)
-                .padding(.vertical, 8)
-                .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(.separator.opacity(0.4), lineWidth: 0.5)
-                )
-                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
-                .padding(.horizontal, 16)
-                .padding(.bottom, isShowingTaskList ? 74 : 16)
-                .gesture(
-                    DragGesture(minimumDistance: 12)
-                        .onEnded { value in
-                            if value.translation.height > 16 {
-                                undoDismissTask?.cancel()
-                                withAnimation { self.undoPayload = nil }
-                            }
+            } else if let notice = smartAddToast {
+                floatingBottomToast(
+                    id: notice.id,
+                    isShowingTaskList: isShowingTaskList,
+                    onDismiss: {
+                        smartAddToastDismissTask?.cancel()
+                        withAnimation { smartAddToast = nil }
+                    }
+                ) {
+                    HStack(spacing: 10) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(TodoColors.todayGreen)
+                        Text("已添加 \(notice.count) 条待办")
+                            .font(.subheadline)
+                            .lineLimit(1)
+                        Spacer()
+                        Button {
+                            smartAddToastDismissTask?.cancel()
+                            withAnimation { smartAddToast = nil }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
                         }
-                )
-                .id(undoPayload.id)
-                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭添加提示")
+                    }
+                }
+            }
+        }
+        .onChange(of: container.smartAddSavedNotice) { _, notice in
+            guard let notice else { return }
+            container.smartAddSavedNotice = nil
+            guard notice.uid == repo.activeUid else { return }
+            showSmartAddToast(notice)
+            if notice.hasDatedTask,
+               container.calendarSync.shouldOffer(notice.uid),
+               container.authSnapshot.status != .reauthRequired
+            {
+                calendarOfferUid = notice.uid
             }
         }
         .safeAreaInset(edge: .top) {
@@ -593,7 +635,10 @@ struct TodoRootView: View {
                 container.isAccountSheetPresented = true
             },
             onOpenQuickAdd: {
-                container.isQuickAddPresented = true
+                container.openAddShortcut("quick-add")
+            },
+            onOpenSmartAdd: {
+                container.openAddShortcut("smart-add")
             },
             onToggleComplete: { task in
                 withAnimation(.default) {
@@ -616,6 +661,7 @@ struct TodoRootView: View {
             taskListPane(filter: filter, showSidebarTrigger: showSidebarTrigger)
         case .shared(let listId):
             SharedListView(
+                container: container,
                 listId: listId,
                 store: container.sharedListsStore,
                 showSidebarTrigger: showSidebarTrigger,
@@ -772,9 +818,62 @@ struct TodoRootView: View {
         )
     }
 
+    @ViewBuilder
+    private func floatingBottomToast<Content: View>(
+        id: UUID,
+        isShowingTaskList: Bool,
+        onDismiss: @escaping () -> Void,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        content()
+            .padding(.leading, 16)
+            .padding(.trailing, 8)
+            .padding(.vertical, 8)
+            .background(.ultraThickMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(.separator.opacity(0.4), lineWidth: 0.5)
+            )
+            .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+            .padding(.horizontal, 16)
+            .padding(.bottom, isShowingTaskList ? 74 : 16)
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onEnded { value in
+                        if value.translation.height > 16 {
+                            onDismiss()
+                        }
+                    }
+            )
+            .id(id)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+    }
+
+    private func showSmartAddToast(_ notice: SmartAddSavedNotice) {
+        undoDismissTask?.cancel()
+        smartAddToastDismissTask?.cancel()
+        let message = "已添加 \(notice.count) 条待办"
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            undoPayload = nil
+            smartAddToast = notice
+        }
+        AccessibilityNotification.Announcement(message).post()
+        smartAddToastDismissTask = Task { @MainActor in
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled else { return }
+            withAnimation {
+                if smartAddToast?.id == notice.id {
+                    smartAddToast = nil
+                }
+            }
+        }
+    }
+
     private func showUndo(_ payload: UndoBannerPayload) {
         undoDismissTask?.cancel()
+        smartAddToastDismissTask?.cancel()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+            smartAddToast = nil
             undoPayload = payload
         }
         AccessibilityNotification.Announcement(payload.message).post()

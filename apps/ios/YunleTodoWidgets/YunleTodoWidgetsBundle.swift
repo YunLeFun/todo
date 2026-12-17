@@ -6,5 +6,6 @@ struct YunleTodoWidgetsBundle: WidgetBundle {
     var body: some Widget {
         TodoListWidget()
         QuickAddWidget()
+        SmartAddWidget()
     }
 }
