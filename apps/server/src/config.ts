@@ -503,6 +503,12 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   const sharedListsMaxMembersPerList = parsePositiveInt(env.TODO_SHARED_MAX_MEMBERS_PER_LIST, 20)
   const sharedListsMaxTasksPerList = parsePositiveInt(env.TODO_SHARED_MAX_TASKS_PER_LIST, 300)
   const sharedListsMaxActiveInvitesPerList = parsePositiveInt(env.TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST, 5)
+  const externalRequireStatusCheck = parseBool(
+    env.EXTERNAL_REQUIRE_STATUS_CHECK,
+    externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
+    || Boolean(externalAccountStatusUrl)
+    || Boolean(externalAccountStatusSecret),
+  )
 
   return {
     authMode,
@@ -525,20 +531,17 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     externalMaxTokenAgeSeconds: parsePositiveInt(env.EXTERNAL_MAX_TOKEN_AGE_SECONDS, 300),
     externalAllowedClientIds: (() => {
       const parsed = parseCsvList(env.EXTERNAL_ALLOWED_CLIENT_IDS)
-      return parsed.length
-        ? parsed
+      if (parsed.length)
+        return parsed
+      return (externalRequireStatusCheck && Boolean(externalAccountStatusUrl) && Boolean(externalAccountStatusSecret))
+        ? ['*']
         : [...DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS]
     })(),
     externalRequireAzpMatch: parseBool(env.EXTERNAL_REQUIRE_AZP_MATCH, true),
     externalAllowUserinfoAud: parseBool(env.EXTERNAL_ALLOW_USERINFO_AUD, true),
     externalAccountStatusUrl,
     externalAccountStatusSecret,
-    externalRequireStatusCheck: parseBool(
-      env.EXTERNAL_REQUIRE_STATUS_CHECK,
-      externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
-      || Boolean(externalAccountStatusUrl)
-      || Boolean(externalAccountStatusSecret),
-    ),
+    externalRequireStatusCheck,
     allowedSubjects: parseCsvList(env.ALLOWED_SUBJECTS || env.TODO_SYNC_ALLOWED_UIDS),
     requireSubjectAllowlist: parseBool(env.REQUIRE_SUBJECT_ALLOWLIST, true),
     integrationEncryptionKey,

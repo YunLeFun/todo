@@ -222,4 +222,77 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
       ADMIN_PASSWORD_RESET_TOKEN: 'reset-1',
     })).toThrow(/ADMIN_PASSWORD_RESET_TOKEN/)
   })
+
+  it('delegates dynamic client admission to the auth status authority when live status check is configured', async () => {
+    const liveStatusCfg = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.yunle.fun',
+      EXTERNAL_ACCOUNT_STATUS_URL: 'http://127.0.0.1:3001/internal/account-status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-over-32-bytes-long-value',
+    })
+    expect(liveStatusCfg.externalRequireStatusCheck).toBe(true)
+    expect(liveStatusCfg.externalAllowedClientIds).toEqual(['*'])
+
+    const explicitAllowCfg = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.yunle.fun',
+      EXTERNAL_ACCOUNT_STATUS_URL: 'http://127.0.0.1:3001/internal/account-status',
+      EXTERNAL_ACCOUNT_STATUS_SECRET: 'status-secret-over-32-bytes-long-value',
+      EXTERNAL_ALLOWED_CLIENT_IDS: 'craft-hub-macos,todo-web',
+    })
+    expect(explicitAllowCfg.externalAllowedClientIds).toEqual(['craft-hub-macos', 'todo-web'])
+
+    const { publicKey, privateKey } = await generateKeyPair('EdDSA', { crv: 'Ed25519' })
+    const jwk = await exportJWK(publicKey)
+    jwk.kid = 'k-dynamic-1'
+    jwk.alg = 'EdDSA'
+    const jwks = createLocalJWKSet({ keys: [jwk] })
+
+    let statusActive = true
+    const seenClientIds: string[] = []
+    const statusChecker = createHttpAccountStatusChecker({
+      url: liveStatusCfg.externalAccountStatusUrl,
+      secret: liveStatusCfg.externalAccountStatusSecret,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
+        seenClientIds.push(body.clientId ?? '')
+        return new Response(
+          JSON.stringify({ uid: body.uid, clientId: body.clientId, active: statusActive }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      },
+    })
+
+    const verifier = createExternalAuthVerifier({
+      issuer: liveStatusCfg.externalAuthIssuer,
+      jwksUrl: liveStatusCfg.externalJwksUrl,
+      todoResource: liveStatusCfg.todoResource,
+      allowedClientIds: liveStatusCfg.externalAllowedClientIds,
+      requireAccountStatusCheck: liveStatusCfg.externalRequireStatusCheck,
+      jwks,
+      checkAccountStatus: statusChecker,
+    })
+
+    const signDynamicToken = () => new SignJWT({
+      azp: 'craft-hub-macos',
+      client_id: 'craft-hub-macos',
+      scope: 'openid profile offline_access todos:read todos:write',
+    })
+      .setProtectedHeader({ alg: 'EdDSA', kid: 'k-dynamic-1', typ: 'at+jwt' })
+      .setIssuer(liveStatusCfg.externalAuthIssuer)
+      .setAudience(liveStatusCfg.todoResource)
+      .setSubject('uid-craft-1')
+      .setIssuedAt()
+      .setExpirationTime('5m')
+      .sign(privateKey)
+
+    const token = await signDynamicToken()
+    const verified = await verifier.verifyAccessToken(token, 'todos:read')
+    expect(verified.uid).toBe('uid-craft-1')
+    expect(verified.clientId).toBe('craft-hub-macos')
+    expect(seenClientIds).toEqual(['craft-hub-macos'])
+
+    statusActive = false
+    await expect(verifier.verifyAccessToken(token, 'todos:read')).rejects.toThrow(AuthVerificationError)
+  })
 })
