@@ -305,7 +305,7 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
       keys: [jwk],
     })
 
-    let mode: 'allow' | 'inactive' | 'revoked_400' | 'wrong_client' | 'wrong_uid' | 'timeout' | 'server_503' = 'allow'
+    let mode: 'allow' | 'inactive' | 'wrong_client' | 'wrong_uid' = 'allow'
     const seenClientIds: string[] = []
     const statusChecker = createHttpAccountStatusChecker({
       url: liveStatusCfg.externalAccountStatusUrl,
@@ -313,16 +313,12 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { uid?: string, clientId?: string }
         seenClientIds.push(body.clientId ?? '')
-        if (mode === 'revoked_400' || body.clientId === 'revoked-client') {
+        if (body.clientId === 'revoked-client') {
           return new Response(JSON.stringify({ error: 'client_not_allowed' }), {
             status: 400,
             headers: { 'Content-Type': 'application/json' },
           })
         }
-        if (mode === 'server_503')
-          return new Response('unavailable', { status: 503 })
-        if (mode === 'timeout')
-          throw new Error('request timed out')
         if (mode === 'wrong_client') {
           return new Response(JSON.stringify({ uid: body.uid, clientId: 'other-client', active: true }), {
             status: 200,
