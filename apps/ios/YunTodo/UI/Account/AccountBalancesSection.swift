@@ -66,7 +66,9 @@ private struct AccountBalanceRows: View {
                         if failed { Button("重试") { retry += 1 } }
                     }
                     UsageSections(container: container, uid: uid, session: session)
+                    #if !os(iOS)
                     Link("查看全部账户明细 ↗", destination: YunleAccountBalances.historyURL)
+                    #endif
                 }
                 .formStyle(.grouped)
                 .navigationTitle("账户余额")

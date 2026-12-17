@@ -343,7 +343,7 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
 
                     if apiError.status == 402, apiError.code == "task_limit_exceeded" {
                         let msg = apiError.message.isEmpty
-                            ? "普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。"
+                            ? "当前账号待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办后将自动同步。"
                             : apiError.message
                         inFlightMutation.lastError = msg
                         try? localStore.putMutation(inFlightMutation)
