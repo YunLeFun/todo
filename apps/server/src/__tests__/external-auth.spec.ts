@@ -423,7 +423,7 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     })
     await expect(missingSubjectsVerifier.verifyAccessToken(token, 'todos:read')).rejects.toMatchObject({ status: 503 })
 
-    // Isolated checks for HTTP 503 and timeout with outbound call counts & cooldown recovery.
+    // Isolated checks for non-2xx HTTP statuses (401/403/404/429/503) and timeout with outbound call counts & cooldown recovery.
     const makeIsolatedVerifier = (handler: () => Promise<Response>) => {
       let outboundCount = 0
       const isolatedVerifier = createExternalAuthVerifier({
