@@ -4,6 +4,8 @@ import { createApp, nextTick } from 'vue'
 import { sharedTokenManager, useAuth } from '@/features/auth'
 import AccountMenu from '../AccountMenu.vue'
 import { parseActionDeepLink, stripActionDeepLinkQuery } from '../action-deep-link'
+import { STARTUP_VIEW_STORAGE_KEY } from '../startup-view'
+import { useTodoStore } from '../store'
 
 function mountAccountMenu() {
   const pinia = createPinia()
@@ -57,6 +59,7 @@ describe('action deep link helpers', () => {
 
 describe('accountMenu data & integrations submenu', () => {
   beforeEach(() => {
+    window.localStorage.clear()
     setActivePinia(createPinia())
   })
 
@@ -370,6 +373,50 @@ describe('accountMenu data & integrations submenu', () => {
       await nextTick()
       expect(trigger.getAttribute('aria-expanded')).toBe('true')
       expect(getActiveMenu(container)?.getAttribute('aria-label')).toBe('账号与数据操作')
+    }
+    finally {
+      cleanup()
+    }
+  })
+
+  it('supports opening startup-view submenu by click and keyboard and updates preference', async () => {
+    const { container, cleanup } = mountAccountMenu()
+    try {
+      await nextTick()
+      const store = useTodoStore()
+      const trigger = container.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"]')!
+      trigger.click()
+      await nextTick()
+
+      const rootMenu = getActiveMenu(container)!
+      const startupTrigger = rootMenu.querySelector<HTMLButtonElement>('[data-testid="startup-view-trigger"]')!
+      expect(startupTrigger.textContent).toContain('启动默认视图')
+      expect(startupTrigger.textContent).toContain('我的一天')
+
+      startupTrigger.focus()
+      rootMenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      await nextTick()
+
+      const submenu = getActiveMenu(container)!
+      expect(submenu.getAttribute('aria-label')).toBe('启动默认视图')
+      const lastOpt = submenu.querySelector<HTMLButtonElement>('[data-testid="startup-view-option-last"]')!
+      const todayOpt = submenu.querySelector<HTMLButtonElement>('[data-testid="startup-view-option-today"]')!
+      expect(todayOpt.getAttribute('aria-checked')).toBe('true')
+      expect(lastOpt.getAttribute('aria-checked')).toBe('false')
+
+      lastOpt.click()
+      await nextTick()
+      expect(store.startupView).toBe('last')
+      expect(window.localStorage.getItem(STARTUP_VIEW_STORAGE_KEY)).toBe('last')
+      expect(lastOpt.getAttribute('aria-checked')).toBe('true')
+      expect(todayOpt.getAttribute('aria-checked')).toBe('false')
+
+      submenu.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))
+      await nextTick()
+      const restoredRoot = getActiveMenu(container)!
+      const restoredStartupTrigger = restoredRoot.querySelector<HTMLButtonElement>('[data-testid="startup-view-trigger"]')!
+      expect(document.activeElement).toBe(restoredStartupTrigger)
+      expect(restoredStartupTrigger.textContent).toContain('上次打开的视图')
     }
     finally {
       cleanup()

@@ -308,4 +308,98 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
         )
         XCTAssertNil(TodoConfig.webActionUrl(action: "integrations", origin: "   "))
     }
+
+    func testStartupViewPreferencesResolveAndIsolateByPartitionAndServer() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .today)
+        XCTAssertEqual(StartupViewOption.fromRaw("invalid"), .today)
+        #if os(iOS)
+        XCTAssertTrue(StartupViewOption.platformOptions.contains(.overview))
+        #else
+        XCTAssertFalse(StartupViewOption.platformOptions.contains(.overview))
+        #endif
+
+        StartupViewPreferences.setOption(.last, defaults: defaults)
+        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .last)
+
+        StartupViewPreferences.saveLastViewKey("list:WORK", uid: "uid-a", serverOrigin: nil, defaults: defaults)
+        StartupViewPreferences.saveLastViewKey("shared:s-1", uid: "uid-a", serverOrigin: "https://self.example", defaults: defaults)
+        XCTAssertEqual(StartupViewPreferences.loadLastViewKey(uid: "uid-a", serverOrigin: nil, defaults: defaults), "list:WORK")
+        XCTAssertEqual(StartupViewPreferences.loadLastViewKey(uid: "uid-a", serverOrigin: "https://self.example", defaults: defaults), "shared:s-1")
+        XCTAssertNil(StartupViewPreferences.loadLastViewKey(uid: "uid-b", serverOrigin: nil, defaults: defaults))
+
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .inbox,
+                lastViewKey: "list:work",
+                validListIds: ["work"],
+                isAuthenticated: true,
+                supportsOverview: true
+            ),
+            ResolvedStartupTarget(filter: .inbox, showOverview: false, pendingSharedListId: nil)
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .overview,
+                lastViewKey: nil,
+                validListIds: [],
+                isAuthenticated: false,
+                supportsOverview: true
+            ),
+            ResolvedStartupTarget(filter: .today, showOverview: true, pendingSharedListId: nil)
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .overview,
+                lastViewKey: nil,
+                validListIds: [],
+                isAuthenticated: false,
+                supportsOverview: false
+            ),
+            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .last,
+                lastViewKey: "list:WORK",
+                validListIds: ["work"],
+                isAuthenticated: false,
+                supportsOverview: true
+            ),
+            ResolvedStartupTarget(filter: .customList("work"), showOverview: false, pendingSharedListId: nil)
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .last,
+                lastViewKey: "list:deleted",
+                validListIds: ["work"],
+                isAuthenticated: true,
+                supportsOverview: true
+            ),
+            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .last,
+                lastViewKey: "shared:s-1",
+                validListIds: [],
+                isAuthenticated: true,
+                supportsOverview: true
+            ),
+            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: "s-1")
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .last,
+                lastViewKey: "shared:s-1",
+                validListIds: [],
+                isAuthenticated: false,
+                supportsOverview: true
+            ),
+            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+        )
+    }
 }

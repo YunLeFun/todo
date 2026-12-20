@@ -924,6 +924,147 @@ nonisolated enum TodoFilter: Hashable, Sendable {
     }
 }
 
+nonisolated enum StartupViewOption: String, CaseIterable, Identifiable, Sendable {
+    case today
+    case last
+    case overview
+    case all
+    case inbox
+    case important
+    case planned
+
+    var id: String { rawValue }
+
+    static var platformOptions: [StartupViewOption] {
+        #if os(iOS)
+        return allCases
+        #else
+        return allCases.filter { $0 != .overview }
+        #endif
+    }
+
+    var displayTitle: String {
+        switch self {
+        case .today: return "我的一天"
+        case .last: return "上次打开的视图"
+        case .overview: return "清单总览"
+        case .all: return "全部待办"
+        case .inbox: return "收集箱"
+        case .important: return "重要"
+        case .planned: return "计划内"
+        }
+    }
+
+    static func fromRaw(_ raw: String?) -> StartupViewOption {
+        guard let raw, let option = StartupViewOption(rawValue: raw) else {
+            return .today
+        }
+        return option
+    }
+}
+
+nonisolated enum StartupViewStorageKeys {
+    static let preferenceKey = "todo.startupView.v1"
+
+    static func lastViewKey(uid: String, serverOrigin: String? = SyncServer.active) -> String {
+        "todo.lastView.v1.\(serverOrigin ?? "official").\(uid)"
+    }
+}
+
+nonisolated struct ResolvedStartupTarget: Equatable, Sendable {
+    var filter: TodoFilter
+    var showOverview: Bool
+    var pendingSharedListId: String?
+}
+
+nonisolated enum StartupViewPreferences {
+    static func option(defaults: UserDefaults = .standard) -> StartupViewOption {
+        StartupViewOption.fromRaw(defaults.string(forKey: StartupViewStorageKeys.preferenceKey))
+    }
+
+    static func setOption(_ option: StartupViewOption, defaults: UserDefaults = .standard) {
+        defaults.set(option.rawValue, forKey: StartupViewStorageKeys.preferenceKey)
+    }
+
+    static func saveLastViewKey(
+        _ key: String,
+        uid: String,
+        serverOrigin: String? = SyncServer.active,
+        defaults: UserDefaults = .standard
+    ) {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        defaults.set(trimmed, forKey: StartupViewStorageKeys.lastViewKey(uid: uid, serverOrigin: serverOrigin))
+    }
+
+    static func loadLastViewKey(
+        uid: String,
+        serverOrigin: String? = SyncServer.active,
+        defaults: UserDefaults = .standard
+    ) -> String? {
+        defaults.string(forKey: StartupViewStorageKeys.lastViewKey(uid: uid, serverOrigin: serverOrigin))
+    }
+
+    static func resolve(
+        option: StartupViewOption,
+        lastViewKey: String?,
+        validListIds: Set<String>,
+        isAuthenticated: Bool,
+        supportsOverview: Bool
+    ) -> ResolvedStartupTarget {
+        switch option {
+        case .today:
+            return ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+        case .all:
+            return ResolvedStartupTarget(filter: .all, showOverview: false, pendingSharedListId: nil)
+        case .inbox:
+            return ResolvedStartupTarget(filter: .inbox, showOverview: false, pendingSharedListId: nil)
+        case .important:
+            return ResolvedStartupTarget(filter: .important, showOverview: false, pendingSharedListId: nil)
+        case .planned:
+            return ResolvedStartupTarget(filter: .planned, showOverview: false, pendingSharedListId: nil)
+        case .overview:
+            return ResolvedStartupTarget(filter: .today, showOverview: supportsOverview, pendingSharedListId: nil)
+        case .last:
+            guard let raw = lastViewKey?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+                return ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+            }
+            if raw == "overview" {
+                return ResolvedStartupTarget(filter: .today, showOverview: supportsOverview, pendingSharedListId: nil)
+            }
+            if raw.hasPrefix("shared:") {
+                let sharedId = String(raw.dropFirst("shared:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if isAuthenticated && !sharedId.isEmpty {
+                    return ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: sharedId)
+                }
+                return ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+            }
+            if raw.hasPrefix("list:") {
+                let normalized = String(raw.dropFirst("list:".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let normalizedValid = Set(validListIds.map { $0.lowercased() })
+                if !normalized.isEmpty && normalizedValid.contains(normalized) {
+                    return ResolvedStartupTarget(filter: .customList(normalized), showOverview: false, pendingSharedListId: nil)
+                }
+                return ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+            }
+            switch raw {
+            case "today":
+                return ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+            case "important":
+                return ResolvedStartupTarget(filter: .important, showOverview: false, pendingSharedListId: nil)
+            case "planned":
+                return ResolvedStartupTarget(filter: .planned, showOverview: false, pendingSharedListId: nil)
+            case "inbox":
+                return ResolvedStartupTarget(filter: .inbox, showOverview: false, pendingSharedListId: nil)
+            case "all":
+                return ResolvedStartupTarget(filter: .all, showOverview: false, pendingSharedListId: nil)
+            default:
+                return ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+            }
+        }
+    }
+}
+
 nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
     case `default` = "default"
     case manual = "manual"

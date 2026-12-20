@@ -3,6 +3,13 @@ import Foundation
 nonisolated enum WorkspaceRoute: Hashable, Sendable {
     case personal(TodoFilter)
     case shared(String)
+
+    var storageKey: String {
+        switch self {
+        case .personal(let filter): return filter.storageKey
+        case .shared(let listId): return "shared:\(listId)"
+        }
+    }
 }
 
 nonisolated enum CreateSharedOrigin: Equatable, Sendable {

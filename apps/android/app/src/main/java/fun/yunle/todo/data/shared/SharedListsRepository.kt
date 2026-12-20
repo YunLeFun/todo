@@ -16,6 +16,7 @@ data class SharedListsUiState(
     val snapshotsByListId: Map<String, SharedListSnapshot> = emptyMap(),
     val invitesByListId: Map<String, List<SharedInviteSummary>> = emptyMap(),
     val isLoadingInventory: Boolean = false,
+    val hasLoadedInventory: Boolean = false,
     val loadingSnapshotIds: Set<String> = emptySet(),
     val loadingInviteIds: Set<String> = emptySet(),
     val conflictState: SharedConflictState? = null,
@@ -180,6 +181,7 @@ class SharedListsRepository(
                 _state.value = _state.value.copy(
                     lists = nextLists,
                     isLoadingInventory = false,
+                    hasLoadedInventory = true,
                 )
                 nextLists
             }
@@ -189,6 +191,7 @@ class SharedListsRepository(
                 if (s.activeUid == uid && s.activeSessionId == sessionId && inventoryRequestSeq == reqSeq) {
                     _state.value = s.copy(
                         isLoadingInventory = false,
+                        hasLoadedInventory = true,
                         lastErrorMessage = e.message ?: "加载共享清单失败",
                     )
                 }

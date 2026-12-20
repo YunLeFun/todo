@@ -333,20 +333,44 @@ function handleServerMicrosoftCallbackQuery() {
   }
 }
 
-function handleActionDeepLinkQuery() {
+function handleActionDeepLinkQuery(): boolean {
   if (typeof window === 'undefined')
-    return
+    return false
   const action = parseActionDeepLink(window.location.search)
   if (!action)
-    return
+    return false
   const nextUrl = stripActionDeepLinkQuery(window.location.pathname, window.location.search)
   window.history.replaceState({}, '', nextUrl)
+  store.clearPendingStartupSharedList()
   if (action === 'smart-add')
     smartAddOpen.value = true
   else if (action === 'microsoft-import')
     microsoftImportOpen.value = true
   else if (action === 'integrations')
     integrationsOpen.value = true
+  return true
+}
+
+async function applyPendingStartupSharedList(expectedUid: string) {
+  await sharedStore.refreshInventory()
+  if (uid.value !== expectedUid || store.activeUid !== expectedUid || !isAuthenticated.value)
+    return
+  if (sharedStore.pendingSelectListId) {
+    store.clearPendingStartupSharedList()
+    const targetId = sharedStore.pendingSelectListId
+    sharedStore.pendingSelectListId = null
+    await sharedStore.selectSharedList(targetId)
+    return
+  }
+  const targetId = store.pendingStartupSharedListId
+  if (!targetId) {
+    if (sharedStore.activeSharedListId)
+      void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+    return
+  }
+  store.clearPendingStartupSharedList()
+  if (sharedStore.lists.some(l => l.id === targetId))
+    await sharedStore.selectSharedList(targetId)
 }
 
 onMounted(async () => {
@@ -355,21 +379,22 @@ onMounted(async () => {
   reminderScheduler.reconcile(store.tasks)
   flushMicrosoftFlashToast(store.activeUid)
   handleServerMicrosoftCallbackQuery()
-  handleActionDeepLinkQuery()
+  const hadActionDeepLink = handleActionDeepLinkQuery()
   syncRealtimeState()
   await initialPartitionPromise
-  if (isAuthenticated.value) {
+  if (hadActionDeepLink)
+    store.clearPendingStartupSharedList()
+  if (isAuthenticated.value && uid.value) {
     maybeOpenGuestMigrationPrompt()
     void refreshProfile()
     void sharedStore.syncProfileIfNeeded(displayName.value, avatarUrl.value)
-    await sharedStore.refreshInventory()
-    if (sharedStore.pendingSelectListId) {
-      const targetId = sharedStore.pendingSelectListId
-      sharedStore.pendingSelectListId = null
-      await sharedStore.selectSharedList(targetId)
+    if (hadActionDeepLink) {
+      await sharedStore.refreshInventory()
+      if (sharedStore.activeSharedListId)
+        void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
     }
-    else if (sharedStore.activeSharedListId) {
-      void sharedStore.refreshSnapshot(sharedStore.activeSharedListId).catch(() => null)
+    else {
+      await applyPendingStartupSharedList(uid.value)
     }
   }
   else if (!needsReauth.value) {
@@ -422,6 +447,7 @@ watch(isAuthenticated, (authed) => {
     void sharedStore.refreshInventory()
   }
   else {
+    store.clearPendingStartupSharedList()
     sharedStore.clearAll({ clearPendingSelect: true })
     if (store.activeNav.type === 'shared')
       store.activeNav = { type: 'smart', key: 'today' }
@@ -439,10 +465,10 @@ watch(uid, async (nextUid, prevUid) => {
     await store.switchPartition(nextUid)
     flushMicrosoftFlashToast(store.activeUid)
     syncRealtimeState()
-    if (isAuthenticated.value) {
+    if (isAuthenticated.value && nextUid) {
       maybeOpenGuestMigrationPrompt()
       void sharedStore.syncProfileIfNeeded(displayName.value, avatarUrl.value)
-      void sharedStore.refreshInventory()
+      await applyPendingStartupSharedList(nextUid)
     }
   }
 })

@@ -44,6 +44,7 @@ struct MacAccountSettingsView: View {
     @State private var backupIsError = false
     @State private var copiedOfficialAccountName: String?
 
+    @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
     @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
 
@@ -265,6 +266,24 @@ struct MacAccountSettingsView: View {
 
     private var backupAndPreferencesTab: some View {
         Form {
+            Section("启动偏好") {
+                Picker(
+                    "启动默认视图",
+                    selection: Binding(
+                        get: { StartupViewOption.fromRaw(startupViewRaw) },
+                        set: { startupViewRaw = $0.rawValue }
+                    )
+                ) {
+                    ForEach(StartupViewOption.platformOptions) { option in
+                        Text(option.displayTitle).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("mac_settings_startup_view_picker")
+                Text("决定每次打开应用时默认进入的页面，仅保存在本机。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("反馈设置") {
                 Toggle("完成待办提示音", isOn: $completionSoundEnabled)
                 Toggle("完成待办触感反馈", isOn: $completionHapticsEnabled)

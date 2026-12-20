@@ -14,6 +14,7 @@ final class SharedListsStore {
     private(set) var invitesByListId: [String: [SharedInviteSummary]] = [:]
 
     private(set) var isLoadingInventory: Bool = false
+    private(set) var hasLoadedInventory: Bool = false
     private(set) var loadingSnapshotIds: Set<String> = []
     private(set) var loadingInviteIds: Set<String> = []
     private(set) var conflictState: SharedConflictState?
@@ -68,6 +69,7 @@ final class SharedListsStore {
         snapshotsByListId = [:]
         invitesByListId = [:]
         isLoadingInventory = false
+        hasLoadedInventory = false
         loadingSnapshotIds = []
         loadingInviteIds = []
         conflictState = nil
@@ -130,6 +132,7 @@ final class SharedListsStore {
         defer {
             if inventoryRequestSeq == requestSeq {
                 isLoadingInventory = false
+                hasLoadedInventory = true
             }
         }
 

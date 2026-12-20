@@ -91,6 +91,11 @@ public sealed partial class MainWindow : Window
     private readonly Microsoft.UI.Dispatching.DispatcherQueueTimer? _searchDebounceTimer;
     private readonly WindowsDesktopShellService? _desktopShell;
     private readonly DesktopWidgetPreferencesStore _widgetPrefsStore = new();
+    private readonly StartupViewPreferencesStore _startupViewPrefsStore = new();
+    private StartupViewPreferencesData _startupViewPrefs = new();
+    private string? _pendingStartupSharedListId;
+    private bool _isApplyingStartupView;
+    private bool _hasExternalStartupNavigation;
     private DesktopWidgetWindow? _desktopWidget;
 
     private const UiRefreshScope ViewSwitchScopes =
@@ -208,6 +213,7 @@ public sealed partial class MainWindow : Window
         AttachmentsListView.ItemsSource = ViewModel.SelectedAttachments;
         NoticesListView.ItemsSource = ViewModel.Notices;
         LoadPersistedViewModes();
+        _startupViewPrefs = _startupViewPrefsStore.Load();
 
         _currentTheme = TodoViewTheme.ResolvePersonalTheme(ViewModel, ViewModel.Today, IsDarkTheme);
         RootGrid.ActualThemeChanged += (_, _) =>
@@ -317,6 +323,8 @@ public sealed partial class MainWindow : Window
     {
         DispatcherQueue.TryEnqueue(async () =>
         {
+            _hasExternalStartupNavigation = true;
+            _pendingStartupSharedListId = null;
             RestoreAndActivate();
             await OpenJoinSharedInviteDialogAsync(token);
         });
@@ -354,6 +362,8 @@ public sealed partial class MainWindow : Window
                 if (!string.IsNullOrEmpty(partitionToken) && !matchesPartition)
                     return;
 
+                _hasExternalStartupNavigation = true;
+                _pendingStartupSharedListId = null;
                 RestoreAndActivate();
                 RunBatchedUiAction(
                     () =>
@@ -371,6 +381,8 @@ public sealed partial class MainWindow : Window
                 if (!string.IsNullOrEmpty(partitionToken) && !matchesPartition)
                     return;
 
+                _hasExternalStartupNavigation = true;
+                _pendingStartupSharedListId = null;
                 RestoreAndActivate();
                 if (!matchesPartition)
                     return;
@@ -424,6 +436,8 @@ public sealed partial class MainWindow : Window
         try
         {
             await _app.InitializeWorkspaceAsync();
+            if (!_hasExternalStartupNavigation)
+                ApplyStartupViewForCurrentPartition();
             SyncAllUiFromViewModel();
             if (_widgetPrefsStore.Load().IsOpen)
                 ShowDesktopWidget();
@@ -478,6 +492,8 @@ public sealed partial class MainWindow : Window
         RestoreAndActivate();
         if (!string.IsNullOrWhiteSpace(taskId))
         {
+            _hasExternalStartupNavigation = true;
+            _pendingStartupSharedListId = null;
             var found = ViewModel.GetAllTasksSnapshot()
                 .FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
             if (found is not null)
@@ -1840,6 +1856,7 @@ public sealed partial class MainWindow : Window
         _appliedSharedListsIndexSequence = 0;
         _sharedCacheOrder.ResetNonRevokedEntries();
         _groupedQuickAddDrafts.Clear();
+        _pendingStartupSharedListId = null;
         _inspectorLoadedTaskId = null;
         _inspectorHasUnsavedEdits = false;
         _sharedInspectorLoadedTaskId = null;
@@ -2453,6 +2470,8 @@ public sealed partial class MainWindow : Window
             SignInStatus.Text = "正在加载账号数据…";
             ResetWorkspaceUiCachesForAccountSwitch();
             await _app.HandleAuthStateTransitionAsync(snapshot, triggerSync: true);
+            ApplyStartupViewForCurrentPartition();
+            SyncAllUiFromViewModel();
             await RefreshSharedListsAsync();
         }
         catch (YunleAuthException ex) when (snapshot is null && ex.Code == YunleAuthErrorCode.Canceled)
@@ -2482,6 +2501,8 @@ public sealed partial class MainWindow : Window
         await _app.ClearCurrentSharedCacheAsync();
         await _app.Coordinator.AuthClient.SignOutAsync();
         await _app.HandleAuthStateTransitionAsync(_app.Coordinator.AuthClient.CurrentSnapshot, triggerSync: false);
+        ApplyStartupViewForCurrentPartition();
+        SyncAllUiFromViewModel();
     }
 
     private async void OnSyncClick(object sender, RoutedEventArgs e)
@@ -2621,6 +2642,40 @@ public sealed partial class MainWindow : Window
                 HideDesktopWidget();
         };
 
+        var startupViewCombo = new ComboBox
+        {
+            Header = "启动默认视图",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(startupViewCombo, "SettingsStartupViewCombo");
+        var currentStartupOption = StartupViewResolver.ParseOption(_startupViewPrefs.StartupView);
+        foreach (var opt in StartupViewResolver.OrderedOptions)
+        {
+            var item = new ComboBoxItem
+            {
+                Content = StartupViewResolver.GetDisplayLabel(opt),
+                Tag = opt,
+            };
+            startupViewCombo.Items.Add(item);
+            if (opt == currentStartupOption)
+                startupViewCombo.SelectedItem = item;
+        }
+        startupViewCombo.SelectionChanged += (_, _) =>
+        {
+            if (startupViewCombo.SelectedItem is ComboBoxItem { Tag: StartupViewOption selected })
+            {
+                _startupViewPrefs.StartupView = StartupViewResolver.ToWireKey(selected);
+                var snapshot = _startupViewPrefs.Clone();
+                _ = Task.Run(() => _startupViewPrefsStore.Save(snapshot));
+            }
+        };
+        var startupViewHint = new TextBlock
+        {
+            Text = "决定每次打开应用时默认进入的页面，仅保存在本机。",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+        };
+
         // Reserve the right gutter for the overlay scrollbar.
         var panel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 16, 0) };
         panel.Children.Add(apiBox);
@@ -2643,6 +2698,8 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(serviceHint);
         panel.Children.Add(startupToggle);
         panel.Children.Add(widgetToggle);
+        panel.Children.Add(startupViewCombo);
+        panel.Children.Add(startupViewHint);
         panel.Children.Add(shortcutsExpander);
         panel.Children.Add(dataAndIntegrationsExpander);
         panel.Children.Add(deletionBtn);
@@ -2674,7 +2731,7 @@ public sealed partial class MainWindow : Window
         var originalApi = apiBox.Text;
         var originalIssuer = issuerBox.Text;
         var openSmartAddAfterClose = false;
-        panel.Children.Insert(6, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
+        panel.Children.Insert(panel.Children.IndexOf(startupViewHint) + 1, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
         deletionBtn.Click += async (_, _) =>
         {
             dialog.Hide();
@@ -2731,6 +2788,8 @@ public sealed partial class MainWindow : Window
             {
                 ResetWorkspaceUiCachesForAccountSwitch();
                 await _app.SwitchDeploymentAsync(next);
+                ApplyStartupViewForCurrentPartition();
+                SyncAllUiFromViewModel();
             }
             catch (Exception ex)
             {
@@ -2882,6 +2941,7 @@ public sealed partial class MainWindow : Window
         RunBatchedUiAction(
             () =>
             {
+                _pendingStartupSharedListId = null;
                 var exitedShared = ExitSharedMode();
                 ViewModel.SelectSmartFilter(filter);
                 if (exitedShared)
@@ -2889,6 +2949,7 @@ public sealed partial class MainWindow : Window
             },
             ViewSwitchScopes,
             allowViewTransition: true);
+        RecordCurrentViewAsLastVisited();
     }
 
     private async void SelectCustomListFromSidebar(string listId)
@@ -2907,6 +2968,7 @@ public sealed partial class MainWindow : Window
         RunBatchedUiAction(
             () =>
             {
+                _pendingStartupSharedListId = null;
                 var exitedShared = ExitSharedMode();
                 ViewModel.SelectCustomList(listId);
                 if (exitedShared)
@@ -2914,6 +2976,7 @@ public sealed partial class MainWindow : Window
             },
             ViewSwitchScopes,
             allowViewTransition: true);
+        RecordCurrentViewAsLastVisited();
     }
 
     private async void OnSmartAddClick(object sender, RoutedEventArgs e) =>
@@ -3800,6 +3863,7 @@ public sealed partial class MainWindow : Window
                 RunBatchedUiAction(
                     () =>
                     {
+                        _pendingStartupSharedListId = null;
                         var exitedShared = ExitSharedMode();
                         ViewModel.SelectTagFilter(tagCopy);
                         if (exitedShared)
@@ -3807,6 +3871,7 @@ public sealed partial class MainWindow : Window
                     },
                     ViewSwitchScopes,
                     allowViewTransition: true);
+                RecordCurrentViewAsLastVisited();
             };
 
             var rowBorder = new Border
@@ -3920,33 +3985,8 @@ public sealed partial class MainWindow : Window
                 if (!await PrepareNavigationAsync())
                     return;
 
-                _sharedNavGeneration++;
-                var isDifferentList = !string.Equals(_requestedSharedListId, sharedId, StringComparison.Ordinal);
-                _isSharedMode = true;
-                _requestedSharedListId = sharedId;
-                _activeSharedListIdForFilter = sharedId;
-                if (isDifferentList)
-                {
-                    ViewModel.SelectTask(null);
-                    _selectedSharedTask = null;
-                    _activeSharedSnapshot = null;
-                    _activeSharedEtag = null;
-                    _sharedActiveTasks.Clear();
-                    _sharedCompletedTasks.Clear();
-                    _sharedTagFilter = TodoTagFilter.All;
-                    _sharedInspectorLoadedTaskId = null;
-                    _sharedInspectorHasUnsavedEdits = false;
-                }
-                _isSharedListLoading = true;
-
-                FlushScopeImmediate(
-                    UiRefreshScope.SidebarSelection
-                    | UiRefreshScope.HeaderAndTheme
-                    | UiRefreshScope.TagFilterStrip
-                    | UiRefreshScope.TaskList
-                    | UiRefreshScope.Inspector
-                    | UiRefreshScope.Autocomplete);
-                await LoadSharedSnapshotAsync(sharedId, forceRefresh: false);
+                _pendingStartupSharedListId = null;
+                await OpenSharedListAsync(sharedId, recordAsLastVisited: true);
             };
 
             var rowBorder = new Border
@@ -4580,6 +4620,7 @@ public sealed partial class MainWindow : Window
                 var isDark = IsDarkTheme;
                 RebuildSharedListsSidebar(isDark);
                 UpdateSidebarSelection(isDark);
+                await TryRestorePendingStartupSharedListAsync(isFinalInventory: false);
             }
         }
 
@@ -4631,9 +4672,11 @@ public sealed partial class MainWindow : Window
             {
                 _sharedCacheMutationGate.Release();
             }
+            await TryRestorePendingStartupSharedListAsync(isFinalInventory: true);
         }
         catch (Exception ex)
         {
+            _pendingStartupSharedListId = null;
             if (IsCurrentPersonalAccount(deploymentKey, subject))
                 ViewModel.StatusBannerMessage = $"拉取共享清单失败：{ex.Message}";
         }
@@ -5081,6 +5124,7 @@ public sealed partial class MainWindow : Window
 
                 if (!await PrepareNavigationAsync())
                     return;
+                _pendingStartupSharedListId = null;
                 ViewModel.SelectTask(null);
                 _sharedNavGeneration++;
                 _isSharedMode = true;
@@ -5091,6 +5135,7 @@ public sealed partial class MainWindow : Window
                 _selectedSharedTask = null;
                 _sharedTagFilter = TodoTagFilter.All;
                 _isSharedListLoading = true;
+                RecordCurrentViewAsLastVisited();
                 FlushScopeImmediate(UiRefreshScope.SidebarSelection | UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList | UiRefreshScope.Inspector);
                 await LoadSharedSnapshotAsync(created.Id, forceRefresh: true);
             }
@@ -5158,6 +5203,7 @@ public sealed partial class MainWindow : Window
 
                 if (!await PrepareNavigationAsync())
                     return;
+                _pendingStartupSharedListId = null;
                 ViewModel.SelectTask(null);
                 _sharedNavGeneration++;
                 _isSharedMode = true;
@@ -5168,6 +5214,7 @@ public sealed partial class MainWindow : Window
                 _selectedSharedTask = null;
                 _sharedTagFilter = TodoTagFilter.All;
                 _isSharedListLoading = true;
+                RecordCurrentViewAsLastVisited();
                 FlushScopeImmediate(UiRefreshScope.SidebarSelection | UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList | UiRefreshScope.Inspector);
                 await LoadSharedSnapshotAsync(joined.List.Id, forceRefresh: true);
                 if (IsCurrentPersonalAccount(deploymentKey, subject))
@@ -6941,6 +6988,112 @@ public sealed partial class MainWindow : Window
         finally
         {
             UnregisterActiveSharedListDialog(dialog);
+        }
+    }
+
+    private void ApplyStartupViewForCurrentPartition()
+    {
+        var option = StartupViewResolver.ParseOption(_startupViewPrefs.StartupView);
+        var partitionToken = ViewModel.ActivePartition.PartitionToken;
+        var lastKey = _startupViewPrefs.LastViewByPartition.GetValueOrDefault(partitionToken);
+        var validListIds = new HashSet<string>(ViewModel.CustomLists.Select(l => l.Id), StringComparer.OrdinalIgnoreCase);
+        var validTags = new HashSet<string>(ViewModel.Tags, StringComparer.OrdinalIgnoreCase);
+        var resolved = StartupViewResolver.Resolve(
+            option,
+            lastKey,
+            validListIds,
+            validTags,
+            isAuthenticated: ViewModel.AuthStatus == AuthSessionStatus.Authenticated);
+
+        _isApplyingStartupView = true;
+        try
+        {
+            ExitSharedMode();
+            _pendingStartupSharedListId = resolved.PendingSharedListId;
+            if (resolved.Filter == TodoSmartFilter.CustomList && !string.IsNullOrWhiteSpace(resolved.CustomListId))
+                ViewModel.SelectCustomList(resolved.CustomListId);
+            else if (resolved.Filter == TodoSmartFilter.Tag && !string.IsNullOrWhiteSpace(resolved.TagFilter))
+                ViewModel.SelectTagFilter(resolved.TagFilter);
+            else
+                ViewModel.SelectSmartFilter(resolved.Filter);
+        }
+        finally
+        {
+            _isApplyingStartupView = false;
+        }
+    }
+
+    private void RecordCurrentViewAsLastVisited()
+    {
+        if (_isApplyingStartupView || _pendingStartupSharedListId is not null)
+            return;
+
+        var partitionToken = ViewModel.ActivePartition.PartitionToken;
+        if (string.IsNullOrWhiteSpace(partitionToken))
+            return;
+
+        var viewKey = _isSharedMode && !string.IsNullOrWhiteSpace(_requestedSharedListId)
+            ? StartupViewResolver.EncodeSharedView(_requestedSharedListId)
+            : StartupViewResolver.EncodePersonalView(ViewModel.CurrentFilter, ViewModel.SelectedListId, ViewModel.SelectedTagFilter);
+
+        _startupViewPrefs.LastViewByPartition[partitionToken] = viewKey;
+        var snapshot = _startupViewPrefs.Clone();
+        _ = Task.Run(() => _startupViewPrefsStore.Save(snapshot));
+    }
+
+    private async Task OpenSharedListAsync(string sharedId, bool recordAsLastVisited)
+    {
+        _sharedNavGeneration++;
+        var isDifferentList = !string.Equals(_requestedSharedListId, sharedId, StringComparison.Ordinal);
+        _isSharedMode = true;
+        _requestedSharedListId = sharedId;
+        _activeSharedListIdForFilter = sharedId;
+        if (isDifferentList)
+        {
+            ViewModel.SelectTask(null);
+            _selectedSharedTask = null;
+            _activeSharedSnapshot = null;
+            _activeSharedEtag = null;
+            _sharedActiveTasks.Clear();
+            _sharedCompletedTasks.Clear();
+            _sharedTagFilter = TodoTagFilter.All;
+            _sharedInspectorLoadedTaskId = null;
+            _sharedInspectorHasUnsavedEdits = false;
+        }
+        _isSharedListLoading = true;
+        if (recordAsLastVisited)
+            RecordCurrentViewAsLastVisited();
+
+        FlushScopeImmediate(
+            UiRefreshScope.SidebarSelection
+            | UiRefreshScope.HeaderAndTheme
+            | UiRefreshScope.TagFilterStrip
+            | UiRefreshScope.TaskList
+            | UiRefreshScope.Inspector
+            | UiRefreshScope.Autocomplete);
+        await LoadSharedSnapshotAsync(sharedId, forceRefresh: false);
+    }
+
+    private async Task TryRestorePendingStartupSharedListAsync(bool isFinalInventory)
+    {
+        var targetId = _pendingStartupSharedListId;
+        if (string.IsNullOrWhiteSpace(targetId))
+            return;
+
+        if (ViewModel.AuthStatus != AuthSessionStatus.Authenticated)
+        {
+            _pendingStartupSharedListId = null;
+            return;
+        }
+
+        if (_sharedLists.Any(l => string.Equals(l.Id, targetId, StringComparison.Ordinal)))
+        {
+            _pendingStartupSharedListId = null;
+            await OpenSharedListAsync(targetId, recordAsLastVisited: false);
+        }
+        else if (isFinalInventory)
+        {
+            _pendingStartupSharedListId = null;
         }
     }
 

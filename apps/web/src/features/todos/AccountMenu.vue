@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AccountBalances } from '@yunlefun/auth'
+import type { StartupViewOption } from './startup-view'
 import { onClickOutside, useDocumentVisibility, useOnline } from '@vueuse/core'
 import { fetchAccountBalances, formatAiPointBalance } from '@yunlefun/auth'
 import { computed, nextTick, ref, watch } from 'vue'
@@ -7,6 +8,7 @@ import { DEFAULT_API_ORIGIN, getDeploymentId, getTodoClientDownloadsConfig, isRu
 import { formatStorageBytes, sharedTokenManager, useAuth, useEntitlements } from '@/features/auth'
 import AccountUsageDialog from './AccountUsageDialog.vue'
 import { formatRelativeTimestamp } from './date-utils'
+import { STARTUP_VIEW_OPTIONS } from './startup-view'
 import { GUEST_PARTITION, useTodoStore } from './store'
 import { useToast } from './use-toast'
 
@@ -182,14 +184,24 @@ watch([
     // Balance availability must not block the rest of the account menu.
   }
 })
-const activeSubmenu = ref<'root' | 'data-integrations'>('root')
+const activeSubmenu = ref<'root' | 'data-integrations' | 'startup-view'>('root')
+const lastSubmenu = ref<'data-integrations' | 'startup-view'>('data-integrations')
 const avatarLoadFailed = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
+const startupViewTriggerRef = ref<HTMLButtonElement | null>(null)
 const dataIntegrationsTriggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLDivElement | null>(null)
 const backupInputRef = ref<HTMLInputElement | null>(null)
 let pendingBackupImportTarget: { uid: string, sessionId: string | null } | null = null
+
+const currentStartupViewLabel = computed(() =>
+  STARTUP_VIEW_OPTIONS.find(opt => opt.key === store.startupView)?.label ?? '我的一天',
+)
+
+function selectStartupView(option: StartupViewOption) {
+  store.setStartupView(option)
+}
 
 watch(avatarUrl, () => {
   avatarLoadFailed.value = false
@@ -237,7 +249,7 @@ function getMenuItems(): HTMLElement[] {
   if (!menuRef.value)
     return []
   return [
-    ...menuRef.value.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)'),
+    ...menuRef.value.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled), [role="menuitemradio"]:not(:disabled)'),
   ]
 }
 
@@ -261,16 +273,23 @@ function closeMenu(restoreFocus = false) {
     triggerRef.value?.focus()
 }
 
-async function openSubmenu(target: 'data-integrations') {
+async function openSubmenu(target: 'data-integrations' | 'startup-view') {
+  lastSubmenu.value = target
   activeSubmenu.value = target
   await nextTick()
   getMenuItems()[0]?.focus()
 }
 
 async function returnToRootMenu() {
+  const origin = activeSubmenu.value === 'root'
+    ? lastSubmenu.value
+    : activeSubmenu.value
   activeSubmenu.value = 'root'
   await nextTick()
-  ;(dataIntegrationsTriggerRef.value ?? getMenuItems()[0])?.focus()
+  const trigger = origin === 'startup-view'
+    ? startupViewTriggerRef.value
+    : dataIntegrationsTriggerRef.value
+  ;(trigger ?? getMenuItems()[0])?.focus()
 }
 
 function handleMenuKeydown(event: KeyboardEvent) {
@@ -290,6 +309,14 @@ function handleMenuKeydown(event: KeyboardEvent) {
   ) {
     event.preventDefault()
     void openSubmenu('data-integrations')
+  }
+  else if (
+    event.key === 'ArrowRight'
+    && activeSubmenu.value === 'root'
+    && document.activeElement === startupViewTriggerRef.value
+  ) {
+    event.preventDefault()
+    void openSubmenu('startup-view')
   }
   else if (event.key === 'ArrowLeft' && activeSubmenu.value !== 'root') {
     event.preventDefault()
@@ -467,7 +494,7 @@ async function handleUpgradeProfileScope() {
         v-if="menuOpen"
         ref="menuRef"
         role="menu"
-        :aria-label="activeSubmenu === 'data-integrations' ? '数据与集成' : '账号与数据操作'"
+        :aria-label="activeSubmenu === 'data-integrations' ? '数据与集成' : activeSubmenu === 'startup-view' ? '启动默认视图' : '账号与数据操作'"
         class="text-sm text-fg mb-2 p-1.5 border border-border rounded-ylf bg-surface min-w-232px w-full shadow-panel bottom-full left-0 absolute z-ylf-popover"
         @keydown="handleMenuKeydown"
       >
@@ -624,6 +651,22 @@ async function handleUpgradeProfileScope() {
           </button>
 
           <button
+            ref="startupViewTriggerRef"
+            type="button"
+            role="menuitem"
+            data-testid="startup-view-trigger"
+            aria-haspopup="menu"
+            :aria-expanded="false"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="openSubmenu('startup-view')"
+          >
+            <span class="i-lucide-layout-panel-top shrink-0 size-4.5" />
+            <span class="flex-1 truncate">启动默认视图</span>
+            <span class="text-xs text-fg-muted shrink-0">{{ currentStartupViewLabel }}</span>
+            <span class="i-lucide-chevron-right text-fg-muted shrink-0 size-4" />
+          </button>
+
+          <button
             ref="dataIntegrationsTriggerRef"
             type="button"
             role="menuitem"
@@ -717,6 +760,41 @@ async function handleUpgradeProfileScope() {
               <span>退出云乐坊全局登录</span>
             </button>
           </template>
+        </template>
+
+        <template v-else-if="activeSubmenu === 'startup-view'">
+          <button
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="returnToRootMenu"
+          >
+            <span class="i-lucide-chevron-left text-fg-muted shrink-0 size-4" />
+            <span class="font-medium flex-1 truncate">启动默认视图</span>
+          </button>
+
+          <div class="my-1 bg-border h-px" role="separator" />
+
+          <div class="text-[11px] text-fg-muted leading-relaxed px-2.5 py-1">
+            决定每次打开网页版时默认进入的页面，仅保存在当前浏览器。
+          </div>
+
+          <button
+            v-for="opt in STARTUP_VIEW_OPTIONS"
+            :key="opt.key"
+            type="button"
+            role="menuitemradio"
+            :data-testid="`startup-view-option-${opt.key}`"
+            :aria-checked="store.startupView === opt.key"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="selectStartupView(opt.key)"
+          >
+            <span
+              class="shrink-0 size-4"
+              :class="store.startupView === opt.key ? 'i-lucide-check text-brand' : 'opacity-0'"
+            />
+            <span class="flex-1 truncate">{{ opt.label }}</span>
+          </button>
         </template>
 
         <template v-else>

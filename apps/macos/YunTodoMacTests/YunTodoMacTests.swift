@@ -458,4 +458,46 @@ nonisolated final class YunTodoMacTests: XCTestCase {
             "work"
         )
     }
+
+    func testStartupViewPreferencesExcludeOverviewOnMacOSAndResolveFallbacks() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertFalse(StartupViewOption.platformOptions.contains(.overview))
+        XCTAssertEqual(StartupViewPreferences.option(defaults: defaults), .today)
+
+        StartupViewPreferences.setOption(.last, defaults: defaults)
+        StartupViewPreferences.saveLastViewKey("list:mac-work", uid: "uid-1", serverOrigin: nil, defaults: defaults)
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: StartupViewPreferences.option(defaults: defaults),
+                lastViewKey: StartupViewPreferences.loadLastViewKey(uid: "uid-1", serverOrigin: nil, defaults: defaults),
+                validListIds: ["mac-work"],
+                isAuthenticated: true,
+                supportsOverview: false
+            ),
+            ResolvedStartupTarget(filter: .customList("mac-work"), showOverview: false, pendingSharedListId: nil)
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .last,
+                lastViewKey: "list:missing",
+                validListIds: ["mac-work"],
+                isAuthenticated: true,
+                supportsOverview: false
+            ),
+            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+        )
+        XCTAssertEqual(
+            StartupViewPreferences.resolve(
+                option: .last,
+                lastViewKey: "overview",
+                validListIds: [],
+                isAuthenticated: false,
+                supportsOverview: false
+            ),
+            ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
+        )
+    }
 }

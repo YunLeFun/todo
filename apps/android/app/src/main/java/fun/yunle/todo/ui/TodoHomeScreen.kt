@@ -105,6 +105,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -140,6 +141,9 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.sync.TodoAttachmentManager
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.StartupViewOption
+import `fun`.yunle.todo.data.model.StartupViewPreferences
+import `fun`.yunle.todo.data.model.StartupViewResolver
 import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
 import `fun`.yunle.todo.data.model.TodoJson
@@ -222,7 +226,21 @@ fun TodoHomeScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var filterKey by rememberSaveable { mutableStateOf("today") }
+    val startupPrefs = remember(context) {
+        StartupViewPreferences(
+            context.getSharedPreferences(StartupViewPreferences.PREFS_NAME, Context.MODE_PRIVATE),
+        )
+    }
+    var startupViewOption by remember { mutableStateOf(startupPrefs.getOption()) }
+    val initialStartup = remember {
+        StartupViewResolver.resolve(
+            option = startupPrefs.getOption(),
+            lastViewKey = startupPrefs.getLastViewKey(snapshot.activeUid),
+            validListIds = snapshot.lists.map { it.id }.toSet(),
+            isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
+        )
+    }
+    var filterKey by rememberSaveable { mutableStateOf(initialStartup.filterKey) }
     val activeFilter = remember(filterKey, snapshot.lists, sharedState.lists) {
         when {
             filterKey == "today" -> TodoFilter.Today
@@ -242,7 +260,17 @@ fun TodoHomeScreen(
         }
     }
 
-    var isShowingListsOverview by rememberSaveable { mutableStateOf(false) }
+    var isShowingListsOverview by rememberSaveable { mutableStateOf(initialStartup.showListsOverview) }
+    var pendingStartupSharedListId by rememberSaveable {
+        mutableStateOf(
+            if (initialFilterKey.isNullOrBlank() && initialTaskId.isNullOrBlank()) {
+                initialStartup.pendingSharedListId
+            } else {
+                null
+            },
+        )
+    }
+    var lastAppliedPartitionUid by rememberSaveable { mutableStateOf(snapshot.activeUid) }
     var isSearchOpen by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var sortModeKey by rememberSaveable { mutableStateOf(TodoSortMode.DEFAULT.key) }
@@ -358,9 +386,47 @@ fun TodoHomeScreen(
 
     LaunchedEffect(initialSharedInviteInput) {
         val raw = initialSharedInviteInput ?: return@LaunchedEffect
+        pendingStartupSharedListId = null
         joinSharedInitialInput = raw
         showJoinSharedDialog = true
         onConsumedInitialSharedInvite()
+    }
+
+    LaunchedEffect(
+        pendingStartupSharedListId,
+        sharedState.lists,
+        sharedState.isLoadingInventory,
+        sharedState.hasLoadedInventory,
+        authSnapshot.status,
+    ) {
+        val targetId = pendingStartupSharedListId ?: return@LaunchedEffect
+        if (authSnapshot.status != AuthStatus.AUTHENTICATED) {
+            pendingStartupSharedListId = null
+            return@LaunchedEffect
+        }
+        if (sharedState.lists.any { it.id == targetId }) {
+            pendingStartupSharedListId = null
+            switchFilter("shared:$targetId")
+            isShowingListsOverview = false
+        } else if (sharedState.hasLoadedInventory && !sharedState.isLoadingInventory) {
+            pendingStartupSharedListId = null
+        }
+    }
+
+    LaunchedEffect(snapshot.activeUid) {
+        if (snapshot.activeUid != lastAppliedPartitionUid) {
+            lastAppliedPartitionUid = snapshot.activeUid
+            val resolved = StartupViewResolver.resolve(
+                option = startupPrefs.getOption(),
+                lastViewKey = startupPrefs.getLastViewKey(snapshot.activeUid),
+                validListIds = snapshot.lists.map { it.id }.toSet(),
+                isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
+            )
+            editingTaskId = null
+            filterKey = resolved.filterKey
+            isShowingListsOverview = resolved.showListsOverview
+            pendingStartupSharedListId = resolved.pendingSharedListId
+        }
     }
 
     LaunchedEffect(sharedState.lists, sharedState.isLoadingInventory, authSnapshot.status, filterKey) {
@@ -397,6 +463,7 @@ fun TodoHomeScreen(
 
     LaunchedEffect(initialTaskId, initialFilterKey) {
         if (!initialFilterKey.isNullOrBlank()) {
+            pendingStartupSharedListId = null
             switchFilter(initialFilterKey)
             isShowingListsOverview = false
             isSearchOpen = false
@@ -404,6 +471,7 @@ fun TodoHomeScreen(
             onConsumedInitialFilter()
         }
         if (!initialTaskId.isNullOrBlank()) {
+            pendingStartupSharedListId = null
             if (initialFilterKey.isNullOrBlank()) {
                 switchFilter("all")
             }
@@ -531,16 +599,20 @@ fun TodoHomeScreen(
     }
 
     fun selectFilter(nextKey: String) {
+        pendingStartupSharedListId = null
         switchFilter(nextKey)
         isSearchOpen = false
         searchQuery = ""
         isShowingListsOverview = false
+        startupPrefs.setLastViewKey(snapshot.activeUid, nextKey)
     }
 
     fun navigateBackToOverview() {
+        pendingStartupSharedListId = null
         isSearchOpen = false
         searchQuery = ""
         isShowingListsOverview = true
+        startupPrefs.setLastViewKey(snapshot.activeUid, "overview")
     }
 
     fun handleToggleComplete(task: TodoTaskItem) {
@@ -593,7 +665,7 @@ fun TodoHomeScreen(
                 isSearchOpen = false
                 searchQuery = ""
             } else {
-                isShowingListsOverview = true
+                navigateBackToOverview()
             }
         }
 
@@ -1139,6 +1211,11 @@ fun TodoHomeScreen(
                 localGuestTaskCount = guestCount,
                 entitlements = entitlements,
                 isLoadingEntitlements = isLoadingEntitlements,
+                startupViewOption = startupViewOption,
+                onSelectStartupView = { next ->
+                    startupViewOption = next
+                    startupPrefs.setOption(next)
+                },
                 onDismiss = { showSyncSheet = false },
                 onLogin = { switchAccount ->
                     authManager.clearError()
@@ -2958,7 +3035,7 @@ internal data class UsageHistory(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun SyncInfoSheet(
     authManager: TodoAuthManager,
@@ -2971,6 +3048,8 @@ private fun SyncInfoSheet(
     localGuestTaskCount: Int,
     entitlements: TodoEntitlementsSnapshot?,
     isLoadingEntitlements: Boolean,
+    startupViewOption: StartupViewOption = StartupViewOption.TODAY,
+    onSelectStartupView: (StartupViewOption) -> Unit = {},
     onDismiss: () -> Unit,
     onLogin: (switchAccount: Boolean) -> Unit,
     onSyncNow: () -> Unit,
@@ -3574,6 +3653,33 @@ private fun SyncInfoSheet(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.size(18.dp),
                     )
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "启动默认视图",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    text = "决定每次打开应用时默认进入的页面，仅保存在本机",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    StartupViewOption.entries.forEach { option ->
+                        FilterChip(
+                            selected = startupViewOption == option,
+                            onClick = { onSelectStartupView(option) },
+                            label = { Text(option.label) },
+                            modifier = Modifier.testTag("settings_startup_view_${option.key}"),
+                        )
+                    }
                 }
             }
 

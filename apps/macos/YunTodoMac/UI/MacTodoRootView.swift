@@ -3,9 +3,25 @@ import SwiftUI
 struct MacTodoRootView: View {
     @Bindable var container: TodoAppContainer
 
-    @State private var activeRoute: WorkspaceRoute = .personal(.today)
+    @State private var activeRoute: WorkspaceRoute
     @State private var sortMode: TodoSortMode = .default
     @State private var columns: NavigationSplitViewVisibility = .all
+    @State private var pendingStartupSharedListId: String?
+    @State private var suppressNextRouteSaveKey: String? = nil
+
+    init(container: TodoAppContainer) {
+        self.container = container
+        let uid = container.repository.activeUid
+        let initial = StartupViewPreferences.resolve(
+            option: StartupViewPreferences.option(),
+            lastViewKey: StartupViewPreferences.loadLastViewKey(uid: uid),
+            validListIds: Set(container.repository.snapshot.lists.map(\.id)),
+            isAuthenticated: container.authSnapshot.status == .authenticated,
+            supportsOverview: false
+        )
+        _activeRoute = State(initialValue: .personal(initial.filter))
+        _pendingStartupSharedListId = State(initialValue: initial.pendingSharedListId)
+    }
     @FocusState private var isSearchFocused: Bool
     @State private var searchText: String = ""
     @State private var selection: MacTodoSelection?
@@ -286,15 +302,24 @@ struct MacTodoRootView: View {
                 }
             )
         }
-        .onChange(of: activeRoute) { _, _ in
+        .onChange(of: activeRoute) { _, route in
             selection = nil
             setInspectorPresented(false)
+            let key = route.storageKey
+            if suppressNextRouteSaveKey == key {
+                suppressNextRouteSaveKey = nil
+                return
+            }
+            suppressNextRouteSaveKey = nil
+            pendingStartupSharedListId = nil
+            StartupViewPreferences.saveLastViewKey(key, uid: container.repository.activeUid)
         }
         .onChange(of: selection) { _, next in
             setInspectorPresented(next != nil)
         }
         .onChange(of: container.pendingDeepLinkTaskId, initial: true) { _, taskId in
             guard let taskId else { return }
+            pendingStartupSharedListId = nil
             if let task = repo.getTask(taskId: taskId) {
                 selection = .personalTask(task.id)
                 setInspectorPresented(true)
@@ -303,6 +328,7 @@ struct MacTodoRootView: View {
         }
         .onChange(of: container.requestedFilterKey, initial: true) { _, key in
             guard let key else { return }
+            pendingStartupSharedListId = nil
             let validIds = Set(snapshot.lists.map(\.id))
             let filter = TodoFilter.from(storageKey: key, validListIds: validIds)
             activeRoute = .personal(filter)
@@ -310,6 +336,7 @@ struct MacTodoRootView: View {
         }
         .onChange(of: container.pendingSharedInviteInput, initial: true) { _, inviteInput in
             guard let inviteInput else { return }
+            pendingStartupSharedListId = nil
             joinSharedInitialInput = inviteInput
             isJoinSharedSheetPresented = true
             container.pendingSharedInviteInput = nil
@@ -328,6 +355,7 @@ struct MacTodoRootView: View {
             }
         }
         .onChange(of: container.sharedListsStore.lists) { _, sharedLists in
+            resolvePendingStartupSharedList()
             if case let .shared(listId) = activeRoute,
                !sharedLists.contains(where: { $0.id == listId }),
                !container.sharedListsStore.isLoadingInventory
@@ -335,10 +363,21 @@ struct MacTodoRootView: View {
                 activeRoute = .personal(.today)
             }
         }
+        .onChange(of: container.sharedListsStore.isLoadingInventory) { _, _ in
+            resolvePendingStartupSharedList()
+        }
+        .onChange(of: container.sharedListsStore.hasLoadedInventory, initial: true) { _, _ in
+            resolvePendingStartupSharedList()
+        }
+        .onChange(of: container.authSnapshot.status) { _, status in
+            if status != .authenticated {
+                pendingStartupSharedListId = nil
+            }
+        }
         .onChange(of: snapshot.activeUid, initial: true) { _, uid in
             TagColorPreferences.shared.activate(uid)
         }
-        .onChange(of: snapshot.activeUid) { _, _ in
+        .onChange(of: snapshot.activeUid) { _, newUid in
             searchText = ""
             undoDismissTask?.cancel()
             undoPayload = nil
@@ -346,12 +385,43 @@ struct MacTodoRootView: View {
             smartAddToast = nil
             selection = nil
             createSharedRequest = nil
+            applyStartupTarget(uid: newUid, lists: snapshot.lists)
         }
         .onChange(of: container.smartAddSavedNotice) { _, notice in
             guard let notice else { return }
             container.smartAddSavedNotice = nil
             guard notice.uid == repo.activeUid else { return }
             showSmartAddToast(notice)
+        }
+    }
+
+    private func applyStartupTarget(uid: String, lists: [TodoListItem]) {
+        let target = StartupViewPreferences.resolve(
+            option: StartupViewPreferences.option(),
+            lastViewKey: StartupViewPreferences.loadLastViewKey(uid: uid),
+            validListIds: Set(lists.map(\.id)),
+            isAuthenticated: container.authSnapshot.status == .authenticated,
+            supportsOverview: false
+        )
+        let nextRoute: WorkspaceRoute = .personal(target.filter)
+        suppressNextRouteSaveKey = (nextRoute != activeRoute) ? nextRoute.storageKey : nil
+        pendingStartupSharedListId = target.pendingSharedListId
+        activeRoute = nextRoute
+    }
+
+    private func resolvePendingStartupSharedList() {
+        guard let targetId = pendingStartupSharedListId else { return }
+        guard container.authSnapshot.status == .authenticated else {
+            pendingStartupSharedListId = nil
+            return
+        }
+        if container.sharedListsStore.lists.contains(where: { $0.id == targetId }) {
+            pendingStartupSharedListId = nil
+            let nextRoute: WorkspaceRoute = .shared(targetId)
+            suppressNextRouteSaveKey = (nextRoute != activeRoute) ? nextRoute.storageKey : nil
+            activeRoute = nextRoute
+        } else if container.sharedListsStore.hasLoadedInventory && !container.sharedListsStore.isLoadingInventory {
+            pendingStartupSharedListId = nil
         }
     }
 

@@ -1,5 +1,6 @@
 import type { PlannedHorizonBucket } from './date-utils'
 import type { GroupStorage } from './group-storage'
+import type { StartupViewOption } from './startup-view'
 import type { AuthStatus } from '@/features/auth'
 import type {
   EnqueueMutationInput,
@@ -50,6 +51,13 @@ import {
 } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
 import { createDefaultGroupStorage } from './group-storage'
+import {
+  loadLastNavTarget,
+  loadStartupViewOption,
+  resolveStartupNav,
+  saveLastNavTarget,
+  saveStartupViewOption,
+} from './startup-view'
 import { useToast } from './use-toast'
 
 export type SmartViewKey = 'today' | 'important' | 'planned' | 'inbox' | 'all' | 'completed'
@@ -246,7 +254,29 @@ export const useTodoStore = defineStore('todo', () => {
   const loading = ref(false)
   const loadError = ref<string | null>(null)
   const initialized = ref(false)
-  const activeNav = ref<ActiveNavTarget>({ type: 'smart', key: 'today' })
+  const startupView = ref<StartupViewOption>(loadStartupViewOption())
+  const pendingStartupSharedListId = ref<string | null>(null)
+  let restoringStartupNav = false
+  let navTouchedSinceSwitch = false
+
+  function lastViewScopeKey(uid: string): string {
+    return `${storageSuffix || ':official'}:${uid}`
+  }
+
+  function setStartupView(option: StartupViewOption) {
+    startupView.value = option
+    saveStartupViewOption(option)
+  }
+
+  function clearPendingStartupSharedList() {
+    pendingStartupSharedListId.value = null
+  }
+
+  const activeNav = ref<ActiveNavTarget>(
+    startupView.value === 'last'
+      ? { type: 'smart', key: 'today' }
+      : { type: 'smart', key: startupView.value },
+  )
   const sortMode = ref<TodoSortMode>('updated')
   const todayKey = ref(formatLocalDateKey())
   const nowMs = ref(Date.now())
@@ -307,6 +337,26 @@ export const useTodoStore = defineStore('todo', () => {
     () => {
       tagFilter.value = { kind: 'all' }
     },
+  )
+
+  watch(
+    () => JSON.stringify(activeNav.value),
+    () => {
+      if (restoringStartupNav)
+        return
+      if (!initialized.value) {
+        navTouchedSinceSwitch = true
+        return
+      }
+      if (
+        pendingStartupSharedListId.value
+        && !(activeNav.value.type === 'shared' && activeNav.value.listId === pendingStartupSharedListId.value)
+      ) {
+        pendingStartupSharedListId.value = null
+      }
+      saveLastNavTarget(lastViewScopeKey(activeUid.value), activeNav.value)
+    },
+    { flush: 'sync' },
   )
   const notices = ref<SyncNotice[]>([])
   const lastSyncNotices = shallowRef<SyncNotice[]>([])
@@ -966,12 +1016,38 @@ export const useTodoStore = defineStore('todo', () => {
     lastSyncNotices.value = []
     lastSyncOutcomes.value = new Map()
     deferredTaskErrors.value = new Map()
-    activeNav.value = { type: 'smart', key: 'today' }
+    restoringStartupNav = true
+    navTouchedSinceSwitch = false
+    pendingStartupSharedListId.value = null
+    const option = startupView.value
+    const savedLast = loadLastNavTarget(lastViewScopeKey(nextUid))
+    if (option !== 'last') {
+      activeNav.value = { type: 'smart', key: option }
+    }
+    else if (savedLast?.type === 'smart') {
+      activeNav.value = savedLast
+    }
+    else {
+      activeNav.value = { type: 'smart', key: 'today' }
+    }
+    restoringStartupNav = false
 
     try {
       await refreshFromStorage(currentEpoch, nextUid)
       if (partitionEpoch !== currentEpoch || activeUid.value !== nextUid)
         return
+      if (!navTouchedSinceSwitch) {
+        const resolved = resolveStartupNav({
+          option,
+          lastNav: savedLast,
+          validListIds: new Set(lists.value.map(item => item.id)),
+          isAuthenticated: canSyncRemotely(),
+        })
+        restoringStartupNav = true
+        activeNav.value = resolved.nav
+        pendingStartupSharedListId.value = resolved.pendingSharedListId
+        restoringStartupNav = false
+      }
       initialized.value = true
       if (canSyncRemotely())
         void syncNow()
@@ -2940,6 +3016,10 @@ export const useTodoStore = defineStore('todo', () => {
     guestMigratableListCount,
     guestMigratableTaskCount,
     lastSyncedAt,
+    startupView,
+    setStartupView,
+    pendingStartupSharedListId,
+    clearPendingStartupSharedList,
     activeNav,
     sortMode,
     todayKey,

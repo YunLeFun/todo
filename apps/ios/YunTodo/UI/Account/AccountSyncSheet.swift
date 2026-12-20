@@ -34,6 +34,7 @@ struct AccountSyncSheet: View {
 
     @State private var selectedAccount: YunleSharedAccountHint?
     @State private var migrationToast: String?
+    @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
     @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
 
@@ -147,6 +148,32 @@ struct AccountSyncSheet: View {
                             }
                         }
                     }
+                }
+
+                Section {
+                    Picker(
+                        selection: Binding(
+                            get: { StartupViewOption.fromRaw(startupViewRaw) },
+                            set: { startupViewRaw = $0.rawValue }
+                        )
+                    ) {
+                        ForEach(StartupViewOption.platformOptions) { option in
+                            Text(option.displayTitle).tag(option)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "house.fill",
+                                color: TodoColors.accent
+                            )
+                            Text("启动默认视图")
+                        }
+                    }
+                    .accessibilityIdentifier("settings_startup_view_picker")
+                } header: {
+                    Text("启动与偏好")
+                } footer: {
+                    Text("决定每次打开应用时默认进入的页面，仅保存在本机。")
                 }
 
                 Section {
