@@ -2055,6 +2055,7 @@ private struct SmartDraftCard: View {
                 Divider()
                     .opacity(0.45)
                 VStack(alignment: .trailing, spacing: 6) {
+                    #if os(iOS)
                     DatePicker(
                         "日期",
                         selection: Binding(
@@ -2066,10 +2067,17 @@ private struct SmartDraftCard: View {
                         ),
                         displayedComponents: .date
                     )
-                    #if os(iOS)
                     .datePickerStyle(.graphical)
-                    #else
-                    .datePickerStyle(.compact)
+                    #elseif os(macOS)
+                    MacCalendarPickerView(
+                        selectedDate: TodoDateUtils.date(fromKey: draft.date),
+                        presetMode: .standard
+                    ) { picked in
+                        draft.setDate(picked)
+                        draft.markContentEdited()
+                    }
+                    .frame(maxWidth: 256)
+                    .frame(maxWidth: .infinity)
                     #endif
                     Button("收起") {
                         withAnimation(.snappy(duration: 0.2)) { activePicker = nil }
@@ -2098,7 +2106,7 @@ private struct SmartDraftCard: View {
                     .datePickerStyle(.wheel)
                     .labelsHidden()
                     #else
-                    .datePickerStyle(.compact)
+                    .datePickerStyle(.stepperField)
                     #endif
                     Button("收起") {
                         withAnimation(.snappy(duration: 0.2)) { activePicker = nil }

@@ -24,7 +24,6 @@ struct MacTodoInspectorView: View {
     @State private var customRecurrenceEndMode: TodoCustomRecurrenceEndMode = .noEnd
     @State private var customRecurrenceEndDate: Date = Date()
     @State private var customRecurrenceCount: Int = 5
-    @State private var customDueDate: Date = Date()
     @State private var reminderDateDraft: Date = Date()
     @State private var notificationDeniedHint: String?
     @State private var isConfirmingDelete: Bool = false
@@ -37,7 +36,6 @@ struct MacTodoInspectorView: View {
         let lists = repo.snapshot.lists
         let today = Date()
         let inMyDay = task.value.isInMyDay(today: today)
-        let currentDueDisplay = TodoDateUtils.formatDueDisplay(task.value.dueDateKey, today: today)
         let currentRecurrence = task.value.recurrence?.preset ?? .none
 
         Form {
@@ -105,58 +103,13 @@ struct MacTodoInspectorView: View {
                     }
                 ))
 
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("截止日期")
-                        Spacer()
-                        if let currentDueDisplay {
-                            Text(currentDueDisplay.label)
-                                .font(.caption)
-                                .foregroundStyle(currentDueDisplay.tone == .overdue ? TodoColors.overdueRed : .secondary)
-                        } else {
-                            Text("未设置")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Button("今天") {
-                            _ = repo.updateTask(taskId: task.id, dueDateKey: .set(TodoDateUtils.todayKey(today: today)))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button("明天") {
-                            _ = repo.updateTask(taskId: task.id, dueDateKey: .set(TodoDateUtils.tomorrowKey(today: today)))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button("自选") {
-                            customDueDate = task.value.dueDateKey.flatMap { TodoDateUtils.date(fromKey: $0) } ?? today
-                            showCustomDuePicker.toggle()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        if task.value.dueDateKey != nil {
-                            Button("清除") {
-                                showCustomDuePicker = false
-                                _ = repo.updateTask(taskId: task.id, dueDateKey: .set(nil))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-                    }
-
-                    if showCustomDuePicker {
-                        DatePicker("选择日期", selection: $customDueDate, displayedComponents: .date)
-                            .datePickerStyle(.compact)
-                            .onChange(of: customDueDate) { _, newDate in
-                                _ = repo.updateTask(taskId: task.id, dueDateKey: .set(TodoDateUtils.dateKey(from: newDate)))
-                            }
-                    }
+                MacDueDatePickerBlock(
+                    dueDateKey: task.value.dueDateKey,
+                    today: today,
+                    isPopoverPresented: $showCustomDuePicker,
+                    accessibilityPrefix: "mac_inspector_due"
+                ) { nextKey in
+                    _ = repo.updateTask(taskId: task.id, dueDateKey: .set(nextKey))
                 }
 
                 Toggle("到点提醒", isOn: Binding(
@@ -176,15 +129,53 @@ struct MacTodoInspectorView: View {
                 ))
 
                 if task.value.isReminderOn && task.value.reminderDateTime != nil {
-                    DatePicker("提醒时间", selection: $reminderDateDraft, displayedComponents: [.date, .hourAndMinute])
-                        .onChange(of: reminderDateDraft) { _, newDate in
-                            let encoded = TodoDateUtils.encodeLocalReminderDateTime(newDate)
-                            _ = repo.updateTask(
-                                taskId: task.id,
-                                reminderDateTime: .set(encoded),
-                                isReminderOn: .set(true)
-                            )
+                    let reminderDateBinding = Binding<Date>(
+                        get: { reminderDateDraft },
+                        set: { applyReminderDate($0) }
+                    )
+                    let eveningPreset = TodoDateUtils.nextEveningReminderPreset(now: today)
+                    VStack(alignment: .leading, spacing: 8) {
+                        FlowLayout(spacing: 6, lineSpacing: 6) {
+                            Button("1小时后") {
+                                applyReminderDate(Date().addingTimeInterval(3600))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("mac_inspector_reminder_1h")
+
+                            Button(eveningPreset.label) {
+                                applyReminderDate(eveningPreset.date)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("mac_inspector_reminder_evening")
+
+                            Button("明早 09:00") {
+                                let cal = MacCalendarGrid.displayCalendar()
+                                applyReminderDate(MacCalendarGrid.presetDate(daysFromToday: 1, hour: 9, minute: 0, calendar: cal))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("mac_inspector_reminder_tomorrow_morning")
                         }
+
+                        HStack(spacing: 8) {
+                            MacDatePickerButton(
+                                selection: reminderDateBinding,
+                                usesRelativeLabels: true,
+                                presetMode: .standard,
+                                preservesTimeOfDay: true,
+                                arrowEdge: .leading,
+                                dismissToken: task.id,
+                                accessibilityIdentifier: "mac_inspector_reminder_date_button"
+                            )
+                            Spacer(minLength: 4)
+                            DatePicker("提醒时刻", selection: reminderDateBinding, displayedComponents: .hourAndMinute)
+                                .labelsHidden()
+                                .datePickerStyle(.stepperField)
+                                .accessibilityIdentifier("mac_inspector_reminder_time_picker")
+                        }
+                    }
                 }
 
                 if let notificationDeniedHint {
@@ -290,7 +281,14 @@ struct MacTodoInspectorView: View {
                         .pickerStyle(.segmented)
 
                         if customRecurrenceEndMode == .endDate {
-                            DatePicker("结束日期", selection: $customRecurrenceEndDate, displayedComponents: .date)
+                            MacDatePickerRow(
+                                title: "结束日期",
+                                selection: $customRecurrenceEndDate,
+                                usesRelativeLabels: false,
+                                presetMode: .todayOnly,
+                                dismissToken: task.id,
+                                accessibilityIdentifier: "mac_inspector_recurrence_end_date_button"
+                            )
                         } else if customRecurrenceEndMode == .numbered {
                             Stepper("共 \(customRecurrenceCount) 次", value: $customRecurrenceCount, in: 1...999)
                         }
@@ -642,17 +640,21 @@ struct MacTodoInspectorView: View {
         }
     }
 
-    private func enableReminder() {
-        let targetDate = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime)
-            ?? Calendar.current.date(byAdding: .hour, value: 1, to: Date())
-            ?? Date()
-        reminderDateDraft = targetDate
-        let encoded = TodoDateUtils.encodeLocalReminderDateTime(targetDate)
+    private func applyReminderDate(_ nextDate: Date) {
+        reminderDateDraft = nextDate
+        let encoded = TodoDateUtils.encodeLocalReminderDateTime(nextDate)
         _ = repo.updateTask(
             taskId: task.id,
             reminderDateTime: .set(encoded),
             isReminderOn: .set(true)
         )
+    }
+
+    private func enableReminder() {
+        let targetDate = TodoDateUtils.parseLocalDateTime(task.value.reminderDateTime)
+            ?? Calendar.current.date(byAdding: .hour, value: 1, to: Date())
+            ?? Date()
+        applyReminderDate(targetDate)
         Task {
             let granted = await container.notificationScheduler.requestAuthorizationIfNeeded()
             if !granted {

@@ -919,6 +919,7 @@ struct MacSharedTaskInspectorView: View {
     @State private var originalDueDateTime: SharedTaskDueDate? = nil
     @State private var hasDueDateDraft: Bool = false
     @State private var dueDateDraft: Date = Date()
+    @State private var showDueDatePopover: Bool = false
     @State private var didEditDueDate: Bool = false
     @State private var assigneeUidDraft: String = ""
     @State private var assigneeDirty: Bool = false
@@ -1012,21 +1013,20 @@ struct MacSharedTaskInspectorView: View {
                     }
                 }
 
-                Toggle("设置截止日期", isOn: Binding(
-                    get: { hasDueDateDraft },
-                    set: {
-                        hasDueDateDraft = $0
+                MacDueDatePickerBlock(
+                    dueDateKey: hasDueDateDraft ? TodoDateUtils.dateKey(from: dueDateDraft) : nil,
+                    today: Date(),
+                    isPopoverPresented: $showDueDatePopover,
+                    accessibilityPrefix: "mac_shared_inspector_due"
+                ) { nextKey in
+                    if let nextKey, let parsed = TodoDateUtils.date(fromKey: nextKey) {
+                        hasDueDateDraft = true
+                        dueDateDraft = parsed
+                        didEditDueDate = true
+                    } else if nextKey == nil {
+                        hasDueDateDraft = false
                         didEditDueDate = true
                     }
-                ))
-                if hasDueDateDraft {
-                    DatePicker("截止日期", selection: Binding(
-                        get: { dueDateDraft },
-                        set: {
-                            dueDateDraft = $0
-                            didEditDueDate = true
-                        }
-                    ), displayedComponents: .date)
                 }
             }
 
@@ -1202,6 +1202,7 @@ struct MacSharedTaskInspectorView: View {
             tagsDirty = false
         }
         if force {
+            showDueDatePopover = false
             newTagText = ""
             tagErrorMessage = nil
             errorMessage = nil
