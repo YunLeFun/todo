@@ -153,6 +153,17 @@ extension View {
         modifier(MacBottomSafeAreaBarModifier(barContent: content))
     }
 
+    /// 浮在快速添加输入框上方的 chip（例如标签补全）。macOS 26+ 使用可交互玻璃，
+    /// 避免内容滚到底栏下方时与平涂底色叠在一起看不清；旧系统保持原有淡色胶囊。
+    @ViewBuilder
+    func macFloatingChipSurface() -> some View {
+        if #available(macOS 26, *) {
+            self.glassEffect(.regular.interactive(), in: Capsule())
+        } else {
+            self.background(Color.secondary.opacity(0.14), in: Capsule())
+        }
+    }
+
     func macInputSurface(isFocused: Bool) -> some View {
         macGlassSurface(cornerRadius: 24)
             .overlay {

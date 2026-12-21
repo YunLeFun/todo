@@ -353,7 +353,7 @@ struct SmartAddView: View {
             #if os(iOS)
             scrollContent
                 .smartAddScrollEdgeEffect()
-                .safeAreaInset(edge: .bottom, spacing: 0) {
+                .bottomComposerBar {
                     if container.authSnapshot.status == .authenticated {
                         bottomActionBar
                     }

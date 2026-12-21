@@ -392,7 +392,7 @@ struct TaskListView: View {
         .refreshable {
             await onSyncNow()
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .bottomComposerBar {
             QuickAddBar(
                 activeFilter: filter,
                 lists: snapshot.lists,

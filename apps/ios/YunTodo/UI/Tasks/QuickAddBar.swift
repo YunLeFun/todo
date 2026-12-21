@@ -59,7 +59,7 @@ struct QuickAddBar: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color(.secondarySystemBackground), in: Capsule())
+                                .composerChipSurface()
                             }
                             .buttonStyle(.plain)
                         }
@@ -69,69 +69,72 @@ struct QuickAddBar: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            HStack(spacing: 8) {
+            ComposerGlassGroup {
                 HStack(spacing: 8) {
-                    Button {
-                        isFocused = false
-                        showingSmartAdd = true
-                    } label: {
-                        Image(systemName: "sparkles")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(TodoColors.accent)
-                            .frame(width: 32, height: 32)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("智能添加")
-                    .sheet(isPresented: $showingSmartAdd) {
-                        NavigationStack {
-                            SmartAddView(container: container, text: title, origin: resolvedListId.map { .personal(.customList($0)) }, preset: selectedTag, onSaved: { title = "" }) {
-                                showingSmartAdd = false
+                    HStack(spacing: 8) {
+                        Button {
+                            isFocused = false
+                            showingSmartAdd = true
+                        } label: {
+                            Image(systemName: "sparkles")
+                                .font(.body.weight(.medium))
+                                .foregroundStyle(TodoColors.accent)
+                                .frame(width: 32, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("智能添加")
+                        .sheet(isPresented: $showingSmartAdd) {
+                            NavigationStack {
+                                SmartAddView(container: container, text: title, origin: resolvedListId.map { .personal(.customList($0)) }, preset: selectedTag, onSaved: { title = "" }) {
+                                    showingSmartAdd = false
+                                }
                             }
+                            .presentationDragIndicator(.visible)
                         }
-                        .presentationDragIndicator(.visible)
-                    }
-                    TextField("添加一条待办（支持 #标签）…", text: $title)
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .focused($isFocused)
-                        .onSubmit {
+                        TextField("添加一条待办（支持 #标签）…", text: $title)
+                            .textFieldStyle(.plain)
+                            .submitLabel(.done)
+                            .focused($isFocused)
+                            .onSubmit {
+                                submit()
+                            }
+
+                        Button {
                             submit()
+                        } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .font(.system(size: 28))
+                                .foregroundStyle(canSubmit ? TodoColors.accent : Color.secondary.opacity(0.35))
+                                .frame(minWidth: 32, minHeight: 32)
                         }
-
-                    Button {
-                        submit()
-                    } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.system(size: 28))
-                            .foregroundStyle(canSubmit ? TodoColors.accent : Color.secondary.opacity(0.35))
-                            .frame(minWidth: 32, minHeight: 32)
+                        .buttonStyle(.plain)
+                        .disabled(!canSubmit)
+                        .accessibilityLabel("添加待办")
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canSubmit)
-                    .accessibilityLabel("添加待办")
-                }
-                .padding(.leading, 14)
-                .padding(.trailing, 6)
-                .padding(.vertical, 5)
-                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+                    .padding(.leading, 14)
+                    .padding(.trailing, 6)
+                    .padding(.vertical, 5)
+                    .composerFieldSurface()
 
-                if isFocused {
-                    Button {
-                        isFocused = false
-                    } label: {
-                        Image(systemName: "keyboard.chevron.compact.down")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 36, height: 36)
-                            .contentShape(Rectangle())
+                    if isFocused {
+                        Button {
+                            isFocused = false
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
+                                .composerCircleSurface()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("收起键盘")
+                        .transition(.scale.combined(with: .opacity))
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("收起键盘")
-                    .transition(.scale.combined(with: .opacity))
                 }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
 
             if showChips {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -144,10 +147,7 @@ struct QuickAddBar: View {
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 30)
-                                .background(
-                                    myDay ? TodoColors.accent.opacity(0.16) : Color(.secondarySystemBackground),
-                                    in: Capsule()
-                                )
+                                .composerChipSurface(tint: myDay ? TodoColors.accent : nil)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(myDay ? TodoColors.accent : .secondary)
@@ -161,12 +161,7 @@ struct QuickAddBar: View {
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 30)
-                                .background(
-                                    dueDateKey == TodoDateUtils.todayKey()
-                                        ? TodoColors.accent.opacity(0.16)
-                                        : Color(.secondarySystemBackground),
-                                    in: Capsule()
-                                )
+                                .composerChipSurface(tint: dueDateKey == TodoDateUtils.todayKey() ? TodoColors.accent : nil)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(dueDateKey == TodoDateUtils.todayKey() ? TodoColors.accent : .secondary)
@@ -180,12 +175,7 @@ struct QuickAddBar: View {
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 30)
-                                .background(
-                                    dueDateKey == TodoDateUtils.tomorrowKey()
-                                        ? TodoColors.plannedPurple.opacity(0.16)
-                                        : Color(.secondarySystemBackground),
-                                    in: Capsule()
-                                )
+                                .composerChipSurface(tint: dueDateKey == TodoDateUtils.tomorrowKey() ? TodoColors.plannedPurple : nil)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(dueDateKey == TodoDateUtils.tomorrowKey() ? TodoColors.plannedPurple : .secondary)
@@ -198,10 +188,7 @@ struct QuickAddBar: View {
                                 .font(.caption.weight(.medium))
                                 .padding(.horizontal, 10)
                                 .frame(minHeight: 30)
-                                .background(
-                                    important ? TodoColors.importantAmber.opacity(0.16) : Color(.secondarySystemBackground),
-                                    in: Capsule()
-                                )
+                                .composerChipSurface(tint: important ? TodoColors.importantAmber : nil)
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(important ? TodoColors.importantAmber : .secondary)
@@ -234,7 +221,7 @@ struct QuickAddBar: View {
                                     .font(.caption.weight(.medium))
                                     .padding(.horizontal, 10)
                                     .frame(minHeight: 30)
-                                    .background(Color(.secondarySystemBackground), in: Capsule())
+                                    .composerChipSurface(tint: resolvedListId != nil ? TodoColors.accent : nil)
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(resolvedListId != nil ? TodoColors.accent : .secondary)
@@ -252,7 +239,7 @@ struct QuickAddBar: View {
                             .foregroundStyle(TodoColors.accent)
                             .padding(.horizontal, 10)
                             .frame(minHeight: 30)
-                            .background(TodoColors.accent.opacity(0.14), in: Capsule())
+                            .composerChipSurface(tint: TodoColors.accent, interactive: false)
                         }
                         if parsedPreview.tags.count > 3 {
                             Text("+\(parsedPreview.tags.count - 3)")
@@ -260,7 +247,7 @@ struct QuickAddBar: View {
                                 .foregroundStyle(.secondary)
                                 .padding(.horizontal, 8)
                                 .frame(minHeight: 30)
-                                .background(Color(.secondarySystemBackground), in: Capsule())
+                                .composerChipSurface(interactive: false)
                         }
                     }
                     .padding(.horizontal, 16)
@@ -269,10 +256,7 @@ struct QuickAddBar: View {
             }
         }
         .padding(.vertical, 8)
-        .background(.bar)
-        .overlay(alignment: .top) {
-            Divider()
-        }
+        .bottomComposerBarSurface()
         .animation(.snappy(duration: 0.24), value: showChips)
         .animation(.snappy(duration: 0.2), value: isFocused)
         .onChange(of: activeFilter) { _, newFilter in

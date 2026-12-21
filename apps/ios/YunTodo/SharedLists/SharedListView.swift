@@ -399,7 +399,7 @@ struct SharedListView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        .bottomComposerBar {
             if let snapshot {
                 let listTags = TodoTagHelper.tagCountsFromLists(
                     snapshot.tasks.filter { $0.deletedAt == nil }.compactMap { $0.value?.tags }
@@ -888,7 +888,7 @@ struct SharedListView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(Color(.secondarySystemBackground), in: Capsule())
+                                .composerChipSurface()
                             }
                             .buttonStyle(.plain)
                         }
@@ -898,57 +898,60 @@ struct SharedListView: View {
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
 
-            HStack(spacing: 8) {
+            ComposerGlassGroup {
                 HStack(spacing: 8) {
-                    SmartAddButton(container: container, text: $quickAddTitle, origin: .shared(listId), preset: selectedTag)
-                    TextField("添加共享待办（支持 #标签）…", text: $quickAddTitle)
-                        .textFieldStyle(.plain)
-                        .submitLabel(.done)
-                        .focused($isQuickAddFocused)
-                        .disabled(isSubmittingQuickAdd)
-                        .onSubmit {
+                    HStack(spacing: 8) {
+                        SmartAddButton(container: container, text: $quickAddTitle, origin: .shared(listId), preset: selectedTag)
+                        TextField("添加共享待办（支持 #标签）…", text: $quickAddTitle)
+                            .textFieldStyle(.plain)
+                            .submitLabel(.done)
+                            .focused($isQuickAddFocused)
+                            .disabled(isSubmittingQuickAdd)
+                            .onSubmit {
+                                Task { await submitQuickAdd() }
+                            }
+
+                        Button {
                             Task { await submitQuickAdd() }
+                        } label: {
+                            if isSubmittingQuickAdd {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .frame(minWidth: 32, minHeight: 32)
+                            } else {
+                                Image(systemName: "arrow.up.circle.fill")
+                                    .font(.system(size: 28))
+                                    .foregroundStyle(canSubmit ? TodoColors.accent : Color.secondary.opacity(0.35))
+                                    .frame(minWidth: 32, minHeight: 32)
+                            }
                         }
+                        .buttonStyle(.plain)
+                        .disabled(!canSubmit)
+                        .accessibilityLabel("添加共享待办")
+                    }
+                    .padding(.leading, 14)
+                    .padding(.trailing, 6)
+                    .padding(.vertical, 5)
+                    .composerFieldSurface()
 
-                    Button {
-                        Task { await submitQuickAdd() }
-                    } label: {
-                        if isSubmittingQuickAdd {
-                            ProgressView()
-                                .controlSize(.small)
-                                .frame(minWidth: 32, minHeight: 32)
-                        } else {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.system(size: 28))
-                                .foregroundStyle(canSubmit ? TodoColors.accent : Color.secondary.opacity(0.35))
-                                .frame(minWidth: 32, minHeight: 32)
+                    if isQuickAddFocused {
+                        Button {
+                            isQuickAddFocused = false
+                        } label: {
+                            Image(systemName: "keyboard.chevron.compact.down")
+                                .font(.system(size: 18, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 36, height: 36)
+                                .contentShape(Circle())
+                                .composerCircleSurface()
                         }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("收起键盘")
+                        .transition(.scale.combined(with: .opacity))
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!canSubmit)
-                    .accessibilityLabel("添加共享待办")
                 }
-                .padding(.leading, 14)
-                .padding(.trailing, 6)
-                .padding(.vertical, 5)
-                .background(Color(.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-
-                if isQuickAddFocused {
-                    Button {
-                        isQuickAddFocused = false
-                    } label: {
-                        Image(systemName: "keyboard.chevron.compact.down")
-                            .font(.system(size: 18, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 36, height: 36)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("收起键盘")
-                    .transition(.scale.combined(with: .opacity))
-                }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
 
             if showTagTip {
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -965,7 +968,7 @@ struct SharedListView: View {
                             .foregroundStyle(TodoColors.accent)
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
-                            .background(TodoColors.accent.opacity(0.14), in: Capsule())
+                            .composerChipSurface(tint: TodoColors.accent, interactive: false)
                         }
                         if parsedPreview.tags.count > 3 {
                             Text("+\(parsedPreview.tags.count - 3)")
@@ -979,10 +982,7 @@ struct SharedListView: View {
             }
         }
         .padding(.vertical, 8)
-        .background(.bar)
-        .overlay(alignment: .top) {
-            Divider()
-        }
+        .bottomComposerBarSurface()
         .animation(.snappy(duration: 0.24), value: showTagTip)
         .animation(.snappy(duration: 0.2), value: isQuickAddFocused)
     }

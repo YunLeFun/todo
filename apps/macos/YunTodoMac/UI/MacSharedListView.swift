@@ -391,7 +391,7 @@ struct MacSharedListView: View {
                                             }
                                             .padding(.horizontal, 8)
                                             .padding(.vertical, 3)
-                                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                                            .macFloatingChipSurface()
                                         }
                                         .buttonStyle(.plain)
                                     }
