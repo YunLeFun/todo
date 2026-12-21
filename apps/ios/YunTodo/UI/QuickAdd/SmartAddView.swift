@@ -1940,6 +1940,7 @@ private struct SmartDraftCard: View {
         .fixedSize()
         #endif
         .menuIndicator(.hidden)
+        .accessibilityIdentifier("smart_add.draft_target")
     }
 
     @ViewBuilder

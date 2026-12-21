@@ -735,4 +735,6 @@ it('aborts remaining draft saves immediately if session switches mid-batch', asy
 
   expect(close).toHaveBeenCalledWith(false)
   expect(createTask).toHaveBeenCalledOnce()
+  expect(showToast).not.toHaveBeenCalled()
+  expect(close).toHaveBeenCalledOnce()
 })

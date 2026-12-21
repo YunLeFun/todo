@@ -705,6 +705,7 @@ async function submit() {
           reminderDateTime: reminder,
           isReminderOn: Boolean(reminder),
         })
+        checkSession()
         if (!saved)
           throw new Error('保存失败，请检查剩余待办后重试')
         drafts.value.shift()
@@ -718,6 +719,8 @@ async function submit() {
       open.value = false
     }
     catch (saveErr) {
+      if (activeSessionSignal.aborted)
+        return
       const detail = saveErr instanceof Error
         ? saveErr.message
         : '操作失败，请重试'
@@ -971,6 +974,7 @@ async function submit() {
                     <select
                       v-model="draft.target"
                       aria-label="所属清单"
+                      data-testid="smart_add.draft_target"
                       class="text-xs px-2.5 py-1.5 outline-none border rounded-ylf-xs bg-surface max-w-52 cursor-pointer transition focus:border-brand"
                       :class="getDraftTargetStatus(draft) === 'valid' ? 'border-border/75 text-fg' : 'border-danger/60 text-danger-text'"
                       :disabled="busy"

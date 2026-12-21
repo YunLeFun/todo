@@ -881,6 +881,7 @@ internal static class SmartAddDialogHelper
                     PlaceholderText = placeholder,
                     IsEnabled = !isBusy,
                 };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(picker, "smart_add.draft_target");
                 if (selectedIndex < 0 && Application.Current.Resources["SystemFillColorCriticalBrush"] is Brush criticalBrush)
                     picker.BorderBrush = criticalBrush;
                 picker.SelectionChanged += (_, _) =>
@@ -1302,7 +1303,6 @@ internal static class SmartAddDialogHelper
             }
 
             isBusy = true;
-            totalSavedCount = 0;
             SetError(null);
             RefreshUi();
             try
