@@ -725,7 +725,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         }
 
         var refreshFailed = false;
-        if (createdCount > 0)
+        if (createdCount > 0 && !cancellationToken.IsCancellationRequested && isExpectedSubject())
         {
             try
             {

@@ -705,6 +705,21 @@ public sealed class SmartAddTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task SaveSmartAddDoesNotReloadAnotherAccountAfterLastWrite()
+    {
+        var active = true;
+        var reloaded = false;
+        var result = await TodoWorkspaceViewModel.SaveSmartAddDraftsCoreAsync(
+            [new SmartAddDraft { Title = "开会" }],
+            () => active,
+            (_, _) => { active = false; return Task.CompletedTask; },
+            () => { reloaded = true; return Task.CompletedTask; });
+
+        Assert.Equal(1, result.SavedCount);
+        Assert.False(reloaded);
+    }
+
+    [Fact]
     public async Task SaveSmartAddDraftsCorePreservesSynchronizationContextAcrossReload()
     {
         var uiContext = new CapturingSynchronizationContext();

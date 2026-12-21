@@ -14,6 +14,7 @@ const getEntitlements = vi.fn<() => Promise<Record<string, unknown>>>(async () =
 }))
 const showToast = vi.fn()
 const mutateTask = vi.fn()
+const snapshotsByListId = ref(new Map<string, { list: { membershipInstanceId: string }, tasks: [] }>())
 const sharedLists = ref([
   { id: 'team', title: '团队', membershipInstanceId: 'm' },
 ])
@@ -24,6 +25,7 @@ vi.mock('@/features/shared/store', () => ({
     get lists() {
       return sharedLists.value
     },
+    get snapshotsByListId() { return snapshotsByListId.value },
     get activeSharedListId() {
       return activeNav.value.type === 'shared'
         ? activeNav.value.listId
@@ -100,6 +102,7 @@ afterEach(() => {
   vi.useRealTimers()
   sessionId.value = 'session-1'
   activeUid.value = 'member1'
+  snapshotsByListId.value.clear()
   sharedLists.value = [
     { id: 'team', title: '团队', membershipInstanceId: 'm' },
   ]
@@ -670,9 +673,19 @@ it('blocks stale membership and missing shared list until user reselects', async
   targets()[0]!.dispatchEvent(new Event('change'))
   await nextTick()
 
+  snapshotsByListId.value.set('team', {
+    list: { membershipInstanceId: 'm' },
+    tasks: [],
+  })
   sharedLists.value = [
     { id: 'team', title: '团队', membershipInstanceId: 'm2' },
   ]
+  await nextTick()
+  expect(document.body.textContent).toContain('共享清单不可用，请重选')
+  document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  await nextTick()
+  expect(mutateTask).not.toHaveBeenCalled()
+  snapshotsByListId.value.clear()
   await nextTick()
   expect(document.body.textContent).toContain('成员已变更，请重选')
 

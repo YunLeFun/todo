@@ -397,6 +397,7 @@ final class SharedListsStore {
         if let expectedMembershipInstanceId {
             guard let current = currentMembershipInstanceId(for: listId),
                   !expectedMembershipInstanceId.isEmpty,
+                  lists.contains(where: { $0.id == listId && $0.membershipInstanceId == expectedMembershipInstanceId }),
                   current == expectedMembershipInstanceId
             else {
                 throw SharedApiError(status: 409, code: "membership_changed", message: "共享清单成员状态已改变，请重新选择清单")

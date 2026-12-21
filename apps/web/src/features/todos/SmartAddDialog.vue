@@ -100,9 +100,10 @@ function resolveSharedMembership(listId: string): string {
   const summary = shared.lists.find(l => l.id === listId)
   if (!summary)
     return ''
-  return shared.snapshotsByListId?.get(listId)?.list.membershipInstanceId
-    ?? summary.membershipInstanceId
-    ?? ''
+  const snapshot = shared.snapshotsByListId?.get(listId)
+  if (snapshot && snapshot.list.membershipInstanceId !== summary.membershipInstanceId)
+    return ''
+  return summary.membershipInstanceId ?? ''
 }
 
 const origin = (() => {
@@ -114,9 +115,11 @@ const origin = (() => {
     return encodePersonalTarget(store.activeNav.listId)
   return ''
 })()
-const preset = props.preset ?? (origin.startsWith('s:')
-  ? shared.selectedTag
-  : store.selectedTag)
+const preset = store.activeNav.type === 'shared'
+  ? shared.activeSharedListId === store.activeNav.listId
+    ? props.preset ?? shared.selectedTag
+    : null
+  : props.preset ?? store.selectedTag
 const text = ref(props.seed ?? '')
 const totalSavedInSession = ref(0)
 

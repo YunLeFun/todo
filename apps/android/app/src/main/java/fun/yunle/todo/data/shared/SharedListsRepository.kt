@@ -416,7 +416,8 @@ class SharedListsRepository(
             }
             val currentMembership = currentMembershipInstanceIdLocked(listId)
             if (expectedMembershipInstanceId != null &&
-                (expectedMembershipInstanceId.isEmpty() || currentMembership != expectedMembershipInstanceId)
+                (expectedMembershipInstanceId.isEmpty() || currentMembership != expectedMembershipInstanceId ||
+                    s.lists.none { it.id == listId && it.membershipInstanceId == expectedMembershipInstanceId })
             ) {
                 throw SharedApiException(409, "membership_changed", "共享清单成员状态已改变，请重新选择清单")
             }

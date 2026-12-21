@@ -101,7 +101,7 @@ internal static class SmartAddDialogHelper
             if (start is not null)
             {
                 draft.ListId = start.List.Id;
-                draft.Membership = start.List.MembershipInstanceId;
+                draft.Membership = start.List.MembershipInstanceId ?? "";
                 draft.Time = "";
                 var sharedCandidates = start.List.GroupTags
                     .Concat(start.Tasks.SelectMany(t => t.Value?.Tags ?? []));
@@ -868,7 +868,7 @@ internal static class SmartAddDialogHelper
                 foreach (var list in viewModel.CustomLists)
                     targets.Add((list.Title, list.Id, null));
                 foreach (var list in sharedLists)
-                    targets.Add(("共享 · " + list.Title, list.Id, list.MembershipInstanceId));
+                    targets.Add(("共享 · " + list.Title, list.Id, list.MembershipInstanceId ?? ""));
 
                 var selectedIndex = targets.FindIndex(t => t.Id == currentDraft.ListId && t.Membership == currentDraft.Membership);
                 var placeholder = currentDraft.Membership is not null
@@ -1099,7 +1099,7 @@ internal static class SmartAddDialogHelper
         bool IsSessionStillValid()
         {
             var latest = app.Coordinator.AuthClient.CurrentSnapshot;
-            return !isClosed
+            return !isClosed && !dialogCts.IsCancellationRequested
                 && expectedSubject is not null
                 && string.Equals(app.Deployment.DeploymentKey, expectedDeploymentKey, StringComparison.Ordinal)
                 && latest.Status == AuthSessionStatus.Authenticated
@@ -1324,6 +1324,8 @@ internal static class SmartAddDialogHelper
 
                 if (drafts.Count > 0)
                 {
+                    if (immutableDrafts.Take(result.SavedCount).Any(d => d.Membership is null))
+                        _ = viewModel.SyncNowAsync();
                     var detail = string.IsNullOrWhiteSpace(result.ErrorMessage) ? "保存失败，请重试" : result.ErrorMessage;
                     SetError(SmartAddRouting.FormatPartialSaveError(result.SavedCount, drafts.Count, detail));
                     return false;
@@ -1344,7 +1346,8 @@ internal static class SmartAddDialogHelper
             }
             catch (Exception ex)
             {
-                SetError(string.IsNullOrWhiteSpace(ex.Message) ? "保存失败，请重试" : ex.Message);
+                if (IsSessionStillValid())
+                    SetError(string.IsNullOrWhiteSpace(ex.Message) ? "保存失败，请重试" : ex.Message);
                 return false;
             }
             finally
@@ -1598,6 +1601,9 @@ internal static class SmartAddDialogHelper
                     || !string.Equals(next.Subject, expectedSubject, StringComparison.Ordinal));
             if (deploymentMismatch || subjectChanged)
             {
+                // Invalidate the batch before the UI queue runs, including sign-out followed by same-account login.
+                try { dialogCts.Cancel(); }
+                catch (ObjectDisposedException) { return; }
                 dispatcherQueue.TryEnqueue(() =>
                 {
                     if (isClosed)
@@ -1605,13 +1611,6 @@ internal static class SmartAddDialogHelper
                     isBusy = false;
                     cloudImageCapability = null;
                     ClearAttachedImage();
-                    try
-                    {
-                        dialogCts.Cancel();
-                    }
-                    catch (ObjectDisposedException)
-                    {
-                    }
                     dialog.Hide();
                 });
             }
