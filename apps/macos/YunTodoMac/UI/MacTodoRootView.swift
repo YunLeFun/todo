@@ -69,7 +69,7 @@ struct MacTodoRootView: View {
             }
     }
 
-    private var workspace: some View {
+    private var workspaceLayout: some View {
         let repo = container.repository
         let snapshot = repo.snapshot
 
@@ -211,6 +211,13 @@ struct MacTodoRootView: View {
         .focusedSceneValue(\.macSelectFilter) { filter in
             activeRoute = .personal(filter)
         }
+    }
+
+    private var workspaceWithDialogs: some View {
+        let repo = container.repository
+        let snapshot = repo.snapshot
+
+        return workspaceLayout
         .alert("操作失败", isPresented: Binding(
             get: { repo.lastActionError != nil },
             set: { if !$0 { repo.clearActionError() } }
@@ -302,6 +309,13 @@ struct MacTodoRootView: View {
                 }
             )
         }
+    }
+
+    private var workspace: some View {
+        let repo = container.repository
+        let snapshot = repo.snapshot
+
+        return workspaceWithDialogs
         .onChange(of: activeRoute) { _, route in
             selection = nil
             setInspectorPresented(false)
