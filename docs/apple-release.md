@@ -2,6 +2,10 @@
 
 用户从[云待办官网](https://www.yunle.fun/apps/todo)下载。以下操作面向维护者。
 
+## 云栈联合候选版
+
+本轮 iOS 1.0 (26) 和 macOS 1.0 (6) 使用[同一份更新说明](../CHANGELOG.md)。发布前按[双端回链验收步骤](https://github.com/YunLeFun/cms/blob/main/apps/ios/Distribution/simulator-acceptance.md#云待办跨设备回链)分别从 Mac 和 iOS 发起提醒，核对任务同步、草稿正文和续写结果。测试账号需先取得专用站点的编辑权限。
+
 ## 日常验证
 
 [Apple CI](https://github.com/YunLeFun/todo/actions/workflows/ci-apple.yml) 在相关 PR、合入 main 或手动运行时，使用 GitHub 托管的 Mac 编译并测试两端。每个任务成功后，在 Actions 的 Artifacts 中保留 7 天。
