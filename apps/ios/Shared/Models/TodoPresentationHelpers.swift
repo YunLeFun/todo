@@ -1,5 +1,18 @@
 import Foundation
 
+/// Only show an action for a complete, device-local Yunzhan draft reference.
+nonisolated func writingDraftURL(in note: String) -> URL? {
+    for line in note.split(whereSeparator: \.isNewline) {
+        #if os(macOS)
+        guard line.wholeMatch(of: /yunzhan:\/\/article\/[a-f0-9]{64}/) != nil else { continue }
+        #else
+        guard line.wholeMatch(of: /yunzhan:\/\/draft\/[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}/) != nil else { continue }
+        #endif
+        return URL(string: String(line))
+    }
+    return nil
+}
+
 nonisolated extension TodoFilter {
     func displayTitle(lists: [TodoListItem]) -> String {
         switch self {

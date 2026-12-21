@@ -94,6 +94,10 @@ struct MacTodoInspectorView: View {
             }
 
             Section("计划与提醒") {
+                if let draft = writingDraftURL(in: noteDraft) {
+                    Link("回到云栈继续写", destination: draft)
+                        .accessibilityIdentifier("openWritingDraft")
+                }
                 Toggle("添加到「我的一天」", isOn: Binding(
                     get: { inMyDay },
                     set: { _ in

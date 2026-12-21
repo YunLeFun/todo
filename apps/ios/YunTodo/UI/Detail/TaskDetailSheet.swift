@@ -219,6 +219,13 @@ struct TaskDetailSheet: View {
                     }
                     .listRowInsets(EdgeInsets(top: 6, leading: 8, bottom: 6, trailing: 8))
 
+                    if let draft = writingDraftURL(in: noteText) {
+                        Button(hasUnsavedChanges ? "保存并回到云栈继续写" : "回到云栈继续写") {
+                            commitAndDismiss(returningTo: draft)
+                        }
+                        .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("openWritingDraft")
+                    }
                     Toggle(isOn: Binding(
                         get: { inMyDay },
                         set: { next in
@@ -909,9 +916,13 @@ struct TaskDetailSheet: View {
         }
     }
 
-    private func commitAndDismiss() {
-        guard hasUnsavedChanges else {
+    private func commitAndDismiss(returningTo draft: URL? = nil) {
+        func finish() {
             dismiss()
+            if let draft { openURL(draft) }
+        }
+        guard hasUnsavedChanges else {
+            finish()
             return
         }
 
@@ -981,7 +992,7 @@ struct TaskDetailSheet: View {
                 TodoFeedbackEngine.shared.playTaskUncompleted()
             }
         }
-        dismiss()
+        finish()
     }
 
     private func addTag(_ raw: String, fromSuggestion: Bool = false) {

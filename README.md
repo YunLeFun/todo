@@ -89,6 +89,12 @@ Windows 通过 Microsoft Store 免费上架和 GitHub Releases 双渠道分发�
 
 > 注：Windows 端使用独立 OAuth Client ID `todo-windows`（默认回调 `fun.yunle.todo.windows:/oauth/callback`）与业务深链 `fun.yunle.todo://`，并复用同级仓库 `YunLeFun/ylf/packages/windows-auth` 中的 `Yunle.Auth` / `Yunle.Auth.WinUI`（本机用户态 DPAPI 存储）。WinUI 3 XAML UI 构建、x64 / ARM64 MSIX 打包与 Core 测试由 `.github/workflows/ci-windows.yml` 及 `.github/workflows/release-windows.yml` 自动验证。
 
+## 从云栈继续写作（iOS 和 macOS）
+
+云栈通过现有 `fun.yunle.todo://quick-add` 传递标题和本机回链，使用回链作为 `clientRequestId`，将任务加入「我的一天」并打开详情。同一账号重复请求沿用已有任务，不覆盖用户编辑。需要通知时请在详情中开启提醒并选择时间。
+
+「回到云栈继续写」只识别备注中独占一行的本端引用。iOS 使用 `yunzhan://draft/<UUID>`，macOS 使用 `yunzhan://article/<64 位十六进制标识>`。保留该行才能继续跳转。待办按原有机制同步，回链依赖创建它的设备和云栈本机数据，不上传草稿正文。两边的完成、修改、删除互不影响。
+
 ## 质量校验与文档生成
 
 ```bash

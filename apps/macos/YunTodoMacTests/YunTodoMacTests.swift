@@ -5,6 +5,14 @@ import class YunleAuth.InMemorySharedAccountHintStorage
 @testable import YunTodo
 
 nonisolated final class YunTodoMacTests: XCTestCase {
+    func testWritingDraftLinkRequiresAnExactReference() {
+        let link = "yunzhan://article/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        XCTAssertEqual(writingDraftURL(in: "备注\n" + link)?.absoluteString, link)
+        XCTAssertNil(writingDraftURL(in: link + "?path=/tmp/private.md"))
+        XCTAssertNil(writingDraftURL(in: link + "/more"))
+        XCTAssertNil(writingDraftURL(in: "https://example.org/" + link))
+    }
+
     private actor MockTodoApiClient: TodoApiClientProtocol {
         var failNextMutationWith402TaskId: String?
         private var nextApplyError: Error?

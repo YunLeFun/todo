@@ -3,6 +3,14 @@ import XCTest
 @testable import YunTodo
 
 nonisolated final class TodoRepositoryTests: XCTestCase {
+    func testWritingDraftLinkRequiresAnExactReference() {
+        let link = "yunzhan://draft/37a1e3cd-a4ca-498a-b9ec-cd8f02547773"
+        XCTAssertEqual(writingDraftURL(in: "备注\n" + link)?.absoluteString, link)
+        XCTAssertNil(writingDraftURL(in: link + "?path=/tmp/private.md"))
+        XCTAssertNil(writingDraftURL(in: link + "/more"))
+        XCTAssertNil(writingDraftURL(in: "https://example.org/" + link))
+    }
+
     @MainActor
     private func makeRepo(
         onChanged: @escaping @MainActor () -> Void = {}
