@@ -6,6 +6,7 @@ import `fun`.yunle.todo.config.TodoConfig
 import `fun`.yunle.todo.data.local.MutationDraft
 import `fun`.yunle.todo.data.local.TodoLocalStore
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.MyDayDisplayMode
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
@@ -1556,8 +1557,102 @@ class TodoRepository(
         return outcome
     }
 
-    fun getWidgetTasks(limit: Int = 15, today: LocalDate = LocalDate.now()): List<TodoTaskItem> =
-        sortTasksForWidget(_snapshot.value.tasks, today, limit)
+    fun batchUpdateOverdueDueDate(
+        taskIds: List<String>,
+        dueDateKey: String?,
+        today: LocalDate = LocalDate.now(),
+    ): Map<String, String?> {
+        val uniqueIds = taskIds.filter { it.isNotBlank() }.distinct()
+        if (uniqueIds.isEmpty()) return emptyMap()
+        val changed = LinkedHashMap<String, String?>()
+        synchronized(lock) {
+            val uid = activeUid
+            for (taskId in uniqueIds) {
+                var capturedPrevious: String? = null
+                val patched = syncEngine.enqueuePatch(
+                    uid = uid,
+                    id = taskId,
+                    kind = TodoRecordKind.TASK,
+                    localOnly = isLocalOnly,
+                ) { persisted ->
+                    val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
+                    if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
+                    val parsed = TodoJson.parseTaskValue(rawJson)
+                    if (parsed.isCompleted) return@enqueuePatch MutationDraft.Abort
+                    if (TodoDateUtils.bucketForDueDate(parsed.dueDateKey, today) != PlannedHorizon.OVERDUE) {
+                        return@enqueuePatch MutationDraft.Abort
+                    }
+                    capturedPrevious = parsed.dueDateKey
+                    val nextJson = TodoJson.updateTaskJson(
+                        existingRawJson = rawJson,
+                        dueDateKey = OptionalPatch.Set(dueDateKey),
+                    )
+                    if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                        return@enqueuePatch MutationDraft.Abort
+                    }
+                    MutationDraft.Apply(nextJson)
+                }
+                if (patched != null) {
+                    changed[taskId] = capturedPrevious
+                }
+            }
+            if (changed.isNotEmpty()) {
+                _snapshot.value = buildSnapshot(uid)
+            }
+        }
+        if (changed.isNotEmpty()) {
+            notifyMutated()
+        }
+        return changed
+    }
+
+    fun restoreTaskDueDates(
+        previousByTaskId: Map<String, String?>,
+        expectedUid: String,
+    ): Int {
+        if (previousByTaskId.isEmpty()) return 0
+        var restored = 0
+        synchronized(lock) {
+            if (activeUid != expectedUid) return 0
+            val uid = activeUid
+            for ((taskId, prevDueDate) in previousByTaskId) {
+                val patched = syncEngine.enqueuePatch(
+                    uid = uid,
+                    id = taskId,
+                    kind = TodoRecordKind.TASK,
+                    localOnly = isLocalOnly,
+                ) { persisted ->
+                    val rawJson = persisted?.valueJson ?: return@enqueuePatch MutationDraft.Abort
+                    if (persisted.deletedAt != null) return@enqueuePatch MutationDraft.Abort
+                    val nextJson = TodoJson.updateTaskJson(
+                        existingRawJson = rawJson,
+                        dueDateKey = OptionalPatch.Set(prevDueDate),
+                    )
+                    if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
+                        return@enqueuePatch MutationDraft.Abort
+                    }
+                    MutationDraft.Apply(nextJson)
+                }
+                if (patched != null) {
+                    restored += 1
+                }
+            }
+            if (restored > 0) {
+                _snapshot.value = buildSnapshot(uid)
+            }
+        }
+        if (restored > 0) {
+            notifyMutated()
+        }
+        return restored
+    }
+
+    fun getWidgetTasks(
+        limit: Int = 15,
+        today: LocalDate = LocalDate.now(),
+        myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
+    ): List<TodoTaskItem> =
+        sortTasksForWidget(_snapshot.value.tasks, today, limit, myDayDisplayMode)
 
     private fun notifyMutated() {
         onDataChanged()
@@ -1686,11 +1781,12 @@ class TodoRepository(
             tasks: List<TodoTaskItem>,
             today: LocalDate = LocalDate.now(),
             limit: Int = 15,
+            myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
         ): List<TodoTaskItem> =
             tasks.asSequence()
                 .filter { !it.value.isCompleted }
                 .sortedWith(
-                    compareByDescending<TodoTaskItem> { it.value.isTodayOrMyDay(today) }
+                    compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
                         .thenBy { it.value.dueDateKey ?: "9999-99-99" }
                         .thenByDescending { it.value.isImportant }
                         .thenByDescending { it.updatedAt },

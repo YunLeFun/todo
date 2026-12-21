@@ -74,8 +74,12 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         Assert.Equal(["工作", "紧急"], vm.Tags.ToArray());
 
         var suggestions = vm.GetMyDaySuggestions();
-        Assert.Single(suggestions);
-        Assert.Equal(t1, suggestions[0].Id);
+        Assert.Empty(suggestions);
+
+        vm.MyDayDisplayMode = MyDayDisplayMode.ManualOnly;
+        var manualSuggestions = vm.GetMyDaySuggestions();
+        Assert.Single(manualSuggestions);
+        Assert.Equal(t1, manualSuggestions[0].Id);
 
         vm.SelectTagFilter("紧急");
         Assert.Single(vm.ActiveTasks);
@@ -87,6 +91,8 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         Assert.Empty(vm.GetMyDaySuggestions());
 
         vm.SelectSmartFilter(TodoSmartFilter.MyDay);
+        Assert.Equal(2, vm.ActiveTasks.Count);
+        vm.MyDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
         Assert.Equal(2, vm.ActiveTasks.Count);
         Assert.NotNull(t2);
     }
@@ -424,9 +430,16 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         Assert.Equal(TodoSmartFilter.Inbox, vm.CurrentFilter);
 
         var myDayTasks = vm.GetWidgetTasks(TodoSmartFilter.MyDay);
-        Assert.Single(myDayTasks);
-        Assert.Equal(myDayId, myDayTasks[0].Id);
-        Assert.Equal(["工作"], myDayTasks[0].Tags);
+        Assert.Equal(2, myDayTasks.Count);
+        Assert.Contains(myDayTasks, t => t.Id == myDayId);
+        Assert.Contains(myDayTasks, t => t.Id == planId);
+        Assert.Equal(["工作"], myDayTasks.Single(t => t.Id == myDayId).Tags);
+
+        vm.MyDayDisplayMode = MyDayDisplayMode.ManualOnly;
+        var manualOnlyMyDayTasks = vm.GetWidgetTasks(TodoSmartFilter.MyDay);
+        Assert.Single(manualOnlyMyDayTasks);
+        Assert.Equal(myDayId, manualOnlyMyDayTasks[0].Id);
+        vm.MyDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
 
         var impTasks = vm.GetWidgetTasks(TodoSmartFilter.Important);
         Assert.Single(impTasks);

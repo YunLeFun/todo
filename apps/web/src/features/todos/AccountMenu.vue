@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import type { AccountBalances } from '@yunlefun/auth'
+import type { MyDayDisplayStrategy } from './myday-strategy'
 import type { StartupViewOption } from './startup-view'
 import { onClickOutside, useDocumentVisibility, useOnline } from '@vueuse/core'
 import { fetchAccountBalances, formatAiPointBalance } from '@yunlefun/auth'
@@ -9,6 +10,7 @@ import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
 import { accountReadOptions } from './account-usage'
 import AccountUsageDialog from './AccountUsageDialog.vue'
 import { formatRelativeTimestamp } from './date-utils'
+import { MYDAY_STRATEGY_OPTIONS } from './myday-strategy'
 import { STARTUP_VIEW_OPTIONS } from './startup-view'
 import { GUEST_PARTITION, useTodoStore } from './store'
 import { useToast } from './use-toast'
@@ -170,12 +172,13 @@ watch([
       balancePreview.value = undefined
   }
 })
-const activeSubmenu = ref<'root' | 'data-integrations' | 'startup-view'>('root')
-const lastSubmenu = ref<'data-integrations' | 'startup-view'>('data-integrations')
+const activeSubmenu = ref<'root' | 'data-integrations' | 'startup-view' | 'myday-strategy'>('root')
+const lastSubmenu = ref<'data-integrations' | 'startup-view' | 'myday-strategy'>('data-integrations')
 const avatarLoadFailed = ref(false)
 const rootRef = ref<HTMLElement | null>(null)
 const triggerRef = ref<HTMLButtonElement | null>(null)
 const startupViewTriggerRef = ref<HTMLButtonElement | null>(null)
+const myDayStrategyTriggerRef = ref<HTMLButtonElement | null>(null)
 const dataIntegrationsTriggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLDivElement | null>(null)
 const backupInputRef = ref<HTMLInputElement | null>(null)
@@ -185,8 +188,16 @@ const currentStartupViewLabel = computed(() =>
   STARTUP_VIEW_OPTIONS.find(opt => opt.key === store.startupView)?.label ?? '我的一天',
 )
 
+const currentMyDayStrategyLabel = computed(() =>
+  MYDAY_STRATEGY_OPTIONS.find(opt => opt.key === store.myDayDisplayStrategy)?.shortLabel ?? '手动 + 今日 + 逾期',
+)
+
 function selectStartupView(option: StartupViewOption) {
   store.setStartupView(option)
+}
+
+function selectMyDayStrategy(strategy: MyDayDisplayStrategy) {
+  store.setMyDayDisplayStrategy(strategy)
 }
 
 watch(avatarUrl, () => {
@@ -259,7 +270,7 @@ function closeMenu(restoreFocus = false) {
     triggerRef.value?.focus()
 }
 
-async function openSubmenu(target: 'data-integrations' | 'startup-view') {
+async function openSubmenu(target: 'data-integrations' | 'startup-view' | 'myday-strategy') {
   lastSubmenu.value = target
   activeSubmenu.value = target
   await nextTick()
@@ -274,7 +285,9 @@ async function returnToRootMenu() {
   await nextTick()
   const trigger = origin === 'startup-view'
     ? startupViewTriggerRef.value
-    : dataIntegrationsTriggerRef.value
+    : origin === 'myday-strategy'
+      ? myDayStrategyTriggerRef.value
+      : dataIntegrationsTriggerRef.value
   ;(trigger ?? getMenuItems()[0])?.focus()
 }
 
@@ -303,6 +316,14 @@ function handleMenuKeydown(event: KeyboardEvent) {
   ) {
     event.preventDefault()
     void openSubmenu('startup-view')
+  }
+  else if (
+    event.key === 'ArrowRight'
+    && activeSubmenu.value === 'root'
+    && document.activeElement === myDayStrategyTriggerRef.value
+  ) {
+    event.preventDefault()
+    void openSubmenu('myday-strategy')
   }
   else if (event.key === 'ArrowLeft' && activeSubmenu.value !== 'root') {
     event.preventDefault()
@@ -480,7 +501,7 @@ async function handleUpgradeProfileScope() {
         v-if="menuOpen"
         ref="menuRef"
         role="menu"
-        :aria-label="activeSubmenu === 'data-integrations' ? '数据与集成' : activeSubmenu === 'startup-view' ? '启动默认视图' : '账号与数据操作'"
+        :aria-label="activeSubmenu === 'data-integrations' ? '数据与集成' : activeSubmenu === 'startup-view' ? '启动默认视图' : activeSubmenu === 'myday-strategy' ? '我的一天展示规则' : '账号与数据操作'"
         class="text-sm text-fg mb-2 p-1.5 border border-border rounded-ylf bg-surface min-w-232px w-full shadow-panel bottom-full left-0 absolute z-ylf-popover"
         @keydown="handleMenuKeydown"
       >
@@ -653,6 +674,22 @@ async function handleUpgradeProfileScope() {
           </button>
 
           <button
+            ref="myDayStrategyTriggerRef"
+            type="button"
+            role="menuitem"
+            data-testid="myday-strategy-menu-trigger"
+            aria-haspopup="menu"
+            :aria-expanded="false"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="openSubmenu('myday-strategy')"
+          >
+            <span class="i-lucide-sun shrink-0 size-4.5" />
+            <span class="flex-1 truncate">我的一天规则</span>
+            <span class="text-xs text-fg-muted shrink-0 max-w-96px truncate">{{ currentMyDayStrategyLabel }}</span>
+            <span class="i-lucide-chevron-right text-fg-muted shrink-0 size-4" />
+          </button>
+
+          <button
             ref="dataIntegrationsTriggerRef"
             type="button"
             role="menuitem"
@@ -780,6 +817,44 @@ async function handleUpgradeProfileScope() {
               :class="store.startupView === opt.key ? 'i-lucide-check text-brand' : 'opacity-0'"
             />
             <span class="flex-1 truncate">{{ opt.label }}</span>
+          </button>
+        </template>
+
+        <template v-else-if="activeSubmenu === 'myday-strategy'">
+          <button
+            type="button"
+            role="menuitem"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="returnToRootMenu"
+          >
+            <span class="i-lucide-chevron-left text-fg-muted shrink-0 size-4" />
+            <span class="font-medium flex-1 truncate">我的一天展示规则</span>
+          </button>
+
+          <div class="my-1 bg-border h-px" role="separator" />
+
+          <div class="text-[11px] text-fg-muted leading-relaxed px-2.5 py-1">
+            决定「我的一天」列表、计数、今日建议里包含哪些待办，仅保存在当前浏览器。
+          </div>
+
+          <button
+            v-for="opt in MYDAY_STRATEGY_OPTIONS"
+            :key="opt.key"
+            type="button"
+            role="menuitemradio"
+            :data-testid="`myday-strategy-option-${opt.key}`"
+            :aria-checked="store.myDayDisplayStrategy === opt.key"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-start focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="selectMyDayStrategy(opt.key)"
+          >
+            <span
+              class="mt-0.5 shrink-0 size-4"
+              :class="store.myDayDisplayStrategy === opt.key ? 'i-lucide-check text-brand' : 'opacity-0'"
+            />
+            <span class="flex-1 min-w-0">
+              <span class="text-xs font-medium block truncate">{{ opt.label }}</span>
+              <span class="text-[11px] text-fg-muted leading-snug block">{{ opt.description }}</span>
+            </span>
           </button>
         </template>
 

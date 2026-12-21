@@ -16,17 +16,25 @@ struct MacTodoSidebarView: View {
     let onOpenReorderGroups: ([TodoListGroupBucket]) -> Void
     let onCreateSharedList: () -> Void
     let onJoinSharedList: () -> Void
+    let onUndoPayload: (UndoBannerPayload) -> Void
 
     @Environment(\.openSettings) private var openSettings
     @State private var navigationWidth: CGFloat?
+    @State private var dropTargetedTaskKey: String? = nil
     @AppStorage("yunle.todo.macos.sharedSectionCollapsed")
     private var isSharedSectionCollapsed: Bool = false
+    @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
+    private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
+
+    private var myDayStrategy: MyDayDisplayStrategy {
+        MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
+    }
 
     var body: some View {
         let snapshot = container.repository.snapshot
         let authSnapshot = container.authSnapshot
         let today = Date()
-        let counts = SidebarCounts(tasks: snapshot.tasks, today: today)
+        let counts = SidebarCounts(tasks: snapshot.tasks, today: today, myDayStrategy: myDayStrategy)
         let groupBuckets = ListGroupPreferencesStore.buildBuckets(
             lists: snapshot.lists,
             prefs: snapshot.groupPreferences
@@ -72,6 +80,23 @@ struct MacTodoSidebarView: View {
                     count: counts.inbox,
                     badgeTone: .secondary
                 )
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(dropTargetedTaskKey == "inbox" ? TodoColors.accent.opacity(0.16) : .clear)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(dropTargetedTaskKey == "inbox" ? TodoColors.accent.opacity(0.6) : .clear, lineWidth: 1)
+                )
+                .dropDestination(for: String.self) { items, _ in
+                    handleTaskOrListDrop(items: items, ontoListId: nil, groupOfList: nil)
+                } isTargeted: { targeted in
+                    if targeted {
+                        dropTargetedTaskKey = "inbox"
+                    } else if dropTargetedTaskKey == "inbox" {
+                        dropTargetedTaskKey = nil
+                    }
+                }
             }
 
             if hasSharedLists {
@@ -356,6 +381,14 @@ struct MacTodoSidebarView: View {
         indented: Bool
     ) -> some View {
         let count = listCounts[list.id, default: 0]
+        let listGroupRef: TodoListGroupRef? = {
+            if let groupId = list.value.groupId,
+               let bucket = groupBuckets.first(where: { $0.group.id == groupId })
+            {
+                return bucket.group
+            }
+            return nil
+        }()
         sidebarPersonalRow(
             filter: .customList(list.id),
             titleOverride: list.value.title,
@@ -363,7 +396,24 @@ struct MacTodoSidebarView: View {
             badgeTone: .secondary
         )
         .padding(.leading, indented ? 10 : 0)
+        .background(
+            RoundedRectangle(cornerRadius: 6)
+                .fill(dropTargetedTaskKey == list.id ? TodoColors.accent.opacity(0.16) : .clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(dropTargetedTaskKey == list.id ? TodoColors.accent.opacity(0.6) : .clear, lineWidth: 1)
+        )
         .draggable("list:\(list.id)")
+        .dropDestination(for: String.self) { items, _ in
+            handleTaskOrListDrop(items: items, ontoListId: list.id, groupOfList: listGroupRef)
+        } isTargeted: { targeted in
+            if targeted {
+                dropTargetedTaskKey = list.id
+            } else if dropTargetedTaskKey == list.id {
+                dropTargetedTaskKey = nil
+            }
+        }
         .contextMenu {
             Button("重命名清单") {
                 onRenameList(list)
@@ -426,6 +476,37 @@ struct MacTodoSidebarView: View {
         if payload.hasPrefix("list:") {
             let listId = String(payload.dropFirst("list:".count))
             _ = container.repository.setListGroup(listId: listId, group: targetBucket.group)
+            return true
+        }
+        return false
+    }
+
+    private func handleTaskOrListDrop(items: [String], ontoListId targetListId: String?, groupOfList: TodoListGroupRef?) -> Bool {
+        guard let payload = items.first else { return false }
+        if payload.hasPrefix("task:") {
+            let taskId = String(payload.dropFirst("task:".count))
+            guard let task = container.repository.getTask(taskId: taskId) else { return false }
+            let previousListId = task.value.listId
+            guard previousListId != targetListId else { return false }
+            let originatingUid = container.repository.activeUid
+            if container.repository.updateTask(taskId: taskId, listId: .set(targetListId)) != nil {
+                TodoFeedbackEngine.shared.playLightTap()
+                let targetName = targetListId.flatMap { id in
+                    container.repository.snapshot.lists.first(where: { $0.id == id })?.value.title
+                } ?? "收集箱"
+                onUndoPayload(UndoBannerPayload(
+                    originatingUid: originatingUid,
+                    message: "已将「\(task.value.title)」移至「\(targetName)」",
+                    restoreAction: .movedList(taskId: taskId, previousListId: previousListId)
+                ))
+                return true
+            }
+            return false
+        }
+        if payload.hasPrefix("list:"), let groupOfList {
+            let draggedListId = String(payload.dropFirst("list:".count))
+            guard draggedListId != targetListId else { return false }
+            _ = container.repository.setListGroup(listId: draggedListId, group: groupOfList)
             return true
         }
         return false
@@ -581,11 +662,11 @@ private struct SidebarCounts {
     var all = 0
     var byList: [String: Int] = [:]
 
-    init(tasks: [TodoTaskItem], today date: Date) {
+    init(tasks: [TodoTaskItem], today date: Date, myDayStrategy: MyDayDisplayStrategy = .includeOverdue) {
         for item in tasks where !item.value.isCompleted {
             let task = item.value
             all += 1
-            if task.isTodayOrMyDay(today: date) { today += 1 }
+            if task.matchesMyDayStrategy(myDayStrategy, today: date) { today += 1 }
             if task.isImportant { important += 1 }
             if let due = task.dueDateKey {
                 planned += 1

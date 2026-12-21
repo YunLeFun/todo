@@ -20,13 +20,20 @@ struct MacTodoTaskListView: View {
     @State private var activeGroupQuickAddId: String? = nil
     @State private var groupQuickAddTitle: String = ""
     @State private var isSuggestionsPopoverPresented: Bool = false
+    @State private var pendingClearOverdueTaskIds: [String]? = nil
     @State private var coordinator = TaskCompletionCoordinator()
     @State private var externalCelebrationTriggers: [String: Int] = [:]
     @FocusState private var isTaskListFocused: Bool
     @FocusState private var isQuickAddFocused: Bool
     @FocusState private var focusedGroupQuickAdd: Bool
+    @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
+    private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
 
     @Environment(\.openSettings) private var openSettings
+
+    private var myDayStrategy: MyDayDisplayStrategy {
+        MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
+    }
 
     private var selectedTag: String? { tagFilter.selectedTagString }
 
@@ -42,7 +49,7 @@ struct MacTodoTaskListView: View {
         let today = Date()
         let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
 
-        let filteredByRoute = filter.filterTasks(snapshot.tasks, today: today)
+        let filteredByRoute = filter.filterTasks(snapshot.tasks, today: today, myDayStrategy: myDayStrategy)
         let baseFiltered = filteredByRoute.filter { task in
             TodoSearchHelper.matches(task, query: searchText, listTitles: listTitlesById)
         }
@@ -97,6 +104,13 @@ struct MacTodoTaskListView: View {
                     matchAnyHorizon: false
                 )
                 return displayedBucket.isEmpty ? nil : (horizon, displayedBucket)
+            }
+            : []
+
+        let todayOverdueTargets: [TodoTaskItem] = (filter == .today && myDayStrategy == .includeOverdue)
+            ? activeTasks.filter {
+                !coordinator.lingerStore.contains($0.id)
+                    && TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == .overdue
             }
             : []
 
@@ -169,6 +183,31 @@ struct MacTodoTaskListView: View {
                 }
             }
 
+            if !todayOverdueTargets.isEmpty {
+                Section {
+                    HStack(spacing: 10) {
+                        Label("有 \(todayOverdueTargets.count) 项已逾期", systemImage: "calendar.badge.exclamationmark")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(MacRowTint(color: TodoColors.overdueRed))
+                        Spacer()
+                        Button("全部顺延到今天") {
+                            rescheduleOverdueToToday(todayOverdueTargets)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("mac_overdue_reschedule_today")
+
+                        Button("全部清除截止日期") {
+                            requestClearOverdueDueDates(todayOverdueTargets)
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("mac_overdue_clear_due_date")
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+
             if isEmpty {
                 if hasBanners {
                     emptyState
@@ -177,6 +216,9 @@ struct MacTodoTaskListView: View {
                 }
             } else if filter == .planned {
                 ForEach(plannedBuckets, id: \.horizon) { bucket in
+                    let overdueTargets = bucket.horizon == .overdue
+                        ? bucket.tasks.filter { !$0.value.isCompleted && !coordinator.lingerStore.contains($0.id) }
+                        : []
                     Section {
                         ForEach(bucket.tasks) { task in
                             taskRow(
@@ -190,13 +232,30 @@ struct MacTodoTaskListView: View {
                             )
                         }
                     } header: {
-                        HStack {
+                        HStack(spacing: 8) {
                             Text(bucket.horizon.label)
                                 .foregroundStyle(bucket.horizon == .overdue ? TodoColors.overdueRed : .secondary)
-                            Spacer()
                             Text("\(bucket.tasks.count)")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            Spacer()
+                            if !overdueTargets.isEmpty {
+                                Button("全部顺延到今天") {
+                                    rescheduleOverdueToToday(overdueTargets)
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(TodoColors.overdueRed)
+                                .accessibilityIdentifier("mac_overdue_reschedule_today")
+
+                                Button("全部清除截止日期") {
+                                    requestClearOverdueDueDates(overdueTargets)
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .accessibilityIdentifier("mac_overdue_clear_due_date")
+                            }
                         }
                     }
                 }
@@ -354,11 +413,27 @@ struct MacTodoTaskListView: View {
                     .popover(isPresented: $isSuggestionsPopoverPresented, arrowEdge: .bottom) {
                         MacMyDaySuggestionsPopover(
                             tasks: snapshot.tasks,
-                            lists: snapshot.lists
+                            lists: snapshot.lists,
+                            myDayStrategy: myDayStrategy
                         ) { task in
                             _ = repo.toggleTaskMyDay(taskId: task.id)
                         }
                     }
+
+                    Menu {
+                        Picker("我的一天展示规则", selection: Binding(
+                            get: { myDayStrategy },
+                            set: { myDayStrategyRaw = $0.rawValue }
+                        )) {
+                            ForEach(MyDayDisplayStrategy.allCases) { strategy in
+                                Text(strategy.displayTitle).tag(strategy)
+                            }
+                        }
+                    } label: {
+                        Label(myDayStrategy.shortTitle, systemImage: "slider.horizontal.3")
+                    }
+                    .help("切换「我的一天」展示规则")
+                    .accessibilityIdentifier("mac_myday_strategy_menu")
                 }
 
                 if let currentCustomList {
@@ -437,8 +512,29 @@ struct MacTodoTaskListView: View {
                 tagFilter = .all
                 activeGroupQuickAddId = nil
                 groupQuickAddTitle = ""
+                pendingClearOverdueTaskIds = nil
                 coordinator.clearAll()
                 externalCelebrationTriggers.removeAll()
+            }
+            .confirmationDialog(
+                "清除这 \(pendingClearOverdueTaskIds?.count ?? 0) 项已逾期任务的截止日期？",
+                isPresented: Binding(
+                    get: { pendingClearOverdueTaskIds != nil },
+                    set: { if !$0 { pendingClearOverdueTaskIds = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                Button("确认清除") {
+                    if let ids = pendingClearOverdueTaskIds {
+                        executeClearOverdueDueDates(ids)
+                    }
+                    pendingClearOverdueTaskIds = nil
+                }
+                Button("取消", role: .cancel) {
+                    pendingClearOverdueTaskIds = nil
+                }
+            } message: {
+                Text("清除后待办仍保留在原清单中，不会删除，也可撤销。")
             }
         }
     }
@@ -733,10 +829,12 @@ struct MacTodoTaskListView: View {
             .help(task.value.isImportant ? "取消重要" : "标为重要")
         }
         .padding(.vertical, 5)
+        .contentShape(Rectangle())
         .modifier(MacTaskRowHighlight(
             selected: selection == .personalTask(task.id),
             focused: isTaskListFocused
         ))
+        .draggable("task:\(task.id)")
         .tag(MacTodoSelection.personalTask(task.id))
         .contextMenu {
             Button(task.value.isCompleted ? "标为未完成" : "标记完成") {
@@ -763,11 +861,113 @@ struct MacTodoTaskListView: View {
                     dueDateKey: .set(key)
                 )
             }
+            if let previousDueDateKey = task.value.dueDateKey {
+                Button("清除截止日期") {
+                    let originatingUid = container.repository.activeUid
+                    if container.repository.updateTask(
+                        taskId: task.id,
+                        dueDateKey: .set(nil)
+                    ) != nil {
+                        onUndoPayload(UndoBannerPayload(
+                            originatingUid: originatingUid,
+                            message: "已清除「\(task.value.title)」的截止日期",
+                            restoreAction: .dueDates([TaskDueDateUndoItem(taskId: task.id, previousDueDateKey: previousDueDateKey)])
+                        ))
+                    }
+                }
+            }
+            Divider()
+            Menu("移动到清单") {
+                Button {
+                    moveTaskToListWithUndo(task, targetListId: nil)
+                } label: {
+                    HStack {
+                        Text("收集箱")
+                        if task.value.listId == nil {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+                if !container.repository.snapshot.lists.isEmpty {
+                    Divider()
+                }
+                ForEach(container.repository.snapshot.lists) { list in
+                    Button {
+                        moveTaskToListWithUndo(task, targetListId: list.id)
+                    } label: {
+                        HStack {
+                            Text(list.value.title)
+                            if task.value.listId == list.id {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
             Divider()
             Button("删除待办", role: .destructive) {
                 deleteTask(task)
             }
         }
+    }
+
+    private func moveTaskToListWithUndo(_ task: TodoTaskItem, targetListId: String?) {
+        let previousListId = task.value.listId
+        guard previousListId != targetListId else { return }
+        let originatingUid = container.repository.activeUid
+        if container.repository.updateTask(taskId: task.id, listId: .set(targetListId)) != nil {
+            TodoFeedbackEngine.shared.playLightTap()
+            let targetName = targetListId.flatMap { id in
+                container.repository.snapshot.lists.first(where: { $0.id == id })?.value.title
+            } ?? "收集箱"
+            onUndoPayload(UndoBannerPayload(
+                originatingUid: originatingUid,
+                message: "已将「\(task.value.title)」移至「\(targetName)」",
+                restoreAction: .movedList(taskId: task.id, previousListId: previousListId)
+            ))
+        }
+    }
+
+    private func rescheduleOverdueToToday(_ targets: [TodoTaskItem]) {
+        guard !targets.isEmpty else { return }
+        let originatingUid = container.repository.activeUid
+        let todayKey = TodoDateUtils.todayKey()
+        let changed = container.repository.batchUpdateOverdueDueDate(
+            taskIds: targets.map(\.id),
+            dueDateKey: todayKey
+        )
+        guard !changed.isEmpty else { return }
+        TodoFeedbackEngine.shared.playLightTap()
+        onUndoPayload(UndoBannerPayload(
+            originatingUid: originatingUid,
+            message: "已将 \(changed.count) 项已逾期任务顺延到今天",
+            restoreAction: .dueDates(changed)
+        ))
+    }
+
+    private func requestClearOverdueDueDates(_ targets: [TodoTaskItem]) {
+        guard !targets.isEmpty else { return }
+        if targets.count == 1 {
+            executeClearOverdueDueDates([targets[0].id])
+            return
+        }
+        pendingClearOverdueTaskIds = targets.map(\.id)
+    }
+
+    private func executeClearOverdueDueDates(_ taskIds: [String]) {
+        guard !taskIds.isEmpty else { return }
+        let originatingUid = container.repository.activeUid
+        let changed = container.repository.batchUpdateOverdueDueDate(
+            taskIds: taskIds,
+            dueDateKey: nil
+        )
+        guard !changed.isEmpty else { return }
+        TodoFeedbackEngine.shared.playLightTap()
+        onUndoPayload(UndoBannerPayload(
+            originatingUid: originatingUid,
+            message: "已清除 \(changed.count) 项已逾期任务的截止日期",
+            restoreAction: .dueDates(changed)
+        ))
     }
 
     private func toggleComplete(
@@ -908,18 +1108,19 @@ struct MacTodoTaskListView: View {
 private struct MacMyDaySuggestionsPopover: View {
     let tasks: [TodoTaskItem]
     let lists: [TodoListItem]
+    let myDayStrategy: MyDayDisplayStrategy
     let onAddToMyDay: (TodoTaskItem) -> Void
 
     var body: some View {
         let today = Date()
         let listTitles = Dictionary(lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
-        let candidates = MyDaySuggestionsBuilder.build(tasks: tasks, today: today).flattened
+        let candidates = MyDaySuggestionsBuilder.build(tasks: tasks, today: today, myDayStrategy: myDayStrategy).flattened
 
         VStack(alignment: .leading, spacing: 10) {
             Text("今日建议")
                 .font(.headline)
             if candidates.isEmpty {
-                Text("其余未完成待办都已经在「我的一天」或今日到期清单中。")
+                Text(MyDaySuggestionsBuilder.emptyMessage(for: myDayStrategy))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 12)

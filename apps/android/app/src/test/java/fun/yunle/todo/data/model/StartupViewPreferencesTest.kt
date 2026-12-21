@@ -77,4 +77,13 @@ class StartupViewPreferencesTest {
         assertEquals("today", guestShared.filterKey)
         assertNull(guestShared.pendingSharedListId)
     }
+
+    @Test
+    fun parsesMyDayDisplayModeWithIncludeOverdueFallback() {
+        assertEquals(MyDayDisplayMode.INCLUDE_OVERDUE, MyDayDisplayMode.fromKey(null))
+        assertEquals(MyDayDisplayMode.INCLUDE_OVERDUE, MyDayDisplayMode.fromKey("unknown"))
+        assertEquals(MyDayDisplayMode.INCLUDE_OVERDUE, MyDayDisplayMode.fromKey("includeOverdue"))
+        assertEquals(MyDayDisplayMode.TODAY_ONLY, MyDayDisplayMode.fromKey("todayOnly"))
+        assertEquals(MyDayDisplayMode.MANUAL_ONLY, MyDayDisplayMode.fromKey("manualOnly"))
+    }
 }

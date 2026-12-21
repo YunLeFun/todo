@@ -77,6 +77,7 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.ListGroupBucket
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.MyDayDisplayMode
 import `fun`.yunle.todo.data.model.TodoListGroupRef
 import `fun`.yunle.todo.data.shared.SharedListRole
 import `fun`.yunle.todo.data.shared.SharedListSummary
@@ -101,6 +102,7 @@ internal fun ListsOverviewPane(
     tasks: List<TodoTaskItem>,
     activeFilter: TodoFilter,
     today: LocalDate,
+    myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
     authSnapshot: AuthSnapshot,
     syncState: SyncUiState,
     activeUid: String,
@@ -120,6 +122,7 @@ internal fun ListsOverviewPane(
     onToggleTaskComplete: (TodoTaskItem) -> Unit,
     onToggleTaskImportant: (TodoTaskItem) -> Unit,
     onClickTask: (String) -> Unit,
+    onLongClickTask: ((TodoTaskItem) -> Unit)? = null,
     sharedLists: List<SharedListSummary> = emptyList(),
     isLoadingSharedLists: Boolean = false,
     onOpenCreateSharedList: () -> Unit = {},
@@ -144,8 +147,8 @@ internal fun ListsOverviewPane(
         activeTasks.mapNotNull { it.value.listId }.groupingBy { it }.eachCount()
     }
 
-    val todayCount = remember(activeTasks, today) {
-        activeTasks.count { it.value.isTodayOrMyDay(today) }
+    val todayCount = remember(activeTasks, today, myDayDisplayMode) {
+        activeTasks.count { it.value.matchesMyDayMode(myDayDisplayMode, today) }
     }
     val plannedCount = remember(activeTasks) {
         activeTasks.count { !it.value.dueDateKey.isNullOrBlank() }
@@ -364,6 +367,7 @@ internal fun ListsOverviewPane(
                             onToggleComplete = { onToggleTaskComplete(task) },
                             onToggleImportant = { onToggleTaskImportant(task) },
                             onClick = { onClickTask(task.id) },
+                            onLongClick = onLongClickTask?.let { handler -> { handler(task) } },
                         )
                     }
                 }

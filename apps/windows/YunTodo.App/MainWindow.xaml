@@ -411,7 +411,14 @@
                                 </Button>
                             </Border>
 
-                            <Border x:Name="NavInboxBorder" CornerRadius="6">
+                            <Border
+                                x:Name="NavInboxBorder"
+                                CornerRadius="6"
+                                BorderThickness="0"
+                                AllowDrop="True"
+                                DragOver="OnInboxNavDragOver"
+                                DragLeave="OnInboxNavDragLeave"
+                                Drop="OnInboxNavDrop">
                                 <Button x:Name="NavInboxBtn" Style="{StaticResource NavItemButtonStyle}" Click="OnSmartNavClick" Tag="Inbox">
                                     <Grid ColumnDefinitions="Auto,Auto,*,Auto" ColumnSpacing="8">
                                         <Border x:Name="NavInboxIndicator" Width="3" Height="16" CornerRadius="1.5" VerticalAlignment="Center" Visibility="Collapsed" />
@@ -536,6 +543,18 @@
                                     </StackPanel>
                                 </Button>
 
+                                <Button
+                                    x:Name="MyDayStrategyButton"
+                                    Style="{StaticResource HeaderActionButtonStyle}"
+                                    AutomationProperties.AutomationId="MyDayStrategyButton"
+                                    ToolTipService.ToolTip="切换「我的一天」展示规则"
+                                    Click="OnMyDayStrategyClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE71C;" FontSize="13" />
+                                        <TextBlock x:Name="MyDayStrategyButtonText" Text="手动 + 今日 + 逾期" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
                                 <Button x:Name="SmartAddHeaderButton" Style="{StaticResource HeaderActionButtonStyle}" Click="OnSmartAddClick">
                                     <StackPanel Orientation="Horizontal" Spacing="6">
                                         <FontIcon Glyph="&#xE945;" FontSize="13" />
@@ -585,6 +604,20 @@
                         <!-- Banners & Sync Notices -->
                         <StackPanel Grid.Row="1" Spacing="6">
                             <InfoBar x:Name="StatusBannerInfoBar" IsOpen="False" Severity="Informational" />
+                            <Border
+                                x:Name="OverdueSummaryBanner"
+                                CornerRadius="8"
+                                Padding="12,6"
+                                BorderThickness="1"
+                                BorderBrush="{ThemeResource SystemFillColorCriticalBrush}"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                Visibility="Collapsed">
+                                <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                                    <TextBlock x:Name="OverdueSummaryBannerText" Text="" VerticalAlignment="Center" FontWeight="SemiBold" FontSize="12" />
+                                    <Button x:Name="OverdueRescheduleTodayBtn" Grid.Column="1" Content="全部顺延到今天" Padding="10,4" FontSize="12" Click="OnOverdueRescheduleTodayClick" />
+                                    <Button x:Name="OverdueClearDueDateBtn" Grid.Column="2" Content="全部清除截止日期" Padding="10,4" FontSize="12" Click="OnOverdueClearDueDateClick" />
+                                </Grid>
+                            </Border>
                             <ListView x:Name="NoticesListView" SelectionMode="None" Visibility="Collapsed">
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="models:SyncNotice">
@@ -650,6 +683,9 @@
                             <ListView
                                 x:Name="ActiveTasksView"
                                 SelectionMode="Single"
+                                CanDragItems="True"
+                                DragItemsStarting="OnPersonalTaskDragItemsStarting"
+                                DragItemsCompleted="OnPersonalTaskDragItemsCompleted"
                                 Padding="0,0,4,16"
                                 ScrollViewer.VerticalScrollBarVisibility="Auto"
                                 ItemTemplate="{StaticResource ActiveTaskCardTemplate}"
@@ -670,6 +706,9 @@
                                         <ListView
                                             x:Name="CompletedTasksView"
                                             SelectionMode="Single"
+                                            CanDragItems="True"
+                                            DragItemsStarting="OnPersonalTaskDragItemsStarting"
+                                            DragItemsCompleted="OnPersonalTaskDragItemsCompleted"
                                             ScrollViewer.VerticalScrollMode="Disabled"
                                             ScrollViewer.VerticalScrollBarVisibility="Disabled"
                                             ItemTemplate="{StaticResource CompletedTaskCardTemplate}"
@@ -697,6 +736,9 @@
                                         <ListView
                                             x:Name="PersonalGroupedCompletedTasksView"
                                             SelectionMode="Single"
+                                            CanDragItems="True"
+                                            DragItemsStarting="OnPersonalTaskDragItemsStarting"
+                                            DragItemsCompleted="OnPersonalTaskDragItemsCompleted"
                                             ScrollViewer.VerticalScrollMode="Disabled"
                                             ScrollViewer.VerticalScrollBarVisibility="Disabled"
                                             ItemTemplate="{StaticResource CompletedTaskCardTemplate}"

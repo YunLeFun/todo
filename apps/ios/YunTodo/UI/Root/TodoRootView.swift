@@ -506,6 +506,16 @@ struct TodoRootView: View {
                                 withAnimation(.default) {
                                     _ = repo.restoreDeletedTask(deleted)
                                 }
+                            case .movedList(let taskId, let previousListId):
+                                TodoFeedbackEngine.shared.playLightTap()
+                                withAnimation(.default) {
+                                    _ = repo.updateTask(taskId: taskId, listId: .set(previousListId))
+                                }
+                            case .dueDates(let items):
+                                TodoFeedbackEngine.shared.playLightTap()
+                                withAnimation(.default) {
+                                    _ = repo.restoreTaskDueDates(items)
+                                }
                             }
                         }
                         .font(.subheadline.weight(.semibold))
@@ -809,6 +819,55 @@ struct TodoRootView: View {
             },
             onMoveTasks: { orderedTasks, fromOffsets, toOffset in
                 repo.reorderTasks(orderedTasks: orderedTasks, fromOffsets: fromOffsets, toOffset: toOffset)
+            },
+            onMoveTaskToList: { task, targetListId in
+                let previousListId = task.value.listId
+                guard previousListId != targetListId else { return }
+                let uid = repo.activeUid
+                if repo.updateTask(taskId: task.id, listId: .set(targetListId)) != nil {
+                    TodoFeedbackEngine.shared.playLightTap()
+                    let targetName = targetListId.flatMap { repo.snapshot.listTitle(byId: $0) } ?? "收集箱"
+                    showUndo(
+                        UndoBannerPayload(
+                            originatingUid: uid,
+                            message: "已将「\(task.value.title)」移至「\(targetName)」",
+                            restoreAction: .movedList(taskId: task.id, previousListId: previousListId)
+                        )
+                    )
+                }
+            },
+            onUpdateTaskDueDate: { task, dueDateKey in
+                let previousDueDateKey = task.value.dueDateKey
+                guard previousDueDateKey != dueDateKey else { return }
+                let uid = repo.activeUid
+                if repo.updateTask(taskId: task.id, dueDateKey: .set(dueDateKey)) != nil {
+                    TodoFeedbackEngine.shared.playLightTap()
+                    if dueDateKey == nil {
+                        showUndo(
+                            UndoBannerPayload(
+                                originatingUid: uid,
+                                message: "已清除「\(task.value.title)」的截止日期",
+                                restoreAction: .dueDates([TaskDueDateUndoItem(taskId: task.id, previousDueDateKey: previousDueDateKey)])
+                            )
+                        )
+                    }
+                }
+            },
+            onBatchOverdueDueDate: { taskIds, dueDateKey in
+                let uid = repo.activeUid
+                let changed = repo.batchUpdateOverdueDueDate(taskIds: taskIds, dueDateKey: dueDateKey)
+                guard !changed.isEmpty else { return }
+                TodoFeedbackEngine.shared.playLightTap()
+                let msg = dueDateKey == nil
+                    ? "已清除 \(changed.count) 项已逾期任务的截止日期"
+                    : "已将 \(changed.count) 项已逾期任务顺延到今天"
+                showUndo(
+                    UndoBannerPayload(
+                        originatingUid: uid,
+                        message: msg,
+                        restoreAction: .dueDates(changed)
+                    )
+                )
             }
         )
         .environment(container)

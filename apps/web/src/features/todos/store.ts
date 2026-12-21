@@ -1,5 +1,6 @@
 import type { PlannedHorizonBucket } from './date-utils'
 import type { GroupStorage } from './group-storage'
+import type { MyDayDisplayStrategy } from './myday-strategy'
 import type { StartupViewOption } from './startup-view'
 import type { AuthStatus } from '@/features/auth'
 import type {
@@ -51,6 +52,10 @@ import {
 } from '@/features/sync'
 import { formatDueDateMeta } from './date-utils'
 import { createDefaultGroupStorage } from './group-storage'
+import {
+  loadMyDayDisplayStrategy,
+  saveMyDayDisplayStrategy,
+} from './myday-strategy'
 import {
   loadLastNavTarget,
   loadStartupViewOption,
@@ -209,15 +214,28 @@ function createDefaultSyncEngine(storage: TodoStorage): SyncEngine {
 
 const plainNoteSearchCache = new WeakMap<TodoTaskValue, string>()
 
+export const TASK_DRAG_MIME = 'application/x-yunle-task-id'
+export const TASK_DRAG_TEXT_PREFIX = 'task:'
+
 export function isTaskInMyDay(task: Pick<TodoTaskValue, 'myDayDate'>, today: string): boolean {
   return typeof task.myDayDate === 'string' && task.myDayDate.trim() === today
 }
 
-export function isTaskInTodayView(task: Pick<TodoTaskValue, 'myDayDate' | 'dueDateTime'>, today: string): boolean {
+export function isTaskInTodayView(
+  task: Pick<TodoTaskValue, 'myDayDate' | 'dueDateTime'>,
+  today: string,
+  strategy: MyDayDisplayStrategy = 'includeOverdue',
+): boolean {
   if (isTaskInMyDay(task, today))
     return true
+  if (strategy === 'manualOnly')
+    return false
   const dueDateKey = extractDueDateInput(task as TodoTaskValue)
-  return Boolean(dueDateKey && dueDateKey <= today)
+  if (!dueDateKey)
+    return false
+  if (strategy === 'todayOnly')
+    return dueDateKey === today
+  return dueDateKey <= today
 }
 
 function getSearchableNoteText(taskValue: TodoTaskValue): string {
@@ -255,6 +273,8 @@ export const useTodoStore = defineStore('todo', () => {
   const loadError = ref<string | null>(null)
   const initialized = ref(false)
   const startupView = ref<StartupViewOption>(loadStartupViewOption())
+  const myDayDisplayStrategy = ref<MyDayDisplayStrategy>(loadMyDayDisplayStrategy())
+  const draggingTaskId = ref<string | null>(null)
   const pendingStartupSharedListId = ref<string | null>(null)
   let restoringStartupNav = false
   let navTouchedSinceSwitch = false
@@ -266,6 +286,11 @@ export const useTodoStore = defineStore('todo', () => {
   function setStartupView(option: StartupViewOption) {
     startupView.value = option
     saveStartupViewOption(option)
+  }
+
+  function setMyDayDisplayStrategy(strategy: MyDayDisplayStrategy) {
+    myDayDisplayStrategy.value = strategy
+    saveMyDayDisplayStrategy(strategy)
   }
 
   function clearPendingStartupSharedList() {
@@ -464,7 +489,7 @@ export const useTodoStore = defineStore('todo', () => {
         continue
       }
       all++
-      if (isTaskInTodayView(task.value, todayKey.value))
+      if (isTaskInTodayView(task.value, todayKey.value, myDayDisplayStrategy.value))
         today++
       if (!task.value.listId)
         inbox++
@@ -560,7 +585,7 @@ export const useTodoStore = defineStore('todo', () => {
 
       switch (nav.key) {
         case 'today':
-          return isTaskInTodayView(task.value, todayKey.value)
+          return isTaskInTodayView(task.value, todayKey.value, myDayDisplayStrategy.value)
         case 'inbox':
           return !task.value.listId
         case 'important':
@@ -740,7 +765,7 @@ export const useTodoStore = defineStore('todo', () => {
 
   const myDaySuggestions = computed(() => {
     const candidates = tasks.value.filter(
-      task => task.value.status !== 'completed' && !isTaskInTodayView(task.value, todayKey.value),
+      task => task.value.status !== 'completed' && !isTaskInTodayView(task.value, todayKey.value, myDayDisplayStrategy.value),
     )
     const important = candidates.filter(task => task.value.importance === 'high')
     const upcoming = candidates
@@ -1649,6 +1674,148 @@ export const useTodoStore = defineStore('todo', () => {
       return res.ok
     })
     return Boolean(committed)
+  }
+
+  async function moveTaskToList(
+    taskId: string,
+    listId: string | null,
+  ): Promise<{ changed: boolean, previousListId: string | null }> {
+    const normalizedTarget = typeof listId === 'string' && listId.trim()
+      ? listId.trim()
+      : null
+    const outcome = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      if (!current)
+        return { changed: false, previousListId: null }
+      const previousListId = current.value.listId ?? null
+      if (previousListId === normalizedTarget)
+        return { changed: false, previousListId }
+      const committed = await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          if ((task.listId ?? null) === normalizedTarget)
+            return undefined
+          return buildUpdatedTaskValue(task, { listId: normalizedTarget })
+        }),
+      )
+      return {
+        changed: committed,
+        previousListId,
+      }
+    })
+    return outcome ?? { changed: false, previousListId: null }
+  }
+
+  async function batchUpdateOverdueDueDate(
+    taskIds: string[],
+    nextDueDate: string | null,
+  ): Promise<Array<{ id: string, previousDueDate: string | null, seq: number }>> {
+    const uniqueIds = [
+      ...new Set(taskIds.filter(Boolean)),
+    ]
+    if (uniqueIds.length === 0)
+      return []
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const liveToday = getLiveTodayKey()
+    const normalizedNext = nextDueDate && nextDueDate.trim()
+      ? nextDueDate.trim()
+      : null
+    const updated: Array<{ id: string, previousDueDate: string | null, seq: number }> = []
+
+    for (const taskId of uniqueIds) {
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+        break
+      const entry = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+        if (partitionEpoch !== opEpoch || activeUid.value !== opUid)
+          return null
+        const current = getTaskById(taskId)
+        if (!current || current.value.status === 'completed')
+          return null
+        const currentDue = extractDueDateInput(current.value) || null
+        if (!currentDue || currentDue >= liveToday)
+          return null
+        let capturedPrev: string | null = null
+        const res = await commitMutationDetailed(
+          current.id,
+          'task',
+          current.version,
+          null,
+          opUid,
+          opEpoch,
+          persisted => withActiveTask(persisted, (task) => {
+            if (task.status === 'completed')
+              return undefined
+            const due = extractDueDateInput(task) || null
+            if (!due || due >= liveToday)
+              return undefined
+            capturedPrev = due
+            return buildUpdatedTaskValue(task, { dueDate: normalizedNext })
+          }),
+          { deferSync: true },
+        )
+        if (!res.ok || !res.record)
+          return null
+        return {
+          id: res.record.id,
+          previousDueDate: capturedPrev ?? currentDue,
+          seq: taskMutationSeq.get(`${opUid}:${res.record.id}`) ?? 0,
+        }
+      })
+      if (entry)
+        updated.push(entry)
+    }
+
+    if (updated.length > 0 && partitionEpoch === targetEpoch && activeUid.value === targetUid && canSyncRemotely())
+      void syncNow()
+    return updated
+  }
+
+  async function restoreTaskDueDates(
+    entries: Array<{ id: string, previousDueDate: string | null, seq?: number }>,
+  ): Promise<number> {
+    if (!entries.length)
+      return 0
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    let restored = 0
+
+    for (const item of entries) {
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+        break
+      const ok = await serializeRecordOp(item.id, async (opUid, opEpoch) => {
+        if (partitionEpoch !== opEpoch || activeUid.value !== opUid)
+          return false
+        if (item.seq !== undefined && taskMutationSeq.get(`${opUid}:${item.id}`) !== item.seq)
+          return false
+        const current = getTaskById(item.id)
+        if (!current)
+          return false
+        return await commitMutation(
+          current.id,
+          'task',
+          current.version,
+          null,
+          opUid,
+          opEpoch,
+          persisted => withActiveTask(persisted, (task) => {
+            return buildUpdatedTaskValue(task, { dueDate: item.previousDueDate })
+          }),
+          { deferSync: true },
+        )
+      })
+      if (ok)
+        restored += 1
+    }
+
+    if (restored > 0 && partitionEpoch === targetEpoch && activeUid.value === targetUid && canSyncRemotely())
+      void syncNow()
+    return restored
   }
 
   function computeReorderSortOrders(
@@ -3018,6 +3185,9 @@ export const useTodoStore = defineStore('todo', () => {
     lastSyncedAt,
     startupView,
     setStartupView,
+    myDayDisplayStrategy,
+    setMyDayDisplayStrategy,
+    draggingTaskId,
     pendingStartupSharedListId,
     clearPendingStartupSharedList,
     activeNav,
@@ -3060,6 +3230,9 @@ export const useTodoStore = defineStore('todo', () => {
     syncNow,
     createTask,
     updateTask,
+    moveTaskToList,
+    batchUpdateOverdueDueDate,
+    restoreTaskDueDates,
     reorderTasks,
     completeTask,
     undoCompleteTask,

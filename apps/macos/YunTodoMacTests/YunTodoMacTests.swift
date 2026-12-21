@@ -512,4 +512,17 @@ nonisolated final class YunTodoMacTests: XCTestCase {
             ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
         )
     }
+
+    func testMyDayDisplayStrategyPersistenceOnMac() throws {
+        let suite = "MacMyDayStrategyTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .includeOverdue)
+        MyDayDisplayStrategyPreferences.set(.todayOnly, defaults: defaults)
+        XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .todayOnly)
+        MyDayDisplayStrategyPreferences.set(.manualOnly, defaults: defaults)
+        XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .manualOnly)
+        XCTAssertEqual(MyDayDisplayStrategy.fromRaw("unknown"), .includeOverdue)
+    }
 }

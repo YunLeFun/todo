@@ -2,6 +2,43 @@ package `fun`.yunle.todo.data.model
 
 import android.content.SharedPreferences
 import `fun`.yunle.todo.config.TodoConfig
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+enum class MyDayDisplayMode(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val description: String,
+) {
+    INCLUDE_OVERDUE(
+        key = "includeOverdue",
+        label = "手动 + 今日 + 逾期",
+        shortLabel = "手动 + 今日 + 逾期",
+        description = "手动加入、今天到期与已逾期（默认）",
+    ),
+    TODAY_ONLY(
+        key = "todayOnly",
+        label = "手动 + 仅今日到期",
+        shortLabel = "手动 + 仅今日到期",
+        description = "手动加入与今天到期（不含历史逾期）",
+    ),
+    MANUAL_ONLY(
+        key = "manualOnly",
+        label = "仅手动加入",
+        shortLabel = "仅手动加入",
+        description = "仅显示手动加入「我的一天」的待办",
+    ),
+    ;
+
+    companion object {
+        fun fromKey(raw: String?): MyDayDisplayMode {
+            val normalized = raw?.trim().orEmpty()
+            return entries.firstOrNull { it.key == normalized } ?: INCLUDE_OVERDUE
+        }
+    }
+}
 
 enum class StartupViewOption(val key: String, val label: String) {
     TODAY("today", "我的一天"),
@@ -103,6 +140,14 @@ class StartupViewPreferences(
         prefs.edit().putString(KEY_STARTUP_VIEW, option.key).apply()
     }
 
+    fun getMyDayDisplayMode(): MyDayDisplayMode =
+        MyDayDisplayMode.fromKey(prefs.getString(KEY_MYDAY_DISPLAY_MODE, null))
+
+    fun setMyDayDisplayMode(mode: MyDayDisplayMode) {
+        prefs.edit().putString(KEY_MYDAY_DISPLAY_MODE, mode.key).apply()
+        _myDayModeRevision.value += 1
+    }
+
     fun getLastViewKey(uid: String, serverOrigin: String? = TodoConfig.activeServer): String? =
         prefs.getString(StartupViewResolver.lastViewPrefKey(uid, serverOrigin), null)
 
@@ -115,5 +160,8 @@ class StartupViewPreferences(
     companion object {
         const val PREFS_NAME = "yunle_todo_startup_prefs"
         private const val KEY_STARTUP_VIEW = "startup_view"
+        private const val KEY_MYDAY_DISPLAY_MODE = "myday_display_mode"
+        private val _myDayModeRevision = MutableStateFlow(0)
+        val myDayModeRevision: StateFlow<Int> = _myDayModeRevision.asStateFlow()
     }
 }

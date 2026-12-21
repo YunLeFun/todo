@@ -6,11 +6,14 @@ struct MyDaySuggestionsSheet: View {
     let onAddToMyDay: (TodoTaskItem) -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
+    private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
 
     var body: some View {
         let today = Date()
+        let myDayStrategy = MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
         let listTitles = Dictionary(lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
-        let bundle = MyDaySuggestionsBuilder.build(tasks: tasks, today: today)
+        let bundle = MyDaySuggestionsBuilder.build(tasks: tasks, today: today, myDayStrategy: myDayStrategy)
         let importantSuggestions = bundle.important
         let upcomingSuggestions = bundle.upcoming
         let otherSuggestions = bundle.other
@@ -21,7 +24,7 @@ struct MyDaySuggestionsSheet: View {
                     ContentUnavailableView {
                         Label("暂时没有更多建议", systemImage: "sun.max")
                     } description: {
-                        Text("其余未完成的待办都已经在你的「我的一天」或今日到期清单中。")
+                        Text(MyDaySuggestionsBuilder.emptyMessage(for: myDayStrategy))
                     }
                 } else {
                     List {

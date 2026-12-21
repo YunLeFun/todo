@@ -8,12 +8,25 @@ import {
   DialogRoot,
   DialogTitle,
 } from 'reka-ui'
+import { computed } from 'vue'
 import { formatDueDateMeta } from './date-utils'
 import { parseListTitle } from './list-title'
 import { useTodoStore } from './store'
 
 const open = defineModel<boolean>('open', { required: true })
 const store = useTodoStore()
+
+const emptyHint = computed(() => {
+  switch (store.myDayDisplayStrategy) {
+    case 'manualOnly':
+      return '其余未完成的待办都已经在你的「我的一天」中。'
+    case 'todayOnly':
+      return '其余未完成的待办都已经在你的「我的一天」或今日到期清单中。'
+    case 'includeOverdue':
+    default:
+      return '其余未完成的待办都已经在你的「我的一天」或今日到期清单中。'
+  }
+})
 
 function getDueLabel(dueDate?: string): string | null {
   if (!dueDate)
@@ -83,7 +96,7 @@ async function addToMyDay(taskId: string) {
               暂时没有更多建议
             </p>
             <p class="text-xs text-fg-muted mt-1">
-              其余未完成的待办都已经在你的「我的一天」或今日到期清单中。
+              {{ emptyHint }}
             </p>
           </div>
 

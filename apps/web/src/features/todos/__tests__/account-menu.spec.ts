@@ -448,6 +448,22 @@ describe('accountMenu data & integrations submenu', () => {
       const restoredStartupTrigger = restoredRoot.querySelector<HTMLButtonElement>('[data-testid="startup-view-trigger"]')!
       expect(document.activeElement).toBe(restoredStartupTrigger)
       expect(restoredStartupTrigger.textContent).toContain('上次打开的视图')
+
+      // Switch to My Day display strategy submenu
+      const strategyTrigger = restoredRoot.querySelector<HTMLButtonElement>('[data-testid="myday-strategy-menu-trigger"]')!
+      expect(strategyTrigger.textContent).toContain('我的一天规则')
+      strategyTrigger.focus()
+      restoredRoot.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))
+      await nextTick()
+
+      const strategySubmenu = getActiveMenu(container)!
+      expect(strategySubmenu.getAttribute('aria-label')).toBe('我的一天展示规则')
+      const manualOpt = strategySubmenu.querySelector<HTMLButtonElement>('[data-testid="myday-strategy-option-manualOnly"]')!
+      manualOpt.click()
+      await nextTick()
+      expect(store.myDayDisplayStrategy).toBe('manualOnly')
+      expect(window.localStorage.getItem('yunle:todo:myday-strategy')).toBe('manualOnly')
+      expect(manualOpt.getAttribute('aria-checked')).toBe('true')
     }
     finally {
       cleanup()

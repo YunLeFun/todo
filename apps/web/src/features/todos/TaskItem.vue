@@ -26,6 +26,7 @@ interface Props {
   lingeringCompleted?: boolean
   deferredError?: string | null
   draggable?: boolean
+  showReorderHandle?: boolean
   dragging?: boolean
   dropIndicator?: 'before' | 'after' | null
 }
@@ -40,6 +41,7 @@ const props = withDefaults(defineProps<Props>(), {
   lingeringCompleted: false,
   deferredError: null,
   draggable: false,
+  showReorderHandle: false,
   dragging: false,
   dropIndicator: null,
 })
@@ -50,6 +52,8 @@ const emit = defineEmits<{
   toggleImportant: [taskId: string]
   selectTag: [tag: string]
   requestDelete: [taskId: string]
+  contextMenu: [taskId: string, event: MouseEvent]
+  openMoreMenu: [taskId: string, event: MouseEvent]
   dragStart: [taskId: string, event: DragEvent]
   dragOver: [taskId: string, event: DragEvent]
   dropTask: [taskId: string, event: DragEvent]
@@ -167,6 +171,8 @@ const hasAnyMeta = computed(() => {
     :lingering-completed="lingeringCompleted"
     :can-delete="true"
     :draggable="draggable"
+    :show-reorder-handle="showReorderHandle"
+    :has-more-menu="true"
     :dragging="dragging"
     :drop-indicator="dropIndicator"
     :tags="tags"
@@ -176,6 +182,8 @@ const hasAnyMeta = computed(() => {
     @toggle-important="emit('toggleImportant', $event)"
     @select-tag="emit('selectTag', $event)"
     @request-delete="emit('requestDelete', $event)"
+    @context-menu="(id, event) => emit('contextMenu', id, event)"
+    @open-more-menu="(id, event) => emit('openMoreMenu', id, event)"
     @drag-start="(id, event) => emit('dragStart', id, event)"
     @drag-over="(id, event) => emit('dragOver', id, event)"
     @drop-task="(id, event) => emit('dropTask', id, event)"

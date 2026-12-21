@@ -95,7 +95,8 @@ struct TodoWidgetTimelineProvider: TimelineProvider {
             return TodoTaskItem(id: record.id, version: record.version, value: parsed, updatedAt: record.updatedAt)
         }
         let activeCount = tasks.filter { !$0.value.isCompleted }.count
-        let sorted = TodoRepository.sortTasksForWidget(tasks, today: today, limit: 8)
+        let strategy = MyDayDisplayStrategyPreferences.current()
+        let sorted = TodoRepository.sortTasksForWidget(tasks, today: today, limit: 8, myDayStrategy: strategy)
         return TodoWidgetEntry(date: today, uid: uid, tasks: sorted, totalRemaining: activeCount)
     }
 }

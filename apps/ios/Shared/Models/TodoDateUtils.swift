@@ -106,6 +106,10 @@ nonisolated enum TodoDateUtils {
         return target <= todayStart
     }
 
+    static func isDueToday(_ dueDateKey: String?, today: Date = Date(), calendar: Calendar? = nil) -> Bool {
+        bucketForDueDate(dueDateKey, today: today, calendar: calendar) == .today
+    }
+
     static func bucketForDueDate(_ dueDateKey: String?, today: Date = Date(), calendar: Calendar? = nil) -> PlannedHorizon? {
         let cal = ensureGregorian(calendar)
         guard let dueDateKey, !dueDateKey.isEmpty,

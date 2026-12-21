@@ -104,6 +104,19 @@ public sealed record TodoTaskItem(
     public string CheckGlyph => IsCompleted ? "\uE73E" : "\uEA3A";
     public string StarGlyph => IsImportant ? "\uE735" : "\uE734";
     public bool IsInMyDay(DateOnly today) => string.Equals(MyDayDate, TodoJson.FormatDateKey(today), StringComparison.Ordinal);
+    public bool IsDueToday(DateOnly today) => DueDate.HasValue && DueDate.Value == today;
+    public bool IsDueTodayOrOverdue(DateOnly today) => DueDate.HasValue && DueDate.Value <= today;
+    public bool MatchesMyDayDisplayMode(DateOnly today, MyDayDisplayMode mode)
+    {
+        if (IsInMyDay(today))
+            return true;
+        return mode switch
+        {
+            MyDayDisplayMode.TodayOnly => IsDueToday(today),
+            MyDayDisplayMode.ManualOnly => false,
+            _ => IsDueTodayOrOverdue(today),
+        };
+    }
     public bool IsOverdue(DateOnly today) => !IsCompleted && DueDate.HasValue && DueDate.Value < today;
     public string Subtitle
     {
@@ -272,13 +285,15 @@ public sealed class TodoRepository : IAsyncDisposable
         await Task.Run(() => targetStore.InitializeAsync(cancellationToken), cancellationToken).ConfigureAwait(false);
     }
 
-    public Task<TodoWorkspaceSnapshot> LoadSnapshotAsync(DateOnly today, CancellationToken cancellationToken = default)
+    public Task<TodoWorkspaceSnapshot> LoadSnapshotAsync(
+        DateOnly today,
+        CancellationToken cancellationToken = default,
+        MyDayDisplayMode myDayMode = MyDayDisplayMode.IncludeOverdue)
     {
         var (store, partition, gen, isLocalOnly) = SnapshotPartitionState();
         return Task.Run(async () =>
         {
             var inputs = await store.LoadSnapshotInputsAsync(ListGroupPrefsMetaKey, cancellationToken).ConfigureAwait(false);
-            var todayKey = TodoJson.FormatDateKey(today);
 
             var parsedLists = new List<(string Id, TodoListValue Value, long Version)>();
             var tasks = new List<TodoTaskItem>();
@@ -316,7 +331,7 @@ public sealed class TodoRepository : IAsyncDisposable
                         else
                             inboxCount++;
 
-                        if (string.Equals(item.MyDayDate, todayKey, StringComparison.Ordinal))
+                        if (item.MatchesMyDayDisplayMode(today, myDayMode))
                             myDayCount++;
                         if (item.IsImportant)
                             importantCount++;
@@ -971,14 +986,51 @@ public sealed class TodoRepository : IAsyncDisposable
         return result;
     }
 
+    public Task<IReadOnlyDictionary<string, DateOnly?>> BatchUpdateOverdueDueDateAsync(
+        IReadOnlyList<string> taskIds,
+        DateOnly? nextDueDate,
+        DateOnly today,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp(Math.Max(1, taskIds.Count));
+        return Task.Run<IReadOnlyDictionary<string, DateOnly?>>(
+            async () => await store.BatchUpdateTasksDueDateAsync(
+                taskIds,
+                nextDueDate,
+                onlyOverdue: true,
+                today,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                cancellationToken).ConfigureAwait(false),
+            cancellationToken);
+    }
+
+    public Task<int> RestoreTasksDueDatesAsync(
+        IReadOnlyDictionary<string, DateOnly?> previousByTaskId,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp(Math.Max(1, previousByTaskId.Count));
+        return Task.Run(
+            () => store.RestoreTasksDueDatesAsync(
+                previousByTaskId,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                cancellationToken),
+            cancellationToken);
+    }
+
     public static IReadOnlyList<TodoTaskItem> ComputeMyDaySuggestions(
         IEnumerable<TodoTaskItem> allTasks,
         DateOnly today,
-        int limit = 20)
+        int limit = 20,
+        MyDayDisplayMode myDayMode = MyDayDisplayMode.IncludeOverdue)
     {
-        var todayKey = TodoJson.FormatDateKey(today);
         return allTasks
-            .Where(t => !t.IsCompleted && !string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal))
+            .Where(t => !t.IsCompleted && !t.MatchesMyDayDisplayMode(today, myDayMode))
             .OrderByDescending(t => t.DueDate.HasValue && t.DueDate.Value <= today)
             .ThenByDescending(t => t.IsImportant)
             .ThenBy(t => t.DueDate ?? DateOnly.MaxValue)

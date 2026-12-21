@@ -623,4 +623,45 @@ class TodoRepositoryTest {
         assertFalse(reloaded.snapshot.value.groupPreferences.collapsedGroupIds.contains("grp-a"))
         assertFalse(reloaded.snapshot.value.groupPreferences.groupOrder.contains("grp-a"))
     }
+
+    @Test
+    fun batchUpdateOverdueDueDateAndRestoreSkipsCompletedAndNonOverdue() {
+        val repo = createRepository()
+        val today = java.time.LocalDate.of(2026, 12, 21)
+        val todayKey = "2026-12-21"
+        val yesterdayKey = "2026-12-20"
+        val twoDaysAgoKey = "2026-12-19"
+        val tomorrowKey = "2026-12-22"
+
+        val overdue1 = repo.createTask(title = "逾期1", dueDateKey = yesterdayKey)!!
+        val overdue2 = repo.createTask(title = "逾期2", dueDateKey = twoDaysAgoKey)!!
+        val doneOverdue = repo.createTask(title = "已完成逾期", dueDateKey = yesterdayKey)!!
+        repo.toggleTaskCompletedWithResult(doneOverdue.id, today = today)
+        val future = repo.createTask(title = "未来", dueDateKey = tomorrowKey)!!
+
+        val changed = repo.batchUpdateOverdueDueDate(
+            taskIds = listOf(overdue1.id, overdue2.id, doneOverdue.id, future.id),
+            dueDateKey = todayKey,
+            today = today,
+        )
+        assertEquals(setOf(overdue1.id, overdue2.id), changed.keys)
+        assertEquals(todayKey, repo.getTask(overdue1.id)?.value?.dueDateKey)
+        assertEquals(todayKey, repo.getTask(overdue2.id)?.value?.dueDateKey)
+        assertEquals(yesterdayKey, repo.getTask(doneOverdue.id)?.value?.dueDateKey)
+        assertEquals(tomorrowKey, repo.getTask(future.id)?.value?.dueDateKey)
+
+        // UID guard rejects wrong UID
+        assertEquals(0, repo.restoreTaskDueDates(changed, expectedUid = "wrong-uid"))
+        assertEquals(todayKey, repo.getTask(overdue1.id)?.value?.dueDateKey)
+
+        assertEquals(2, repo.restoreTaskDueDates(changed, expectedUid = repo.snapshot.value.activeUid))
+        assertEquals(yesterdayKey, repo.getTask(overdue1.id)?.value?.dueDateKey)
+        assertEquals(twoDaysAgoKey, repo.getTask(overdue2.id)?.value?.dueDateKey)
+
+        val cleared = repo.batchUpdateOverdueDueDate(listOf(overdue1.id), dueDateKey = null, today = today)
+        assertEquals(1, cleared.size)
+        assertNull(repo.getTask(overdue1.id)?.value?.dueDateKey)
+        assertEquals(1, repo.restoreTaskDueDates(cleared, expectedUid = repo.snapshot.value.activeUid))
+        assertEquals(yesterdayKey, repo.getTask(overdue1.id)?.value?.dueDateKey)
+    }
 }

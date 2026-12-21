@@ -1,6 +1,7 @@
 package `fun`.yunle.todo.widget
 
 import android.appwidget.AppWidgetManager
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -52,6 +53,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -61,6 +63,7 @@ import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoUiSnapshot
+import `fun`.yunle.todo.data.model.StartupViewPreferences
 import `fun`.yunle.todo.ui.theme.ImportantAmber
 import `fun`.yunle.todo.ui.theme.TodoTheme
 import kotlinx.coroutines.launch
@@ -206,9 +209,16 @@ private fun WidgetConfigScreen(
     }
     var accentPreset by remember { mutableStateOf(initialMyDayConfig.accentPreset) }
 
+    val context = LocalContext.current
     val today = LocalDate.now()
     val isDark = isSystemInDarkTheme()
-    val listChoices = remember(snapshot, today, isDark) {
+    val modeRevision by StartupViewPreferences.myDayModeRevision.collectAsState()
+    val myDayDisplayMode = remember(context, modeRevision) {
+        StartupViewPreferences(
+            context.getSharedPreferences(StartupViewPreferences.PREFS_NAME, Context.MODE_PRIVATE),
+        ).getMyDayDisplayMode()
+    }
+    val listChoices = remember(snapshot, today, isDark, myDayDisplayMode) {
         val activeTasks = snapshot.tasks.filter { !it.value.isCompleted }
         val countsByList = activeTasks.mapNotNull { it.value.listId }.groupingBy { it }.eachCount()
         val smartChoices = listOf(
@@ -217,7 +227,7 @@ private fun WidgetConfigScreen(
                 title = "我的一天",
                 iconRes = R.drawable.ic_today,
                 accentColor = if (isDark) Color(0xFFA8C7FA) else Color(0xFF2563EB),
-                activeCount = activeTasks.count { it.value.isTodayOrMyDay(today) },
+                activeCount = activeTasks.count { it.value.matchesMyDayMode(myDayDisplayMode, today) },
             ),
             ListChoice(
                 filterKey = "important",

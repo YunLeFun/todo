@@ -11,6 +11,19 @@ using YunTodo.Core.Sync;
 
 namespace YunTodo.Core.ViewModels;
 
+public enum PlannedHorizon
+{
+    Overdue,
+    Today,
+    Tomorrow,
+    Later,
+}
+
+public sealed record PlannedTaskSection(
+    PlannedHorizon Horizon,
+    string Label,
+    IReadOnlyList<TodoTaskItem> Tasks);
+
 public enum TodoSmartFilter
 {
     MyDay,
@@ -29,6 +42,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private readonly Func<DateOnly> _todayProvider;
 
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
+    private MyDayDisplayMode _myDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
     private string? _selectedListId;
     private string? _selectedTagFilter;
     private string _searchQuery = "";
@@ -348,6 +362,20 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         private set => SetProperty(ref _pendingOutboxCount, value);
     }
 
+    public MyDayDisplayMode MyDayDisplayMode
+    {
+        get => _myDayDisplayMode;
+        set
+        {
+            if (SetProperty(ref _myDayDisplayMode, value))
+            {
+                var today = _todayProvider();
+                MyDayCount = _allTasks.Count(t => !t.IsCompleted && t.MatchesMyDayDisplayMode(today, _myDayDisplayMode));
+                ApplyCurrentFilter();
+            }
+        }
+    }
+
     public int MyDayCount
     {
         get => _myDayCount;
@@ -448,7 +476,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     public async Task ReloadSnapshotAsync(CancellationToken cancellationToken = default)
     {
         var today = _todayProvider();
-        var snapshot = await _repository.LoadSnapshotAsync(today, cancellationToken);
+        var snapshot = await _repository.LoadSnapshotAsync(today, cancellationToken, _myDayDisplayMode);
         if (snapshot.Partition != _repository.ActivePartition)
             return;
         if (snapshot.PartitionGeneration != _repository.PartitionGeneration)
@@ -464,7 +492,7 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         if (snapshot.LoadSequence > 0)
             _publishedSnapshotSequence = snapshot.LoadSequence;
 
-        MyDayCount = snapshot.MyDayCount;
+        MyDayCount = snapshot.Tasks.Count(t => !t.IsCompleted && t.MatchesMyDayDisplayMode(today, _myDayDisplayMode));
         ImportantCount = snapshot.ImportantCount;
         PlannedCount = snapshot.PlannedCount;
         OverdueCount = snapshot.OverdueCount;
@@ -600,7 +628,42 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     }
 
     public IReadOnlyList<TodoTaskItem> GetMyDaySuggestions() =>
-        TodoRepository.ComputeMyDaySuggestions(_allTasks, _todayProvider());
+        TodoRepository.ComputeMyDaySuggestions(_allTasks, _todayProvider(), myDayMode: _myDayDisplayMode);
+
+    public IReadOnlyList<PlannedTaskSection> GetPlannedSections()
+    {
+        var today = _todayProvider();
+        var overdue = new List<TodoTaskItem>();
+        var dueToday = new List<TodoTaskItem>();
+        var tomorrow = new List<TodoTaskItem>();
+        var later = new List<TodoTaskItem>();
+
+        foreach (var task in ActiveTasks)
+        {
+            if (!task.DueDate.HasValue)
+                continue;
+            var delta = task.DueDate.Value.DayNumber - today.DayNumber;
+            if (delta < 0)
+                overdue.Add(task);
+            else if (delta == 0)
+                dueToday.Add(task);
+            else if (delta == 1)
+                tomorrow.Add(task);
+            else
+                later.Add(task);
+        }
+
+        var result = new List<PlannedTaskSection>();
+        if (overdue.Count > 0)
+            result.Add(new PlannedTaskSection(PlannedHorizon.Overdue, "已逾期", overdue));
+        if (dueToday.Count > 0)
+            result.Add(new PlannedTaskSection(PlannedHorizon.Today, "今天", dueToday));
+        if (tomorrow.Count > 0)
+            result.Add(new PlannedTaskSection(PlannedHorizon.Tomorrow, "明天", tomorrow));
+        if (later.Count > 0)
+            result.Add(new PlannedTaskSection(PlannedHorizon.Later, "更晚", later));
+        return result;
+    }
 
     public void SelectTask(TodoTaskItem? task)
     {
@@ -888,6 +951,89 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         }
     }
 
+    public async Task ToggleTaskMyDayAsync(string taskId, CancellationToken cancellationToken = default)
+    {
+        await _repository.ToggleTaskMyDayAsync(taskId, _todayProvider(), cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<(bool Changed, string? PreviousListId)> MoveTaskToListAsync(
+        string taskId,
+        string? listId,
+        CancellationToken cancellationToken = default)
+    {
+        var normalizedTarget = string.IsNullOrWhiteSpace(listId) ? null : listId.Trim().ToLowerInvariant();
+        var existing = _allTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+            return (false, null);
+
+        var previousListId = string.IsNullOrWhiteSpace(existing.ListId) ? null : existing.ListId.Trim().ToLowerInvariant();
+        if (string.Equals(previousListId, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+            return (false, previousListId);
+
+        await _repository.UpdateTaskDetailsAsync(
+            existing.Id,
+            moveToListId: normalizedTarget,
+            moveToInbox: normalizedTarget is null,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+        return (true, previousListId);
+    }
+
+    public async Task<(bool Changed, DateOnly? PreviousDueDate)> SetTaskDueDateAsync(
+        string taskId,
+        DateOnly? dueDate,
+        CancellationToken cancellationToken = default)
+    {
+        var existing = _allTasks.FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+        if (existing is null)
+            return (false, null);
+
+        var previousDue = existing.DueDate;
+        if (previousDue == dueDate)
+            return (false, previousDue);
+
+        await _repository.UpdateTaskDetailsAsync(
+            existing.Id,
+            dueDate: dueDate,
+            clearDueDate: !dueDate.HasValue,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+        return (true, previousDue);
+    }
+
+    public Task<(bool Changed, DateOnly? PreviousDueDate)> ClearTaskDueDateAsync(
+        string taskId,
+        CancellationToken cancellationToken = default) =>
+        SetTaskDueDateAsync(taskId, dueDate: null, cancellationToken);
+
+    public async Task<IReadOnlyDictionary<string, DateOnly?>> BatchUpdateOverdueDueDateAsync(
+        IReadOnlyList<string> taskIds,
+        DateOnly? nextDueDate,
+        CancellationToken cancellationToken = default)
+    {
+        var changed = await _repository.BatchUpdateOverdueDueDateAsync(
+            taskIds,
+            nextDueDate,
+            _todayProvider(),
+            cancellationToken);
+        if (changed.Count > 0)
+            await ReloadSnapshotAsync(cancellationToken);
+        return changed;
+    }
+
+    public async Task<int> RestoreTaskDueDatesAsync(
+        IReadOnlyDictionary<string, DateOnly?> previousByTaskId,
+        CancellationToken cancellationToken = default)
+    {
+        var restored = await _repository.RestoreTasksDueDatesAsync(previousByTaskId, cancellationToken);
+        if (restored > 0)
+            await ReloadSnapshotAsync(cancellationToken);
+        return restored;
+    }
+
     public async Task SnoozeTaskReminderAsync(string taskId, TimeSpan duration, CancellationToken cancellationToken = default)
     {
         await _repository.SnoozeTaskReminderAsync(taskId, DateTimeOffset.UtcNow.Add(duration), cancellationToken);
@@ -957,10 +1103,10 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     public (IReadOnlyList<TodoTaskItem> Tasks, int TotalCount) GetWidgetTasksWithTotal(TodoSmartFilter filter, int maxCount = 30)
     {
-        var todayKey = TodoJson.FormatDateKey(_todayProvider());
+        var today = _todayProvider();
         IEnumerable<TodoTaskItem> query = filter switch
         {
-            TodoSmartFilter.MyDay => _allTasks.Where(t => !t.IsCompleted && string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal)),
+            TodoSmartFilter.MyDay => _allTasks.Where(t => !t.IsCompleted && t.MatchesMyDayDisplayMode(today, _myDayDisplayMode)),
             TodoSmartFilter.Important => _allTasks.Where(t => !t.IsCompleted && t.IsImportant),
             TodoSmartFilter.Planned => _allTasks.Where(t => !t.IsCompleted && t.DueDate.HasValue),
             _ => _allTasks.Where(t => !t.IsCompleted),
@@ -1240,11 +1386,11 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
 
     private void ApplyCurrentFilter()
     {
-        var todayKey = TodoJson.FormatDateKey(_todayProvider());
+        var today = _todayProvider();
 
         IEnumerable<TodoTaskItem> baseFiltered = CurrentFilter switch
         {
-            TodoSmartFilter.MyDay => _allTasks.Where(t => string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal)),
+            TodoSmartFilter.MyDay => _allTasks.Where(t => t.MatchesMyDayDisplayMode(today, _myDayDisplayMode)),
             TodoSmartFilter.Important => _allTasks.Where(t => t.IsImportant),
             TodoSmartFilter.Planned => _allTasks.Where(t => t.DueDate.HasValue),
             TodoSmartFilter.Inbox => _allTasks.Where(t => string.IsNullOrWhiteSpace(t.ListId)),

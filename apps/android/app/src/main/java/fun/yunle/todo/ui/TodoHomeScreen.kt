@@ -141,6 +141,8 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.sync.TodoAttachmentManager
 import `fun`.yunle.todo.data.model.ListGroupPreferences
+import `fun`.yunle.todo.data.model.MyDayDisplayMode
+import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.StartupViewOption
 import `fun`.yunle.todo.data.model.StartupViewPreferences
 import `fun`.yunle.todo.data.model.StartupViewResolver
@@ -154,6 +156,7 @@ import `fun`.yunle.todo.ui.theme.ImportantAmber
 import `fun`.yunle.todo.widget.MyDayWidgetReceiver
 import `fun`.yunle.todo.widget.QuickAddWidgetReceiver
 import `fun`.yunle.todo.widget.TodoListWidgetReceiver
+import `fun`.yunle.todo.widget.TodoWidgetUpdater
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -232,6 +235,9 @@ fun TodoHomeScreen(
         )
     }
     var startupViewOption by remember { mutableStateOf(startupPrefs.getOption()) }
+    var myDayDisplayMode by remember { mutableStateOf(startupPrefs.getMyDayDisplayMode()) }
+    var actionMenuTaskId by remember { mutableStateOf<String?>(null) }
+    var pendingClearOverdueTaskIds by remember { mutableStateOf<List<String>?>(null) }
     val initialStartup = remember {
         StartupViewResolver.resolve(
             option = startupPrefs.getOption(),
@@ -499,7 +505,7 @@ fun TodoHomeScreen(
         }
     }
 
-    val baseFilteredTasks = remember(snapshot.tasks, snapshot.lists, activeFilter, today, trimmedQuery) {
+    val baseFilteredTasks = remember(snapshot.tasks, snapshot.lists, activeFilter, today, trimmedQuery, myDayDisplayMode) {
         if (trimmedQuery.isNotEmpty()) {
             snapshot.tasks.filter { task ->
                 matchesSearch(task, snapshot.listTitleById(task.value.listId), trimmedQuery)
@@ -507,7 +513,7 @@ fun TodoHomeScreen(
         } else {
             snapshot.tasks.filter { task ->
                 when (activeFilter) {
-                    TodoFilter.Today -> task.value.isTodayOrMyDay(today)
+                    TodoFilter.Today -> task.value.matchesMyDayMode(myDayDisplayMode, today)
                     TodoFilter.Important -> task.value.isImportant
                     TodoFilter.Planned -> !task.value.dueDateKey.isNullOrBlank()
                     TodoFilter.Inbox -> task.value.listId.isNullOrBlank()
@@ -548,11 +554,12 @@ fun TodoHomeScreen(
         }
     }
 
-    val activeTasks = remember(filteredTasks, sortMode, today) {
+    val activeTasks = remember(filteredTasks, sortMode, today, myDayDisplayMode) {
         sortActiveTasks(
             tasks = filteredTasks.filter { !it.value.isCompleted },
             sortMode = sortMode,
             today = today,
+            myDayDisplayMode = myDayDisplayMode,
         )
     }
 
@@ -657,6 +664,108 @@ fun TodoHomeScreen(
         repository.toggleTaskImportant(task.id)
     }
 
+    fun updateMyDayDisplayMode(next: MyDayDisplayMode) {
+        myDayDisplayMode = next
+        startupPrefs.setMyDayDisplayMode(next)
+        scope.launch {
+            TodoWidgetUpdater.updateAll(context)
+        }
+    }
+
+    fun handleMoveTaskToList(task: TodoTaskItem, targetListId: String?) {
+        val previousListId = task.value.listId
+        if (previousListId == targetListId) return
+        val originatingUid = repository.snapshot.value.activeUid
+        val updated = repository.updateTask(
+            taskId = task.id,
+            listId = OptionalPatch.Set(targetListId),
+        )
+        if (updated != null) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            val targetName = targetListId?.let { repository.snapshot.value.listTitleById(it) } ?: "收集箱"
+            scope.launch {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                val res = snackbarHostState.showSnackbar(
+                    message = "已将「${task.value.title}」移至「$targetName」",
+                    actionLabel = "撤销",
+                    duration = SnackbarDuration.Short,
+                )
+                if (res == SnackbarResult.ActionPerformed && repository.snapshot.value.activeUid == originatingUid) {
+                    repository.updateTask(
+                        taskId = task.id,
+                        listId = OptionalPatch.Set(previousListId),
+                    )
+                }
+            }
+        }
+    }
+
+    fun handleSetTaskDueDate(task: TodoTaskItem, nextDueDateKey: String?) {
+        val previousDueDateKey = task.value.dueDateKey
+        if (previousDueDateKey == nextDueDateKey) return
+        val originatingUid = repository.snapshot.value.activeUid
+        val updated = repository.updateTask(
+            taskId = task.id,
+            dueDateKey = OptionalPatch.Set(nextDueDateKey),
+        )
+        if (updated != null) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            if (nextDueDateKey == null) {
+                scope.launch {
+                    snackbarHostState.currentSnackbarData?.dismiss()
+                    val res = snackbarHostState.showSnackbar(
+                        message = "已清除「${task.value.title}」的截止日期",
+                        actionLabel = "撤销",
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (res == SnackbarResult.ActionPerformed && repository.snapshot.value.activeUid == originatingUid) {
+                        repository.updateTask(
+                            taskId = task.id,
+                            dueDateKey = OptionalPatch.Set(previousDueDateKey),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun executeBatchOverdueDueDate(taskIds: List<String>, nextDueDateKey: String?) {
+        if (taskIds.isEmpty()) return
+        val originatingUid = repository.snapshot.value.activeUid
+        val changed = repository.batchUpdateOverdueDueDate(
+            taskIds = taskIds,
+            dueDateKey = nextDueDateKey,
+            today = today,
+        )
+        if (changed.isEmpty()) return
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        val msg = if (nextDueDateKey == null) {
+            "已清除 ${changed.size} 项已逾期任务的截止日期"
+        } else {
+            "已将 ${changed.size} 项已逾期任务顺延到今天"
+        }
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            val res = snackbarHostState.showSnackbar(
+                message = msg,
+                actionLabel = "撤销",
+                duration = SnackbarDuration.Short,
+            )
+            if (res == SnackbarResult.ActionPerformed) {
+                repository.restoreTaskDueDates(changed, expectedUid = originatingUid)
+            }
+        }
+    }
+
+    fun requestClearOverdueDueDates(taskIds: List<String>) {
+        if (taskIds.isEmpty()) return
+        if (taskIds.size == 1) {
+            executeBatchOverdueDueDate(taskIds, null)
+            return
+        }
+        pendingClearOverdueTaskIds = taskIds
+    }
+
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpanded = maxWidth >= 600.dp
 
@@ -681,6 +790,7 @@ fun TodoHomeScreen(
                         tasks = snapshot.tasks,
                         activeFilter = activeFilter,
                         today = today,
+                        myDayDisplayMode = myDayDisplayMode,
                         authSnapshot = authSnapshot,
                         syncState = syncState,
                         activeUid = snapshot.activeUid,
@@ -710,6 +820,10 @@ fun TodoHomeScreen(
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        onLongClickTask = { task ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            actionMenuTaskId = task.id
+                        },
                         sharedLists = sharedState.lists,
                         isLoadingSharedLists = sharedState.isLoadingInventory,
                         onOpenCreateSharedList = { openCreateSharedList() },
@@ -767,6 +881,8 @@ fun TodoHomeScreen(
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
+                        myDayDisplayMode = myDayDisplayMode,
+                        onChangeMyDayDisplayMode = ::updateMyDayDisplayMode,
                         activeTasks = activeTasks,
                         completedTasks = completedTasks,
                         plannedSections = plannedSections,
@@ -794,6 +910,14 @@ fun TodoHomeScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        onLongClickTask = { task ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            actionMenuTaskId = task.id
+                        },
+                        onBatchRescheduleOverdueToToday = { ids ->
+                            executeBatchOverdueDueDate(ids, todayKey)
+                        },
+                        onRequestBatchClearOverdue = ::requestClearOverdueDueDates,
                         onReorderTasks = { fromIndex, toIndex ->
                             if (tagFilter == TodoTagHelper.TagFilter.All && viewMode == TodoTagHelper.TaskViewMode.FLAT && !isSearching) {
                                 repository.reorderTasks(activeTasks, fromIndex, toIndex)
@@ -843,6 +967,7 @@ fun TodoHomeScreen(
                         tasks = snapshot.tasks,
                         activeFilter = activeFilter,
                         today = today,
+                        myDayDisplayMode = myDayDisplayMode,
                         authSnapshot = authSnapshot,
                         syncState = syncState,
                         activeUid = snapshot.activeUid,
@@ -872,6 +997,10 @@ fun TodoHomeScreen(
                         onToggleTaskComplete = ::handleToggleComplete,
                         onToggleTaskImportant = ::handleToggleImportant,
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        onLongClickTask = { task ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            actionMenuTaskId = task.id
+                        },
                         sharedLists = sharedState.lists,
                         isLoadingSharedLists = sharedState.isLoadingInventory,
                         onOpenCreateSharedList = { openCreateSharedList() },
@@ -922,6 +1051,8 @@ fun TodoHomeScreen(
                         showCompleted = showCompleted,
                         reauthRequired = authSnapshot.status == AuthStatus.REAUTH_REQUIRED,
                         today = today,
+                        myDayDisplayMode = myDayDisplayMode,
+                        onChangeMyDayDisplayMode = ::updateMyDayDisplayMode,
                         activeTasks = activeTasks,
                         completedTasks = completedTasks,
                         plannedSections = plannedSections,
@@ -949,6 +1080,14 @@ fun TodoHomeScreen(
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         },
                         onClickTask = { taskId -> editingTaskId = taskId },
+                        onLongClickTask = { task ->
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            actionMenuTaskId = task.id
+                        },
+                        onBatchRescheduleOverdueToToday = { ids ->
+                            executeBatchOverdueDueDate(ids, todayKey)
+                        },
+                        onRequestBatchClearOverdue = ::requestClearOverdueDueDates,
                         onReorderTasks = { fromIndex, toIndex ->
                             if (tagFilter == TodoTagHelper.TagFilter.All && viewMode == TodoTagHelper.TaskViewMode.FLAT && !isSearching) {
                                 repository.reorderTasks(activeTasks, fromIndex, toIndex)
@@ -1132,10 +1271,71 @@ fun TodoHomeScreen(
                 tasks = snapshot.tasks,
                 lists = snapshot.lists,
                 today = today,
+                myDayDisplayMode = myDayDisplayMode,
                 onDismiss = { showMyDaySuggestions = false },
                 onAddToMyDay = { task ->
                     repository.addTaskToMyDay(task.id, today = today)
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                },
+            )
+        }
+
+        val actionMenuTask = actionMenuTaskId?.let { id -> snapshot.tasks.firstOrNull { it.id == id } }
+        if (actionMenuTask != null) {
+            TaskActionsBottomSheet(
+                task = actionMenuTask,
+                lists = snapshot.lists,
+                today = today,
+                onDismiss = { actionMenuTaskId = null },
+                onToggleComplete = {
+                    actionMenuTaskId = null
+                    handleToggleComplete(actionMenuTask)
+                },
+                onToggleImportant = {
+                    actionMenuTaskId = null
+                    handleToggleImportant(actionMenuTask)
+                },
+                onToggleMyDay = {
+                    actionMenuTaskId = null
+                    repository.toggleTaskMyDay(actionMenuTask.id, today = today)
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                },
+                onSetDueDate = { dueKey ->
+                    actionMenuTaskId = null
+                    handleSetTaskDueDate(actionMenuTask, dueKey)
+                },
+                onMoveToList = { listId ->
+                    actionMenuTaskId = null
+                    handleMoveTaskToList(actionMenuTask, listId)
+                },
+                onDelete = {
+                    actionMenuTaskId = null
+                    repository.deleteTask(actionMenuTask.id)
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                },
+            )
+        }
+
+        val clearIds = pendingClearOverdueTaskIds
+        if (clearIds != null) {
+            AlertDialog(
+                onDismissRequest = { pendingClearOverdueTaskIds = null },
+                title = { Text("清除这 ${clearIds.size} 项已逾期任务的截止日期？") },
+                text = { Text("清除后待办仍保留在原清单中，不会删除，也可撤销。") },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            pendingClearOverdueTaskIds = null
+                            executeBatchOverdueDueDate(clearIds, null)
+                        },
+                    ) {
+                        Text("确认清除")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingClearOverdueTaskIds = null }) {
+                        Text("取消")
+                    }
                 },
             )
         }
@@ -1216,6 +1416,8 @@ fun TodoHomeScreen(
                     startupViewOption = next
                     startupPrefs.setOption(next)
                 },
+                myDayDisplayMode = myDayDisplayMode,
+                onSelectMyDayDisplayMode = ::updateMyDayDisplayMode,
                 onDismiss = { showSyncSheet = false },
                 onLogin = { switchAccount ->
                     authManager.clearError()
@@ -1408,6 +1610,8 @@ private fun TaskListPane(
     showCompleted: Boolean,
     reauthRequired: Boolean,
     today: LocalDate,
+    myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
+    onChangeMyDayDisplayMode: (MyDayDisplayMode) -> Unit = {},
     activeTasks: List<TodoTaskItem>,
     completedTasks: List<TodoTaskItem>,
     plannedSections: List<Pair<PlannedHorizon, List<TodoTaskItem>>>,
@@ -1425,12 +1629,18 @@ private fun TaskListPane(
     onToggleImportant: (TodoTaskItem) -> Unit,
     onDeleteTask: (TodoTaskItem) -> Unit,
     onClickTask: (String) -> Unit,
+    onLongClickTask: ((TodoTaskItem) -> Unit)? = null,
+    onBatchRescheduleOverdueToToday: (List<String>) -> Unit = {},
+    onRequestBatchClearOverdue: (List<String>) -> Unit = {},
     onReorderTasks: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
     onCreateTask: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean, tags: List<String>) -> Unit,
     onOpenSmartAdd: (String, () -> Unit, String?) -> Unit = { _, _, _ -> },
 ) {
     val selectedTag = tagFilter.selectedTagString
     var showSortMenu by remember { mutableStateOf(false) }
+    var showMyDayModeMenu by remember { mutableStateOf(false) }
+    var showOverdueBatchMenu by remember { mutableStateOf(false) }
+    var showTodayOverdueBatchMenu by remember { mutableStateOf(false) }
     var pendingDeleteTask by remember(activeFilter) { mutableStateOf<TodoTaskItem?>(null) }
     var activeGroupQuickAddId by remember(activeFilter) { mutableStateOf<String?>(null) }
     var groupQuickAddTitle by remember(activeFilter) { mutableStateOf("") }
@@ -1523,6 +1733,50 @@ private fun TaskListPane(
                     if (activeFilter is TodoFilter.Today && !isSearching) {
                         TextButton(onClick = onOpenMyDaySuggestions) {
                             Text("建议")
+                        }
+                        Box {
+                            IconButton(
+                                onClick = { showMyDayModeMenu = true },
+                                modifier = Modifier.testTag("android_myday_strategy_button"),
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_sort),
+                                    contentDescription = "切换我的一天展示规则",
+                                    tint = if (myDayDisplayMode != MyDayDisplayMode.INCLUDE_OVERDUE) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showMyDayModeMenu,
+                                onDismissRequest = { showMyDayModeMenu = false },
+                            ) {
+                                MyDayDisplayMode.entries.forEach { mode ->
+                                    val selected = mode == myDayDisplayMode
+                                    DropdownMenuItem(
+                                        text = {
+                                            Column {
+                                                Text(
+                                                    text = if (selected) "✓ ${mode.label}" else mode.label,
+                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                )
+                                                Text(
+                                                    text = mode.description,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
+                                        },
+                                        onClick = {
+                                            showMyDayModeMenu = false
+                                            onChangeMyDayDisplayMode(mode)
+                                        },
+                                    )
+                                }
+                            }
                         }
                     }
                     if (activeFilter !is TodoFilter.Planned) {
@@ -1775,11 +2029,71 @@ private fun TaskListPane(
                         emptyList()
                     }
                 }
+                val todayOverdueTargets = remember(activeFilter, isSearching, myDayDisplayMode, activeTasks, today) {
+                    if (activeFilter is TodoFilter.Today && !isSearching && myDayDisplayMode == MyDayDisplayMode.INCLUDE_OVERDUE) {
+                        activeTasks.filter {
+                            TodoDateUtils.bucketForDueDate(it.value.dueDateKey, today) == PlannedHorizon.OVERDUE
+                        }
+                    } else {
+                        emptyList()
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (todayOverdueTargets.isNotEmpty()) {
+                        item(key = "today_overdue_banner") {
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = "有 ${todayOverdueTargets.size} 项已逾期",
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    Box {
+                                        TextButton(
+                                            onClick = { showTodayOverdueBatchMenu = true },
+                                            modifier = Modifier.testTag("android_today_overdue_batch_button"),
+                                        ) {
+                                            Text("批量处理", color = MaterialTheme.colorScheme.error)
+                                        }
+                                        DropdownMenu(
+                                            expanded = showTodayOverdueBatchMenu,
+                                            onDismissRequest = { showTodayOverdueBatchMenu = false },
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("全部顺延到今天") },
+                                                onClick = {
+                                                    showTodayOverdueBatchMenu = false
+                                                    onBatchRescheduleOverdueToToday(todayOverdueTargets.map { it.id })
+                                                },
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("全部清除截止日期") },
+                                                onClick = {
+                                                    showTodayOverdueBatchMenu = false
+                                                    onRequestBatchClearOverdue(todayOverdueTargets.map { it.id })
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (plannedSections.isNotEmpty()) {
                         plannedSections.forEach { (horizon, sectionTasks) ->
                             item(key = "planned_${horizon.key}") {
@@ -1804,6 +2118,36 @@ private fun TaskListPane(
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
+                                    Spacer(modifier = Modifier.weight(1f))
+                                    if (horizon == PlannedHorizon.OVERDUE && sectionTasks.isNotEmpty()) {
+                                        Box {
+                                            TextButton(
+                                                onClick = { showOverdueBatchMenu = true },
+                                                modifier = Modifier.testTag("android_overdue_batch_button"),
+                                            ) {
+                                                Text("批量处理", color = MaterialTheme.colorScheme.error)
+                                            }
+                                            DropdownMenu(
+                                                expanded = showOverdueBatchMenu,
+                                                onDismissRequest = { showOverdueBatchMenu = false },
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text("全部顺延到今天") },
+                                                    onClick = {
+                                                        showOverdueBatchMenu = false
+                                                        onBatchRescheduleOverdueToToday(sectionTasks.map { it.id })
+                                                    },
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("全部清除截止日期") },
+                                                    onClick = {
+                                                        showOverdueBatchMenu = false
+                                                        onRequestBatchClearOverdue(sectionTasks.map { it.id })
+                                                    },
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             items(sectionTasks, key = { it.id }) { task ->
@@ -1825,6 +2169,7 @@ private fun TaskListPane(
                                             onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
                                         },
                                         onClick = { onClickTask(task.id) },
+                                        onLongClick = onLongClickTask?.let { handler -> { handler(task) } },
                                     )
                                 }
                             }
@@ -1962,6 +2307,7 @@ private fun TaskListPane(
                                             onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
                                         },
                                         onClick = { onClickTask(task.id) },
+                                        onLongClick = onLongClickTask?.let { handler -> { handler(task) } },
                                     )
                                 }
                             }
@@ -1995,6 +2341,7 @@ private fun TaskListPane(
                                         onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
                                     },
                                     onClick = { onClickTask(task.id) },
+                                    onLongClick = onLongClickTask?.let { handler -> { handler(task) } },
                                     showReorderControls = showReorderControls,
                                     canMoveUp = index > 0,
                                     canMoveDown = index < activeTasks.lastIndex,
@@ -2037,6 +2384,7 @@ private fun TaskListPane(
                                             onChangeTagFilter(if (same) TodoTagHelper.TagFilter.All else TodoTagHelper.TagFilter.Tag(tag))
                                         },
                                         onClick = { onClickTask(task.id) },
+                                        onLongClick = onLongClickTask?.let { handler -> { handler(task) } },
                                     )
                                 }
                             }
@@ -2088,9 +2436,10 @@ private fun sortActiveTasks(
     tasks: List<TodoTaskItem>,
     sortMode: TodoSortMode,
     today: LocalDate,
+    myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
 ): List<TodoTaskItem> = when (sortMode) {
     TodoSortMode.DEFAULT -> tasks.sortedWith(
-        compareByDescending<TodoTaskItem> { it.value.isTodayOrMyDay(today) }
+        compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
             .thenBy { it.value.dueDateKey ?: "9999-99-99" }
             .thenByDescending { it.value.isImportant }
             .thenByDescending { it.updatedAt },
@@ -2123,6 +2472,7 @@ internal fun TaskRowCard(
     onToggleComplete: () -> Unit,
     onToggleImportant: () -> Unit,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     onClickTag: ((String) -> Unit)? = null,
     showReorderControls: Boolean = false,
     canMoveUp: Boolean = false,
@@ -2171,6 +2521,7 @@ internal fun TaskRowCard(
         onToggleComplete = onToggleComplete,
         onToggleImportant = onToggleImportant,
         onClick = onClick,
+        onLongClick = onLongClick,
         hasMeta = hasMeta,
         trailingControls = if (showReorderControls) {
             {
@@ -3059,6 +3410,8 @@ private fun SyncInfoSheet(
     isLoadingEntitlements: Boolean,
     startupViewOption: StartupViewOption = StartupViewOption.TODAY,
     onSelectStartupView: (StartupViewOption) -> Unit = {},
+    myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
+    onSelectMyDayDisplayMode: (MyDayDisplayMode) -> Unit = {},
     onDismiss: () -> Unit,
     onLogin: (switchAccount: Boolean) -> Unit,
     onSyncNow: () -> Unit,
@@ -3696,6 +4049,33 @@ private fun SyncInfoSheet(
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
+                    text = "我的一天展示规则",
+                    style = MaterialTheme.typography.labelLarge,
+                )
+                Text(
+                    text = myDayDisplayMode.description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    MyDayDisplayMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = myDayDisplayMode == mode,
+                            onClick = { onSelectMyDayDisplayMode(mode) },
+                            label = { Text(mode.label) },
+                            modifier = Modifier.testTag("settings_myday_strategy_${mode.key}"),
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
                     text = "桌面小部件",
                     style = MaterialTheme.typography.labelLarge,
                 )
@@ -4117,12 +4497,13 @@ private fun MyDaySuggestionsSheet(
     tasks: List<TodoTaskItem>,
     lists: List<TodoListItem>,
     today: LocalDate,
+    myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
     onDismiss: () -> Unit,
     onAddToMyDay: (TodoTaskItem) -> Unit,
 ) {
     val listTitles = remember(lists) { lists.associate { it.id to it.value.title } }
-    val candidates = remember(tasks, today) {
-        tasks.filter { !it.value.isCompleted && !it.value.isTodayOrMyDay(today) }
+    val candidates = remember(tasks, today, myDayDisplayMode) {
+        tasks.filter { !it.value.isCompleted && !it.value.matchesMyDayMode(myDayDisplayMode, today) }
     }
     val importantSuggestions = remember(candidates) {
         candidates.filter { it.value.isImportant }
@@ -4163,7 +4544,11 @@ private fun MyDaySuggestionsSheet(
 
             if (candidates.isEmpty()) {
                 Text(
-                    text = "其余未完成的待办都已经在你的「我的一天」或今日到期清单中。",
+                    text = if (myDayDisplayMode == MyDayDisplayMode.MANUAL_ONLY) {
+                        "其余未完成的待办都已经在你的「我的一天」中。"
+                    } else {
+                        "其余未完成的待办都已经在你的「我的一天」或今日到期清单中。"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 16.dp),
@@ -4459,4 +4844,161 @@ private fun formatAndroidStorageBytes(bytes: Long): String {
     }
     val gb = mb / 1024.0
     return String.format(java.util.Locale.US, "%.1f GB", gb)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TaskActionsBottomSheet(
+    task: TodoTaskItem,
+    lists: List<TodoListItem>,
+    today: LocalDate,
+    onDismiss: () -> Unit,
+    onToggleComplete: () -> Unit,
+    onToggleImportant: () -> Unit,
+    onToggleMyDay: () -> Unit,
+    onSetDueDate: (String?) -> Unit,
+    onMoveToList: (String?) -> Unit,
+    onDelete: () -> Unit,
+) {
+    var showMovePicker by remember(task.id) { mutableStateOf(false) }
+    val inMyDay = task.value.isInMyDay(today)
+    val completed = task.value.isCompleted
+    val important = task.value.isImportant
+    val todayKey = TodoDateUtils.todayKey(today)
+    val tomorrowKey = TodoDateUtils.tomorrowKey(today)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = if (showMovePicker) "移动到清单" else task.value.title,
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+
+            if (!showMovePicker) {
+                TextButton(
+                    onClick = onToggleComplete,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (completed) "标为未完成" else "标记完成",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                TextButton(
+                    onClick = onToggleImportant,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (important) "取消重要" else "标为重要",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                TextButton(
+                    onClick = onToggleMyDay,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (inMyDay) "移出「我的一天」" else "加入「我的一天」",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                TextButton(
+                    onClick = { onSetDueDate(todayKey) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "设为今天到期",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                TextButton(
+                    onClick = { onSetDueDate(tomorrowKey) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "设为明天到期",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                if (task.value.dueDateKey != null) {
+                    TextButton(
+                        onClick = { onSetDueDate(null) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = "清除截止日期",
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                TextButton(
+                    onClick = { showMovePicker = true },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "移动到清单…",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                TextButton(
+                    onClick = onDelete,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "删除待办",
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            } else {
+                TextButton(
+                    onClick = { showMovePicker = false },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("← 返回", modifier = Modifier.fillMaxWidth())
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                val isInbox = task.value.listId == null
+                TextButton(
+                    onClick = { onMoveToList(null) },
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = if (isInbox) "✓ 收集箱" else "收集箱",
+                        fontWeight = if (isInbox) FontWeight.SemiBold else FontWeight.Normal,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                lists.forEach { list ->
+                    val selected = task.value.listId == list.id
+                    TextButton(
+                        onClick = { onMoveToList(list.id) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = if (selected) "✓ ${list.value.title}" else list.value.title,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

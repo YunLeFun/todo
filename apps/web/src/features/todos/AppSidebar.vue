@@ -10,7 +10,8 @@ import AccountMenu from './AccountMenu.vue'
 import SidebarListItem from './SidebarListItem.vue'
 import SidebarOverflowMenu from './SidebarOverflowMenu.vue'
 import SidebarSharedSection from './SidebarSharedSection.vue'
-import { useTodoStore } from './store'
+import { TASK_DRAG_MIME, TASK_DRAG_TEXT_PREFIX, useTodoStore } from './store'
+import { useToast } from './use-toast'
 import { SMART_VIEW_LIST } from './view-theme'
 
 const emit = defineEmits<{
@@ -31,7 +32,8 @@ const UngroupDialog = defineAsyncComponent(() => import('./UngroupDialog.vue'))
 
 const store = useTodoStore()
 const sharedStore = useSharedListsStore()
-const { isAuthenticated, needsReauth, startLogin } = useAuth()
+const { sessionId, isAuthenticated, needsReauth, startLogin } = useAuth()
+const { showToast } = useToast()
 
 const isSharedCollapsed = useStorage('yunle:todo:sidebar:shared-collapsed', false)
 const hasSharedLists = computed(() => isAuthenticated.value && sharedStore.lists.length > 0)
@@ -101,6 +103,7 @@ const draggingListId = ref<string | null>(null)
 const draggingGroupId = ref<string | null>(null)
 const dropTargetGroupId = ref<string | null>(null)
 const dropTargetUngrouped = ref(false)
+const dropTargetTaskKey = ref<string | null>(null)
 const dropGroupIndicator = ref<{ groupId: string, position: 'before' | 'after' } | null>(null)
 
 const LIST_DRAG_MIME = 'application/x-yunle-list-id'
@@ -226,7 +229,86 @@ function resetDragState() {
   draggingGroupId.value = null
   dropTargetGroupId.value = null
   dropTargetUngrouped.value = false
+  dropTargetTaskKey.value = null
   dropGroupIndicator.value = null
+}
+
+function isTaskDragEvent(event: DragEvent): boolean {
+  if (store.draggingTaskId)
+    return true
+  const types = event.dataTransfer?.types
+  if (types && [...types].includes(TASK_DRAG_MIME))
+    return true
+  const mime = event.dataTransfer?.getData(TASK_DRAG_MIME)
+  if (mime)
+    return true
+  const plain = event.dataTransfer?.getData('text/plain') || ''
+  return plain.startsWith(TASK_DRAG_TEXT_PREFIX)
+}
+
+function readDraggedTaskId(event: DragEvent): string | null {
+  if (store.draggingTaskId)
+    return store.draggingTaskId
+  const mime = event.dataTransfer?.getData(TASK_DRAG_MIME)
+  if (mime)
+    return mime
+  const plain = event.dataTransfer?.getData('text/plain') || ''
+  if (plain.startsWith(TASK_DRAG_TEXT_PREFIX))
+    return plain.slice(TASK_DRAG_TEXT_PREFIX.length) || null
+  return null
+}
+
+function onTaskListTargetDragOver(event: DragEvent, targetListId: string | null) {
+  if (!isTaskDragEvent(event))
+    return
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.dataTransfer)
+    event.dataTransfer.dropEffect = 'move'
+  dropTargetTaskKey.value = targetListId ?? 'inbox'
+  dropTargetGroupId.value = null
+  dropTargetUngrouped.value = false
+  dropGroupIndicator.value = null
+}
+
+function onTaskListTargetDragLeave(targetListId: string | null) {
+  const key = targetListId ?? 'inbox'
+  if (dropTargetTaskKey.value === key)
+    dropTargetTaskKey.value = null
+}
+
+async function onTaskListTargetDrop(event: DragEvent, targetListId: string | null) {
+  if (!isTaskDragEvent(event))
+    return
+  event.preventDefault()
+  event.stopPropagation()
+  const taskId = readDraggedTaskId(event)
+  store.draggingTaskId = null
+  resetDragState()
+  if (!taskId)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  const targetTask = store.tasks.find(t => t.id === taskId)
+  const result = await store.moveTaskToList(taskId, targetListId)
+  if (!result.changed)
+    return
+  if (store.activeUid !== originUid || sessionId.value !== originSessionId)
+    return
+  const targetLabel = targetListId
+    ? (store.listTitleMap.get(targetListId) ?? '目标清单')
+    : '收集箱'
+  const taskTitle = targetTask?.value.title ?? '待办'
+  showToast({
+    message: `已将「${taskTitle}」移至「${targetLabel}」`,
+    scopeKey: `${originUid}:${originSessionId ?? ''}`,
+    actionLabel: '撤销',
+    onAction: async () => {
+      if (store.activeUid !== originUid || sessionId.value !== originSessionId)
+        return
+      await store.moveTaskToList(taskId, result.previousListId)
+    },
+  })
 }
 
 function onListDragStart(event: DragEvent, listId: string) {
@@ -261,12 +343,18 @@ function onGroupDragEnd() {
 }
 
 function readDraggedListId(event: DragEvent): string | null {
+  if (store.draggingTaskId)
+    return null
   if (draggingListId.value)
     return draggingListId.value
+  if (event.dataTransfer?.getData(TASK_DRAG_MIME))
+    return null
   const mimeId = event.dataTransfer?.getData(LIST_DRAG_MIME)
   if (mimeId)
     return mimeId
   const plain = event.dataTransfer?.getData('text/plain') || ''
+  if (plain.startsWith(TASK_DRAG_TEXT_PREFIX))
+    return null
   if (plain.startsWith('list:'))
     return plain.slice('list:'.length)
   return plain && !plain.startsWith('group:')
@@ -299,6 +387,8 @@ function computeGroupDropPosition(event: DragEvent): 'before' | 'after' {
 }
 
 function onGroupDragOver(event: DragEvent, groupId: string) {
+  if (isTaskDragEvent(event))
+    return
   const activeGroupId = readDraggedGroupId(event)
   if (activeGroupId) {
     dropTargetGroupId.value = null
@@ -329,6 +419,8 @@ function onGroupDragLeave(groupId: string) {
 }
 
 async function onGroupDrop(event: DragEvent, groupId: string) {
+  if (isTaskDragEvent(event))
+    return
   const draggedGroupId = readDraggedGroupId(event)
   if (draggedGroupId) {
     const position = dropGroupIndicator.value?.groupId === groupId
@@ -407,7 +499,16 @@ async function onUngroupedDrop(event: DragEvent) {
 
     <nav aria-label="待办视图" class="px-2.5 py-2 flex-1 overflow-y-auto space-y-5">
       <ul class="space-y-0.5">
-        <li v-for="view in SMART_VIEW_LIST" :key="view.key">
+        <li
+          v-for="view in SMART_VIEW_LIST"
+          :key="view.key"
+          :data-smart-drop-target="view.key === 'inbox' ? 'inbox' : undefined"
+          class="rounded-ylf-sm transition-colors"
+          :class="view.key === 'inbox' && dropTargetTaskKey === 'inbox' ? 'bg-brand-soft/75 ring-1 ring-brand/50' : ''"
+          @dragover="view.key === 'inbox' && onTaskListTargetDragOver($event, null)"
+          @dragleave="view.key === 'inbox' && onTaskListTargetDragLeave(null)"
+          @drop="view.key === 'inbox' && onTaskListTargetDrop($event, null)"
+        >
           <button
             type="button"
             class="group text-sm px-2.5 rounded-ylf-sm flex gap-2.5 h-9 w-full cursor-pointer transition items-center max-md:min-h-11"
@@ -573,12 +674,16 @@ async function onUngroupedDrop(event: DragEvent) {
                     :active="store.activeNav.type === 'list' && store.activeNav.listId === list.id"
                     :task-count="store.listTaskCounts.get(list.id)"
                     :share-action-label="shareListActionLabel"
+                    :drop-target-active="dropTargetTaskKey === list.id"
                     @select="selectList"
                     @edit="openEditList"
                     @copy-to-shared="handleCopyListToShared"
                     @delete="pendingDeleteList = $event"
                     @dragstart="onListDragStart"
                     @dragend="onListDragEnd"
+                    @task-dragover="onTaskListTargetDragOver"
+                    @task-dragleave="onTaskListTargetDragLeave"
+                    @task-drop="onTaskListTargetDrop"
                   />
                 </ul>
               </div>
@@ -605,12 +710,16 @@ async function onUngroupedDrop(event: DragEvent) {
               :active="store.activeNav.type === 'list' && store.activeNav.listId === list.id"
               :task-count="store.listTaskCounts.get(list.id)"
               :share-action-label="shareListActionLabel"
+              :drop-target-active="dropTargetTaskKey === list.id"
               @select="selectList"
               @edit="openEditList"
               @copy-to-shared="handleCopyListToShared"
               @delete="pendingDeleteList = $event"
               @dragstart="onListDragStart"
               @dragend="onListDragEnd"
+              @task-dragover="onTaskListTargetDragOver"
+              @task-dragleave="onTaskListTargetDragLeave"
+              @task-drop="onTaskListTargetDrop"
             />
           </ul>
         </div>

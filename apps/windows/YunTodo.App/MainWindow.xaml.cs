@@ -139,6 +139,9 @@ public sealed partial class MainWindow : Window
     private readonly Dictionary<string, TodoTaskViewMode> _sharedViewModeByListId = new(StringComparer.Ordinal);
     private string? _draggingGroupId;
     private string? _draggingListId;
+    private string? _draggingTaskId;
+    private Func<Task>? _bannerUndoAction;
+    private string? _bannerUndoOriginatingSubject;
     private string? _lastSyncedSharedProfileKey;
     private string? _activeSharedListIdForFilter;
     private TodoTagFilter _sharedTagFilter = TodoTagFilter.All;
@@ -214,6 +217,7 @@ public sealed partial class MainWindow : Window
         NoticesListView.ItemsSource = ViewModel.Notices;
         LoadPersistedViewModes();
         _startupViewPrefs = _startupViewPrefsStore.Load();
+        ViewModel.MyDayDisplayMode = MyDayDisplayModeResolver.Parse(_startupViewPrefs.MyDayDisplayMode);
 
         _currentTheme = TodoViewTheme.ResolvePersonalTheme(ViewModel, ViewModel.Today, IsDarkTheme);
         RootGrid.ActualThemeChanged += (_, _) =>
@@ -568,6 +572,7 @@ public sealed partial class MainWindow : Window
             or nameof(TodoWorkspaceViewModel.SelectedTagFilter)
             or nameof(TodoWorkspaceViewModel.CurrentViewTitle)
             or nameof(TodoWorkspaceViewModel.CurrentViewMode)
+            or nameof(TodoWorkspaceViewModel.MyDayDisplayMode)
             or nameof(TodoWorkspaceViewModel.InViewTagFilter)
             or nameof(TodoWorkspaceViewModel.UncategorizedCount)
             or nameof(TodoWorkspaceViewModel.SearchQuery) =>
@@ -778,6 +783,8 @@ public sealed partial class MainWindow : Window
                     CurrentViewTitleText.Text = snapshot.List.Title;
                     PendingOutboxBadge.Visibility = Visibility.Collapsed;
                     MyDaySuggestionsButton.Visibility = Visibility.Collapsed;
+                    MyDayStrategyButton.Visibility = Visibility.Collapsed;
+                    OverdueSummaryBanner.Visibility = Visibility.Collapsed;
                     SharedManageButton.Visibility = Visibility.Visible;
                     SharedGroupTagsButton.Visibility = Visibility.Visible;
                     SharedRefreshButton.Visibility = Visibility.Visible;
@@ -805,6 +812,8 @@ public sealed partial class MainWindow : Window
                     CurrentViewTitleText.Text = FindRequestedSharedListTitle() ?? "共享清单";
                     PendingOutboxBadge.Visibility = Visibility.Collapsed;
                     MyDaySuggestionsButton.Visibility = Visibility.Collapsed;
+                    MyDayStrategyButton.Visibility = Visibility.Collapsed;
+                    OverdueSummaryBanner.Visibility = Visibility.Collapsed;
                     SharedManageButton.Visibility = Visibility.Visible;
                     SharedGroupTagsButton.Visibility = Visibility.Visible;
                     SharedRefreshButton.Visibility = Visibility.Visible;
@@ -847,9 +856,17 @@ public sealed partial class MainWindow : Window
                 SharedGroupTagsButton.Visibility = Visibility.Collapsed;
                 SharedRefreshButton.Visibility = Visibility.Collapsed;
                 QuickAddBox.IsEnabled = true;
-                MyDaySuggestionsButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.MyDay
+                var isMyDayView = ViewModel.CurrentFilter == TodoSmartFilter.MyDay;
+                MyDaySuggestionsButton.Visibility = isMyDayView
                     ? Visibility.Visible
                     : Visibility.Collapsed;
+                MyDayStrategyButton.Visibility = isMyDayView
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+                MyDayStrategyButtonText.Text = MyDayDisplayModeResolver.GetShortLabel(ViewModel.MyDayDisplayMode);
+                ViewModeToggleButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.Planned
+                    ? Visibility.Collapsed
+                    : Visibility.Visible;
 
                 if (ViewModel.PendingOutboxCount > 0)
                 {
@@ -990,10 +1007,37 @@ public sealed partial class MainWindow : Window
         if (!string.IsNullOrWhiteSpace(ViewModel.StatusBannerMessage))
         {
             StatusBannerInfoBar.Title = ViewModel.StatusBannerMessage;
+            if (_bannerUndoAction is not null)
+            {
+                var undoBtn = new Button
+                {
+                    Content = "撤销",
+                    Padding = new Thickness(10, 4, 10, 4),
+                };
+                var expectedSubject = _bannerUndoOriginatingSubject;
+                var action = _bannerUndoAction;
+                undoBtn.Click += async (_, _) =>
+                {
+                    ClearStatusBannerUndo();
+                    ViewModel.StatusBannerMessage = null;
+                    StatusBannerInfoBar.IsOpen = false;
+                    if (string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, expectedSubject, StringComparison.Ordinal))
+                    {
+                        await action();
+                        FlushPendingUiSync();
+                    }
+                };
+                StatusBannerInfoBar.ActionButton = undoBtn;
+            }
+            else
+            {
+                StatusBannerInfoBar.ActionButton = null;
+            }
             StatusBannerInfoBar.IsOpen = true;
         }
         else
         {
+            StatusBannerInfoBar.ActionButton = null;
             StatusBannerInfoBar.IsOpen = false;
         }
 
@@ -1147,10 +1191,29 @@ public sealed partial class MainWindow : Window
             _personalCompletedRowsDirty = true;
         }
 
-        var personalGroups = isByTag ? ViewModel.GetActiveTagGroups() : [];
-        var isEmpty = isByTag
-            ? (personalGroups.Count == 0 && ViewModel.CompletedTasks.Count == 0)
-            : (ViewModel.ActiveTasks.Count == 0 && ViewModel.CompletedTasks.Count == 0);
+        var isPlannedGrouped = ViewModel.CurrentFilter == TodoSmartFilter.Planned
+            && string.IsNullOrWhiteSpace(ViewModel.SearchQuery);
+        var plannedSections = isPlannedGrouped ? ViewModel.GetPlannedSections() : [];
+        var personalGroups = (!isPlannedGrouped && isByTag) ? ViewModel.GetActiveTagGroups() : [];
+        var isEmpty = isPlannedGrouped
+            ? (plannedSections.Count == 0 && ViewModel.CompletedTasks.Count == 0)
+            : isByTag
+                ? (personalGroups.Count == 0 && ViewModel.CompletedTasks.Count == 0)
+                : (ViewModel.ActiveTasks.Count == 0 && ViewModel.CompletedTasks.Count == 0);
+
+        var todayOverdueTasks = (ViewModel.CurrentFilter == TodoSmartFilter.MyDay
+            && ViewModel.MyDayDisplayMode == MyDayDisplayMode.IncludeOverdue)
+            ? ViewModel.ActiveTasks.Where(t => t.IsOverdue(today)).ToList()
+            : [];
+        if (todayOverdueTasks.Count > 0)
+        {
+            OverdueSummaryBannerText.Text = $"有 {todayOverdueTasks.Count} 项已逾期";
+            OverdueSummaryBanner.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            OverdueSummaryBanner.Visibility = Visibility.Collapsed;
+        }
 
         SharedActiveTasksView.Visibility = Visibility.Collapsed;
         SharedGroupedScroll.Visibility = Visibility.Collapsed;
@@ -1169,7 +1232,28 @@ public sealed partial class MainWindow : Window
         var hasCompleted = ViewModel.CompletedTasks.Count > 0;
         var completedHeader = $"已完成 ({ViewModel.CompletedTasks.Count})";
 
-        if (isByTag)
+        if (isPlannedGrouped)
+        {
+            ActiveTasksView.Visibility = Visibility.Collapsed;
+            ClearPersonalActiveRowLists();
+            PersonalGroupedScroll.Visibility = Visibility.Visible;
+            RebuildPersonalPlannedSections(plannedSections, isDark, today);
+
+            PersonalGroupedCompletedExpander.Visibility = hasCompleted ? Visibility.Visible : Visibility.Collapsed;
+            PersonalGroupedCompletedExpander.Header = completedHeader;
+
+            if (hasCompleted && PersonalGroupedCompletedExpander.IsExpanded)
+            {
+                BuildPersonalCompletedTaskRows(isDark, today, PersonalGroupedCompletedTasksView);
+                _personalCompletedRowsDirty = false;
+            }
+            else
+            {
+                ClearPersonalCompletedRowLists();
+                _personalCompletedRowsDirty = hasCompleted;
+            }
+        }
+        else if (isByTag)
         {
             ActiveTasksView.Visibility = Visibility.Collapsed;
             ClearPersonalActiveRowLists();
@@ -1861,6 +1945,181 @@ public sealed partial class MainWindow : Window
         _inspectorHasUnsavedEdits = false;
         _sharedInspectorLoadedTaskId = null;
         _sharedInspectorHasUnsavedEdits = false;
+        _draggingTaskId = null;
+        _draggingListId = null;
+        _draggingGroupId = null;
+        ClearStatusBannerUndo();
+    }
+
+    private void ClearStatusBannerUndo()
+    {
+        _bannerUndoAction = null;
+        _bannerUndoOriginatingSubject = null;
+    }
+
+    private void ShowStatusBannerWithUndo(string message, Func<Task> undoAction)
+    {
+        _bannerUndoOriginatingSubject = _app.Coordinator.AuthClient.CurrentSnapshot.Subject;
+        _bannerUndoAction = undoAction;
+        ViewModel.StatusBannerMessage = message;
+        SyncBanners();
+    }
+
+    private void ApplyMyDayDisplayMode(MyDayDisplayMode mode)
+    {
+        _startupViewPrefs.MyDayDisplayMode = MyDayDisplayModeResolver.ToWireKey(mode);
+        var snapshot = _startupViewPrefs.Clone();
+        _ = Task.Run(() => _startupViewPrefsStore.Save(snapshot));
+        ViewModel.MyDayDisplayMode = mode;
+        TodoWidgetProvider.TryPushRefreshAllWidgets();
+        FlushPendingUiSync();
+    }
+
+    private void OnMyDayStrategyClick(object sender, RoutedEventArgs e)
+    {
+        var flyout = new MenuFlyout();
+        var current = ViewModel.MyDayDisplayMode;
+        foreach (var mode in MyDayDisplayModeResolver.OrderedOptions)
+        {
+            var item = new ToggleMenuFlyoutItem
+            {
+                Text = MyDayDisplayModeResolver.GetDisplayLabel(mode),
+                IsChecked = mode == current,
+            };
+            var captured = mode;
+            item.Click += (_, _) => ApplyMyDayDisplayMode(captured);
+            flyout.Items.Add(item);
+        }
+        flyout.ShowAt(MyDayStrategyButton);
+    }
+
+    private void OnPersonalTaskDragItemsStarting(object sender, DragItemsStartingEventArgs e)
+    {
+        if (e.Items.FirstOrDefault() is TaskRowViewModel { PersonalTask: { } personalTask })
+        {
+            _draggingGroupId = null;
+            _draggingListId = null;
+            _draggingTaskId = personalTask.Id;
+            e.Data.RequestedOperation = DataPackageOperation.Move;
+            e.Data.SetText($"task:{personalTask.Id}");
+        }
+    }
+
+    private void OnPersonalTaskDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        _draggingTaskId = null;
+    }
+
+    private void OnInboxNavDragOver(object sender, DragEventArgs e)
+    {
+        if (_draggingTaskId is not string draggedTid)
+            return;
+        var task = ViewModel.GetAllTasksSnapshot().FirstOrDefault(t => string.Equals(t.Id, draggedTid, StringComparison.OrdinalIgnoreCase));
+        if (task is null || string.IsNullOrWhiteSpace(task.ListId))
+            return;
+        e.AcceptedOperation = DataPackageOperation.Move;
+        e.DragUIOverride.Caption = "移动到「任务 (收件箱)」";
+        NavInboxBorder.BorderBrush = _currentTheme.AccentBrush;
+        NavInboxBorder.BorderThickness = new Thickness(1);
+    }
+
+    private void OnInboxNavDragLeave(object sender, DragEventArgs e)
+    {
+        NavInboxBorder.BorderThickness = new Thickness(0);
+    }
+
+    private async void OnInboxNavDrop(object sender, DragEventArgs e)
+    {
+        NavInboxBorder.BorderThickness = new Thickness(0);
+        if (_draggingTaskId is not string draggedTid)
+            return;
+        _draggingTaskId = null;
+        await MovePersonalTaskToListWithUndoAsync(draggedTid, null);
+    }
+
+    private async Task MovePersonalTaskToListWithUndoAsync(string taskId, string? targetListId)
+    {
+        var existing = ViewModel.GetAllTasksSnapshot().FirstOrDefault(t => string.Equals(t.Id, taskId, StringComparison.OrdinalIgnoreCase));
+        var (changed, previousListId) = await ViewModel.MoveTaskToListAsync(taskId, targetListId);
+        if (!changed)
+            return;
+        var targetName = string.IsNullOrWhiteSpace(targetListId)
+            ? "任务 (收件箱)"
+            : ViewModel.ResolveListTitle(targetListId);
+        var title = existing?.Title ?? "待办";
+        ShowStatusBannerWithUndo(
+            $"已将「{title}」移至「{targetName}」",
+            () => ViewModel.MoveTaskToListAsync(taskId, previousListId));
+        FlushPendingUiSync();
+    }
+
+    private async Task ClearPersonalTaskDueDateWithUndoAsync(TodoTaskItem task)
+    {
+        var (changed, previousDueDate) = await ViewModel.ClearTaskDueDateAsync(task.Id);
+        if (!changed)
+            return;
+        ShowStatusBannerWithUndo(
+            $"已清除「{task.Title}」的截止日期",
+            () => ViewModel.SetTaskDueDateAsync(task.Id, previousDueDate));
+        FlushPendingUiSync();
+    }
+
+    private async void OnOverdueRescheduleTodayClick(object sender, RoutedEventArgs e)
+    {
+        var today = ViewModel.Today;
+        var targets = ViewModel.ActiveTasks.Where(t => t.IsOverdue(today)).ToList();
+        await RescheduleOverdueTasksToTodayAsync(targets);
+    }
+
+    private async void OnOverdueClearDueDateClick(object sender, RoutedEventArgs e)
+    {
+        var today = ViewModel.Today;
+        var targets = ViewModel.ActiveTasks.Where(t => t.IsOverdue(today)).ToList();
+        await RequestClearOverdueTasksDueDateAsync(targets);
+    }
+
+    private async Task RescheduleOverdueTasksToTodayAsync(IReadOnlyList<TodoTaskItem> targets)
+    {
+        if (targets.Count == 0)
+            return;
+        var changed = await ViewModel.BatchUpdateOverdueDueDateAsync(
+            targets.Select(t => t.Id).ToList(),
+            ViewModel.Today);
+        if (changed.Count == 0)
+            return;
+        ShowStatusBannerWithUndo(
+            $"已将 {changed.Count} 项已逾期任务顺延到今天",
+            () => ViewModel.RestoreTaskDueDatesAsync(changed));
+        FlushPendingUiSync();
+    }
+
+    private async Task RequestClearOverdueTasksDueDateAsync(IReadOnlyList<TodoTaskItem> targets)
+    {
+        if (targets.Count == 0)
+            return;
+        if (targets.Count > 1)
+        {
+            var confirm = new ContentDialog
+            {
+                Title = $"清除这 {targets.Count} 项已逾期任务的截止日期？",
+                Content = "清除后待办仍保留在原清单中，不会删除，也可撤销。",
+                PrimaryButtonText = "确认清除",
+                CloseButtonText = "取消",
+                DefaultButton = ContentDialogButton.Close,
+                XamlRoot = RootGrid.XamlRoot,
+            };
+            if (await confirm.ShowAsync() != ContentDialogResult.Primary)
+                return;
+        }
+        var changed = await ViewModel.BatchUpdateOverdueDueDateAsync(
+            targets.Select(t => t.Id).ToList(),
+            nextDueDate: null);
+        if (changed.Count == 0)
+            return;
+        ShowStatusBannerWithUndo(
+            $"已清除 {changed.Count} 项已逾期任务的截止日期",
+            () => ViewModel.RestoreTaskDueDatesAsync(changed));
+        FlushPendingUiSync();
     }
 
     private void MarkPersonalInspectorDraftDirty()
@@ -2687,6 +2946,39 @@ public sealed partial class MainWindow : Window
             FontSize = 12,
         };
 
+        var myDayModeCombo = new ComboBox
+        {
+            Header = "我的一天展示规则",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(myDayModeCombo, "SettingsMyDayStrategyComboBox");
+        var currentMyDayMode = MyDayDisplayModeResolver.Parse(_startupViewPrefs.MyDayDisplayMode);
+        foreach (var mode in MyDayDisplayModeResolver.OrderedOptions)
+        {
+            var item = new ComboBoxItem
+            {
+                Content = MyDayDisplayModeResolver.GetDisplayLabel(mode),
+                Tag = mode,
+            };
+            myDayModeCombo.Items.Add(item);
+            if (mode == currentMyDayMode)
+                myDayModeCombo.SelectedItem = item;
+        }
+        var myDayModeHint = new TextBlock
+        {
+            Text = MyDayDisplayModeResolver.GetDescription(currentMyDayMode),
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+        };
+        myDayModeCombo.SelectionChanged += (_, _) =>
+        {
+            if (myDayModeCombo.SelectedItem is ComboBoxItem { Tag: MyDayDisplayMode selected })
+            {
+                myDayModeHint.Text = MyDayDisplayModeResolver.GetDescription(selected);
+                ApplyMyDayDisplayMode(selected);
+            }
+        };
+
         // Reserve the right gutter for the overlay scrollbar.
         var panel = new StackPanel { Spacing = 10, Padding = new Thickness(0, 0, 16, 0) };
         panel.Children.Add(apiBox);
@@ -2711,6 +3003,8 @@ public sealed partial class MainWindow : Window
         panel.Children.Add(widgetToggle);
         panel.Children.Add(startupViewCombo);
         panel.Children.Add(startupViewHint);
+        panel.Children.Add(myDayModeCombo);
+        panel.Children.Add(myDayModeHint);
         panel.Children.Add(shortcutsExpander);
         panel.Children.Add(dataAndIntegrationsExpander);
         panel.Children.Add(deletionBtn);
@@ -2742,7 +3036,7 @@ public sealed partial class MainWindow : Window
         var originalApi = apiBox.Text;
         var originalIssuer = issuerBox.Text;
         var openSmartAddAfterClose = false;
-        panel.Children.Insert(panel.Children.IndexOf(startupViewHint) + 1, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
+        panel.Children.Insert(panel.Children.IndexOf(myDayModeHint) + 1, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
         deletionBtn.Click += async (_, _) =>
         {
             dialog.Hide();
@@ -3338,6 +3632,7 @@ public sealed partial class MainWindow : Window
             };
             headerGrid.DragStarting += (_, args) =>
             {
+                _draggingTaskId = null;
                 _draggingListId = null;
                 _draggingGroupId = bucket.GroupId;
                 args.Data.RequestedOperation = DataPackageOperation.Move;
@@ -3616,7 +3911,7 @@ public sealed partial class MainWindow : Window
             BorderThickness = new Thickness(0),
             Margin = indented ? new Thickness(16, 0, 0, 0) : new Thickness(0),
             CanDrag = true,
-            AllowDrop = !indented,
+            AllowDrop = true,
         };
         container.RightTapped += (_, args) =>
         {
@@ -3625,6 +3920,7 @@ public sealed partial class MainWindow : Window
         };
         container.DragStarting += (_, args) =>
         {
+            _draggingTaskId = null;
             _draggingGroupId = null;
             _draggingListId = list.Id;
             args.Data.RequestedOperation = DataPackageOperation.Move;
@@ -3635,32 +3931,48 @@ public sealed partial class MainWindow : Window
             _draggingGroupId = null;
             _draggingListId = null;
         };
-        if (!indented)
+        container.DragOver += (_, args) =>
         {
-            container.DragOver += (_, args) =>
+            if (_draggingTaskId is string draggedTid)
             {
-                if (_draggingListId is not null)
+                var draggedTask = ViewModel.GetAllTasksSnapshot().FirstOrDefault(t => string.Equals(t.Id, draggedTid, StringComparison.OrdinalIgnoreCase));
+                if (draggedTask is not null && !string.Equals(draggedTask.ListId, listId, StringComparison.OrdinalIgnoreCase))
                 {
                     args.AcceptedOperation = DataPackageOperation.Move;
-                    args.DragUIOverride.Caption = "移出分组";
+                    args.DragUIOverride.Caption = $"移动到「{list.Title}」";
                     container.BorderThickness = new Thickness(1);
                 }
-            };
-            container.DragLeave += (_, _) =>
+                args.Handled = true;
+                return;
+            }
+            if (!indented && _draggingListId is not null)
             {
-                container.BorderThickness = new Thickness(0);
-            };
-            container.Drop += async (_, _) =>
+                args.AcceptedOperation = DataPackageOperation.Move;
+                args.DragUIOverride.Caption = "移出分组";
+                container.BorderThickness = new Thickness(1);
+            }
+        };
+        container.DragLeave += (_, _) =>
+        {
+            container.BorderThickness = new Thickness(0);
+        };
+        container.Drop += async (_, args) =>
+        {
+            container.BorderThickness = new Thickness(0);
+            if (_draggingTaskId is string draggedTid)
             {
-                container.BorderThickness = new Thickness(0);
-                if (_draggingListId is string draggedLid)
-                {
-                    _draggingGroupId = null;
-                    _draggingListId = null;
-                    await ViewModel.SetListGroupAsync(draggedLid, null, null);
-                }
-            };
-        }
+                args.Handled = true;
+                _draggingTaskId = null;
+                await MovePersonalTaskToListWithUndoAsync(draggedTid, listId);
+                return;
+            }
+            if (!indented && _draggingListId is string draggedLid)
+            {
+                _draggingGroupId = null;
+                _draggingListId = null;
+                await ViewModel.SetListGroupAsync(draggedLid, null, null);
+            }
+        };
 
         var grid = new Grid
         {
@@ -5728,11 +6040,87 @@ public sealed partial class MainWindow : Window
         };
         toggleMyDayItem.Click += async (_, _) =>
         {
-            ViewModel.SelectTask(task);
-            await ViewModel.ToggleSelectedTaskMyDayAsync();
+            await ViewModel.ToggleTaskMyDayAsync(task.Id);
             FlushPendingUiSync();
         };
         flyout.Items.Add(toggleMyDayItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        var dueTodayItem = new MenuFlyoutItem
+        {
+            Text = "设为今天到期",
+            Icon = new FontIcon { Glyph = "\uE787" },
+        };
+        dueTodayItem.Click += async (_, _) =>
+        {
+            await ViewModel.SetTaskDueDateAsync(task.Id, ViewModel.Today);
+            FlushPendingUiSync();
+        };
+        flyout.Items.Add(dueTodayItem);
+
+        var dueTomorrowItem = new MenuFlyoutItem
+        {
+            Text = "设为明天到期",
+            Icon = new FontIcon { Glyph = "\uE787" },
+        };
+        dueTomorrowItem.Click += async (_, _) =>
+        {
+            await ViewModel.SetTaskDueDateAsync(task.Id, ViewModel.Today.AddDays(1));
+            FlushPendingUiSync();
+        };
+        flyout.Items.Add(dueTomorrowItem);
+
+        if (task.DueDate.HasValue)
+        {
+            var clearDueItem = new MenuFlyoutItem
+            {
+                Text = "清除截止日期",
+                Icon = new FontIcon { Glyph = "\uE894" },
+            };
+            clearDueItem.Click += async (_, _) =>
+            {
+                await ClearPersonalTaskDueDateWithUndoAsync(task);
+            };
+            flyout.Items.Add(clearDueItem);
+        }
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
+        var moveSub = new MenuFlyoutSubItem
+        {
+            Text = "移动到清单",
+            Icon = new FontIcon { Glyph = "\uE8DE" },
+        };
+        var isInbox = string.IsNullOrWhiteSpace(task.ListId);
+        var inboxMoveItem = new ToggleMenuFlyoutItem
+        {
+            Text = "任务 (收件箱)",
+            IsChecked = isInbox,
+        };
+        inboxMoveItem.Click += async (_, _) =>
+        {
+            await MovePersonalTaskToListWithUndoAsync(task.Id, null);
+        };
+        moveSub.Items.Add(inboxMoveItem);
+        if (ViewModel.CustomLists.Count > 0)
+            moveSub.Items.Add(new MenuFlyoutSeparator());
+        foreach (var list in ViewModel.CustomLists)
+        {
+            var isCurrent = string.Equals(task.ListId, list.Id, StringComparison.OrdinalIgnoreCase);
+            var listMoveItem = new ToggleMenuFlyoutItem
+            {
+                Text = list.Title,
+                IsChecked = isCurrent,
+            };
+            var targetListId = list.Id;
+            listMoveItem.Click += async (_, _) =>
+            {
+                await MovePersonalTaskToListWithUndoAsync(task.Id, targetListId);
+            };
+            moveSub.Items.Add(listMoveItem);
+        }
+        flyout.Items.Add(moveSub);
 
         flyout.Items.Add(new MenuFlyoutSeparator());
 
@@ -6309,6 +6697,104 @@ public sealed partial class MainWindow : Window
         QuickAddAutocompleteScroll.Visibility = Visibility.Visible;
     }
 
+    private void RebuildPersonalPlannedSections(IReadOnlyList<PlannedTaskSection> sections, bool isDark, DateOnly today)
+    {
+        PersonalGroupedTasksPanel.Children.Clear();
+        _selectedGroupedCardBorder = null;
+        var selectedId = ViewModel.SelectedTask?.Id;
+        var secondaryBrush = TodoViewTheme.MutedBrush(isDark);
+
+        foreach (var section in sections)
+        {
+            var content = new StackPanel { Spacing = 8 };
+            var headerGrid = new Grid { ColumnSpacing = 8 };
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            var titleStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+            var titleBlock = new TextBlock
+            {
+                Text = section.Label,
+                FontWeight = FontWeights.SemiBold,
+                FontSize = 13,
+            };
+            if (section.Horizon == PlannedHorizon.Overdue && Application.Current.Resources.TryGetValue("SystemFillColorCriticalBrush", out var errRes) && errRes is Brush errBrush)
+                titleBlock.Foreground = errBrush;
+            titleStack.Children.Add(titleBlock);
+            titleStack.Children.Add(new TextBlock
+            {
+                Text = section.Tasks.Count.ToString(),
+                Foreground = secondaryBrush,
+                Style = Application.Current.Resources["CaptionTextBlockStyle"] as Style,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            Grid.SetColumn(titleStack, 0);
+            headerGrid.Children.Add(titleStack);
+
+            if (section.Horizon == PlannedHorizon.Overdue && section.Tasks.Count > 0)
+            {
+                var actionsStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+                var rescheduleBtn = new Button
+                {
+                    Content = "全部顺延到今天",
+                    Padding = new Thickness(10, 4, 10, 4),
+                    FontSize = 12,
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(rescheduleBtn, "OverdueRescheduleTodayButton");
+                var clearBtn = new Button
+                {
+                    Content = "全部清除截止日期",
+                    Padding = new Thickness(10, 4, 10, 4),
+                    FontSize = 12,
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(clearBtn, "OverdueClearDueDateButton");
+                var capturedTasks = section.Tasks.ToList();
+                rescheduleBtn.Click += async (_, _) => await RescheduleOverdueTasksToTodayAsync(capturedTasks);
+                clearBtn.Click += async (_, _) => await RequestClearOverdueTasksDueDateAsync(capturedTasks);
+                actionsStack.Children.Add(rescheduleBtn);
+                actionsStack.Children.Add(clearBtn);
+                Grid.SetColumn(actionsStack, 1);
+                headerGrid.Children.Add(actionsStack);
+            }
+
+            content.Children.Add(headerGrid);
+
+            var rowsStack = new StackPanel { Spacing = 5 };
+            foreach (var task in section.Tasks)
+            {
+                var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
+                var rowVm = TaskRowViewModel.FromPersonal(
+                    task,
+                    _currentTheme,
+                    ViewModel.CurrentFilter,
+                    ViewModel.ResolveListTitle,
+                    today,
+                    isSelected,
+                    isDark);
+                rowsStack.Children.Add(BuildGroupedTaskRow(
+                    rowVm,
+                    isDark,
+                    onSelect: cardBorder =>
+                    {
+                        SelectGroupedTaskCard(cardBorder, IsDarkTheme);
+                        RunBatchedUiAction(() => ViewModel.SelectTask(task), UiRefreshScope.Inspector);
+                    }));
+            }
+            content.Children.Add(rowsStack);
+
+            PersonalGroupedTasksPanel.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1),
+                Padding = new Thickness(14, 12, 14, 12),
+                BorderBrush = TodoViewTheme.CardStrokeBrush(isDark),
+                Background = Application.Current.Resources["CardBackgroundFillColorSecondaryBrush"] as Brush
+                    ?? Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] as Brush,
+                Child = content,
+            });
+        }
+    }
+
     private void RebuildPersonalGroupedTasks(IReadOnlyList<TagGroupBucket<TodoTaskItem>> groups, bool isDark, DateOnly today)
     {
         PersonalGroupedTasksPanel.Children.Clear();
@@ -6724,9 +7210,25 @@ public sealed partial class MainWindow : Window
             Background = Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] as Brush,
             BorderBrush = rowVm.IsSelected ? _currentTheme.AccentBrush : TodoViewTheme.CardStrokeBrush(isDark),
             BorderThickness = new Thickness(1),
+            CanDrag = rowVm.PersonalTask is not null,
             DataContext = rowVm,
             Child = cardGrid,
         };
+        if (rowVm.PersonalTask is { } personalTask)
+        {
+            cardBorder.DragStarting += (_, args) =>
+            {
+                _draggingGroupId = null;
+                _draggingListId = null;
+                _draggingTaskId = personalTask.Id;
+                args.Data.RequestedOperation = DataPackageOperation.Move;
+                args.Data.SetText($"task:{personalTask.Id}");
+            };
+            cardBorder.DropCompleted += (_, _) =>
+            {
+                _draggingTaskId = null;
+            };
+        }
         if (rowVm.IsSelected)
             _selectedGroupedCardBorder = cardBorder;
         textBtn.Click += (_, _) => onSelect(cardBorder);

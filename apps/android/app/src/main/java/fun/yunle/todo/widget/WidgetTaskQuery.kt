@@ -5,6 +5,7 @@ import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.data.DueDisplay
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoUiSnapshot
+import `fun`.yunle.todo.data.model.MyDayDisplayMode
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import java.time.LocalDate
 
@@ -59,6 +60,7 @@ fun queryTasksForWidget(
     today: LocalDate = LocalDate.now(),
     maxActive: Int = 30,
     maxCompleted: Int = 10,
+    myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
 ): WidgetTaskQueryResult {
     val view: ResolvedWidgetView
     val predicate: (TodoTaskItem) -> Boolean
@@ -72,7 +74,7 @@ fun queryTasksForWidget(
                 isFallback = false,
                 showListBadge = true,
             )
-            predicate = { it.value.isTodayOrMyDay(today) }
+            predicate = { it.value.matchesMyDayMode(myDayDisplayMode, today) }
         }
 
         filterKey == "important" -> {
@@ -151,7 +153,7 @@ fun queryTasksForWidget(
                 isFallback = false,
                 showListBadge = true,
             )
-            predicate = { it.value.isTodayOrMyDay(today) }
+            predicate = { it.value.matchesMyDayMode(myDayDisplayMode, today) }
         }
     }
 
@@ -161,7 +163,7 @@ fun queryTasksForWidget(
             .thenByDescending { it.value.isImportant }
             .thenByDescending { it.updatedAt }
     } else {
-        compareByDescending<TodoTaskItem> { it.value.isTodayOrMyDay(today) }
+        compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
             .thenBy { it.value.dueDateKey ?: "9999-99-99" }
             .thenByDescending { it.value.isImportant }
             .thenByDescending { it.updatedAt }

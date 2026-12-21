@@ -1,4 +1,7 @@
 import SwiftUI
+#if canImport(WidgetKit)
+import WidgetKit
+#endif
 import YunleAccountUI
 import YunleAuth
 import YunleSupportUI
@@ -35,6 +38,8 @@ struct AccountSyncSheet: View {
     @State private var selectedAccount: YunleSharedAccountHint?
     @State private var migrationToast: String?
     @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
+    @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
+    private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
     @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
 
@@ -170,10 +175,37 @@ struct AccountSyncSheet: View {
                         }
                     }
                     .accessibilityIdentifier("settings_startup_view_picker")
+
+                    Picker(
+                        selection: Binding(
+                            get: { MyDayDisplayStrategy.fromRaw(myDayStrategyRaw) },
+                            set: { next in
+                                myDayStrategyRaw = next.rawValue
+                                #if canImport(WidgetKit)
+                                if !TodoConfig.isRunningUnderXCTest {
+                                    WidgetCenter.shared.reloadAllTimelines()
+                                }
+                                #endif
+                            }
+                        )
+                    ) {
+                        ForEach(MyDayDisplayStrategy.allCases) { strategy in
+                            Text(strategy.displayTitle).tag(strategy)
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "sun.max.fill",
+                                color: TodoColors.importantAmber
+                            )
+                            Text("我的一天展示规则")
+                        }
+                    }
+                    .accessibilityIdentifier("ios_settings_myday_strategy_picker")
                 } header: {
                     Text("启动与偏好")
                 } footer: {
-                    Text("决定每次打开应用时默认进入的页面，仅保存在本机。")
+                    Text("决定每次打开应用时默认进入的页面，以及「我的一天」是否包含今日到期与逾期任务，仅保存在本机。")
                 }
 
                 Section {

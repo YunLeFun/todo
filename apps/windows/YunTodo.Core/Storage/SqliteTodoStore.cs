@@ -439,6 +439,136 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         }
     }
 
+    public async Task<Dictionary<string, DateOnly?>> BatchUpdateTasksDueDateAsync(
+        IReadOnlyList<string> taskIds,
+        DateOnly? nextDueDate,
+        bool onlyOverdue,
+        DateOnly today,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default)
+    {
+        var changed = new Dictionary<string, DateOnly?>(StringComparer.OrdinalIgnoreCase);
+        var uniqueIds = taskIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (uniqueIds.Count == 0)
+            return changed;
+
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var offset = 0L;
+            var nextDueDateTime = nextDueDate.HasValue ? TodoJson.EncodeDueDate(nextDueDate.Value) : null;
+
+            foreach (var taskId in uniqueIds)
+            {
+                var record = await GetRecordLockedAsync(conn, tx, taskId, cancellationToken).ConfigureAwait(false);
+                if (record is null || record.Kind != TodoRecordKind.Task || record.DeletedAt is not null)
+                    continue;
+
+                var taskValue = TodoJson.ParseTaskValue(record.ValueJson);
+                if (taskValue is null)
+                    continue;
+
+                if (onlyOverdue)
+                {
+                    if (taskValue.IsCompleted || !taskValue.DueDate.HasValue || taskValue.DueDate.Value >= today)
+                        continue;
+                }
+
+                var previousDue = taskValue.DueDate;
+                var updatedValue = taskValue with { DueDateTime = nextDueDateTime };
+                await ApplyMutationDraftLockedAsync(
+                    conn,
+                    tx,
+                    record.Id,
+                    TodoRecordKind.Task,
+                    record,
+                    new MutationDraft(TodoJson.SerializeTaskValue(updatedValue)),
+                    localOnly,
+                    createdAtMs + offset,
+                    nowIso,
+                    mutationIdOverride: null,
+                    dependsOnMutationId: null,
+                    cancellationToken).ConfigureAwait(false);
+                changed[record.Id] = previousDue;
+                offset++;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return changed;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task<int> RestoreTasksDueDatesAsync(
+        IReadOnlyDictionary<string, DateOnly?> previousByTaskId,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default)
+    {
+        if (previousByTaskId.Count == 0)
+            return 0;
+
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var offset = 0L;
+            var restored = 0;
+
+            foreach (var (rawId, previousDue) in previousByTaskId)
+            {
+                if (string.IsNullOrWhiteSpace(rawId))
+                    continue;
+                var taskId = rawId.Trim().ToLowerInvariant();
+                var record = await GetRecordLockedAsync(conn, tx, taskId, cancellationToken).ConfigureAwait(false);
+                if (record is null || record.Kind != TodoRecordKind.Task || record.DeletedAt is not null)
+                    continue;
+
+                var taskValue = TodoJson.ParseTaskValue(record.ValueJson);
+                if (taskValue is null)
+                    continue;
+
+                var restoredDueDateTime = previousDue.HasValue ? TodoJson.EncodeDueDate(previousDue.Value) : null;
+                var updatedValue = taskValue with { DueDateTime = restoredDueDateTime };
+                await ApplyMutationDraftLockedAsync(
+                    conn,
+                    tx,
+                    record.Id,
+                    TodoRecordKind.Task,
+                    record,
+                    new MutationDraft(TodoJson.SerializeTaskValue(updatedValue)),
+                    localOnly,
+                    createdAtMs + offset,
+                    nowIso,
+                    mutationIdOverride: null,
+                    dependsOnMutationId: null,
+                    cancellationToken).ConfigureAwait(false);
+                restored++;
+                offset++;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return restored;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
     public async Task<PullApplyResult> ApplyPullBatchAsync(
         IReadOnlyList<SyncRecord> records,
         string nextCursor,

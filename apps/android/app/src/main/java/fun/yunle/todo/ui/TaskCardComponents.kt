@@ -9,8 +9,10 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -222,7 +224,7 @@ fun AnimatedStarButton(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun TaskCardShell(
     title: String,
@@ -233,6 +235,7 @@ fun TaskCardShell(
     onToggleImportant: () -> Unit,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    onLongClick: (() -> Unit)? = null,
     hasMeta: Boolean = true,
     trailingControls: (@Composable RowScope.() -> Unit)? = null,
     metaContent: (@Composable FlowRowScope.() -> Unit)? = null,
@@ -242,6 +245,12 @@ fun TaskCardShell(
         animationSpec = tween(durationMillis = 200),
         label = "taskCardAlpha",
     )
+
+    val clickModifier = if (onLongClick != null) {
+        Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
+    } else {
+        Modifier.clickable(onClick = onClick)
+    }
 
     Surface(
         shape = RoundedCornerShape(14.dp),
@@ -255,7 +264,7 @@ fun TaskCardShell(
         modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
-            .clickable(onClick = onClick),
+            .then(clickModifier),
     ) {
         Row(
             modifier = Modifier

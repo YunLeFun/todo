@@ -305,6 +305,10 @@ public sealed partial class DesktopWidgetWindow : Window
                     WidgetSyncText.Text = _viewModel.LastSyncedText;
             });
         }
+        else if (string.Equals(e.PropertyName, nameof(TodoWorkspaceViewModel.MyDayDisplayMode), StringComparison.Ordinal))
+        {
+            ScheduleRefresh();
+        }
     }
 
     private void OnViewModelSnapshotReloaded(object? sender, EventArgs e)

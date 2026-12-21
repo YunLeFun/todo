@@ -41,10 +41,14 @@ nonisolated extension TodoFilter {
         }
     }
 
-    func filterTasks(_ tasks: [TodoTaskItem], today: Date = Date()) -> [TodoTaskItem] {
+    func filterTasks(
+        _ tasks: [TodoTaskItem],
+        today: Date = Date(),
+        myDayStrategy: MyDayDisplayStrategy = .includeOverdue
+    ) -> [TodoTaskItem] {
         switch self {
         case .today:
-            return tasks.filter { $0.value.isTodayOrMyDay(today: today) }
+            return tasks.filter { $0.value.matchesMyDayStrategy(myDayStrategy, today: today) }
         case .important:
             return tasks.filter { $0.value.isImportant }
         case .planned:
@@ -135,6 +139,11 @@ nonisolated enum TodoSearchHelper {
     }
 }
 
+nonisolated struct TaskDueDateUndoItem: Equatable, Sendable {
+    let taskId: String
+    let previousDueDateKey: String?
+}
+
 nonisolated struct UndoBannerPayload: Equatable, Identifiable, Sendable {
     let id = UUID()
     let originatingUid: String
@@ -144,6 +153,8 @@ nonisolated struct UndoBannerPayload: Equatable, Identifiable, Sendable {
     enum UndoKind: Equatable, Sendable {
         case status(taskId: String, previousStatus: TodoStatus, spawnedChildId: String?)
         case deletedTask(TodoTaskItem)
+        case movedList(taskId: String, previousListId: String?)
+        case dueDates([TaskDueDateUndoItem])
     }
 }
 
@@ -162,8 +173,23 @@ nonisolated struct MyDaySuggestionsBundle: Equatable, Sendable {
 }
 
 nonisolated enum MyDaySuggestionsBuilder {
-    static func build(tasks: [TodoTaskItem], today: Date = Date()) -> MyDaySuggestionsBundle {
-        let candidates = tasks.filter { !$0.value.isCompleted && !$0.value.isTodayOrMyDay(today: today) }
+    static func emptyMessage(for strategy: MyDayDisplayStrategy) -> String {
+        switch strategy {
+        case .manualOnly:
+            return "其余未完成的待办都已经在你的「我的一天」中。"
+        case .todayOnly, .includeOverdue:
+            return "其余未完成的待办都已经在你的「我的一天」或今日到期清单中。"
+        }
+    }
+
+    static func build(
+        tasks: [TodoTaskItem],
+        today: Date = Date(),
+        myDayStrategy: MyDayDisplayStrategy = .includeOverdue
+    ) -> MyDaySuggestionsBundle {
+        let candidates = tasks.filter {
+            !$0.value.isCompleted && !$0.value.matchesMyDayStrategy(myDayStrategy, today: today)
+        }
         let important = candidates.filter(\.value.isImportant)
         let upcoming = candidates
             .filter { !$0.value.isImportant && $0.value.dueDateKey != nil }

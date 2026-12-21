@@ -39,6 +39,7 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
+import `fun`.yunle.todo.data.model.StartupViewPreferences
 import java.time.LocalDate
 
 class QuickAddWidget : GlanceAppWidget() {
@@ -71,7 +72,13 @@ class QuickAddWidget : GlanceAppWidget() {
         provideContent {
             val snapshot by repository.snapshot.collectAsState()
             val configRevision by WidgetPrefsStore.revision.collectAsState()
+            val modeRevision by StartupViewPreferences.myDayModeRevision.collectAsState()
             val config = configRevision.let { WidgetPrefsStore.getQuickAddConfig(context, appWidgetId) }
+            val myDayDisplayMode = modeRevision.let {
+                StartupViewPreferences(
+                    context.getSharedPreferences(StartupViewPreferences.PREFS_NAME, Context.MODE_PRIVATE),
+                ).getMyDayDisplayMode()
+            }
             val size = LocalSize.current
             val mode = resolveQuickAddLayoutMode(size)
             val query = queryTasksForWidget(
@@ -80,6 +87,7 @@ class QuickAddWidget : GlanceAppWidget() {
                 showCompleted = false,
                 today = LocalDate.now(),
                 maxActive = 0,
+                myDayDisplayMode = myDayDisplayMode,
             )
             val palette = resolveWidgetPalette(config.themeMode, config.opacity)
             val filterAccent = resolveFilterAccent(query.view.filterKey, config.themeMode)

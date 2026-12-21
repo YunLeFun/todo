@@ -45,6 +45,8 @@ struct MacAccountSettingsView: View {
     @State private var copiedOfficialAccountName: String?
 
     @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
+    @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
+    private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
     @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
 
@@ -280,6 +282,22 @@ struct MacAccountSettingsView: View {
                 }
                 .accessibilityIdentifier("mac_settings_startup_view_picker")
                 Text("决定每次打开应用时默认进入的页面，仅保存在本机。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Picker(
+                    "我的一天展示规则",
+                    selection: Binding(
+                        get: { MyDayDisplayStrategy.fromRaw(myDayStrategyRaw) },
+                        set: { myDayStrategyRaw = $0.rawValue }
+                    )
+                ) {
+                    ForEach(MyDayDisplayStrategy.allCases) { strategy in
+                        Text(strategy.displayTitle).tag(strategy)
+                    }
+                }
+                .accessibilityIdentifier("mac_settings_myday_strategy_picker")
+                Text(MyDayDisplayStrategy.fromRaw(myDayStrategyRaw).detailDescription)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

@@ -1,9 +1,19 @@
 <script setup lang="ts">
 import type { PlannedHorizonBucket } from './date-utils'
+import type { MyDayDisplayStrategy } from './myday-strategy'
 import type { PlannedTaskGroup, TodoSortMode, TodoTaskItem } from './store'
+import type { TaskContextMenuPosition } from './TaskContextMenu.vue'
 import type { TagGroupBucket, TodoStatus } from '@/features/sync'
 import { refDebounced, useOnline, useScroll } from '@vueuse/core'
 import {
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogOverlay,
+  AlertDialogPortal,
+  AlertDialogRoot,
+  AlertDialogTitle,
   DialogClose,
   DialogContent,
   DialogDescription,
@@ -15,6 +25,7 @@ import {
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import {
+  extractDueDateInput,
   getTagColorStyle,
   groupTasksByTag,
   isReminderActive,
@@ -26,8 +37,10 @@ import {
 } from '@/features/sync'
 import { formatHeaderDate } from './date-utils'
 import { parseListTitle } from './list-title'
+import { getMyDayStrategyMeta, MYDAY_STRATEGY_OPTIONS } from './myday-strategy'
 import QuickAddBar from './QuickAddBar.vue'
-import { useTodoStore } from './store'
+import { TASK_DRAG_MIME, TASK_DRAG_TEXT_PREFIX, useTodoStore } from './store'
+import TaskContextMenu from './TaskContextMenu.vue'
 import TaskItem from './TaskItem.vue'
 import { useToast } from './use-toast'
 import { ACCENT_STYLES, SMART_VIEW_META } from './view-theme'
@@ -66,8 +79,25 @@ const showCompleted = ref(false)
 const mobileSearchOpen = ref(false)
 const mobileQuickAddOpen = ref(false)
 const suggestionsOpen = ref(false)
+const myDayStrategyMenuOpen = ref(false)
+const myDayStrategyTriggerRef = ref<HTMLButtonElement | null>(null)
+const myDayStrategyMenuRef = ref<HTMLDivElement | null>(null)
+const myDayStrategyCoords = ref<{ right: number, top: number }>({ right: 16, top: 64 })
 const pendingDeleteTask = shallowRef<TodoTaskItem | null>(null)
 const deletingPersonalTask = shallowRef(false)
+const pendingBatchClearOverdueIds = shallowRef<string[] | null>(null)
+const batchUpdatingOverdue = shallowRef(false)
+const contextMenuOpen = ref(false)
+const contextMenuTaskId = ref<string | null>(null)
+const contextMenuPos = ref<TaskContextMenuPosition>({ x: 0, y: 0 })
+const contextMenuTask = computed(() => (contextMenuTaskId.value
+  ? store.tasks.find(t => t.id === contextMenuTaskId.value) ?? null
+  : null))
+const currentMyDayStrategyMeta = computed(() => getMyDayStrategyMeta(store.myDayDisplayStrategy))
+const myDayStrategyMenuStyle = computed(() => ({
+  right: `${myDayStrategyCoords.value.right}px`,
+  top: `${myDayStrategyCoords.value.top}px`,
+}))
 const rawSearch = ref(store.searchQuery)
 const debouncedSearch = refDebounced(rawSearch, 120)
 
@@ -164,6 +194,17 @@ interface LingeringCompletionEntry {
 const lingeringEntries = ref<Map<string, LingeringCompletionEntry>>(new Map())
 const lingerTimers = new Map<string, ReturnType<typeof setTimeout>>()
 
+const visibleTodayOverdueTasks = computed(() => {
+  if (!isTodayView.value || store.myDayDisplayStrategy !== 'includeOverdue')
+    return []
+  return store.activeTasks.filter((task) => {
+    if (lingeringEntries.value.has(task.id))
+      return false
+    const due = extractDueDateInput(task.value)
+    return Boolean(due && due < store.todayKey)
+  })
+})
+
 function clearAllLingerTimers() {
   for (const timer of lingerTimers.values())
     clearTimeout(timer)
@@ -174,14 +215,24 @@ function clearAllLingerTimers() {
 
 onBeforeUnmount(() => {
   clearAllLingerTimers()
+  detachMyDayStrategyMenuListeners()
+  if (store.draggingTaskId)
+    store.draggingTaskId = null
 })
 
 watch(() => store.activeUid, () => {
   clearAllLingerTimers()
+  contextMenuOpen.value = false
+  contextMenuTaskId.value = null
+  myDayStrategyMenuOpen.value = false
+  pendingBatchClearOverdueIds.value = null
 })
 
 watch(() => store.activeNav, () => {
   clearAllLingerTimers()
+  contextMenuOpen.value = false
+  contextMenuTaskId.value = null
+  myDayStrategyMenuOpen.value = false
 }, { deep: true })
 
 const isPlannedGrouped = computed(() => {
@@ -263,19 +314,24 @@ function resetDragState() {
   draggedTaskId.value = null
   dragOverTaskId.value = null
   dragDropPosition.value = null
+  store.draggingTaskId = null
 }
 
 function handleTaskDragStart(taskId: string, event: DragEvent) {
-  if (!canDragReorder.value) {
+  if (lingeringEntries.value.has(taskId)) {
     event.preventDefault()
     return
   }
   draggedTaskId.value = taskId
-  dragOverTaskId.value = taskId
+  store.draggingTaskId = taskId
+  dragOverTaskId.value = canDragReorder.value
+    ? taskId
+    : null
   dragDropPosition.value = null
   if (event.dataTransfer) {
     event.dataTransfer.effectAllowed = 'move'
-    event.dataTransfer.setData('text/plain', taskId)
+    event.dataTransfer.setData(TASK_DRAG_MIME, taskId)
+    event.dataTransfer.setData('text/plain', `${TASK_DRAG_TEXT_PREFIX}${taskId}`)
   }
 }
 
@@ -543,6 +599,250 @@ function requestDeletePersonalTask(taskId: string) {
   pendingDeleteTask.value = task
 }
 
+function updateMyDayStrategyMenuPosition() {
+  const trigger = myDayStrategyTriggerRef.value
+  if (!trigger || typeof window === 'undefined')
+    return
+  const rect = trigger.getBoundingClientRect()
+  myDayStrategyCoords.value = {
+    right: Math.max(8, Math.round(window.innerWidth - rect.right)),
+    top: Math.max(8, Math.round(rect.bottom + 6)),
+  }
+}
+
+function closeMyDayStrategyMenu(restoreFocus = false) {
+  if (!myDayStrategyMenuOpen.value)
+    return
+  myDayStrategyMenuOpen.value = false
+  if (restoreFocus)
+    myDayStrategyTriggerRef.value?.focus()
+}
+
+function handleMyDayStrategyMenuKeydown(event: KeyboardEvent) {
+  if (!myDayStrategyMenuOpen.value)
+    return
+  if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    closeMyDayStrategyMenu(true)
+    return
+  }
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    const items = myDayStrategyMenuRef.value
+      ? [
+          ...myDayStrategyMenuRef.value.querySelectorAll<HTMLButtonElement>('[role="menuitemradio"]'),
+        ]
+      : []
+    if (!items.length)
+      return
+    event.preventDefault()
+    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement)
+    const step = event.key === 'ArrowDown'
+      ? 1
+      : -1
+    const nextIndex = currentIndex < 0
+      ? (step > 0
+          ? 0
+          : items.length - 1)
+      : (currentIndex + step + items.length) % items.length
+    items[nextIndex]?.focus()
+  }
+}
+
+function handleMyDayStrategyOutsidePointerDown(event: PointerEvent) {
+  const target = event.target as Node | null
+  if (!target)
+    return
+  if (myDayStrategyMenuRef.value?.contains(target) || myDayStrategyTriggerRef.value?.contains(target))
+    return
+  closeMyDayStrategyMenu(false)
+}
+
+function detachMyDayStrategyMenuListeners() {
+  if (typeof window === 'undefined')
+    return
+  window.removeEventListener('keydown', handleMyDayStrategyMenuKeydown, true)
+  window.removeEventListener('pointerdown', handleMyDayStrategyOutsidePointerDown, true)
+  window.removeEventListener('resize', handleMyDayStrategyViewportChange)
+  window.removeEventListener('scroll', handleMyDayStrategyViewportChange, true)
+}
+
+function handleMyDayStrategyViewportChange() {
+  closeMyDayStrategyMenu(false)
+}
+
+watch(myDayStrategyMenuOpen, async (isOpen) => {
+  if (typeof window === 'undefined')
+    return
+  if (isOpen) {
+    updateMyDayStrategyMenuPosition()
+    window.addEventListener('keydown', handleMyDayStrategyMenuKeydown, true)
+    window.addEventListener('pointerdown', handleMyDayStrategyOutsidePointerDown, true)
+    window.addEventListener('resize', handleMyDayStrategyViewportChange)
+    window.addEventListener('scroll', handleMyDayStrategyViewportChange, true)
+    await nextTick()
+    updateMyDayStrategyMenuPosition()
+    myDayStrategyMenuRef.value?.querySelector<HTMLButtonElement>('[role="menuitemradio"][aria-checked="true"]')?.focus()
+  }
+  else {
+    detachMyDayStrategyMenuListeners()
+  }
+}, { flush: 'post' })
+
+function toggleMyDayStrategyMenu() {
+  if (myDayStrategyMenuOpen.value) {
+    closeMyDayStrategyMenu()
+    return
+  }
+  updateMyDayStrategyMenuPosition()
+  myDayStrategyMenuOpen.value = true
+}
+
+function selectMyDayStrategy(strategy: MyDayDisplayStrategy) {
+  store.setMyDayDisplayStrategy(strategy)
+  closeMyDayStrategyMenu(true)
+}
+
+function openTaskContextMenu(taskId: string, event: MouseEvent) {
+  event.preventDefault()
+  event.stopPropagation()
+  contextMenuTaskId.value = taskId
+  contextMenuPos.value = { x: event.clientX, y: event.clientY }
+  contextMenuOpen.value = true
+}
+
+function openTaskMoreMenu(taskId: string, event: MouseEvent) {
+  event.preventDefault()
+  event.stopPropagation()
+  const target = event.currentTarget as HTMLElement | null
+  if (target) {
+    const rect = target.getBoundingClientRect()
+    contextMenuPos.value = { x: rect.left - 180, y: rect.bottom + 4 }
+  }
+  else {
+    contextMenuPos.value = { x: event.clientX, y: event.clientY }
+  }
+  contextMenuTaskId.value = taskId
+  contextMenuOpen.value = true
+}
+
+async function handleContextMenuSetDueDate(taskId: string, dueDate: string | null) {
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  const target = store.tasks.find(t => t.id === taskId)
+  if (!target)
+    return
+  const previousDueDate = extractDueDateInput(target.value) || null
+  if (previousDueDate === dueDate)
+    return
+  const ok = await store.updateTask(taskId, { dueDate })
+  if (!ok || store.activeUid !== originUid || sessionId.value !== originSessionId)
+    return
+  if (dueDate === null) {
+    showToast({
+      message: `已清除「${target.value.title}」的截止日期`,
+      scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      actionLabel: '撤销',
+      onAction: async () => {
+        if (store.activeUid !== originUid || sessionId.value !== originSessionId)
+          return
+        await store.updateTask(taskId, { dueDate: previousDueDate })
+      },
+    })
+  }
+}
+
+async function handleContextMenuMoveToList(taskId: string, listId: string | null) {
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  const target = store.tasks.find(t => t.id === taskId)
+  const result = await store.moveTaskToList(taskId, listId)
+  if (!result.changed || store.activeUid !== originUid || sessionId.value !== originSessionId)
+    return
+  const targetLabel = listId
+    ? (store.listTitleMap.get(listId) ?? '目标清单')
+    : '收集箱'
+  showToast({
+    message: `已将「${target?.value.title ?? '待办'}」移至「${targetLabel}」`,
+    scopeKey: `${originUid}:${originSessionId ?? ''}`,
+    actionLabel: '撤销',
+    onAction: async () => {
+      if (store.activeUid !== originUid || sessionId.value !== originSessionId)
+        return
+      await store.moveTaskToList(taskId, result.previousListId)
+    },
+  })
+}
+
+function getOverdueActionTargets(tasks: TodoTaskItem[]): TodoTaskItem[] {
+  return tasks.filter(task => task.value.status !== 'completed' && !lingeringEntries.value.has(task.id))
+}
+
+async function rescheduleOverdueToToday(tasks: TodoTaskItem[]) {
+  const targets = getOverdueActionTargets(tasks)
+  if (!targets.length || batchUpdatingOverdue.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  batchUpdatingOverdue.value = true
+  try {
+    const updated = await store.batchUpdateOverdueDueDate(targets.map(t => t.id), store.todayKey)
+    if (!updated.length || store.activeUid !== originUid || sessionId.value !== originSessionId)
+      return
+    showToast({
+      message: `已将 ${updated.length} 项已逾期任务顺延到今天`,
+      scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      actionLabel: '撤销',
+      onAction: async () => {
+        if (store.activeUid !== originUid || sessionId.value !== originSessionId)
+          return
+        await store.restoreTaskDueDates(updated)
+      },
+    })
+  }
+  finally {
+    batchUpdatingOverdue.value = false
+  }
+}
+
+async function executeClearOverdueDueDates(taskIds: string[]) {
+  if (!taskIds.length || batchUpdatingOverdue.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  batchUpdatingOverdue.value = true
+  try {
+    const updated = await store.batchUpdateOverdueDueDate(taskIds, null)
+    pendingBatchClearOverdueIds.value = null
+    if (!updated.length || store.activeUid !== originUid || sessionId.value !== originSessionId)
+      return
+    showToast({
+      message: `已清除 ${updated.length} 项已逾期任务的截止日期`,
+      scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      actionLabel: '撤销',
+      onAction: async () => {
+        if (store.activeUid !== originUid || sessionId.value !== originSessionId)
+          return
+        await store.restoreTaskDueDates(updated)
+      },
+    })
+  }
+  finally {
+    batchUpdatingOverdue.value = false
+  }
+}
+
+function requestClearOverdueDueDates(tasks: TodoTaskItem[]) {
+  const targets = getOverdueActionTargets(tasks)
+  if (!targets.length || batchUpdatingOverdue.value)
+    return
+  if (targets.length === 1) {
+    void executeClearOverdueDueDates([targets[0].id])
+    return
+  }
+  pendingBatchClearOverdueIds.value = targets.map(t => t.id)
+}
+
 async function focusQuickAdd() {
   if (typeof window !== 'undefined' && window.innerWidth < 768 && !mobileQuickAddOpen.value) {
     mobileQuickAddOpen.value = true
@@ -783,6 +1083,25 @@ defineExpose({
           >
             <span class="i-lucide-sparkles size-3.5" />
             <span class="hidden sm:inline">今日建议</span>
+          </button>
+
+          <button
+            v-if="isTodayView"
+            ref="myDayStrategyTriggerRef"
+            type="button"
+            data-testid="myday-strategy-trigger"
+            title="我的一天展示规则"
+            aria-label="切换我的一天展示规则"
+            aria-haspopup="menu"
+            :aria-expanded="myDayStrategyMenuOpen"
+            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto"
+            :class="store.myDayDisplayStrategy !== 'includeOverdue'
+              ? 'bg-brand-soft text-brand font-medium'
+              : 'text-fg-muted [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5'"
+            @click="toggleMyDayStrategyMenu"
+          >
+            <span class="i-lucide-sliders-horizontal size-3.5" />
+            <span class="hidden sm:inline">{{ currentMyDayStrategyMeta.shortLabel }}</span>
           </button>
 
           <button
@@ -1083,6 +1402,7 @@ defineExpose({
                 showMyDayBadges,
                 store.todayKey,
                 isTaskReminderOverdue(task),
+                !lingeringEntries.has(task.id),
                 canDragReorder,
                 draggedTaskId === task.id,
                 dragOverTaskId === task.id ? dragDropPosition : null,
@@ -1092,7 +1412,8 @@ defineExpose({
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
               :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
-              :draggable="canDragReorder"
+              :draggable="!lingeringEntries.has(task.id)"
+              :show-reorder-handle="canDragReorder"
               :dragging="draggedTaskId === task.id"
               :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
               :today-key="store.todayKey"
@@ -1105,6 +1426,8 @@ defineExpose({
               @toggle-important="store.toggleTaskImportant"
               @select-tag="toggleTagFilter"
               @request-delete="requestDeletePersonalTask"
+              @context-menu="openTaskContextMenu"
+              @open-more-menu="openTaskMoreMenu"
               @drag-start="handleTaskDragStart"
               @drag-over="handleTaskDragOver"
               @drop-task="handleTaskDrop"
@@ -1114,14 +1437,70 @@ defineExpose({
         </div>
 
         <template v-else>
+          <div
+            v-if="visibleTodayOverdueTasks.length > 0"
+            data-testid="today-overdue-banner"
+            class="mb-3 px-3 py-2 border border-danger/25 rounded-ylf-sm bg-danger-soft/55 flex flex-wrap gap-2 items-center justify-between"
+          >
+            <div class="text-xs text-danger-text font-medium inline-flex gap-1.5 items-center">
+              <span class="i-lucide-calendar-clock size-3.5" />
+              <span>有 {{ visibleTodayOverdueTasks.length }} 项已逾期</span>
+            </div>
+            <div class="flex flex-wrap gap-1.5 items-center">
+              <button
+                type="button"
+                data-testid="overdue-reschedule-today"
+                :disabled="batchUpdatingOverdue"
+                class="text-[11px] text-danger-text font-medium px-2 py-1 rounded-ylf-xs bg-surface/80 cursor-pointer transition hover:bg-surface disabled:opacity-50"
+                @click="rescheduleOverdueToToday(visibleTodayOverdueTasks)"
+              >
+                全部顺延到今天
+              </button>
+              <button
+                type="button"
+                data-testid="overdue-clear-due-date"
+                :disabled="batchUpdatingOverdue"
+                class="text-[11px] text-fg-muted px-2 py-1 rounded-ylf-xs cursor-pointer transition hover:text-fg hover:bg-surface/80 disabled:opacity-50"
+                @click="requestClearOverdueDueDates(visibleTodayOverdueTasks)"
+              >
+                全部清除截止日期
+              </button>
+            </div>
+          </div>
+
           <!-- Planned view horizon groups (continuous flat list with light section headers) -->
           <div v-if="displayedPlannedGroups.length" class="space-y-5">
             <section v-for="group in displayedPlannedGroups" :key="group.key" class="space-y-1">
-              <div class="px-3 pb-1.5 border-b border-border/50 flex gap-2 items-center">
-                <h2 class="text-xs font-semibold" :class="groupTitleClasses[group.tone]">
-                  {{ group.label }}
-                </h2>
-                <span class="text-[11px] text-fg-subtle tabular-nums">{{ group.tasks.length }}</span>
+              <div class="px-3 pb-1.5 border-b border-border/50 flex flex-wrap gap-2 items-center justify-between">
+                <div class="flex gap-2 items-center">
+                  <h2 class="text-xs font-semibold" :class="groupTitleClasses[group.tone]">
+                    {{ group.label }}
+                  </h2>
+                  <span class="text-[11px] text-fg-subtle tabular-nums">{{ group.tasks.length }}</span>
+                </div>
+                <div
+                  v-if="group.key === 'overdue' && getOverdueActionTargets(group.tasks).length > 0"
+                  class="flex gap-1.5 items-center"
+                >
+                  <button
+                    type="button"
+                    data-testid="overdue-reschedule-today"
+                    :disabled="batchUpdatingOverdue"
+                    class="text-[11px] text-danger-text font-medium px-2 py-0.5 rounded-ylf-xs cursor-pointer transition hover:bg-danger-soft disabled:opacity-50"
+                    @click="rescheduleOverdueToToday(group.tasks)"
+                  >
+                    全部顺延到今天
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="overdue-clear-due-date"
+                    :disabled="batchUpdatingOverdue"
+                    class="text-[11px] text-fg-muted px-2 py-0.5 rounded-ylf-xs cursor-pointer transition hover:text-fg hover:bg-fg/5 disabled:opacity-50"
+                    @click="requestClearOverdueDueDates(group.tasks)"
+                  >
+                    全部清除截止日期
+                  </button>
+                </div>
               </div>
 
               <div class="todo-task-list">
@@ -1133,6 +1512,8 @@ defineExpose({
                   :keyboard-focused="keyboardTaskId === task.id"
                   :lingering-completed="lingeringEntries.has(task.id)"
                   :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
+                  :draggable="!lingeringEntries.has(task.id)"
+                  :dragging="draggedTaskId === task.id"
                   :today-key="store.todayKey"
                   :now-ms="store.nowMs"
                   :list-name="getTaskListName(task.value.listId)"
@@ -1144,6 +1525,10 @@ defineExpose({
                   @toggle-important="store.toggleTaskImportant"
                   @select-tag="toggleTagFilter"
                   @request-delete="requestDeletePersonalTask"
+                  @context-menu="openTaskContextMenu"
+                  @open-more-menu="openTaskMoreMenu"
+                  @drag-start="handleTaskDragStart"
+                  @drag-end="resetDragState"
                 />
               </div>
             </section>
@@ -1229,6 +1614,8 @@ defineExpose({
                   :keyboard-focused="keyboardTaskId === task.id"
                   :lingering-completed="lingeringEntries.has(task.id)"
                   :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
+                  :draggable="!lingeringEntries.has(task.id)"
+                  :dragging="draggedTaskId === task.id"
                   :today-key="store.todayKey"
                   :now-ms="store.nowMs"
                   :list-name="getTaskListName(task.value.listId)"
@@ -1239,6 +1626,10 @@ defineExpose({
                   @toggle-important="store.toggleTaskImportant"
                   @select-tag="toggleTagFilter"
                   @request-delete="requestDeletePersonalTask"
+                  @context-menu="openTaskContextMenu"
+                  @open-more-menu="openTaskMoreMenu"
+                  @drag-start="handleTaskDragStart"
+                  @drag-end="resetDragState"
                 />
               </div>
             </section>
@@ -1264,6 +1655,7 @@ defineExpose({
                 showMyDayBadges,
                 store.todayKey,
                 isTaskReminderOverdue(task),
+                !lingeringEntries.has(task.id),
                 canDragReorder,
                 draggedTaskId === task.id,
                 dragOverTaskId === task.id ? dragDropPosition : null,
@@ -1273,7 +1665,8 @@ defineExpose({
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
               :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
-              :draggable="canDragReorder"
+              :draggable="!lingeringEntries.has(task.id)"
+              :show-reorder-handle="canDragReorder"
               :dragging="draggedTaskId === task.id"
               :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
               :today-key="store.todayKey"
@@ -1286,6 +1679,8 @@ defineExpose({
               @toggle-important="store.toggleTaskImportant"
               @select-tag="toggleTagFilter"
               @request-delete="requestDeletePersonalTask"
+              @context-menu="openTaskContextMenu"
+              @open-more-menu="openTaskMoreMenu"
               @drag-start="handleTaskDragStart"
               @drag-over="handleTaskDragOver"
               @drop-task="handleTaskDrop"
@@ -1362,12 +1757,16 @@ defineExpose({
                   showMyDayBadges,
                   store.todayKey,
                   isTaskReminderOverdue(task),
+                  !lingeringEntries.has(task.id),
+                  draggedTaskId === task.id,
                 ]"
                 :task="task"
                 :selected="store.selectedTaskId === task.id"
                 :keyboard-focused="keyboardTaskId === task.id"
                 :lingering-completed="lingeringEntries.has(task.id)"
                 :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
+                :draggable="!lingeringEntries.has(task.id)"
+                :dragging="draggedTaskId === task.id"
                 :today-key="store.todayKey"
                 :now-ms="store.nowMs"
                 :list-name="getTaskListName(task.value.listId)"
@@ -1378,12 +1777,106 @@ defineExpose({
                 @toggle-important="store.toggleTaskImportant"
                 @select-tag="toggleTagFilter"
                 @request-delete="requestDeletePersonalTask"
+                @context-menu="openTaskContextMenu"
+                @open-more-menu="openTaskMoreMenu"
+                @drag-start="handleTaskDragStart"
+                @drag-end="resetDragState"
               />
             </div>
           </div>
         </template>
       </div>
     </div>
+
+    <Teleport to="body">
+      <div
+        v-if="myDayStrategyMenuOpen && isTodayView"
+        ref="myDayStrategyMenuRef"
+        role="menu"
+        aria-label="我的一天展示规则"
+        data-testid="myday-strategy-menu"
+        :style="myDayStrategyMenuStyle"
+        class="text-sm text-fg p-1.5 border border-border rounded-ylf bg-surface max-w-[calc(100vw-1rem)] w-260px shadow-panel fixed z-ylf-popover"
+        @click.stop
+      >
+        <div class="text-[11px] text-fg-muted font-medium px-2.5 pb-1 pt-1">
+          我的一天展示规则
+        </div>
+        <button
+          v-for="opt in MYDAY_STRATEGY_OPTIONS"
+          :key="opt.key"
+          type="button"
+          role="menuitemradio"
+          :data-testid="`myday-strategy-toolbar-option-${opt.key}`"
+          :aria-checked="store.myDayDisplayStrategy === opt.key"
+          class="px-2.5 py-2 text-left outline-none rounded-ylf-xs flex gap-2 w-full cursor-pointer transition items-start focus-visible:bg-bg-soft hover:bg-bg-soft"
+          @click="selectMyDayStrategy(opt.key)"
+        >
+          <span
+            class="mt-0.5 shrink-0 size-3.5"
+            :class="store.myDayDisplayStrategy === opt.key ? 'i-lucide-check text-brand' : 'opacity-0'"
+          />
+          <span class="flex-1 min-w-0">
+            <span class="text-xs text-fg font-medium block">{{ opt.label }}</span>
+            <span class="text-[11px] text-fg-muted leading-snug block">{{ opt.description }}</span>
+          </span>
+        </button>
+      </div>
+    </Teleport>
+
+    <TaskContextMenu
+      :open="contextMenuOpen"
+      :task="contextMenuTask"
+      :position="contextMenuPos"
+      @close="contextMenuOpen = false"
+      @toggle-complete="toggleCompleteWithUndo"
+      @toggle-important="store.toggleTaskImportant"
+      @toggle-my-day="store.toggleTaskMyDay"
+      @set-due-date="handleContextMenuSetDueDate"
+      @move-to-list="handleContextMenuMoveToList"
+      @request-delete="requestDeletePersonalTask"
+    />
+
+    <AlertDialogRoot
+      :open="Boolean(pendingBatchClearOverdueIds)"
+      @update:open="val => { if (!val && !batchUpdatingOverdue) pendingBatchClearOverdueIds = null }"
+    >
+      <AlertDialogPortal>
+        <AlertDialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
+        <AlertDialogContent
+          class="p-5 border border-border rounded-ylf-lg bg-surface max-w-400px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        >
+          <AlertDialogTitle class="text-base text-fg font-semibold">
+            清除这 {{ pendingBatchClearOverdueIds?.length ?? 0 }} 项已逾期任务的截止日期？
+          </AlertDialogTitle>
+          <AlertDialogDescription class="text-xs text-fg-muted leading-relaxed mt-1.5">
+            清除后待办仍保留在原清单中，不会删除，也可撤销。
+          </AlertDialogDescription>
+          <div class="mt-4 flex gap-2 justify-end">
+            <AlertDialogCancel as-child>
+              <button
+                type="button"
+                :disabled="batchUpdatingOverdue"
+                class="text-xs text-fg-muted px-3.5 py-1.5 border border-border rounded-ylf-sm cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-50"
+              >
+                取消
+              </button>
+            </AlertDialogCancel>
+            <AlertDialogAction as-child>
+              <button
+                type="button"
+                data-testid="confirm-clear-overdue-due-date"
+                :disabled="batchUpdatingOverdue"
+                class="text-xs text-fg-onAccent font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand cursor-pointer transition hover:bg-brand-hover disabled:opacity-50"
+                @click="pendingBatchClearOverdueIds && executeClearOverdueDueDates(pendingBatchClearOverdueIds)"
+              >
+                {{ batchUpdatingOverdue ? '清除中…' : '确认清除' }}
+              </button>
+            </AlertDialogAction>
+          </div>
+        </AlertDialogContent>
+      </AlertDialogPortal>
+    </AlertDialogRoot>
 
     <MyDaySuggestionsDialog
       v-if="suggestionsOpen"

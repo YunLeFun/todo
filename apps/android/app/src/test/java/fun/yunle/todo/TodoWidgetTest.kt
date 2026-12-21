@@ -4,6 +4,7 @@ import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.TodoUiSnapshot
+import `fun`.yunle.todo.data.model.MyDayDisplayMode
 import `fun`.yunle.todo.data.model.TodoBody
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoDateTime
@@ -211,6 +212,28 @@ class TodoWidgetTest {
         val shownCompleted = queryTasksForWidget(snapshot, "all", showCompleted = true, today = today)
         assertEquals(30, shownCompleted.activeTasks.size)
         assertEquals(10, shownCompleted.completedTasks.size)
+    }
+
+    @Test
+    fun queryTasksForWidgetRespectsMyDayDisplayModes() {
+        val today = java.time.LocalDate.of(2026, 12, 21)
+        val snapshot = TodoUiSnapshot(
+            tasks = listOf(
+                makeTask(id = "manual", title = "手动", myDayDate = "2026-12-21"),
+                makeTask(id = "dueToday", title = "今日", dueDateKey = "2026-12-21"),
+                makeTask(id = "overdue", title = "逾期", dueDateKey = "2026-12-20"),
+                makeTask(id = "future", title = "未来", dueDateKey = "2026-12-22"),
+            ),
+        )
+
+        val includeAll = queryTasksForWidget(snapshot, "today", showCompleted = false, today = today, myDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE)
+        assertEquals(setOf("manual", "dueToday", "overdue"), includeAll.activeTasks.map { it.id }.toSet())
+
+        val todayOnly = queryTasksForWidget(snapshot, "today", showCompleted = false, today = today, myDayDisplayMode = MyDayDisplayMode.TODAY_ONLY)
+        assertEquals(setOf("manual", "dueToday"), todayOnly.activeTasks.map { it.id }.toSet())
+
+        val manualOnly = queryTasksForWidget(snapshot, "today", showCompleted = false, today = today, myDayDisplayMode = MyDayDisplayMode.MANUAL_ONLY)
+        assertEquals(listOf("manual"), manualOnly.activeTasks.map { it.id })
     }
 
     @Test

@@ -44,6 +44,7 @@ import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.data.TodoUiSnapshot
+import `fun`.yunle.todo.data.model.StartupViewPreferences
 import java.time.LocalDate
 
 class TodoListWidget : GlanceAppWidget() {
@@ -79,7 +80,13 @@ class TodoListWidget : GlanceAppWidget() {
             val snapshot by repository.snapshot.collectAsState()
             val authSnapshot by app.authManager.snapshot.collectAsState()
             val configRevision by WidgetPrefsStore.revision.collectAsState()
+            val modeRevision by StartupViewPreferences.myDayModeRevision.collectAsState()
             val config = configRevision.let { WidgetPrefsStore.getListConfig(context, appWidgetId) }
+            val myDayDisplayMode = modeRevision.let {
+                StartupViewPreferences(
+                    context.getSharedPreferences(StartupViewPreferences.PREFS_NAME, Context.MODE_PRIVATE),
+                ).getMyDayDisplayMode()
+            }
             val size = LocalSize.current
             val layout = resolveListWidgetLayoutSpec(size)
             val today = LocalDate.now()
@@ -88,6 +95,7 @@ class TodoListWidget : GlanceAppWidget() {
                 filterKey = config.filterKey,
                 showCompleted = config.showCompleted,
                 today = today,
+                myDayDisplayMode = myDayDisplayMode,
             )
             val palette = resolveWidgetPalette(config.themeMode, config.opacity)
             val filterAccent = resolveFilterAccent(query.view.filterKey, config.themeMode)

@@ -75,9 +75,15 @@ public sealed class StartupViewPreferencesTests
 
             var reloaded = new StartupViewPreferencesStore(Path.Combine(dir, "startup-view.json"));
             Assert.Equal(StartupViewOption.Last, reloaded.GetOption());
+            Assert.Equal(MyDayDisplayMode.IncludeOverdue, reloaded.GetMyDayDisplayMode());
             Assert.Equal("inbox", reloaded.GetLastView("official:guest"));
             Assert.Equal("shared:shared-9", reloaded.GetLastView("official:uid-a"));
             Assert.Null(reloaded.GetLastView("official:uid-b"));
+
+            reloaded.SetMyDayDisplayMode(MyDayDisplayMode.TodayOnly);
+            Assert.Equal(MyDayDisplayMode.TodayOnly, new StartupViewPreferencesStore(Path.Combine(dir, "startup-view.json")).GetMyDayDisplayMode());
+            Assert.Equal(MyDayDisplayMode.IncludeOverdue, MyDayDisplayModeResolver.Parse("unknown"));
+            Assert.Equal(MyDayDisplayMode.ManualOnly, MyDayDisplayModeResolver.Parse("manualOnly"));
         }
         finally
         {

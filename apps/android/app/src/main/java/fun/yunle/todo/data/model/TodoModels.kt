@@ -726,8 +726,17 @@ data class TodoTaskValue(
     fun isInMyDay(today: LocalDate = LocalDate.now()): Boolean =
         myDayDate == TodoDateUtils.todayKey(today)
 
+    fun matchesMyDayMode(mode: MyDayDisplayMode, today: LocalDate = LocalDate.now()): Boolean {
+        if (isInMyDay(today)) return true
+        return when (mode) {
+            MyDayDisplayMode.INCLUDE_OVERDUE -> TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today)
+            MyDayDisplayMode.TODAY_ONLY -> TodoDateUtils.isDueToday(dueDateKey, today)
+            MyDayDisplayMode.MANUAL_ONLY -> false
+        }
+    }
+
     fun isTodayOrMyDay(today: LocalDate = LocalDate.now()): Boolean =
-        isInMyDay(today) || TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today)
+        matchesMyDayMode(MyDayDisplayMode.INCLUDE_OVERDUE, today)
 }
 
 data class TodoRecord(

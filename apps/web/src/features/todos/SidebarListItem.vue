@@ -10,10 +10,12 @@ interface Props {
   active: boolean
   taskCount?: number
   shareActionLabel?: string
+  dropTargetActive?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   shareActionLabel: '复制为共享清单',
+  dropTargetActive: false,
 })
 
 const emit = defineEmits<{
@@ -23,6 +25,9 @@ const emit = defineEmits<{
   delete: [list: TodoListItem]
   dragstart: [event: DragEvent, listId: string]
   dragend: []
+  taskDragover: [event: DragEvent, listId: string]
+  taskDragleave: [listId: string]
+  taskDrop: [event: DragEvent, listId: string]
 }>()
 
 const parsedTitle = computed(() => parseListTitle(props.list.title))
@@ -50,9 +55,14 @@ function handleOverflowSelect(actionId: string) {
 <template>
   <li
     draggable="true"
-    class="group flex items-center relative"
+    :data-list-drop-target="list.id"
+    class="group rounded-ylf-sm flex transition-colors items-center relative"
+    :class="dropTargetActive ? 'bg-brand-soft/75 ring-1 ring-brand/50' : ''"
     @dragstart="emit('dragstart', $event, list.id)"
     @dragend="emit('dragend')"
+    @dragover="emit('taskDragover', $event, list.id)"
+    @dragleave="emit('taskDragleave', list.id)"
+    @drop="emit('taskDrop', $event, list.id)"
   >
     <button
       type="button"

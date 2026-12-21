@@ -1593,4 +1593,83 @@ describe('useTodoStore', () => {
     expect(store.currentViewMode).toBe('flat')
     expect(store.tagFilter).toEqual({ kind: 'all' })
   })
+
+  it('supports My Day display strategies, moveTaskToList, and batch overdue update with undo', async () => {
+    const store = useTodoStore()
+    await store.switchPartition(null)
+
+    const today = store.todayKey
+    const yesterday = addDaysToKey(today, -1)
+    const twoDaysAgo = addDaysToKey(today, -2)
+    const tomorrow = addDaysToKey(today, 1)
+
+    await store.createList('清单A')
+    await store.createList('清单B')
+    const listA = store.lists.find(l => l.title === '清单A')!
+    const listB = store.lists.find(l => l.title === '清单B')!
+    expect(listA).toBeTruthy()
+    expect(listB).toBeTruthy()
+
+    store.activeNav = { type: 'smart', key: 'inbox' }
+    await store.createTask({ title: '手动任务', myDayDate: today })
+    await store.createTask({ title: '今日到期', dueDate: today })
+    await store.createTask({ title: '逾期一天', dueDate: yesterday, listId: listA.id })
+    await store.createTask({ title: '逾期两天', dueDate: twoDaysAgo, listId: listA.id })
+    await store.createTask({ title: '已完成逾期', dueDate: yesterday })
+    await store.createTask({ title: '未来任务', dueDate: tomorrow })
+
+    const doneTask = store.tasks.find(t => t.value.title === '已完成逾期')!
+    await store.completeTask(doneTask.id)
+
+    store.activeNav = { type: 'smart', key: 'today' }
+    store.setMyDayDisplayStrategy('includeOverdue')
+    expect(store.activeTasks.map(t => t.value.title).sort()).toEqual(['今日到期', '手动任务', '逾期一天', '逾期两天'].sort())
+    expect(store.smartCounts.today).toBe(4)
+
+    store.setMyDayDisplayStrategy('todayOnly')
+    expect(store.activeTasks.map(t => t.value.title).sort()).toEqual(['今日到期', '手动任务'].sort())
+    expect(store.smartCounts.today).toBe(2)
+    expect(store.myDaySuggestions.upcoming.map(t => t.value.title)).toContain('逾期一天')
+
+    store.setMyDayDisplayStrategy('manualOnly')
+    expect(store.activeTasks.map(t => t.value.title)).toEqual(['手动任务'])
+    expect(store.smartCounts.today).toBe(1)
+    expect(store.myDaySuggestions.upcoming.map(t => t.value.title)).toContain('今日到期')
+
+    // Move task to another list and no-op when already in target list
+    const overdueOne = store.tasks.find(t => t.value.title === '逾期一天')!
+    const overdueTwo = store.tasks.find(t => t.value.title === '逾期两天')!
+    const sameMove = await store.moveTaskToList(overdueOne.id, listA!.id)
+    expect(sameMove.changed).toBe(false)
+    const realMove = await store.moveTaskToList(overdueOne.id, listB!.id)
+    expect(realMove).toEqual({ changed: true, previousListId: listA!.id })
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.listId).toBe(listB!.id)
+    await store.moveTaskToList(overdueOne.id, null)
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.listId).toBeUndefined()
+
+    // Batch reschedule overdue skips completed & non-overdue tasks, and restores previous dates on undo
+    const futureTask = store.tasks.find(t => t.value.title === '未来任务')!
+    const updated = await store.batchUpdateOverdueDueDate(
+      [
+        overdueOne.id,
+        overdueTwo.id,
+        doneTask.id,
+        futureTask.id,
+      ],
+      today,
+    )
+    expect(updated.map(u => u.id).sort()).toEqual([overdueOne.id, overdueTwo.id].sort())
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.dueDateTime?.dateTime).toContain(today)
+    expect(store.tasks.find(t => t.id === overdueTwo.id)?.value.dueDateTime?.dateTime).toContain(today)
+    expect(store.tasks.find(t => t.id === doneTask.id)?.value.dueDateTime?.dateTime).toContain(yesterday)
+    expect(store.tasks.find(t => t.id === futureTask.id)?.value.dueDateTime?.dateTime).toContain(tomorrow)
+
+    const restored = await store.restoreTaskDueDates(updated)
+    expect(restored).toBe(2)
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.dueDateTime?.dateTime).toContain(yesterday)
+    expect(store.tasks.find(t => t.id === overdueTwo.id)?.value.dueDateTime?.dateTime).toContain(twoDaysAgo)
+
+    // Restore default strategy for subsequent tests
+    store.setMyDayDisplayStrategy('includeOverdue')
+  })
 })

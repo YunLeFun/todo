@@ -5,6 +5,7 @@ using Microsoft.Windows.Widgets.Providers;
 using Windows.System;
 using Yunle.Auth.WinUI;
 using YunTodo.Core.Config;
+using YunTodo.Core.Models;
 using YunTodo.Core.Repository;
 using YunTodo.Core.Storage;
 using YunTodo.Core.Widgets;
@@ -136,7 +137,8 @@ public sealed class TodoWidgetProvider : IWidgetProvider
         await repo.InitializeAsync(partition).ConfigureAwait(false);
         var today = DateOnly.FromDateTime(DateTime.Now);
         var snapshot = await repo.LoadSnapshotAsync(today).ConfigureAwait(false);
-        var payload = TodoWidgetCardBuilder.CreatePayload(snapshot, today, accountLabel);
+        var myDayMode = new StartupViewPreferencesStore().GetMyDayDisplayMode();
+        var payload = TodoWidgetCardBuilder.CreatePayload(snapshot, today, accountLabel, myDayMode: myDayMode);
 
         return (TodoWidgetCardBuilder.BuildAdaptiveCardTemplateJson(), TodoWidgetCardBuilder.BuildDataJson(payload));
     }

@@ -3,6 +3,53 @@ using YunTodo.Core.ViewModels;
 
 namespace YunTodo.Core.Models;
 
+public enum MyDayDisplayMode
+{
+    IncludeOverdue,
+    TodayOnly,
+    ManualOnly,
+}
+
+public static class MyDayDisplayModeResolver
+{
+    public static IReadOnlyList<MyDayDisplayMode> OrderedOptions { get; } =
+    [
+        MyDayDisplayMode.IncludeOverdue,
+        MyDayDisplayMode.TodayOnly,
+        MyDayDisplayMode.ManualOnly,
+    ];
+
+    public static MyDayDisplayMode Parse(string? raw) => raw?.Trim() switch
+    {
+        "todayOnly" => MyDayDisplayMode.TodayOnly,
+        "manualOnly" => MyDayDisplayMode.ManualOnly,
+        _ => MyDayDisplayMode.IncludeOverdue,
+    };
+
+    public static string ToWireKey(MyDayDisplayMode mode) => mode switch
+    {
+        MyDayDisplayMode.TodayOnly => "todayOnly",
+        MyDayDisplayMode.ManualOnly => "manualOnly",
+        _ => "includeOverdue",
+    };
+
+    public static string GetDisplayLabel(MyDayDisplayMode mode) => mode switch
+    {
+        MyDayDisplayMode.TodayOnly => "手动 + 仅今日到期",
+        MyDayDisplayMode.ManualOnly => "仅手动加入",
+        _ => "手动 + 今日 + 逾期",
+    };
+
+    public static string GetShortLabel(MyDayDisplayMode mode) => GetDisplayLabel(mode);
+
+    public static string GetDescription(MyDayDisplayMode mode) => mode switch
+    {
+        MyDayDisplayMode.TodayOnly => "手动加入与今天到期（不含历史逾期）",
+        MyDayDisplayMode.ManualOnly => "仅显示手动加入「我的一天」的待办",
+        _ => "手动加入、今天到期与已逾期（默认）",
+    };
+}
+
 public enum StartupViewOption
 {
     MyDay,
@@ -22,11 +69,13 @@ public sealed record ResolvedStartupTarget(
 public sealed class StartupViewPreferencesData
 {
     public string StartupView { get; set; } = "today";
+    public string MyDayDisplayMode { get; set; } = "includeOverdue";
     public Dictionary<string, string> LastViewByPartition { get; set; } = new(StringComparer.Ordinal);
 
     public StartupViewPreferencesData Clone() => new()
     {
         StartupView = StartupView,
+        MyDayDisplayMode = MyDayDisplayMode,
         LastViewByPartition = new Dictionary<string, string>(LastViewByPartition, StringComparer.Ordinal),
     };
 }
@@ -190,6 +239,7 @@ public sealed class StartupViewPreferencesStore
                 return new StartupViewPreferencesData
                 {
                     StartupView = StartupViewResolver.ToWireKey(StartupViewResolver.ParseOption(parsed.StartupView)),
+                    MyDayDisplayMode = MyDayDisplayModeResolver.ToWireKey(MyDayDisplayModeResolver.Parse(parsed.MyDayDisplayMode)),
                     LastViewByPartition = parsed.LastViewByPartition is null
                         ? new Dictionary<string, string>(StringComparer.Ordinal)
                         : new Dictionary<string, string>(parsed.LastViewByPartition, StringComparer.Ordinal),
@@ -206,6 +256,7 @@ public sealed class StartupViewPreferencesStore
     {
         var snapshot = data.Clone();
         snapshot.StartupView = StartupViewResolver.ToWireKey(StartupViewResolver.ParseOption(snapshot.StartupView));
+        snapshot.MyDayDisplayMode = MyDayDisplayModeResolver.ToWireKey(MyDayDisplayModeResolver.Parse(snapshot.MyDayDisplayMode));
         lock (_lock)
         {
             try
@@ -242,6 +293,15 @@ public sealed class StartupViewPreferencesStore
     {
         var data = Load();
         data.StartupView = StartupViewResolver.ToWireKey(option);
+        Save(data);
+    }
+
+    public MyDayDisplayMode GetMyDayDisplayMode() => MyDayDisplayModeResolver.Parse(Load().MyDayDisplayMode);
+
+    public void SetMyDayDisplayMode(MyDayDisplayMode mode)
+    {
+        var data = Load();
+        data.MyDayDisplayMode = MyDayDisplayModeResolver.ToWireKey(mode);
         Save(data);
     }
 

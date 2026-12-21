@@ -129,6 +129,53 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
 
         let widgetTasks = repo.getWidgetTasks(limit: 10)
         XCTAssertEqual(widgetTasks.map(\.id), [todayTask.id, myDayPinned.id, normalTomorrow.id, importantNoDate.id])
+
+        let manualWidgetTasks = repo.getWidgetTasks(limit: 10, myDayStrategy: .manualOnly)
+        XCTAssertEqual(manualWidgetTasks.first?.id, myDayPinned.id)
+    }
+
+    @MainActor
+    func testBatchUpdateOverdueDueDateAndRestore() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let cal = TodoDateUtils.gregorianCalendar()
+        let today = Date()
+        let todayKey = TodoDateUtils.todayKey(today: today, calendar: cal)
+        let yesterdayKey = TodoDateUtils.dateKey(from: cal.date(byAdding: .day, value: -1, to: today)!, calendar: cal)
+        let twoDaysAgoKey = TodoDateUtils.dateKey(from: cal.date(byAdding: .day, value: -2, to: today)!, calendar: cal)
+        let tomorrowKey = TodoDateUtils.tomorrowKey(today: today, calendar: cal)
+
+        let overdue1 = try XCTUnwrap(repo.createTask(title: "逾期1", dueDateKey: yesterdayKey))
+        let overdue2 = try XCTUnwrap(repo.createTask(title: "逾期2", dueDateKey: twoDaysAgoKey))
+        let completedOverdue = try XCTUnwrap(repo.createTask(title: "已完成逾期", dueDateKey: yesterdayKey))
+        repo.toggleTaskCompleted(taskId: completedOverdue.id)
+        let future = try XCTUnwrap(repo.createTask(title: "未来", dueDateKey: tomorrowKey))
+
+        let changed = repo.batchUpdateOverdueDueDate(
+            taskIds: [overdue1.id, overdue2.id, completedOverdue.id, future.id],
+            dueDateKey: todayKey,
+            today: today
+        )
+        XCTAssertEqual(Set(changed.map(\.taskId)), Set([overdue1.id, overdue2.id]))
+        XCTAssertEqual(repo.getTask(taskId: overdue1.id)?.value.dueDateKey, todayKey)
+        XCTAssertEqual(repo.getTask(taskId: overdue2.id)?.value.dueDateKey, todayKey)
+        XCTAssertEqual(repo.getTask(taskId: completedOverdue.id)?.value.dueDateKey, yesterdayKey)
+        XCTAssertEqual(repo.getTask(taskId: future.id)?.value.dueDateKey, tomorrowKey)
+
+        let restoredCount = repo.restoreTaskDueDates(changed)
+        XCTAssertEqual(restoredCount, 2)
+        XCTAssertEqual(repo.getTask(taskId: overdue1.id)?.value.dueDateKey, yesterdayKey)
+        XCTAssertEqual(repo.getTask(taskId: overdue2.id)?.value.dueDateKey, twoDaysAgoKey)
+
+        let cleared = repo.batchUpdateOverdueDueDate(taskIds: [overdue1.id], dueDateKey: nil, today: today)
+        XCTAssertEqual(cleared.count, 1)
+        XCTAssertNil(repo.getTask(taskId: overdue1.id)?.value.dueDateKey)
+        repo.restoreTaskDueDates(cleared)
+        XCTAssertEqual(repo.getTask(taskId: overdue1.id)?.value.dueDateKey, yesterdayKey)
     }
 
     @MainActor

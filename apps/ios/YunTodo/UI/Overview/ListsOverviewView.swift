@@ -27,6 +27,12 @@ struct ListsOverviewView: View {
     let onToggleComplete: (TodoTaskItem) -> Void
     let onToggleImportant: (TodoTaskItem) -> Void
     let onSelectTask: (TodoTaskItem) -> Void
+    @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
+    private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
+
+    private var myDayStrategy: MyDayDisplayStrategy {
+        MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
+    }
 
     @State private var searchText: String = ""
     @State private var isSearchPresented = false
@@ -430,7 +436,7 @@ struct ListsOverviewView: View {
                         title: "我的一天",
                         systemImage: "sun.max.fill",
                         tint: TodoColors.accent,
-                        count: activeTasks.filter { $0.value.isTodayOrMyDay(today: today) }.count
+                        count: activeTasks.filter { $0.value.matchesMyDayStrategy(myDayStrategy, today: today) }.count
                     )
                     smartViewRow(
                         filter: .important,
@@ -567,7 +573,7 @@ struct ListsOverviewView: View {
     }
 
     private func smartViewsGridSection(today: Date, activeTasks: [TodoTaskItem]) -> some View {
-        let todayCount = activeTasks.filter { $0.value.isTodayOrMyDay(today: today) }.count
+        let todayCount = activeTasks.filter { $0.value.matchesMyDayStrategy(myDayStrategy, today: today) }.count
         let importantCount = activeTasks.filter(\.value.isImportant).count
         let plannedCount = activeTasks.filter { $0.value.dueDateKey != nil }.count
         let allCount = activeTasks.count

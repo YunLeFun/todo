@@ -45,6 +45,7 @@ import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoUiSnapshot
+import `fun`.yunle.todo.data.model.StartupViewPreferences
 import java.time.LocalDate
 
 class MyDayWidget : GlanceAppWidget() {
@@ -79,7 +80,13 @@ class MyDayWidget : GlanceAppWidget() {
         provideContent {
             val snapshot by repository.snapshot.collectAsState()
             val configRevision by WidgetPrefsStore.revision.collectAsState()
+            val modeRevision by StartupViewPreferences.myDayModeRevision.collectAsState()
             val config = configRevision.let { WidgetPrefsStore.getMyDayConfig(context, appWidgetId) }
+            val myDayDisplayMode = modeRevision.let {
+                StartupViewPreferences(
+                    context.getSharedPreferences(StartupViewPreferences.PREFS_NAME, Context.MODE_PRIVATE),
+                ).getMyDayDisplayMode()
+            }
             val size = LocalSize.current
             val layout = resolveListWidgetLayoutSpec(size)
             val today = LocalDate.now()
@@ -88,6 +95,7 @@ class MyDayWidget : GlanceAppWidget() {
                 filterKey = "today",
                 showCompleted = config.showCompleted,
                 today = today,
+                myDayDisplayMode = myDayDisplayMode,
             )
             val palette = resolveWidgetPalette(
                 themeMode = config.themeMode,

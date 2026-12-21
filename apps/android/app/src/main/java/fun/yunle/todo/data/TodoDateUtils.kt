@@ -85,6 +85,12 @@ object TodoDateUtils {
         return !parsed.isAfter(today)
     }
 
+    fun isDueToday(dueDateKey: String?, today: LocalDate = LocalDate.now()): Boolean {
+        if (dueDateKey.isNullOrBlank()) return false
+        val parsed = runCatching { LocalDate.parse(dueDateKey) }.getOrNull() ?: return false
+        return parsed == today
+    }
+
     fun bucketForDueDate(dueDateKey: String?, today: LocalDate = LocalDate.now()): PlannedHorizon? {
         if (dueDateKey.isNullOrBlank()) return null
         val target = runCatching { LocalDate.parse(dueDateKey) }.getOrNull() ?: return null

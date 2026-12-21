@@ -138,11 +138,11 @@ public static class TodoWidgetCardBuilder
         TodoWorkspaceSnapshot snapshot,
         DateOnly today,
         string accountLabel,
-        int maxTasks = MaxWidgetTasks)
+        int maxTasks = MaxWidgetTasks,
+        MyDayDisplayMode myDayMode = MyDayDisplayMode.IncludeOverdue)
     {
-        var todayKey = TodoJson.FormatDateKey(today);
         var myDayTasks = snapshot.Tasks
-            .Where(t => !t.IsCompleted && string.Equals(t.MyDayDate, todayKey, StringComparison.Ordinal))
+            .Where(t => !t.IsCompleted && t.MatchesMyDayDisplayMode(today, myDayMode))
             .OrderByDescending(t => t.IsImportant)
             .ThenBy(t => t.DueDate ?? DateOnly.MaxValue)
             .ToList();

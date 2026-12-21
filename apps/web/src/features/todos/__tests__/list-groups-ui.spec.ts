@@ -6,6 +6,7 @@ import { sharedTokenManager } from '@/features/auth'
 import { useSharedListsStore } from '@/features/shared/store'
 import { createMemoryStorage, createSyncEngine, createTodoApiClient } from '@/features/sync'
 import AppSidebar from '../AppSidebar.vue'
+import { addDaysToKey } from '../date-utils'
 import { createMemoryGroupStorage } from '../group-storage'
 import ListDialog from '../ListDialog.vue'
 import QuickAddBar from '../QuickAddBar.vue'
@@ -899,6 +900,128 @@ describe('list group UI components', () => {
       window.localStorage.removeItem('yunle:todo:sidebar:shared-collapsed')
       app.unmount()
       container.remove()
+    }
+  })
+
+  it('drops personal task onto grouped custom list and Inbox without triggering group assignment, and shows context menu / overdue actions', async () => {
+    const storage = createMemoryStorage()
+    const groupStorage = createMemoryGroupStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      groupStorage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+
+    const g1 = store.createGroup('工作组')!
+    await store.createList('研发清单', g1.id)
+    await store.createList('阅读清单')
+    const groupedList = store.lists.find(l => l.title === '研发清单')!
+    const otherList = store.lists.find(l => l.title === '阅读清单')!
+    store.activeNav = { type: 'smart', key: 'inbox' }
+    const yesterday = addDaysToKey(store.todayKey, -1)
+    await store.createTask({ title: '待移动逾期任务', dueDate: yesterday })
+    const task = store.tasks.find(t => t.value.title === '待移动逾期任务')!
+    store.activeNav = { type: 'smart', key: 'today' }
+
+    const root = document.body.appendChild(document.createElement('div'))
+    const sidebarHost = root.appendChild(document.createElement('div'))
+    const paneHost = root.appendChild(document.createElement('div'))
+    const sidebarApp = createApp(AppSidebar)
+    sidebarApp.use(pinia)
+    sidebarApp.mount(sidebarHost)
+    const paneApp = createApp(TaskListPane)
+    paneApp.use(pinia)
+    paneApp.mount(paneHost)
+    await nextTick()
+
+    function mockDragEvent(type: string, dataMap = new Map<string, string>()): DragEvent {
+      const event = new Event(type, { bubbles: true, cancelable: true }) as DragEvent
+      Object.defineProperty(event, 'dataTransfer', {
+        value: {
+          effectAllowed: 'move',
+          dropEffect: 'move',
+          types: [
+            ...dataMap.keys(),
+          ],
+          setData: (mime: string, val: string) => {
+            dataMap.set(mime, val)
+          },
+          getData: (mime: string) => dataMap.get(mime) ?? '',
+        },
+      })
+      return event
+    }
+
+    try {
+      // Drag task onto grouped list in sidebar
+      const dataMap = new Map<string, string>([
+        ['application/x-yunle-task-id', task.id],
+        ['text/plain', `task:${task.id}`],
+      ])
+      const listLi = sidebarHost.querySelector<HTMLLIElement>(`[data-list-drop-target="${groupedList.id}"]`)!
+      expect(listLi).not.toBeNull()
+      store.draggingTaskId = task.id
+      listLi.dispatchEvent(mockDragEvent('dragover', dataMap))
+      await nextTick()
+      listLi.dispatchEvent(mockDragEvent('drop', dataMap))
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(store.tasks.find(t => t.id === task.id)?.value.listId).toBe(groupedList.id)
+      // Group should remain unchanged
+      expect(store.lists.find(l => l.id === groupedList.id)?.group?.id).toBe(g1.id)
+
+      // Open task more menu and move to 阅读清单 then clear due date
+      const moreBtn = paneHost.querySelector<HTMLButtonElement>('[data-testid="task-more-button"]')!
+      expect(moreBtn).not.toBeNull()
+      moreBtn.click()
+      await nextTick()
+      const menu = document.body.querySelector<HTMLElement>('[data-testid="task-context-menu"]')!
+      expect(menu).not.toBeNull()
+      menu.querySelector<HTMLButtonElement>('[data-testid="task-menu-move-list-trigger"]')!.click()
+      await nextTick()
+      menu.querySelector<HTMLButtonElement>(`[data-testid="task-menu-move-target-${otherList.id}"]`)!.click()
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(store.tasks.find(t => t.id === task.id)?.value.listId).toBe(otherList.id)
+
+      // Today overdue banner is visible when strategy is includeOverdue
+      expect(paneHost.querySelector('[data-testid="today-overdue-banner"]')).not.toBeNull()
+
+      // Switch strategy via toolbar menu
+      paneHost.querySelector<HTMLButtonElement>('[data-testid="myday-strategy-trigger"]')!.click()
+      await nextTick()
+      document.body.querySelector<HTMLButtonElement>('[data-testid="myday-strategy-toolbar-option-todayOnly"]')!.click()
+      await nextTick()
+      expect(store.myDayDisplayStrategy).toBe('todayOnly')
+      expect(paneHost.querySelector('[data-testid="today-overdue-banner"]')).toBeNull()
+
+      // Reset default
+      store.setMyDayDisplayStrategy('includeOverdue')
+      await nextTick()
+      // Overdue clear button clears single overdue task immediately
+      paneHost.querySelector<HTMLButtonElement>('[data-testid="overdue-clear-due-date"]')!.click()
+      await nextTick()
+      await new Promise(resolve => setTimeout(resolve, 0))
+      expect(store.tasks.find(t => t.id === task.id)?.value.dueDateTime).toBeUndefined()
+    }
+    finally {
+      sidebarApp.unmount()
+      paneApp.unmount()
+      root.remove()
     }
   })
 })

@@ -402,4 +402,72 @@ nonisolated final class SharedCoreExtensionsTests: XCTestCase {
             ResolvedStartupTarget(filter: .today, showOverview: false, pendingSharedListId: nil)
         )
     }
+
+    func testMyDayDisplayStrategyFilteringAndSuggestions() throws {
+        let cal = TodoDateUtils.gregorianCalendar()
+        let today = try XCTUnwrap(TodoDateUtils.date(fromKey: "2026-12-21", calendar: cal))
+        let todayKey = "2026-12-21"
+        let overdueKey = "2026-12-20"
+        let futureKey = "2026-12-22"
+
+        let manualTask = TodoTaskItem(
+            id: "t-manual",
+            version: 1,
+            value: TodoTaskValue(title: "手动加入", myDayDate: todayKey, rawJson: "{}"),
+            updatedAt: "2026-12-21T01:00:00Z"
+        )
+        let dueTodayTask = TodoTaskItem(
+            id: "t-today",
+            version: 1,
+            value: TodoTaskValue(title: "今日到期", dueDateTime: TodoDateTime(dateTime: "\(todayKey)T00:00:00", timeZone: "UTC"), rawJson: "{}"),
+            updatedAt: "2026-12-21T01:00:00Z"
+        )
+        let overdueTask = TodoTaskItem(
+            id: "t-overdue",
+            version: 1,
+            value: TodoTaskValue(title: "已逾期", dueDateTime: TodoDateTime(dateTime: "\(overdueKey)T00:00:00", timeZone: "UTC"), rawJson: "{}"),
+            updatedAt: "2026-12-21T01:00:00Z"
+        )
+        let futureTask = TodoTaskItem(
+            id: "t-future",
+            version: 1,
+            value: TodoTaskValue(title: "未来", dueDateTime: TodoDateTime(dateTime: "\(futureKey)T00:00:00", timeZone: "UTC"), rawJson: "{}"),
+            updatedAt: "2026-12-21T01:00:00Z"
+        )
+        let all = [manualTask, dueTodayTask, overdueTask, futureTask]
+
+        XCTAssertTrue(TodoDateUtils.isDueToday(todayKey, today: today, calendar: cal))
+        XCTAssertFalse(TodoDateUtils.isDueToday(overdueKey, today: today, calendar: cal))
+
+        XCTAssertEqual(
+            Set(TodoFilter.today.filterTasks(all, today: today, myDayStrategy: .includeOverdue).map(\.id)),
+            Set(["t-manual", "t-today", "t-overdue"])
+        )
+        XCTAssertEqual(
+            Set(TodoFilter.today.filterTasks(all, today: today, myDayStrategy: .todayOnly).map(\.id)),
+            Set(["t-manual", "t-today"])
+        )
+        XCTAssertEqual(
+            TodoFilter.today.filterTasks(all, today: today, myDayStrategy: .manualOnly).map(\.id),
+            ["t-manual"]
+        )
+
+        XCTAssertEqual(
+            MyDaySuggestionsBuilder.build(tasks: all, today: today, myDayStrategy: .todayOnly).upcoming.map(\.id),
+            ["t-overdue", "t-future"]
+        )
+        XCTAssertEqual(
+            MyDaySuggestionsBuilder.build(tasks: all, today: today, myDayStrategy: .manualOnly).upcoming.map(\.id),
+            ["t-overdue", "t-today", "t-future"]
+        )
+
+        let suite = "MyDayStrategyTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .includeOverdue)
+        MyDayDisplayStrategyPreferences.set(.todayOnly, defaults: defaults)
+        XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .todayOnly)
+        MyDayDisplayStrategyPreferences.set(.manualOnly, defaults: defaults)
+        XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .manualOnly)
+    }
 }

@@ -1139,6 +1139,105 @@ final class TodoRepository {
         groupPreferencesStore.save(updated, uid: uid)
     }
 
+    @discardableResult
+    func batchUpdateOverdueDueDate(
+        taskIds: [String],
+        dueDateKey: String?,
+        today: Date = Date()
+    ) -> [TaskDueDateUndoItem] {
+        var seen = Set<String>()
+        let uniqueIds = taskIds.filter { !$0.isEmpty && seen.insert($0).inserted }
+        guard !uniqueIds.isEmpty else { return [] }
+        var changed: [TaskDueDateUndoItem] = []
+
+        do {
+            for taskId in uniqueIds {
+                var capturedPrevious: String?
+                let applied = try syncEngine.enqueuePatch(
+                    uid: activeUid,
+                    id: taskId,
+                    kind: .task,
+                    localOnly: isLocalOnly
+                ) { persisted in
+                    guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson,
+                          let parsed = TodoJson.parseTaskValue(rawJson),
+                          !parsed.isCompleted,
+                          TodoDateUtils.bucketForDueDate(parsed.dueDateKey, today: today) == .overdue
+                    else {
+                        return .abort
+                    }
+                    capturedPrevious = parsed.dueDateKey
+                    let nextJson = TodoJson.updateTaskJson(
+                        existingRawJson: rawJson,
+                        dueDateKey: .set(dueDateKey)
+                    )
+                    guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                        return .abort
+                    }
+                    return .apply(valueJson: nextJson)
+                }
+                if applied != nil {
+                    changed.append(TaskDueDateUndoItem(taskId: taskId, previousDueDateKey: capturedPrevious))
+                }
+            }
+            if !changed.isEmpty {
+                lastActionError = nil
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            if !changed.isEmpty {
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+        }
+        return changed
+    }
+
+    @discardableResult
+    func restoreTaskDueDates(_ items: [TaskDueDateUndoItem]) -> Int {
+        guard !items.isEmpty else { return 0 }
+        var restored = 0
+        do {
+            for item in items {
+                let applied = try syncEngine.enqueuePatch(
+                    uid: activeUid,
+                    id: item.taskId,
+                    kind: .task,
+                    localOnly: isLocalOnly
+                ) { persisted in
+                    guard let persisted, persisted.deletedAt == nil, let rawJson = persisted.valueJson else {
+                        return .abort
+                    }
+                    let nextJson = TodoJson.updateTaskJson(
+                        existingRawJson: rawJson,
+                        dueDateKey: .set(item.previousDueDateKey)
+                    )
+                    guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                        return .abort
+                    }
+                    return .apply(valueJson: nextJson)
+                }
+                if applied != nil {
+                    restored += 1
+                }
+            }
+            if restored > 0 {
+                lastActionError = nil
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+        } catch {
+            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            if restored > 0 {
+                snapshot = buildSnapshot(uid: activeUid)
+                notifyMutated()
+            }
+        }
+        return restored
+    }
+
     func deleteList(listId: String) {
         do {
             let deleted = try syncEngine.deleteListAndMoveTasksToInbox(
@@ -1397,8 +1496,12 @@ final class TodoRepository {
         )
     }
 
-    func getWidgetTasks(limit: Int = 15, today: Date = Date()) -> [TodoTaskItem] {
-        Self.sortTasksForWidget(snapshot.tasks, today: today, limit: limit)
+    func getWidgetTasks(
+        limit: Int = 15,
+        today: Date = Date(),
+        myDayStrategy: MyDayDisplayStrategy = MyDayDisplayStrategyPreferences.current()
+    ) -> [TodoTaskItem] {
+        Self.sortTasksForWidget(snapshot.tasks, today: today, limit: limit, myDayStrategy: myDayStrategy)
     }
 
     // MARK: - Helpers
@@ -1578,17 +1681,24 @@ final class TodoRepository {
     nonisolated static func sortTasksForWidget(
         _ tasks: [TodoTaskItem],
         today: Date = Date(),
-        limit: Int = 15
+        limit: Int = 15,
+        myDayStrategy: MyDayDisplayStrategy = .includeOverdue
     ) -> [TodoTaskItem] {
         let active = tasks.filter { !$0.value.isCompleted }
         let sorted = active.sorted { lhs, rhs in
-            let lFocus = lhs.value.isTodayOrMyDay(today: today)
-            let rFocus = rhs.value.isTodayOrMyDay(today: today)
+            let lFocus = lhs.value.matchesMyDayStrategy(myDayStrategy, today: today)
+            let rFocus = rhs.value.matchesMyDayStrategy(myDayStrategy, today: today)
             if lFocus != rFocus { return lFocus }
 
-            let lDueToday = TodoDateUtils.isDueTodayOrOverdue(lhs.value.dueDateKey, today: today)
-            let rDueToday = TodoDateUtils.isDueTodayOrOverdue(rhs.value.dueDateKey, today: today)
-            if lDueToday != rDueToday { return lDueToday }
+            if myDayStrategy != .manualOnly {
+                let lDueToday: Bool = myDayStrategy == .todayOnly
+                    ? TodoDateUtils.isDueToday(lhs.value.dueDateKey, today: today)
+                    : TodoDateUtils.isDueTodayOrOverdue(lhs.value.dueDateKey, today: today)
+                let rDueToday: Bool = myDayStrategy == .todayOnly
+                    ? TodoDateUtils.isDueToday(rhs.value.dueDateKey, today: today)
+                    : TodoDateUtils.isDueTodayOrOverdue(rhs.value.dueDateKey, today: today)
+                if lDueToday != rDueToday { return lDueToday }
+            }
 
             let lDate = lhs.value.dueDateKey ?? "9999-99-99"
             let rDate = rhs.value.dueDateKey ?? "9999-99-99"

@@ -130,6 +130,9 @@ struct MacTodoRootView: View {
                 onJoinSharedList: {
                     joinSharedInitialInput = ""
                     isJoinSharedSheetPresented = true
+                },
+                onUndoPayload: { payload in
+                    showUndoBanner(payload)
                 }
             )
             .navigationSplitViewColumnWidth(min: 220, ideal: 250, max: 320)
@@ -600,6 +603,10 @@ struct MacTodoRootView: View {
             if let restored = container.repository.restoreDeletedTask(task) {
                 selection = .personalTask(restored.id)
             }
+        case .movedList(let taskId, let previousListId):
+            _ = container.repository.updateTask(taskId: taskId, listId: .set(previousListId))
+        case .dueDates(let items):
+            _ = container.repository.restoreTaskDueDates(items)
         }
     }
 }

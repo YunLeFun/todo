@@ -803,8 +803,20 @@ nonisolated struct TodoTaskValue: Equatable, Hashable, Sendable {
         return myDayDate == TodoDateUtils.todayKey(today: today)
     }
 
+    func matchesMyDayStrategy(_ strategy: MyDayDisplayStrategy, today: Date = Date()) -> Bool {
+        if isInMyDay(today: today) { return true }
+        switch strategy {
+        case .includeOverdue:
+            return TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today: today)
+        case .todayOnly:
+            return TodoDateUtils.isDueToday(dueDateKey, today: today)
+        case .manualOnly:
+            return false
+        }
+    }
+
     func isTodayOrMyDay(today: Date = Date()) -> Bool {
-        isInMyDay(today: today) || TodoDateUtils.isDueTodayOrOverdue(dueDateKey, today: today)
+        matchesMyDayStrategy(.includeOverdue, today: today)
     }
 }
 
@@ -921,6 +933,55 @@ nonisolated enum TodoFilter: Hashable, Sendable {
             }
             return .today
         }
+    }
+}
+
+nonisolated enum MyDayDisplayStrategy: String, CaseIterable, Identifiable, Sendable {
+    case includeOverdue
+    case todayOnly
+    case manualOnly
+
+    var id: String { rawValue }
+
+    var displayTitle: String {
+        switch self {
+        case .includeOverdue: return "手动 + 今日 + 逾期"
+        case .todayOnly: return "手动 + 仅今日到期"
+        case .manualOnly: return "仅手动加入"
+        }
+    }
+
+    var shortTitle: String {
+        displayTitle
+    }
+
+    var detailDescription: String {
+        switch self {
+        case .includeOverdue: return "手动加入、今天到期与已逾期（默认）"
+        case .todayOnly: return "手动加入与今天到期（不含历史逾期）"
+        case .manualOnly: return "仅显示手动加入「我的一天」的待办"
+        }
+    }
+
+    static func fromRaw(_ raw: String?) -> MyDayDisplayStrategy {
+        guard let raw, let value = MyDayDisplayStrategy(rawValue: raw) else {
+            return .includeOverdue
+        }
+        return value
+    }
+}
+
+nonisolated enum MyDayDisplayStrategyStorageKeys {
+    static let preferenceKey = "todo.myDayDisplayStrategy.v1"
+}
+
+nonisolated enum MyDayDisplayStrategyPreferences {
+    static func current(defaults: UserDefaults = TodoConfig.sharedDefaults) -> MyDayDisplayStrategy {
+        MyDayDisplayStrategy.fromRaw(defaults.string(forKey: MyDayDisplayStrategyStorageKeys.preferenceKey))
+    }
+
+    static func set(_ strategy: MyDayDisplayStrategy, defaults: UserDefaults = TodoConfig.sharedDefaults) {
+        defaults.set(strategy.rawValue, forKey: MyDayDisplayStrategyStorageKeys.preferenceKey)
     }
 }
 

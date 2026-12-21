@@ -15,7 +15,9 @@ interface Props {
   lingeringCompleted?: boolean
   disabled?: boolean
   canDelete?: boolean
+  hasMoreMenu?: boolean
   draggable?: boolean
+  showReorderHandle?: boolean
   dragging?: boolean
   dropIndicator?: 'before' | 'after' | null
   checkAriaLabel?: string
@@ -29,7 +31,9 @@ const props = withDefaults(defineProps<Props>(), {
   lingeringCompleted: false,
   disabled: false,
   canDelete: false,
+  hasMoreMenu: false,
   draggable: false,
+  showReorderHandle: false,
   dragging: false,
   dropIndicator: null,
   checkAriaLabel: '切换待办完成状态',
@@ -43,6 +47,8 @@ const emit = defineEmits<{
   toggleImportant: [taskId: string]
   selectTag: [tag: string]
   requestDelete: [taskId: string]
+  contextMenu: [taskId: string, event: MouseEvent]
+  openMoreMenu: [taskId: string, event: MouseEvent]
   dragStart: [taskId: string, event: DragEvent]
   dragOver: [taskId: string, event: DragEvent]
   dropTask: [taskId: string, event: DragEvent]
@@ -74,6 +80,7 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
     ]"
     @click="emit('select', taskId)"
     @keydown.enter.self="emit('select', taskId)"
+    @contextmenu="hasMoreMenu && emit('contextMenu', taskId, $event)"
     @dragstart="draggable && emit('dragStart', taskId, $event)"
     @dragover="draggable && emit('dragOver', taskId, $event)"
     @drop="draggable && emit('dropTask', taskId, $event)"
@@ -90,7 +97,7 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
       class="rounded-full bg-brand h-0.5 pointer-events-none bottom-0 left-2 right-2 absolute z-1"
     />
     <span
-      v-if="draggable"
+      v-if="showReorderHandle"
       aria-hidden="true"
       class="i-lucide-grip-vertical text-fg-subtle opacity-0 size-3.5 pointer-events-none transition-opacity left-0.5 top-3.5 absolute [@media(hover:hover)]:group-hover:opacity-70"
     />
@@ -144,6 +151,20 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
     </div>
 
     <div class="flex shrink-0 gap-0.5 items-center">
+      <button
+        v-if="hasMoreMenu"
+        type="button"
+        data-testid="task-more-button"
+        aria-label="更多操作"
+        title="更多操作"
+        aria-haspopup="menu"
+        :disabled="disabled"
+        class="touch-visible text-fg-subtle rounded-ylf-xs opacity-0 shrink-0 grid h-8 w-8 cursor-pointer transition place-items-center disabled:opacity-40 focus-visible:opacity-100 [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/6 [@media(hover:hover)]:group-hover:opacity-100"
+        @click.stop="emit('openMoreMenu', taskId, $event)"
+      >
+        <span class="i-lucide-more-horizontal size-3.5" />
+      </button>
+
       <button
         v-if="canDelete"
         type="button"
