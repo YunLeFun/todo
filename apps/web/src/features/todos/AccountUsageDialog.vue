@@ -4,7 +4,10 @@ import { fetchAccountBalances, fetchUsageSummary, formatAiPointBalance, listUsag
 import { DialogClose, DialogContent, DialogOverlay, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
 import { onBeforeUnmount, ref, watch } from 'vue'
 import { getDeploymentId, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
-import { sharedTokenManager, useAuth } from '@/features/auth'
+import { useAuth } from '@/features/auth'
+import { accountReadOptions } from './account-usage'
+
+const props = defineProps<{ preview?: Promise<AccountBalances> }>()
 
 const emit = defineEmits<{ close: [] }>()
 const { uid, sessionId, isAuthenticated, config } = useAuth()
@@ -15,8 +18,10 @@ const balances = ref<AccountBalances>()
 const month = ref<number>()
 const rows = ref<AccountUsageTransaction[]>([])
 const cursor = ref<string | null>(null)
+let pagePending = true
 const busy = ref(false)
 const failed = ref(false)
+let preview = props.preview
 
 function close() {
   controller.abort()
@@ -29,39 +34,21 @@ function close() {
 watch([uid, sessionId, isAuthenticated], close, { flush: 'sync' })
 onBeforeUnmount(() => controller.abort())
 
-async function load() {
+async function load(more = false) {
   const signal = controller.signal
-  if (!expectedUid || !expectedSessionId || !isAuthenticated.value || getDeploymentId(config) !== OFFICIAL_DEPLOYMENT_ID || signal.aborted)
+  if (busy.value || !expectedUid || !expectedSessionId || !isAuthenticated.value || getDeploymentId(config) !== OFFICIAL_DEPLOYMENT_ID || signal.aborted)
     return
+  if (more)
+    pagePending = true
   busy.value = true
   failed.value = false
   try {
-    const session = { expectedUid, expectedSessionId }
-    const accessToken = await sharedTokenManager.getAccessToken(session)
-    if (signal.aborted)
-      return
-    let refreshed: Promise<string> | null = null
-    const options = {
-      accessToken,
-      expectedUid,
-      signal,
-      business: 'todo' as const,
-      async fetchImpl(input: RequestInfo | URL, init?: RequestInit) {
-        const response = await fetch(input, init)
-        if (response.status !== 401 || signal.aborted)
-          return response
-        refreshed ??= sharedTokenManager.getAccessToken({ ...session, forceRefresh: true })
-        const token = await refreshed
-        if (signal.aborted)
-          return response
-        const headers = new Headers(init?.headers)
-        headers.set('Authorization', `Bearer ${token}`)
-        return fetch(input, { ...init, headers })
-      },
-    }
+    const options = await accountReadOptions(expectedUid, expectedSessionId, signal)
     const requests: Promise<void>[] = []
     if (!balances.value) {
-      requests.push(fetchAccountBalances(options).then((value) => {
+      const balance = preview ?? fetchAccountBalances(options)
+      preview = undefined
+      requests.push(balance.then((value) => {
         if (!signal.aborted)
           balances.value = value
       }))
@@ -72,13 +59,14 @@ async function load() {
           month.value = value.aiPoints.netChargedMicroPoints
       }))
     }
-    if (!rows.value.length || cursor.value) {
+    if (pagePending) {
       requests.push(listUsageTransactions({ ...options, cursor: cursor.value }).then((page) => {
         if (signal.aborted)
           return
         const ids = new Set(rows.value.map(item => item.id))
         rows.value.push(...page.items.filter(item => !ids.has(item.id)))
         cursor.value = page.nextCursor
+        pagePending = false
       }))
     }
     failed.value = (await Promise.allSettled(requests)).some(result => result.status === 'rejected')
@@ -97,7 +85,7 @@ void load()
   <DialogRoot :open="true" @update:open="close">
     <DialogPortal>
       <DialogOverlay class="bg-black/35 inset-0 fixed z-ylf-modal" />
-      <DialogContent :aria-describedby="undefined" class="text-sm text-fg p-5 border border-border rounded-ylf-lg bg-surface max-h-[85dvh] max-w-420px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed overflow-y-auto tabular-nums space-y-4 z-ylf-modal -translate-x-1/2 -translate-y-1/2">
+      <DialogContent data-testid="account-usage" :aria-describedby="undefined" class="text-sm text-fg p-5 border border-border rounded-ylf-lg bg-surface max-h-[85dvh] max-w-420px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed overflow-y-auto tabular-nums space-y-4 z-ylf-modal -translate-x-1/2 -translate-y-1/2">
         <div class="flex items-center justify-between">
           <DialogTitle class="text-base font-semibold">
             账户余额
@@ -126,7 +114,7 @@ void load()
         <p v-if="busy" role="status">
           正在加载…
         </p>
-        <button v-else-if="failed || cursor" class="text-brand cursor-pointer" @click="load">
+        <button v-else-if="failed || cursor" class="text-brand cursor-pointer" data-testid="account-usage-action" @click="load(!failed)">
           {{ failed ? '加载失败，重试' : '查看更多记录' }}
         </button>
         <p v-else-if="!rows.length" class="text-fg-muted">

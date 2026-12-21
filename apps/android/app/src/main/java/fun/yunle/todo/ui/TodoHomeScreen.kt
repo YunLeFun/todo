@@ -2941,25 +2941,34 @@ internal fun BalanceRow(authManager: TodoAuthManager, uid: String, session: Stri
     val context = LocalContext.current
     var open by remember(uid, session) { mutableStateOf(false) }
     var balances by remember(uid, session) { mutableStateOf<`fun`.yunle.auth.YunleAccountBalances?>(null) }
+    val scope = rememberCoroutineScope()
     var refresh by remember { mutableStateOf(0) }
-    androidx.lifecycle.compose.LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { refresh++ }
-    LaunchedEffect(uid, session, refresh, open) {
-        if (!actionOnly || open) {
-            balances = try {
-                authManager.fetchBalances(uid, session)
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (_: Exception) { null }
+    var balanceFailed by remember(uid, session) { mutableStateOf(false) }
+    if (!actionOnly || open) {
+        androidx.lifecycle.compose.LifecycleResumeEffect(uid, session, refresh) {
+            val job = scope.launch {
+                balanceFailed = false
+                try {
+                    balances = authManager.fetchBalances(uid, session)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    balances = null
+                    balanceFailed = true
+                }
+            }
+            onPauseOrDispose { job.cancel() }
         }
     }
     val label = "AI 点数 ${balances?.formattedPoints ?: "—"} · 云币 ${balances?.coin ?: "—"}"
     if (actionOnly) {
-        TextButton(onClick = { open = true }) { Text("查看账户余额") }
+        TextButton(onClick = { open = true }, modifier = Modifier.testTag("smart_add_balance")) { Text("查看账户余额") }
     } else {
-        Row(Modifier.fillMaxWidth().clickable { open = true }.padding(vertical = 10.dp),
+        Row(Modifier.fillMaxWidth().testTag("account_balance").clickable { open = true }.padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text("账户余额", modifier = Modifier.weight(1f))
-            Text("$label  ›", style = MaterialTheme.typography.bodySmall)
+            Text("账户余额", maxLines = 1)
+            Spacer(Modifier.width(8.dp))
+            Text("$label  ›", modifier = Modifier.weight(1f), textAlign = androidx.compose.ui.text.style.TextAlign.End, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
         }
     }
     if (!open) return
@@ -2987,7 +2996,7 @@ internal fun BalanceRow(authManager: TodoAuthManager, uid: String, session: Stri
             LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item {
                     Text(label)
-                    if (balances == null) TextButton(onClick = { refresh++ }) { Text("刷新余额") }
+                    if (balanceFailed) TextButton(onClick = { refresh++ }) { Text("刷新余额") }
                 }
                 item { Text("本月云待办消耗 · AI 点数 " + (monthly?.let(::usagePoints) ?: "—")) }
                 item { HorizontalDivider() }
@@ -3005,8 +3014,8 @@ internal fun BalanceRow(authManager: TodoAuthManager, uid: String, session: Stri
                 item {
                     when {
                         loading -> Text("正在加载…")
-                        failed -> TextButton(onClick = { request++ }) { Text("加载失败，重试") }
-                        history.cursor != null -> TextButton(onClick = { request++ }) { Text("查看更多记录") }
+                        failed -> TextButton(onClick = { request++ }, modifier = Modifier.testTag("account_usage_retry")) { Text("加载失败，重试") }
+                        history.cursor != null -> TextButton(onClick = { request++ }, modifier = Modifier.testTag("account_usage_more")) { Text("查看更多记录") }
                         history.items.isEmpty() -> Text("暂无使用记录")
                     }
                 }

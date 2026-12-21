@@ -8,7 +8,7 @@ namespace YunTodo.App.UI;
 
 internal static class AccountUsageDialog
 {
-    internal static async Task ShowAsync(App app, XamlRoot root, string subject)
+    internal static async Task ShowAsync(App app, XamlRoot root, string subject, YunleAccountBalances? preview = null)
     {
         var coordinator = app.Coordinator;
         var owner = coordinator.AuthClient.CurrentSnapshot;
@@ -20,6 +20,7 @@ internal static class AccountUsageDialog
         var month = new TextBlock { Text = "本月云待办消耗    AI 点数 —" };
         var list = new StackPanel { Spacing = 12 };
         var more = new Button { Content = "正在加载…", IsEnabled = false };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(more, "AccountUsageAction");
         var history = new HyperlinkButton { Content = "查看全部账户明细 ↗" };
         history.Click += async (_, _) => await Launcher.LaunchUriAsync(new Uri(YunleAccountBalances.HistoryUrl));
         var panel = new StackPanel
@@ -34,6 +35,8 @@ internal static class AccountUsageDialog
         };
         var ids = new HashSet<string>();
         string? cursor = null;
+        var balances = preview?.Uid == subject ? preview : null;
+        YunleAccountUsageSummary? summary = null;
         bool current() => !token.IsCancellationRequested && ReferenceEquals(app.Coordinator, coordinator)
             && ReferenceEquals(coordinator.AuthClient.CurrentSnapshot, owner);
         void Changed(object? sender, AuthSnapshot snapshot)
@@ -55,10 +58,10 @@ internal static class AccountUsageDialog
             {
                 if (ids.Count == 0)
                 {
-                    var value = await coordinator.FetchBalancesAsync(subject, token);
+                    balances ??= await coordinator.FetchBalancesAsync(subject, token);
                     if (!current()) return;
-                    balance.Text = $"AI 点数 {value.FormattedPoints} · 云币 {value.Coin}";
-                    var summary = await coordinator.FetchUsageSummaryAsync(subject, token);
+                    balance.Text = $"AI 点数 {balances.FormattedPoints} · 云币 {balances.Coin}";
+                    summary ??= await coordinator.FetchUsageSummaryAsync(subject, token);
                     if (!current()) return;
                     month.Text = $"本月云待办消耗    AI 点数 {summary.AiPoints.NetChargedMicroPoints / 1000m:0.###}";
                 }

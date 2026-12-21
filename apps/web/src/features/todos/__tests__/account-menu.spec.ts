@@ -63,13 +63,19 @@ describe('accountMenu data & integrations submenu', () => {
     setActivePinia(createPinia())
   })
 
-  it('shows the official account balance and drops it on sign-out', async () => {
+  it.each(['none', 'summary', 'next-page'])('reuses the balance and retries only the failed request (%s)', async (failure) => {
+    let summaryRequests = 0
+    let firstPages = 0
+    let nextPages = 0
     const signals: AbortSignal[] = []
     const request = vi.fn(async (url: string, init: RequestInit) => {
       if (init.signal)
         signals.push(init.signal)
       const base = { schemaVersion: 1, business: 'todo', uid: 'balance-user' }
       if (url.includes('/usage/summary')) {
+        summaryRequests++
+        if (failure === 'summary' && summaryRequests === 1)
+          return new Response(null, { status: 503 })
         return Response.json({
           ...base,
           period: {
@@ -87,6 +93,14 @@ describe('accountMenu data & integrations submenu', () => {
         })
       }
       if (url.includes('/usage/transactions')) {
+        if (url.includes('cursor=more')) {
+          nextPages++
+          if (failure === 'next-page' && nextPages === 1)
+            return new Response(null, { status: 503 })
+        }
+        else {
+          firstPages++
+        }
         const first = {
           id: '1',
           appId: 'todo',
@@ -132,11 +146,28 @@ describe('accountMenu data & integrations submenu', () => {
       const button = (name: string) => [
         ...document.querySelectorAll('button'),
       ].find(el => el.textContent?.includes(name))
+      const retry = async () => {
+        await vi.waitFor(() => expect(button('加载失败，重试')).toBeDefined())
+        button('加载失败，重试')!.click()
+      }
       button('账户余额')!.click()
+      if (failure === 'summary')
+        await retry()
       await vi.waitFor(() => expect(document.body.textContent).toContain('AI 点数 1.25'))
+      await vi.waitFor(() => expect(button('查看更多记录')).toBeDefined())
       button('查看更多记录')!.click()
+      if (failure === 'next-page')
+        await retry()
       await vi.waitFor(() => expect(document.body.textContent).toContain('+0.25'))
       expect(document.body.textContent?.match(/文字智能识别/g)).toHaveLength(1)
+      expect(request.mock.calls.filter(([url]) => url.endsWith('/account/balances'))).toHaveLength(1)
+      expect(summaryRequests).toBe(failure === 'summary'
+        ? 2
+        : 1)
+      expect(firstPages).toBe(1)
+      expect(nextPages).toBe(failure === 'next-page'
+        ? 2
+        : 1)
       expect(document.querySelector('a[href*="view=history"]')?.getAttribute('href'))
         .toBe('https://www.yunle.fun/wallet?view=history&asset=ai-points')
       sharedTokenManager.clearSession()

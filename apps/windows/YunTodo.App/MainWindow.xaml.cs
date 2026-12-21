@@ -2323,7 +2323,15 @@ public sealed partial class MainWindow : Window
             balanceCoordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
         {
             var row = new MenuFlyoutItem { Text = "账户余额    AI 点数 — · 云币 —" };
-            row.Click += async (_, _) => await AccountUsageDialog.ShowAsync(_app, RootGrid.XamlRoot, subject);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(row, "AccountBalance");
+            var owner = balanceCoordinator.AuthClient.CurrentSnapshot;
+            YunleAccountBalances? preview = null;
+            row.Click += async (_, _) =>
+            {
+                if (ReferenceEquals(_app.Coordinator, balanceCoordinator) &&
+                    ReferenceEquals(balanceCoordinator.AuthClient.CurrentSnapshot, owner))
+                    await AccountUsageDialog.ShowAsync(_app, RootGrid.XamlRoot, subject, preview);
+            };
             flyout.Items.Add(row);
             flyout.Items.Add(new MenuFlyoutSeparator());
             var lifetime = new CancellationTokenSource();
@@ -2345,8 +2353,11 @@ public sealed partial class MainWindow : Window
                 {
                     var balance = await balanceCoordinator.FetchBalancesAsync(subject, lifetime.Token);
                     if (!lifetime.IsCancellationRequested && ReferenceEquals(balanceCoordinator, _app.Coordinator) &&
-                        balanceCoordinator.AuthClient.CurrentSnapshot.Subject == subject)
+                        ReferenceEquals(balanceCoordinator.AuthClient.CurrentSnapshot, owner))
+                    {
+                        preview = balance;
                         row.Text = $"账户余额    AI 点数 {balance.FormattedPoints}  ·  云币 {balance.Coin}";
+                    }
                 }
                 catch (Exception) when (lifetime.IsCancellationRequested) { }
                 catch (Exception)

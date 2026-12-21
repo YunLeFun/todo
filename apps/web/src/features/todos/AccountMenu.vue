@@ -3,9 +3,10 @@ import type { AccountBalances } from '@yunlefun/auth'
 import type { StartupViewOption } from './startup-view'
 import { onClickOutside, useDocumentVisibility, useOnline } from '@vueuse/core'
 import { fetchAccountBalances, formatAiPointBalance } from '@yunlefun/auth'
-import { computed, nextTick, ref, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, watch } from 'vue'
 import { DEFAULT_API_ORIGIN, getDeploymentId, getTodoClientDownloadsConfig, isRuntimeConfigDegraded, OFFICIAL_DEPLOYMENT_ID } from '@/config/env'
-import { formatStorageBytes, sharedTokenManager, useAuth, useEntitlements } from '@/features/auth'
+import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
+import { accountReadOptions } from './account-usage'
 import AccountUsageDialog from './AccountUsageDialog.vue'
 import { formatRelativeTimestamp } from './date-utils'
 import { STARTUP_VIEW_OPTIONS } from './startup-view'
@@ -139,49 +140,34 @@ const usageOpen = ref(false)
 const menuOpen = ref(false)
 const visibility = useDocumentVisibility()
 const balances = ref<AccountBalances>()
+const balancePreview = shallowRef<Promise<AccountBalances>>()
 const balanceRefresh = ref(0)
 const showBalances = computed(() => isAuthenticated.value && !!uid.value && !!sessionId.value
   && getDeploymentId(config) === OFFICIAL_DEPLOYMENT_ID)
 
 watch([
-  menuOpen,
+  computed(() => usageOpen.value || (menuOpen.value && visibility.value === 'visible' && isOnline.value)),
   showBalances,
   uid,
   sessionId,
   balanceRefresh,
-  visibility,
-  isOnline,
 ], async ([open, enabled, expectedUid, expectedSessionId], _, onCleanup) => {
   balances.value = undefined
-  if (!open || !enabled || !expectedUid || !expectedSessionId || visibility.value !== 'visible' || !isOnline.value)
+  balancePreview.value = undefined
+  if (!open || !enabled || !expectedUid || !expectedSessionId)
     return
   const controller = new AbortController()
   const signal = controller.signal
   onCleanup(() => controller.abort())
-  const session = { expectedUid, expectedSessionId }
   try {
-    const accessToken = await sharedTokenManager.getAccessToken(session)
-    if (signal.aborted)
-      return
-    const result = await fetchAccountBalances({
-      accessToken,
-      expectedUid,
-      signal,
-      async fetchImpl(url, init) {
-        const response = await fetch(url, init)
-        if (response.status !== 401 || signal.aborted)
-          return response
-        const token = await sharedTokenManager.getAccessToken({ ...session, forceRefresh: true })
-        const headers = new Headers(init?.headers)
-        headers.set('Authorization', `Bearer ${token}`)
-        return fetch(url, { ...init, headers })
-      },
-    })
+    balancePreview.value = accountReadOptions(expectedUid, expectedSessionId, signal).then(fetchAccountBalances)
+    const result = await balancePreview.value
     if (!signal.aborted && uid.value === expectedUid && sessionId.value === expectedSessionId)
       balances.value = result
   }
   catch {
-    // Balance availability must not block the rest of the account menu.
+    if (!signal.aborted)
+      balancePreview.value = undefined
   }
 })
 const activeSubmenu = ref<'root' | 'data-integrations' | 'startup-view'>('root')
@@ -487,7 +473,7 @@ async function handleUpgradeProfileScope() {
 </script>
 
 <template>
-  <AccountUsageDialog v-if="usageOpen" @close="usageOpen = false" />
+  <AccountUsageDialog v-if="usageOpen" :preview="balancePreview" @close="usageOpen = false" />
   <div ref="rootRef" class="relative">
     <Transition name="popover-pop">
       <div
@@ -534,7 +520,7 @@ async function handleUpgradeProfileScope() {
               </div>
             </div>
 
-            <button v-if="showBalances" type="button" class="text-xs flex flex-wrap gap-1 w-full cursor-pointer items-center tabular-nums hover:text-brand" @click="usageOpen = true; menuOpen = false">
+            <button v-if="showBalances" data-testid="account-balance" type="button" class="text-xs flex flex-wrap gap-1 w-full cursor-pointer items-center tabular-nums hover:text-brand" @click="usageOpen = true; menuOpen = false">
               <span class="mr-auto">账户余额</span>
               <span>AI 点数 {{ balances ? formatAiPointBalance(balances.availableMicroPoints) : '—' }} · 云币 {{ balances?.coin.toLocaleString('zh-CN') ?? '—' }}</span>
               <span class="i-lucide-chevron-right" />

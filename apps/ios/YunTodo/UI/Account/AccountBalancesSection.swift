@@ -47,9 +47,11 @@ private struct AccountBalanceRows: View {
                     #endif
                     Text("账户余额")
                         .foregroundStyle(.primary)
+                        .fixedSize(horizontal: true, vertical: false)
                     Spacer()
                     Text("AI 点数 \(balances?.formattedPoints ?? "—") · 云币 \(balances?.coin.formatted() ?? "—")")
                         .font(.caption).foregroundStyle(.secondary)
+                        .lineLimit(1).minimumScaleFactor(0.8)
                     Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.tertiary)
                 }
                 .contentShape(Rectangle())
@@ -73,6 +75,7 @@ private struct AccountBalanceRows: View {
                 }
             }
         }
+        .accessibilityIdentifier(actionOnly ? "smart_add_balance" : "account_balance")
         .sheet(isPresented: $presented) {
             NavigationStack {
                 Form {
@@ -99,7 +102,7 @@ private struct AccountBalanceRows: View {
             #endif
         }
         .monospacedDigit()
-        .task(id: "\(phase == .active)-\(retry)-\(presented)") {
+        .task(id: "\(phase == .active)-\(retry)-\(actionOnly && presented)") {
             guard phase == .active, !actionOnly || presented else { return }
             failed = false
             do {
@@ -188,11 +191,13 @@ private struct UsageSections: View {
             if loading {
                 ProgressView()
             } else if failure {
-                Button("消耗记录加载失败，重试") { request += 1 }
+                Button("消耗记录加载失败，重试") { loading = true; request += 1 }
+                    .accessibilityIdentifier("account_usage_retry")
             } else if history.items.isEmpty {
                 Text("暂无使用记录").foregroundStyle(.secondary)
             } else if history.cursor != nil {
                 Button("查看更多记录") { loading = true; request += 1 }
+                    .accessibilityIdentifier("account_usage_more")
             }
         }
         .task(id: request) {
