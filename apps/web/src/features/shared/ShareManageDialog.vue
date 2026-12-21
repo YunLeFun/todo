@@ -242,7 +242,12 @@ async function handleAdmin(targetUid: string, isAdmin: boolean) {
     return
   changingAdmin.value = true
   try {
-    await sharedStore.setAdmin(list.id, targetUid, isAdmin, list.listRevision)
+    if (await sharedStore.setAdmin(list.id, targetUid, isAdmin, list.listRevision)) {
+      showToast({
+        message: isAdmin ? '已设为管理员' : '已撤销管理员',
+        tone: 'default',
+      })
+    }
   }
   catch {
     showToast({ message: '授权未完成，请刷新清单后重试', tone: 'warning' })

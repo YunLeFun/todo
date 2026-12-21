@@ -809,10 +809,21 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
       showToast({ message: '共享清单需要联网操作', tone: 'warning' })
       return false
     }
-    await getClient().setAdmin(listId, targetUid, isAdmin, listRevision, {
-      expectedUid: scope.uid,
-      expectedSessionId: scope.sessionId,
-    })
+    try {
+      await getClient().setAdmin(listId, targetUid, isAdmin, listRevision, {
+        expectedUid: scope.uid,
+        expectedSessionId: scope.sessionId,
+      })
+    }
+    catch (error) {
+      if (error instanceof SharedApiError && error.status === 409 && currentScope()?.key === scope.key) {
+        await refreshSnapshot(listId, { force: true })
+        if (currentScope()?.key === scope.key)
+          showToast({ message: '成员信息已变化，请核对后重新授权', tone: 'warning' })
+        return false
+      }
+      throw error
+    }
     if (currentScope()?.key !== scope.key)
       return false
     await refreshSnapshot(listId, { force: true })

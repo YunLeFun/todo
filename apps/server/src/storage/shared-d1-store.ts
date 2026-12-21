@@ -1725,7 +1725,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .prepare(`SELECT role, is_admin FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
             .bind(listId, uid),
           db
-            .prepare(`SELECT role, removed_at FROM shared_list_members WHERE list_id = ? AND uid = ?`)
+            .prepare(`SELECT role, is_admin, removed_at FROM shared_list_members WHERE list_id = ? AND uid = ?`)
             .bind(listId, effectiveTarget),
           db
             .prepare(
@@ -1759,12 +1759,14 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
 
         if (!actor)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (effectiveTarget !== uid && actor.role !== 'owner')
+        if (effectiveTarget !== uid && actor.role !== 'owner' && !actor.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
-        const targetRow = res[5]?.results?.[0] as { role: string, removed_at: string | null } | undefined
+        const targetRow = res[5]?.results?.[0] as { role: string, is_admin: number, removed_at: string | null } | undefined
         if (!targetRow || targetRow.removed_at !== null)
           return { status: 'not_found' }
+        if (effectiveTarget !== uid && actor.role !== 'owner' && (targetRow.is_admin || targetRow.role === 'owner'))
+          return { status: 'forbidden', error: 'owner_required' }
         if (targetRow.role === 'owner')
           return { status: 'bad_request', error: 'owner_cannot_leave' }
 
