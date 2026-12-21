@@ -8,6 +8,10 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         XCTAssertEqual(writingDraftURL(in: "备注\n" + link)?.absoluteString, link)
         XCTAssertNil(writingDraftURL(in: link + "?path=/tmp/private.md"))
         XCTAssertNil(writingDraftURL(in: link + "/more"))
+        let cloud = "yunzhan://cloud/" + String(repeating: "a", count: 64)
+        XCTAssertEqual(writingDraftURL(in: cloud)?.absoluteString, cloud)
+        XCTAssertNil(writingDraftURL(in: cloud + "?site=other"))
+        XCTAssertNil(writingDraftURL(in: String(cloud.dropLast())))
         XCTAssertNil(writingDraftURL(in: "https://example.org/" + link))
     }
 

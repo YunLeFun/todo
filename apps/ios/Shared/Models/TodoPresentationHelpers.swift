@@ -1,8 +1,11 @@
 import Foundation
 
-/// Only show an action for a complete, device-local Yunzhan draft reference.
+/// Only show an action for a complete Yunzhan draft reference.
 nonisolated func writingDraftURL(in note: String) -> URL? {
     for line in note.split(whereSeparator: \.isNewline) {
+        if line.wholeMatch(of: /yunzhan:\/\/cloud\/[a-f0-9]{64}/) != nil {
+            return URL(string: String(line))
+        }
         #if os(macOS)
         guard line.wholeMatch(of: /yunzhan:\/\/article\/[a-f0-9]{64}/) != nil else { continue }
         #else
