@@ -615,7 +615,7 @@ struct SharedListView: View {
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(snapshot.list.role == .owner ? "拥有者" : "协作者")
+                    Text(snapshot.list.role == .owner ? "拥有者" : (snapshot.list.isAdmin == true ? "管理员" : "协作者"))
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 2.5)

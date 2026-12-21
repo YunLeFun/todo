@@ -82,6 +82,13 @@ describe('shared project list UI components', () => {
       },
       members: [
         {
+          uid: 'editor-uid',
+          displayName: 'Editor',
+          role: 'editor',
+          active: true,
+          joinedAt: '2026-12-14T00:00:00.000Z',
+        },
+        {
           uid: 'owner-uid',
           displayName: 'Alice',
           role: 'owner',
@@ -108,6 +115,7 @@ describe('shared project list UI components', () => {
       revokeInvite,
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -157,6 +165,13 @@ describe('shared project list UI components', () => {
 
     expect(revokeInvite).toHaveBeenCalledWith(listId, inviteMeta.id, expect.anything())
     expect(document.body.textContent).not.toContain('已用 3/20 次')
+
+    expect(document.querySelector('[data-testid="shared.admin.owner-uid"]')).toBeNull()
+    const admin = document.querySelector<HTMLButtonElement>('[data-testid="shared.admin.editor-uid"]')
+    expect(admin?.textContent?.trim()).toBe('设为管理员')
+    admin!.click()
+    await flushUi()
+    expect(apiClient.setAdmin).toHaveBeenCalledWith(listId, 'editor-uid', true, '4', expect.anything())
   })
 
   it('SharedTaskDetailDrawer preserves unsaved title and note drafts across background snapshot refreshes', async () => {
@@ -220,6 +235,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -344,6 +360,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -502,6 +519,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -604,6 +622,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -759,6 +778,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -983,6 +1003,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -1131,6 +1152,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -1301,6 +1323,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -1448,6 +1471,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -1680,6 +1704,7 @@ describe('shared project list UI components', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 

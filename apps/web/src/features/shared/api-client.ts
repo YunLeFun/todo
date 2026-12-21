@@ -91,6 +91,7 @@ export interface SharedApiClient {
   revokeInvite: (listId: string, inviteId: string, scope?: SessionScope) => Promise<void>
   previewInvite: (token: string, scope?: SessionScope) => Promise<SharedInvitePreview>
   joinInvite: (token: string, displayName?: string, scope?: ProfileSyncScope) => Promise<{ status: 'joined' | 'already_member', list: SharedListSummary }>
+  setAdmin: (listId: string, targetUid: string, isAdmin: boolean, listRevision: string, scope?: SessionScope) => Promise<void>
   removeMember: (listId: string, targetUid: string, scope?: SessionScope) => Promise<void>
 }
 
@@ -325,6 +326,16 @@ export function createSharedApiClient(options: SharedApiClientOptions): SharedAp
       }, scope)
     },
 
+    async setAdmin(listId, targetUid, isAdmin, listRevision, scope) {
+      await jsonRequest(
+        `/v1/shared-lists/${encodeURIComponent(listId)}/members/${encodeURIComponent(targetUid)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ isAdmin, listRevision }),
+        },
+        scope,
+      )
+    },
     async removeMember(listId, targetUid, scope) {
       await jsonRequest(
         `/v1/shared-lists/${encodeURIComponent(listId)}/members/${encodeURIComponent(targetUid)}`,

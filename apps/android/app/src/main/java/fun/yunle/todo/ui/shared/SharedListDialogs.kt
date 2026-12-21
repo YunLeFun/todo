@@ -64,6 +64,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -601,6 +602,7 @@ fun ShareManageDialog(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val currentSnapshot = sharedState.snapshotsByListId[listId] ?: snapshot
     val isOwner = currentSnapshot.list.role == SharedListRole.OWNER
+    val canManage = isOwner || currentSnapshot.list.isAdmin
     val activeMembers = currentSnapshot.members.filter { it.active }
     val invites = sharedState.invitesByListId[listId].orEmpty()
 
@@ -657,8 +659,8 @@ fun ShareManageDialog(
         }
     }
 
-    LaunchedEffect(listId, isOwner) {
-        if (isOwner) {
+    LaunchedEffect(listId, canManage) {
+        if (canManage) {
             repository.loadInvites(listId)
         }
     }
@@ -843,7 +845,7 @@ fun ShareManageDialog(
                         shape = CircleShape,
                     ) {
                         Text(
-                            text = if (isOwner) "拥有者" else "协作者",
+                            text = if (isOwner) "拥有者" else if (canManage) "管理员" else "协作者",
                             style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -865,7 +867,7 @@ fun ShareManageDialog(
                 }
             }
 
-            if (isOwner) {
+            if (canManage) {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
                     shape = RoundedCornerShape(16.dp),
@@ -1279,6 +1281,7 @@ fun ShareManageDialog(
                                 Text(
                                     text = when {
                                         member.role == SharedListRole.OWNER -> "拥有者 · 可管理成员与删除任意待办"
+                                        member.isAdmin -> "管理员 · 可管理普通成员与删除任意待办"
                                         currentSnapshot.list.allowCollaboratorDelete -> "协作者 · 可增改完成与删除任意待办"
                                         else -> "协作者 · 可增改完成与删除自己创建"
                                     },
@@ -1286,7 +1289,25 @@ fun ShareManageDialog(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
-                            if (isOwner && member.role != SharedListRole.OWNER && member.uid != sharedState.activeUid) {
+                            if (isOwner && member.role != SharedListRole.OWNER) {
+                                TextButton(
+                                    modifier = Modifier.testTag("shared.admin.${member.uid}"),
+                                    enabled = !isBusy,
+                                    onClick = {
+                                        scope.launch {
+                                            isBusy = true
+                                            try {
+                                                repository.setAdmin(listId, member.uid, !member.isAdmin, currentSnapshot.list.listRevision)
+                                            } catch (e: Exception) {
+                                                errorMessage = e.message
+                                            } finally {
+                                                isBusy = false
+                                            }
+                                        }
+                                    },
+                                ) { Text(if (member.isAdmin) "撤销管理员" else "设为管理员") }
+                            }
+                            if ((isOwner || (canManage && !member.isAdmin)) && member.role != SharedListRole.OWNER && member.uid != sharedState.activeUid) {
                                 TextButton(
                                     enabled = !isBusy,
                                     onClick = { memberPendingRemoval = member },
@@ -1744,7 +1765,7 @@ fun SharedHelpDialog(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text("权限分工", fontWeight = FontWeight.SemiBold, style = MaterialTheme.typography.labelLarge)
                         Text(
-                            text = "拥有者与协作者均可增改待办、指派成员与完成任务；默认仅清单拥有者或该待办创建者可删（拥有者可在「管理与分享」开启允许协作者删除任意待办）；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。",
+                            text = "所有成员都能新增、修改、完成和指派待办。普通成员默认只能删除自己创建的待办。拥有者和管理员可以删除任意待办、管理邀请和移除普通成员。仅拥有者可以授权或撤销管理员、调整清单设置和解散清单。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

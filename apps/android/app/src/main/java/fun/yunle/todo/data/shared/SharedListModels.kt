@@ -31,6 +31,7 @@ data class SharedMemberPreview(
     val displayName: String? = null,
     val avatarUrl: String? = null,
     val role: SharedListRole,
+    val isAdmin: Boolean = false,
 )
 
 data class SharedListSummary(
@@ -38,6 +39,7 @@ data class SharedListSummary(
     val title: String,
     val ownerUid: String,
     val role: SharedListRole,
+    val isAdmin: Boolean = false,
     val membershipInstanceId: String,
     val listRevision: String,
     val allowCollaboratorDelete: Boolean = false,
@@ -54,6 +56,7 @@ data class SharedListMember(
     val displayName: String? = null,
     val avatarUrl: String? = null,
     val role: SharedListRole? = null,
+    val isAdmin: Boolean = false,
     val active: Boolean,
     val joinedAt: String? = null,
 )
@@ -75,6 +78,7 @@ data class SharedListHeader(
     val title: String,
     val ownerUid: String,
     val role: SharedListRole,
+    val isAdmin: Boolean = false,
     val membershipInstanceId: String,
     val listRevision: String,
     val allowCollaboratorDelete: Boolean = false,
@@ -82,7 +86,7 @@ data class SharedListHeader(
     val updatedAt: String,
 ) {
     fun canDeleteTask(task: SharedTaskRecord, currentUid: String?): Boolean {
-        if (role == SharedListRole.OWNER || allowCollaboratorDelete) return true
+        if (role == SharedListRole.OWNER || isAdmin || allowCollaboratorDelete) return true
         return !currentUid.isNullOrBlank() && task.createdByUid == currentUid
     }
 }
@@ -631,6 +635,7 @@ object SharedListJson {
             displayName = optNullableString(obj, "displayName"),
             avatarUrl = optNullableString(obj, "avatarUrl")?.trim()?.takeIf { it.isNotEmpty() },
             role = SharedListRole.fromWire(optNullableString(obj, "role")),
+            isAdmin = obj.optBoolean("isAdmin", false),
         )
     }
 
@@ -661,6 +666,7 @@ object SharedListJson {
             title = obj.getString("title"),
             ownerUid = obj.getString("ownerUid"),
             role = SharedListRole.fromWire(obj.getString("role")),
+            isAdmin = obj.optBoolean("isAdmin", false),
             membershipInstanceId = obj.getString("membershipInstanceId"),
             listRevision = obj.optString("listRevision", "0"),
             allowCollaboratorDelete = obj.optBoolean("allowCollaboratorDelete", false),
@@ -679,6 +685,7 @@ object SharedListJson {
             displayName = optNullableString(obj, "displayName"),
             avatarUrl = optNullableString(obj, "avatarUrl")?.trim()?.takeIf { it.isNotEmpty() },
             role = optNullableString(obj, "role")?.let { SharedListRole.fromWire(it) },
+            isAdmin = obj.optBoolean("isAdmin", false),
             active = obj.optBoolean("active", true),
             joinedAt = optNullableString(obj, "joinedAt"),
         )
@@ -848,6 +855,7 @@ object SharedListJson {
             title = listObj.getString("title"),
             ownerUid = listObj.getString("ownerUid"),
             role = SharedListRole.fromWire(listObj.getString("role")),
+            isAdmin = listObj.optBoolean("isAdmin", false),
             membershipInstanceId = listObj.getString("membershipInstanceId"),
             listRevision = listObj.optString("listRevision", "0"),
             allowCollaboratorDelete = listObj.optBoolean("allowCollaboratorDelete", false),

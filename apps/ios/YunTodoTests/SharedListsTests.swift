@@ -171,6 +171,7 @@ nonisolated final class SharedListsTests: XCTestCase {
         }
 
         func revokeInvite(listId _: String, inviteId _: String, expectedUid _: String?, expectedSessionId _: String?) async throws {}
+        func setAdmin(listId _: String, targetUid _: String, isAdmin _: Bool, listRevision _: String, expectedUid _: String?, expectedSessionId _: String?) async throws {}
         func removeMember(listId _: String, targetUid _: String, expectedUid _: String?, expectedSessionId _: String?) async throws {}
 
         func previewInvite(token _: String, expectedUid _: String?, expectedSessionId _: String?) async throws -> SharedInvitePreview {

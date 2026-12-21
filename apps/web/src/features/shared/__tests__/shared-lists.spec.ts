@@ -343,6 +343,7 @@ describe('useSharedListsStore', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -530,6 +531,7 @@ describe('useSharedListsStore', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -715,6 +717,7 @@ describe('useSharedListsStore', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite,
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -774,6 +777,7 @@ describe('useSharedListsStore', () => {
   })
 
   it('evaluates canDeleteSharedTask matrix and syncs allowCollaboratorDelete via updateSharedList', async () => {
+    expect(canDeleteSharedTask({ role: 'editor', isAdmin: true }, { createdByUid: 'other' }, 'me')).toBe(true)
     expect(canDeleteSharedTask({ role: 'owner', allowCollaboratorDelete: false }, { createdByUid: 'other' }, 'me')).toBe(true)
     expect(canDeleteSharedTask({ role: 'editor', allowCollaboratorDelete: false }, { createdByUid: 'me' }, 'me')).toBe(true)
     expect(canDeleteSharedTask({ role: 'editor', allowCollaboratorDelete: false }, { createdByUid: 'other' }, 'me')).toBe(false)
@@ -831,6 +835,7 @@ describe('useSharedListsStore', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -878,6 +883,7 @@ describe('useSharedListsStore', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 
@@ -1046,6 +1052,7 @@ describe('useSharedListsStore', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
     } as unknown as SharedApiClient
 

@@ -6,6 +6,7 @@ export interface SharedMemberPreview {
   uid: string
   displayName: string
   avatarUrl?: string | null
+  isAdmin?: boolean
   role: SharedListRole
 }
 
@@ -13,6 +14,7 @@ export interface SharedMemberView {
   uid: string
   displayName: string
   avatarUrl?: string | null
+  isAdmin?: boolean
   role: SharedListRole | null
   active: boolean
   joinedAt: string | null
@@ -22,6 +24,7 @@ export interface SharedListSummary {
   id: string
   title: string
   ownerUid: string
+  isAdmin?: boolean
   role: SharedListRole
   membershipInstanceId: string
   listRevision: string
@@ -87,6 +90,7 @@ export interface SharedListSnapshotHeader {
   id: string
   title: string
   ownerUid: string
+  isAdmin?: boolean
   role: SharedListRole
   membershipInstanceId: string
   listRevision: string

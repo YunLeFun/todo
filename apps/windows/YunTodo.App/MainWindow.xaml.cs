@@ -2069,7 +2069,7 @@ public sealed partial class MainWindow : Window
         SharedInspectorDeleteBtn.IsEnabled = canDelete;
         ToolTipService.SetToolTip(
             SharedInspectorDeleteBtn,
-            canDelete ? "删除此共享待办" : "仅清单拥有者或该待办创建者可删（拥有者可在管理设置中开启协作者删除权限）");
+            canDelete ? "删除此共享待办" : "仅清单拥有者、管理员或该待办创建者可删（拥有者可在管理设置中开启协作者删除权限）");
     }
 
     private static void SyncInspectorOptions(ComboBox combo, List<(string Id, string Label)> cached,
@@ -5255,7 +5255,7 @@ public sealed partial class MainWindow : Window
         var stack = new StackPanel { Spacing = 10 };
         var shareLinkBox = new TextBox { Header = "最新邀请链接", IsReadOnly = true, PlaceholderText = "点击「生成邀请链接」创建" };
 
-        if (list.IsOwner)
+        if (list.IsOwner || list.IsAdmin)
         {
             var createInviteBtn = new Button { Content = "生成 7 天邀请链接" };
             createInviteBtn.Click += async (_, _) =>
@@ -5280,13 +5280,16 @@ public sealed partial class MainWindow : Window
             };
             stack.Children.Add(createInviteBtn);
             stack.Children.Add(shareLinkBox);
+        }
 
+        if (list.IsOwner)
+        {
             var suppressPolicyToggle = false;
             var collabDeleteToggle = new ToggleSwitch
             {
                 Header = "允许协作者删除任意待办",
                 OnContent = "已开启（所有协作者均可删）",
-                OffContent = "仅拥有者或提出人可删",
+                OffContent = "仅拥有者、管理员或提出人可删",
                 IsOn = list.AllowCollaboratorDelete,
             };
             collabDeleteToggle.Toggled += async (_, _) =>
@@ -5366,7 +5369,7 @@ public sealed partial class MainWindow : Window
             {
                 Text = list.AllowCollaboratorDelete
                     ? "协作删除权限：已开启（协作者可删除任意待办）"
-                    : "协作删除权限：仅拥有者或待办提出人可删",
+                    : "协作删除权限：仅拥有者、管理员或待办提出人可删",
                 Foreground = Application.Current.Resources["TextFillColorSecondaryBrush"] as Brush,
                 TextWrapping = TextWrapping.Wrap,
             });
@@ -5394,6 +5397,7 @@ public sealed partial class MainWindow : Window
                     new ColumnDefinition { Width = GridLength.Auto },
                     new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) },
                     new ColumnDefinition { Width = GridLength.Auto },
+                    new ColumnDefinition { Width = GridLength.Auto },
                 },
                 ColumnSpacing = 8,
             };
@@ -5404,8 +5408,42 @@ public sealed partial class MainWindow : Window
             row.Children.Add(labelBlock);
             if (list.IsOwner && !member.IsOwner)
             {
+                var adminBtn = new Button { Content = member.IsAdmin ? "撤销管理员" : "设为管理员" };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(adminBtn, $"shared.admin.{member.Uid}");
+                Grid.SetColumn(adminBtn, 2);
+                adminBtn.Click += async (_, _) =>
+                {
+                    var seq = _sharedCacheOrder.NextSequence();
+                    var callStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject)
+                        ?? (originStore is not null && originStore.MatchesPartition(deploymentKey, subject) ? originStore : null);
+                    adminBtn.IsEnabled = false;
+                    try
+                    {
+                        await _app.SharedApiClient.SetAdminAsync(list.Id, member.Uid, !member.IsAdmin, list.ListRevision, subject);
+                        if (IsCurrentPersonalAccount(deploymentKey, subject))
+                        {
+                            CloseActiveSharedListDialogIfMatches(deploymentKey, subject, list.Id);
+                            await RefreshSharedListsAsync();
+                        }
+                    }
+                    catch (SharedApiException ex) when (ex.Code == "not_a_member")
+                    {
+                        CloseActiveSharedListDialogIfMatches(deploymentKey, subject, list.Id);
+                        await HandleSharedMembershipRevokedAsync(list.Id, deploymentKey, subject, seq, ex.Message, originStore: callStore);
+                    }
+                    catch (Exception ex)
+                    {
+                        adminBtn.IsEnabled = true;
+                        if (IsCurrentPersonalAccount(deploymentKey, subject))
+                            ViewModel.StatusBannerMessage = $"设置管理员失败：{ex.Message}";
+                    }
+                };
+                row.Children.Add(adminBtn);
+            }
+            if ((list.IsOwner || (list.IsAdmin && !member.IsAdmin)) && !member.IsOwner)
+            {
                 var removeBtn = new Button { Content = "移除" };
-                Grid.SetColumn(removeBtn, 2);
+                Grid.SetColumn(removeBtn, 3);
                 removeBtn.Click += async (_, _) =>
                 {
                     var seq = _sharedCacheOrder.NextSequence();

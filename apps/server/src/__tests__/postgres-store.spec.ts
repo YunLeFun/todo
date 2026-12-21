@@ -1007,6 +1007,30 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       expect(editorDeniedDel.status).toBe(403)
       expect((await editorDeniedDel.json() as { error: string }).error).toBe('forbidden_delete')
 
+      const adminSnapshot = async () => (await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })).json() as Promise<{ list: { isAdmin: boolean, listRevision: string }, members: { uid: string, isAdmin: boolean }[], tasks: { id: string, canDelete: boolean }[] }>
+      const setAdmin = (listRevision: string, isAdmin: boolean, actor = owner, target = editor) => app.request(`/v1/shared-lists/${listId}/members/${target}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${actor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isAdmin, listRevision }),
+      })
+      const beforeAdmin = await adminSnapshot()
+      expect(beforeAdmin.tasks.find(t => t.id === ownerDoneTaskId)?.canDelete).toBe(false)
+      expect((await setAdmin(beforeAdmin.list.listRevision, true, editor, 'other')).status).toBe(403)
+      expect((await setAdmin(beforeAdmin.list.listRevision, true)).status).toBe(200)
+      expect((await setAdmin(beforeAdmin.list.listRevision, false)).status).toBe(409)
+      const delegated = await adminSnapshot()
+      expect(delegated.list.isAdmin).toBe(true)
+      expect(delegated.members.find(m => m.uid === editor)?.isAdmin).toBe(true)
+      expect(delegated.tasks.find(t => t.id === ownerDoneTaskId)?.canDelete).toBe(true)
+      expect((await setAdmin(delegated.list.listRevision, true, editor, 'other')).status).toBe(403)
+      expect((await app.request(`/v1/shared-lists/${listId}/invites`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })).status).toBe(200)
+      expect((await setAdmin(delegated.list.listRevision, false)).status).toBe(200)
+      expect((await adminSnapshot()).list.isAdmin).toBe(false)
+
       const enableCollabDelRes = await app.request(`/v1/shared-lists/${listId}`, {
         method: 'PATCH',
         headers: { 'Authorization': `Bearer ${owner}`, 'Content-Type': 'application/json' },

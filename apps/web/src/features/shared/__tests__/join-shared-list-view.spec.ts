@@ -129,6 +129,7 @@ describe('JoinSharedListView', () => {
       revokeInvite: vi.fn(),
       previewInvite: vi.fn(),
       joinInvite: vi.fn(),
+      setAdmin: vi.fn(),
       removeMember: vi.fn(),
       ...apiOverrides,
     } as unknown as SharedApiClient

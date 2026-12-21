@@ -35,6 +35,7 @@ nonisolated struct SharedMemberPreview: Codable, Equatable, Hashable, Sendable, 
     var displayName: String?
     var avatarUrl: String?
     var role: SharedListRole
+    var isAdmin: Bool?
 
     var id: String { uid }
 
@@ -56,6 +57,7 @@ nonisolated struct SharedListSummary: Codable, Equatable, Hashable, Sendable, Id
     var title: String
     var ownerUid: String
     var role: SharedListRole
+    var isAdmin: Bool?
     var membershipInstanceId: String
     var listRevision: String
     var allowCollaboratorDelete: Bool
@@ -102,6 +104,7 @@ nonisolated struct SharedListSummary: Codable, Equatable, Hashable, Sendable, Id
         title = try container.decode(String.self, forKey: .title)
         ownerUid = try container.decode(String.self, forKey: .ownerUid)
         role = try container.decode(SharedListRole.self, forKey: .role)
+        isAdmin = try container.decodeIfPresent(Bool.self, forKey: .isAdmin)
         membershipInstanceId = try container.decode(String.self, forKey: .membershipInstanceId)
         listRevision = try container.decode(String.self, forKey: .listRevision)
         allowCollaboratorDelete = try container.decodeIfPresent(Bool.self, forKey: .allowCollaboratorDelete) ?? false
@@ -119,6 +122,7 @@ nonisolated struct SharedListMember: Codable, Equatable, Hashable, Sendable, Ide
     var displayName: String?
     var avatarUrl: String?
     var role: SharedListRole?
+    var isAdmin: Bool?
     var active: Bool
     var joinedAt: String?
 
@@ -158,6 +162,7 @@ nonisolated struct SharedListHeader: Codable, Equatable, Hashable, Sendable, Ide
     var title: String
     var ownerUid: String
     var role: SharedListRole
+    var isAdmin: Bool?
     var membershipInstanceId: String
     var listRevision: String
     var allowCollaboratorDelete: Bool
@@ -192,6 +197,7 @@ nonisolated struct SharedListHeader: Codable, Equatable, Hashable, Sendable, Ide
         title = try container.decode(String.self, forKey: .title)
         ownerUid = try container.decode(String.self, forKey: .ownerUid)
         role = try container.decode(SharedListRole.self, forKey: .role)
+        isAdmin = try container.decodeIfPresent(Bool.self, forKey: .isAdmin)
         membershipInstanceId = try container.decode(String.self, forKey: .membershipInstanceId)
         listRevision = try container.decode(String.self, forKey: .listRevision)
         allowCollaboratorDelete = try container.decodeIfPresent(Bool.self, forKey: .allowCollaboratorDelete) ?? false
@@ -200,7 +206,7 @@ nonisolated struct SharedListHeader: Codable, Equatable, Hashable, Sendable, Ide
     }
 
     func canDeleteTask(_ task: SharedTaskRecord, currentUid: String?) -> Bool {
-        if role == .owner || allowCollaboratorDelete {
+        if role == .owner || isAdmin == true || allowCollaboratorDelete {
             return true
         }
         guard let currentUid, !currentUid.isEmpty else { return false }

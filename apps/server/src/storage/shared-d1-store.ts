@@ -59,7 +59,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
              l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
              l.allow_collaborator_delete, l.group_tags_json,
              l.created_at, l.updated_at, l.deleted_at,
-             m.role, m.membership_instance_id,
+             m.role, m.is_admin, m.membership_instance_id,
              (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
              (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') = 'completed') AS completed_task_count,
              (SELECT COUNT(*) FROM shared_list_members am WHERE am.list_id = l.id AND am.removed_at IS NULL) AS member_count
@@ -225,7 +225,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                  l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
                  l.allow_collaborator_delete, l.group_tags_json,
                  l.created_at, l.updated_at, l.deleted_at,
-                 m.role, m.membership_instance_id,
+                 m.role, m.is_admin, m.membership_instance_id,
                  (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
                  (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') = 'completed') AS completed_task_count,
                  (SELECT COUNT(*) FROM shared_list_members am WHERE am.list_id = l.id AND am.removed_at IS NULL) AS member_count
@@ -670,7 +670,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .bind(listId, listId, ...revisionGateParams, listId, uid),
           db
             .prepare(
-              `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.joined_at, m.removed_at, m.updated_at, p.display_name, p.avatar_url
+              `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.is_admin, m.joined_at, m.removed_at, m.updated_at, p.display_name, p.avatar_url
                FROM shared_list_members m
                LEFT JOIN shared_user_profiles p ON p.uid = m.uid
                WHERE m.list_id = ?
@@ -750,6 +750,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             role: member.role === 'owner'
               ? 'owner'
               : 'editor',
+            isAdmin: Boolean(member.is_admin),
             membershipInstanceId: member.membership_instance_id,
             listRevision: revisionStr,
             allowCollaboratorDelete: Boolean(listRow.allow_collaborator_delete),
@@ -850,7 +851,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                    created_by_uid = ?
                    OR EXISTS (
                      SELECT 1 FROM shared_list_members m
-                     WHERE m.list_id = shared_tasks.list_id AND m.uid = ? AND m.removed_at IS NULL AND m.role = 'owner'
+                     WHERE m.list_id = shared_tasks.list_id AND m.uid = ? AND m.removed_at IS NULL AND (m.role = 'owner' OR m.is_admin = 1)
                    )
                    OR EXISTS (
                      SELECT 1 FROM shared_lists l
@@ -1218,7 +1219,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                  SELECT 1 FROM shared_lists l
                  JOIN shared_list_members m ON m.list_id = l.id
                  WHERE l.id = ? AND l.deleted_at IS NULL
-                   AND m.uid = ? AND m.removed_at IS NULL AND m.role = 'owner'
+                   AND m.uid = ? AND m.removed_at IS NULL AND (m.role = 'owner' OR m.is_admin = 1)
                )
                AND (
                  SELECT COUNT(*) FROM shared_list_invites i
@@ -1243,7 +1244,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .prepare(`SELECT id, deleted_at FROM shared_lists WHERE id = ?`)
             .bind(input.listId),
           db
-            .prepare(`SELECT role FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
+            .prepare(`SELECT role, is_admin FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
             .bind(input.listId, input.actorUid),
           db
             .prepare(`SELECT * FROM shared_list_invites WHERE id = ?`)
@@ -1270,10 +1271,10 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         ])
 
         const listRow = res[1]?.results?.[0] as { id: string, deleted_at: string | null } | undefined
-        const member = res[2]?.results?.[0] as { role: string } | undefined
+        const member = res[2]?.results?.[0] as { role: string, is_admin: number } | undefined
         if (!listRow || listRow.deleted_at !== null || !member)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (member.role !== 'owner')
+        if (member.role !== 'owner' && !member.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
         const inviteRow = res[3]?.results?.[0] as RawSharedInviteRow | undefined
@@ -1294,7 +1295,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .prepare(`SELECT id, deleted_at FROM shared_lists WHERE id = ?`)
             .bind(listId),
           db
-            .prepare(`SELECT role FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
+            .prepare(`SELECT role, is_admin FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
             .bind(listId, uid),
           db
             .prepare(
@@ -1304,7 +1305,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                  SELECT 1 FROM shared_lists l
                  JOIN shared_list_members m ON m.list_id = l.id
                  WHERE l.id = ? AND l.deleted_at IS NULL
-                   AND m.uid = ? AND m.removed_at IS NULL AND m.role = 'owner'
+                   AND m.uid = ? AND m.removed_at IS NULL AND (m.role = 'owner' OR m.is_admin = 1)
                )
                ORDER BY created_at DESC, id ASC`,
             )
@@ -1312,10 +1313,10 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         ])
 
         const listRow = res[0]?.results?.[0] as { id: string, deleted_at: string | null } | undefined
-        const member = res[1]?.results?.[0] as { role: string } | undefined
+        const member = res[1]?.results?.[0] as { role: string, is_admin: number } | undefined
         if (!listRow || listRow.deleted_at !== null || !member)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (member.role !== 'owner')
+        if (member.role !== 'owner' && !member.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
         const inviteRows = (res[2]?.results ?? []) as unknown as RawSharedInviteRow[]
@@ -1339,7 +1340,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                    SELECT 1 FROM shared_lists l
                    JOIN shared_list_members m ON m.list_id = l.id
                    WHERE l.id = ? AND l.deleted_at IS NULL
-                     AND m.uid = ? AND m.removed_at IS NULL AND m.role = 'owner'
+                     AND m.uid = ? AND m.removed_at IS NULL AND (m.role = 'owner' OR m.is_admin = 1)
                  )`,
             )
             .bind(nowIso, attemptId, inviteId, listId, listId, uid),
@@ -1347,7 +1348,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .prepare(`SELECT id, deleted_at FROM shared_lists WHERE id = ?`)
             .bind(listId),
           db
-            .prepare(`SELECT role FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
+            .prepare(`SELECT role, is_admin FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
             .bind(listId, uid),
           db
             .prepare(`SELECT last_attempt_id FROM shared_list_invites WHERE id = ? AND list_id = ?`)
@@ -1355,10 +1356,10 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         ])
 
         const listRow = res[1]?.results?.[0] as { id: string, deleted_at: string | null } | undefined
-        const member = res[2]?.results?.[0] as { role: string } | undefined
+        const member = res[2]?.results?.[0] as { role: string, is_admin: number } | undefined
         if (!listRow || listRow.deleted_at !== null || !member)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (member.role !== 'owner')
+        if (member.role !== 'owner' && !member.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
         const inv = res[3]?.results?.[0] as { last_attempt_id: string | null } | undefined
@@ -1510,7 +1511,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                WHERE i.token_hash = ? AND i.last_attempt_id = ?
                ON CONFLICT(list_id, uid) DO UPDATE SET
                  membership_instance_id = excluded.membership_instance_id,
-                 role = 'editor',
+                 role = 'editor', is_admin = 0,
                  joined_at = excluded.joined_at,
                  removed_at = NULL,
                  updated_at = excluded.updated_at`,
@@ -1579,7 +1580,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                  l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
                  l.allow_collaborator_delete, l.group_tags_json,
                  l.created_at, l.updated_at, l.deleted_at,
-                 m.role, m.membership_instance_id,
+                 m.role, m.is_admin, m.membership_instance_id,
                  (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
                  (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') = 'completed') AS completed_task_count,
                  (SELECT COUNT(*) FROM shared_list_members am WHERE am.list_id = l.id AND am.removed_at IS NULL) AS member_count
@@ -1643,6 +1644,32 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
       })
     },
 
+    async setSharedAdmin(uid, listId, targetUid, enabled, revision, nowIso) {
+      return guard(async () => {
+        const attempt = crypto.randomUUID()
+        const result = await db.batch([
+          db.prepare(`UPDATE shared_lists SET list_revision = list_revision + 1, updated_at = ?, attempt_id = ?
+            WHERE id = ? AND owner_uid = ? AND deleted_at IS NULL AND CAST(list_revision AS TEXT) = ?
+              AND EXISTS (SELECT 1 FROM shared_list_members WHERE list_id = ? AND uid = ? AND role = 'editor' AND removed_at IS NULL)`)
+            .bind(nowIso, attempt, listId, uid, revision, listId, targetUid),
+          db.prepare(`UPDATE shared_list_members SET is_admin = ?, updated_at = ?
+            WHERE list_id = ? AND uid = ? AND EXISTS (SELECT 1 FROM shared_lists WHERE id = ? AND attempt_id = ?)`)
+            .bind(Number(enabled), nowIso, listId, targetUid, listId, attempt),
+          db.prepare('SELECT attempt_id FROM shared_lists WHERE id = ? AND owner_uid = ? AND deleted_at IS NULL').bind(listId, uid),
+          db.prepare('SELECT uid FROM shared_list_members WHERE list_id = ? AND removed_at IS NULL').bind(listId),
+        ])
+        const list = result[2]?.results?.[0] as { attempt_id: string } | undefined
+        if (!list)
+          return { status: 'forbidden' }
+        if (list.attempt_id !== attempt)
+          return { status: 'conflict' }
+        return {
+          status: 'ok',
+          notifyUids: (result[3]?.results as Array<{ uid: string }>).map(row => row.uid),
+        }
+      })
+    },
+
     async removeSharedMember(uid, listId, targetUid, nowIso) {
       return guard(async () => {
         const effectiveTarget = targetUid === 'me'
@@ -1665,7 +1692,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
                  AND EXISTS (
                    SELECT 1 FROM shared_list_members actor
                    WHERE actor.list_id = ? AND actor.uid = ? AND actor.removed_at IS NULL
-                     AND (? = ? OR actor.role = 'owner')
+                     AND (? = ? OR actor.role = 'owner' OR (actor.is_admin = 1 AND shared_list_members.is_admin = 0))
                  )`,
             )
             .bind(
@@ -1695,7 +1722,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
             .prepare(`SELECT id, deleted_at, attempt_id FROM shared_lists WHERE id = ?`)
             .bind(listId),
           db
-            .prepare(`SELECT role FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
+            .prepare(`SELECT role, is_admin FROM shared_list_members WHERE list_id = ? AND uid = ? AND removed_at IS NULL`)
             .bind(listId, uid),
           db
             .prepare(`SELECT role, removed_at FROM shared_list_members WHERE list_id = ? AND uid = ?`)
@@ -1721,7 +1748,7 @@ export function createD1SharedStore<S extends D1PreparedStatementLike<S>>(
         ])
 
         const listRow = res[3]?.results?.[0] as { id: string, deleted_at: string | null, attempt_id: string | null } | undefined
-        const actor = res[4]?.results?.[0] as { role: string } | undefined
+        const actor = res[4]?.results?.[0] as { role: string, is_admin: number } | undefined
         if (!listRow || listRow.deleted_at !== null)
           return { status: 'forbidden', error: 'not_a_member' }
 

@@ -230,6 +230,10 @@ export function createPostgresSharedStore(
       )
     },
 
+    async setSharedAdmin(uid, listId, targetUid, enabled, revision) {
+      return runSharedFn(uid, 'select todo_sync.shared_member_admin($1::uuid, $2::text, $3::boolean, $4::text) as result', [listId, targetUid, enabled, revision])
+    },
+
     async removeSharedMember(uid, listId, targetUid) {
       return runSharedFn(
         uid,

@@ -68,7 +68,7 @@ struct SharedHelpSheet: View {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("拥有者与协作者权限清晰")
                                 .font(.subheadline.weight(.semibold))
-                            Text("所有人均可增改待办、完成与指派负责人；默认仅清单拥有者或该待办创建者可删（拥有者可在「成员与共享」中开启允许协作者删除任意待办）；仅拥有者可重命名、管理/撤销邀请、移除成员或解散清单。")
+                            Text("所有成员都能新增、修改、完成和指派待办。普通成员默认只能删除自己创建的待办。拥有者和管理员可以删除任意待办、管理邀请和移除普通成员。仅拥有者可以授权或撤销管理员、调整清单设置和解散清单。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

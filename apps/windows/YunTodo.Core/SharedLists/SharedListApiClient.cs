@@ -60,6 +60,7 @@ public interface ISharedListApiClient
     Task<IReadOnlyList<SharedInviteSummary>> ListInvitesAsync(string listId, string expectedSubject, CancellationToken cancellationToken = default);
     Task<CreatedSharedInvite> CreateInviteAsync(string listId, int? expiresInHours, int? maxUses, string expectedSubject, CancellationToken cancellationToken = default);
     Task RevokeInviteAsync(string listId, string inviteId, string expectedSubject, CancellationToken cancellationToken = default);
+    Task SetAdminAsync(string listId, string targetUid, bool isAdmin, string listRevision, string expectedSubject, CancellationToken cancellationToken = default);
     Task RemoveMemberAsync(string listId, string targetUid, string expectedSubject, CancellationToken cancellationToken = default);
     Task<SharedInvitePreview> PreviewInviteAsync(string token, string expectedSubject, CancellationToken cancellationToken = default);
     Task<JoinSharedInviteResult> JoinInviteAsync(
@@ -308,6 +309,17 @@ public sealed class HttpSharedListApiClient : ISharedListApiClient
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task SetAdminAsync(string listId, string targetUid, bool isAdmin, string listRevision, string expectedSubject, CancellationToken cancellationToken = default)
+    {
+        var escapedListId = Uri.EscapeDataString(listId);
+        var escapedUid = Uri.EscapeDataString(targetUid);
+        _ = await SendJsonAsync<object, OkResponse>(
+            HttpMethod.Patch,
+            $"/v1/shared-lists/{escapedListId}/members/{escapedUid}",
+            body: new { isAdmin, listRevision },
+            expectedSubject,
+            cancellationToken).ConfigureAwait(false);
+    }
     public async Task RemoveMemberAsync(string listId, string targetUid, string expectedSubject, CancellationToken cancellationToken = default)
     {
         var escapedListId = Uri.EscapeDataString(listId);

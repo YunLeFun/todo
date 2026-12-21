@@ -347,7 +347,7 @@ struct MacShareManageSheet: View {
             )
 
             Form {
-                if isOwner {
+                if isOwner || current.list.isAdmin == true {
                     Section("邀请协作者") {
                         Button {
                             Task { await createInvite() }
@@ -535,6 +535,7 @@ struct MacShareManageSheet: View {
                                 Text(
                                     member.role == .owner
                                         ? "拥有者 · 可管理成员与删除任意待办"
+                                        : member.isAdmin == true ? "管理员 · 可管理普通成员与删除任意待办"
                                         : (current.list.allowCollaboratorDelete
                                             ? "协作者 · 可增改完成与删除任意待办"
                                             : "协作者 · 可增改完成与删除自己创建")
@@ -543,7 +544,26 @@ struct MacShareManageSheet: View {
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            if isOwner && member.role != .owner && member.uid != store.activeUid {
+                            if isOwner && member.role != .owner {
+                                Button(member.isAdmin == true ? "撤销管理员" : "设为管理员") {
+                                    Task {
+                                        isBusy = true
+                                        defer { isBusy = false }
+                                        do {
+                                            try await store.setAdmin(
+                                                listId: listId, targetUid: member.uid,
+                                                isAdmin: member.isAdmin != true, listRevision: current.list.listRevision
+                                            )
+                                        } catch {
+                                            errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(isBusy)
+                                .accessibilityIdentifier("shared.admin.\(member.uid)")
+                            }
+                            if (isOwner || (current.list.isAdmin == true && member.isAdmin != true)) && member.role != .owner && member.uid != store.activeUid {
                                 Button("移除", role: .destructive) {
                                     memberPendingRemoval = member
                                 }
@@ -586,7 +606,7 @@ struct MacShareManageSheet: View {
         .padding(20)
         .frame(width: 520, height: 580)
         .task(id: listId) {
-            if isOwner {
+            if isOwner || current.list.isAdmin == true {
                 await store.loadInvites(listId: listId)
             }
         }
@@ -712,7 +732,7 @@ struct MacShareManageSheet: View {
                 }
 
                 HStack(spacing: 8) {
-                    Text(isOwner ? "拥有者" : "协作者")
+                    Text(isOwner ? "拥有者" : (snapshot.list.isAdmin == true ? "管理员" : "协作者"))
                         .font(.caption2.weight(.semibold))
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -1154,7 +1174,7 @@ struct MacSharedHelpSheet: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Label("分工权限清晰", systemImage: "person.2.badge.key")
                         .font(.caption.weight(.semibold))
-                    Text("成员均可增改待办与完成；默认仅拥有者或创建者可删（拥有者可在「分享与成员」开启协作者删除权限）；仅拥有者可管理邀请与成员。")
+                    Text("所有成员都能新增、修改、完成和指派待办。普通成员默认只能删除自己创建的待办。拥有者和管理员可以删除任意待办、管理邀请和移除普通成员。仅拥有者可以授权或撤销管理员、调整清单设置和解散清单。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

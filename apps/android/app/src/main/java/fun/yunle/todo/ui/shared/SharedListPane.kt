@@ -325,7 +325,7 @@ fun SharedListPane(
                             overflow = TextOverflow.Ellipsis,
                         )
                         val memberCount = snapshot?.members?.count { it.active } ?: summary?.memberCount ?: 1
-                        val roleLabel = if ((snapshot?.list?.role ?: summary?.role) == SharedListRole.OWNER) "拥有者" else "协作者"
+                        val roleLabel = if ((snapshot?.list?.role ?: summary?.role) == SharedListRole.OWNER) "拥有者" else if ((snapshot?.list?.isAdmin ?: summary?.isAdmin) == true) "管理员" else "协作者"
                         Text(
                             text = "$memberCount 位成员 · $roleLabel",
                             style = MaterialTheme.typography.labelSmall,
@@ -644,7 +644,7 @@ fun SharedListPane(
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = if (snapshot.list.role == SharedListRole.OWNER) "拥有者 · ${activeMembers.size} 位成员" else "协作者 · ${activeMembers.size} 位成员",
+                                        text = if (snapshot.list.role == SharedListRole.OWNER) "拥有者 · ${activeMembers.size} 位成员" else if (snapshot.list.isAdmin) "管理员 · ${activeMembers.size} 位成员" else "协作者 · ${activeMembers.size} 位成员",
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                     )
                                     Text(

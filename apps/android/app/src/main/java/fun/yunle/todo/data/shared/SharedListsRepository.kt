@@ -625,6 +625,21 @@ class SharedListsRepository(
         }
     }
 
+    suspend fun setAdmin(listId: String, targetUid: String, isAdmin: Boolean, listRevision: String) {
+        val (uid, sessionId, startEpoch) = synchronized(lock) {
+            val s = _state.value
+            val u = s.activeUid ?: throw SharedApiException(401, "not_authenticated", "请先登录")
+            Triple(u, s.activeSessionId, sessionEpoch)
+        }
+        apiClient.setAdmin(listId, targetUid, isAdmin, listRevision, uid, sessionId)
+        synchronized(lock) {
+            ensureSameSessionLocked(uid, sessionId, startEpoch)
+            inventoryRequestSeq += 1
+        }
+        refreshSnapshot(listId, force = true)
+        refreshInventory(expectedUid = uid, expectedSessionId = sessionId)
+    }
+
     suspend fun removeMember(listId: String, targetUid: String) {
         val (uid, sessionId, startEpoch) = synchronized(lock) {
             val s = _state.value
@@ -884,6 +899,7 @@ class SharedListsRepository(
         return lists.map { item ->
             if (item.id == snapshot.list.id) {
                 item.copy(
+                    isAdmin = snapshot.list.isAdmin,
                     title = snapshot.list.title,
                     listRevision = snapshot.list.listRevision,
                     updatedAt = snapshot.list.updatedAt,

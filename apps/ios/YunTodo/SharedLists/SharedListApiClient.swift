@@ -116,6 +116,13 @@ nonisolated protocol SharedListApiClientProtocol: Sendable {
         expectedSessionId: String?
     ) async throws
 
+    func setAdmin(
+        listId: String,
+        targetUid: String, isAdmin: Bool, listRevision: String,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws
+
     func removeMember(
         listId: String,
         targetUid: String,
@@ -442,6 +449,20 @@ nonisolated final class URLSessionSharedListApiClient: SharedListApiClientProtoc
             method: "DELETE",
             path: "/v1/shared-lists/\(escapedListId)/invites/\(escapedInviteId)",
             body: Optional<Int>.none,
+            expectedUid: expectedUid,
+            expectedSessionId: expectedSessionId
+        )
+    }
+
+    func setAdmin(listId: String, targetUid: String, isAdmin: Bool, listRevision: String, expectedUid: String?, expectedSessionId: String?) async throws {
+        struct Body: Encodable { let isAdmin: Bool; let listRevision: String }
+        struct Response: Decodable { let ok: Bool }
+        let escapedListId = listId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? listId
+        let escapedTarget = targetUid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? targetUid
+        let _: Response = try await requestJSON(
+            method: "PATCH",
+            path: "/v1/shared-lists/\(escapedListId)/members/\(escapedTarget)",
+            body: Body(isAdmin: isAdmin, listRevision: listRevision),
             expectedUid: expectedUid,
             expectedSessionId: expectedSessionId
         )

@@ -23,6 +23,7 @@ export interface RawSharedListRow {
 
 export interface RawSharedListInventoryRow extends RawSharedListRow {
   role: string
+  is_admin?: number
   membership_instance_id: string
   active_task_count: number | string
   completed_task_count: number | string
@@ -34,6 +35,7 @@ export interface RawSharedMemberRow {
   uid: string
   membership_instance_id: string
   role: string
+  is_admin?: number
   joined_at: string
   removed_at: string | null
   updated_at: string
@@ -133,6 +135,7 @@ export function mapSharedListInventoryRow(
     role: row.role === 'owner'
       ? 'owner'
       : 'editor',
+    isAdmin: Boolean(row.is_admin),
     membershipInstanceId: row.membership_instance_id,
     listRevision: String(row.list_revision),
     allowCollaboratorDelete: Boolean(row.allow_collaborator_delete),
@@ -149,7 +152,7 @@ export function isSharedStorageMissingError(error: unknown): boolean {
   const msg = error instanceof Error
     ? error.message
     : String(error)
-  return /no such table:\s*(?:main\.)?shared_(?:user_profiles|lists|list_members|list_invites|tasks|mutations)|no such column:.*group_tags_json/i.test(msg)
+  return /no such table:\s*(?:main\.)?shared_(?:user_profiles|lists|list_members|list_invites|tasks|mutations)|no such column:.*(?:group_tags_json|is_admin)/i.test(msg)
 }
 
 export function subtractDaysIso(nowIso: string, days: number): string {
@@ -239,6 +242,7 @@ export function buildSnapshotMembers(
         : null
       return {
         uid: candidateUid,
+        isAdmin: active && Boolean(m?.is_admin),
         displayName,
         avatarUrl,
         role,

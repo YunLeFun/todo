@@ -615,6 +615,26 @@ final class SharedListsStore {
         }
     }
 
+    func setAdmin(listId: String, targetUid: String, isAdmin: Bool, listRevision: String) async throws {
+        guard let uid = activeUid else {
+            throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
+        }
+        let sessionId = activeSessionId
+        let startEpoch = sessionEpoch
+        try await apiClient.setAdmin(
+            listId: listId,
+            targetUid: targetUid,
+            isAdmin: isAdmin,
+            listRevision: listRevision,
+            expectedUid: uid,
+            expectedSessionId: sessionId
+        )
+        try ensureSameSession(uid: uid, sessionId: sessionId, startEpoch: startEpoch)
+        inventoryRequestSeq += 1
+        await refreshSnapshot(listId: listId, force: true)
+        _ = await refreshInventory()
+    }
+
     func removeMember(listId: String, targetUid: String) async throws {
         guard let uid = activeUid else {
             throw SharedApiError(status: 401, code: "not_authenticated", message: "请先登录")
@@ -836,6 +856,7 @@ final class SharedListsStore {
         let activeMembers = snapshot.members.filter(\.active)
         if let idx = lists.firstIndex(where: { $0.id == snapshot.list.id }) {
             var item = lists[idx]
+            item.isAdmin = snapshot.list.isAdmin
             item.title = snapshot.list.title
             item.listRevision = snapshot.list.listRevision
             item.updatedAt = snapshot.list.updatedAt

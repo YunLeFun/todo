@@ -850,7 +850,7 @@ async function handleOverwriteFromConflict() {
       <button
         type="button"
         :disabled="!canDelete || deleting"
-        :title="canDelete ? '删除此待办' : '仅清单主人或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除）'"
+        :title="canDelete ? '删除此待办' : '仅清单主人、管理员或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除）'"
         class="text-xs px-3 py-1.5 rounded-ylf-sm inline-flex gap-1.5 cursor-pointer transition items-center disabled:opacity-50 disabled:cursor-not-allowed"
         :class="canDelete ? 'text-danger-text bg-danger-soft hover:bg-danger/15' : 'text-fg-subtle bg-fg/5'"
         @click="handleDeleteTask"

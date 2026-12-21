@@ -68,7 +68,7 @@ struct ShareManageSheet: View {
                     activeMembers: activeMembers
                 )
 
-                if isOwner {
+                if isOwner || currentSnapshot.list.isAdmin == true {
                     inviteSection(snapshot: currentSnapshot)
 
                     if store.loadingInviteIds.contains(listId) || !invites.isEmpty {
@@ -77,7 +77,7 @@ struct ShareManageSheet: View {
                 }
 
                 membersSection(
-                    activeMembers: activeMembers,
+                    list: currentSnapshot.list,                    activeMembers: activeMembers,
                     isOwner: isOwner,
                     allowCollaboratorDelete: currentSnapshot.list.allowCollaboratorDelete
                 )
@@ -112,7 +112,7 @@ struct ShareManageSheet: View {
                 }
             }
             .task(id: listId) {
-                if currentSnapshot.list.role == .owner {
+                if currentSnapshot.list.role == .owner || currentSnapshot.list.isAdmin == true {
                     await store.loadInvites(listId: listId)
                 }
             }
@@ -227,7 +227,7 @@ struct ShareManageSheet: View {
 
                 VStack(spacing: 4) {
                     HStack(spacing: 8) {
-                        Text(isOwner ? "拥有者" : "协作者")
+                        Text(isOwner ? "拥有者" : (snapshot.list.isAdmin == true ? "管理员" : "协作者"))
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 9)
                             .padding(.vertical, 3)
@@ -560,6 +560,7 @@ struct ShareManageSheet: View {
 
     @ViewBuilder
     private func membersSection(
+        list: SharedListHeader,
         activeMembers: [SharedListMember],
         isOwner: Bool,
         allowCollaboratorDelete: Bool
@@ -593,6 +594,7 @@ struct ShareManageSheet: View {
                         Text(
                             member.role == .owner
                                 ? "拥有者 · 可管理成员与删除任意待办"
+                                : member.isAdmin == true ? "管理员 · 可管理普通成员与删除任意待办"
                                 : (allowCollaboratorDelete
                                     ? "协作者 · 可增改完成与删除任意待办"
                                     : "协作者 · 可增改完成与删除自己创建")
@@ -603,7 +605,26 @@ struct ShareManageSheet: View {
 
                     Spacer()
 
-                    if isOwner && member.role != .owner && member.uid != store.activeUid {
+                    if isOwner && member.role != .owner {
+                        Button(member.isAdmin == true ? "撤销管理员" : "设为管理员") {
+                            Task {
+                                isBusy = true
+                                defer { isBusy = false }
+                                do {
+                                    try await store.setAdmin(
+                                        listId: listId, targetUid: member.uid,
+                                        isAdmin: member.isAdmin != true, listRevision: list.listRevision
+                                    )
+                                } catch {
+                                    errorMessage = error.localizedDescription
+                                }
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(isBusy)
+                        .accessibilityIdentifier("shared.admin.\(member.uid)")
+                    }
+                    if (isOwner || (list.isAdmin == true && member.isAdmin != true)) && member.role != .owner && member.uid != store.activeUid {
                         Button("移除", role: .destructive) {
                             memberPendingRemoval = member
                         }
@@ -615,7 +636,7 @@ struct ShareManageSheet: View {
                 }
                 .padding(.vertical, 2)
                 .swipeActions(edge: .trailing) {
-                    if isOwner && member.role != .owner && member.uid != store.activeUid {
+                    if (isOwner || (list.isAdmin == true && member.isAdmin != true)) && member.role != .owner && member.uid != store.activeUid {
                         Button("移除", role: .destructive) {
                             memberPendingRemoval = member
                         }

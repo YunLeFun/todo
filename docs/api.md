@@ -121,7 +121,7 @@ pnpm docs:openapi
 - **`GET /v1/shared-lists/{listId}/snapshot`**：支持 `If-None-Match` / `ETag` 与 `?knownRevision=` 协商；未变更返回 `304 Not Modified`，非成员或已解散清单统一返回 `403 not_a_member`。
 - **`POST /v1/shared-lists/{listId}/mutations`**：绑定 `membershipInstanceId`、单任务 `expectedVersion` 乐观锁与 `mutationId` 幂等键，并由服务端校验严格字段白名单（支持 `tags` 标签数组：最多 10 个、单个不超过 32 字符；更新时省略 `tags` 保留现有标签，显式传 `[]` 清空）及防误删权限（默认 `editor` 仅可删除自己提出的待办；当清单 `allowCollaboratorDelete = true` 时，活跃协作者也可删除他人待办）。
 - **`POST /v1/shared-lists/{listId}/invites`** / **`POST /v1/shared-invites/preview`** / **`POST /v1/shared-invites/join`**：邀请口令仅通过 URL Fragment（`/join#token=<token>`）与 `POST` JSON 请求体传递（不写入 URL Path 或 Query，避免经由 HTTP 请求头或网关/CDN 访问日志泄露），并在 `GET /v1/todos/events` 中通过无载荷的 `shared_lists_changed` SSE 帧尽力加速前景刷新。
-- **部署顺序**：升级包含共享清单与任务标签的后端前须先执行数据库迁移（SQLite/D1 `0005_shared_lists.sql` ~ `0009_shared_list_group_tags.sql` 或 PostgreSQL `20261214000000_shared_lists.sql` ~ `20261214050000_shared_list_group_tags.sql`）；**开启客户端共享标签写入前应先完成服务端升级与迁移**，未执行共享清单迁移时相关接口返回 `503 shared_storage_not_ready`，不影响个人待办主链路。
+- **部署顺序**：升级包含共享清单与任务标签的后端前须先执行数据库迁移（SQLite/D1 `0005_shared_lists.sql` ~ `0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql` 或 PostgreSQL `20261214000000_shared_lists.sql` ~ `20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`）；**开启客户端共享标签写入前应先完成服务端升级与迁移**，未执行共享清单迁移时相关接口返回 `503 shared_storage_not_ready`，不影响个人待办主链路。
 
 ### 4.6 错误码约定
 
@@ -140,8 +140,8 @@ pnpm docs:openapi
 
 ## 5. 数据库迁移与微软待办导入工具
 
-- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
-- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`，Node 本地 SQLite 启动时自动按序应用）。
+- **PostgreSQL 生产 Schema**：[apps/server/migrations/postgres/](../apps/server/migrations/postgres/)（按文件名顺序使用 schema owner `todo_sync_owner` 执行 `20261130051500_todo_sync.sql`、`20261130080000_todo_import.sql`、`20261201160000_todo_list_groups.sql`、`20261207170000_todo_integrations.sql`、`20261207180000_microsoft_todo_integration.sql`、`20261207190000_todo_attachments.sql`、`20261208170000_todo_entitlements_limit.sql`、`20261214000000_shared_lists.sql`、`20261214010000_shared_task_categories.sql`、`20261214020000_shared_list_collaborator_delete.sql`、`20261214030000_shared_profile_avatar.sql`、`20261214040000_rename_categories_to_tags.sql`、`20261214050000_shared_list_group_tags.sql`、`20261221010000_shared_list_admin.sql`，亦可使用 `pnpm server:migrate:pg -- --only <filename>` 增量执行）。
+- **SQLite / D1 Schema**：[apps/server/migrations/](../apps/server/migrations/)（`0001_init.sql`、`0002_integrations.sql`、`0003_microsoft_todo.sql`、`0004_attachments.sql`、`0005_shared_lists.sql`、`0006_shared_list_collaborator_delete.sql`、`0007_shared_profile_avatar.sql`、`0008_rename_categories_to_tags.sql`、`0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`，Node 本地 SQLite 启动时自动按序应用）。
 - **微软 To Do 备份与导入脚本**：[export-microsoft-todo.mjs](../scripts/export-microsoft-todo.mjs) 与 [import-todo-backup.mjs](../scripts/import-todo-backup.mjs)。
 
 ## 账户余额与明细
@@ -206,3 +206,10 @@ pnpm docs:openapi
 - `503`：会员校验不可用、DeepSeek 未配置或云端识图未开启（`error: "smart_add_image_unavailable"`）
 
 iOS 开启「同步到系统日历」并授权后，保存或同步到本机的未完成待办会联动到「云待办」日历。有提醒时间的显示为 30 分钟日程，只有截止日期的显示为全天，无日期的不写入。提醒通知由云待办安排，需另行允许通知。建议同一日历账户仅在一台设备开启。
+
+
+### 共享清单管理员
+
+创建者自动拥有全部权限。仅创建者能调用 `PATCH /v1/shared-lists/{listId}/members/{targetUid}`（`todos:write`），提交 `{"isAdmin":true,"listRevision":"当前清单版本"}` 授权，传 false 撤销。返回 409 时请刷新后重新确认。管理员保留 `role=editor`，另有 `isAdmin=true`，可管理邀请、移除普通成员和删除任意待办。退出后重新加入恢复普通成员身份。授权、解散及清单设置仍由创建者管理。
+
+所有有效成员均可修改待办。普通成员默认只能删除自己创建的待办，创建者可以开放全员删除。共享快照中每项待办的 `canDelete` 表示当前账号的删除权限，提交时服务端会再次校验。

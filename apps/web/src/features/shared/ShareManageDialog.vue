@@ -52,6 +52,8 @@ const snapshot = computed(() => (
 ))
 const currentTitle = computed(() => snapshot.value?.list.title ?? summary.value?.title ?? '')
 const isOwner = computed(() => (snapshot.value?.list.role ?? summary.value?.role) === 'owner')
+const canManage = computed(() => isOwner.value || (snapshot.value?.list.isAdmin ?? summary.value?.isAdmin))
+const changingAdmin = shallowRef(false)
 const allowCollaboratorDelete = computed(() => Boolean(snapshot.value?.list.allowCollaboratorDelete ?? summary.value?.allowCollaboratorDelete))
 const activeMembers = computed(() => (snapshot.value?.members ?? []).filter(m => m.active))
 const visibleHeroMembers = computed(() => activeMembers.value.slice(0, 4))
@@ -103,7 +105,7 @@ watch(
       return
     if (loadedSnapshot?.list.title)
       renameTitle.value = loadedSnapshot.list.title
-    if ((loadedSnapshot?.list.role ?? summary.value?.role) === 'owner') {
+    if (canManage.value) {
       invitesLoading.value = true
       try {
         await sharedStore.loadInvites(nextListId).catch(() => [])
@@ -144,7 +146,7 @@ async function handleToggleCollaboratorDelete() {
       showToast({
         message: nextValue
           ? '已允许协作者删除任意待办'
-          : '已恢复仅拥有者或提出人可删除',
+          : '已恢复仅拥有者、管理员或提出人可删除',
         tone: 'success',
       })
     }
@@ -163,7 +165,7 @@ async function handleToggleCollaboratorDelete() {
 }
 
 async function handleCreateInvite() {
-  if (!props.listId || !isOwner.value || creatingInvite.value)
+  if (!props.listId || !canManage.value || creatingInvite.value)
     return
   creatingInvite.value = true
   const capturedRule = currentRuleLabel.value
@@ -228,10 +230,26 @@ async function shareInviteLink(url: string) {
 }
 
 async function handleRevokeInvite(inviteId: string) {
-  if (!props.listId || !isOwner.value)
+  if (!props.listId || !canManage.value)
     return
   await sharedStore.revokeInvite(props.listId, inviteId)
   showToast({ message: '已撤销该邀请链接', tone: 'default' })
+}
+
+async function handleAdmin(targetUid: string, isAdmin: boolean) {
+  const list = snapshot.value?.list
+  if (!list || !isOwner.value || changingAdmin.value)
+    return
+  changingAdmin.value = true
+  try {
+    await sharedStore.setAdmin(list.id, targetUid, isAdmin, list.listRevision)
+  }
+  catch {
+    showToast({ message: '授权未完成，请刷新清单后重试', tone: 'warning' })
+  }
+  finally {
+    changingAdmin.value = false
+  }
 }
 
 async function handleRemoveMember(targetUid: string) {
@@ -390,7 +408,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
                     class="text-[11px] font-semibold px-2 py-0.5 rounded-full"
                     :class="isOwner ? 'bg-brand/12 text-brand' : 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'"
                   >
-                    {{ isOwner ? '拥有者' : '协作者' }}
+                    {{ isOwner ? '拥有者' : canManage ? '管理员' : '协作者' }}
                   </span>
                   <span class="text-xs text-fg-muted">
                     {{ activeMembers.length }} 位成员{{ isOwner && activeMembers.length === 1 ? ' · 发个链接邀请伙伴一起推进' : '' }}
@@ -401,7 +419,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
           </div>
 
           <!-- Invite Collaborators -->
-          <section v-if="isOwner" class="p-3.5 border border-border rounded-ylf bg-bg-soft/40 space-y-3">
+          <section v-if="canManage" class="p-3.5 border border-border rounded-ylf bg-bg-soft/40 space-y-3">
             <div class="flex gap-2 items-center justify-between">
               <div>
                 <h3 class="text-xs text-fg font-semibold">
@@ -607,7 +625,7 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
                     <div class="text-[11px] text-fg-muted">
                       {{ member.role === 'owner'
                         ? '拥有者 · 可管理成员与删除任意待办'
-                        : (allowCollaboratorDelete
+                        : member.isAdmin ? '管理员 · 可管理普通成员与删除任意待办' : (allowCollaboratorDelete
                           ? '协作者 · 可新增编辑与删除任意待办'
                           : '协作者 · 可新增编辑与删除自己提出的待办') }}
                     </div>
@@ -615,7 +633,17 @@ function memberDisplayName(displayName?: string | null, memberUid?: string): str
                 </div>
 
                 <button
-                  v-if="isOwner && member.role !== 'owner'"
+                  v-if="isOwner && member.role === 'editor'"
+                  type="button"
+                  class="text-xs text-primary cursor-pointer"
+                  :data-testid="`shared.admin.${member.uid}`"
+                  :disabled="changingAdmin"
+                  @click="handleAdmin(member.uid, !member.isAdmin)"
+                >
+                  {{ member.isAdmin ? '撤销管理员' : '设为管理员' }}
+                </button>
+                <button
+                  v-if="(isOwner || (canManage && !member.isAdmin)) && member.role === 'editor'"
                   type="button"
                   class="text-xs text-danger-text px-2 py-1 rounded-ylf-xs cursor-pointer hover:bg-danger-soft"
                   @click="handleRemoveMember(member.uid)"

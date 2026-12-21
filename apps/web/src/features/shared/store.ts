@@ -45,13 +45,13 @@ function parseRevisionBigInt(rev: string | null | undefined): bigint {
 }
 
 export function canDeleteSharedTask(
-  list: Pick<SharedListSummary | SharedListSnapshotHeader, 'role' | 'allowCollaboratorDelete'> | null | undefined,
+  list: Pick<SharedListSummary | SharedListSnapshotHeader, 'role' | 'isAdmin' | 'allowCollaboratorDelete'> | null | undefined,
   task: Pick<SharedTaskRecord, 'createdByUid'> | null | undefined,
   currentUid: string | null | undefined,
 ): boolean {
   if (!list || !task)
     return false
-  if (list.role === 'owner' || Boolean(list.allowCollaboratorDelete))
+  if (list.role === 'owner' || list.isAdmin || Boolean(list.allowCollaboratorDelete))
     return true
   return Boolean(currentUid && task.createdByUid === currentUid)
 }
@@ -604,6 +604,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           ...item,
           title: result.snapshot.list.title,
           role: result.snapshot.list.role,
+          isAdmin: result.snapshot.list.isAdmin,
           membershipInstanceId: result.snapshot.list.membershipInstanceId,
           listRevision: result.snapshot.list.listRevision,
           allowCollaboratorDelete: Boolean(result.snapshot.list.allowCollaboratorDelete),
@@ -800,6 +801,25 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     return true
   }
 
+  async function setAdmin(listId: string, targetUid: string, isAdmin: boolean, listRevision: string): Promise<boolean> {
+    const scope = ensureScopeMatches()
+    if (!scope)
+      return false
+    if (!checkOnline()) {
+      showToast({ message: '共享清单需要联网操作', tone: 'warning' })
+      return false
+    }
+    await getClient().setAdmin(listId, targetUid, isAdmin, listRevision, {
+      expectedUid: scope.uid,
+      expectedSessionId: scope.sessionId,
+    })
+    if (currentScope()?.key !== scope.key)
+      return false
+    await refreshSnapshot(listId, { force: true })
+    await refreshInventory()
+    return true
+  }
+
   async function leaveOrRemoveMember(listId: string, targetUid: string): Promise<boolean> {
     const scope = ensureScopeMatches()
     if (!scope)
@@ -988,7 +1008,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
           return null
         }
         if (error.code === 'forbidden_delete') {
-          showToast({ message: '仅清单主人或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除权限）', tone: 'warning' })
+          showToast({ message: '仅清单主人、管理员或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除权限）', tone: 'warning' })
           return null
         }
         if (error.code === 'membership_changed') {
@@ -1197,6 +1217,7 @@ export const useSharedListsStore = defineStore('shared-lists', () => {
     renameSharedListTag,
     renameSharedList,
     deleteSharedList,
+    setAdmin,
     leaveOrRemoveMember,
     mutateTask,
     canDeleteTask,

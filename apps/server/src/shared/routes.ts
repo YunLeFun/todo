@@ -479,7 +479,15 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
       }
 
       c.header('ETag', `"${result.snapshot.list.listRevision}"`)
-      return c.json(result.snapshot, 200)
+      const { list, tasks } = result.snapshot
+      const canDeleteAll = list.role === 'owner' || list.isAdmin || list.allowCollaboratorDelete
+      return c.json({
+        ...result.snapshot,
+        tasks: tasks.map(task => ({
+          ...task,
+          canDelete: task.value !== null && (canDeleteAll || task.createdByUid === uid),
+        })),
+      }, 200)
     }
     catch (error) {
       const handled = handleStoreError(c, error, uid)
@@ -536,7 +544,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
 
       if (result.status === 'forbidden') {
         const message = result.error === 'forbidden_delete'
-          ? '仅清单主人或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除权限）'
+          ? '仅清单主人、管理员或该待办的提出人可删除（拥有者可在共享设置中开启协作者删除权限）'
           : '你已不在该共享清单中'
         return sendJsonError(c, 403, result.error, { message }, uid)
       }
@@ -631,7 +639,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
 
       if (result.status === 'forbidden') {
         const message = result.error === 'owner_required'
-          ? '仅清单主人可以创建邀请链接'
+          ? '仅清单主人或管理员可以创建邀请链接'
           : '你已不在该共享清单中'
         return sendJsonError(c, 403, result.error, { message }, uid)
       }
@@ -677,7 +685,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
       const result = await options.store.listSharedInvites(uid, listId, nowIso())
       if (result.status === 'forbidden') {
         const message = result.error === 'owner_required'
-          ? '仅清单主人可以查看邀请链接列表'
+          ? '仅清单主人或管理员可以查看邀请链接列表'
           : '你已不在该共享清单中'
         return sendJsonError(c, 403, result.error, { message }, uid)
       }
@@ -768,7 +776,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
       const result = await options.store.revokeSharedInvite(uid, listId, inviteId, nowIso())
       if (result.status === 'forbidden') {
         const message = result.error === 'owner_required'
-          ? '仅清单主人可以撤销邀请链接'
+          ? '仅清单主人或管理员可以撤销邀请链接'
           : '你已不在该共享清单中'
         return sendJsonError(c, 403, result.error, { message }, uid)
       }
@@ -838,6 +846,55 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
     }
   })
 
+  // PATCH /v1/shared-lists/:listId/members/:targetUid
+  listRoutes.patch('/:listId/members/:targetUid', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+    const uid = principalOrResp.uid
+
+    let listId: string
+    try {
+      listId = validateSharedUuid(c.req.param('listId'), 'invalid_list_id', 'listId')
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message }, uid)
+      throw error
+    }
+
+    const rawTarget = (c.req.param('targetUid') || '').trim()
+    if (!rawTarget || rawTarget.length > 128)
+      return sendJsonError(c, 400, 'invalid_target_uid', { message: '成员标识无效' }, uid)
+
+    const body = await readJsonBody(c, MAX_SHARED_META_BODY_BYTES, uid)
+    if (body instanceof Response)
+      return body
+    if (!body || typeof body !== 'object' || !('isAdmin' in body) || typeof body.isAdmin !== 'boolean'
+      || !('listRevision' in body) || typeof body.listRevision !== 'string' || !/^\d{1,20}$/.test(body.listRevision)
+      || rawTarget.includes('\0') || rawTarget === uid || rawTarget === 'me') {
+      return sendJsonError(c, 400, 'invalid_admin_change', { message: '请选择其他有效成员和当前清单版本' }, uid)
+    }
+    try {
+      const result = await options.store.setSharedAdmin(uid, listId, rawTarget, body.isAdmin, body.listRevision, nowIso())
+      if (result.status !== 'ok') {
+        if (result.status === 'forbidden')
+          return sendJsonError(c, 403, 'owner_required', { message: '仅清单创建者可设置管理员' }, uid)
+        return sendJsonError(c, 409, 'list_changed', { message: '清单已更新，请刷新后重试' }, uid)
+      }
+      options.eventHub?.publishSharedChange(result.notifyUids)
+      c.header('Yunle-Todo-Subject', uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json({ ok: true }, 200)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error, uid)
+      if (handled)
+        return handled
+      throw error
+    }
+  })
+
   // DELETE /v1/shared-lists/:listId/members/:targetUid
   listRoutes.delete('/:listId/members/:targetUid', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:write')
@@ -863,7 +920,7 @@ export function createSharedRoutes(options: CreateSharedRoutesOptions): {
       const result = await options.store.removeSharedMember(uid, listId, rawTarget, nowIso())
       if (result.status === 'forbidden') {
         const message = result.error === 'owner_required'
-          ? '仅清单主人可以移除协作成员'
+          ? '仅创建者可移除管理员，管理员可移除普通成员'
           : '你已不在该共享清单中'
         return sendJsonError(c, 403, result.error, { message }, uid)
       }

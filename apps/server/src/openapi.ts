@@ -1891,7 +1891,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       '/v1/shared-lists/{listId}/invites': {
         get: {
           tags: ['SharedLists'],
-          summary: '列出当前有效邀请链接元数据（仅清单主人）',
+          summary: '列出当前有效邀请链接元数据（清单主人或管理员）',
           operationId: 'listSharedInvites',
           security: [
             { bearerAuth: [] },
@@ -1931,7 +1931,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
         },
         post: {
           tags: ['SharedLists'],
-          summary: '生成新的共享清单邀请口令（仅清单主人，明文口令仅返回一次）',
+          summary: '生成新的共享清单邀请口令（清单主人或管理员，明文口令仅返回一次）',
           operationId: 'createSharedInvite',
           security: [
             { bearerAuth: [] },
@@ -2014,7 +2014,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
       '/v1/shared-lists/{listId}/invites/{inviteId}': {
         delete: {
           tags: ['SharedLists'],
-          summary: '撤销指定邀请链接（仅清单主人）',
+          summary: '撤销指定邀请链接（清单主人或管理员）',
           operationId: 'revokeSharedInvite',
           security: [
             { bearerAuth: [] },
@@ -2051,9 +2051,63 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
         },
       },
       '/v1/shared-lists/{listId}/members/{targetUid}': {
+        patch: {
+          tags: ['SharedLists'],
+          summary: '授予或撤销管理员权限（仅清单主人）',
+          operationId: 'setSharedAdmin',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          parameters: [
+            {
+              name: 'listId',
+              in: 'path',
+              required: true,
+              schema: { type: 'string', format: 'uuid' },
+            },
+            {
+              name: 'targetUid',
+              in: 'path',
+              required: true,
+              schema: { type: 'string' },
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: {
+                  type: 'object',
+                  required: ['isAdmin', 'listRevision'],
+                  properties: {
+                    isAdmin: { type: 'boolean' },
+                    listRevision: { type: 'string' },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '已设置管理员权限',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/OkResponse' },
+                },
+              },
+            },
+            400: { description: '参数无效' },
+            409: { description: '成员或清单版本已经变化' },
+            ...standardAuthErrors,
+          },
+        },
         delete: {
           tags: ['SharedLists'],
-          summary: '退出共享清单（targetUid=me）或移除协作成员（仅清单主人）',
+          summary: '退出共享清单（targetUid=me）或移除协作成员（管理员仅可移除普通成员）',
           operationId: 'removeSharedMember',
           security: [
             { bearerAuth: [] },
@@ -3177,6 +3231,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             'joinedAt',
           ],
           properties: {
+            isAdmin: { type: 'boolean' },
             uid: { type: 'string' },
             displayName: { type: 'string' },
             avatarUrl: {
@@ -3211,6 +3266,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             'updatedAt',
           ],
           properties: {
+            isAdmin: { type: 'boolean' },
             id: { type: 'string', format: 'uuid' },
             title: { type: 'string' },
             ownerUid: { type: 'string' },
@@ -3339,6 +3395,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             'deletedAt',
           ],
           properties: {
+            canDelete: { type: 'boolean' },
             id: { type: 'string', format: 'uuid' },
             version: { type: 'integer', minimum: 1 },
             value: {
@@ -3382,6 +3439,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 'updatedAt',
               ],
               properties: {
+                isAdmin: { type: 'boolean' },
                 id: { type: 'string', format: 'uuid' },
                 title: { type: 'string' },
                 ownerUid: { type: 'string' },

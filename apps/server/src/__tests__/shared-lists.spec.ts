@@ -34,7 +34,8 @@ const MIGRATION_GROUP_TAGS_SQL = readFileSync(
   fileURLToPath(new URL('../../migrations/0009_shared_list_group_tags.sql', import.meta.url).href),
   'utf8',
 )
-const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}\n\n${MIGRATION_RENAME_TAGS_SQL}\n\n${MIGRATION_GROUP_TAGS_SQL}`
+const ADMIN_SQL = readFileSync(fileURLToPath(new URL('../../migrations/0010_shared_list_admin.sql', import.meta.url).href), 'utf8')
+const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}\n\n${MIGRATION_RENAME_TAGS_SQL}\n\n${MIGRATION_GROUP_TAGS_SQL}\n${ADMIN_SQL}`
 
 interface TestAppOptions {
   driver: 'node-sqlite' | 'd1'
@@ -1615,6 +1616,30 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
       expect(deniedRes.status).toBe(403)
       expect((await deniedRes.json() as { error: string }).error).toBe('forbidden_delete')
 
+      const adminSnapshot = async () => (await app.request(`/v1/shared-lists/${listId}/snapshot`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })).json() as Promise<{ list: { isAdmin: boolean, listRevision: string }, members: { uid: string, isAdmin: boolean }[], tasks: { id: string, canDelete: boolean }[] }>
+      const setAdmin = (listRevision: string, isAdmin: boolean, actor = owner, target = editor) => app.request(`/v1/shared-lists/${listId}/members/${target}`, {
+        method: 'PATCH',
+        headers: { 'Authorization': `Bearer ${actor}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ isAdmin, listRevision }),
+      })
+      const beforeAdmin = await adminSnapshot()
+      expect(beforeAdmin.tasks.find(t => t.id === t1)?.canDelete).toBe(false)
+      expect((await setAdmin(beforeAdmin.list.listRevision, true, editor, 'other')).status).toBe(403)
+      expect((await setAdmin(beforeAdmin.list.listRevision, true)).status).toBe(200)
+      expect((await setAdmin(beforeAdmin.list.listRevision, false)).status).toBe(409)
+      const delegated = await adminSnapshot()
+      expect(delegated.list.isAdmin).toBe(true)
+      expect(delegated.members.find(m => m.uid === editor)?.isAdmin).toBe(true)
+      expect(delegated.tasks.find(t => t.id === t1)?.canDelete).toBe(true)
+      expect((await setAdmin(delegated.list.listRevision, true, editor, 'other')).status).toBe(403)
+      expect((await app.request(`/v1/shared-lists/${listId}/invites`, {
+        headers: { Authorization: `Bearer ${editor}` },
+      })).status).toBe(200)
+      expect((await setAdmin(delegated.list.listRevision, false)).status).toBe(200)
+      expect((await adminSnapshot()).list.isAdmin).toBe(false)
+
       // Editor cannot toggle allowCollaboratorDelete
       const editorPatch = await app.request(`/v1/shared-lists/${listId}`, {
         method: 'PATCH',
@@ -1696,6 +1721,38 @@ describe.each(['node-sqlite', 'd1'] as const)('shared lists protocol (%s)', (dri
       })
       expect(deniedAgain.status).toBe(403)
       expect((await deniedAgain.json() as { error: string }).error).toBe('forbidden_delete')
+      expect((await setAdmin((await adminSnapshot()).list.listRevision, true)).status).toBe(200)
+      const adminDelete = await app.request(`/v1/shared-lists/${listId}/mutations`, {
+        method: 'POST',
+        headers: jsonHeaders(editor),
+        body: JSON.stringify({
+          mutationId: crypto.randomUUID(),
+          taskId: t2,
+          membershipInstanceId: joined.list.membershipInstanceId,
+          expectedVersion: 1,
+          value: null,
+        }),
+      })
+      expect(adminDelete.status).toBe(200)
+
+      const other = 'u-member-third-0003'
+      const join = (uid: string) => app.request(`/v1/shared-invites/join`, {
+        method: 'POST',
+        headers: jsonHeaders(uid),
+        body: JSON.stringify({ token, displayName: 'Member' }),
+      })
+      const remove = (uid: string) => app.request(`/v1/shared-lists/${listId}/members/${uid}`, {
+        method: 'DELETE',
+        headers: authHeaders(editor),
+      })
+      expect((await join(other)).status).toBe(200)
+      expect((await setAdmin((await adminSnapshot()).list.listRevision, true, owner, other)).status).toBe(200)
+      expect((await remove(other)).status).toBe(403)
+      expect((await setAdmin((await adminSnapshot()).list.listRevision, false, owner, other)).status).toBe(200)
+      expect((await remove(other)).status).toBe(200)
+      expect((await remove('me')).status).toBe(200)
+      expect((await join(editor)).status).toBe(200)
+      expect((await adminSnapshot()).list.isAdmin).toBe(false)
     }
     finally {
       cleanup()

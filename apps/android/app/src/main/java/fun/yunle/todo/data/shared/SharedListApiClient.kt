@@ -113,6 +113,15 @@ interface SharedListApiClient {
         expectedSessionId: String?,
     )
 
+    suspend fun setAdmin(
+        listId: String,
+        targetUid: String,
+        isAdmin: Boolean,
+        listRevision: String,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    )
+
     suspend fun removeMember(
         listId: String,
         targetUid: String,
@@ -359,6 +368,22 @@ class HttpSharedListApiClient(
             val encodedListId = encodePathSegment(listId)
             val encodedInviteId = encodePathSegment(inviteId)
             requestChecked("/v1/shared-lists/$encodedListId/invites/$encodedInviteId", "DELETE", null, emptyMap(), expectedUid, expectedSessionId)
+        }
+    }
+
+    override suspend fun setAdmin(
+        listId: String,
+        targetUid: String,
+        isAdmin: Boolean,
+        listRevision: String,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ) {
+        withContext(Dispatchers.IO) {
+            val encodedListId = encodePathSegment(listId)
+            val encodedTarget = encodePathSegment(targetUid)
+            val payload = JSONObject().put("isAdmin", isAdmin).put("listRevision", listRevision).toString()
+            requestChecked("/v1/shared-lists/$encodedListId/members/$encodedTarget", "PATCH", payload, emptyMap(), expectedUid, expectedSessionId)
         }
     }
 

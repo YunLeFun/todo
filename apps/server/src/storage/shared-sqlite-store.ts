@@ -89,7 +89,7 @@ export function createNodeSqliteSharedStore(
          l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
          l.allow_collaborator_delete, l.group_tags_json,
          l.created_at, l.updated_at, l.deleted_at,
-         m.role, m.membership_instance_id,
+         m.role, m.is_admin, m.membership_instance_id,
          (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
          (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') = 'completed') AS completed_task_count,
          (SELECT COUNT(*) FROM shared_list_members am WHERE am.list_id = l.id AND am.removed_at IS NULL) AS member_count
@@ -206,7 +206,7 @@ export function createNodeSqliteSharedStore(
              l.id, l.owner_uid, l.title, CAST(l.list_revision AS TEXT) AS list_revision,
              l.allow_collaborator_delete, l.group_tags_json,
              l.created_at, l.updated_at, l.deleted_at,
-             m.role, m.membership_instance_id,
+             m.role, m.is_admin, m.membership_instance_id,
              (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') <> 'completed') AS active_task_count,
              (SELECT COUNT(*) FROM shared_tasks t WHERE t.list_id = l.id AND t.deleted_at IS NULL AND json_extract(t.value_json, '$.status') = 'completed') AS completed_task_count,
              (SELECT COUNT(*) FROM shared_list_members am WHERE am.list_id = l.id AND am.removed_at IS NULL) AS member_count
@@ -478,7 +478,7 @@ export function createNodeSqliteSharedStore(
         ).all(listId) as unknown as RawSharedTaskRow[]
 
         const memberRows = db.prepare(
-          `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.joined_at, m.removed_at, m.updated_at, p.display_name, p.avatar_url
+          `SELECT m.list_id, m.uid, m.membership_instance_id, m.role, m.is_admin, m.joined_at, m.removed_at, m.updated_at, p.display_name, p.avatar_url
            FROM shared_list_members m
            LEFT JOIN shared_user_profiles p ON p.uid = m.uid
            WHERE m.list_id = ?`,
@@ -528,6 +528,7 @@ export function createNodeSqliteSharedStore(
             role: member.role === 'owner'
               ? 'owner'
               : 'editor',
+            isAdmin: Boolean(member.is_admin),
             membershipInstanceId: member.membership_instance_id,
             listRevision: revisionStr,
             allowCollaboratorDelete: Boolean(listRow.allow_collaborator_delete),
@@ -601,7 +602,7 @@ export function createNodeSqliteSharedStore(
 
         if (input.value === null) {
           if (
-            member.role !== 'owner'
+            member.role !== 'owner' && !member.is_admin
             && !listRow.allow_collaborator_delete
             && taskRow!.created_by_uid !== input.actorUid
           ) {
@@ -799,7 +800,7 @@ export function createNodeSqliteSharedStore(
         ).get(input.listId, input.actorUid) as RawSharedMemberRow | undefined
         if (!member)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (member.role !== 'owner')
+        if (member.role !== 'owner' && !member.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
         const activeCount = Number(
@@ -866,7 +867,7 @@ export function createNodeSqliteSharedStore(
         ).get(listId, uid) as RawSharedMemberRow | undefined
         if (!member)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (member.role !== 'owner')
+        if (member.role !== 'owner' && !member.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
         const rows = db.prepare(
@@ -895,7 +896,7 @@ export function createNodeSqliteSharedStore(
         ).get(listId, uid) as RawSharedMemberRow | undefined
         if (!member)
           return { status: 'forbidden', error: 'not_a_member' }
-        if (member.role !== 'owner')
+        if (member.role !== 'owner' && !member.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
         const res = db.prepare(
@@ -1038,7 +1039,7 @@ export function createNodeSqliteSharedStore(
            ) VALUES (?, ?, ?, 'editor', ?, NULL, ?)
            ON CONFLICT(list_id, uid) DO UPDATE SET
              membership_instance_id = excluded.membership_instance_id,
-             role = 'editor',
+             role = 'editor', is_admin = 0,
              joined_at = excluded.joined_at,
              removed_at = NULL,
              updated_at = excluded.updated_at`,
@@ -1052,6 +1053,25 @@ export function createNodeSqliteSharedStore(
           status: 'joined',
           list: readListSummary(listRow.id, input.uid)!,
           notifyUids: readActiveMemberUids(listRow.id),
+        }
+      })
+    },
+
+    async setSharedAdmin(uid, listId, targetUid, enabled, revision, nowIso) {
+      return immediate(() => {
+        const list = db.prepare(`SELECT list_revision FROM shared_lists WHERE id = ? AND owner_uid = ? AND deleted_at IS NULL`).get(listId, uid)
+        if (!list)
+          return { status: 'forbidden' }
+        if (String(list.list_revision) !== revision)
+          return { status: 'conflict' }
+        const result = db.prepare(`UPDATE shared_list_members SET is_admin = ?, updated_at = ?
+          WHERE list_id = ? AND uid = ? AND removed_at IS NULL AND role = 'editor'`).run(Number(enabled), nowIso, listId, targetUid)
+        if (!result.changes)
+          return { status: 'conflict' }
+        db.prepare('UPDATE shared_lists SET list_revision = list_revision + 1, updated_at = ? WHERE id = ?').run(nowIso, listId)
+        return {
+          status: 'ok',
+          notifyUids: readActiveMemberUids(listId),
         }
       })
     },
@@ -1074,7 +1094,7 @@ export function createNodeSqliteSharedStore(
         if (!actor)
           return { status: 'forbidden', error: 'not_a_member' }
 
-        if (effectiveTarget !== uid && actor.role !== 'owner')
+        if (effectiveTarget !== uid && actor.role !== 'owner' && !actor.is_admin)
           return { status: 'forbidden', error: 'owner_required' }
 
         const target = db.prepare(
@@ -1083,6 +1103,8 @@ export function createNodeSqliteSharedStore(
         if (!target)
           return { status: 'not_found' }
 
+        if (effectiveTarget !== uid && actor.role !== 'owner' && (target.is_admin || target.role === 'owner'))
+          return { status: 'forbidden', error: 'owner_required' }
         if (target.role === 'owner')
           return { status: 'bad_request', error: 'owner_cannot_leave' }
 

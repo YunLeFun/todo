@@ -161,6 +161,7 @@ class SharedListsTest {
             error("unused")
 
         override suspend fun revokeInvite(listId: String, inviteId: String, expectedUid: String?, expectedSessionId: String?) {}
+        override suspend fun setAdmin(listId: String, targetUid: String, isAdmin: Boolean, listRevision: String, expectedUid: String?, expectedSessionId: String?) {}
         override suspend fun removeMember(listId: String, targetUid: String, expectedUid: String?, expectedSessionId: String?) {}
         override suspend fun previewInvite(token: String, expectedUid: String?, expectedSessionId: String?): SharedInvitePreview = error("unused")
         override suspend fun joinInvite(token: String, displayName: String?, avatarUrl: String?, expectedUid: String?, expectedSessionId: String?): JoinSharedInviteResult =

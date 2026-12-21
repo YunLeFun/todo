@@ -10,6 +10,7 @@ export interface SharedMemberPreview {
 }
 
 export interface SharedMemberView {
+  isAdmin?: boolean
   uid: string
   displayName: string
   avatarUrl: string | null
@@ -23,6 +24,7 @@ export interface SharedListSummary {
   title: string
   ownerUid: string
   role: SharedListRole
+  isAdmin?: boolean
   membershipInstanceId: string
   listRevision: string
   allowCollaboratorDelete: boolean
@@ -88,6 +90,7 @@ export interface SharedListSnapshotHeader {
   title: string
   ownerUid: string
   role: SharedListRole
+  isAdmin?: boolean
   membershipInstanceId: string
   listRevision: string
   allowCollaboratorDelete: boolean
@@ -272,6 +275,11 @@ export interface SharedListStore {
   }) => Promise<
     | { status: 'joined' | 'already_member', list: SharedListSummary, notifyUids: string[] }
     | { status: 'error', error: SharedInviteErrorCode | 'list_member_limit_reached' | 'joined_list_limit_reached' }
+  >
+
+  setSharedAdmin: (uid: string, listId: string, targetUid: string, enabled: boolean, revision: string, nowIso: string) => Promise<
+    | { status: 'ok', notifyUids: string[] }
+    | { status: 'forbidden' | 'conflict' }
   >
 
   removeSharedMember: (uid: string, listId: string, targetUid: string, nowIso: string) => Promise<

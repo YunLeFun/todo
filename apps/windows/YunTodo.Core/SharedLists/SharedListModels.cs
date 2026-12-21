@@ -10,6 +10,7 @@ public sealed record SharedMemberPreview
     public string Uid { get; init; } = "";
     public string DisplayName { get; init; } = "";
     public string? AvatarUrl { get; init; }
+    public bool IsAdmin { get; init; }
     public string Role { get; init; } = "editor";
 }
 
@@ -20,6 +21,7 @@ public sealed record SharedListSummary
 
     public string Id { get; init; } = "";
     public string Title { get; init; } = "";
+    public bool IsAdmin { get; init; }
     public string Role { get; init; } = "member";
     public string ListRevision { get; init; } = "";
     public bool AllowCollaboratorDelete { get; init; }
@@ -40,7 +42,7 @@ public sealed record SharedListSummary
     public bool IsOwner => string.Equals(Role, "owner", StringComparison.OrdinalIgnoreCase);
 
     [JsonIgnore]
-    public string RoleDisplay => IsOwner ? "创建者" : "协作者";
+    public string RoleDisplay => IsOwner ? "创建者" : IsAdmin ? "管理员" : "协作者";
 
     [JsonIgnore]
     public string SubtitleText => $"{RoleDisplay} · {MemberCount} 人";
@@ -51,6 +53,7 @@ public sealed record SharedListMember
     public string Uid { get; init; } = "";
     public string DisplayName { get; init; } = "";
     public string? AvatarUrl { get; init; }
+    public bool IsAdmin { get; init; }
     public string Role { get; init; } = "member";
     public string JoinedAt { get; init; } = "";
     public string MembershipInstanceId { get; init; } = "";
@@ -59,7 +62,7 @@ public sealed record SharedListMember
     public bool IsOwner => string.Equals(Role, "owner", StringComparison.OrdinalIgnoreCase);
 
     [JsonIgnore]
-    public string RoleLabel => IsOwner ? "创建者" : "成员";
+    public string RoleLabel => IsOwner ? "创建者" : IsAdmin ? "管理员" : "成员";
 }
 
 public sealed record SharedProfileSyncResult
@@ -83,6 +86,7 @@ public sealed record SharedListHeader
     public string Id { get; init; } = "";
     public string Title { get; init; } = "";
     public string OwnerUid { get; init; } = "";
+    public bool IsAdmin { get; init; }
     public string Role { get; init; } = "member";
     public string ListRevision { get; init; } = "";
     public string MembershipInstanceId { get; init; } = "";
@@ -103,6 +107,7 @@ public sealed record SharedListHeader
 
     public bool CanDeleteTask(SharedTaskRecord task, string? currentUid) =>
         IsOwner
+        || IsAdmin
         || AllowCollaboratorDelete
         || (!string.IsNullOrWhiteSpace(currentUid) && string.Equals(task.CreatedByUid, currentUid, StringComparison.Ordinal));
 }
