@@ -38,10 +38,12 @@ import type {
 } from '../todo/types.js'
 import type {
   RawAttachmentRow,
+  RawCompletedCleanupCandidateRow,
   RawMicrosoftConnectionRow,
   RawMicrosoftOAuthStateRow,
   RawMutationRow,
   RawTodoRecordRow,
+  RawTodoUsageSummaryRow,
   RawUserRow,
 } from './sql-common.js'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
@@ -58,15 +60,20 @@ import { createNodeSqliteSharedStore } from './shared-sqlite-store.js'
 import {
   appendAttachmentToTaskValue,
   attachmentsReserveMatches,
+  buildCompletedCleanupResult,
   buildEffectiveValueJson,
   computeCompletedCleanupCutoffIso,
+  isMissingAttachmentsTableError,
   mapAttachmentRow,
   mapMicrosoftConnectionRow,
   mapMicrosoftOAuthStateRow,
   mapTodoRow,
   mapUserRow,
+  PRUNE_TODO_MUTATIONS_SQL,
   removeAttachmentFromTaskValue,
-  resolveCompletedTaskTimestampMs,
+  SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL,
+  SELECT_TODO_USAGE_SUMMARY_SQL,
+  selectCompletedCleanupMatches,
   subtractDaysIso,
   toCloudAttachmentMeta,
   TODO_MUTATIONS_MAX_ROWS_PER_USER,
@@ -310,10 +317,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             ).run(nowIso, nowIso, uid, mutation.id.toLowerCase())
           }
           catch (err) {
-            const msg = err instanceof Error
-              ? err.message
-              : String(err)
-            if (!/no such table:\s*todo_attachments/i.test(msg))
+            if (!isMissingAttachmentsTableError(err))
               throw err
           }
         }
@@ -334,19 +338,8 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
            VALUES (?, ?, ?, ?, ?, ?, ?)`,
         ).run(uid, mutation.mutationId, mutation.id, mutation.kind, mutation.requestHash, JSON.stringify(finalRecord), nowIso)
 
-        db.prepare(
-          `DELETE FROM todo_mutations
-           WHERE uid = ?
-             AND (
-               created_at < ?
-               OR rowid IN (
-                 SELECT rowid FROM todo_mutations
-                 WHERE uid = ?
-                 ORDER BY created_at DESC, mutation_id DESC
-                 LIMIT -1 OFFSET ?
-               )
-             )`,
-        ).run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
+        db.prepare(PRUNE_TODO_MUTATIONS_SQL)
+          .run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
 
         return { status: 'ok', record: finalRecord }
       })
@@ -502,19 +495,8 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
         }
 
         if (applyChanges && results.some(item => item.status === 'created')) {
-          db.prepare(
-            `DELETE FROM todo_mutations
-             WHERE uid = ?
-               AND (
-                 created_at < ?
-                 OR rowid IN (
-                   SELECT rowid FROM todo_mutations
-                   WHERE uid = ?
-                   ORDER BY created_at DESC, mutation_id DESC
-                   LIMIT -1 OFFSET ?
-                 )
-               )`,
-          ).run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
+          db.prepare(PRUNE_TODO_MUTATIONS_SQL)
+            .run(uid, subtractDaysIso(nowIso, TODO_MUTATIONS_RETENTION_DAYS), uid, TODO_MUTATIONS_MAX_ROWS_PER_USER)
         }
 
         return { items: results }
@@ -536,28 +518,8 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
         : null
 
       const execute = (): CompletedCleanupResult => {
-        const candidateRows = db.prepare(
-          `SELECT id, version, updated_at, json_extract(value_json, '$.completedDateTime.dateTime') AS completed_dt
-           FROM todo_records
-           WHERE uid = ?
-             AND kind = 'task'
-             AND deleted_at IS NULL
-             AND json_extract(value_json, '$.status') = 'completed'`,
-        ).all(uid) as Array<{
-          id: string
-          version: number
-          updated_at: string
-          completed_dt: string | null
-        }>
-
-        const matched = candidateRows
-          .map(row => ({
-            id: row.id,
-            version: Number(row.version),
-            completedAtMs: resolveCompletedTaskTimestampMs(row.completed_dt, row.updated_at),
-          }))
-          .filter(item => cutoffMs === null || item.completedAtMs <= cutoffMs)
-          .sort((a, b) => (a.completedAtMs - b.completedAtMs) || a.id.localeCompare(b.id))
+        const candidateRows = db.prepare(SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL).all(uid) as unknown as RawCompletedCleanupCandidateRow[]
+        const matched = selectCompletedCleanupMatches(candidateRows, cutoffMs)
 
         const matchedCount = matched.length
         let deletedCount = 0
@@ -586,10 +548,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             }
           }
           catch (err) {
-            const msg = err instanceof Error
-              ? err.message
-              : String(err)
-            if (!/no such table:\s*todo_attachments/i.test(msg))
+            if (!isMissingAttachmentsTableError(err))
               throw err
           }
           return total
@@ -647,10 +606,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
                 }
               }
               catch (err) {
-                const msg = err instanceof Error
-                  ? err.message
-                  : String(err)
-                if (!/no such table:\s*todo_attachments/i.test(msg))
+                if (!isMissingAttachmentsTableError(err))
                   throw err
               }
             }
@@ -664,33 +620,16 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           }
         }
 
-        const usageRow = db.prepare(
-          `SELECT
-             COALESCE(SUM(CASE WHEN kind = 'task' AND COALESCE(json_extract(value_json, '$.status'), '') != 'completed' THEN 1 ELSE 0 END), 0) AS active_tasks,
-             COALESCE(SUM(CASE WHEN kind = 'task' THEN 1 ELSE 0 END), 0) AS total_live_tasks,
-             COALESCE(SUM(CASE WHEN kind = 'list' THEN 1 ELSE 0 END), 0) AS total_live_lists
-           FROM todo_records
-           WHERE uid = ? AND deleted_at IS NULL`,
-        ).get(uid) as { active_tasks?: number, total_live_tasks?: number, total_live_lists?: number } | undefined
-
-        const remainingCount = Math.max(0, matchedCount - deletedCount)
-        return {
-          mode: input.mode,
-          olderThanDays: input.olderThanDays,
+        const usageRow = db.prepare(SELECT_TODO_USAGE_SUMMARY_SQL).get(uid) as RawTodoUsageSummaryRow | undefined
+        return buildCompletedCleanupResult({
+          input,
           cutoffIso,
-          dryRun: input.dryRun,
           matchedCount,
           deletedCount,
-          remainingCount,
-          hasMore: !input.dryRun && remainingCount > 0,
           affectedAttachmentCount,
-          cursor: String(cursorVal),
-          usage: {
-            activeTasks: Number(usageRow?.active_tasks ?? 0),
-            totalLiveTasks: Number(usageRow?.total_live_tasks ?? 0),
-            totalLiveLists: Number(usageRow?.total_live_lists ?? 0),
-          },
-        }
+          cursor: cursorVal,
+          usageRow,
+        })
       }
 
       return input.dryRun

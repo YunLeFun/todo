@@ -9,7 +9,14 @@ import type {
   StoredMicrosoftSyncSummary,
   StoredUser,
 } from '../todo/store.js'
-import type { TodoListValue, TodoRecord, TodoRecordKind, ValidatedMutationInput } from '../todo/types.js'
+import type {
+  CompletedCleanupResult,
+  TodoListValue,
+  TodoRecord,
+  TodoRecordKind,
+  ValidatedCompletedCleanupInput,
+  ValidatedMutationInput,
+} from '../todo/types.js'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
 import { MAX_VALUE_JSON_BYTES, measurePgJsonbTextBytes } from '../todo/validation.js'
 import { isSafePlainValue } from './utils.js'
@@ -18,6 +25,104 @@ const textEncoder = new TextEncoder()
 
 export const TODO_MUTATIONS_RETENTION_DAYS = 30
 export const TODO_MUTATIONS_MAX_ROWS_PER_USER = 2000
+
+export const PRUNE_TODO_MUTATIONS_SQL = `DELETE FROM todo_mutations
+WHERE uid = ?
+  AND (
+    created_at < ?
+    OR rowid IN (
+      SELECT rowid FROM todo_mutations
+      WHERE uid = ?
+      ORDER BY created_at DESC, mutation_id DESC
+      LIMIT -1 OFFSET ?
+    )
+  )`
+
+export const PRUNE_TODO_MUTATIONS_FOR_ATTEMPT_SQL = `${PRUNE_TODO_MUTATIONS_SQL}
+  AND EXISTS (SELECT 1 FROM todo_records r WHERE r.uid = ? AND r.id = ? AND r.attempt_id = ?)`
+
+export const SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL = `SELECT id, version, updated_at, json_extract(value_json, '$.completedDateTime.dateTime') AS completed_dt
+FROM todo_records
+WHERE uid = ?
+  AND kind = 'task'
+  AND deleted_at IS NULL
+  AND json_extract(value_json, '$.status') = 'completed'`
+
+export const SELECT_TODO_USAGE_SUMMARY_SQL = `SELECT
+  COALESCE(SUM(CASE WHEN kind = 'task' AND COALESCE(json_extract(value_json, '$.status'), '') != 'completed' THEN 1 ELSE 0 END), 0) AS active_tasks,
+  COALESCE(SUM(CASE WHEN kind = 'task' THEN 1 ELSE 0 END), 0) AS total_live_tasks,
+  COALESCE(SUM(CASE WHEN kind = 'list' THEN 1 ELSE 0 END), 0) AS total_live_lists
+FROM todo_records
+WHERE uid = ? AND deleted_at IS NULL`
+
+export interface RawCompletedCleanupCandidateRow {
+  id: string
+  version: number
+  updated_at: string
+  completed_dt: string | null
+}
+
+export interface CompletedCleanupCandidate {
+  id: string
+  version: number
+  completedAtMs: number
+}
+
+export interface RawTodoUsageSummaryRow {
+  active_tasks?: number
+  total_live_tasks?: number
+  total_live_lists?: number
+}
+
+export function selectCompletedCleanupMatches(
+  rows: RawCompletedCleanupCandidateRow[],
+  cutoffMs: number | null,
+): CompletedCleanupCandidate[] {
+  return rows
+    .map(row => ({
+      id: row.id,
+      version: Number(row.version),
+      completedAtMs: resolveCompletedTaskTimestampMs(row.completed_dt, row.updated_at),
+    }))
+    .filter(item => cutoffMs === null || item.completedAtMs <= cutoffMs)
+    .sort((a, b) => (a.completedAtMs - b.completedAtMs) || a.id.localeCompare(b.id))
+}
+
+export function isMissingAttachmentsTableError(error: unknown): boolean {
+  const msg = error instanceof Error
+    ? error.message
+    : String(error)
+  return /no such table:\s*todo_attachments/i.test(msg)
+}
+
+export function buildCompletedCleanupResult(params: {
+  input: ValidatedCompletedCleanupInput
+  cutoffIso: string | null
+  matchedCount: number
+  deletedCount: number
+  affectedAttachmentCount: number
+  cursor: number
+  usageRow?: RawTodoUsageSummaryRow | null
+}): CompletedCleanupResult {
+  const remainingCount = Math.max(0, params.matchedCount - params.deletedCount)
+  return {
+    mode: params.input.mode,
+    olderThanDays: params.input.olderThanDays,
+    cutoffIso: params.cutoffIso,
+    dryRun: params.input.dryRun,
+    matchedCount: params.matchedCount,
+    deletedCount: params.deletedCount,
+    remainingCount,
+    hasMore: !params.input.dryRun && remainingCount > 0,
+    affectedAttachmentCount: params.affectedAttachmentCount,
+    cursor: String(params.cursor),
+    usage: {
+      activeTasks: Number(params.usageRow?.active_tasks ?? 0),
+      totalLiveTasks: Number(params.usageRow?.total_live_tasks ?? 0),
+      totalLiveLists: Number(params.usageRow?.total_live_lists ?? 0),
+    },
+  }
+}
 
 const ISO_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/i
 const HAS_TIMEZONE_SUFFIX_PATTERN = /(?:Z|[+-]\d{2}:?\d{2})$/i
