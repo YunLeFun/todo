@@ -25,6 +25,7 @@ import `fun`.yunle.todo.data.model.TodoStatus
 import `fun`.yunle.todo.data.model.TodoTaskItem
 import java.time.LocalDate
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentSkipListMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -35,6 +36,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -122,15 +126,19 @@ object TodoWidgetUpdater {
     private val updaterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val updateMutex = Mutex()
     private val refreshRequestLock = Any()
+    private val ownershipLock = Any()
     private var pendingFullRefresh = false
     private var pendingForceRefresh = false
     private var refreshGeneration = 0L
     private val completedGeneration = AtomicLong(0L)
-    private val lastUnpersistedFailureGen = AtomicLong(0L)
+    private val completedGenerationFlow = MutableStateFlow(0L)
+    private val completedBatchOutcomes = ConcurrentSkipListMap<Long, Boolean>()
+    private val evictedMaxBatchGen = AtomicLong(0L)
     private val resizeSequence = AtomicLong(0L)
     private val activeFullRefreshJob = AtomicReference<Job?>(null)
     private val activeDirectJobs: MutableSet<Job> = ConcurrentHashMap.newKeySet()
     private val managedSessionWidgetIds: MutableSet<Int> = ConcurrentHashMap.newKeySet()
+    private val verifiedOwnedWidgetIds = ConcurrentHashMap<Int, WidgetKind>()
     private val latestResizeGeneration = ConcurrentHashMap<Int, Long>()
     private val lastRenderedFingerprints = ConcurrentHashMap<Int, WidgetRenderFingerprint>()
     private val lastDisplayedUidByWidgetId = ConcurrentHashMap<Int, String>()
@@ -162,35 +170,70 @@ object TodoWidgetUpdater {
         pendingFullRefresh
     }
 
+    private fun advanceCompletedGeneration(gen: Long) {
+        val updated = completedGeneration.updateAndGet { maxOf(it, gen) }
+        completedGenerationFlow.update { maxOf(it, updated) }
+    }
+
+    private fun recordBatchCompletion(batchMaxGen: Long, retryPersisted: Boolean) {
+        completedBatchOutcomes[batchMaxGen] = retryPersisted
+        while (completedBatchOutcomes.size > 64) {
+            val evicted = completedBatchOutcomes.pollFirstEntry() ?: break
+            evictedMaxBatchGen.updateAndGet { maxOf(it, evicted.key) }
+        }
+        advanceCompletedGeneration(batchMaxGen)
+    }
+
+    private fun readActiveUidSafely(appContext: Context): String? {
+        val result = runCatching {
+            (appContext.applicationContext as? TodoApplication)?.repository?.snapshot?.value?.activeUid
+        }
+        val err = result.exceptionOrNull()
+        if (err is CancellationException) throw err
+        return result.getOrNull()
+    }
+
     private fun latestRefreshGeneration(): Long = synchronized(refreshRequestLock) {
         refreshGeneration
     }
 
     fun clearCache(appWidgetId: Int) {
         if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-            lastRenderedFingerprints.remove(appWidgetId)
-            managedSessionWidgetIds.remove(appWidgetId)
-            latestResizeGeneration.remove(appWidgetId)
-            lastDisplayedUidByWidgetId.remove(appWidgetId)
+            synchronized(ownershipLock) {
+                lastRenderedFingerprints.remove(appWidgetId)
+                managedSessionWidgetIds.remove(appWidgetId)
+                verifiedOwnedWidgetIds.remove(appWidgetId)
+                latestResizeGeneration.remove(appWidgetId)
+                lastDisplayedUidByWidgetId.remove(appWidgetId)
+            }
         }
     }
 
     internal fun clearAllCaches() {
-        lastRenderedFingerprints.clear()
-        managedSessionWidgetIds.clear()
-        latestResizeGeneration.clear()
-        lastDisplayedUidByWidgetId.clear()
-        lastUnpersistedFailureGen.set(0L)
+        synchronized(ownershipLock) {
+            lastRenderedFingerprints.clear()
+            managedSessionWidgetIds.clear()
+            verifiedOwnedWidgetIds.clear()
+            latestResizeGeneration.clear()
+            lastDisplayedUidByWidgetId.clear()
+        }
+        completedBatchOutcomes.clear()
+        evictedMaxBatchGen.set(0L)
     }
 
     internal fun seedDisplayedUidForTest(appWidgetId: Int, uid: String) {
-        lastDisplayedUidByWidgetId[appWidgetId] = uid
+        synchronized(ownershipLock) {
+            lastDisplayedUidByWidgetId[appWidgetId] = uid
+        }
     }
 
     internal fun markManagedSessionObserved(appWidgetId: Int) {
         if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-            managedSessionWidgetIds.add(appWidgetId)
-            lastRenderedFingerprints.remove(appWidgetId)
+            synchronized(ownershipLock) {
+                managedSessionWidgetIds.add(appWidgetId)
+                lastRenderedFingerprints.remove(appWidgetId)
+                lastDisplayedUidByWidgetId.remove(appWidgetId)
+            }
         }
     }
 
@@ -272,11 +315,10 @@ object TodoWidgetUpdater {
     suspend fun updateAll(context: Context, force: Boolean = false) {
         val appContext = context.applicationContext
         val targetGen = enqueueFullRefreshRequest(force)
-        // Callers only wait on the application-owned Job; cancelling the caller (e.g. QuickAdd 2s timeout)
-        // does not abort the shared refresh pass or drop pending requests.
-        while (completedGeneration.get() < targetGen) {
-            ensureFullRefreshRunning(appContext).join()
-        }
+        // Callers only wait on the application-owned completion signal; cancelling the caller
+        // (e.g. QuickAdd 2s timeout) does not abort the shared refresh pass or drop pending requests.
+        ensureFullRefreshRunning(appContext)
+        completedGenerationFlow.first { it >= targetGen }
     }
 
     suspend fun updateAllBounded(
@@ -287,13 +329,14 @@ object TodoWidgetUpdater {
         val appContext = context.applicationContext
         val targetGen = enqueueFullRefreshRequest(force)
         val completed = withTimeoutOrNull(timeoutMs) {
-            while (completedGeneration.get() < targetGen) {
-                ensureFullRefreshRunning(appContext).join()
-            }
+            ensureFullRefreshRunning(appContext)
+            completedGenerationFlow.first { it >= targetGen }
             true
         } ?: false
-        val hadUnpersistedFailure = lastUnpersistedFailureGen.get() >= targetGen
-        if (!completed || hadUnpersistedFailure) {
+        val coveringBatchOk = completed &&
+            targetGen > evictedMaxBatchGen.get() &&
+            (completedBatchOutcomes.ceilingEntry(targetGen)?.value == true)
+        if (!coveringBatchOk) {
             enqueueAllBounded(appContext)
             return false
         }
@@ -326,6 +369,7 @@ object TodoWidgetUpdater {
                                     throw err
                                 } catch (err: Throwable) {
                                     Log.w(TAG, "Failed to query widget IDs for kind=$kind", err)
+                                    clearVerifiedWidgetsOfKind(appContext, appWidgetManager, kind)
                                     queryFailed = true
                                     continue
                                 }
@@ -339,6 +383,7 @@ object TodoWidgetUpdater {
                                         kind = kind,
                                         optionsOverride = null,
                                         force = forcePass,
+                                        enumeratedOwned = true,
                                     )
                                     if (outcome == RenderOutcome.FAILED) {
                                         failedByKind.getOrPut(kind) { mutableListOf() }.add(appWidgetId)
@@ -355,16 +400,13 @@ object TodoWidgetUpdater {
                                     }
                                 }
                             }
-                            if (!retryPersisted) {
-                                lastUnpersistedFailureGen.updateAndGet { maxOf(it, currentBatchGen) }
-                            }
-                            completedGeneration.updateAndGet { maxOf(it, currentBatchGen) }
+                            recordBatchCompletion(currentBatchGen, retryPersisted)
                         }
                     }
                 } finally {
-                    if (currentBatchGen > 0L) {
+                    if (currentBatchGen > 0L && completedGeneration.get() < currentBatchGen) {
                         // Ensure waiters never spin if this batch exited early via cancellation or error.
-                        completedGeneration.updateAndGet { maxOf(it, currentBatchGen) }
+                        recordBatchCompletion(currentBatchGen, retryPersisted = false)
                     }
                     activeFullRefreshJob.compareAndSet(coroutineContext[Job], null)
                     if (hasPendingFullRefresh()) {
@@ -533,6 +575,7 @@ object TodoWidgetUpdater {
                         throw err
                     } catch (err: Throwable) {
                         Log.w(TAG, "Failed to query widget IDs for kind=$kind", err)
+                        clearVerifiedWidgetsOfKind(appContext, appWidgetManager, kind)
                         sawFailed = true
                         continue
                     }
@@ -546,6 +589,7 @@ object TodoWidgetUpdater {
                             kind = kind,
                             optionsOverride = null,
                             force = true,
+                            enumeratedOwned = true,
                         )
                         when (outcome) {
                             RenderOutcome.FAILED -> sawFailed = true
@@ -732,6 +776,21 @@ object TodoWidgetUpdater {
         }
     }
 
+    private fun clearVerifiedWidgetsOfKind(
+        appContext: Context,
+        appWidgetManager: AppWidgetManager,
+        kind: WidgetKind,
+    ) {
+        val idsToClear = synchronized(ownershipLock) {
+            verifiedOwnedWidgetIds.entries
+                .filter { it.value == kind }
+                .map { it.key }
+        }
+        for (appWidgetId in idsToClear) {
+            pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
+        }
+    }
+
     private fun pushNeutralPlaceholder(
         appContext: Context,
         appWidgetManager: AppWidgetManager,
@@ -741,8 +800,10 @@ object TodoWidgetUpdater {
             appWidgetId,
             RemoteViews(appContext.packageName, R.layout.widget_loading),
         )
-        lastRenderedFingerprints.remove(appWidgetId)
-        lastDisplayedUidByWidgetId.remove(appWidgetId)
+        synchronized(ownershipLock) {
+            lastRenderedFingerprints.remove(appWidgetId)
+            lastDisplayedUidByWidgetId.remove(appWidgetId)
+        }
         true
     }.getOrDefault(false)
 
@@ -756,11 +817,26 @@ object TodoWidgetUpdater {
         optionsOverride: Bundle?,
         force: Boolean,
         resizeGeneration: Long? = null,
+        enumeratedOwned: Boolean = false,
     ): RenderOutcome {
         if (optionsOverride != null && resizeGeneration != null) {
             val latest = latestResizeGeneration[appWidgetId]
             if (latest != null && resizeGeneration < latest) {
                 return RenderOutcome.SUCCESS
+            }
+        }
+
+        val previousDisplayedUid = lastDisplayedUidByWidgetId[appWidgetId]
+        var sawStaleAccount = false
+
+        fun clearDisplayedIfAccountUnknownOrChanged() {
+            if (sawStaleAccount || previousDisplayedUid == null || appWidgetId in managedSessionWidgetIds) {
+                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
+                return
+            }
+            val currentUid = readActiveUidSafely(appContext)
+            if (currentUid == null || previousDisplayedUid != currentUid) {
+                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
             }
         }
 
@@ -770,6 +846,9 @@ object TodoWidgetUpdater {
             throw err
         } catch (err: Throwable) {
             Log.w(TAG, "Failed to query AppWidgetInfo for kind=$kind id=$appWidgetId", err)
+            if (enumeratedOwned || verifiedOwnedWidgetIds[appWidgetId] == kind) {
+                clearDisplayedIfAccountUnknownOrChanged()
+            }
             return RenderOutcome.FAILED
         }
         val expectedComponent = ComponentName(appContext, receiverClassFor(kind))
@@ -777,6 +856,7 @@ object TodoWidgetUpdater {
             if (info == null) {
                 lastRenderedFingerprints.remove(appWidgetId)
                 managedSessionWidgetIds.remove(appWidgetId)
+                verifiedOwnedWidgetIds.remove(appWidgetId)
                 latestResizeGeneration.remove(appWidgetId)
                 lastDisplayedUidByWidgetId.remove(appWidgetId)
             } else {
@@ -784,6 +864,8 @@ object TodoWidgetUpdater {
             }
             return RenderOutcome.SKIPPED_INVALID
         }
+        verifiedOwnedWidgetIds[appWidgetId] = kind
+
         val glanceId = try {
             glanceManager.getGlanceIdBy(appWidgetId)
         } catch (err: CancellationException) {
@@ -793,11 +875,13 @@ object TodoWidgetUpdater {
             if (recheck.isSuccess && recheck.getOrNull() == null) {
                 lastRenderedFingerprints.remove(appWidgetId)
                 managedSessionWidgetIds.remove(appWidgetId)
+                verifiedOwnedWidgetIds.remove(appWidgetId)
                 latestResizeGeneration.remove(appWidgetId)
                 lastDisplayedUidByWidgetId.remove(appWidgetId)
                 return RenderOutcome.SKIPPED_INVALID
             }
             Log.w(TAG, "Failed to resolve GlanceId for kind=$kind id=$appWidgetId", err)
+            clearDisplayedIfAccountUnknownOrChanged()
             return RenderOutcome.FAILED
         }
 
@@ -810,22 +894,13 @@ object TodoWidgetUpdater {
                 throw err
             } catch (err: Throwable) {
                 Log.w(TAG, "Failed to read options for kind=$kind id=$appWidgetId", err)
+                clearDisplayedIfAccountUnknownOrChanged()
                 return RenderOutcome.FAILED
             }
         }
 
         if (appContext.applicationContext !is TodoApplication) {
             return RenderOutcome.SKIPPED_INVALID
-        }
-
-        val previousDisplayedUid = lastDisplayedUidByWidgetId[appWidgetId]
-        var sawStaleAccount = false
-
-        fun clearDisplayedIfAccountChanged() {
-            val currentUid = (appContext.applicationContext as? TodoApplication)?.repository?.snapshot?.value?.activeUid
-            if (sawStaleAccount || (previousDisplayedUid != null && currentUid != null && previousDisplayedUid != currentUid)) {
-                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
-            }
         }
 
         for (attempt in 0 until 2) {
@@ -840,10 +915,10 @@ object TodoWidgetUpdater {
                 throw err
             } catch (err: Throwable) {
                 Log.w(TAG, "Failed to prepare render input for kind=$kind id=$appWidgetId", err)
-                clearDisplayedIfAccountChanged()
+                clearDisplayedIfAccountUnknownOrChanged()
                 return RenderOutcome.FAILED
             } ?: run {
-                clearDisplayedIfAccountChanged()
+                clearDisplayedIfAccountUnknownOrChanged()
                 return RenderOutcome.FAILED
             }
 
@@ -881,29 +956,28 @@ object TodoWidgetUpdater {
                 null
             }
 
-            val activeUidNow = (appContext.applicationContext as? TodoApplication)?.repository?.snapshot?.value?.activeUid
-            val uidChangedDuringCompose = activeUidNow != null && activeUidNow != prepared.fingerprint.activeUid
+            val activeUidNow = readActiveUidSafely(appContext)
+            val uidChangedDuringCompose = activeUidNow == null || activeUidNow != prepared.fingerprint.activeUid
             if (remoteViews == null) {
                 lastRenderedFingerprints.remove(appWidgetId)
                 if (uidChangedDuringCompose) {
                     sawStaleAccount = true
                 }
-                clearDisplayedIfAccountChanged()
+                clearDisplayedIfAccountUnknownOrChanged()
                 return RenderOutcome.FAILED
             }
 
             val rejectedByGuard = prepared.guardRejected?.get() == true
             if (rejectedByGuard || uidChangedDuringCompose) {
-                // On API 26-31 Glance writes RemoteCollectionItems during compose(), so immediately
-                // re-compose with the current account under the same mutex to overwrite any stale rows.
-                lastRenderedFingerprints.remove(appWidgetId)
+                // Clear any stale account content immediately before retrying so previous-account
+                // tasks never remain visible during the retry compose window.
+                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
                 enqueueFullRefreshRequest(force = false)
                 ensureFullRefreshRunning(appContext)
                 sawStaleAccount = true
                 if (attempt == 0) {
                     continue
                 }
-                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
                 return RenderOutcome.FAILED
             }
 
@@ -916,34 +990,43 @@ object TodoWidgetUpdater {
             }
             if (!pushed) {
                 lastRenderedFingerprints.remove(appWidgetId)
-                clearDisplayedIfAccountChanged()
+                clearDisplayedIfAccountUnknownOrChanged()
                 return RenderOutcome.FAILED
             }
 
-            lastDisplayedUidByWidgetId[appWidgetId] = prepared.fingerprint.activeUid
-            val activeUidAfter = (appContext.applicationContext as? TodoApplication)?.repository?.snapshot?.value?.activeUid
-            if (activeUidAfter == null || activeUidAfter == prepared.fingerprint.activeUid) {
+            val isManaged = synchronized(ownershipLock) {
                 if (appWidgetId !in managedSessionWidgetIds) {
-                    lastRenderedFingerprints[appWidgetId] = prepared.fingerprint
+                    lastDisplayedUidByWidgetId[appWidgetId] = prepared.fingerprint.activeUid
+                    false
                 } else {
-                    lastRenderedFingerprints.remove(appWidgetId)
+                    lastDisplayedUidByWidgetId.remove(appWidgetId)
+                    true
+                }
+            }
+            val activeUidAfter = readActiveUidSafely(appContext)
+            if (activeUidAfter != null && activeUidAfter == prepared.fingerprint.activeUid) {
+                synchronized(ownershipLock) {
+                    if (!isManaged && appWidgetId !in managedSessionWidgetIds) {
+                        lastRenderedFingerprints[appWidgetId] = prepared.fingerprint
+                    } else {
+                        lastRenderedFingerprints.remove(appWidgetId)
+                    }
                 }
                 return RenderOutcome.SUCCESS
             }
 
-            // Active account changed while updateAppWidget() was publishing.
-            lastRenderedFingerprints.remove(appWidgetId)
+            // Active account changed while updateAppWidget() was publishing; clear immediately.
+            pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
             enqueueFullRefreshRequest(force = false)
             ensureFullRefreshRunning(appContext)
             sawStaleAccount = true
             if (attempt == 0) {
                 continue
             }
-            pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
             return RenderOutcome.FAILED
         }
 
-        clearDisplayedIfAccountChanged()
+        clearDisplayedIfAccountUnknownOrChanged()
         return RenderOutcome.FAILED
     }
 }

@@ -389,7 +389,9 @@ class TodoListWidgetReceiver : GlanceAppWidgetReceiver() {
         appWidgetId: Int,
         newOptions: Bundle,
     ) {
-        if (TodoWidgetUpdater.isManagedSessionObserved(appWidgetId)) {
+        if (android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.S ||
+            TodoWidgetUpdater.isManagedSessionObserved(appWidgetId)
+        ) {
             super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
             dispatchDirectWidgetUpdate(
                 context,

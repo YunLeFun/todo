@@ -47,6 +47,8 @@ import `fun`.yunle.todo.widget.queryTasksForWidget
 import `fun`.yunle.todo.widget.resolveListWidgetLayoutSpec
 import `fun`.yunle.todo.widget.resolveQuickAddLayoutMode
 import `fun`.yunle.todo.widget.stableWidgetTaskItemId
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -1244,6 +1246,145 @@ class TodoWidgetTest {
             org.robolectric.shadows.ShadowLooper.idleMainLooper()
             assertNotNull(shadowManager.getViewFor(listWidgetId))
         } finally {
+            TodoWidgetUpdater.awaitIdle()
+            TodoWidgetUpdater.clearAllCaches()
+            shadowManager.setAlwaysRecreateViewsDuringUpdate(false)
+        }
+    }
+
+    @Test
+    fun failedRenderAfterCacheLossPushesNeutralPlaceholder() = runTest {
+        TodoWidgetUpdater.clearAllCaches()
+        val app = RuntimeEnvironment.getApplication() as TodoApplication
+        val appWidgetManager = AppWidgetManager.getInstance(app)
+        val shadowManager = shadowOf(appWidgetManager)
+        shadowManager.setAlwaysRecreateViewsDuringUpdate(true)
+        try {
+            val listWidgetId = shadowManager.createWidget(TodoListWidgetReceiver::class.java, R.layout.widget_loading)
+            @Suppress("DEPRECATION")
+            shadowManager.putWidgetInfo(
+                listWidgetId,
+                AppWidgetProviderInfo().apply {
+                    provider = ComponentName(app, TodoListWidgetReceiver::class.java)
+                },
+            )
+            TodoWidgetUpdater.awaitIdle()
+            TodoWidgetUpdater.updateWidget(app, listWidgetId, WidgetKind.LIST, force = true)
+            val previousView = shadowManager.getViewFor(listWidgetId)
+
+            // Simulate process death: in-memory displayed UID map is wiped without seeding a previous UID.
+            TodoWidgetUpdater.clearAllCaches()
+            TodoWidgetUpdater.directComposeOverride = { _, _, _, _ -> null }
+            TodoWidgetUpdater.updateWidget(app, listWidgetId, WidgetKind.LIST, force = true)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            assertTrue(
+                "Unknown ownership after cache loss must push neutral placeholder on failed replacement",
+                shadowManager.getViewFor(listWidgetId) !== previousView,
+            )
+        } finally {
+            TodoWidgetUpdater.directComposeOverride = null
+            TodoWidgetUpdater.awaitIdle()
+            TodoWidgetUpdater.clearAllCaches()
+            shadowManager.setAlwaysRecreateViewsDuringUpdate(false)
+        }
+    }
+
+    @Test
+    fun updateAllBoundedReturnsImmediatelyWhenTargetGenerationCompletes() = kotlinx.coroutines.runBlocking {
+        TodoWidgetUpdater.clearAllCaches()
+        val app = RuntimeEnvironment.getApplication() as TodoApplication
+        val appWidgetManager = AppWidgetManager.getInstance(app)
+        val shadowManager = shadowOf(appWidgetManager)
+        val quickAddWidgetId = shadowManager.createWidget(QuickAddWidgetReceiver::class.java, R.layout.widget_loading)
+        @Suppress("DEPRECATION")
+        shadowManager.putWidgetInfo(
+            quickAddWidgetId,
+            AppWidgetProviderInfo().apply {
+                provider = ComponentName(app, QuickAddWidgetReceiver::class.java)
+            },
+        )
+        TodoWidgetUpdater.awaitIdle()
+
+        val composeCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val firstGenEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseFirstGen = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val secondGenEntered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val releaseSecondGen = kotlinx.coroutines.CompletableDeferred<RemoteViews?>()
+        TodoWidgetUpdater.directComposeOverride = { _, _, _, _ ->
+            if (composeCount.incrementAndGet() == 1) {
+                firstGenEntered.complete(Unit)
+                releaseFirstGen.await()
+                RemoteViews(app.packageName, R.layout.widget_loading)
+            } else {
+                secondGenEntered.complete(Unit)
+                releaseSecondGen.await()
+            }
+        }
+        try {
+            val firstResultDeferred = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).async {
+                TodoWidgetUpdater.updateAllBounded(app, force = true, timeoutMs = 1_500L)
+            }
+            kotlinx.coroutines.withTimeout(2_000L) {
+                firstGenEntered.await()
+            }
+            val secondJob = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch(
+                start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED,
+            ) {
+                TodoWidgetUpdater.updateAllBounded(app, force = true, timeoutMs = 2_000L)
+            }
+            releaseFirstGen.complete(Unit)
+            kotlinx.coroutines.withTimeout(2_000L) {
+                secondGenEntered.await()
+            }
+            val firstOk = kotlinx.coroutines.withTimeout(1_000L) {
+                firstResultDeferred.await()
+            }
+            assertTrue("First generation should complete cleanly without waiting for second generation", firstOk)
+            assertTrue("Second generation should still be blocked while first already returned", secondJob.isActive)
+            releaseSecondGen.complete(RemoteViews(app.packageName, R.layout.widget_loading))
+            secondJob.join()
+        } finally {
+            releaseFirstGen.complete(Unit)
+            releaseSecondGen.complete(null)
+            TodoWidgetUpdater.directComposeOverride = null
+            TodoWidgetUpdater.awaitIdle()
+            TodoWidgetUpdater.clearAllCaches()
+        }
+    }
+
+    @Test
+    fun managedSessionClearsDisplayedOwnershipOnFailure() = runTest {
+        TodoWidgetUpdater.clearAllCaches()
+        val app = RuntimeEnvironment.getApplication() as TodoApplication
+        val appWidgetManager = AppWidgetManager.getInstance(app)
+        val shadowManager = shadowOf(appWidgetManager)
+        shadowManager.setAlwaysRecreateViewsDuringUpdate(true)
+        try {
+            val listWidgetId = shadowManager.createWidget(TodoListWidgetReceiver::class.java, R.layout.widget_loading)
+            @Suppress("DEPRECATION")
+            shadowManager.putWidgetInfo(
+                listWidgetId,
+                AppWidgetProviderInfo().apply {
+                    provider = ComponentName(app, TodoListWidgetReceiver::class.java)
+                },
+            )
+            TodoWidgetUpdater.awaitIdle()
+            TodoWidgetUpdater.updateWidget(app, listWidgetId, WidgetKind.LIST, force = true)
+            val previousView = shadowManager.getViewFor(listWidgetId)
+
+            // Managed session invalidates displayed ownership without calling clearAllCaches().
+            TodoWidgetUpdater.markManagedSessionObserved(listWidgetId)
+            TodoWidgetUpdater.directComposeOverride = { _, _, _, _ -> null }
+            TodoWidgetUpdater.updateWidget(app, listWidgetId, WidgetKind.LIST, force = true)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            assertTrue(
+                "Managed widget with unknown displayed ownership must push neutral placeholder on failure",
+                shadowManager.getViewFor(listWidgetId) !== previousView,
+            )
+        } finally {
+            TodoWidgetUpdater.directComposeOverride = null
             TodoWidgetUpdater.awaitIdle()
             TodoWidgetUpdater.clearAllCaches()
             shadowManager.setAlwaysRecreateViewsDuringUpdate(false)
