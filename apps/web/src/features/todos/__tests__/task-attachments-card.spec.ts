@@ -10,7 +10,7 @@ const mockEntitlements = ref({
   tier: 'free' as const,
   membershipActive: false,
   membershipStatus: 'inactive' as const,
-  limits: { maxTasks: 1000 },
+  limits: { maxTasks: 2000 },
   features: {
     microsoftManagedSync: false,
     microsoftAttachmentImport: false,

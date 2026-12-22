@@ -227,14 +227,14 @@ pnpm server:artifact
 > 2. **初始化隔离私有 COS 桶**：运行 `COS_SECRET_ID=... COS_SECRET_KEY=... node scripts/configure-todo-cos.mjs --bucket yunlefun-todo-prod-1325586649 --region ap-guangzhou --cors-origin https://todo.yunle.fun`（自动创建私有读写桶、开启 `AES256` 加密、配置 Web 直传 CORS、以及 `staging/` 前缀 1 天自动清理生命周期）。
 > 3. **配置最小权限运行密钥与配额**：`TODO_COS_BUCKET`、`TODO_COS_REGION`、`TODO_COS_SECRET_ID`、`TODO_COS_SECRET_KEY`（建议 CAM 子账号仅授予目标桶 `todo/*` 与 `staging/*` 的 `GetObject` / `HeadObject` / `PutObject` / `DeleteObject` 权限，禁止运行时修改 ACL 或桶策略）；可选配置 `TODO_COS_PUBLIC_HOST`、`TODO_ATTACHMENT_USER_QUOTA_BYTES`（默认 `104857600` = 100 MiB）、`TODO_ATTACHMENT_MEMBER_QUOTA_BYTES`（默认 `1073741824` = 1 GiB），或成对配置外部账本 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET`。
 
-> **会员权益分级与普通用户 1,000 条防滥用上限**：
+> **会员权益分级与普通用户 2,000 条防滥用上限**：
 > 1. **PostgreSQL 迁移（需以 schema owner `todo_sync_owner` 执行，勿用运行时的 `todo_sync_api` 角色）**：对已有 `yunlefun_todo` 生产库增量执行 `apps/server/migrations/postgres/20261208170000_todo_entitlements_limit.sql`（创建部分索引 `idx_todo_sync_records_live_tasks` 并升级 `todo_sync_apply` / `todo_sync_import` 函数）：
 >    ```bash
 >    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
 >    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
 >      pnpm server:migrate:pg -- --only 20261208170000_todo_entitlements_limit.sql
 >    ```
-> 2. **环境变量**：当配置了 `TODO_MEMBERSHIP_AUTHORITY_URL` + `TODO_MEMBERSHIP_AUTHORITY_SECRET`（推荐 `http://yunlefun-main-api:3816/internal/v1/finance/membership-authority`，向后兼容 `STORAGE_MEMBERSHIP_NATIVE_URL` `/internal/v1/finance/storage-membership` + `TODO_MEMBERSHIP_NATIVE_TOKEN` / `STORAGE_MEMBERSHIP_NATIVE_TOKEN`）、`AUTH_STATUS_URL` + `AUTH_STATUS_SECRET` 或 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET` 时，`TODO_ENFORCE_MEMBERSHIP` 默认开启；默认限制与引导参数为 `TODO_FREE_MAX_TASKS=1000`、`TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS=60`、`TODO_MEMBERSHIP_URL=https://www.yunle.fun/pricing`。详见 [membership.md](./membership.md)。
+> 2. **环境变量**：当配置了 `TODO_MEMBERSHIP_AUTHORITY_URL` + `TODO_MEMBERSHIP_AUTHORITY_SECRET`（推荐 `http://yunlefun-main-api:3816/internal/v1/finance/membership-authority`，向后兼容 `STORAGE_MEMBERSHIP_NATIVE_URL` `/internal/v1/finance/storage-membership` + `TODO_MEMBERSHIP_NATIVE_TOKEN` / `STORAGE_MEMBERSHIP_NATIVE_TOKEN`）、`AUTH_STATUS_URL` + `AUTH_STATUS_SECRET` 或 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET` 时，`TODO_ENFORCE_MEMBERSHIP` 默认开启；默认限制与引导参数为 `TODO_FREE_MAX_TASKS=2000`、`TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS=60`、`TODO_MEMBERSHIP_URL=https://www.yunle.fun/pricing`。详见 [membership.md](./membership.md)。
 
 > **共享项目清单与标签字段迁移（SQLite / D1 / PostgreSQL 增量迁移）**：
 > 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`。
@@ -260,7 +260,9 @@ pnpm server:artifact
 >    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
 >      pnpm server:migrate:pg -- --only 20261214050000_shared_list_group_tags.sql
 >      pnpm server:migrate:pg -- --only 20261221010000_shared_list_admin.sql
+>      pnpm server:migrate:pg -- --only 20261222010000_todo_completed_cleanup_and_mutations_retention.sql
 >    ```
+>    个人回执裁剪与批量清理已完成待办还需在 SQLite/D1 侧应用 `0011_todo_mutations_retention.sql`（Node 本地 SQLite 启动自动应用；D1 通过 `wrangler d1 migrations apply` 应用）。
 >    可直接在 Docker Compose 的 `.env` 中覆盖防滥用上限变量（`docker-compose.yml` 已透传至容器）：`TODO_SHARED_MAX_OWNED_LISTS`（默认 `20`）、`TODO_SHARED_MAX_JOINED_LISTS`（`50`）、`TODO_SHARED_MAX_MEMBERS_PER_LIST`（`20`）、`TODO_SHARED_MAX_TASKS_PER_LIST`（`300`）、`TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`（`5`）。使用方式见 [shared-lists.md](./shared-lists.md)。
 
 若部署全新的 PostgreSQL 数据库实例，请先预先创建应用角色 `todo_sync_api`（例如 `CREATE ROLE todo_sync_api LOGIN PASSWORD '...';`，因为首条迁移文件会向 `todo_sync_api` 授予 Schema 与函数执行权限），再按文件名顺序执行 [PostgreSQL 迁移脚本](../apps/server/migrations/postgres/)（或运行 `pnpm server:migrate:pg -- --track`）；协议与 OpenAPI 3.1 接入见 [API 协议与接入指南](./api.md)（线上 `/docs` 交互文档与 `/openapi.json`）。

@@ -747,4 +747,56 @@ extension TodoRepositoryTests {
         XCTAssertEqual(updated.dueDateKey, "2027-01-24")
         XCTAssertFalse(updated.isReminderOn)
     }
+
+    @MainActor
+    func testLocalCompletedCleanupPreviewAndExecuteWithFallback() throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        let now = try XCTUnwrap(CompletedCleanupTimestampHelper.parseIsoTimestamp("2026-12-22T10:00:00Z"))
+        let oldRecord = TodoRecord(
+            id: "clean-old-1",
+            kind: .task,
+            version: 1,
+            valueJson: #"{"title":"旧已完成-无时区","status":"completed","completedDateTime":{"dateTime":"2026-07-01T08:00:00","timeZone":"UTC"}}"#,
+            updatedAt: "2026-12-20T00:00:00Z"
+        )
+        let fallbackRecord = TodoRecord(
+            id: "clean-old-2",
+            kind: .task,
+            version: 1,
+            valueJson: #"{"title":"旧已完成-非法回退","status":"completed","completedDateTime":{"dateTime":"invalid-dt","timeZone":"UTC"}}"#,
+            updatedAt: "2026-08-01T00:00:00Z"
+        )
+        let recentRecord = TodoRecord(
+            id: "clean-recent-1",
+            kind: .task,
+            version: 1,
+            valueJson: #"{"title":"近期已完成","status":"completed","completedDateTime":{"dateTime":"2026-12-10T00:00:00Z","timeZone":"UTC"}}"#,
+            updatedAt: "2026-12-10T00:00:00Z"
+        )
+        let activeRecord = TodoRecord(
+            id: "clean-active-1",
+            kind: .task,
+            version: 1,
+            valueJson: #"{"title":"未完成","status":"notStarted"}"#,
+            updatedAt: "2026-07-01T00:00:00Z"
+        )
+        try store.putRecords(uid: TodoConfig.localUid, records: [oldRecord, fallbackRecord, recentRecord, activeRecord])
+        repo.refreshSnapshot()
+
+        let preview = repo.previewLocalCompletedCleanup(preset: .days90, now: now)
+        XCTAssertEqual(preview.matchedCount, 2)
+        XCTAssertEqual(preview.deletedCount, 0)
+        XCTAssertFalse(preview.isCloud)
+
+        let executed = repo.executeLocalCompletedCleanup(preset: .days90, now: now)
+        XCTAssertEqual(executed.deletedCount, 2)
+        XCTAssertNil(repo.getTask(taskId: "clean-old-1"))
+        XCTAssertNil(repo.getTask(taskId: "clean-old-2"))
+        XCTAssertNotNil(repo.getTask(taskId: "clean-recent-1"))
+        XCTAssertNotNil(repo.getTask(taskId: "clean-active-1"))
+    }
 }

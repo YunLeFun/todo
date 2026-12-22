@@ -427,6 +427,29 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
   const attachmentStore = isAttachmentStore(store)
     ? store
     : undefined
+  const sweepDeletedAttachments = async (
+    uid: string,
+    items: Array<{ id: string, objectKey: string, stagingKey?: string | null }>,
+    currentIso: string,
+    waitUntil?: (promise: Promise<unknown>) => void,
+  ): Promise<void> => {
+    if (!resolvedCosClient || !attachmentStore || items.length === 0)
+      return
+    const cleanup = Promise.allSettled(
+      items.map(async (item) => {
+        await resolvedCosClient.deleteObject(item.objectKey)
+        if (item.stagingKey)
+          await resolvedCosClient.deleteObject(item.stagingKey)
+        await attachmentStore.markAttachmentCosDeleted?.(uid, item.id, currentIso)
+      }),
+    )
+    if (waitUntil)
+      waitUntil(cleanup)
+    else
+      await cleanup
+  }
+
+  const listPendingCosDeletes = attachmentStore?.listPendingCosDeletes
   const todoRoutes = createTodoRoutes({
     store,
     authVerifier,
@@ -443,20 +466,17 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
           ? options.now()
           : Date.now()).toISOString()
         const items = await attachmentStore.markTaskAttachmentsDeleted(uid, taskId, currentIso)
-        if (items.length === 0)
-          return
-        const cleanup = Promise.allSettled(
-          items.map(async (item) => {
-            await resolvedCosClient.deleteObject(item.objectKey)
-            if (item.stagingKey)
-              await resolvedCosClient.deleteObject(item.stagingKey)
-            await attachmentStore.markAttachmentCosDeleted?.(uid, item.id, currentIso)
-          }),
-        )
-        if (waitUntil)
-          waitUntil(cleanup)
-        else
-          await cleanup
+        await sweepDeletedAttachments(uid, items, currentIso, waitUntil)
+      }
+      : undefined,
+    onTasksCleanedUp: resolvedCosClient && listPendingCosDeletes && attachmentStore?.markAttachmentCosDeleted
+      ? async (uid, deletedAttachmentCount, waitUntil) => {
+        const currentIso = new Date(options.now
+          ? options.now()
+          : Date.now()).toISOString()
+        const maxPerBatch = Math.min(Math.max(deletedAttachmentCount, 10), 50)
+        const pending = await listPendingCosDeletes(uid, maxPerBatch, currentIso)
+        await sweepDeletedAttachments(uid, pending, currentIso, waitUntil)
       }
       : undefined,
   })

@@ -1,7 +1,7 @@
 export interface TodoChangeEvent {
   type: 'todos_changed' | 'shared_lists_changed'
   uid: string
-  reason: 'mutation' | 'import' | 'shared_list_changed'
+  reason: 'mutation' | 'import' | 'cleanup' | 'shared_list_changed'
   timestamp: string
 }
 
@@ -9,7 +9,7 @@ export type TodoEventListener = (event: TodoChangeEvent) => void
 
 export interface TodoEventHub {
   subscribe: (uid: string, listener: TodoEventListener) => () => void
-  publish: (uid: string, reason: 'mutation' | 'import') => void
+  publish: (uid: string, reason: 'mutation' | 'import' | 'cleanup') => void
   publishSharedChange: (uids: string[]) => void
 }
 
@@ -51,7 +51,7 @@ export function createTodoEventHub(): TodoEventHub {
     }
   }
 
-  function publish(uid: string, reason: 'mutation' | 'import'): void {
+  function publish(uid: string, reason: 'mutation' | 'import' | 'cleanup'): void {
     emitToUid(uid, {
       type: 'todos_changed',
       uid,

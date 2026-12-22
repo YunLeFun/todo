@@ -436,7 +436,7 @@ export function createSyncEngine(deps: {
           throw error
 
         if (error instanceof TodoApiError && error.status === 402 && error.code === 'task_limit_exceeded') {
-          const message = error.message || '普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。'
+          const message = error.message || '普通用户待办条数已达上限（含已完成），该待办已暂存在本地；清理已完成待办或升级会员后将自动同步。'
           mutation.lastError = message
           await storage.putMutation(mutation)
           deferredRecordIds.add(mutation.id)

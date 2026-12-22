@@ -1,4 +1,4 @@
-export const DEFAULT_FREE_MAX_TASKS = 1000
+export const DEFAULT_FREE_MAX_TASKS = 2000
 export const DEFAULT_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS = 60
 
 export type EntitlementTier = 'self_hosted' | 'member' | 'free'

@@ -20,16 +20,19 @@ import type {
   TodoStore,
 } from '../todo/store.js'
 import type {
+  CompletedCleanupResult,
   MutationApplyResult,
   SyncPage,
   TodoImportResult,
   TodoRecord,
+  ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from '../todo/types.js'
 import type { RawAttachmentRow, RawMicrosoftConnectionRow, RawMicrosoftOAuthStateRow } from './sql-common.js'
 import { Pool } from 'pg'
 import { MAX_ATTACHMENTS_PER_TASK } from '../attachments/types.js'
+import { DEFAULT_FREE_MAX_TASKS } from '../entitlements/types.js'
 import { IntegrationStorageNotReadyError } from '../integrations/types.js'
 import {
   MICROSOFT_COMPLETION_LEASE_PREFIX,
@@ -41,6 +44,7 @@ import { createPostgresSharedStore } from './shared-postgres-store.js'
 import {
   appendAttachmentToTaskValue,
   attachmentsReserveMatches,
+  computeCompletedCleanupCutoffIso,
   mapAttachmentRow,
   mapMicrosoftConnectionRow,
   mapMicrosoftOAuthStateRow,
@@ -74,6 +78,7 @@ const OPERATION_SQL = {
   todo_sync_apply: 'select todo_sync.todo_sync_apply($1::uuid, $2::uuid, $3::text, $4::integer, $5::jsonb) as result',
   todo_sync_export: 'select todo_sync.todo_sync_export() as result',
   todo_sync_import: 'select todo_sync.todo_sync_import($1::jsonb, $2::boolean) as result',
+  todo_cleanup_completed: 'select todo_sync.todo_cleanup_completed($1::timestamptz, $2::boolean, $3::integer) as result',
 } as const
 
 interface TodoOperations {
@@ -81,6 +86,7 @@ interface TodoOperations {
   todo_sync_apply: [mutationId: string, id: string, kind: 'list' | 'task', version: number, value: unknown]
   todo_sync_export: []
   todo_sync_import: [batchJson: string, applyChanges: boolean]
+  todo_cleanup_completed: [cutoffIso: string | null, dryRun: boolean, limit: number]
 }
 
 const CONFLICT_ERRORS = new Set([
@@ -248,6 +254,8 @@ export function createPostgresTodoStore(
     catch (error) {
       if (isPlainRecord(error) && ['22023', '22P02'].includes(String(error.code)))
         throw new StoreBadRequestError('无效的待办同步数据')
+      if (isPlainRecord(error) && String(error.code) === '42883' && operation === 'todo_cleanup_completed')
+        throw new StoreUnavailableError('待办批量清理数据库迁移尚未完成，请先执行 PostgreSQL 迁移')
       throw new StoreUnavailableError('PostgreSQL 待办数据库暂不可用')
     }
 
@@ -309,7 +317,7 @@ export function createPostgresTodoStore(
       if (result.error === 'task_limit_exceeded') {
         const limit = typeof result.limit === 'number' && Number.isFinite(result.limit)
           ? result.limit
-          : (options?.maxTasks ?? 1000)
+          : (options?.maxTasks ?? DEFAULT_FREE_MAX_TASKS)
         return {
           status: 'limit_exceeded',
           limit,
@@ -390,6 +398,53 @@ export function createPostgresTodoStore(
 
       return {
         items: result.items as TodoImportResult['items'],
+      }
+    },
+
+    async cleanupCompletedTasks(
+      uid: string,
+      input: ValidatedCompletedCleanupInput,
+      nowIso: string = new Date().toISOString(),
+    ): Promise<CompletedCleanupResult> {
+      const cutoffIso = computeCompletedCleanupCutoffIso(input.mode, input.olderThanDays, nowIso)
+      const result = await runForUser(uid, 'todo_cleanup_completed', [
+        cutoffIso,
+        input.dryRun,
+        input.limit,
+      ])
+      const usageRaw = isPlainRecord(result.usage)
+        ? result.usage
+        : null
+      if (
+        typeof result.matchedCount !== 'number'
+        || typeof result.deletedCount !== 'number'
+        || typeof result.remainingCount !== 'number'
+        || typeof result.hasMore !== 'boolean'
+        || typeof result.affectedAttachmentCount !== 'number'
+        || typeof result.cursor !== 'string'
+        || !usageRaw
+        || typeof usageRaw.activeTasks !== 'number'
+        || typeof usageRaw.totalLiveTasks !== 'number'
+        || typeof usageRaw.totalLiveLists !== 'number'
+      ) {
+        throw new StoreUnavailableError('PostgreSQL 批量清理返回了异常结构')
+      }
+      return {
+        mode: input.mode,
+        olderThanDays: input.olderThanDays,
+        cutoffIso,
+        dryRun: input.dryRun,
+        matchedCount: result.matchedCount,
+        deletedCount: result.deletedCount,
+        remainingCount: result.remainingCount,
+        hasMore: result.hasMore,
+        affectedAttachmentCount: result.affectedAttachmentCount,
+        cursor: result.cursor,
+        usage: {
+          activeTasks: usageRaw.activeTasks,
+          totalLiveTasks: usageRaw.totalLiveTasks,
+          totalLiveLists: usageRaw.totalLiveLists,
+        },
       }
     },
 

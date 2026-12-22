@@ -2,6 +2,7 @@
 import type { AccountBalances } from '@yunlefun/auth'
 import type { MyDayDisplayStrategy } from './myday-strategy'
 import type { StartupViewOption } from './startup-view'
+import type { CompletedCleanupSummary } from './store'
 import { onClickOutside, useDocumentVisibility, useOnline } from '@vueuse/core'
 import { fetchAccountBalances, formatAiPointBalance } from '@yunlefun/auth'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
@@ -9,6 +10,7 @@ import { DEFAULT_API_ORIGIN, getDeploymentId, getTodoClientDownloadsConfig, isRu
 import { formatStorageBytes, useAuth, useEntitlements } from '@/features/auth'
 import { accountReadOptions } from './account-usage'
 import AccountUsageDialog from './AccountUsageDialog.vue'
+import CleanupCompletedDialog from './CleanupCompletedDialog.vue'
 import { formatRelativeTimestamp } from './date-utils'
 import { MYDAY_STRATEGY_OPTIONS } from './myday-strategy'
 import { STARTUP_VIEW_OPTIONS } from './startup-view'
@@ -131,13 +133,16 @@ const taskLimitSummary = computed(() => {
     return null
   const count = ent.usage.totalLiveTasks
   const max = ent.limits.maxTasks
+  const completed = Math.max(0, ent.usage.totalLiveTasks - ent.usage.activeTasks)
   return {
     count,
     max,
+    completed,
     nearLimit: count >= Math.floor(max * 0.8),
   }
 })
 
+const cleanupDialogOpen = ref(false)
 const usageOpen = ref(false)
 const menuOpen = ref(false)
 const visibility = useDocumentVisibility()
@@ -377,6 +382,23 @@ async function handleSync() {
     showToast({ message: '登录授权已过期，请重新授权后再同步', tone: 'warning' })
 }
 
+function openCleanupDialog() {
+  closeMenu()
+  cleanupDialogOpen.value = true
+}
+
+function handleCompletedCleaned(summary: CompletedCleanupSummary) {
+  if (summary.isCloud)
+    void refreshEntitlements({ force: true })
+  const attHint = summary.affectedAttachmentCount > 0
+    ? `，并同步清理 ${summary.affectedAttachmentCount} 个附件`
+    : ''
+  showToast({
+    message: `已清理 ${summary.deletedCount} 条已完成待办${attHint}`,
+    tone: 'success',
+  })
+}
+
 async function handleExport() {
   closeMenu()
   try {
@@ -566,11 +588,24 @@ async function handleUpgradeProfileScope() {
               </div>
             </div>
 
-            <div v-if="taskLimitSummary" class="text-[11px] flex gap-2 items-center justify-between">
-              <span class="text-fg-muted">待办条数</span>
-              <span class="tabular-nums" :class="taskLimitSummary.nearLimit ? 'text-warning-text font-medium' : 'text-fg-muted'">
-                {{ taskLimitSummary.count }} / {{ taskLimitSummary.max }}
-              </span>
+            <div v-if="taskLimitSummary" class="space-y-1">
+              <div class="text-[11px] flex gap-2 items-center justify-between">
+                <span class="text-fg-muted">待办条数</span>
+                <span class="tabular-nums" :class="taskLimitSummary.nearLimit ? 'text-warning-text font-medium' : 'text-fg-muted'">
+                  {{ taskLimitSummary.count }} / {{ taskLimitSummary.max }}
+                </span>
+              </div>
+              <div v-if="taskLimitSummary.completed > 0 || taskLimitSummary.nearLimit" class="text-[11px] flex gap-2 items-center justify-between">
+                <span class="text-fg-subtle tabular-nums">含已完成 {{ taskLimitSummary.completed }} 条</span>
+                <button
+                  type="button"
+                  data-testid="quota-cleanup-completed"
+                  class="text-brand font-medium cursor-pointer hover:underline"
+                  @click="openCleanupDialog"
+                >
+                  清理已完成
+                </button>
+              </div>
             </div>
 
             <a
@@ -892,6 +927,16 @@ async function handleUpgradeProfileScope() {
             <span class="i-lucide-upload shrink-0 size-4.5" />
             <span>导入 JSON 备份</span>
           </button>
+          <button
+            type="button"
+            role="menuitem"
+            data-testid="menu-cleanup-completed"
+            class="text-fg px-2.5 py-2 text-left outline-none rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center focus-visible:bg-bg-soft hover:bg-bg-soft dark:focus-visible:bg-surface-raised dark:hover:bg-surface-raised"
+            @click="openCleanupDialog"
+          >
+            <span class="i-lucide-trash-2 shrink-0 size-4.5" />
+            <span>清理已完成待办</span>
+          </button>
 
           <div class="my-1 bg-border h-px" role="separator" />
 
@@ -928,6 +973,12 @@ async function handleUpgradeProfileScope() {
       class="hidden"
       @change="handleBackupFileChange"
     >
+
+    <CleanupCompletedDialog
+      v-model:open="cleanupDialogOpen"
+      @cleaned="handleCompletedCleaned"
+      @export-backup="handleExport"
+    />
 
     <button
       ref="triggerRef"

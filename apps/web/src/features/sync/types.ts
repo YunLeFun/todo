@@ -228,6 +228,33 @@ export interface PresignAttachmentResponse {
   expiresAt: string
 }
 
+export type CompletedCleanupMode = 'older_than_days' | 'all'
+
+export interface CompletedCleanupRequest {
+  mode: CompletedCleanupMode
+  olderThanDays?: number | null
+  dryRun?: boolean
+  limit?: number
+}
+
+export interface CompletedCleanupResponse {
+  mode: CompletedCleanupMode
+  olderThanDays: number | null
+  cutoffIso: string | null
+  dryRun: boolean
+  matchedCount: number
+  deletedCount: number
+  remainingCount: number
+  hasMore: boolean
+  affectedAttachmentCount: number
+  cursor: string
+  usage: {
+    activeTasks: number
+    totalLiveTasks: number
+    totalLiveLists: number
+  }
+}
+
 export interface CommitAttachmentResponse {
   attachment: TodoCloudAttachmentMeta
   record: TodoRecord

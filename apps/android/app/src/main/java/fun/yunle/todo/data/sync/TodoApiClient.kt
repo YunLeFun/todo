@@ -1,6 +1,9 @@
 package `fun`.yunle.todo.data.sync
 
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.model.CompletedCleanupMode
+import `fun`.yunle.todo.data.model.CompletedCleanupRequest
+import `fun`.yunle.todo.data.model.CompletedCleanupResponse
 import `fun`.yunle.todo.data.model.MutationSuccessResponse
 import `fun`.yunle.todo.data.model.QueuedMutation
 import `fun`.yunle.todo.data.model.SmartAddDraft
@@ -55,6 +58,14 @@ interface TodoApiClient {
         expectedSessionId: String? = null,
     ): TodoEntitlementsSnapshot {
         throw UnsupportedOperationException("getEntitlements not implemented")
+    }
+
+    suspend fun cleanupCompletedTasks(
+        request: CompletedCleanupRequest,
+        expectedUid: String? = null,
+        expectedSessionId: String? = null,
+    ): CompletedCleanupResponse {
+        throw UnsupportedOperationException("cleanupCompletedTasks not implemented")
     }
 
     suspend fun fetchLegacyMicrosoftConnected(
@@ -196,6 +207,50 @@ class HttpTodoApiClient(
                         isOverQuota = q.optBoolean("isOverQuota", false),
                     )
                 },
+            ),
+        )
+    }
+
+    override suspend fun cleanupCompletedTasks(
+        request: CompletedCleanupRequest,
+        expectedUid: String?,
+        expectedSessionId: String?,
+    ): CompletedCleanupResponse = withContext(Dispatchers.IO) {
+        val payload = JSONObject().apply {
+            put("mode", request.mode.wireValue)
+            put("dryRun", request.dryRun)
+            if (request.mode == CompletedCleanupMode.OLDER_THAN_DAYS && request.olderThanDays != null) {
+                put("olderThanDays", request.olderThanDays)
+            }
+            if (request.limit != null) {
+                put("limit", request.limit)
+            }
+        }
+        val response = requestWithAuth("/v1/todos/completed/cleanup", "POST", payload.toString(), expectedUid, expectedSessionId)
+        if (response.status !in 200..299) {
+            throw parseApiError(response.status, response.body)
+        }
+        val subject = response.subjectHeader?.trim()?.takeIf { it.isNotEmpty() }
+        if (expectedUid != null && subject != expectedUid) {
+            throw SubjectMismatchException(expectedUid, subject)
+        }
+        val obj = JSONObject(response.body)
+        val usageObj = obj.getJSONObject("usage")
+        CompletedCleanupResponse(
+            mode = CompletedCleanupMode.fromWire(obj.optString("mode")),
+            olderThanDays = if (obj.isNull("olderThanDays")) null else obj.optInt("olderThanDays"),
+            cutoffIso = if (obj.isNull("cutoffIso")) null else obj.optString("cutoffIso"),
+            dryRun = obj.optBoolean("dryRun", request.dryRun),
+            matchedCount = obj.optInt("matchedCount", 0),
+            deletedCount = obj.optInt("deletedCount", 0),
+            remainingCount = obj.optInt("remainingCount", 0),
+            hasMore = obj.optBoolean("hasMore", false),
+            affectedAttachmentCount = obj.optInt("affectedAttachmentCount", 0),
+            cursor = obj.optString("cursor", "0"),
+            usage = TodoEntitlementsUsage(
+                activeTasks = usageObj.optInt("activeTasks", 0),
+                totalLiveTasks = usageObj.optInt("totalLiveTasks", 0),
+                totalLiveLists = usageObj.optInt("totalLiveLists", 0),
             ),
         )
     }

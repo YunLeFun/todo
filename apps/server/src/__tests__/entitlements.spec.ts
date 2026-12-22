@@ -36,7 +36,11 @@ const MIGRATION_0004 = readFileSync(
   fileURLToPath(new URL('../../migrations/0004_attachments.sql', import.meta.url).href),
   'utf8',
 )
-const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}\n\n${MIGRATION_0004}`
+const MIGRATION_0011 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0011_todo_mutations_retention.sql', import.meta.url).href),
+  'utf8',
+)
+const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}\n\n${MIGRATION_0004}\n\n${MIGRATION_0011}`
 
 const TEST_KEY = 'test-entitlements-encryption-key-at-least-32-bytes!'
 
@@ -327,7 +331,7 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
     }
   })
 
-  it('unlocks all features in self-hosted mode and enforces 1000/configured active task cap for free users only', async () => {
+  it('unlocks all features in self-hosted mode and enforces 2000/configured live task cap for free users only', async () => {
     // 1. Self-hosted mode returns self_hosted tier with unlimited tasks
     const selfHosted = makeTestApp(driver, { authMode: 'self-hosted', serveRuntimeConfig: true })
     try {
@@ -1129,7 +1133,7 @@ describe.each(['node-sqlite', 'd1'] as const)('membership entitlements (%s)', (d
         tier: 'free',
         membershipActive: false,
         membershipStatus: 'inactive',
-        limits: { maxTasks: 1000 },
+        limits: { maxTasks: 2000 },
         attachments: {
           enabled: true,
           quota: { quotaBytes: 100 * 1024 * 1024 },

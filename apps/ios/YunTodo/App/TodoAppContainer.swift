@@ -672,6 +672,78 @@ final class TodoAppContainer {
         await authManager.refreshProfileIfNeeded(force: force)
     }
 
+    func previewCompletedCleanup(preset: CompletedCleanupPreset) async throws -> CompletedCleanupExecutionSummary {
+        if authSnapshot.status == .authenticated,
+           let uid = authSnapshot.uid, !uid.isEmpty,
+           let apiClient
+        {
+            let response = try await apiClient.cleanupCompletedTasks(
+                CompletedCleanupRequest(
+                    mode: preset.mode,
+                    olderThanDays: preset.olderThanDays,
+                    dryRun: true,
+                    limit: nil
+                ),
+                expectedUid: uid,
+                expectedSessionId: authSnapshot.sessionId
+            )
+            return CompletedCleanupExecutionSummary(
+                matchedCount: response.matchedCount,
+                deletedCount: 0,
+                affectedAttachmentCount: response.affectedAttachmentCount,
+                isCloud: true
+            )
+        }
+        return repository.previewLocalCompletedCleanup(preset: preset)
+    }
+
+    func executeCompletedCleanup(preset: CompletedCleanupPreset) async throws -> CompletedCleanupExecutionSummary {
+        if authSnapshot.status == .authenticated,
+           let uid = authSnapshot.uid, !uid.isEmpty,
+           let apiClient
+        {
+            let sessionId = authSnapshot.sessionId
+            _ = await repository.syncNow()
+
+            var matchedCount = 0
+            var deletedCount = 0
+            var affectedAttachmentCount = 0
+            for round in 0 ..< 100 {
+                guard authSnapshot.status == .authenticated, authSnapshot.uid == uid else {
+                    throw TodoApiError(status: 409, code: "session_changed", message: "账号已切换，已停止清理")
+                }
+                let response = try await apiClient.cleanupCompletedTasks(
+                    CompletedCleanupRequest(
+                        mode: preset.mode,
+                        olderThanDays: preset.olderThanDays,
+                        dryRun: false,
+                        limit: 200
+                    ),
+                    expectedUid: uid,
+                    expectedSessionId: sessionId
+                )
+                if round == 0 {
+                    matchedCount = response.matchedCount
+                }
+                deletedCount += response.deletedCount
+                affectedAttachmentCount += response.affectedAttachmentCount
+                if !response.hasMore || response.deletedCount == 0 {
+                    break
+                }
+            }
+
+            _ = await repository.syncNow()
+            await refreshEntitlements(force: true)
+            return CompletedCleanupExecutionSummary(
+                matchedCount: matchedCount,
+                deletedCount: deletedCount,
+                affectedAttachmentCount: affectedAttachmentCount,
+                isCloud: true
+            )
+        }
+        return repository.executeLocalCompletedCleanup(preset: preset)
+    }
+
     #if os(iOS)
     func continueLogin(with hint: YunleSharedAccountHint, native: Bool) async {
         let manager = authManager

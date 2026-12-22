@@ -97,6 +97,7 @@ struct MacAccountSettingsView: View {
     @State private var backupFeedback: String?
     @State private var backupIsError = false
     @State private var copiedOfficialAccountName: String?
+    @State private var isCleanupSheetPresented = false
 
     @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
     @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
@@ -133,6 +134,14 @@ struct MacAccountSettingsView: View {
                 aboutTab
                     .frame(width: Self.contentWidth, height: MacSettingsTab.about.idealHeight)
                     .accessibilityIdentifier(MacSettingsTab.about.accessibilityIdentifier)
+            }
+        }
+        .sheet(isPresented: $isCleanupSheetPresented) {
+            CleanupCompletedSheet(container: container) { summary in
+                let attPart = summary.affectedAttachmentCount > 0 ? "，并同步清理 \(summary.affectedAttachmentCount) 个附件" : ""
+                backupIsError = false
+                backupFeedback = "已清理 \(summary.deletedCount) 条已完成待办\(attPart)。"
+                migrationToast = backupFeedback
             }
         }
         .sheet(isPresented: $isAccountDeletionPresented) {
@@ -288,6 +297,7 @@ struct MacAccountSettingsView: View {
                     }
 
                     if let entitlements = container.entitlements {
+                        let completedCount = max(0, entitlements.usage.totalLiveTasks - entitlements.usage.activeTasks)
                         if let maxTasks = entitlements.limits.maxTasks {
                             LabeledContent("云端任务容量") {
                                 Text("\(entitlements.usage.totalLiveTasks) / \(maxTasks)")
@@ -297,6 +307,20 @@ struct MacAccountSettingsView: View {
                             LabeledContent("云端任务数量") {
                                 Text("\(entitlements.usage.totalLiveTasks)")
                                     .monospacedDigit()
+                            }
+                        }
+                        if completedCount > 0 {
+                            LabeledContent("已完成待办") {
+                                HStack(spacing: 8) {
+                                    Text("\(completedCount) 条")
+                                        .monospacedDigit()
+                                        .foregroundStyle(.secondary)
+                                    Button("清理已完成…") {
+                                        isCleanupSheetPresented = true
+                                    }
+                                    .buttonStyle(.link)
+                                    .accessibilityIdentifier("mac_account_cleanup_completed_button")
+                                }
                             }
                         }
                     }
@@ -449,6 +473,11 @@ struct MacAccountSettingsView: View {
                 HStack(spacing: 10) {
                     Spacer()
 
+                    Button("清理已完成待办…") {
+                        isCleanupSheetPresented = true
+                    }
+                    .accessibilityIdentifier("mac_data_cleanup_completed_button")
+
                     Button("导入 JSON 备份…") {
                         pendingImportTarget = (container.repository.activeUid, container.authSnapshot.sessionId)
                         isImporterPresented = true
@@ -470,7 +499,7 @@ struct MacAccountSettingsView: View {
             } header: {
                 Text("JSON 本地备份")
             } footer: {
-                Text("导出或导入当前分区（\(partitionName)）的清单与待办，导入时自动去重。")
+                Text("导出或导入当前分区（\(partitionName)）的清单与待办，导入时自动去重。JSON 备份仅包含任务文本与附件元数据，不包含图片文件本身。")
             }
 
             if let migrationUrl = TodoConfig.microsoftImportUrl {

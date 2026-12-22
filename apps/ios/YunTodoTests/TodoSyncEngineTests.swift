@@ -761,7 +761,7 @@ private actor CapMockState {
     func handle(_ mut: QueuedMutation) throws -> MutationSuccessResponse {
         if mut.version == 0, mut.valueJson != nil {
             if usedSlots >= maxSlots {
-                throw TodoApiError(status: 402, code: "task_limit_exceeded", message: "普通用户待办条数已达 1000 条上限（含已完成），请删除旧待办或升级云乐坊会员后继续")
+                throw TodoApiError(status: 402, code: "task_limit_exceeded", message: "普通用户待办条数已达 2000 条上限（含已完成），请删除旧待办或升级云乐坊会员后继续")
             }
             usedSlots += 1
             return MutationSuccessResponse(

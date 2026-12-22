@@ -78,7 +78,7 @@ nonisolated final class YunTodoMacTests: XCTestCase {
                 tier: "free",
                 membershipActive: false,
                 membershipStatus: "inactive",
-                limits: TodoEntitlementsLimits(maxTasks: 1000),
+                limits: TodoEntitlementsLimits(maxTasks: 2000),
                 usage: TodoEntitlementsUsage(activeTasks: 0, totalLiveTasks: 0, totalLiveLists: 0),
                 attachments: TodoEntitlementsAttachments(enabled: false, maxUploadBytes: 0, maxPerTask: 0, quotaUnavailable: true, quota: nil)
             )

@@ -551,7 +551,7 @@ class TodoSyncEngineTest {
                 attemptedIds.add(mutation.id)
                 if (mutation.version == 0 && mutation.valueJson != null) {
                     if (usedSlots >= maxSlots) {
-                        throw TodoApiException(402, "task_limit_exceeded", "普通用户待办条数已达 1000 条上限（含已完成）")
+                        throw TodoApiException(402, "task_limit_exceeded", "普通用户待办条数已达 2000 条上限（含已完成）")
                     }
                     usedSlots += 1
                     return MutationSuccessResponse(

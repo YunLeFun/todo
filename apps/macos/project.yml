@@ -38,6 +38,7 @@ targets:
       - path: ../ios/YunTodo/App/WebAuthSessionPresenter.swift
       - path: ../ios/YunTodo/UI/Theme/TodoColors.swift
       - path: ../ios/YunTodo/UI/Account/AccountBalancesSection.swift
+      - path: ../ios/YunTodo/UI/Account/CleanupCompletedSheet.swift
       - path: ../ios/YunTodo/UI/Feedback/TodoInlineNotice.swift
       - path: ../ios/YunTodo/UI/Feedback/TodoFeedbackEngine.swift
       - path: ../ios/YunTodo/UI/Feedback/TodoSupportView.swift

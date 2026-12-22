@@ -48,6 +48,12 @@ nonisolated protocol TodoApiClientProtocol: Sendable {
         expectedUid: String?,
         expectedSessionId: String?
     ) async throws -> TodoEntitlementsSnapshot
+
+    func cleanupCompletedTasks(
+        _ request: CompletedCleanupRequest,
+        expectedUid: String?,
+        expectedSessionId: String?
+    ) async throws -> CompletedCleanupResponse
 }
 
 extension TodoApiClientProtocol {
@@ -57,6 +63,14 @@ extension TodoApiClientProtocol {
         expectedSessionId _: String?
     ) async throws -> TodoEntitlementsSnapshot {
         throw TodoApiError(status: 501, code: "not_implemented", message: "未实现权益查询")
+    }
+
+    nonisolated func cleanupCompletedTasks(
+        _ _: CompletedCleanupRequest,
+        expectedUid _: String?,
+        expectedSessionId _: String?
+    ) async throws -> CompletedCleanupResponse {
+        throw TodoApiError(status: 501, code: "not_implemented", message: "未实现批量清理")
     }
 }
 
@@ -203,6 +217,63 @@ nonisolated final class URLSessionTodoApiClient: TodoApiClientProtocol, Sendable
             throw TodoApiError(status: 502, code: "invalid_response", message: "提交变更响应格式无效")
         }
         return MutationSuccessResponse(record: record)
+    }
+
+    func cleanupCompletedTasks(
+        _ request: CompletedCleanupRequest,
+        expectedUid: String? = nil,
+        expectedSessionId: String? = nil
+    ) async throws -> CompletedCleanupResponse {
+        var payload: [String: Any] = [
+            "mode": request.mode.rawValue,
+            "dryRun": request.dryRun,
+        ]
+        if request.mode == .olderThanDays, let days = request.olderThanDays {
+            payload["olderThanDays"] = days
+        }
+        if let limit = request.limit {
+            payload["limit"] = limit
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let response = try await requestWithAuth(
+            url: URL(string: "\(normalizedApiOrigin)/v1/todos/completed/cleanup")!,
+            method: "POST",
+            jsonBody: body,
+            expectedUid: expectedUid,
+            expectedSessionId: expectedSessionId
+        )
+        guard (200 ..< 300).contains(response.status) else {
+            throw parseApiError(status: response.status, data: response.data)
+        }
+        let subject = response.subjectHeader?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedSubject = (subject?.isEmpty == false) ? subject : nil
+        if let expectedUid, resolvedSubject != expectedUid {
+            throw SubjectMismatchError(expectedUid: expectedUid, actualUid: resolvedSubject)
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any],
+              let modeRaw = obj["mode"] as? String,
+              let mode = CompletedCleanupMode(rawValue: modeRaw),
+              let usageObj = obj["usage"] as? [String: Any]
+        else {
+            throw TodoApiError(status: 502, code: "invalid_response", message: "清理响应格式无效")
+        }
+        return CompletedCleanupResponse(
+            mode: mode,
+            olderThanDays: (obj["olderThanDays"] as? NSNumber)?.intValue,
+            cutoffIso: obj["cutoffIso"] as? String,
+            dryRun: (obj["dryRun"] as? Bool) ?? request.dryRun,
+            matchedCount: (obj["matchedCount"] as? NSNumber)?.intValue ?? 0,
+            deletedCount: (obj["deletedCount"] as? NSNumber)?.intValue ?? 0,
+            remainingCount: (obj["remainingCount"] as? NSNumber)?.intValue ?? 0,
+            hasMore: (obj["hasMore"] as? Bool) ?? false,
+            affectedAttachmentCount: (obj["affectedAttachmentCount"] as? NSNumber)?.intValue ?? 0,
+            cursor: (obj["cursor"] as? String) ?? "0",
+            usage: TodoEntitlementsUsage(
+                activeTasks: (usageObj["activeTasks"] as? NSNumber)?.intValue ?? 0,
+                totalLiveTasks: (usageObj["totalLiveTasks"] as? NSNumber)?.intValue ?? 0,
+                totalLiveLists: (usageObj["totalLiveLists"] as? NSNumber)?.intValue ?? 0
+            )
+        )
     }
 
     func getEntitlements(

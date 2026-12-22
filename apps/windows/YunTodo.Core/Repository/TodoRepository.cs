@@ -1322,6 +1322,138 @@ public sealed class TodoRepository : IAsyncDisposable
         return await syncEngine.SyncPartitionAsync(store, partition.Subject, cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<CompletedCleanupExecutionSummary> PreviewCompletedCleanupAsync(
+        CompletedCleanupPreset preset,
+        YunTodo.Core.Sync.ITodoApiClient? apiClient,
+        DateTimeOffset? nowOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, partition, _, isLocalOnly) = SnapshotPartitionState();
+        if (!isLocalOnly && apiClient is not null && string.Equals(partition.DeploymentKey, apiClient.DeploymentKey, StringComparison.Ordinal))
+        {
+            var res = await apiClient.CleanupCompletedTasksAsync(
+                new CompletedCleanupRequest
+                {
+                    Mode = preset.Mode(),
+                    OlderThanDays = preset.OlderThanDays(),
+                    DryRun = true,
+                },
+                partition.Subject,
+                cancellationToken).ConfigureAwait(false);
+            return new CompletedCleanupExecutionSummary(
+                MatchedCount: res.MatchedCount,
+                DeletedCount: 0,
+                AffectedAttachmentCount: res.AffectedAttachmentCount,
+                IsCloud: true);
+        }
+
+        var now = nowOverride ?? DateTimeOffset.UtcNow;
+        var records = await store.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+        var matchedCount = records
+            .Where(r => r.Kind == TodoRecordKind.Task && r.ValueJson is not null)
+            .Count(r =>
+            {
+                var value = TodoJson.ParseTaskValue(r.ValueJson!);
+                return value is not null && CompletedCleanupTimestampHelper.MatchesPreset(value, r.UpdatedAt, preset, now);
+            });
+        return new CompletedCleanupExecutionSummary(
+            MatchedCount: matchedCount,
+            DeletedCount: 0,
+            AffectedAttachmentCount: 0,
+            IsCloud: false);
+    }
+
+    public async Task<CompletedCleanupExecutionSummary> ExecuteCompletedCleanupAsync(
+        CompletedCleanupPreset preset,
+        YunTodo.Core.Sync.ITodoApiClient? apiClient,
+        TodoSyncEngine? syncEngine,
+        DateTimeOffset? nowOverride = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, partition, _, isLocalOnly) = SnapshotPartitionState();
+        if (!isLocalOnly && apiClient is not null && string.Equals(partition.DeploymentKey, apiClient.DeploymentKey, StringComparison.Ordinal))
+        {
+            if (syncEngine is not null)
+            {
+                try
+                {
+                    await syncEngine.SyncPartitionAsync(store, partition.Subject, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort pre-sync; server enforces status == 'completed'.
+                }
+            }
+
+            var matchedCount = 0;
+            var deletedCount = 0;
+            var affectedAttachmentCount = 0;
+            for (var round = 0; round < 100; round++)
+            {
+                var (_, currentPartition, _, _) = SnapshotPartitionState();
+                if (!string.Equals(currentPartition.Subject, partition.Subject, StringComparison.Ordinal))
+                    throw new SessionSwitchedException("账号已切换，已停止清理。");
+
+                var res = await apiClient.CleanupCompletedTasksAsync(
+                    new CompletedCleanupRequest
+                    {
+                        Mode = preset.Mode(),
+                        OlderThanDays = preset.OlderThanDays(),
+                        DryRun = false,
+                        Limit = 200,
+                    },
+                    partition.Subject,
+                    cancellationToken).ConfigureAwait(false);
+                if (round == 0)
+                    matchedCount = res.MatchedCount;
+                deletedCount += res.DeletedCount;
+                affectedAttachmentCount += res.AffectedAttachmentCount;
+                if (!res.HasMore || res.DeletedCount == 0)
+                    break;
+            }
+
+            if (syncEngine is not null)
+            {
+                try
+                {
+                    await syncEngine.SyncPartitionAsync(store, partition.Subject, cancellationToken).ConfigureAwait(false);
+                }
+                catch
+                {
+                    // Best-effort post-sync.
+                }
+            }
+
+            return new CompletedCleanupExecutionSummary(
+                MatchedCount: matchedCount,
+                DeletedCount: deletedCount,
+                AffectedAttachmentCount: affectedAttachmentCount,
+                IsCloud: true);
+        }
+
+        var now = nowOverride ?? DateTimeOffset.UtcNow;
+        var records = await store.GetAllRecordsAsync(includeDeleted: false, cancellationToken).ConfigureAwait(false);
+        var targets = records
+            .Where(r => r.Kind == TodoRecordKind.Task && r.ValueJson is not null)
+            .Select(r => (Record: r, Value: TodoJson.ParseTaskValue(r.ValueJson!)))
+            .Where(x => x.Value is not null && CompletedCleanupTimestampHelper.MatchesPreset(x.Value!, x.Record.UpdatedAt, preset, now))
+            .OrderBy(x => CompletedCleanupTimestampHelper.ResolveCompletedTimestamp(x.Value!, x.Record.UpdatedAt))
+            .ThenBy(x => x.Record.Id, StringComparer.Ordinal)
+            .Select(x => x.Record.Id)
+            .ToList();
+
+        foreach (var taskId in targets)
+        {
+            await DeleteTaskAsync(taskId, cancellationToken).ConfigureAwait(false);
+        }
+
+        return new CompletedCleanupExecutionSummary(
+            MatchedCount: targets.Count,
+            DeletedCount: targets.Count,
+            AffectedAttachmentCount: 0,
+            IsCloud: false);
+    }
+
     public Task<IReadOnlyList<OutboxMutation>> GetOutboxAsync(CancellationToken cancellationToken = default)
     {
         var (store, _, _, _) = SnapshotPartitionState();

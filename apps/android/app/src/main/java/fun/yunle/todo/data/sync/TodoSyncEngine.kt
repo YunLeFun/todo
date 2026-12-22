@@ -232,7 +232,7 @@ class TodoSyncEngine(
 
                 if (e is TodoApiException && e.status == 402 && e.code == "task_limit_exceeded") {
                     val msg = e.message.ifBlank {
-                        "普通用户待办条数已达 1000 条上限（含已完成），该待办已暂存在本地；删除旧待办或升级会员后将自动同步。"
+                        "普通用户待办条数已达上限（含已完成），该待办已暂存在本地；清理已完成待办或升级会员后将自动同步。"
                     }
                     localStore.putMutation(inFlightMutation.copy(lastError = msg))
                     deferredRecordIds.add(mutation.id)

@@ -200,6 +200,99 @@ class TodoRepository(
         return fetched
     }
 
+    suspend fun previewCompletedCleanup(
+        preset: `fun`.yunle.todo.data.model.CompletedCleanupPreset,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary {
+        val (uid, sessionId, client) = synchronized(lock) {
+            Triple(activeUid, activeSessionId, apiClient)
+        }
+        if (uid != TodoConfig.LOCAL_UID && client != null) {
+            val res = client.cleanupCompletedTasks(
+                request = `fun`.yunle.todo.data.model.CompletedCleanupRequest(
+                    mode = preset.mode,
+                    olderThanDays = preset.olderThanDays,
+                    dryRun = true,
+                    limit = null,
+                ),
+                expectedUid = uid,
+                expectedSessionId = sessionId,
+            )
+            return `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(
+                matchedCount = res.matchedCount,
+                deletedCount = 0,
+                affectedAttachmentCount = res.affectedAttachmentCount,
+                isCloud = true,
+            )
+        }
+        val matched = `fun`.yunle.todo.data.model.CompletedCleanupTimestampHelper.filterCompletedTasks(
+            _snapshot.value.tasks,
+            preset,
+            nowMillis,
+        )
+        return `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(
+            matchedCount = matched.size,
+            deletedCount = 0,
+            affectedAttachmentCount = 0,
+            isCloud = false,
+        )
+    }
+
+    suspend fun executeCompletedCleanup(
+        preset: `fun`.yunle.todo.data.model.CompletedCleanupPreset,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary {
+        val (uid, sessionId, client) = synchronized(lock) {
+            Triple(activeUid, activeSessionId, apiClient)
+        }
+        if (uid != TodoConfig.LOCAL_UID && client != null) {
+            runCatching { syncNow() }
+            var matchedCount = 0
+            var deletedCount = 0
+            var affectedAttachmentCount = 0
+            for (round in 0 until 100) {
+                val stillSame = synchronized(lock) { activeUid == uid && activeSessionId == sessionId }
+                if (!stillSame) {
+                    throw IllegalStateException("账号已切换，已停止清理")
+                }
+                val res = client.cleanupCompletedTasks(
+                    request = `fun`.yunle.todo.data.model.CompletedCleanupRequest(
+                        mode = preset.mode,
+                        olderThanDays = preset.olderThanDays,
+                        dryRun = false,
+                        limit = 200,
+                    ),
+                    expectedUid = uid,
+                    expectedSessionId = sessionId,
+                )
+                if (round == 0) matchedCount = res.matchedCount
+                deletedCount += res.deletedCount
+                affectedAttachmentCount += res.affectedAttachmentCount
+                if (!res.hasMore || res.deletedCount == 0) break
+            }
+            runCatching { syncNow() }
+            runCatching { refreshEntitlements(force = true) }
+            return `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(
+                matchedCount = matchedCount,
+                deletedCount = deletedCount,
+                affectedAttachmentCount = affectedAttachmentCount,
+                isCloud = true,
+            )
+        }
+        val targets = `fun`.yunle.todo.data.model.CompletedCleanupTimestampHelper.filterCompletedTasks(
+            _snapshot.value.tasks,
+            preset,
+            nowMillis,
+        )
+        targets.forEach { deleteTask(it.id) }
+        return `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(
+            matchedCount = targets.size,
+            deletedCount = targets.size,
+            affectedAttachmentCount = 0,
+            isCloud = false,
+        )
+    }
+
     suspend fun smartAdd(
         text: String?,
         today: String,

@@ -1,9 +1,11 @@
 import type { TodoUsageSummary } from '../entitlements/types.js'
 import type {
+  CompletedCleanupResult,
   MutationApplyResult,
   SyncPage,
   TodoImportResult,
   TodoRecord,
+  ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from './types.js'
@@ -50,6 +52,11 @@ export interface TodoStore {
     nowIso?: string,
     options?: TodoMutationStoreOptions,
   ) => Promise<TodoImportResult>
+  cleanupCompletedTasks?: (
+    uid: string,
+    input: ValidatedCompletedCleanupInput,
+    nowIso?: string,
+  ) => Promise<CompletedCleanupResult>
   getUsageSummary?: (uid: string) => Promise<TodoUsageSummary>
   checkOrBindIssuer?: (issuerKey: string, allowSwitch: boolean) => Promise<boolean>
 }

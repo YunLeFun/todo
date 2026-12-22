@@ -836,6 +836,33 @@ final class TodoRepository {
         }
     }
 
+    func previewLocalCompletedCleanup(preset: CompletedCleanupPreset, now: Date = Date()) -> CompletedCleanupExecutionSummary {
+        let matched = CompletedCleanupTimestampHelper.filterCompletedTasks(snapshot.tasks, preset: preset, now: now)
+        return CompletedCleanupExecutionSummary(
+            matchedCount: matched.count,
+            deletedCount: 0,
+            affectedAttachmentCount: 0,
+            isCloud: false
+        )
+    }
+
+    @discardableResult
+    func executeLocalCompletedCleanup(preset: CompletedCleanupPreset, now: Date = Date()) -> CompletedCleanupExecutionSummary {
+        let targets = CompletedCleanupTimestampHelper.filterCompletedTasks(snapshot.tasks, preset: preset, now: now)
+        var deletedCount = 0
+        for target in targets {
+            if deleteTask(taskId: target.id) {
+                deletedCount += 1
+            }
+        }
+        return CompletedCleanupExecutionSummary(
+            matchedCount: targets.count,
+            deletedCount: deletedCount,
+            affectedAttachmentCount: 0,
+            isCloud: false
+        )
+    }
+
     @discardableResult
     func undoStatusTransition(
         taskId: String,

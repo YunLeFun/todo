@@ -948,7 +948,7 @@ describe('notes & syncEngine', () => {
                 {
                   statusCode: 402,
                   error: 'task_limit_exceeded',
-                  message: '普通用户待办条数已达 1000 条上限（含已完成）',
+                  message: '普通用户待办条数已达 2000 条上限（含已完成）',
                 },
                 { status: 402 },
               )

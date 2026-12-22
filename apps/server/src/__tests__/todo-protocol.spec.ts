@@ -10,10 +10,13 @@ import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sql
 import { ExportSnapshotConflictError } from '../todo/store.js'
 import { createD1TestDatabase } from './d1-shim.js'
 
-const MIGRATION_SQL = readFileSync(
+const MIGRATION_SQL = `${readFileSync(
   fileURLToPath(new URL('../../migrations/0001_init.sql', import.meta.url).href),
   'utf8',
-)
+)}\n\n${readFileSync(
+  fileURLToPath(new URL('../../migrations/0011_todo_mutations_retention.sql', import.meta.url).href),
+  'utf8',
+)}`
 
 function makeTestApp(driver: 'node-sqlite' | 'd1') {
   const config = resolveServerConfig({
@@ -1341,6 +1344,217 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
     }
     finally {
       cleanup()
+    }
+  })
+
+  it('supports completed cleanup preview/pagination and mutations retention', async () => {
+    const dbRef: { db: DatabaseSync | null } = { db: null }
+
+    const attachmentsSql = readFileSync(
+      fileURLToPath(new URL('../../migrations/0004_attachments.sql', import.meta.url).href),
+      'utf8',
+    )
+    const fullSql = `${MIGRATION_SQL}\n\n${attachmentsSql}`
+    const store = (() => {
+      if (driver === 'node-sqlite') {
+        const db = new DatabaseSync(':memory:')
+        initNodeSqliteSchema(db, fullSql)
+        dbRef.db = db
+        return createNodeSqliteStore(db)
+      }
+      const { db, d1 } = createD1TestDatabase(fullSql)
+      dbRef.db = db
+      return createD1Store(d1)
+    })()
+
+    let changedEvents = 0
+    const cleanedAttachmentCounts: number[] = []
+
+    try {
+      const uid = `cleanup-user-token-${driver}`
+      const nowIso = '2026-12-22T10:00:00.000Z'
+      const oldIso = '2026-08-01T10:00:00.000Z'
+      const recentIso = '2026-12-10T10:00:00.000Z'
+      const noTzOldIso = '2026-07-01T08:00:00'
+
+      // Insert 1 active, 2 old completed (one UTC without tz, one invalid completedDateTime falling back to old updatedAt), 1 recent completed
+      const tasks = [
+        {
+          id: '11111111-1111-4111-8111-000000000001',
+          title: '未完成',
+          status: 'notStarted',
+          completedDt: null,
+          updatedAt: oldIso,
+        },
+        {
+          id: '11111111-1111-4111-8111-000000000002',
+          title: '旧已完成-无时区',
+          status: 'completed',
+          completedDt: noTzOldIso,
+          updatedAt: recentIso,
+        },
+        {
+          id: '11111111-1111-4111-8111-000000000003',
+          title: '旧已完成-非法回退',
+          status: 'completed',
+          completedDt: 'not-a-date',
+          updatedAt: oldIso,
+        },
+        {
+          id: '11111111-1111-4111-8111-000000000004',
+          title: '近期已完成',
+          status: 'completed',
+          completedDt: recentIso,
+          updatedAt: recentIso,
+        },
+      ]
+
+      for (let i = 0; i < tasks.length; i += 1) {
+        const t = tasks[i]
+        const res = await store.applyMutation(uid, {
+          mutationId: `22222222-2222-4222-8222-${String(i + 1).padStart(12, '0')}`,
+          id: t.id,
+          kind: 'task',
+          version: 0,
+          value: {
+            title: t.title,
+            status: t.status as 'notStarted' | 'completed',
+            ...(t.completedDt
+              ? {
+                  completedDateTime: { dateTime: t.completedDt, timeZone: 'UTC' },
+                }
+              : {}),
+          },
+          removeGroup: false,
+          listId: null,
+          requestHash: `hash-${i + 1}`,
+          preserveGroupWhenOmitted: false,
+        }, t.updatedAt)
+        expect(res.status).toBe('ok')
+      }
+
+      // Attach one committed attachment to task 2
+      dbRef.db?.prepare(
+        `INSERT INTO todo_attachments (uid, id, task_id, mutation_id, status, name, content_type, size_bytes, sha256, object_key, created_at, committed_at, updated_at)
+         VALUES (?, ?, ?, ?, 'committed', 'a.jpg', 'image/jpeg', 123, 'sha', 'obj/a.jpg', ?, ?, ?)`,
+      ).run(uid, 'att-1', tasks[1].id, 'mut-att-1', oldIso, oldIso, oldIso)
+
+      // Dry-run older_than_days=90 should match tasks 2 & 3 and 1 attachment
+      const preview = await store.cleanupCompletedTasks!(uid, {
+        mode: 'older_than_days',
+        olderThanDays: 90,
+        dryRun: true,
+        limit: 1,
+      }, nowIso)
+      expect(preview.matchedCount).toBe(2)
+      expect(preview.deletedCount).toBe(0)
+      expect(preview.remainingCount).toBe(2)
+      expect(preview.hasMore).toBe(false)
+      expect(preview.affectedAttachmentCount).toBe(1)
+      expect(preview.usage).toEqual({ activeTasks: 1, totalLiveTasks: 4, totalLiveLists: 0 })
+
+      const mutCountBeforeCleanup = Number((dbRef.db?.prepare(`SELECT COUNT(*) AS cnt FROM todo_mutations WHERE uid = ?`).get(uid) as { cnt: number }).cnt)
+
+      // First batch limit=1 deletes oldest (task 2, noTzOldIso) and marks attachment deleted
+      const batch1 = await store.cleanupCompletedTasks!(uid, {
+        mode: 'older_than_days',
+        olderThanDays: 90,
+        dryRun: false,
+        limit: 1,
+      }, nowIso)
+      expect(batch1.matchedCount).toBe(2)
+      expect(batch1.deletedCount).toBe(1)
+      expect(batch1.remainingCount).toBe(1)
+      expect(batch1.hasMore).toBe(true)
+      expect(batch1.affectedAttachmentCount).toBe(1)
+
+      const attRow = dbRef.db?.prepare(`SELECT status FROM todo_attachments WHERE uid = ? AND id = 'att-1'`).get(uid) as { status: string }
+      expect(attRow.status).toBe('deleted')
+
+      // Cleanup must NOT write rows into todo_mutations
+      const mutCountAfterCleanup = Number((dbRef.db?.prepare(`SELECT COUNT(*) AS cnt FROM todo_mutations WHERE uid = ?`).get(uid) as { cnt: number }).cnt)
+      expect(mutCountAfterCleanup).toBe(mutCountBeforeCleanup)
+
+      // Second batch deletes task 3
+      const batch2 = await store.cleanupCompletedTasks!(uid, {
+        mode: 'older_than_days',
+        olderThanDays: 90,
+        dryRun: false,
+        limit: 10,
+      }, nowIso)
+      expect(batch2.deletedCount).toBe(1)
+      expect(batch2.remainingCount).toBe(0)
+      expect(batch2.hasMore).toBe(false)
+      expect(batch2.usage).toEqual({ activeTasks: 1, totalLiveTasks: 2, totalLiveLists: 0 })
+
+      // Mode 'all' deletes only the remaining completed task (task 4), leaving active task 1 intact
+      const batchAll = await store.cleanupCompletedTasks!(uid, {
+        mode: 'all',
+        olderThanDays: null,
+        dryRun: false,
+        limit: 200,
+      }, nowIso)
+      expect(batchAll.deletedCount).toBe(1)
+      expect(batchAll.usage).toEqual({ activeTasks: 1, totalLiveTasks: 1, totalLiveLists: 0 })
+
+      // Verify retention pruning deletes mutations older than 30 days on next write
+      dbRef.db?.prepare(
+        `UPDATE todo_mutations SET created_at = ? WHERE uid = ?`,
+      ).run('2026-10-01T00:00:00.000Z', uid)
+      const freshWrite = await store.applyMutation(uid, {
+        mutationId: '22222222-2222-4222-8222-000000000099',
+        id: '11111111-1111-4111-8111-000000000099',
+        kind: 'task',
+        version: 0,
+        value: { title: '触发裁剪', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'hash-fresh',
+        preserveGroupWhenOmitted: false,
+      }, nowIso)
+      expect(freshWrite.status).toBe('ok')
+      const remainingMuts = Number((dbRef.db?.prepare(`SELECT COUNT(*) AS cnt FROM todo_mutations WHERE uid = ?`).get(uid) as { cnt: number }).cnt)
+      expect(remainingMuts).toBe(1)
+
+      // Route-level test for /v1/todos/completed/cleanup validation + single event emission
+      const { createTodoRoutes } = await import('../todo/routes.js')
+      const routes = createTodoRoutes({
+        store,
+        authVerifier: {
+          async verifyAccessToken(token) {
+            return {
+              uid: token,
+              clientId: 'todo-web',
+              scopes: ['todos:read', 'todos:write'],
+            }
+          },
+        },
+        onTodosChanged: () => { changedEvents += 1 },
+        onTasksCleanedUp: (_u, count) => { cleanedAttachmentCounts.push(count) },
+      })
+      const badRes = await routes.request('/completed/cleanup', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${uid}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'all', olderThanDays: 30 }),
+      })
+      expect(badRes.status).toBe(400)
+      const unknownFieldRes = await routes.request('/completed/cleanup', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${uid}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'all', extra: true }),
+      })
+      expect(unknownFieldRes.status).toBe(400)
+      const okPreviewRes = await routes.request('/completed/cleanup', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${uid}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'all', dryRun: true }),
+      })
+      expect(okPreviewRes.status).toBe(200)
+      expect(changedEvents).toBe(0)
+      expect(cleanedAttachmentCounts).toEqual([])
+    }
+    finally {
+      dbRef.db?.close()
     }
   })
 })

@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 import YunleSupportUI
 
 struct DataBackupView: View {
+    var container: TodoAppContainer? = nil
     let authSnapshot: AuthSnapshot
     let snapshot: TodoUiSnapshot
     let onExportBackupJson: () -> String
@@ -18,6 +19,8 @@ struct DataBackupView: View {
     @State private var importFeedbackMessage: String?
     @State private var importFeedbackIsError = false
     @State private var pendingImportTarget: (uid: String, sessionId: String?)?
+    @State private var isCleanupSheetPresented = false
+    @State private var cleanupFeedbackMessage: String?
 
     var body: some View {
         List {
@@ -85,10 +88,43 @@ struct DataBackupView: View {
                         color: TodoColors.overdueRed
                     )
                 }
+
+                if container != nil {
+                    Button {
+                        isCleanupSheetPresented = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            SettingsIconBadge(
+                                systemImage: "trash.fill",
+                                color: TodoColors.overdueRed
+                            )
+                            Text("清理已完成待办")
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .accessibilityIdentifier("data_backup_cleanup_completed_button")
+                }
+
+                if let cleanupFeedbackMessage {
+                    SettingsSectionNoticeRow(
+                        systemImage: "checkmark.circle.fill",
+                        text: cleanupFeedbackMessage,
+                        color: TodoColors.todayGreen
+                    )
+                }
             } header: {
                 Text("JSON 本地备份")
             } footer: {
-                Text("仅导出或恢复当前分区（\(partitionLabel)）的清单与待办，导入时自动跳过已存在记录。")
+                Text("仅导出或恢复当前分区（\(partitionLabel)）的清单与待办，导入时自动跳过已存在记录。JSON 备份仅包含任务文本与附件元数据，不包含图片文件本身。")
+            }
+            .sheet(isPresented: $isCleanupSheetPresented) {
+                if let container {
+                    CleanupCompletedSheet(container: container) { summary in
+                        let attPart = summary.affectedAttachmentCount > 0 ? "，并同步清理 \(summary.affectedAttachmentCount) 个附件" : ""
+                        cleanupFeedbackMessage = "已清理 \(summary.deletedCount) 条已完成待办\(attPart)。"
+                    }
+                }
             }
 
             if let migrationUrl = TodoConfig.microsoftImportUrl {

@@ -1,8 +1,10 @@
 import type {
+  CompletedCleanupMode,
   TodoListGroupRef,
   TodoListValue,
   TodoRecordKind,
   TodoTaskValue,
+  ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
 } from './types.js'
@@ -14,6 +16,10 @@ export const MAX_IMPORT_RECORDS = 50
 export const MAX_IMPORT_RECORD_BYTES = 60_000
 export const MAX_IMPORT_BATCH_BYTES = 90_000
 export const MAX_IMPORT_BODY_BYTES = 128 * 1024
+export const MAX_CLEANUP_BODY_BYTES = 8 * 1024
+export const DEFAULT_CLEANUP_BATCH_LIMIT = 200
+export const MAX_CLEANUP_BATCH_LIMIT = 500
+export const MAX_CLEANUP_OLDER_THAN_DAYS = 3650
 export const MAX_INT32_VERSION = 2_147_483_647
 export const MAX_INT64_CURSOR = 9_223_372_036_854_775_807n
 
@@ -630,5 +636,72 @@ export function validateSyncQuery(cursorParam?: string, limitParam?: string): { 
   return {
     cursor: BigInt(rawCursor).toString(),
     limit: Number(limitRaw),
+  }
+}
+
+const ALLOWED_CLEANUP_KEYS = new Set([
+  'mode',
+  'olderThanDays',
+  'dryRun',
+  'limit',
+])
+
+export function validateCompletedCleanupRequest(body: unknown): ValidatedCompletedCleanupInput {
+  if (!body || typeof body !== 'object' || Array.isArray(body))
+    throw new MutationValidationError(400, 'invalid_cleanup', '请求体必须是 JSON 对象')
+
+  const record = body as Record<string, unknown>
+  for (const key of Object.keys(record)) {
+    if (!ALLOWED_CLEANUP_KEYS.has(key))
+      throw new MutationValidationError(400, 'invalid_cleanup', `不支持的字段：${key}`)
+  }
+
+  const mode = record.mode
+  if (mode !== 'older_than_days' && mode !== 'all')
+    throw new MutationValidationError(400, 'invalid_cleanup', 'mode 必须是 older_than_days 或 all')
+
+  let olderThanDays: number | null = null
+  if (mode === 'older_than_days') {
+    const rawDays = record.olderThanDays
+    if (
+      typeof rawDays !== 'number'
+      || !Number.isInteger(rawDays)
+      || rawDays < 1
+      || rawDays > MAX_CLEANUP_OLDER_THAN_DAYS
+    ) {
+      throw new MutationValidationError(400, 'invalid_cleanup', `olderThanDays 必须是 1 到 ${MAX_CLEANUP_OLDER_THAN_DAYS} 之间的整数`)
+    }
+    olderThanDays = rawDays
+  }
+  else if (record.olderThanDays !== undefined && record.olderThanDays !== null) {
+    throw new MutationValidationError(400, 'invalid_cleanup', 'mode 为 all 时不能传入 olderThanDays')
+  }
+
+  let dryRun = false
+  if (record.dryRun !== undefined) {
+    if (typeof record.dryRun !== 'boolean')
+      throw new MutationValidationError(400, 'invalid_cleanup', 'dryRun 必须是布尔值')
+    dryRun = record.dryRun
+  }
+
+  let limit = DEFAULT_CLEANUP_BATCH_LIMIT
+  if (record.limit !== undefined) {
+    const rawLimit = record.limit
+    if (
+      typeof rawLimit !== 'number'
+      || !Number.isInteger(rawLimit)
+      || rawLimit < 1
+      || rawLimit > MAX_CLEANUP_BATCH_LIMIT
+    ) {
+      throw new MutationValidationError(400, 'invalid_cleanup', `limit 必须是 1 到 ${MAX_CLEANUP_BATCH_LIMIT} 之间的整数`)
+    }
+    limit = rawLimit
+  }
+
+  return {
+    mode: mode as CompletedCleanupMode,
+    olderThanDays,
+    dryRun,
+    limit,
   }
 }

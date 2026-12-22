@@ -16,6 +16,52 @@ import { isSafePlainValue } from './utils.js'
 
 const textEncoder = new TextEncoder()
 
+export const TODO_MUTATIONS_RETENTION_DAYS = 30
+export const TODO_MUTATIONS_MAX_ROWS_PER_USER = 2000
+
+const ISO_DATE_TIME_PATTERN = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/i
+const HAS_TIMEZONE_SUFFIX_PATTERN = /(?:Z|[+-]\d{2}:?\d{2})$/i
+
+export function subtractDaysIso(baseIso: string, days: number): string {
+  const baseMs = Date.parse(baseIso)
+  const resolvedMs = Number.isFinite(baseMs)
+    ? baseMs
+    : Date.now()
+  return new Date(resolvedMs - days * 86_400_000).toISOString()
+}
+
+export function resolveCompletedTaskTimestampMs(
+  completedDateTimeRaw: unknown,
+  fallbackUpdatedAt: string,
+): number {
+  const fallbackMs = Date.parse(fallbackUpdatedAt)
+  const safeFallback = Number.isFinite(fallbackMs)
+    ? fallbackMs
+    : 0
+  if (typeof completedDateTimeRaw !== 'string')
+    return safeFallback
+  const trimmed = completedDateTimeRaw.trim()
+  if (!trimmed || !ISO_DATE_TIME_PATTERN.test(trimmed))
+    return safeFallback
+  const normalized = HAS_TIMEZONE_SUFFIX_PATTERN.test(trimmed)
+    ? trimmed.replace(' ', 'T')
+    : `${trimmed.replace(' ', 'T')}Z`
+  const parsed = Date.parse(normalized)
+  return Number.isFinite(parsed)
+    ? parsed
+    : safeFallback
+}
+
+export function computeCompletedCleanupCutoffIso(
+  mode: 'older_than_days' | 'all',
+  olderThanDays: number | null,
+  nowIso: string,
+): string | null {
+  if (mode === 'all' || olderThanDays === null)
+    return null
+  return subtractDaysIso(nowIso, olderThanDays)
+}
+
 export interface RawUserRow {
   id: string
   username: string

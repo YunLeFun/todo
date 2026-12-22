@@ -1151,3 +1151,184 @@ public static class TodoTagHelper
         return result;
     }
 }
+
+[JsonConverter(typeof(JsonStringEnumConverter<CompletedCleanupMode>))]
+public enum CompletedCleanupMode
+{
+    [JsonStringEnumMemberName("older_than_days")]
+    OlderThanDays,
+    [JsonStringEnumMemberName("all")]
+    All,
+}
+
+public enum CompletedCleanupPreset
+{
+    Days30,
+    Days90,
+    Days365,
+    All,
+}
+
+public static class CompletedCleanupPresetExtensions
+{
+    public static string Key(this CompletedCleanupPreset preset) => preset switch
+    {
+        CompletedCleanupPreset.Days30 => "30d",
+        CompletedCleanupPreset.Days90 => "90d",
+        CompletedCleanupPreset.Days365 => "365d",
+        _ => "all",
+    };
+
+    public static string Title(this CompletedCleanupPreset preset) => preset switch
+    {
+        CompletedCleanupPreset.Days30 => "30 天前已完成",
+        CompletedCleanupPreset.Days90 => "90 天前已完成",
+        CompletedCleanupPreset.Days365 => "1 年前已完成",
+        _ => "全部已完成",
+    };
+
+    public static string Subtitle(this CompletedCleanupPreset preset) => preset switch
+    {
+        CompletedCleanupPreset.Days30 => "保留近一个月的完成记录",
+        CompletedCleanupPreset.Days90 => "推荐：保留近一季度的完成记录",
+        CompletedCleanupPreset.Days365 => "保留近一年的完成记录",
+        _ => "清空所有已勾选完成的待办",
+    };
+
+    public static CompletedCleanupMode Mode(this CompletedCleanupPreset preset) =>
+        preset == CompletedCleanupPreset.All ? CompletedCleanupMode.All : CompletedCleanupMode.OlderThanDays;
+
+    public static int? OlderThanDays(this CompletedCleanupPreset preset) => preset switch
+    {
+        CompletedCleanupPreset.Days30 => 30,
+        CompletedCleanupPreset.Days90 => 90,
+        CompletedCleanupPreset.Days365 => 365,
+        _ => null,
+    };
+}
+
+public sealed record CompletedCleanupRequest
+{
+    [JsonPropertyName("mode")]
+    public required CompletedCleanupMode Mode { get; init; }
+
+    [JsonPropertyName("olderThanDays")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? OlderThanDays { get; init; }
+
+    [JsonPropertyName("dryRun")]
+    public bool DryRun { get; init; }
+
+    [JsonPropertyName("limit")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Limit { get; init; }
+}
+
+public sealed record CompletedCleanupUsage
+{
+    [JsonPropertyName("activeTasks")]
+    public int ActiveTasks { get; init; }
+
+    [JsonPropertyName("totalLiveTasks")]
+    public int TotalLiveTasks { get; init; }
+
+    [JsonPropertyName("totalLiveLists")]
+    public int TotalLiveLists { get; init; }
+}
+
+public sealed record CompletedCleanupResponse
+{
+    [JsonPropertyName("mode")]
+    public CompletedCleanupMode Mode { get; init; }
+
+    [JsonPropertyName("olderThanDays")]
+    public int? OlderThanDays { get; init; }
+
+    [JsonPropertyName("cutoffIso")]
+    public string? CutoffIso { get; init; }
+
+    [JsonPropertyName("dryRun")]
+    public bool DryRun { get; init; }
+
+    [JsonPropertyName("matchedCount")]
+    public int MatchedCount { get; init; }
+
+    [JsonPropertyName("deletedCount")]
+    public int DeletedCount { get; init; }
+
+    [JsonPropertyName("remainingCount")]
+    public int RemainingCount { get; init; }
+
+    [JsonPropertyName("hasMore")]
+    public bool HasMore { get; init; }
+
+    [JsonPropertyName("affectedAttachmentCount")]
+    public int AffectedAttachmentCount { get; init; }
+
+    [JsonPropertyName("cursor")]
+    public string Cursor { get; init; } = "0";
+
+    [JsonPropertyName("usage")]
+    public CompletedCleanupUsage Usage { get; init; } = new();
+}
+
+public sealed record CompletedCleanupExecutionSummary(
+    int MatchedCount,
+    int DeletedCount,
+    int AffectedAttachmentCount,
+    bool IsCloud);
+
+public static class CompletedCleanupTimestampHelper
+{
+    private static readonly Regex IsoRegex = new(
+        @"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2})?$",
+        RegexOptions.Compiled);
+
+    private static readonly Regex HasTzRegex = new(
+        @"(?:[Zz]|[+-]\d{2}:?\d{2})$",
+        RegexOptions.Compiled);
+
+    public static DateTimeOffset? ParseTimestamp(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+            return null;
+
+        var trimmed = raw.Trim();
+        if (!IsoRegex.IsMatch(trimmed))
+            return null;
+
+        var normalized = trimmed.Replace(' ', 'T');
+        if (!HasTzRegex.IsMatch(normalized))
+            normalized += "Z";
+
+        return DateTimeOffset.TryParse(
+            normalized,
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+            out var parsed)
+            ? parsed
+            : null;
+    }
+
+    public static DateTimeOffset ResolveCompletedTimestamp(TodoTaskValue value, string updatedAt) =>
+        ParseTimestamp(value.CompletedDateTime?.DateTime)
+        ?? ParseTimestamp(updatedAt)
+        ?? DateTimeOffset.UnixEpoch;
+
+    public static bool MatchesPreset(
+        TodoTaskValue value,
+        string updatedAt,
+        CompletedCleanupPreset preset,
+        DateTimeOffset now)
+    {
+        if (!value.IsCompleted)
+            return false;
+
+        var days = preset.OlderThanDays();
+        if (days is null)
+            return true;
+
+        var cutoff = now.AddDays(-days.Value);
+        return ResolveCompletedTimestamp(value, updatedAt) <= cutoff;
+    }
+}

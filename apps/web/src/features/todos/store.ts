@@ -4,6 +4,8 @@ import type { MyDayDisplayStrategy } from './myday-strategy'
 import type { StartupViewOption } from './startup-view'
 import type { AuthStatus } from '@/features/auth'
 import type {
+  CompletedCleanupMode,
+  CompletedCleanupResponse,
   EnqueueMutationInput,
   LocalListGroup,
   SyncEngine,
@@ -160,9 +162,17 @@ export interface CreateTodoStoreDeps {
   storage?: TodoStorage
   groupStorage?: GroupStorage
   syncEngine?: SyncEngine
+  cleanupCompletedTasks?: (body: { mode: CompletedCleanupMode, olderThanDays?: number | null, dryRun?: boolean, limit?: number }, expectedUid?: string, expectedSessionId?: string) => Promise<CompletedCleanupResponse>
   getAuthSnapshot?: () => { status: AuthStatus, uid: string | null, sessionId?: string | null }
   markReauthRequired?: (uid?: string, expectedSessionId?: string) => void
   isOnline?: () => boolean
+}
+
+export interface CompletedCleanupSummary {
+  matchedCount: number
+  deletedCount: number
+  affectedAttachmentCount: number
+  isCloud: boolean
 }
 
 export function normalizeListGroup(raw: unknown): TodoListGroupRef | null {
@@ -3172,6 +3182,165 @@ export const useTodoStore = defineStore('todo', () => {
     }
   }
 
+  function resolveLocalCompletedTimestampMs(task: TodoTaskItem): number {
+    const fallbackMs = Date.parse(task.updatedAt)
+    const safeFallback = Number.isFinite(fallbackMs)
+      ? fallbackMs
+      : 0
+    const rawDt = task.value.completedDateTime?.dateTime
+    if (typeof rawDt !== 'string')
+      return safeFallback
+    const trimmed = rawDt.trim()
+    if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(trimmed))
+      return safeFallback
+    const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)
+      ? trimmed.replace(' ', 'T')
+      : `${trimmed.replace(' ', 'T')}Z`
+    const parsed = Date.parse(normalized)
+    return Number.isFinite(parsed)
+      ? parsed
+      : safeFallback
+  }
+
+  function filterLocalCompletedTasks(mode: CompletedCleanupMode, olderThanDays: number | null, nowMsVal = Date.now()): TodoTaskItem[] {
+    const cutoffMs = mode === 'older_than_days' && olderThanDays !== null
+      ? nowMsVal - olderThanDays * 86_400_000
+      : null
+    return tasks.value
+      .filter((task) => {
+        if (task.value.status !== 'completed')
+          return false
+        if (cutoffMs === null)
+          return true
+        return resolveLocalCompletedTimestampMs(task) <= cutoffMs
+      })
+      .sort((a, b) => resolveLocalCompletedTimestampMs(a) - resolveLocalCompletedTimestampMs(b) || a.id.localeCompare(b.id))
+  }
+
+  function getCleanupApiFn() {
+    if (deps.cleanupCompletedTasks)
+      return deps.cleanupCompletedTasks
+    const config = getTodoConfig()
+    const client = createTodoApiClient({
+      apiOrigin: config.apiOrigin,
+      tokenManager: sharedTokenManager,
+    })
+    return client.cleanupCompletedTasks.bind(client)
+  }
+
+  async function previewCompletedCleanup(
+    mode: CompletedCleanupMode,
+    olderThanDays: number | null = null,
+  ): Promise<CompletedCleanupSummary> {
+    if (canSyncRemotely()) {
+      const auth = getAuth()
+      if (!isOnlineNow())
+        throw new Error('当前处于离线状态，恢复网络后再清理云端已完成待办')
+      const res = await getCleanupApiFn()(
+        {
+          mode,
+          ...(mode === 'older_than_days'
+            ? { olderThanDays }
+            : {}),
+          dryRun: true,
+        },
+        activeUid.value,
+        auth.sessionId ?? undefined,
+      )
+      return {
+        matchedCount: res.matchedCount,
+        deletedCount: 0,
+        affectedAttachmentCount: res.affectedAttachmentCount,
+        isCloud: true,
+      }
+    }
+    const matched = filterLocalCompletedTasks(mode, olderThanDays)
+    return {
+      matchedCount: matched.length,
+      deletedCount: 0,
+      affectedAttachmentCount: 0,
+      isCloud: false,
+    }
+  }
+
+  async function executeCompletedCleanup(
+    mode: CompletedCleanupMode,
+    olderThanDays: number | null = null,
+  ): Promise<CompletedCleanupSummary> {
+    if (canSyncRemotely()) {
+      if (!isOnlineNow())
+        throw new Error('当前处于离线状态，恢复网络后再清理云端已完成待办')
+      const auth = getAuth()
+      const targetUid = activeUid.value
+      const targetSessionId = auth.sessionId ?? undefined
+      const cleanupFn = getCleanupApiFn()
+
+      // Best-effort pre-sync so tasks just reopened locally are pushed before server cleanup.
+      try {
+        await syncNow()
+      }
+      catch {
+        // Proceed if pre-sync fails non-fatally; server checks status='completed'.
+      }
+
+      let matchedCount = 0
+      let deletedCount = 0
+      let affectedAttachmentCount = 0
+      const maxRounds = 100
+      for (let round = 0; round < maxRounds; round += 1) {
+        if (activeUid.value !== targetUid)
+          throw new Error('账号已切换，已停止清理')
+        const res = await cleanupFn(
+          {
+            mode,
+            ...(mode === 'older_than_days'
+              ? { olderThanDays }
+              : {}),
+            dryRun: false,
+            limit: 200,
+          },
+          targetUid,
+          targetSessionId,
+        )
+        if (round === 0)
+          matchedCount = res.matchedCount
+        deletedCount += res.deletedCount
+        affectedAttachmentCount += res.affectedAttachmentCount
+        if (!res.hasMore || res.deletedCount === 0)
+          break
+      }
+
+      // Pull tombstones and automatically retry any locally deferred 402 tasks into freed slots.
+      try {
+        await syncNow()
+      }
+      catch {
+        await refreshFromStorage()
+      }
+
+      return {
+        matchedCount,
+        deletedCount,
+        affectedAttachmentCount,
+        isCloud: true,
+      }
+    }
+
+    const targets = filterLocalCompletedTasks(mode, olderThanDays)
+    let deletedCount = 0
+    for (const target of targets) {
+      const ok = await deleteTask(target.id)
+      if (ok)
+        deletedCount += 1
+    }
+    return {
+      matchedCount: targets.length,
+      deletedCount,
+      affectedAttachmentCount: 0,
+      isCloud: false,
+    }
+  }
+
   return {
     activeUid,
     loading,
@@ -3244,6 +3413,8 @@ export const useTodoStore = defineStore('todo', () => {
     toggleChecklistItem,
     removeChecklistItem,
     deleteTask,
+    previewCompletedCleanup,
+    executeCompletedCleanup,
     restoreDeletedTask,
     createList,
     updateList,

@@ -1,6 +1,8 @@
 import type {
   AttachmentDownloadUrlResponse,
   CommitAttachmentResponse,
+  CompletedCleanupRequest,
+  CompletedCleanupResponse,
   MutationConflictResponse,
   MutationSuccessResponse,
   PresignAttachmentRequest,
@@ -50,6 +52,7 @@ export interface TodoApiClient {
   sync: (cursor: string, limit?: number, expectedUid?: string, expectedSessionId?: string) => Promise<SyncPageResponse>
   applyMutation: (mutation: QueuedMutation, expectedUid?: string, expectedSessionId?: string) => Promise<MutationSuccessResponse>
   exportSnapshot: (expectedUid?: string, expectedSessionId?: string) => Promise<TodoExportSnapshot>
+  cleanupCompletedTasks: (body: CompletedCleanupRequest, expectedUid?: string, expectedSessionId?: string) => Promise<CompletedCleanupResponse>
   getEntitlements: (options?: { refresh?: boolean, expectedUid?: string, expectedSessionId?: string }) => Promise<TodoEntitlementsSnapshot>
   presignAttachment: (taskId: string, body: PresignAttachmentRequest, expectedUid?: string, expectedSessionId?: string) => Promise<PresignAttachmentResponse>
   commitAttachment: (taskId: string, attachmentId: string, mutationId: string, expectedUid?: string, expectedSessionId?: string) => Promise<CommitAttachmentResponse>
@@ -193,6 +196,29 @@ export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClien
         throw await parseError(response)
 
       return response.json() as Promise<TodoExportSnapshot>
+    },
+
+    async cleanupCompletedTasks(body, expectedUid, expectedSessionId) {
+      const response = await requestWithAuth(
+        '/v1/todos/completed/cleanup',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        },
+        expectedUid,
+        expectedSessionId,
+      )
+      if (!response.ok)
+        throw await parseError(response)
+
+      const subject = response.headers.get('Yunle-Todo-Subject')?.trim() ?? null
+      if (expectedUid && subject !== expectedUid)
+        throw new SubjectMismatchError(expectedUid, subject)
+
+      return response.json() as Promise<CompletedCleanupResponse>
     },
 
     async getEntitlements(opts = {}) {

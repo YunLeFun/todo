@@ -53,6 +53,12 @@ public interface ITodoApiClient
         CancellationToken cancellationToken = default) =>
         throw new NotSupportedException("GetEntitlementsAsync is not implemented");
 
+    Task<CompletedCleanupResponse> CleanupCompletedTasksAsync(
+        CompletedCleanupRequest request,
+        string expectedSubject,
+        CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("CleanupCompletedTasksAsync is not implemented");
+
     Task<IReadOnlyList<SmartAddDraft>> SmartAddAsync(
         string text,
         string today,
@@ -199,6 +205,34 @@ public sealed class HttpTodoApiClient : ITodoApiClient
         var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
         return JsonSerializer.Deserialize<TodoEntitlementsSnapshot>(body, TodoJson.SerializerOptions)
             ?? throw new TodoApiException((int)response.StatusCode, "invalid_response", "权益响应为空");
+    }
+
+    public async Task<CompletedCleanupResponse> CleanupCompletedTasksAsync(
+        CompletedCleanupRequest request,
+        string expectedSubject,
+        CancellationToken cancellationToken = default)
+    {
+        var baseOrigin = _deployment.ApiOrigin.TrimEnd('/');
+        var uri = new Uri($"{baseOrigin}/v1/todos/completed/cleanup", UriKind.Absolute);
+        var jsonPayload = JsonSerializer.Serialize(request, TodoJson.SerializerOptions);
+
+        using var response = await SendAuthorizedAsync(
+            () =>
+            {
+                var req = new HttpRequestMessage(HttpMethod.Post, uri)
+                {
+                    Content = new StringContent(jsonPayload, Encoding.UTF8, "application/json"),
+                };
+                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
+                return req;
+            },
+            expectedSubject,
+            requireSubjectHeader: true,
+            cancellationToken).ConfigureAwait(false);
+
+        var body = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        return JsonSerializer.Deserialize<CompletedCleanupResponse>(body, TodoJson.SerializerOptions)
+            ?? throw new TodoApiException((int)response.StatusCode, "invalid_response", "清理响应为空");
     }
 
     public Task<IReadOnlyList<SmartAddDraft>> SmartAddAsync(

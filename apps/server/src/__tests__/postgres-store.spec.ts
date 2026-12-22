@@ -1394,6 +1394,236 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       )
       expect(completedAfterDelete).toBe(false)
       expect(await store.getMicrosoftConnection?.(owner)).toBeNull()
+
+      // Verify personal mutations SHA-256 request format, legacy array compat, retention pruning, and completed cleanup under real PG + todo_sync_api RLS
+      const cleanupUid = 'pg-cleanup-user'
+      const oldTaskId = 'aaaaaaaa-0000-4000-8000-000000000101'
+      const oldTaskMutId = 'bbbbbbbb-0000-4000-8000-000000000101'
+      const activeTaskId = 'aaaaaaaa-0000-4000-8000-000000000102'
+      const activeTaskMutId = 'bbbbbbbb-0000-4000-8000-000000000102'
+      const recentCompletedId = 'aaaaaaaa-0000-4000-8000-000000000103'
+      const recentCompletedMutId = 'bbbbbbbb-0000-4000-8000-000000000103'
+      const legacyId = 'aaaaaaaa-0000-4000-8000-000000000104'
+      const legacyMutId = 'bbbbbbbb-0000-4000-8000-000000000104'
+
+      const applyOld = await store.applyMutation(cleanupUid, {
+        mutationId: oldTaskMutId,
+        id: oldTaskId,
+        kind: 'task',
+        version: 0,
+        value: {
+          title: 'PG 旧已完成',
+          status: 'completed',
+          completedDateTime: { dateTime: '2025-01-01T00:00:00', timeZone: 'UTC' },
+        },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-old-1',
+        preserveGroupWhenOmitted: false,
+      })
+      expect(applyOld.status).toBe('ok')
+      // Replay identical mutation with new sha256 request object format
+      const replayOld = await store.applyMutation(cleanupUid, {
+        mutationId: oldTaskMutId,
+        id: oldTaskId,
+        kind: 'task',
+        version: 0,
+        value: {
+          title: 'PG 旧已完成',
+          status: 'completed',
+          completedDateTime: { dateTime: '2025-01-01T00:00:00', timeZone: 'UTC' },
+        },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-old-1',
+        preserveGroupWhenOmitted: false,
+      })
+      expect(replayOld.status).toBe('ok')
+      // Reusing same mutationId with different payload must return mutation_reused
+      const reusedOld = await store.applyMutation(cleanupUid, {
+        mutationId: oldTaskMutId,
+        id: oldTaskId,
+        kind: 'task',
+        version: 0,
+        value: {
+          title: 'PG 被篡改',
+          status: 'completed',
+        },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-old-2',
+        preserveGroupWhenOmitted: false,
+      })
+      expect(reusedOld).toEqual({ status: 'conflict', error: 'mutation_reused' })
+
+      await store.applyMutation(cleanupUid, {
+        mutationId: activeTaskMutId,
+        id: activeTaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: 'PG 未完成', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-active-1',
+        preserveGroupWhenOmitted: false,
+      })
+      await store.applyMutation(cleanupUid, {
+        mutationId: recentCompletedMutId,
+        id: recentCompletedId,
+        kind: 'task',
+        version: 0,
+        value: {
+          title: 'PG 近期已完成',
+          status: 'completed',
+          completedDateTime: {
+            dateTime: new Date().toISOString(),
+            timeZone: 'UTC',
+          },
+        },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-recent-1',
+        preserveGroupWhenOmitted: false,
+      })
+
+      // Check new mutation row stores sha256 object instead of raw array
+      await pg.exec('SET ROLE todo_sync_owner;')
+      const mutTypeRes = await pg.query<{ t: string }>(
+        `SELECT jsonb_typeof(request) AS t FROM todo_sync.mutations WHERE owner_uid = $1 AND id = $2::uuid`,
+        [cleanupUid, oldTaskMutId],
+      )
+      expect(mutTypeRes.rows[0]?.t).toBe('object')
+
+      // Insert a legacy array-format mutation row and verify backward-compatible replay
+      await pg.query(
+        `INSERT INTO todo_sync.mutations (owner_uid, id, request, result, created_at)
+         VALUES ($1, $2::uuid, $3::jsonb, $4::jsonb, now() - interval '1 day')`,
+        [
+          cleanupUid,
+          legacyMutId,
+          JSON.stringify([
+            legacyId,
+            'task',
+            0,
+            { title: 'Legacy', status: 'notStarted' },
+          ]),
+          JSON.stringify({
+            record: {
+              id: legacyId,
+              kind: 'task',
+              version: 1,
+              value: { title: 'Legacy', status: 'notStarted' },
+              updatedAt: '2026-12-21T00:00:00.000Z',
+              deletedAt: null,
+            },
+          }),
+        ],
+      )
+      // Also age oldTaskMutId past 30 days to verify retention pruning on next write
+      await pg.query(
+        `UPDATE todo_sync.mutations SET created_at = now() - interval '35 days' WHERE owner_uid = $1 AND id = $2::uuid`,
+        [cleanupUid, oldTaskMutId],
+      )
+      await pg.exec('SET ROLE postgres;')
+
+      const legacyReplay = await store.applyMutation(cleanupUid, {
+        mutationId: legacyMutId,
+        id: legacyId,
+        kind: 'task',
+        version: 0,
+        value: { title: 'Legacy', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'legacy-hash',
+        preserveGroupWhenOmitted: false,
+      })
+      expect(legacyReplay.status).toBe('ok')
+
+      // Old >30d mutation should be pruned automatically by the write above (triggered via fresh mutation)
+      await store.applyMutation(cleanupUid, {
+        mutationId: 'bbbbbbbb-0000-4000-8000-000000000199',
+        id: 'aaaaaaaa-0000-4000-8000-000000000199',
+        kind: 'task',
+        version: 0,
+        value: { title: 'PG 触发裁剪', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-prune',
+        preserveGroupWhenOmitted: false,
+      })
+      await pg.exec('SET ROLE todo_sync_owner;')
+      const prunedCheck = await pg.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM todo_sync.mutations WHERE owner_uid = $1 AND id = $2::uuid`,
+        [cleanupUid, oldTaskMutId],
+      )
+      expect(prunedCheck.rows[0]?.cnt).toBe(0)
+      await pg.exec('SET ROLE postgres;')
+
+      // Pruned mutationId replayed as create should hit version_conflict (not duplicate insert)
+      const replayedPruned = await store.applyMutation(cleanupUid, {
+        mutationId: oldTaskMutId,
+        id: oldTaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: 'PG 旧已完成', status: 'completed' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-old-1',
+        preserveGroupWhenOmitted: false,
+      })
+      expect(replayedPruned.status).toBe('conflict')
+
+      // Add a committed attachment to oldTaskId and test PG cleanup preview + execution
+      await pg.exec('SET ROLE todo_sync_owner;')
+      await pg.query(
+        `INSERT INTO todo_sync.attachments (owner_uid, id, task_id, mutation_id, status, name, content_type, size_bytes, sha256, object_key)
+         VALUES ($1, 'pg-att-1', $2::uuid, 'bbbbbbbb-0000-4000-8000-000000000201'::uuid, 'committed', 'a.jpg', 'image/jpeg', 12, 'sha', 'obj/pg-a.jpg')`,
+        [cleanupUid, oldTaskId],
+      )
+      const mutCountBefore = await pg.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM todo_sync.mutations WHERE owner_uid = $1`,
+        [cleanupUid],
+      )
+      await pg.exec('SET ROLE postgres;')
+
+      const pgPreview = await store.cleanupCompletedTasks!(cleanupUid, {
+        mode: 'older_than_days',
+        olderThanDays: 90,
+        dryRun: true,
+        limit: 200,
+      })
+      expect(pgPreview.matchedCount).toBe(1)
+      expect(pgPreview.deletedCount).toBe(0)
+      expect(pgPreview.affectedAttachmentCount).toBe(1)
+      expect(pgPreview.usage.activeTasks).toBe(2)
+      expect(pgPreview.usage.totalLiveTasks).toBe(4)
+
+      const pgExec = await store.cleanupCompletedTasks!(cleanupUid, {
+        mode: 'older_than_days',
+        olderThanDays: 90,
+        dryRun: false,
+        limit: 200,
+      })
+      expect(pgExec.matchedCount).toBe(1)
+      expect(pgExec.deletedCount).toBe(1)
+      expect(pgExec.remainingCount).toBe(0)
+      expect(pgExec.hasMore).toBe(false)
+      expect(pgExec.affectedAttachmentCount).toBe(1)
+      expect(pgExec.usage.activeTasks).toBe(2)
+      expect(pgExec.usage.totalLiveTasks).toBe(3)
+
+      await pg.exec('SET ROLE todo_sync_owner;')
+      const mutCountAfter = await pg.query<{ cnt: number }>(
+        `SELECT COUNT(*)::int AS cnt FROM todo_sync.mutations WHERE owner_uid = $1`,
+        [cleanupUid],
+      )
+      expect(mutCountAfter.rows[0]?.cnt).toBe(mutCountBefore.rows[0]?.cnt)
+      const pgAttStatus = await pg.query<{ status: string }>(
+        `SELECT status FROM todo_sync.attachments WHERE owner_uid = $1 AND id = 'pg-att-1'`,
+        [cleanupUid],
+      )
+      expect(pgAttStatus.rows[0]?.status).toBe('deleted')
+      await pg.exec('SET ROLE postgres;')
     }
     finally {
       await pg.close()

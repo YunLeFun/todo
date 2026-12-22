@@ -2815,6 +2815,8 @@ public sealed partial class MainWindow : Window
         exportBtn.Click += async (_, _) => await ExportBackupWithPickerAsync();
         var importBtn = new Button { Content = "导入 JSON 备份 (v1)" };
         importBtn.Click += async (_, _) => await ImportBackupWithPickerAsync();
+        var cleanupBtn = new Button { Content = "清理已完成待办…" };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(cleanupBtn, "SettingsCleanupCompletedButton");
         var backupRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         backupRow.Children.Add(exportBtn);
         backupRow.Children.Add(importBtn);
@@ -2835,6 +2837,7 @@ public sealed partial class MainWindow : Window
         };
         var dataAndIntegrationsBody = new StackPanel { Spacing = 8 };
         dataAndIntegrationsBody.Children.Add(backupRow);
+        dataAndIntegrationsBody.Children.Add(cleanupBtn);
         dataAndIntegrationsBody.Children.Add(openSmartAddSettingsBtn);
         dataAndIntegrationsBody.Children.Add(openMicrosoftImportBtn);
         dataAndIntegrationsBody.Children.Add(openIntegrationsBtn);
@@ -3036,11 +3039,17 @@ public sealed partial class MainWindow : Window
         var originalApi = apiBox.Text;
         var originalIssuer = issuerBox.Text;
         var openSmartAddAfterClose = false;
+        var openCleanupAfterClose = false;
         panel.Children.Insert(panel.Children.IndexOf(myDayModeHint) + 1, _updates.Settings(dialog, () => apiBox.Text != originalApi || issuerBox.Text != originalIssuer));
         deletionBtn.Click += async (_, _) =>
         {
             dialog.Hide();
             await OpenAccountDeletionDialogAsync();
+        };
+        cleanupBtn.Click += (_, _) =>
+        {
+            openCleanupAfterClose = true;
+            dialog.Hide();
         };
         openSmartAddSettingsBtn.Click += (_, _) =>
         {
@@ -3082,6 +3091,11 @@ public sealed partial class MainWindow : Window
         };
 
         var result = await dialog.ShowAsync();
+        if (openCleanupAfterClose)
+        {
+            await OpenCleanupCompletedDialogAsync();
+            return;
+        }
         if (openSmartAddAfterClose)
         {
             await OpenSmartAddDialogAsync();
@@ -3099,6 +3113,152 @@ public sealed partial class MainWindow : Window
             catch (Exception ex)
             {
                 ViewModel.StatusBannerMessage = $"部署配置无效：{ex.Message}";
+            }
+        }
+    }
+
+    private async Task OpenCleanupCompletedDialogAsync()
+    {
+        var isAuthenticated = ViewModel.AuthStatus == AuthSessionStatus.Authenticated;
+        var apiClient = isAuthenticated ? _app.ApiClient : null;
+        var presets = new[]
+        {
+            CompletedCleanupPreset.Days30,
+            CompletedCleanupPreset.Days90,
+            CompletedCleanupPreset.Days365,
+            CompletedCleanupPreset.All,
+        };
+        var selectedPreset = CompletedCleanupPreset.Days90;
+        var matchedCount = 0;
+        var previewError = false;
+        var previewLoading = false;
+        var requestSeq = 0;
+
+        var summaryText = new TextBlock
+        {
+            Text = $"当前本地分区共有 {ViewModel.GetAllTasksSnapshot().Count(t => t.IsCompleted)} 条已完成待办",
+            FontSize = 12,
+            Opacity = 0.85,
+            TextWrapping = TextWrapping.Wrap,
+        };
+
+        var radioGroup = new RadioButtons
+        {
+            Header = "选择清理范围",
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(radioGroup, "CleanupCompletedPresetRadioButtons");
+        foreach (var preset in presets)
+        {
+            var rb = new RadioButton
+            {
+                Content = $"{preset.Title()}（{preset.Subtitle()}）",
+                Tag = preset,
+            };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(rb, $"CleanupPreset_{preset.Key()}");
+            radioGroup.Items.Add(rb);
+        }
+        radioGroup.SelectedIndex = 1;
+
+        var previewText = new TextBlock
+        {
+            Text = "正在统计预计清理数量…",
+            TextWrapping = TextWrapping.Wrap,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(previewText, "CleanupCompletedPreviewText");
+
+        var warningText = new TextBlock
+        {
+            Text = (isAuthenticated
+                    ? "清理结果将同步删除所有设备上的对应记录，且无法撤销。"
+                    : "将永久删除当前本地分区中符合条件的已完成待办，且无法撤销。")
+                + " 关联图片附件将同步删除并释放共享云盘空间。"
+                + " 如需留档请先导出 JSON 备份（JSON 备份仅包含任务文本与附件元数据，不包含图片文件本身）。",
+            FontSize = 12,
+            Opacity = 0.8,
+            TextWrapping = TextWrapping.Wrap,
+        };
+
+        var contentPanel = new StackPanel { Spacing = 12 };
+        contentPanel.Children.Add(summaryText);
+        contentPanel.Children.Add(radioGroup);
+        contentPanel.Children.Add(previewText);
+        contentPanel.Children.Add(warningText);
+
+        var dialog = new ContentDialog
+        {
+            Title = "清理已完成待办",
+            Content = contentPanel,
+            PrimaryButtonText = "确认清理",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            IsPrimaryButtonEnabled = false,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(dialog, "CleanupCompletedDialog");
+
+        async Task RefreshPreviewAsync()
+        {
+            var seq = ++requestSeq;
+            previewLoading = true;
+            previewError = false;
+            matchedCount = 0;
+            dialog.IsPrimaryButtonEnabled = false;
+            previewText.Text = "正在统计预计清理数量…";
+            try
+            {
+                var summary = await ViewModel.PreviewCompletedCleanupAsync(selectedPreset, apiClient);
+                if (seq != requestSeq)
+                    return;
+                matchedCount = summary.MatchedCount;
+                var attNote = summary.AffectedAttachmentCount > 0
+                    ? $"，以及 {summary.AffectedAttachmentCount} 个关联图片附件"
+                    : "";
+                previewText.Text = matchedCount > 0
+                    ? $"预计清理 {matchedCount} 条已完成待办{attNote}。"
+                    : "当前时间范围内没有可清理的已完成待办。";
+                dialog.IsPrimaryButtonEnabled = matchedCount > 0;
+            }
+            catch (Exception ex)
+            {
+                if (seq != requestSeq)
+                    return;
+                previewError = true;
+                previewText.Text = $"无法获取预计清理数量：{ex.Message}";
+                dialog.IsPrimaryButtonEnabled = false;
+            }
+            finally
+            {
+                if (seq == requestSeq)
+                    previewLoading = false;
+            }
+        }
+
+        radioGroup.SelectionChanged += async (_, _) =>
+        {
+            if (radioGroup.SelectedItem is RadioButton { Tag: CompletedCleanupPreset preset })
+            {
+                selectedPreset = preset;
+                await RefreshPreviewAsync();
+            }
+        };
+
+        dialog.Opened += async (_, _) => await RefreshPreviewAsync();
+
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary && !previewLoading && !previewError && matchedCount > 0)
+        {
+            try
+            {
+                var summary = await ViewModel.ExecuteCompletedCleanupAsync(selectedPreset, apiClient);
+                SyncAllUiFromViewModel();
+                var attNote = summary.AffectedAttachmentCount > 0
+                    ? $"，并同步清理 {summary.AffectedAttachmentCount} 个附件"
+                    : "";
+                ViewModel.StatusBannerMessage = $"已清理 {summary.DeletedCount} 条已完成待办{attNote}。";
+            }
+            catch (Exception ex)
+            {
+                ViewModel.StatusBannerMessage = $"清理已完成待办失败：{ex.Message}";
             }
         }
     }

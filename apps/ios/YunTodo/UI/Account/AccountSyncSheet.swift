@@ -37,6 +37,7 @@ struct AccountSyncSheet: View {
 
     @State private var selectedAccount: YunleSharedAccountHint?
     @State private var migrationToast: String?
+    @State private var isCleanupSheetPresented = false
     @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
     @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
     private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
@@ -131,6 +132,7 @@ struct AccountSyncSheet: View {
 
                     NavigationLink {
                         DataBackupView(
+                            container: container,
                             authSnapshot: authSnapshot,
                             snapshot: snapshot,
                             onExportBackupJson: onExportBackupJson,
@@ -652,6 +654,7 @@ struct AccountSyncSheet: View {
 
             if let maxTasks = entitlements.limits.maxTasks {
                 let count = entitlements.usage.totalLiveTasks
+                let completed = max(0, count - entitlements.usage.activeTasks)
                 let nearLimit = count >= Int(Double(maxTasks) * 0.8)
                 HStack {
                     Text("待办条数")
@@ -662,6 +665,27 @@ struct AccountSyncSheet: View {
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(nearLimit ? TodoColors.importantAmber : .secondary)
+                }
+                if completed > 0 || nearLimit {
+                    HStack {
+                        Text("含已完成 \(completed) 条")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                        Spacer()
+                        Button("清理已完成") {
+                            isCleanupSheetPresented = true
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("account_quota_cleanup_completed_button")
+                    }
+                    .sheet(isPresented: $isCleanupSheetPresented) {
+                        CleanupCompletedSheet(container: container) { summary in
+                            let attPart = summary.affectedAttachmentCount > 0 ? "，并同步清理 \(summary.affectedAttachmentCount) 个附件" : ""
+                            migrationToast = "已清理 \(summary.deletedCount) 条已完成待办\(attPart)"
+                        }
+                    }
                 }
             }
         }

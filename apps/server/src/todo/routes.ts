@@ -8,9 +8,11 @@ import { AuthVerificationError } from '../auth/types.js'
 import { BodyTooLargeError, InvalidBodyEncodingError, readTextWithLimit } from '../http-utils.js'
 import { ExportSnapshotConflictError, StoreBadRequestError, StoreUnavailableError } from './store.js'
 import {
+  MAX_CLEANUP_BODY_BYTES,
   MAX_IMPORT_BODY_BYTES,
   MAX_MUTATION_BODY_BYTES,
   MutationValidationError,
+  validateCompletedCleanupRequest,
   validateImportRequest,
   validateMutationRequest,
   validateSyncQuery,
@@ -25,6 +27,7 @@ export interface CreateTodoRoutesOptions {
   entitlementResolver?: EntitlementResolver
   onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
   onTaskDeleted?: (uid: string, taskId: string, waitUntil?: (promise: Promise<unknown>) => void) => Promise<void> | void
+  onTasksCleanedUp?: (uid: string, deletedAttachmentCount: number, waitUntil?: (promise: Promise<unknown>) => void) => Promise<void> | void
 }
 
 const DEFAULT_SSE_HEARTBEAT_MS = 25_000
@@ -313,6 +316,76 @@ export function createTodoRoutes(options: CreateTodoRoutesOptions): Hono {
 
   app.post('/import/preview', c => handleImport(c, false))
   app.post('/import/apply', c => handleImport(c, true))
+
+  app.post('/completed/cleanup', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    let rawText: string
+    try {
+      rawText = await readTextWithLimit(c.req.raw, MAX_CLEANUP_BODY_BYTES)
+    }
+    catch (error) {
+      if (error instanceof BodyTooLargeError)
+        return sendJsonError(c, 413, error.code, { message: error.message })
+      if (error instanceof InvalidBodyEncodingError)
+        return sendJsonError(c, 400, error.code, { message: error.message })
+      throw error
+    }
+
+    let parsedBody: unknown
+    try {
+      parsedBody = JSON.parse(rawText)
+    }
+    catch {
+      return sendJsonError(c, 400, 'invalid_json', { message: '请求体不是有效的 JSON' })
+    }
+
+    let input
+    try {
+      input = validateCompletedCleanupRequest(parsedBody)
+    }
+    catch (error) {
+      if (error instanceof MutationValidationError)
+        return sendJsonError(c, error.status, error.code, { message: error.message })
+      throw error
+    }
+
+    if (!options.store.cleanupCompletedTasks)
+      return sendJsonError(c, 503, 'cleanup_unavailable', { message: '当前存储后端不支持批量清理已完成待办' })
+
+    try {
+      const result = await options.store.cleanupCompletedTasks(principalOrResp.uid, input)
+      if (!input.dryRun && result.deletedCount > 0) {
+        const waitUntil = tryGetWaitUntil(c)
+        options.eventHub?.publish(principalOrResp.uid, 'cleanup')
+        if (result.affectedAttachmentCount > 0 && options.onTasksCleanedUp) {
+          try {
+            await options.onTasksCleanedUp(principalOrResp.uid, result.affectedAttachmentCount, waitUntil)
+          }
+          catch {
+            // Never fail cleanup because of background COS deletion
+          }
+        }
+        try {
+          options.onTodosChanged?.(principalOrResp.uid, waitUntil)
+        }
+        catch {
+          // Never fail cleanup because of integration scheduling
+        }
+      }
+      c.header('Yunle-Todo-Subject', principalOrResp.uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json(result, 200)
+    }
+    catch (error) {
+      const handled = handleStoreError(c, error)
+      if (handled)
+        return handled
+      throw error
+    }
+  })
 
   app.get('/export', async (c) => {
     const principalOrResp = await requireAuth(c, 'todos:read')

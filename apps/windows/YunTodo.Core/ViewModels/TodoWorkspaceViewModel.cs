@@ -1232,6 +1232,26 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         await ReloadSnapshotAsync(cancellationToken);
     }
 
+    public Task<CompletedCleanupExecutionSummary> PreviewCompletedCleanupAsync(
+        CompletedCleanupPreset preset,
+        ITodoApiClient? apiClient,
+        CancellationToken cancellationToken = default) =>
+        _repository.PreviewCompletedCleanupAsync(preset, apiClient, cancellationToken: cancellationToken);
+
+    public async Task<CompletedCleanupExecutionSummary> ExecuteCompletedCleanupAsync(
+        CompletedCleanupPreset preset,
+        ITodoApiClient? apiClient,
+        CancellationToken cancellationToken = default)
+    {
+        var summary = await _repository.ExecuteCompletedCleanupAsync(
+            preset,
+            apiClient,
+            _syncEngineProvider(),
+            cancellationToken: cancellationToken);
+        await ReloadSnapshotAsync(cancellationToken);
+        return summary;
+    }
+
     public async Task<string?> CreateListAsync(string title, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(title))

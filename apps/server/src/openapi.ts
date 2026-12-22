@@ -404,6 +404,66 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/v1/todos/completed/cleanup': {
+        post: {
+          tags: ['Sync'],
+          summary: '按完成时间批量预览或清理已完成待办',
+          description: '免费与超限用户永远放行（不触发 402）。删除写墓碑但不写入个人幂等回执表；非 dryRun 且存在删除记录时合并触发 1 次 SSE 与外部集成推送，并异步清理关联 COS 附件。',
+          operationId: 'cleanupCompletedTodos',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/CompletedCleanupRequest' },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '预览或本批次清理结果',
+              headers: {
+                ...subjectHeaderRef,
+              },
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/CompletedCleanupResponse' },
+                },
+              },
+            },
+            400: {
+              description: '请求体 JSON 或参数非法（`invalid_cleanup`、`invalid_json`）',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            413: {
+              description: '请求体超过 8,192 字节',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+            503: {
+              description: '存储后端不支持批量清理（`cleanup_unavailable`）或数据库尚未完成迁移',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+          },
+        },
+      },
       '/v1/todos/export': {
         get: {
           tags: ['Sync'],
@@ -2710,6 +2770,83 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             },
           },
         },
+        CompletedCleanupRequest: {
+          type: 'object',
+          additionalProperties: false,
+          required: ['mode'],
+          properties: {
+            mode: {
+              type: 'string',
+              enum: ['older_than_days', 'all'],
+            },
+            olderThanDays: {
+              type: ['integer', 'null'],
+              minimum: 1,
+              maximum: 3650,
+              description: 'mode 为 older_than_days 时必填（1..3650）；mode 为 all 时省略或传 null',
+            },
+            dryRun: {
+              type: 'boolean',
+              default: false,
+              description: '为 true 时仅预览预计清理条数与关联附件数量，不修改数据',
+            },
+            limit: {
+              type: 'integer',
+              minimum: 1,
+              maximum: 500,
+              default: 200,
+              description: '单批最大清理条数（仅 dryRun=false 生效）',
+            },
+          },
+        },
+        CompletedCleanupResponse: {
+          type: 'object',
+          required: [
+            'mode',
+            'olderThanDays',
+            'cutoffIso',
+            'dryRun',
+            'matchedCount',
+            'deletedCount',
+            'remainingCount',
+            'hasMore',
+            'affectedAttachmentCount',
+            'cursor',
+            'usage',
+          ],
+          properties: {
+            mode: {
+              type: 'string',
+              enum: ['older_than_days', 'all'],
+            },
+            olderThanDays: {
+              type: ['integer', 'null'],
+            },
+            cutoffIso: {
+              type: ['string', 'null'],
+              format: 'date-time',
+            },
+            dryRun: { type: 'boolean' },
+            matchedCount: { type: 'integer', minimum: 0 },
+            deletedCount: { type: 'integer', minimum: 0 },
+            remainingCount: { type: 'integer', minimum: 0 },
+            hasMore: { type: 'boolean' },
+            affectedAttachmentCount: { type: 'integer', minimum: 0 },
+            cursor: {
+              type: 'string',
+              pattern: '^\\d{1,19}$',
+            },
+            usage: {
+              type: 'object',
+              required: ['activeTasks', 'totalLiveTasks', 'totalLiveLists'],
+              properties: {
+                activeTasks: { type: 'integer', minimum: 0 },
+                totalLiveTasks: { type: 'integer', minimum: 0 },
+                totalLiveLists: { type: 'integer', minimum: 0 },
+              },
+            },
+          },
+        },
         ExportSnapshot: {
           type: 'object',
           required: [
@@ -3024,6 +3161,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 maxTasks: {
                   type: ['integer', 'null'],
                   minimum: 1,
+                  description: '普通用户默认 2000，会员 / 自建 / 上游不可用时为 null',
                 },
               },
             },

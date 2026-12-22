@@ -1450,6 +1450,13 @@ fun TodoHomeScreen(
                 onImportBackupJson = { rawJson, expectedUid, expectedSessionId ->
                     repository.importBackupJson(rawJson, expectedUid, expectedSessionId)
                 },
+                localCompletedCount = snapshot.tasks.count { it.value.isCompleted },
+                onPreviewCompletedCleanup = { preset ->
+                    repository.previewCompletedCleanup(preset)
+                },
+                onExecuteCompletedCleanup = { preset ->
+                    repository.executeCompletedCleanup(preset)
+                },
                 onCheckLegacyMicrosoft = {
                     repository.fetchLegacyMicrosoftConnected()
                 },
@@ -3419,6 +3426,13 @@ private fun SyncInfoSheet(
     onMigrateLocal: () -> Unit,
     onExportBackupJson: (expectedUid: String, expectedSessionId: String?) -> String,
     onImportBackupJson: (rawJson: String, expectedUid: String, expectedSessionId: String?) -> BackupImportOutcome,
+    localCompletedCount: Int = 0,
+    onPreviewCompletedCleanup: suspend (`fun`.yunle.todo.data.model.CompletedCleanupPreset) -> `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary = {
+        `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(0, 0, 0, false)
+    },
+    onExecuteCompletedCleanup: suspend (`fun`.yunle.todo.data.model.CompletedCleanupPreset) -> `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary = {
+        `fun`.yunle.todo.data.model.CompletedCleanupExecutionSummary(0, 0, 0, false)
+    },
     onCheckLegacyMicrosoft: suspend () -> Boolean = { false },
     onDisconnectLegacyMicrosoft: suspend (expectedUid: String, expectedSessionId: String?) -> Result<Unit> = { _, _ -> Result.success(Unit) },
     onSignOut: () -> Unit,
@@ -3431,6 +3445,7 @@ private fun SyncInfoSheet(
     var isDisconnectingLegacyMs by remember { mutableStateOf(false) }
     var pendingDisconnectLegacyMsTarget by remember { mutableStateOf<Pair<String, String?>?>(null) }
     var legacyMsFeedback by remember { mutableStateOf<String?>(null) }
+    var showCleanupCompletedDialog by remember { mutableStateOf(false) }
     LaunchedEffect(authSnapshot.status, activeUid, authSnapshot.sessionId) {
         pendingDisconnectLegacyMsTarget = null
         if (authSnapshot.status == AuthStatus.AUTHENTICATED) {
@@ -3561,6 +3576,9 @@ private fun SyncInfoSheet(
                     onImportBackup = {
                         pendingImportTarget = activeUid to authSnapshot.sessionId
                         importLauncher.launch(arrayOf("application/json", "text/plain"))
+                    },
+                    onOpenCleanupCompleted = {
+                        showCleanupCompletedDialog = true
                     },
                     onOpenWebUrl = { url ->
                         runCatching {
@@ -3878,6 +3896,7 @@ private fun SyncInfoSheet(
                                 val maxTasks = entitlements.limits.maxTasks
                                 if (maxTasks != null) {
                                     val liveCount = entitlements.usage.totalLiveTasks
+                                    val completedCount = (liveCount - entitlements.usage.activeTasks).coerceAtLeast(0)
                                     val nearLimit = liveCount >= (maxTasks * 4) / 5
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
@@ -3893,6 +3912,25 @@ private fun SyncInfoSheet(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = if (nearLimit) ImportantAmber else MaterialTheme.colorScheme.onSurfaceVariant,
                                         )
+                                    }
+                                    if (completedCount > 0 || nearLimit) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(
+                                                text = "含已完成 $completedCount 条",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                            TextButton(
+                                                onClick = { showCleanupCompletedDialog = true },
+                                                modifier = Modifier.testTag("account_quota_cleanup_completed_button"),
+                                            ) {
+                                                Text("清理已完成", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
                                     }
                                 }
                             } else if (isLoadingEntitlements) {
@@ -4275,6 +4313,25 @@ private fun SyncInfoSheet(
             },
         )
     }
+
+    if (showCleanupCompletedDialog) {
+        CleanupCompletedDialog(
+            isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
+            entitlements = entitlements,
+            localCompletedCount = localCompletedCount,
+            onPreview = onPreviewCompletedCleanup,
+            onExecute = onExecuteCompletedCleanup,
+            onCleaned = { summary ->
+                val attNote = if (summary.affectedAttachmentCount > 0) {
+                    "，并同步清理 ${summary.affectedAttachmentCount} 个附件"
+                } else {
+                    ""
+                }
+                backupFeedback = "已清理 ${summary.deletedCount} 条已完成待办$attNote"
+            },
+            onDismiss = { showCleanupCompletedDialog = false },
+        )
+    }
 }
 
 @Composable
@@ -4286,6 +4343,7 @@ private fun DataAndIntegrationsSheetContent(
     legacyMsFeedback: String?,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
+    onOpenCleanupCompleted: () -> Unit = {},
     onOpenWebUrl: (String) -> Unit,
     onRequestDisconnectLegacyMs: () -> Unit,
     onBack: () -> Unit,
@@ -4338,7 +4396,7 @@ private fun DataAndIntegrationsSheetContent(
                 style = MaterialTheme.typography.labelLarge,
             )
             Text(
-                text = "仅导出或恢复当前分区（$partitionLabel）的清单与待办，导入时自动去重。",
+                text = "仅导出或恢复当前分区（$partitionLabel）的清单与待办，导入时自动去重。JSON 备份仅包含任务文本与附件元数据，不包含图片文件本身。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -4353,6 +4411,14 @@ private fun DataAndIntegrationsSheetContent(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text("导入 JSON 备份恢复")
+            }
+            OutlinedButton(
+                onClick = onOpenCleanupCompleted,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("data_backup_cleanup_completed_button"),
+            ) {
+                Text("清理已完成待办")
             }
             if (!backupFeedback.isNullOrBlank()) {
                 Text(

@@ -954,3 +954,94 @@ data class SmartAddDraft(
         private val TIME_REGEX = Regex("^([01]\\d|2[0-3]):[0-5]\\d$")
     }
 }
+
+enum class CompletedCleanupMode(val wireValue: String) {
+    OLDER_THAN_DAYS("older_than_days"),
+    ALL("all"),
+    ;
+
+    companion object {
+        fun fromWire(value: String?): CompletedCleanupMode = when (value) {
+            "all" -> ALL
+            else -> OLDER_THAN_DAYS
+        }
+    }
+}
+
+enum class CompletedCleanupPreset(
+    val key: String,
+    val title: String,
+    val subtitle: String,
+    val mode: CompletedCleanupMode,
+    val olderThanDays: Int?,
+) {
+    DAYS_30("30d", "30 天前已完成", "保留近一个月的完成记录", CompletedCleanupMode.OLDER_THAN_DAYS, 30),
+    DAYS_90("90d", "90 天前已完成", "推荐：保留近一季度的完成记录", CompletedCleanupMode.OLDER_THAN_DAYS, 90),
+    DAYS_365("365d", "1 年前已完成", "保留近一年的完成记录", CompletedCleanupMode.OLDER_THAN_DAYS, 365),
+    ALL("all", "全部已完成", "清空所有已勾选完成的待办", CompletedCleanupMode.ALL, null),
+}
+
+data class CompletedCleanupRequest(
+    val mode: CompletedCleanupMode,
+    val olderThanDays: Int? = null,
+    val dryRun: Boolean = false,
+    val limit: Int? = null,
+)
+
+data class CompletedCleanupResponse(
+    val mode: CompletedCleanupMode,
+    val olderThanDays: Int?,
+    val cutoffIso: String?,
+    val dryRun: Boolean,
+    val matchedCount: Int,
+    val deletedCount: Int,
+    val remainingCount: Int,
+    val hasMore: Boolean,
+    val affectedAttachmentCount: Int,
+    val cursor: String,
+    val usage: TodoEntitlementsUsage,
+)
+
+data class CompletedCleanupExecutionSummary(
+    val matchedCount: Int,
+    val deletedCount: Int,
+    val affectedAttachmentCount: Int,
+    val isCloud: Boolean,
+)
+
+object CompletedCleanupTimestampHelper {
+    private val ISO_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}[Tt ]\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?([Zz]|[+-]\\d{2}:?\\d{2})?$")
+    private val HAS_TZ_REGEX = Regex("([Zz]|[+-]\\d{2}:?\\d{2})$")
+
+    fun parseEpochMillis(raw: String?): Long? {
+        val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!ISO_REGEX.matches(trimmed)) return null
+        val normalized = if (HAS_TZ_REGEX.containsMatchIn(trimmed)) {
+            trimmed.replace(' ', 'T')
+        } else {
+            "${trimmed.replace(' ', 'T')}Z"
+        }
+        return runCatching { java.time.OffsetDateTime.parse(normalized).toInstant().toEpochMilli() }.getOrNull()
+            ?: runCatching { java.time.Instant.parse(normalized).toEpochMilli() }.getOrNull()
+    }
+
+    fun completedEpochMillis(task: TodoTaskItem): Long {
+        parseEpochMillis(task.value.completedDateTime?.dateTime)?.let { return it }
+        return parseEpochMillis(task.updatedAt) ?: 0L
+    }
+
+    fun filterCompletedTasks(
+        tasks: List<TodoTaskItem>,
+        preset: CompletedCleanupPreset,
+        nowMillis: Long = System.currentTimeMillis(),
+    ): List<TodoTaskItem> {
+        val cutoffMillis = preset.olderThanDays?.let { nowMillis - it.toLong() * 86_400_000L }
+        return tasks
+            .filter { task ->
+                if (!task.value.isCompleted) return@filter false
+                if (cutoffMillis == null) return@filter true
+                completedEpochMillis(task) <= cutoffMillis
+            }
+            .sortedWith(compareBy<TodoTaskItem> { completedEpochMillis(it) }.thenBy { it.id })
+    }
+}

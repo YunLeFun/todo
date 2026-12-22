@@ -1204,3 +1204,133 @@ nonisolated struct TodoEntitlementsSnapshot: Equatable, Sendable {
         self.attachments = attachments
     }
 }
+
+nonisolated enum CompletedCleanupMode: String, Codable, Sendable {
+    case olderThanDays = "older_than_days"
+    case all
+}
+
+nonisolated enum CompletedCleanupPreset: String, CaseIterable, Identifiable, Sendable {
+    case days30 = "30d"
+    case days90 = "90d"
+    case days365 = "365d"
+    case all
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .days30: return "30 天前已完成"
+        case .days90: return "90 天前已完成"
+        case .days365: return "1 年前已完成"
+        case .all: return "全部已完成"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .days30: return "保留近一个月的完成记录"
+        case .days90: return "推荐：保留近一季度的完成记录"
+        case .days365: return "保留近一年的完成记录"
+        case .all: return "清空所有已勾选完成的待办"
+        }
+    }
+
+    var mode: CompletedCleanupMode {
+        self == .all ? .all : .olderThanDays
+    }
+
+    var olderThanDays: Int? {
+        switch self {
+        case .days30: return 30
+        case .days90: return 90
+        case .days365: return 365
+        case .all: return nil
+        }
+    }
+}
+
+nonisolated struct CompletedCleanupRequest: Encodable, Sendable {
+    var mode: CompletedCleanupMode
+    var olderThanDays: Int?
+    var dryRun: Bool
+    var limit: Int?
+}
+
+nonisolated struct CompletedCleanupResponse: Equatable, Sendable {
+    var mode: CompletedCleanupMode
+    var olderThanDays: Int?
+    var cutoffIso: String?
+    var dryRun: Bool
+    var matchedCount: Int
+    var deletedCount: Int
+    var remainingCount: Int
+    var hasMore: Bool
+    var affectedAttachmentCount: Int
+    var cursor: String
+    var usage: TodoEntitlementsUsage
+}
+
+nonisolated struct CompletedCleanupExecutionSummary: Equatable, Sendable {
+    var matchedCount: Int
+    var deletedCount: Int
+    var affectedAttachmentCount: Int
+    var isCloud: Bool
+}
+
+nonisolated enum CompletedCleanupTimestampHelper {
+    static func parseIsoTimestamp(_ raw: String?) -> Date? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let normalized = raw.replacingOccurrences(of: " ", with: "T")
+
+        let isoWithFrac = ISO8601DateFormatter()
+        isoWithFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = isoWithFrac.date(from: normalized) { return d }
+
+        let isoPlain = ISO8601DateFormatter()
+        isoPlain.formatOptions = [.withInternetDateTime]
+        if let d = isoPlain.date(from: normalized) { return d }
+
+        let naiveFrac = DateFormatter()
+        naiveFrac.locale = Locale(identifier: "en_US_POSIX")
+        naiveFrac.timeZone = TimeZone(secondsFromGMT: 0)
+        naiveFrac.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSS"
+        if let d = naiveFrac.date(from: normalized) { return d }
+
+        let naivePlain = DateFormatter()
+        naivePlain.locale = Locale(identifier: "en_US_POSIX")
+        naivePlain.timeZone = TimeZone(secondsFromGMT: 0)
+        naivePlain.dateFormat = "yyyy-MM-dd'T'HH:mm:ss"
+        if let d = naivePlain.date(from: normalized) { return d }
+
+        return nil
+    }
+
+    static func completedTimestamp(for task: TodoTaskItem) -> Date {
+        if let dt = parseIsoTimestamp(task.value.completedDateTime?.dateTime) {
+            return dt
+        }
+        return parseIsoTimestamp(task.updatedAt) ?? Date(timeIntervalSince1970: 0)
+    }
+
+    static func filterCompletedTasks(
+        _ tasks: [TodoTaskItem],
+        preset: CompletedCleanupPreset,
+        now: Date = Date()
+    ) -> [TodoTaskItem] {
+        let cutoff: Date? = preset.olderThanDays.map { now.addingTimeInterval(-Double($0) * 86_400) }
+        return tasks.filter { task in
+            guard task.value.status == .completed else { return false }
+            guard let cutoff else { return true }
+            return completedTimestamp(for: task) <= cutoff
+        }
+        .sorted { lhs, rhs in
+            let lDate = completedTimestamp(for: lhs)
+            let rDate = completedTimestamp(for: rhs)
+            if lDate != rDate { return lDate < rDate }
+            return lhs.id < rhs.id
+        }
+    }
+}

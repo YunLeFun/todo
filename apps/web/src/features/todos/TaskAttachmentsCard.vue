@@ -90,7 +90,7 @@ const uploadDisabledReason = computed(() => {
   if (entitlements.value && !attachmentsEnabled.value)
     return '当前服务端未启用对象存储图片附件功能'
   if (!isTaskSyncedToServer.value)
-    return '当前待办尚未同步到云端（可能是离线新建或超出普通用户 1000 条限额），同步后即可上传图片'
+    return '当前待办尚未同步到云端（可能是离线新建或超出普通用户条数限额），同步后即可上传图片'
   if (attachments.value.length >= maxPerTask.value)
     return `每条待办最多支持 ${maxPerTask.value} 张图片附件`
   return null

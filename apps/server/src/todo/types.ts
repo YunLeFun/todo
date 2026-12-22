@@ -88,3 +88,30 @@ export interface TodoExportSnapshot {
   exportedAt: string
   records: TodoRecord[]
 }
+
+export type CompletedCleanupMode = 'older_than_days' | 'all'
+
+export interface ValidatedCompletedCleanupInput {
+  mode: CompletedCleanupMode
+  olderThanDays: number | null
+  dryRun: boolean
+  limit: number
+}
+
+export interface CompletedCleanupResult {
+  mode: CompletedCleanupMode
+  olderThanDays: number | null
+  cutoffIso: string | null
+  dryRun: boolean
+  matchedCount: number
+  deletedCount: number
+  remainingCount: number
+  hasMore: boolean
+  affectedAttachmentCount: number
+  cursor: string
+  usage: {
+    activeTasks: number
+    totalLiveTasks: number
+    totalLiveLists: number
+  }
+}
