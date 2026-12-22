@@ -80,6 +80,23 @@ nonisolated enum SmartAddSubmissionPolicy {
         return true
     }
 
+    static func canDirectAdd(
+        busy: Bool,
+        imageProcessing: Bool,
+        isAuthenticated: Bool,
+        textCount: Int,
+        maxInputLength: Int,
+        hasTrimmedText: Bool,
+        hasImage: Bool
+    ) -> Bool {
+        !busy
+            && !imageProcessing
+            && isAuthenticated
+            && !hasImage
+            && textCount <= maxInputLength
+            && hasTrimmedText
+    }
+
     static func disclosureText(
         draftsEmpty: Bool,
         mode: SmartAddProcessingMode,

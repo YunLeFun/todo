@@ -751,3 +751,67 @@ it('aborts remaining draft saves immediately if session switches mid-batch', asy
   expect(showToast).not.toHaveBeenCalled()
   expect(close).toHaveBeenCalledOnce()
 })
+
+it('creates drafts directly by line without calling AI, supports non-members, and keeps text when returning', async () => {
+  getEntitlements.mockResolvedValueOnce({ tier: 'free', membershipActive: false, membershipStatus: 'inactive' })
+  const close = await mount('开会\n\n买牛奶\r\n取快递', false)
+  await vi.waitFor(() => expect(document.body.textContent).toContain('智能添加仅对会员账号开放'))
+
+  const directBtn = document.querySelector<HTMLButtonElement>('[data-testid="smart_add.direct_add_button"]')!
+  expect(directBtn).not.toBeNull()
+  expect(directBtn.disabled).toBe(false)
+
+  directBtn.click()
+  await nextTick()
+
+  expect(fetchMock).not.toHaveBeenCalled()
+  expect(document.body.textContent).toContain('待添加 3 条待办')
+  expect(document.body.textContent).not.toContain('已识别 3 条待办')
+
+  const backBtn = Array.from(document.querySelectorAll('button')).find(b => b.textContent?.trim() === '返回修改')!
+  backBtn.click()
+  await nextTick()
+  expect(document.querySelector('textarea')!.value).toBe('开会\n\n买牛奶\r\n取快递')
+
+  document.querySelector<HTMLButtonElement>('[data-testid="smart_add.direct_add_button"]')!.click()
+  await nextTick()
+  expect(document.body.textContent).toContain('待添加 3 条待办')
+
+  document.querySelector('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+  await vi.waitFor(() => expect(close).toHaveBeenCalledWith(false))
+  expect(createTask).toHaveBeenCalledTimes(3)
+})
+
+it('disables direct add when an image is attached and shows error for lines over 200 chars', async () => {
+  vi.spyOn(smartAddImageModule, 'compressImageForSmartAdd').mockResolvedValueOnce({
+    dataUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+    previewUrl: 'data:image/jpeg;base64,/9j/4AAQ',
+    name: 'note.png',
+    width: 800,
+    height: 600,
+    sizeBytes: 2048,
+  })
+
+  await mount('字'.repeat(201), false)
+  await vi.waitFor(() => expect(getEntitlements).toHaveBeenCalled())
+  await nextTick()
+
+  const directBtn = document.querySelector<HTMLButtonElement>('[data-testid="smart_add.direct_add_button"]')!
+  expect(directBtn.disabled).toBe(false)
+  directBtn.click()
+  await nextTick()
+  expect(document.body.textContent).toContain('单条待办标题不能超过 200 个字符')
+  expect(fetchMock).not.toHaveBeenCalled()
+
+  const fileInput = document.querySelector<HTMLInputElement>('input[type="file"]')!
+  const file = new File([
+    new Uint8Array([1, 2, 3]),
+  ], 'note.png', { type: 'image/png' })
+  Object.defineProperty(fileInput, 'files', {
+    value: [file],
+    configurable: true,
+  })
+  fileInput.dispatchEvent(new Event('change'))
+  await vi.waitFor(() => expect(document.body.textContent).toContain('note.png'))
+  expect(document.querySelector<HTMLButtonElement>('[data-testid="smart_add.direct_add_button"]')!.disabled).toBe(true)
+})

@@ -749,6 +749,34 @@ public sealed class SmartAddTests : IAsyncLifetime
         }
     }
 
+    [Fact]
+    public void ParseDirectDraftTitlesSplitsNonEmptyLinesAndEnforcesLimits()
+    {
+        var empty = Assert.IsType<DirectDraftParseResult.Failure>(SmartAddRouting.ParseDirectDraftTitles("  \n\t\r\n  "));
+        Assert.Equal(DirectDraftParseFailureReason.Empty, empty.Reason);
+
+        var single = Assert.IsType<DirectDraftParseResult.Success>(SmartAddRouting.ParseDirectDraftTitles("买牛奶"));
+        Assert.Equal(["买牛奶"], single.Titles);
+
+        var multi = Assert.IsType<DirectDraftParseResult.Success>(SmartAddRouting.ParseDirectDraftTitles("  买牛奶 \r\n\r\n取快递\r周报\n "));
+        Assert.Equal(["买牛奶", "取快递", "周报"], multi.Titles);
+
+        var twenty = string.Join('\n', Enumerable.Range(1, 20).Select(i => $"待办 {i}"));
+        var ok20 = Assert.IsType<DirectDraftParseResult.Success>(SmartAddRouting.ParseDirectDraftTitles(twenty));
+        Assert.Equal(20, ok20.Titles.Count);
+
+        var twentyOne = string.Join('\n', Enumerable.Range(1, 21).Select(i => $"待办 {i}"));
+        var tooMany = Assert.IsType<DirectDraftParseResult.Failure>(SmartAddRouting.ParseDirectDraftTitles(twentyOne));
+        Assert.Equal(DirectDraftParseFailureReason.TooManyLines, tooMany.Reason);
+
+        var exact200 = new string('字', 200);
+        var ok200 = Assert.IsType<DirectDraftParseResult.Success>(SmartAddRouting.ParseDirectDraftTitles(exact200));
+        Assert.Equal([exact200], ok200.Titles);
+
+        var over200 = Assert.IsType<DirectDraftParseResult.Failure>(SmartAddRouting.ParseDirectDraftTitles(new string('字', 201)));
+        Assert.Equal(DirectDraftParseFailureReason.LineTooLong, over200.Reason);
+    }
+
     private sealed class CapturingSynchronizationContext : SynchronizationContext
     {
         public override void Post(SendOrPostCallback d, object? state) =>

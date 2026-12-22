@@ -8,6 +8,8 @@ import `fun`.yunle.todo.data.SmartAddImageCoordinator
 import `fun`.yunle.todo.data.SmartAddImageProcessor
 import `fun`.yunle.todo.data.launchWithGuaranteedCleanup
 import `fun`.yunle.todo.data.shouldKeepRestoredSmartAddSheet
+import `fun`.yunle.todo.data.model.DirectDraftParseErrorReason
+import `fun`.yunle.todo.data.model.DirectDraftParseResult
 import `fun`.yunle.todo.data.model.SmartAddDraft
 import `fun`.yunle.todo.data.model.SmartAddRouting
 import `fun`.yunle.todo.data.model.TodoSmartAddImageCapability
@@ -550,6 +552,38 @@ class SmartAddTest {
             "已保存前 1 条待办，剩余 2 条未保存：网络异常",
             SmartAddRouting.formatPartialSaveError(1, 2, "网络异常"),
         )
+    }
+
+    @Test
+    fun parseDirectDraftTitlesSplitsNonEmptyLinesAndEnforcesLimits() {
+        val empty = SmartAddRouting.parseDirectDraftTitles("  \n\t\r\n  ")
+        assertTrue(empty is DirectDraftParseResult.Error && empty.reason == DirectDraftParseErrorReason.EMPTY)
+
+        assertEquals(
+            DirectDraftParseResult.Success(listOf("买牛奶")),
+            SmartAddRouting.parseDirectDraftTitles("买牛奶"),
+        )
+        assertEquals(
+            DirectDraftParseResult.Success(listOf("买牛奶", "取快递", "周报")),
+            SmartAddRouting.parseDirectDraftTitles("  买牛奶 \r\n\r\n取快递\r周报\n "),
+        )
+
+        val twenty = (1..20).joinToString("\n") { "待办 $it" }
+        assertEquals(
+            DirectDraftParseResult.Success((1..20).map { "待办 $it" }),
+            SmartAddRouting.parseDirectDraftTitles(twenty),
+        )
+        val twentyOne = (1..21).joinToString("\n") { "待办 $it" }
+        val tooMany = SmartAddRouting.parseDirectDraftTitles(twentyOne)
+        assertTrue(tooMany is DirectDraftParseResult.Error && tooMany.reason == DirectDraftParseErrorReason.TOO_MANY_LINES)
+
+        val exact200 = "字".repeat(200)
+        assertEquals(
+            DirectDraftParseResult.Success(listOf(exact200)),
+            SmartAddRouting.parseDirectDraftTitles(exact200),
+        )
+        val over200 = SmartAddRouting.parseDirectDraftTitles("字".repeat(201))
+        assertTrue(over200 is DirectDraftParseResult.Error && over200.reason == DirectDraftParseErrorReason.LINE_TOO_LONG)
     }
 
     private open class FakeConnection(

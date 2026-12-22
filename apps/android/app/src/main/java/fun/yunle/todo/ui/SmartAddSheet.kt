@@ -97,6 +97,7 @@ import `fun`.yunle.todo.data.SmartAddImageProcessor
 import `fun`.yunle.todo.data.launchWithGuaranteedCleanup
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.data.model.DirectDraftParseResult
 import `fun`.yunle.todo.data.model.SmartAddDraft
 import `fun`.yunle.todo.data.model.TodoSmartAddImageCapability
 import java.io.File
@@ -190,6 +191,7 @@ fun SmartAddSheet(
     var targetSessionId by rememberSaveable { mutableStateOf(expectedSessionId ?: authSnapshot.sessionId) }
     var text by remember { mutableStateOf(initialText) }
     var drafts by remember { mutableStateOf<List<SmartAddDraft>>(emptyList()) }
+    var draftsFromDirectAdd by remember { mutableStateOf(false) }
     var totalSavedCount by remember { mutableStateOf(0) }
     var busy by remember { mutableStateOf(false) }
     var insufficient by remember { mutableStateOf<String?>(null) }
@@ -208,6 +210,33 @@ fun SmartAddSheet(
 
     val cloudImageEnabled =
         membershipState == SmartAddMembershipState.MEMBER && cloudImageCapability?.enabled == true
+    val canDirectAdd = !busy &&
+        !imageProcessing &&
+        authSnapshot.status == AuthStatus.AUTHENTICATED &&
+        attachedImage == null &&
+        text.length <= SMART_ADD_MAX_INPUT_LENGTH &&
+        text.trim().isNotEmpty()
+    val canRecognize = !busy &&
+        !imageProcessing &&
+        text.length <= SMART_ADD_MAX_INPUT_LENGTH &&
+        membershipState != SmartAddMembershipState.NOT_MEMBER &&
+        (text.trim().isNotEmpty() || (attachedImage != null && cloudImageEnabled))
+
+    fun createDirectDrafts() {
+        if (!canDirectAdd) return
+        errorMessage = null
+        insufficient = null
+        when (val parsed = SmartAddRouting.parseDirectDraftTitles(text)) {
+            is DirectDraftParseResult.Error -> {
+                errorMessage = parsed.message
+            }
+            is DirectDraftParseResult.Success -> {
+                totalSavedCount = 0
+                draftsFromDirectAdd = true
+                drafts = parsed.titles.map { route(SmartAddDraft(title = it)) }
+            }
+        }
+    }
 
     fun cameraCacheDir(): File = File(context.cacheDir, "smart_add_camera").apply { mkdirs() }
 
@@ -505,6 +534,7 @@ fun SmartAddSheet(
                     dismissSheet()
                     return@launch
                 }
+                draftsFromDirectAdd = false
                 drafts = tasks.map(::route)
             } catch (e: Exception) {
                 if (!isCurrentSession(uid, sessionId)) return@launch
@@ -988,7 +1018,11 @@ fun SmartAddSheet(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Text(
-                                text = "已识别 ${drafts.size} 条待办",
+                                text = if (draftsFromDirectAdd) {
+                                    "待添加 ${drafts.size} 条待办"
+                                } else {
+                                    "已识别 ${drafts.size} 条待办"
+                                },
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             )
                             Surface(
@@ -1108,31 +1142,41 @@ fun SmartAddSheet(
                     )
 
                     if (drafts.isEmpty()) {
-                        Button(
-                            onClick = { recognize() },
-                            enabled = !busy &&
-                                !imageProcessing &&
-                                text.length <= SMART_ADD_MAX_INPUT_LENGTH &&
-                                membershipState != SmartAddMembershipState.NOT_MEMBER &&
-                                (text.trim().isNotEmpty() || (attachedImage != null && cloudImageEnabled)),
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
-                            if (busy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.onPrimary,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Text("正在拆解…")
-                            } else {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_sparkles),
-                                    contentDescription = null,
-                                    modifier = Modifier.size(18.dp),
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("开始识别")
+                            OutlinedButton(
+                                onClick = { createDirectDrafts() },
+                                enabled = canDirectAdd,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("smart_add.direct_add_button"),
+                            ) {
+                                Text("直接添加")
+                            }
+                            Button(
+                                onClick = { recognize() },
+                                enabled = canRecognize,
+                                modifier = Modifier.weight(1.4f),
+                            ) {
+                                if (busy) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("正在拆解…")
+                                } else {
+                                    Icon(
+                                        painter = painterResource(R.drawable.ic_sparkles),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("开始识别")
+                                }
                             }
                         }
                     } else {
@@ -1143,6 +1187,7 @@ fun SmartAddSheet(
                             OutlinedButton(
                                 onClick = {
                                     drafts = emptyList()
+                                    draftsFromDirectAdd = false
                                     errorMessage = null
                                     totalSavedCount = 0
                                 },

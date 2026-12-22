@@ -469,6 +469,14 @@ nonisolated final class YunTodoMacTests: XCTestCase {
             SmartAddRouting.suggestList(title: "提交季度报告", personalLists: [("work", "工作"), ("shop", "购物")]),
             "work"
         )
+        XCTAssertEqual(
+            SmartAddRouting.parseDirectDraftTitles("  买牛奶 \r\n\r\n取快递\r开会\n "),
+            .success(["买牛奶", "取快递", "开会"])
+        )
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(" \n\t "), .failure(.empty))
+        let tooMany = (1...21).map { "待办 \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(tooMany), .failure(.tooManyLines))
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(String(repeating: "字", count: 201)), .failure(.lineTooLong))
     }
 
     func testStartupViewPreferencesExcludeOverviewOnMacOSAndResolveFallbacks() throws {

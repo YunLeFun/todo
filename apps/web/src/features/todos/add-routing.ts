@@ -145,6 +145,42 @@ export function formatPartialSaveError(
     : detail
 }
 
+export const SMART_ADD_MAX_DRAFTS = 20
+export const SMART_ADD_MAX_TITLE_LENGTH = 200
+
+export type DirectDraftParseResult
+  = | { ok: true, titles: string[] }
+    | { ok: false, reason: 'empty' | 'too_many_lines' | 'line_too_long', message: string }
+
+export function parseDirectDraftTitles(raw: string): DirectDraftParseResult {
+  const titles = raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+
+  if (!titles.length)
+    return { ok: false, reason: 'empty', message: '请输入待办内容' }
+
+  if (titles.length > SMART_ADD_MAX_DRAFTS) {
+    return {
+      ok: false,
+      reason: 'too_many_lines',
+      message: '直接添加一次最多支持 20 条待办，请减少行数或使用智能识别',
+    }
+  }
+
+  if (titles.some(title => title.length > SMART_ADD_MAX_TITLE_LENGTH)) {
+    return {
+      ok: false,
+      reason: 'line_too_long',
+      message: '单条待办标题不能超过 200 个字符，请换行拆分或使用智能识别',
+    }
+  }
+
+  return { ok: true, titles }
+}
+
 export function encodePersonalTarget(listId = ''): string {
   return `p:${listId}`
 }

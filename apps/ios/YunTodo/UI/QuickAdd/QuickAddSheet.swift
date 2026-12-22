@@ -58,7 +58,7 @@ struct QuickAddSheet: View {
 
                 Section("待办内容") {
                     NavigationLink {
-                        SmartAddView(container: container, text: title, origin: selectedListId.map { .personal(.customList($0)) }) { dismiss() }
+                        SmartAddView(container: container, text: title, origin: selectedListId.map { .personal(.customList($0)) }, showsCancelButton: false) { dismiss() }
                             .onAppear { selectedDetent = .large }
                     } label: {
                         HStack(spacing: 10) {

@@ -1192,4 +1192,71 @@ extension TodoJsonAndDateTests {
             "已保存前 1 条待办，剩余 2 条未保存：失败"
         )
     }
+
+    func testSmartAddDirectDraftParsingAndSubmissionPolicy() {
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles("  \n\t\r\n "), .failure(.empty))
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles("买牛奶"), .success(["买牛奶"]))
+        XCTAssertEqual(
+            SmartAddRouting.parseDirectDraftTitles("  买牛奶 \r\n\r\n取快递\r周报\n "),
+            .success(["买牛奶", "取快递", "周报"])
+        )
+
+        let twenty = (1...20).map { "待办 \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(
+            SmartAddRouting.parseDirectDraftTitles(twenty),
+            .success((1...20).map { "待办 \($0)" })
+        )
+        let twentyOne = (1...21).map { "待办 \($0)" }.joined(separator: "\n")
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(twentyOne), .failure(.tooManyLines))
+
+        let exact200 = String(repeating: "字", count: 200)
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(exact200), .success([exact200]))
+        XCTAssertEqual(SmartAddRouting.parseDirectDraftTitles(String(repeating: "字", count: 201)), .failure(.lineTooLong))
+
+        XCTAssertTrue(SmartAddSubmissionPolicy.canDirectAdd(
+            busy: false,
+            imageProcessing: false,
+            isAuthenticated: true,
+            textCount: 10,
+            maxInputLength: 2000,
+            hasTrimmedText: true,
+            hasImage: false
+        ))
+        XCTAssertFalse(SmartAddSubmissionPolicy.canDirectAdd(
+            busy: false,
+            imageProcessing: false,
+            isAuthenticated: true,
+            textCount: 10,
+            maxInputLength: 2000,
+            hasTrimmedText: true,
+            hasImage: true
+        ))
+        XCTAssertFalse(SmartAddSubmissionPolicy.canDirectAdd(
+            busy: false,
+            imageProcessing: false,
+            isAuthenticated: false,
+            textCount: 10,
+            maxInputLength: 2000,
+            hasTrimmedText: true,
+            hasImage: false
+        ))
+        XCTAssertFalse(SmartAddSubmissionPolicy.canDirectAdd(
+            busy: false,
+            imageProcessing: false,
+            isAuthenticated: true,
+            textCount: 0,
+            maxInputLength: 2000,
+            hasTrimmedText: false,
+            hasImage: false
+        ))
+        XCTAssertFalse(SmartAddSubmissionPolicy.canDirectAdd(
+            busy: false,
+            imageProcessing: false,
+            isAuthenticated: true,
+            textCount: 2001,
+            maxInputLength: 2000,
+            hasTrimmedText: true,
+            hasImage: false
+        ))
+    }
 }

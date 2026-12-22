@@ -21,6 +21,7 @@ import {
   encodeSharedTarget,
   formatPartialSaveError,
   normalizeCombinedTags,
+  parseDirectDraftTitles,
   parseDraftTarget,
   suggestList,
   suggestTags,
@@ -191,6 +192,7 @@ function handleDraftTargetChange(draft: Draft) {
 }
 
 const drafts = ref<Draft[]>([])
+const draftsFromDirectAdd = ref(false)
 const busy = ref(false)
 const error = ref('')
 const insufficient = ref(false)
@@ -249,6 +251,14 @@ const canRecognize = computed(() =>
   && textLength.value <= MAX_INPUT_LENGTH
   && (trimmedText.value.length > 0 || (hasImage.value && cloudImageEnabled.value)),
 )
+const canDirectAdd = computed(() =>
+  !busy.value
+  && !imageProcessing.value
+  && isAuthenticated.value
+  && !hasImage.value
+  && textLength.value <= MAX_INPUT_LENGTH
+  && trimmedText.value.length > 0,
+)
 const draftsInvalid = computed(() =>
   !drafts.value.length
   || drafts.value.some((d) => {
@@ -273,6 +283,7 @@ onBeforeUnmount(() => {
 watch([uid, sessionId], () => {
   resetDialogSession()
   drafts.value = []
+  draftsFromDirectAdd.value = false
   totalSavedInSession.value = 0
   error.value = ''
   open.value = false
@@ -346,6 +357,7 @@ watch(
       preflightEpoch += 1
       preflightPromise = null
       cloudImageCapability.value = null
+      draftsFromDirectAdd.value = false
       totalSavedInSession.value = 0
       sessionController.abort()
       sessionController = new AbortController()
@@ -493,6 +505,27 @@ function clearDraftDate(draft: Draft) {
   markDraftContentEdited(draft)
 }
 
+function createDirectDrafts() {
+  if (!canDirectAdd.value)
+    return
+  error.value = ''
+  insufficient.value = false
+  const parsed = parseDirectDraftTitles(text.value)
+  if (!parsed.ok) {
+    error.value = parsed.message
+    return
+  }
+  totalSavedInSession.value = 0
+  draftsFromDirectAdd.value = true
+  drafts.value = parsed.titles.map(title => ({
+    ...route(title),
+    title,
+    date: '',
+    time: '',
+    important: false,
+  }))
+}
+
 async function submit() {
   if (busy.value || imageProcessing.value)
     return
@@ -618,6 +651,7 @@ async function submit() {
         throw new Error('未能识别有效待办，请调整内容后重试')
       }
 
+      draftsFromDirectAdd.value = false
       drafts.value = result.tasks.map((task: Draft) => {
         const title = String(task.title ?? '')
         const routed = route(title)
@@ -924,7 +958,7 @@ async function submit() {
               <div class="flex gap-2 items-center justify-between">
                 <div class="flex gap-2 items-center">
                   <span class="text-sm font-medium">
-                    已识别 {{ drafts.length }} 条待办
+                    {{ draftsFromDirectAdd ? `待添加 ${drafts.length} 条待办` : `已识别 ${drafts.length} 条待办` }}
                   </span>
                   <span class="text-xs text-fg-muted px-2 py-0.5 rounded-full bg-bg-soft">
                     可逐条调整清单
@@ -1072,18 +1106,30 @@ async function submit() {
                   :disabled="busy"
                   type="button"
                   class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
-                  @click="drafts = []; error = ''; totalSavedInSession = 0"
+                  @click="drafts = []; draftsFromDirectAdd = false; error = ''; totalSavedInSession = 0"
                 >
                   返回修改
                 </button>
-                <DialogClose v-else as-child>
+                <template v-else>
+                  <DialogClose as-child>
+                    <button
+                      type="button"
+                      class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
+                    >
+                      取消
+                    </button>
+                  </DialogClose>
                   <button
                     type="button"
-                    class="text-xs text-fg-muted px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft"
+                    data-testid="smart_add.direct_add_button"
+                    :disabled="!canDirectAdd"
+                    :title="attachedImage ? '附带图片时请使用智能识别' : '不经过 AI，按行直接进入核对待办'"
+                    class="text-xs text-fg font-medium px-3.5 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:bg-bg-soft disabled:opacity-50 disabled:cursor-not-allowed"
+                    @click="createDirectDrafts"
                   >
-                    取消
+                    直接添加
                   </button>
-                </DialogClose>
+                </template>
 
                 <button
                   type="submit"

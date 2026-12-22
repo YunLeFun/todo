@@ -3,7 +3,23 @@ package `fun`.yunle.todo.data.model
 import java.text.Normalizer
 import java.util.Locale
 
+enum class DirectDraftParseErrorReason {
+    EMPTY,
+    TOO_MANY_LINES,
+    LINE_TOO_LONG,
+}
+
+sealed interface DirectDraftParseResult {
+    data class Success(val titles: List<String>) : DirectDraftParseResult
+    data class Error(
+        val reason: DirectDraftParseErrorReason,
+        val message: String,
+    ) : DirectDraftParseResult
+}
+
 object SmartAddRouting {
+    const val MAX_DIRECT_DRAFTS = 20
+    const val MAX_DIRECT_TITLE_LENGTH = 200
     // <smart-add-topics:start>
     val topics: List<List<String>> = listOf(
         listOf("购物", "采购", "买", "超市"),
@@ -120,5 +136,29 @@ object SmartAddRouting {
         "已保存前 $savedCount 条待办，剩余 $remainingCount 条未保存：$detail"
     } else {
         detail
+    }
+
+    fun parseDirectDraftTitles(raw: String): DirectDraftParseResult {
+        val titles = raw
+            .replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .split('\n')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return when {
+            titles.isEmpty() -> DirectDraftParseResult.Error(
+                reason = DirectDraftParseErrorReason.EMPTY,
+                message = "请输入待办内容",
+            )
+            titles.size > MAX_DIRECT_DRAFTS -> DirectDraftParseResult.Error(
+                reason = DirectDraftParseErrorReason.TOO_MANY_LINES,
+                message = "直接添加一次最多支持 20 条待办，请减少行数或使用智能识别",
+            )
+            titles.any { it.length > MAX_DIRECT_TITLE_LENGTH } -> DirectDraftParseResult.Error(
+                reason = DirectDraftParseErrorReason.LINE_TOO_LONG,
+                message = "单条待办标题不能超过 200 个字符，请换行拆分或使用智能识别",
+            )
+            else -> DirectDraftParseResult.Success(titles)
+        }
     }
 }

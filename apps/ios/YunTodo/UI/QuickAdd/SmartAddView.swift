@@ -235,10 +235,12 @@ struct SmartAddView: View {
     var origin: WorkspaceRoute? = nil
     var preset: String? = nil
     var onSaved: (() -> Void)? = nil
+    var showsCancelButton: Bool = true
     let close: () -> Void
 
     @Environment(\.openURL) private var openURL
     @State private var drafts: [SmartDraft] = []
+    @State private var draftsFromDirectAdd = false
     @State private var busy = false
     @State private var insufficient = false
     @State private var feedback = ""
@@ -319,6 +321,18 @@ struct SmartAddView: View {
         )
     }
 
+    private var canDirectAdd: Bool {
+        SmartAddSubmissionPolicy.canDirectAdd(
+            busy: busy,
+            imageProcessing: imageProcessing,
+            isAuthenticated: container.authSnapshot.status == .authenticated,
+            textCount: textCount,
+            maxInputLength: Self.maxInputLength,
+            hasTrimmedText: !trimmedText.isEmpty,
+            hasImage: attachedImage != nil
+        )
+    }
+
     private var canSave: Bool {
         !busy && !drafts.isEmpty && drafts.allSatisfy(\.valid)
     }
@@ -375,17 +389,28 @@ struct SmartAddView: View {
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(busy)
         .toolbar {
-            if onSaved != nil {
+            if showsCancelButton {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消", action: close)
                         .smartAddSecondaryAction()
                         .disabled(busy)
                 }
             }
-            if drafts.isEmpty && typing {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("完成") { typing = false }
-                        .smartAddSecondaryAction()
+            if container.authSnapshot.status == .authenticated && drafts.isEmpty {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("直接添加") {
+                        createDirectDrafts()
+                    }
+                    .smartAddSecondaryAction()
+                    .disabled(!canDirectAdd)
+                    .accessibilityIdentifier("smart_add.direct_add_button")
+                }
+            }
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("收起键盘") {
+                    typing = false
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
                 }
             }
         }
@@ -509,6 +534,7 @@ struct SmartAddView: View {
             preflightTask = nil
             clearImage()
             cloudImageState = .unknown
+            draftsFromDirectAdd = false
         }
         .onChange(of: container.authSnapshot.uid) { _, newUid in
             if let existingUid = uid, newUid != existingUid {
@@ -518,6 +544,7 @@ struct SmartAddView: View {
                 #endif
                 clearImage()
                 cloudImageState = .unknown
+                draftsFromDirectAdd = false
                 close()
                 return
             }
@@ -535,6 +562,7 @@ struct SmartAddView: View {
                 #endif
                 clearImage()
                 cloudImageState = .unknown
+                draftsFromDirectAdd = false
                 close()
                 return
             }
@@ -779,7 +807,7 @@ struct SmartAddView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("已识别 \(drafts.count) 条待办")
+                    Text(draftsFromDirectAdd ? "待添加 \(drafts.count) 条待办" : "已识别 \(drafts.count) 条待办")
                         .font(.subheadline.weight(.semibold).monospacedDigit())
                     Text("可逐条调整清单与提醒")
                         .font(.caption)
@@ -832,6 +860,45 @@ struct SmartAddView: View {
                     .padding(.horizontal, 4)
 
                 if drafts.isEmpty {
+                    #if os(macOS)
+                    HStack(spacing: 12) {
+                        Button {
+                            createDirectDrafts()
+                        } label: {
+                            Text("直接添加")
+                                .font(.body.weight(.medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .smartAddSecondaryButtonStyle()
+                        .controlSize(.large)
+                        .disabled(!canDirectAdd)
+                        .help(attachedImage != nil ? "附带图片时请使用智能识别" : "不经过 AI，按行直接进入核对待办")
+                        .accessibilityIdentifier("smart_add.direct_add_button")
+
+                        Button {
+                            recognize()
+                        } label: {
+                            Group {
+                                if busy {
+                                    HStack(spacing: 8) {
+                                        ProgressView().controlSize(.small)
+                                        Text("正在拆解…")
+                                    }
+                                } else {
+                                    Label("开始识别", systemImage: "sparkles")
+                                }
+                            }
+                            .font(.body.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                        }
+                        .smartAddPrimaryButtonStyle()
+                        .controlSize(.large)
+                        .disabled(!canRecognize)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .accessibilityIdentifier("smart_add.recognize_button")
+                    }
+                    #else
                     SmartAddGlassGroup {
                         Button {
                             recognize()
@@ -855,12 +922,14 @@ struct SmartAddView: View {
                         .keyboardShortcut(.return, modifiers: .command)
                         .accessibilityIdentifier("smart_add.recognize_button")
                     }
+                    #endif
                 } else {
                     SmartAddGlassGroup(spacing: 12) {
                         HStack(spacing: 12) {
                             Button {
                                 withAnimation(.snappy(duration: 0.24)) {
                                     drafts = []
+                                    draftsFromDirectAdd = false
                                     feedback = ""
                                     totalSavedCount = 0
                                     anyDatedPersonalSaved = false
@@ -1488,6 +1557,24 @@ struct SmartAddView: View {
         return task
     }
 
+    private func createDirectDrafts() {
+        guard canDirectAdd else { return }
+        typing = false
+        feedback = ""
+        insufficient = false
+        switch SmartAddRouting.parseDirectDraftTitles(text) {
+        case .failure(let error):
+            feedback = error.message
+        case .success(let titles):
+            totalSavedCount = 0
+            anyDatedPersonalSaved = false
+            draftsFromDirectAdd = true
+            withAnimation(.snappy(duration: 0.24)) {
+                drafts = titles.map { route(SmartDraft(title: $0, date: "", time: "")) }
+            }
+        }
+    }
+
     private func recognize() {
         guard !busy, !imageProcessing else { return }
         let snapshotMode = processingMode
@@ -1670,6 +1757,7 @@ struct SmartAddView: View {
                     return
                 }
                 withAnimation(.snappy(duration: 0.24)) {
+                    draftsFromDirectAdd = false
                     drafts = results.map(route)
                 }
             } catch let failure as SmartAddImageError {

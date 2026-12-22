@@ -140,6 +140,7 @@ internal static class SmartAddDialogHelper
 
         string? CurrentSubject() => app.Coordinator.AuthClient.CurrentSnapshot.Subject;
         var drafts = new List<MutableDraft>();
+        var draftsFromDirectAdd = false;
         var totalSavedCount = 0;
         var isBusy = false;
         var isClosed = false;
@@ -587,7 +588,7 @@ internal static class SmartAddDialogHelper
             if (drafts.Count == 0)
             {
                 dialog.PrimaryButtonText = "开始识别";
-                dialog.SecondaryButtonText = "";
+                dialog.SecondaryButtonText = "直接添加";
                 dialog.CloseButtonText = "取消";
                 var trimmedLen = inputBox.Text.Trim().Length;
                 var canSubmitText = trimmedLen > 0;
@@ -597,7 +598,11 @@ internal static class SmartAddDialogHelper
                     && inputBox.Text.Length <= MaxInputLength
                     && membershipState != MembershipState.NotMember
                     && (canSubmitText || canSubmitImage);
-                dialog.IsSecondaryButtonEnabled = false;
+                dialog.IsSecondaryButtonEnabled = !isBusy
+                    && !imageCoordinator.IsProcessing
+                    && inputBox.Text.Length <= MaxInputLength
+                    && canSubmitText
+                    && attachedImage is null;
             }
             else
             {
@@ -613,7 +618,9 @@ internal static class SmartAddDialogHelper
         void RebuildDraftCards()
         {
             draftsListPanel.Children.Clear();
-            draftsCountText.Text = $"已识别 {drafts.Count} 条待办";
+            draftsCountText.Text = draftsFromDirectAdd
+                ? $"待添加 {drafts.Count} 条待办"
+                : $"已识别 {drafts.Count} 条待办";
             addBlankBtn.IsEnabled = !isBusy && drafts.Count < 20;
 
             foreach (var draft in drafts)
@@ -1260,6 +1267,7 @@ internal static class SmartAddDialogHelper
                 if (!IsSessionStillValid())
                     return false;
 
+                draftsFromDirectAdd = false;
                 drafts = result.Select(t => Route(new MutableDraft
                 {
                     Id = t.Id,
@@ -1574,10 +1582,32 @@ internal static class SmartAddDialogHelper
                 args.Cancel = true;
                 return;
             }
+            if (drafts.Count == 0)
+            {
+                args.Cancel = true;
+                if (!isAuthenticated || imageCoordinator.IsProcessing || attachedImage is not null || inputBox.Text.Length > MaxInputLength)
+                    return;
+
+                var parsed = SmartAddRouting.ParseDirectDraftTitles(inputBox.Text);
+                switch (parsed)
+                {
+                    case DirectDraftParseResult.Failure failure:
+                        SetError(failure.ErrorMessage);
+                        return;
+                    case DirectDraftParseResult.Success success:
+                        drafts = success.Titles.Select(title => Route(new MutableDraft { Title = title })).ToList();
+                        totalSavedCount = 0;
+                        draftsFromDirectAdd = true;
+                        SetError(null);
+                        RefreshUi();
+                        return;
+                }
+            }
             if (drafts.Count > 0)
             {
                 args.Cancel = true;
                 drafts.Clear();
+                draftsFromDirectAdd = false;
                 totalSavedCount = 0;
                 SetError(null);
                 RefreshUi();

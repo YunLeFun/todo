@@ -6,6 +6,7 @@ import {
   formatPartialSaveError,
   matchesTopic,
   normalizeCombinedTags,
+  parseDirectDraftTitles,
   parseDraftTarget,
   suggestList,
   suggestTags,
@@ -89,5 +90,45 @@ describe('local draft routing', () => {
     })
     expect(formatPartialSaveError(0, 2, '网络异常')).toBe('网络异常')
     expect(formatPartialSaveError(1, 2, '网络异常')).toBe('已保存前 1 条待办，剩余 2 条未保存：网络异常')
+  })
+
+  it('parses direct draft titles by non-empty lines with limits', () => {
+    expect(parseDirectDraftTitles('  \n\t\r\n  ')).toEqual({
+      ok: false,
+      reason: 'empty',
+      message: '请输入待办内容',
+    })
+    expect(parseDirectDraftTitles('买牛奶')).toEqual({
+      ok: true,
+      titles: ['买牛奶'],
+    })
+    expect(parseDirectDraftTitles('  买牛奶 \r\n\r\n取快递\r周报\n  ')).toEqual({
+      ok: true,
+      titles: ['买牛奶', '取快递', '周报'],
+    })
+
+    const twentyLines = Array.from({ length: 20 }, (_, i) => `待办 ${i + 1}`).join('\n')
+    expect(parseDirectDraftTitles(twentyLines)).toEqual({
+      ok: true,
+      titles: Array.from({ length: 20 }, (_, i) => `待办 ${i + 1}`),
+    })
+
+    const twentyOneLines = Array.from({ length: 21 }, (_, i) => `待办 ${i + 1}`).join('\n')
+    expect(parseDirectDraftTitles(twentyOneLines)).toMatchObject({
+      ok: false,
+      reason: 'too_many_lines',
+    })
+
+    const exact200 = '字'.repeat(200)
+    expect(parseDirectDraftTitles(exact200)).toEqual({
+      ok: true,
+      titles: [exact200],
+    })
+
+    const over200 = '字'.repeat(201)
+    expect(parseDirectDraftTitles(over200)).toMatchObject({
+      ok: false,
+      reason: 'line_too_long',
+    })
   })
 })

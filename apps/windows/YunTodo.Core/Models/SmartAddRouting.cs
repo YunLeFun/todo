@@ -3,8 +3,23 @@ using System.Text;
 
 namespace YunTodo.Core.Models;
 
+public enum DirectDraftParseFailureReason
+{
+    Empty,
+    TooManyLines,
+    LineTooLong,
+}
+
+public abstract record DirectDraftParseResult
+{
+    public sealed record Success(IReadOnlyList<string> Titles) : DirectDraftParseResult;
+    public sealed record Failure(DirectDraftParseFailureReason Reason, string ErrorMessage) : DirectDraftParseResult;
+}
+
 public static class SmartAddRouting
 {
+    public const int MaxDirectDrafts = 20;
+    public const int MaxDirectTitleLength = 200;
     // <smart-add-topics:start>
     public static readonly string[][] Topics =
     [
@@ -184,4 +199,37 @@ public static class SmartAddRouting
         savedCount > 0
             ? string.Create(CultureInfo.InvariantCulture, $"已保存前 {savedCount} 条待办，剩余 {remainingCount} 条未保存：{detail}")
             : detail;
+
+    public static DirectDraftParseResult ParseDirectDraftTitles(string? raw)
+    {
+        if (string.IsNullOrEmpty(raw))
+            return new DirectDraftParseResult.Failure(DirectDraftParseFailureReason.Empty, "请输入待办内容");
+
+        var titles = raw
+            .Replace("\r\n", "\n", StringComparison.Ordinal)
+            .Replace("\r", "\n", StringComparison.Ordinal)
+            .Split('\n')
+            .Select(line => line.Trim())
+            .Where(line => line.Length > 0)
+            .ToList();
+
+        if (titles.Count == 0)
+            return new DirectDraftParseResult.Failure(DirectDraftParseFailureReason.Empty, "请输入待办内容");
+
+        if (titles.Count > MaxDirectDrafts)
+        {
+            return new DirectDraftParseResult.Failure(
+                DirectDraftParseFailureReason.TooManyLines,
+                "直接添加一次最多支持 20 条待办，请减少行数或使用智能识别");
+        }
+
+        if (titles.Any(title => title.Length > MaxDirectTitleLength))
+        {
+            return new DirectDraftParseResult.Failure(
+                DirectDraftParseFailureReason.LineTooLong,
+                "单条待办标题不能超过 200 个字符，请换行拆分或使用智能识别");
+        }
+
+        return new DirectDraftParseResult.Success(titles);
+    }
 }

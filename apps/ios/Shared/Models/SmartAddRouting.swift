@@ -6,7 +6,26 @@ nonisolated enum SmartDraftTarget: Equatable, Hashable, Sendable {
     case shared(listId: String, membershipInstanceId: String)
 }
 
+nonisolated enum DirectDraftParseError: Error, Equatable, Sendable {
+    case empty
+    case tooManyLines
+    case lineTooLong
+
+    var message: String {
+        switch self {
+        case .empty:
+            return "请输入待办内容"
+        case .tooManyLines:
+            return "直接添加一次最多支持 20 条待办，请减少行数或使用智能识别"
+        case .lineTooLong:
+            return "单条待办标题不能超过 200 个字符，请换行拆分或使用智能识别"
+        }
+    }
+}
+
 nonisolated enum SmartAddRouting {
+    static let maxDirectDrafts = 20
+    static let maxDirectTitleLength = 200
     // <smart-add-topics:start>
     static let topics: [[String]] = [
         ["购物", "采购", "买", "超市"],
@@ -136,5 +155,25 @@ nonisolated enum SmartAddRouting {
             return "已保存前 \(savedCount) 条待办，剩余 \(remainingCount) 条未保存：\(detail)"
         }
         return detail
+    }
+
+    static func parseDirectDraftTitles(_ raw: String) -> Result<[String], DirectDraftParseError> {
+        let normalized = raw
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let titles = normalized
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !titles.isEmpty else {
+            return .failure(.empty)
+        }
+        guard titles.count <= maxDirectDrafts else {
+            return .failure(.tooManyLines)
+        }
+        guard titles.allSatisfy({ $0.utf16.count <= maxDirectTitleLength }) else {
+            return .failure(.lineTooLong)
+        }
+        return .success(titles)
     }
 }
