@@ -214,6 +214,12 @@ const destinationSummary = computed(() => {
 
 const recordLimitKbLabel = `${(SAFE_RECORD_VALUE_BYTES / 1000).toFixed(0)} KB（${SAFE_RECORD_VALUE_BYTES.toLocaleString()} 字节）`
 
+const showBoundaryDetails = ref(false)
+
+function formatCount(value: number): string {
+  return value.toLocaleString('zh-CN')
+}
+
 const quotaPrecheck = computed(() => {
   const target = expectedTargetUid.value
   const currentPlan = plan.value
@@ -223,13 +229,18 @@ const quotaPrecheck = computed(() => {
   const maxTasks = ent.limits.maxTasks
   const usedTasks = Math.max(ent.usage.totalLiveTasks, store.tasks.length)
   const remaining = Math.max(0, maxTasks - usedTasks)
+  const fittingNew = Math.min(currentPlan.newTasksCount, remaining)
   const overflow = Math.max(0, currentPlan.newTasksCount - remaining)
+  const totalForBar = Math.max(maxTasks, usedTasks + currentPlan.newTasksCount, 1)
   return {
     maxTasks,
     usedTasks,
-    remaining,
     newTasks: currentPlan.newTasksCount,
     overflow,
+    usedPercent: Math.min(100, (usedTasks / totalForBar) * 100),
+    fittingPercent: Math.min(100, (fittingNew / totalForBar) * 100),
+    overflowPercent: Math.min(100, (overflow / totalForBar) * 100),
+    remainingAfter: Math.max(0, remaining - currentPlan.newTasksCount),
   }
 })
 
@@ -858,165 +869,238 @@ onMounted(async () => {
 </script>
 
 <template>
-  <main class="text-fg px-4 py-8 bg-bg-soft grid place-items-center min-h-svh">
-    <section class="p-6 border border-border rounded-ylf-lg bg-surface max-w-620px w-full shadow-panel sm:p-7">
-      <div class="mb-5 flex gap-3 items-center">
-        <span class="text-brand rounded-ylf bg-brand-soft shrink-0 grid h-10 w-10 place-items-center">
-          <span v-if="phase === 'loading' || phase === 'importing' || transferringAttachments" class="i-lucide-loader-2 size-5 animate-spin" />
-          <span v-else-if="phase === 'error'" class="i-lucide-alert-circle text-danger size-5" />
-          <span v-else-if="phase === 'done'" class="i-lucide-check text-accent-green-text size-5" />
-          <span v-else class="i-lucide-cloud-download size-5" />
-        </span>
-
-        <div class="min-w-0">
-          <h1 class="text-base text-fg font-heading font-semibold">
-            <template v-if="phase === 'loading'">
-              正在读取微软 To Do…
-            </template>
-            <template v-else-if="phase === 'preview'">
-              确认从微软 To Do 搬家
-            </template>
-            <template v-else-if="phase === 'importing'">
-              正在写入待办…
-            </template>
-            <template v-else-if="phase === 'done'">
-              微软 To Do 搬家已完成
-            </template>
-            <template v-else>
-              未能完成微软 To Do 搬家
-            </template>
-          </h1>
-          <p class="text-xs text-fg-muted mt-0.5">
-            <template v-if="phase === 'loading'">
-              {{ loadingProgressText }}
-            </template>
-            <template v-else-if="phase === 'preview'">
-              目标空间：{{ destinationSummary }}
-            </template>
-            <template v-else-if="phase === 'importing'">
-              正在写入本地数据库（{{ importProgress.done }}/{{ importProgress.total }}），请勿关闭页面
-            </template>
-            <template v-else-if="phase === 'done'">
-              目标空间：{{ destinationSummary }} · 临时授权令牌已销毁
-            </template>
-            <template v-else>
-              你可以重新发起短时授权或直接返回待办工作台
-            </template>
-          </p>
+  <main class="text-fg px-4 py-8 bg-bg-soft flex items-start justify-center min-h-svh sm:py-12 sm:items-center">
+    <section class="border border-border rounded-ylf-lg bg-surface max-w-660px w-full shadow-panel overflow-hidden">
+      <!-- Header -->
+      <header class="px-6 pb-5 pt-7 sm:px-8">
+        <div class="text-xs text-fg-muted mb-3 flex gap-2 items-center">
+          <span class="font-medium inline-flex gap-1.5 items-center">
+            <span class="i-lucide-cloud-download text-brand size-3.5" />
+            <span>Microsoft To Do</span>
+          </span>
+          <span class="i-lucide-arrow-right text-fg-subtle size-3" />
+          <span class="inline-flex gap-1.5 items-center">
+            <span
+              v-if="phase === 'loading' || phase === 'importing' || transferringAttachments"
+              class="i-lucide-loader-2 text-brand size-3.5 animate-spin"
+            />
+            <span
+              v-else-if="phase === 'error'"
+              class="i-lucide-alert-circle text-danger size-3.5"
+            />
+            <span
+              v-else-if="phase === 'done'"
+              class="i-lucide-check-circle-2 text-accent-green-text size-3.5"
+            />
+            <span v-else class="i-lucide-check-square text-fg size-3.5" />
+            <span class="text-fg font-medium">云待办</span>
+          </span>
         </div>
-      </div>
 
+        <h1 class="text-xl text-fg tracking-tight font-heading font-semibold">
+          <template v-if="phase === 'loading'">
+            正在读取微软 To Do
+          </template>
+          <template v-else-if="phase === 'preview'">
+            确认搬家内容
+          </template>
+          <template v-else-if="phase === 'importing'">
+            正在写入待办
+          </template>
+          <template v-else-if="phase === 'done'">
+            搬家已完成
+          </template>
+          <template v-else>
+            未能完成微软 To Do 搬家
+          </template>
+        </h1>
+
+        <p class="text-[13px] text-fg-muted mt-1">
+          <template v-if="phase === 'loading'">
+            {{ loadingProgressText }}
+          </template>
+          <template v-else-if="phase === 'preview'">
+            目标空间：{{ destinationSummary }}
+          </template>
+          <template v-else-if="phase === 'importing'">
+            正在写入本地数据库（{{ importProgress.done }} / {{ importProgress.total }}），请保持页面开启
+          </template>
+          <template v-else-if="phase === 'done'">
+            目标空间：{{ destinationSummary }} · 临时授权令牌已销毁
+          </template>
+          <template v-else>
+            你可以重新发起短时授权，或直接返回待办工作台
+          </template>
+        </p>
+      </header>
+
+      <!-- Loading -->
       <template v-if="phase === 'loading'">
-        <div class="p-4 border border-border rounded-ylf bg-bg/60 space-y-2">
-          <div class="text-xs text-fg-muted flex items-center justify-between">
+        <div class="px-6 py-6 border-t border-border space-y-3 sm:px-8">
+          <div class="text-[13px] text-fg-muted flex items-center justify-between">
             <span>{{ loadingProgressText }}</span>
             <span v-if="fetchProgress.totalLists > 0" class="tabular-nums">
-              {{ fetchProgress.completedLists }}/{{ fetchProgress.totalLists }} 清单
+              {{ fetchProgress.completedLists }} / {{ fetchProgress.totalLists }} 清单
             </span>
           </div>
-          <div class="rounded-ylf-pill bg-bg-soft h-1.5 w-full overflow-hidden">
+          <div class="rounded-full bg-fg/8 h-1.5 w-full overflow-hidden">
             <div
-              class="rounded-ylf-pill bg-brand h-full transition-all duration-200"
+              class="rounded-full bg-brand h-full transition-[width] duration-200 ease-out"
               :style="{
                 width: fetchProgress.phase === 'details' && fetchProgress.totalDetails > 0
                   ? `${Math.round((fetchProgress.completedDetails / fetchProgress.totalDetails) * 100)}%`
                   : fetchProgress.totalLists > 0
                     ? `${Math.round((fetchProgress.completedLists / fetchProgress.totalLists) * 100)}%`
-                    : '25%',
+                    : '24%',
               }"
             />
           </div>
         </div>
       </template>
 
+      <!-- Preview -->
       <template v-else-if="phase === 'preview' && plan">
-        <div class="space-y-4">
-          <div class="gap-2.5 grid grid-cols-3">
-            <div class="px-3 py-2.5 border border-border rounded-ylf bg-bg/60">
-              <span class="text-[11px] text-fg-muted block">新增清单</span>
-              <span class="text-lg text-fg font-semibold tabular-nums">{{ plan.newListsCount }}</span>
+        <!-- Flat hairline summary strip -->
+        <div class="border-y border-border grid grid-cols-3 divide-border divide-x">
+          <div class="px-5 py-4 sm:px-8">
+            <div class="text-2xl text-fg leading-none tracking-tight font-semibold tabular-nums">
+              {{ formatCount(plan.newListsCount) }}
             </div>
-            <div class="px-3 py-2.5 border border-border rounded-ylf bg-bg/60">
-              <span class="text-[11px] text-fg-muted block">新增待办</span>
-              <span class="text-lg text-brand font-semibold tabular-nums">{{ plan.newTasksCount }}</span>
-            </div>
-            <div class="px-3 py-2.5 border border-border rounded-ylf bg-bg/60">
-              <span class="text-[11px] text-fg-muted block">自动跳过重复</span>
-              <span class="text-lg text-fg-muted font-semibold tabular-nums">{{ plan.skippedTasksCount }}</span>
+            <div class="text-xs text-fg-muted mt-1.5">
+              新增清单
             </div>
           </div>
+          <div class="px-5 py-4 sm:px-8">
+            <div
+              class="text-2xl leading-none tracking-tight font-semibold tabular-nums"
+              :class="plan.newTasksCount > 0 ? 'text-brand' : 'text-fg'"
+            >
+              {{ formatCount(plan.newTasksCount) }}
+            </div>
+            <div class="text-xs text-fg-muted mt-1.5">
+              新增待办
+            </div>
+          </div>
+          <div class="px-5 py-4 sm:px-8">
+            <div class="text-2xl text-fg-muted leading-none tracking-tight font-semibold tabular-nums">
+              {{ formatCount(plan.skippedTasksCount) }}
+            </div>
+            <div class="text-xs text-fg-muted mt-1.5">
+              自动跳过重复
+            </div>
+          </div>
+        </div>
 
-          <div
-            v-if="quotaPrecheck"
-            class="text-xs p-3 border rounded-ylf-sm space-y-1"
-            :class="quotaPrecheck.overflow > 0
-              ? 'border-warning/40 bg-warning-soft/65 text-fg'
-              : 'border-border bg-bg/60 text-fg-muted'"
-          >
-            <div class="flex flex-wrap gap-2 items-center justify-between tabular-nums">
-              <span class="text-fg font-medium">
-                云端免费容量：已用 {{ quotaPrecheck.usedTasks }} / {{ quotaPrecheck.maxTasks }} 条（含已完成）
+        <!-- Apple storage-style segmented capacity bar -->
+        <div v-if="quotaPrecheck" class="px-6 py-4 border-b border-border space-y-2 sm:px-8">
+          <div class="text-[13px] flex flex-wrap gap-x-4 gap-y-1 items-baseline justify-between tabular-nums">
+            <span class="text-fg font-medium">
+              云端容量
+              <span class="text-fg-muted font-normal ml-1.5">
+                已用 {{ formatCount(quotaPrecheck.usedTasks) }} / {{ formatCount(quotaPrecheck.maxTasks) }} 条
               </span>
-              <span>
-                剩余可用 <strong class="text-fg">{{ quotaPrecheck.remaining }}</strong> 条 · 本次拟迁入 <strong class="text-brand">{{ quotaPrecheck.newTasks }}</strong> 条
+            </span>
+            <span v-if="quotaPrecheck.overflow > 0" class="text-warning-text font-medium inline-flex gap-1.5 items-center">
+              <span class="rounded-full bg-warning h-1.5 w-1.5" />
+              超出上限 {{ formatCount(quotaPrecheck.overflow) }} 条
+            </span>
+            <span v-else class="text-fg-muted">
+              迁入后剩余 {{ formatCount(quotaPrecheck.remainingAfter) }} 条
+            </span>
+          </div>
+
+          <div class="rounded-full bg-fg/8 flex h-1.5 w-full overflow-hidden">
+            <div
+              v-if="quotaPrecheck.usedPercent > 0"
+              class="bg-fg/35 h-full transition-[width] duration-200 ease-out"
+              :style="{ width: `${quotaPrecheck.usedPercent}%` }"
+            />
+            <div
+              v-if="quotaPrecheck.fittingPercent > 0"
+              class="bg-brand h-full transition-[width] duration-200 ease-out"
+              :style="{ width: `${quotaPrecheck.fittingPercent}%` }"
+            />
+            <div
+              v-if="quotaPrecheck.overflowPercent > 0"
+              class="bg-warning h-full transition-[width] duration-200 ease-out"
+              :style="{ width: `${quotaPrecheck.overflowPercent}%` }"
+            />
+          </div>
+
+          <div class="text-xs text-fg-muted flex flex-wrap gap-x-4 gap-y-1 items-center justify-between">
+            <div class="flex flex-wrap gap-x-3.5 gap-y-1 items-center tabular-nums">
+              <span class="inline-flex gap-1.5 items-center">
+                <span class="rounded-full bg-fg/35 h-2 w-2" />
+                已有 {{ formatCount(quotaPrecheck.usedTasks) }}
+              </span>
+              <span class="inline-flex gap-1.5 items-center">
+                <span class="rounded-full bg-brand h-2 w-2" />
+                拟迁入 {{ formatCount(quotaPrecheck.newTasks) }}
+              </span>
+              <span v-if="quotaPrecheck.overflow > 0" class="text-warning-text inline-flex gap-1.5 items-center">
+                <span class="rounded-full bg-warning h-2 w-2" />
+                超额暂存 {{ formatCount(quotaPrecheck.overflow) }}
               </span>
             </div>
-            <p v-if="quotaPrecheck.overflow > 0" class="text-[11px] text-warning-text leading-relaxed">
-              预计超出云端上限 <strong>{{ quotaPrecheck.overflow }}</strong> 条：超额部分将「仅暂存本机浏览器」而暂不同步云端（不丢数据，删减旧待办或升级账号后会自动续传）。建议保持「包含已完成待办」不勾选，或取消勾选部分历史清单。
-            </p>
           </div>
 
-          <div class="text-[11px] text-fg-muted leading-relaxed p-3 border border-border rounded-ylf-sm bg-bg/50 space-y-1">
-            <p>
-              <strong class="text-fg font-medium">搬家边界与去重说明：</strong>
-              已包含清单、待办、子步骤、截止日期、提醒、重复规则、纯文本备注、标签与参考链接；微软接口不提供「我的一天」状态、清单分组、共享成员/指派及非图片文档。同任务 ID 自动跳过，保留你在云待办已修改或删除的记录，微软侧后续变动不回溯覆盖。
-            </p>
-            <p v-if="plan.attachmentTargets.length > 0" class="text-fg">
-              检测到 <strong>{{ plan.attachmentTargets.length }}</strong> 条任务带有微软附件：{{ canTransferAttachmentsToCloud ? '确认搬家后将自动转存图片至云端，非图片文件将记录在迁移报告中。' : '当前账号环境不会自动转存图片，完成后将为你生成未迁入附件明细报告。' }}
-            </p>
-          </div>
+          <p v-if="quotaPrecheck.overflow > 0" class="text-xs text-fg-muted leading-relaxed">
+            超出部分将暂存本机浏览器且不丢失；取消勾选部分历史清单或清理已完成待办后即可全量同步。
+          </p>
+        </div>
 
-          <div class="flex flex-wrap gap-3 items-center justify-between">
-            <div class="flex flex-wrap gap-x-5 gap-y-2 items-center">
-              <label class="text-xs text-fg flex gap-2 cursor-pointer select-none items-center">
+        <!-- Core list selection section -->
+        <div class="px-6 py-5 space-y-3.5 sm:px-8">
+          <div class="flex flex-wrap gap-x-4 gap-y-2 items-center justify-between">
+            <div class="text-[13px] flex gap-2 items-baseline">
+              <h2 class="text-fg font-semibold">
+                选择清单
+              </h2>
+              <span v-if="workspace" class="text-fg-muted tabular-nums">
+                已选 {{ selectedListCount }} / {{ workspace.lists.length }}
+              </span>
+            </div>
+
+            <div class="flex flex-wrap gap-x-4 gap-y-1.5 items-center">
+              <label class="text-[13px] text-fg flex gap-1.5 cursor-pointer select-none items-center">
                 <input
                   v-model="includeCompleted"
                   type="checkbox"
-                  class="accent-brand rounded-ylf-2xs h-4 w-4 cursor-pointer"
+                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer"
                 >
-                <span>包含已完成待办</span>
-                <span v-if="!includeCompleted && plan.filteredCompletedCount > 0" class="text-fg-muted">
-                  （默认跳过，已过滤 {{ plan.filteredCompletedCount }} 条）
+                <span>包含已完成</span>
+                <span v-if="!includeCompleted && plan.filteredCompletedCount > 0" class="text-fg-muted tabular-nums">
+                  ({{ formatCount(plan.filteredCompletedCount) }} 已跳过)
                 </span>
               </label>
 
               <label
                 v-if="canTransferAttachmentsToCloud && plan.attachmentTargets.length > 0"
-                class="text-xs text-fg flex gap-2 cursor-pointer select-none items-center"
+                class="text-[13px] text-fg flex gap-1.5 cursor-pointer select-none items-center"
               >
                 <input
                   v-model="transferAttachments"
                   type="checkbox"
-                  class="accent-brand rounded-ylf-2xs h-4 w-4 cursor-pointer"
+                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer"
                 >
-                <span>同步转存图片附件（{{ plan.attachmentTargets.length }} 条任务）</span>
+                <span>转存图片（{{ formatCount(plan.attachmentTargets.length) }}）</span>
               </label>
-            </div>
 
-            <button
-              type="button"
-              class="text-xs text-brand font-medium cursor-pointer hover:underline"
-              @click="toggleSelectAllLists"
-            >
-              {{ workspace && selectedListCount === workspace.lists.length ? '取消全选' : '全选清单' }}
-            </button>
+              <button
+                type="button"
+                class="text-[13px] text-brand font-medium cursor-pointer transition-colors hover:text-brand-hover"
+                @click="toggleSelectAllLists"
+              >
+                {{ workspace && selectedListCount === workspace.lists.length ? '取消全选' : '全选' }}
+              </button>
+            </div>
           </div>
 
-          <div class="border border-border rounded-ylf bg-bg/50 max-h-260px overflow-y-auto divide-border divide-y">
+          <div class="border border-border rounded-ylf bg-bg-soft/40 max-h-280px overflow-y-auto divide-border/75 divide-y dark:bg-bg/30">
             <label
               v-for="item in plan.listSummaries"
               :key="item.msListId"
-              class="px-3.5 py-2.5 flex gap-3 cursor-pointer transition items-center hover:bg-bg-soft/60"
+              class="px-4 py-3 flex gap-3 cursor-pointer transition-colors items-center hover:bg-bg-soft/80"
             >
               <input
                 type="checkbox"
@@ -1025,242 +1109,281 @@ onMounted(async () => {
                 @change="toggleListSelection(item.msListId)"
               >
               <div class="flex-1 min-w-0">
-                <div class="flex flex-wrap gap-1.5 items-center">
-                  <span class="text-sm text-fg font-medium truncate">{{ item.title }}</span>
-                  <span
-                    v-if="item.isDefaultInbox"
-                    class="text-[10px] text-brand px-1.5 py-0.5 rounded-ylf-pill bg-brand-soft shrink-0"
-                  >
-                    并入收集箱
-                  </span>
-                  <span
-                    v-else-if="item.reusedExistingList"
-                    class="text-[10px] text-fg-muted px-1.5 py-0.5 rounded-ylf-pill bg-bg-soft shrink-0"
-                  >
-                    复用已有清单
-                  </span>
-                  <span
-                    v-if="item.ambiguousTitleMatch"
-                    class="text-[10px] text-warning-text px-1.5 py-0.5 rounded-ylf-pill bg-warning-soft shrink-0"
-                  >
-                    存在同名清单，已选首条
-                  </span>
+                <div class="text-sm text-fg font-medium truncate">
+                  {{ item.title }}
                 </div>
-                <p class="text-[11px] text-fg-muted mt-0.5 tabular-nums">
-                  未完成 {{ item.activeTasks }} · 已完成 {{ item.completedTasks }}
+                <p class="text-xs text-fg-muted mt-0.5 tabular-nums">
+                  未完成 {{ formatCount(item.activeTasks) }} · 已完成 {{ formatCount(item.completedTasks) }}
                   <template v-if="item.skippedDuplicates > 0">
-                    · 已跳过 {{ item.skippedDuplicates }} 条重复
+                    · 跳过 {{ formatCount(item.skippedDuplicates) }} 重复
                   </template>
+                  <template v-if="item.isDefaultInbox">
+                    · 并入收集箱
+                  </template>
+                  <template v-else-if="item.reusedExistingList">
+                    · 复用已有清单
+                  </template>
+                  <span v-if="item.ambiguousTitleMatch" class="text-warning-text">
+                    · 同名清单，已选首条
+                  </span>
                 </p>
               </div>
-              <span class="text-xs text-fg-muted font-medium shrink-0 tabular-nums">
-                +{{ selectedListIds.has(item.msListId) ? item.newTasks : 0 }}
+              <span
+                class="text-[13px] font-medium shrink-0 tabular-nums"
+                :class="selectedListIds.has(item.msListId) && item.newTasks > 0 ? 'text-fg' : 'text-fg-subtle'"
+              >
+                +{{ formatCount(selectedListIds.has(item.msListId) ? item.newTasks : 0) }}
               </span>
             </label>
 
-            <p v-if="!plan.listSummaries.length" class="text-xs text-fg-muted p-4 text-center">
+            <p v-if="!plan.listSummaries.length" class="text-[13px] text-fg-muted p-6 text-center">
               该微软账号下暂未读取到任何待办清单。
             </p>
           </div>
 
-          <div
-            v-if="plan.oversizedTasksCount > 0"
-            class="text-xs text-warning-text p-3 border border-warning/35 rounded-ylf-sm bg-warning-soft/60 space-y-1"
-          >
-            <p class="font-medium flex gap-1.5 items-center">
-              <span class="i-lucide-alert-triangle shrink-0 size-4" />
-              <span>有 {{ plan.oversizedTasksCount }} 条待办元数据体积超过云端单条 {{ recordLimitKbLabel }} 限制，已自动排除：</span>
-            </p>
-            <p class="text-fg-muted truncate">
-              {{ plan.oversizedTaskTitles.slice(0, 3).join('、') }}{{ plan.oversizedTaskTitles.length > 3 ? ' 等' : '' }}
-            </p>
-          </div>
+          <p v-if="plan.attachmentTargets.length > 0" class="text-xs text-fg-muted flex gap-1.5 items-start">
+            <span class="i-lucide-paperclip mt-0.5 shrink-0 size-3.5" />
+            <span>
+              检测到 {{ formatCount(plan.attachmentTargets.length) }} 条任务包含附件：{{ canTransferAttachmentsToCloud ? '确认后将自动转存图片至云端，非图片文件将记录在迁移报告中。' : '当前环境不自动转存图片，完成后将提供未迁入附件明细报告。' }}
+            </span>
+          </p>
 
-          <div class="pt-1 flex gap-2.5 items-center justify-end">
+          <p v-if="plan.oversizedTasksCount > 0" class="text-xs text-warning-text flex gap-1.5 items-start">
+            <span class="i-lucide-alert-triangle mt-0.5 shrink-0 size-3.5" />
+            <span>
+              有 {{ formatCount(plan.oversizedTasksCount) }} 条任务体积超出单条 {{ recordLimitKbLabel }} 限制已自动排除（{{ plan.oversizedTaskTitles.slice(0, 3).join('、') }}{{ plan.oversizedTaskTitles.length > 3 ? ' 等' : '' }}）。
+            </span>
+          </p>
+
+          <!-- Progressive disclosure for boundary & dedupe rules -->
+          <div class="pt-1">
             <button
               type="button"
-              :disabled="confirming"
-              class="text-sm text-fg-muted font-medium px-4 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-45"
-              @click="wipeEphemeralToken(); router.replace('/')"
+              :aria-expanded="showBoundaryDetails"
+              class="text-xs text-fg-muted inline-flex gap-1 cursor-pointer transition-colors items-center hover:text-fg"
+              @click="showBoundaryDetails = !showBoundaryDetails"
             >
-              取消并返回
+              <span
+                class="i-lucide-chevron-right size-3.5 transition-transform duration-150 ease-out"
+                :class="{ 'rotate-90': showBoundaryDetails }"
+              />
+              <span>迁入范围与去重规则</span>
             </button>
-            <button
-              type="button"
-              :disabled="(!plan.items.length && !plan.attachmentTargets.length) || confirming"
-              class="text-sm text-fg-onAccent font-medium px-4 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
-              @click="handleConfirmImport"
+
+            <dl
+              v-if="showBoundaryDetails"
+              class="text-xs mt-2.5 pl-4 border-l border-border gap-x-4 gap-y-2 grid grid-cols-[auto_1fr]"
             >
-              <span class="i-lucide-check size-4.5" />
-              <span>
-                {{
-                  plan.items.length
-                    ? `确认搬家 ${plan.items.length} 条记录`
-                    : plan.attachmentTargets.length
-                      ? '补录图片附件'
-                      : '没有需要搬家的新记录'
-                }}
-              </span>
-            </button>
+              <dt class="text-fg font-medium whitespace-nowrap">
+                包含内容
+              </dt>
+              <dd class="text-fg-muted leading-relaxed">
+                清单、待办、子步骤、截止日期、提醒、重复规则、纯文本备注、标签与参考链接
+              </dd>
+              <dt class="text-fg font-medium whitespace-nowrap">
+                暂不包含
+              </dt>
+              <dd class="text-fg-muted leading-relaxed">
+                「我的一天」状态、清单分组、共享成员与指派、非图片文档
+              </dd>
+              <dt class="text-fg font-medium whitespace-nowrap">
+                去重策略
+              </dt>
+              <dd class="text-fg-muted leading-relaxed">
+                按任务 ID 自动跳过已有或已删记录，保留云待办侧改动，不回溯覆盖
+              </dd>
+            </dl>
           </div>
         </div>
+
+        <!-- Sheet footer -->
+        <footer class="px-6 py-4 border-t border-border bg-bg-soft/50 flex flex-wrap gap-3 items-center justify-end sm:px-8">
+          <button
+            type="button"
+            :disabled="confirming"
+            class="text-[13px] text-fg-muted font-medium px-4 py-2 border border-border rounded-ylf-sm bg-surface cursor-pointer transition-colors hover:text-fg hover:bg-bg-soft disabled:opacity-45"
+            @click="wipeEphemeralToken(); router.replace('/')"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            :disabled="(!plan.items.length && !plan.attachmentTargets.length) || confirming"
+            class="text-[13px] text-fg-onAccent font-medium px-4.5 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition-colors items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
+            @click="handleConfirmImport"
+          >
+            <span>
+              {{
+                plan.items.length
+                  ? `确认搬家 ${formatCount(plan.items.length)} 条记录`
+                  : plan.attachmentTargets.length
+                    ? '补录图片附件'
+                    : '没有可搬家的新记录'
+              }}
+            </span>
+          </button>
+        </footer>
       </template>
 
+      <!-- Importing -->
       <template v-else-if="phase === 'importing'">
-        <div class="p-4 border border-border rounded-ylf bg-bg/60 space-y-2.5">
-          <div class="text-xs text-fg-muted flex items-center justify-between tabular-nums">
-            <span v-if="syncingCloud || store.syncing">正在上传待办到云乐坊云端（待发送 {{ store.pendingCount }} 条）…</span>
-            <span v-else-if="transferringAttachments">正在转存微软图片附件至云端并生成迁移报告…</span>
+        <div class="px-6 py-6 border-t border-border space-y-3 sm:px-8">
+          <div class="text-[13px] text-fg-muted flex items-center justify-between tabular-nums">
+            <span v-if="syncingCloud || store.syncing">正在上传待办到云端（待发送 {{ formatCount(store.pendingCount) }} 条）…</span>
+            <span v-else-if="transferringAttachments">正在转存微软图片附件至云端并生成报告…</span>
             <span v-else>正在写入本地待办…</span>
-            <span>{{ importProgress.done }} / {{ importProgress.total }}（{{ importProgressPercent }}%）</span>
+            <span>{{ formatCount(importProgress.done) }} / {{ formatCount(importProgress.total) }}（{{ importProgressPercent }}%）</span>
           </div>
-          <div class="rounded-ylf-pill bg-bg-soft h-2 w-full overflow-hidden">
+          <div class="rounded-full bg-fg/8 h-1.5 w-full overflow-hidden">
             <div
-              class="rounded-ylf-pill bg-brand h-full transition-all duration-150"
+              class="rounded-full bg-brand h-full transition-[width] duration-150 ease-out"
               :style="{ width: `${importProgressPercent}%` }"
             />
           </div>
         </div>
       </template>
 
+      <!-- Done -->
       <template v-else-if="phase === 'done' && commitResult">
-        <div class="space-y-4">
-          <div class="text-sm p-4 border border-border rounded-ylf bg-bg/60 space-y-2.5">
-            <p class="text-fg">
-              本次共处理 <strong class="font-semibold">{{ commitResult.importedLists }}</strong> 个新清单与
-              <strong class="text-brand font-semibold">{{ commitResult.importedTasks }}</strong> 条新待办
+        <div class="px-6 py-5 border-t border-border space-y-4 sm:px-8">
+          <div class="space-y-2">
+            <p class="text-sm text-fg leading-relaxed">
+              已迁入 <strong class="font-semibold tabular-nums">{{ formatCount(commitResult.importedLists) }}</strong> 个清单与
+              <strong class="text-brand font-semibold tabular-nums">{{ formatCount(commitResult.importedTasks) }}</strong> 条待办
               <template v-if="importedAttachmentsCount > 0">
-                ，并转存 <strong class="text-accent-green-text font-semibold">{{ importedAttachmentsCount }}</strong> 张图片附件
+                ，并转存 <strong class="text-accent-green-text font-semibold tabular-nums">{{ formatCount(importedAttachmentsCount) }}</strong> 张图片附件
               </template>
               。
             </p>
-            <p v-if="commitResult.skipped > 0 || (plan && plan.skippedTasksCount > 0)" class="text-xs text-fg-muted">
-              另有 {{ (plan?.skippedTasksCount ?? 0) + commitResult.skipped }} 条已存在或曾删除的记录已自动去重跳过。
+            <p v-if="commitResult.skipped > 0 || (plan && plan.skippedTasksCount > 0)" class="text-[13px] text-fg-muted">
+              另有 {{ formatCount((plan?.skippedTasksCount ?? 0) + commitResult.skipped) }} 条已存在或曾删除的记录已自动跳过。
             </p>
+          </div>
 
-            <template v-if="expectedTargetUid && expectedTargetUid !== GUEST_PARTITION">
-              <p v-if="syncingCloud || store.syncing" class="text-xs text-fg-muted flex gap-1.5 items-center">
+          <template v-if="expectedTargetUid && expectedTargetUid !== GUEST_PARTITION">
+            <div class="text-[13px] pt-3 border-t border-border space-y-1.5">
+              <p v-if="syncingCloud || store.syncing" class="text-fg-muted flex gap-2 items-center">
                 <span class="i-lucide-refresh-cw text-brand shrink-0 size-4 animate-spin" />
-                <span>正在上传到云乐坊云端（待发送 {{ store.pendingCount }} 条）…</span>
+                <span>正在上传到云端（待发送 {{ formatCount(store.pendingCount) }} 条）…</span>
               </p>
 
-              <p v-else-if="transferringAttachments" class="text-xs text-fg-muted flex gap-1.5 items-center">
+              <p v-else-if="transferringAttachments" class="text-fg-muted flex gap-2 items-center">
                 <span class="i-lucide-image text-brand shrink-0 size-4 animate-pulse" />
-                <span>正在转存微软图片附件至云端并生成迁移报告…</span>
+                <span>正在转存微软图片附件至云端并生成报告…</span>
               </p>
 
-              <div v-else class="text-xs space-y-1.5">
-                <p v-if="cloudConfirmedCount > 0" class="text-accent-green-text flex gap-1.5 items-center">
+              <template v-else>
+                <p v-if="cloudConfirmedCount > 0" class="text-accent-green-text flex gap-2 items-center">
                   <span class="i-lucide-cloud shrink-0 size-4" />
-                  <span>云端已确认同步：<strong>{{ cloudConfirmedCount }}</strong> 条记录。</span>
+                  <span>云端已确认同步 {{ formatCount(cloudConfirmedCount) }} 条记录</span>
                 </p>
 
-                <p v-if="localOnlyCount > 0" class="text-warning-text flex gap-1.5 items-center">
+                <p v-if="localOnlyCount > 0" class="text-warning-text flex gap-2 items-center">
                   <span class="i-lucide-hard-drive shrink-0 size-4" />
-                  <span>仅暂存本机浏览器：<strong>{{ localOnlyCount }}</strong> 条记录（超额或离线暂缓，恢复名额或网络后自动上传）。</span>
+                  <span>暂存本机浏览器 {{ formatCount(localOnlyCount) }} 条记录（恢复额度或网络后自动上传）</span>
                 </p>
 
                 <div
                   v-if="rejectedCount > 0 || syncOutcome === 'error' || syncOutcome === 'conflict'"
-                  class="text-danger-text p-3 border border-danger/25 rounded-ylf-sm bg-danger-soft space-y-1"
+                  class="text-danger-text pl-3 border-danger/60 border-l-2 space-y-1"
                 >
-                  <p class="font-medium flex gap-1.5 items-center">
-                    <span class="i-lucide-alert-triangle shrink-0 size-4" />
+                  <p class="font-medium">
                     <span v-if="rejectedCount > 0">
-                      其中 {{ rejectedCount }} 条记录未通过云端校验并已被移除。
+                      {{ formatCount(rejectedCount) }} 条记录未通过云端校验并已移除
                     </span>
                     <span v-else>
-                      部分更改在同步到云端时遇到问题，本地待发送 {{ store.pendingCount }} 条。
+                      部分更改同步遇到问题，本地待发送 {{ formatCount(store.pendingCount) }} 条
                     </span>
                   </p>
-                  <p v-for="(msg, idx) in syncErrorMessages" :key="idx" class="opacity-90">
-                    · {{ msg }}
+                  <p v-for="(msg, idx) in syncErrorMessages" :key="idx" class="text-xs opacity-90">
+                    {{ msg }}
                   </p>
                 </div>
 
-                <p v-else-if="syncOutcome === 'reauth_required' || needsReauth" class="text-warning-text flex gap-1.5 items-center">
+                <p v-else-if="syncOutcome === 'reauth_required' || needsReauth" class="text-warning-text flex gap-2 items-center">
                   <span class="i-lucide-key-round shrink-0 size-4" />
-                  <span>云乐坊登录授权已过期，待上传 {{ store.pendingCount }} 条更改已保存在本地，重新登录后自动同步。</span>
+                  <span>登录授权已过期，待上传 {{ formatCount(store.pendingCount) }} 条记录已保存在本地</span>
                 </p>
-              </div>
-            </template>
-          </div>
+              </template>
+            </div>
+          </template>
 
           <div
             v-if="visibleSkippedAttachments.length > 0"
-            class="p-3.5 border border-warning/35 rounded-ylf bg-warning-soft/50 space-y-2"
+            class="pt-3 border-t border-border space-y-2"
           >
-            <div class="flex gap-2 items-center justify-between">
-              <p class="text-xs text-warning-text font-semibold flex gap-1.5 items-center">
-                <span class="i-lucide-file-warning shrink-0 size-4" />
-                <span>未自动迁入的微软附件明细（{{ visibleSkippedAttachments.length }} 项）</span>
-              </p>
-            </div>
-            <ul class="text-[11px] text-fg-muted max-h-160px overflow-y-auto space-y-1">
+            <p class="text-[13px] text-warning-text font-medium flex gap-1.5 items-center">
+              <span class="i-lucide-file-warning shrink-0 size-4" />
+              <span>未自动迁入的附件（{{ formatCount(visibleSkippedAttachments.length) }} 项）</span>
+            </p>
+            <ul class="text-xs text-fg-muted max-h-160px overflow-y-auto divide-border/60 divide-y">
               <li
                 v-for="(item, idx) in visibleSkippedAttachments.slice(0, 30)"
                 :key="`${item.taskId}-${idx}`"
-                class="flex gap-2 items-baseline justify-between"
+                class="py-1.5 flex gap-2 items-baseline justify-between"
               >
                 <span class="truncate">
                   <strong class="text-fg font-medium">{{ item.attachmentName }}</strong>
-                  <template v-if="item.taskTitle">（{{ item.taskTitle }}）</template>
+                  <template v-if="item.taskTitle"> · {{ item.taskTitle }}</template>
                 </span>
                 <span class="text-warning-text shrink-0">{{ SKIP_REASON_LABELS[item.reason] }}</span>
               </li>
-              <li v-if="visibleSkippedAttachments.length > 30" class="text-fg-subtle">
-                … 其余 {{ visibleSkippedAttachments.length - 30 }} 项请下载完整迁移报告查看
+              <li v-if="visibleSkippedAttachments.length > 30" class="text-fg-subtle pt-1.5">
+                其余 {{ formatCount(visibleSkippedAttachments.length - 30) }} 项请下载完整迁移报告查看
               </li>
             </ul>
           </div>
-
-          <div class="flex flex-wrap gap-2.5 items-center justify-between">
-            <button
-              v-if="latestReport"
-              type="button"
-              class="text-xs text-fg font-medium px-3.5 py-2 border border-border rounded-ylf-sm bg-surface inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-bg-soft"
-              @click="handleDownloadReport"
-            >
-              <span class="i-lucide-download size-4" />
-              <span>下载迁移报告 (JSON)</span>
-            </button>
-            <span v-else />
-
-            <button
-              type="button"
-              class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-brand-hover"
-              @click="router.replace('/')"
-            >
-              <span>进入待办工作台</span>
-              <span class="i-lucide-arrow-right size-4.5" />
-            </button>
-          </div>
         </div>
+
+        <footer class="px-6 py-4 border-t border-border bg-bg-soft/50 flex flex-wrap gap-3 items-center justify-between sm:px-8">
+          <button
+            v-if="latestReport"
+            type="button"
+            class="text-[13px] text-fg font-medium px-3.5 py-2 border border-border rounded-ylf-sm bg-surface inline-flex gap-1.5 cursor-pointer transition-colors items-center hover:bg-bg-soft"
+            @click="handleDownloadReport"
+          >
+            <span class="i-lucide-download size-4" />
+            <span>下载迁移报告</span>
+          </button>
+          <span v-else />
+
+          <button
+            type="button"
+            class="text-[13px] text-fg-onAccent font-medium px-4.5 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition-colors items-center hover:bg-brand-hover"
+            @click="router.replace('/')"
+          >
+            <span>进入待办工作台</span>
+            <span class="i-lucide-arrow-right size-4" />
+          </button>
+        </footer>
       </template>
 
+      <!-- Error -->
       <template v-else>
-        <p v-if="errorMessage" class="text-sm text-danger-text mb-5 px-3.5 py-2.5 border border-danger/25 rounded-ylf-sm bg-danger-soft">
-          {{ errorMessage }}
-        </p>
+        <div v-if="errorMessage" class="px-6 py-5 border-t border-border sm:px-8">
+          <p class="text-[13px] text-danger-text leading-relaxed pl-3 border-danger/60 border-l-2">
+            {{ errorMessage }}
+          </p>
+        </div>
 
-        <div class="flex gap-2.5 items-center">
-          <button
-            v-if="config.clientId"
-            type="button"
-            class="text-sm text-fg-onAccent font-medium px-4 py-2.5 rounded-ylf-sm bg-brand inline-flex flex-1 gap-1.5 cursor-pointer transition items-center justify-center hover:bg-brand-hover"
-            @click="handleRetryAuth"
-          >
-            <span class="i-lucide-refresh-cw size-4.5" />
-            重新授权搬家
-          </button>
+        <footer class="px-6 py-4 border-t border-border bg-bg-soft/50 flex gap-2.5 items-center justify-end sm:px-8">
           <button
             type="button"
-            class="text-sm text-fg font-medium px-4 py-2.5 border border-border rounded-ylf-sm bg-surface inline-flex cursor-pointer transition items-center justify-center hover:bg-bg-soft"
+            class="text-[13px] text-fg font-medium px-4 py-2 border border-border rounded-ylf-sm bg-surface inline-flex cursor-pointer transition-colors items-center justify-center hover:bg-bg-soft"
             @click="router.replace('/')"
           >
             返回待办
           </button>
-        </div>
+          <button
+            v-if="config.clientId"
+            type="button"
+            class="text-[13px] text-fg-onAccent font-medium px-4.5 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition-colors items-center justify-center hover:bg-brand-hover"
+            @click="handleRetryAuth"
+          >
+            <span class="i-lucide-refresh-cw size-4" />
+            <span>重新授权搬家</span>
+          </button>
+        </footer>
       </template>
     </section>
   </main>
