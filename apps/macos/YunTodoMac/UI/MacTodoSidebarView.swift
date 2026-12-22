@@ -22,6 +22,8 @@ struct MacTodoSidebarView: View {
     @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
     @State private var navigationWidth: CGFloat?
     @State private var dropTargetedTaskKey: String? = nil
+    @State private var copiedLoginLink = false
+    @State private var copiedLoginLinkResetTask: Task<Void, Never>?
     @AppStorage("yunle.todo.macos.sharedSectionCollapsed")
     private var isSharedSectionCollapsed: Bool = false
     @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
@@ -247,6 +249,7 @@ struct MacTodoSidebarView: View {
                         .foregroundStyle(.secondary)
                 }
                 .buttonStyle(.plain)
+                .disabled(authSnapshot.busy)
             }
         } header: {
             HStack {
@@ -575,12 +578,17 @@ struct MacTodoSidebarView: View {
                 Spacer(minLength: 0)
 
                 if authSnapshot.status == .guest {
-                    Button("登录") {
-                        Task { await container.startLogin(switchAccount: false) }
+                    if authSnapshot.busy {
+                        ProgressView()
+                            .controlSize(.small)
+                            .accessibilityLabel("正在登录")
+                    } else {
+                        Button("登录") {
+                            Task { await container.startLogin(switchAccount: false) }
+                        }
+                        .macGlassProminentButtonStyle()
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(authSnapshot.busy)
                 } else {
                     Button {
                         if authSnapshot.status == .reauthRequired {
@@ -592,6 +600,58 @@ struct MacTodoSidebarView: View {
                     }
                     .buttonStyle(.borderless)
                     .help("账号与设置 (⌘,)")
+                }
+            }
+
+            if let loginURL = container.pendingLoginURL {
+                HStack(spacing: 6) {
+                    Button("打开浏览器") {
+                        _ = container.reopenPendingLoginInBrowser()
+                    }
+                    .macGlassButtonStyle()
+                    .controlSize(.mini)
+                    .accessibilityIdentifier("mac_sidebar_reopen_login_button")
+
+                    Button(copiedLoginLink ? "已复制" : "复制链接") {
+                        copyLoginURL(loginURL)
+                    }
+                    .macGlassButtonStyle()
+                    .controlSize(.mini)
+                    .accessibilityIdentifier("mac_sidebar_copy_login_link_button")
+
+                    Spacer(minLength: 0)
+
+                    Button("取消") {
+                        container.cancelLogin()
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.mini)
+                    .accessibilityIdentifier("mac_sidebar_cancel_login_button")
+                }
+            } else if authSnapshot.status == .guest,
+                      !authSnapshot.busy,
+                      let authError = authSnapshot.errorMessage,
+                      !authError.isEmpty
+            {
+                HStack(alignment: .top, spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(TodoColors.overdueRed)
+                        .padding(.top, 1)
+                    Text(authError)
+                        .font(.caption2)
+                        .foregroundStyle(TodoColors.overdueRed)
+                        .lineLimit(3)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        container.authManager.clearError()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭登录错误提示")
                 }
             }
 
@@ -618,7 +678,7 @@ struct MacTodoSidebarView: View {
                     Text("重新授权以恢复云同步")
                         .font(.caption2.weight(.medium))
                 }
-                .buttonStyle(.bordered)
+                .macGlassButtonStyle()
                 .controlSize(.mini)
                 .disabled(authSnapshot.busy)
             }
@@ -635,7 +695,22 @@ struct MacTodoSidebarView: View {
         }
     }
 
+    private func copyLoginURL(_ url: URL) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        copiedLoginLink = true
+        copiedLoginLinkResetTask?.cancel()
+        copiedLoginLinkResetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled else { return }
+            copiedLoginLink = false
+        }
+    }
+
     private func statusSubtitle(for auth: AuthSnapshot, snapshot: TodoUiSnapshot) -> String {
+        if auth.busy {
+            return container.pendingLoginURL != nil ? "请在浏览器中完成登录…" : "正在验证并登录…"
+        }
         switch auth.status {
         case .guest:
             return "登录后可云同步"

@@ -629,6 +629,8 @@ struct TaskListView: View {
                         accountStatusIcon
                     }
                     .accessibilityLabel(accountAccessibilityLabel)
+                    .accessibilityValue(accountAccessibilityValue)
+                    .accessibilityIdentifier("ios_task_list_account_button")
                 }
             }
         }
@@ -835,14 +837,37 @@ struct TaskListView: View {
         return "账号与云同步"
     }
 
+    private var accountAccessibilityValue: String {
+        if authSnapshot.status == .reauthRequired {
+            return "需要重新授权"
+        }
+        if syncState.isSyncing {
+            return "正在同步"
+        }
+        if snapshot.pendingMutationCount > 0 {
+            return "待同步 \(snapshot.pendingMutationCount) 项"
+        }
+        return ""
+    }
+
+    private var accountStatusBadgeColor: Color? {
+        if authSnapshot.status == .reauthRequired {
+            return TodoColors.overdueRed
+        }
+        if syncState.isSyncing {
+            return TodoColors.accent
+        }
+        if snapshot.pendingMutationCount > 0 || authSnapshot.needsProfileScopeUpgrade {
+            return TodoColors.importantAmber
+        }
+        return nil
+    }
+
     @ViewBuilder
     private var accountStatusIcon: some View {
         let hasProfileData = !(authSnapshot.displayName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
             || !(authSnapshot.avatarUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        if syncState.isSyncing {
-            ProgressView()
-                .controlSize(.small)
-        } else if authSnapshot.status == .reauthRequired {
+        if authSnapshot.status == .reauthRequired {
             Image(systemName: "exclamationmark.icloud")
                 .foregroundStyle(TodoColors.overdueRed)
         } else if authSnapshot.status == .authenticated {
@@ -853,23 +878,31 @@ struct TaskListView: View {
                     fallbackIcon: snapshot.pendingMutationCount > 0 ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud",
                     size: 26
                 )
-                .overlay(alignment: .topTrailing) {
-                    if snapshot.pendingMutationCount > 0 {
+                .overlay(alignment: .bottomTrailing) {
+                    if let badgeColor = accountStatusBadgeColor {
                         Circle()
-                            .fill(TodoColors.importantAmber)
+                            .fill(badgeColor)
                             .frame(width: 8, height: 8)
-                            .offset(x: 2, y: -2)
+                            .overlay(
+                                Circle()
+                                    .stroke(Color(uiColor: .systemBackground), lineWidth: 1.5)
+                            )
+                            .offset(x: 1, y: 1)
                     }
                 }
             } else {
-                Image(systemName: snapshot.pendingMutationCount > 0 ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud")
+                Image(systemName: (syncState.isSyncing || snapshot.pendingMutationCount > 0) ? "arrow.triangle.2.circlepath.icloud" : "checkmark.icloud")
                     .foregroundStyle(TodoColors.accent)
-                    .overlay(alignment: .topTrailing) {
-                        if authSnapshot.needsProfileScopeUpgrade {
+                    .overlay(alignment: .bottomTrailing) {
+                        if let badgeColor = accountStatusBadgeColor {
                             Circle()
-                                .fill(TodoColors.importantAmber)
+                                .fill(badgeColor)
                                 .frame(width: 7, height: 7)
-                                .offset(x: 2, y: -2)
+                                .overlay(
+                                    Circle()
+                                        .stroke(Color(uiColor: .systemBackground), lineWidth: 1.5)
+                                )
+                                .offset(x: 1, y: 1)
                         }
                     }
             }

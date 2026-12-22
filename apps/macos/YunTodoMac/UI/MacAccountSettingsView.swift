@@ -98,6 +98,8 @@ struct MacAccountSettingsView: View {
     @State private var backupIsError = false
     @State private var copiedOfficialAccountName: String?
     @State private var isCleanupSheetPresented = false
+    @State private var copiedLoginLink = false
+    @State private var copiedLoginLinkResetTask: Task<Void, Never>?
 
     @AppStorage(StartupViewStorageKeys.preferenceKey) private var startupViewRaw: String = StartupViewOption.today.rawValue
     @AppStorage(MyDayDisplayStrategyStorageKeys.preferenceKey, store: TodoConfig.sharedDefaults)
@@ -248,7 +250,7 @@ struct MacAccountSettingsView: View {
                         Button(SyncServer.active == nil ? "登录云乐坊账号" : "登录自建账号") {
                             Task { await container.startLogin(switchAccount: false) }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .macGlassProminentButtonStyle()
                         .disabled(auth.busy)
                     }
                 } else {
@@ -360,13 +362,57 @@ struct MacAccountSettingsView: View {
                             Button("重新授权") {
                                 Task { await container.startLogin(switchAccount: false) }
                             }
-                            .buttonStyle(.borderedProminent)
+                            .macGlassProminentButtonStyle()
+                            .disabled(auth.busy)
                         } else {
                             Button("立即同步") {
                                 Task { await container.syncNow() }
                             }
                             .buttonStyle(.borderedProminent)
                             .disabled(syncState.isSyncing)
+                        }
+                    }
+                }
+
+                if auth.busy {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(container.pendingLoginURL != nil ? "请在默认浏览器中完成登录…" : "正在验证并登录…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let loginURL = container.pendingLoginURL {
+                            HStack(spacing: 8) {
+                                Button("重新打开浏览器") {
+                                    _ = container.reopenPendingLoginInBrowser()
+                                }
+                                .macGlassButtonStyle()
+                                .controlSize(.small)
+
+                                Button(copiedLoginLink ? "已复制" : "复制链接") {
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(loginURL.absoluteString, forType: .string)
+                                    copiedLoginLink = true
+                                    copiedLoginLinkResetTask?.cancel()
+                                    copiedLoginLinkResetTask = Task { @MainActor in
+                                        try? await Task.sleep(for: .milliseconds(1500))
+                                        guard !Task.isCancelled else { return }
+                                        copiedLoginLink = false
+                                    }
+                                }
+                                .macGlassButtonStyle()
+                                .controlSize(.small)
+
+                                Spacer()
+
+                                Button("取消") {
+                                    container.cancelLogin()
+                                }
+                                .controlSize(.small)
+                                .accessibilityIdentifier("mac_settings_cancel_login_button")
+                            }
                         }
                     }
                 }

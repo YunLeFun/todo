@@ -467,6 +467,158 @@ nonisolated final class TodoAppContainerTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(20))
         XCTAssertNil(container.smartAddSavedNotice)
     }
+
+    @MainActor
+    func testForegroundSyncCoalescesInFlightAndAppliesShortCooldown() async throws {
+        let clock = MutableClock(Date(timeIntervalSince1970: 1_700_000_000))
+        let syncGate = SyncGate()
+
+        let apiClient = MockTodoApiClient(
+            onSync: { cursor, _, _, _ in
+                await syncGate.enter()
+                if await syncGate.shouldFail() {
+                    throw URLError(.notConnectedToInternet)
+                }
+                return SyncPageResponse(records: [], cursor: cursor, hasMore: false)
+            },
+            onApply: { mutation, _, _ in
+                MutationSuccessResponse(
+                    record: TodoRecord(
+                        id: mutation.id,
+                        kind: mutation.kind,
+                        version: mutation.version + 1,
+                        valueJson: mutation.valueJson,
+                        updatedAt: "2026-12-22T00:00:00Z"
+                    )
+                )
+            }
+        )
+
+        // 1. Guest container never schedules foreground sync.
+        let guestContainer = TodoAppContainer(
+            authStorage: InMemoryAuthStorage(),
+            apiClient: apiClient,
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true,
+            nowProvider: { clock.get() }
+        )
+        XCTAssertFalse(guestContainer.shouldScheduleForegroundSync())
+
+        // 2. Authenticated container before any sync should schedule foreground sync.
+        let authStorage = try makeAuthenticatedStorage()
+        let container = TodoAppContainer(
+            authStorage: authStorage,
+            apiClient: apiClient,
+            backgroundSyncScheduler: MockBackgroundSyncScheduler(),
+            isXCTest: true,
+            nowProvider: { clock.get() }
+        )
+        XCTAssertTrue(container.shouldScheduleForegroundSync())
+
+        // 3. While syncNow() is in-flight, shouldScheduleForegroundSync() returns false.
+        await syncGate.armPause()
+        let inFlight = Task { @MainActor in
+            await container.syncNow()
+        }
+        await syncGate.waitUntilEntered()
+        XCTAssertTrue(container.repository.syncState.isSyncing)
+        XCTAssertFalse(container.shouldScheduleForegroundSync())
+        await syncGate.resume()
+        await inFlight.value
+        XCTAssertFalse(container.repository.syncState.isSyncing)
+
+        // 4. Immediately after success, cooldown suppresses foreground sync until elapsed >= cooldown.
+        XCTAssertFalse(container.shouldScheduleForegroundSync())
+        clock.advance(by: 1)
+        XCTAssertFalse(container.shouldScheduleForegroundSync())
+        clock.advance(by: TodoAppContainer.foregroundSyncCooldownSeconds)
+        XCTAssertTrue(container.shouldScheduleForegroundSync())
+
+        // Re-sync to re-enter cooldown, then test pending local mutations bypass cooldown.
+        await container.syncNow()
+        XCTAssertFalse(container.shouldScheduleForegroundSync())
+
+        // 5. Pending local task bypasses cooldown.
+        _ = try XCTUnwrap(container.repository.createTask(title: "本地新建待同步"))
+        XCTAssertGreaterThan(container.repository.snapshot.pendingMutationCount, 0)
+        XCTAssertTrue(container.shouldScheduleForegroundSync())
+
+        // 6. Failed sync (lastError != nil) returns true even within cooldown.
+        await syncGate.setShouldFail(true)
+        await container.syncNow()
+        XCTAssertNotNil(container.repository.syncState.lastError)
+        XCTAssertTrue(container.shouldScheduleForegroundSync())
+
+        // 7. signOut() clears cooldown and returns false while guest.
+        container.signOut()
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertFalse(container.shouldScheduleForegroundSync())
+    }
+}
+
+nonisolated private final class MutableClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Date
+
+    init(_ initial: Date) {
+        self.current = initial
+    }
+
+    func get() -> Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return current
+    }
+
+    func advance(by seconds: TimeInterval) {
+        lock.lock()
+        current = current.addingTimeInterval(seconds)
+        lock.unlock()
+    }
+}
+
+private actor SyncGate {
+    private var pauseArmed = false
+    private var fail = false
+    private var enteredContinuation: CheckedContinuation<Void, Never>?
+    private var pauseContinuation: CheckedContinuation<Void, Never>?
+    private var hasEntered = false
+
+    func armPause() {
+        pauseArmed = true
+        hasEntered = false
+    }
+
+    func setShouldFail(_ value: Bool) {
+        fail = value
+    }
+
+    func shouldFail() -> Bool {
+        fail
+    }
+
+    func enter() async {
+        guard pauseArmed else { return }
+        pauseArmed = false
+        hasEntered = true
+        enteredContinuation?.resume()
+        enteredContinuation = nil
+        await withCheckedContinuation { continuation in
+            pauseContinuation = continuation
+        }
+    }
+
+    func waitUntilEntered() async {
+        if hasEntered { return }
+        await withCheckedContinuation { continuation in
+            enteredContinuation = continuation
+        }
+    }
+
+    func resume() {
+        pauseContinuation?.resume()
+        pauseContinuation = nil
+    }
 }
 
 nonisolated private final class SubjectBox: @unchecked Sendable {

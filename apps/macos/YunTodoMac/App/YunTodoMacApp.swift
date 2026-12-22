@@ -18,11 +18,12 @@ struct YunTodoMacApp: App {
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
-        WindowGroup("云待办", id: "main") {
+        Window("云待办", id: "main") {
             MacTodoRootView(container: container)
                 .environment(settingsNavigation)
                 .frame(minWidth: 820, minHeight: 540)
                 .completionFireworksHost()
+                .handlesExternalEvents(preferring: Set(["*"]), allowing: Set(["*"]))
                 .onOpenURL { url in
                     container.handleIncomingURL(url)
                 }

@@ -174,4 +174,22 @@ extension View {
                 }
             }
     }
+
+    @ViewBuilder
+    func macGlassProminentButtonStyle() -> some View {
+        if #available(macOS 26, *) {
+            self.buttonStyle(.glassProminent)
+        } else {
+            self.buttonStyle(.borderedProminent)
+        }
+    }
+
+    @ViewBuilder
+    func macGlassButtonStyle() -> some View {
+        if #available(macOS 26, *) {
+            self.buttonStyle(.glass)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+    }
 }
