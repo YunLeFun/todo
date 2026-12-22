@@ -139,7 +139,7 @@ pnpm windows:test           # Windows Core 单元测试（需 .NET 10 SDK）
 2. 在 **Authentication → Add a platform → Single-page application (SPA)** 添加回调地址：
    - 线上：`https://todo.yunle.fun/import/microsoft/callback`
    - 本地开发：`http://localhost:5173/import/microsoft/callback`
-3. 在 **API permissions** 添加 Microsoft Graph 委派权限 `Tasks.Read`（支持可重复单向搬家、自动幂等去重、1,000 条免费配额前置校验、默认不勾选已完成、并导出完整 JSON 迁移报告；各端内引导入口直接跳转 `/?action=microsoft-import`）。
+3. 在 **API permissions** 添加 Microsoft Graph 委派权限 `Tasks.Read`（支持可重复单向搬家、自动幂等去重、2,000 条免费配额前置校验、默认不勾选已完成、并导出完整 JSON 迁移报告；各端内引导入口直接跳转 `/?action=microsoft-import`）。
 4. `VITE_MS_TODO_CLIENT_ID` 默认使用官方 `todo.yunle.fun` 公开 SPA Client ID（`f0724970-3af8-4449-aea0-c6f982275072`）；自建部署可在 `apps/web/.env.local` 中覆盖 `VITE_MS_TODO_CLIENT_ID`（可选 `VITE_MS_TODO_TENANT`，默认为 `common`）。
 
 ### 2. 可选增强：图片附件无状态云端转存（`transfer-attachments`）与旧版授权清理
