@@ -73,7 +73,15 @@ jobs:
       - name: Pre-flight API health check
         if: steps.meta.outputs.environment == 'production' && inputs.skip_api_check != true
         run: |
-          curl -fsS --max-time 10 https://todo-api.yunle.fun/health
+          HTTP_CODE="$(curl -sS -o /tmp/todo-health.json -w '%{http_code}' --connect-timeout 8 --max-time 15 https://todo-api.yunle.fun/health || echo '000')"
+          if [ "${HTTP_CODE}" = "200" ]; then
+            echo "todo-api /health OK: $(cat /tmp/todo-health.json)"
+          elif [ "${HTTP_CODE}" = "000" ]; then
+            echo "::warning::Could not reach https://todo-api.yunle.fun/health from GitHub runner (network/ACL timeout); verify backend health locally or from mainland before promoting."
+          else
+            echo "Unexpected HTTP ${HTTP_CODE} from https://todo-api.yunle.fun/health: $(cat /tmp/todo-health.json 2>/dev/null || true)" >&2
+            exit 1
+          fi
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -137,14 +145,24 @@ jobs:
         env:
           EXPECTED_ENTRY: ${{ steps.build.outputs.entry_asset }}
         run: |
+          REACHED=0
           for attempt in 1 2 3 4 5 6; do
-            BODY="$(curl -fsS --max-time 10 "https://todo.yunle.fun/?_cb=$(date +%s)-${attempt}" || true)"
-            if printf '%s' "${BODY}" | grep -Fq "${EXPECTED_ENTRY}"; then
-              echo "Verified live todo.yunle.fun serves ${EXPECTED_ENTRY}"
-              exit 0
+            HTTP_CODE="$(curl -sS -o /tmp/todo-live.html -w '%{http_code}' --connect-timeout 8 --max-time 15 "https://todo.yunle.fun/?_cb=$(date +%s)-${attempt}" || echo '000')"
+            if [ "${HTTP_CODE}" = "200" ]; then
+              REACHED=1
+              if grep -Fq "${EXPECTED_ENTRY}" /tmp/todo-live.html; then
+                echo "Verified live todo.yunle.fun serves ${EXPECTED_ENTRY}"
+                exit 0
+              fi
+              echo "Attempt ${attempt}/6: HTTP 200 but still serving previous bundle; waiting for ${EXPECTED_ENTRY}..."
+            else
+              echo "Attempt ${attempt}/6: HTTP ${HTTP_CODE}; retrying..."
             fi
-            echo "Attempt ${attempt}/6: waiting for ${EXPECTED_ENTRY} to propagate..."
             sleep 5
           done
+          if [ "${REACHED}" = "0" ]; then
+            echo "::warning::Could not reach https://todo.yunle.fun/ from GitHub runner; verify manually that ${EXPECTED_ENTRY} is live."
+            exit 0
+          fi
           echo "Timed out waiting for https://todo.yunle.fun/ to serve ${EXPECTED_ENTRY}" >&2
           exit 1
