@@ -14,11 +14,13 @@ extension FocusedValues {
 @main
 struct YunTodoMacApp: App {
     @State private var container = TodoAppContainer()
+    @State private var settingsNavigation = MacSettingsNavigation()
     @Environment(\.openWindow) private var openWindow
 
     var body: some Scene {
         WindowGroup("云待办", id: "main") {
             MacTodoRootView(container: container)
+                .environment(settingsNavigation)
                 .frame(minWidth: 820, minHeight: 540)
                 .completionFireworksHost()
                 .onOpenURL { url in
@@ -90,8 +92,9 @@ struct YunTodoMacApp: App {
         }
 
         Settings {
-            MacAccountSettingsView(container: container)
+            MacAccountSettingsView(container: container, navigation: settingsNavigation)
         }
+        .windowResizability(.contentSize)
     }
 
     @FocusedValue(\.macFocusSearch) private var focusSearchAction

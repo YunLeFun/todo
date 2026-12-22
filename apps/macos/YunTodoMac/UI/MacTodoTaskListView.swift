@@ -30,6 +30,7 @@ struct MacTodoTaskListView: View {
     private var myDayStrategyRaw: String = MyDayDisplayStrategy.includeOverdue.rawValue
 
     @Environment(\.openSettings) private var openSettings
+    @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
 
     private var myDayStrategy: MyDayDisplayStrategy {
         MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
@@ -1046,7 +1047,10 @@ struct MacTodoTaskListView: View {
                     Text(authSnapshot.errorMessage ?? "登录状态已过期，请重新授权以恢复云端同步。")
                         .font(.caption)
                     Spacer()
-                    Button("打开账号设置") { openSettings() }
+                    Button("打开账号设置") {
+                        settingsNavigation?.select(.account)
+                        openSettings()
+                    }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                 }

@@ -19,6 +19,7 @@ struct MacTodoSidebarView: View {
     let onUndoPayload: (UndoBannerPayload) -> Void
 
     @Environment(\.openSettings) private var openSettings
+    @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
     @State private var navigationWidth: CGFloat?
     @State private var dropTargetedTaskKey: String? = nil
     @AppStorage("yunle.todo.macos.sharedSectionCollapsed")
@@ -582,6 +583,9 @@ struct MacTodoSidebarView: View {
                     .disabled(authSnapshot.busy)
                 } else {
                     Button {
+                        if authSnapshot.status == .reauthRequired {
+                            settingsNavigation?.select(.account)
+                        }
                         openSettings()
                     } label: {
                         Image(systemName: "gearshape")

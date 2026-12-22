@@ -525,4 +525,27 @@ nonisolated final class YunTodoMacTests: XCTestCase {
         XCTAssertEqual(MyDayDisplayStrategyPreferences.current(defaults: defaults), .manualOnly)
         XCTAssertEqual(MyDayDisplayStrategy.fromRaw("unknown"), .includeOverdue)
     }
+
+    @MainActor
+    func testMacSettingsTabsAndNavigationDefaults() {
+        XCTAssertEqual(MacSettingsTab.allCases, [.general, .account, .data, .about])
+        XCTAssertEqual(MacSettingsTab.allCases.map(\.title), ["通用", "账号与同步", "数据与集成", "关于"])
+        XCTAssertEqual(
+            MacSettingsTab.allCases.map(\.accessibilityIdentifier),
+            [
+                "mac_settings_tab_general",
+                "mac_settings_tab_account",
+                "mac_settings_tab_data",
+                "mac_settings_tab_about",
+            ]
+        )
+        XCTAssertTrue(MacSettingsTab.allCases.allSatisfy { $0.idealHeight > 0 && !$0.systemImage.isEmpty })
+
+        let navigation = MacSettingsNavigation()
+        XCTAssertEqual(navigation.selectedTab, .general)
+        navigation.select(.account)
+        XCTAssertEqual(navigation.selectedTab, .account)
+        navigation.select(.data)
+        XCTAssertEqual(navigation.selectedTab, .data)
+    }
 }

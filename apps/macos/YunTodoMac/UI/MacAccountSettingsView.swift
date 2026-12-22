@@ -1,9 +1,60 @@
 import AppKit
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 import YunleAccountUI
 import YunleAuth
 import YunleSupportUI
+
+enum MacSettingsTab: String, CaseIterable, Hashable, Identifiable {
+    case general
+    case account
+    case data
+    case about
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .general: return "通用"
+        case .account: return "账号与同步"
+        case .data: return "数据与集成"
+        case .about: return "关于"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .general: return "gearshape"
+        case .account: return "person.crop.circle"
+        case .data: return "externaldrive"
+        case .about: return "info.circle"
+        }
+    }
+
+    var accessibilityIdentifier: String {
+        "mac_settings_tab_\(rawValue)"
+    }
+
+    var idealHeight: CGFloat {
+        switch self {
+        case .general: return 390
+        case .account: return 530
+        case .data: return 460
+        case .about: return 520
+        }
+    }
+}
+
+@MainActor
+@Observable
+final class MacSettingsNavigation {
+    var selectedTab: MacSettingsTab = .general
+
+    func select(_ tab: MacSettingsTab) {
+        selectedTab = tab
+    }
+}
 
 private struct TodoBackupJsonDocument: FileDocument {
     static var readableContentTypes: [UTType] { [.json] }
@@ -28,11 +79,14 @@ private struct TodoBackupJsonDocument: FileDocument {
 }
 
 struct MacAccountSettingsView: View {
-    @State private var showingFeedback = false
+    static let contentWidth: CGFloat = 540
+
     @Bindable var container: TodoAppContainer
+    @Bindable var navigation: MacSettingsNavigation
 
     @Environment(\.openURL) private var openURL
 
+    @State private var showingFeedback = false
     @State private var isAccountDeletionPresented = false
     @State private var isConfirmingSignOut = false
     @State private var migrationToast: String?
@@ -50,24 +104,37 @@ struct MacAccountSettingsView: View {
     @AppStorage(TodoFeedbackPreferences.soundEnabledKey) private var completionSoundEnabled: Bool = true
     @AppStorage(TodoFeedbackPreferences.hapticsEnabledKey) private var completionHapticsEnabled: Bool = true
 
+    init(container: TodoAppContainer, navigation: MacSettingsNavigation = MacSettingsNavigation()) {
+        self.container = container
+        self.navigation = navigation
+    }
+
     var body: some View {
-        TabView {
-            accountTab
-                .tabItem {
-                    Label("账号与同步", systemImage: "person.crop.circle")
-                }
+        TabView(selection: $navigation.selectedTab) {
+            Tab(MacSettingsTab.general.title, systemImage: MacSettingsTab.general.systemImage, value: MacSettingsTab.general) {
+                generalTab
+                    .frame(width: Self.contentWidth, height: MacSettingsTab.general.idealHeight)
+                    .accessibilityIdentifier(MacSettingsTab.general.accessibilityIdentifier)
+            }
 
-            backupAndPreferencesTab
-                .tabItem {
-                    Label("数据与体验", systemImage: "externaldrive")
-                }
+            Tab(MacSettingsTab.account.title, systemImage: MacSettingsTab.account.systemImage, value: MacSettingsTab.account) {
+                accountTab
+                    .frame(width: Self.contentWidth, height: MacSettingsTab.account.idealHeight)
+                    .accessibilityIdentifier(MacSettingsTab.account.accessibilityIdentifier)
+            }
 
-            aboutTab
-                .tabItem {
-                    Label("关于", systemImage: "info.circle")
-                }
+            Tab(MacSettingsTab.data.title, systemImage: MacSettingsTab.data.systemImage, value: MacSettingsTab.data) {
+                dataAndIntegrationsTab
+                    .frame(width: Self.contentWidth, height: MacSettingsTab.data.idealHeight)
+                    .accessibilityIdentifier(MacSettingsTab.data.accessibilityIdentifier)
+            }
+
+            Tab(MacSettingsTab.about.title, systemImage: MacSettingsTab.about.systemImage, value: MacSettingsTab.about) {
+                aboutTab
+                    .frame(width: Self.contentWidth, height: MacSettingsTab.about.idealHeight)
+                    .accessibilityIdentifier(MacSettingsTab.about.accessibilityIdentifier)
+            }
         }
-        .frame(width: 560, height: 500)
         .sheet(isPresented: $isAccountDeletionPresented) {
             if let uid = container.authSnapshot.uid, !uid.isEmpty {
                 NavigationStack {
@@ -99,6 +166,64 @@ struct MacAccountSettingsView: View {
         }
     }
 
+    // MARK: - 通用
+
+    private var generalTab: some View {
+        let currentStrategy = MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
+
+        return Form {
+            Section {
+                Picker(
+                    "启动默认视图",
+                    selection: Binding(
+                        get: { StartupViewOption.fromRaw(startupViewRaw) },
+                        set: { startupViewRaw = $0.rawValue }
+                    )
+                ) {
+                    ForEach(StartupViewOption.platformOptions) { option in
+                        Text(option.displayTitle).tag(option)
+                    }
+                }
+                .accessibilityIdentifier("mac_settings_startup_view_picker")
+            } header: {
+                Text("启动")
+            } footer: {
+                Text("决定每次打开应用时默认进入的页面，仅保存在本机。")
+            }
+
+            Section {
+                Picker(
+                    "我的一天展示规则",
+                    selection: Binding(
+                        get: { MyDayDisplayStrategy.fromRaw(myDayStrategyRaw) },
+                        set: { myDayStrategyRaw = $0.rawValue }
+                    )
+                ) {
+                    ForEach(MyDayDisplayStrategy.allCases) { strategy in
+                        Text(strategy.displayTitle).tag(strategy)
+                    }
+                }
+                .accessibilityIdentifier("mac_settings_myday_strategy_picker")
+            } header: {
+                Text("视图规则")
+            } footer: {
+                Text(currentStrategy.detailDescription)
+            }
+
+            Section {
+                Toggle("完成待办提示音", isOn: $completionSoundEnabled)
+                Toggle("完成待办触感反馈", isOn: $completionHapticsEnabled)
+            } header: {
+                Text("交互反馈")
+            } footer: {
+                Text("勾选完成待办时播放提示音，并在支持力度触控板的 Mac 上提供轻微触感反馈。")
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    // MARK: - 账号与同步
+
     private var accountTab: some View {
         let auth = container.authSnapshot
         let snapshot = container.repository.snapshot
@@ -106,25 +231,26 @@ struct MacAccountSettingsView: View {
         let guestCount = auth.status == .authenticated ? container.repository.localGuestMigratableCount() : 0
 
         return Form {
-            SyncServerSettings()
-            Section("当前账号") {
+            Section {
                 if auth.status == .guest {
                     LabeledContent("运行模式", value: "本地离线模式")
-                    Text("所有待办默认保存在本机安全沙箱中；登录后，可选择将本机离线数据合并同步到云端。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button(SyncServer.active == nil ? "登录云乐坊账号" : "登录自建账号") {
-                        Task { await container.startLogin(switchAccount: false) }
+                    HStack {
+                        Spacer()
+                        Button(SyncServer.active == nil ? "登录云乐坊账号" : "登录自建账号") {
+                            Task { await container.startLogin(switchAccount: false) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(auth.busy)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(auth.busy)
                 } else {
                     LabeledContent("昵称", value: auth.displayName ?? "当前账号")
                     if let uid = auth.uid, !uid.isEmpty {
-                        LabeledContent("UID", value: uid)
+                        LabeledContent("UID") {
+                            Text(uid)
+                                .monospacedDigit()
+                                .textSelection(.enabled)
+                        }
                     }
-                    LabeledContent("同步状态", value: auth.status == .reauthRequired ? "需要重新授权" : (syncState.isSyncing ? "正在同步…" : "正常"))
-                    LabeledContent("待同步变更", value: "\(snapshot.pendingMutationCount) 项")
 
                     LabeledContent("账号版本") {
                         HStack(spacing: 8) {
@@ -163,13 +289,49 @@ struct MacAccountSettingsView: View {
 
                     if let entitlements = container.entitlements {
                         if let maxTasks = entitlements.limits.maxTasks {
-                            LabeledContent("云端任务容量", value: "\(entitlements.usage.totalLiveTasks) / \(maxTasks)")
+                            LabeledContent("云端任务容量") {
+                                Text("\(entitlements.usage.totalLiveTasks) / \(maxTasks)")
+                                    .monospacedDigit()
+                            }
                         } else {
-                            LabeledContent("云端任务数量", value: "\(entitlements.usage.totalLiveTasks)")
+                            LabeledContent("云端任务数量") {
+                                Text("\(entitlements.usage.totalLiveTasks)")
+                                    .monospacedDigit()
+                            }
                         }
                     }
 
+                    LabeledContent("同步状态") {
+                        HStack(spacing: 6) {
+                            Circle()
+                                .fill(syncStatusColor(auth: auth, syncState: syncState))
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                            Text(syncStatusText(auth: auth, syncState: syncState))
+                                .foregroundStyle(auth.status == .reauthRequired ? TodoColors.overdueRed : .secondary)
+                        }
+                    }
+
+                    LabeledContent("待同步变更") {
+                        Text("\(snapshot.pendingMutationCount) 项")
+                            .monospacedDigit()
+                    }
+
                     HStack(spacing: 10) {
+                        if auth.needsProfileScopeUpgrade {
+                            Button("升级授权以同步头像") {
+                                Task { await container.upgradeProfileScope() }
+                            }
+                            .disabled(auth.busy)
+                        }
+
+                        Spacer()
+
+                        Button("切换账号") {
+                            Task { await container.startLogin(switchAccount: true) }
+                        }
+                        .disabled(auth.busy)
+
                         if auth.status == .reauthRequired {
                             Button("重新授权") {
                                 Task { await container.startLogin(switchAccount: false) }
@@ -179,56 +341,60 @@ struct MacAccountSettingsView: View {
                             Button("立即同步") {
                                 Task { await container.syncNow() }
                             }
+                            .buttonStyle(.borderedProminent)
                             .disabled(syncState.isSyncing)
                         }
-
-                        Button("切换账号") {
-                            Task { await container.startLogin(switchAccount: true) }
-                        }
-                        .disabled(auth.busy)
-
-                        Button("退出登录", role: .destructive) {
-                            isConfirmingSignOut = true
-                        }
-                        .disabled(auth.busy)
-                    }
-
-                    if auth.needsProfileScopeUpgrade {
-                        Button("同步昵称与头像（升级授权）") {
-                            Task { await container.upgradeProfileScope() }
-                        }
-                        .disabled(auth.busy)
                     }
                 }
 
                 if let authError = auth.errorMessage, !authError.isEmpty {
-                    Text(authError)
-                        .font(.caption)
-                        .foregroundStyle(TodoColors.overdueRed)
+                    SettingsSectionNoticeRow(
+                        systemImage: "exclamationmark.triangle.fill",
+                        text: authError,
+                        color: TodoColors.overdueRed
+                    )
+                }
+            } header: {
+                Text("当前账号")
+            } footer: {
+                if auth.status == .guest {
+                    Text("所有待办默认保存在本机安全沙箱中；登录后，可选择将本机离线数据合并同步到云端。")
                 }
             }
 
             AccountBalancesSection(container: container)
 
             if auth.status == .authenticated && guestCount > 0 {
-                Section("本机离线数据合并") {
-                    Text("检测到本机离线分区中有 \(guestCount) 项清单或待办。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("合并本机离线数据到当前账号") {
-                        let outcome = container.migrateLocalGuestData()
-                        migrationToast = "已合并 \(outcome.listsMigrated) 个清单和 \(outcome.tasksMigrated) 条待办"
+                Section {
+                    LabeledContent("待合并记录") {
+                        Text("\(guestCount) 项")
+                            .monospacedDigit()
                     }
+                    HStack {
+                        Spacer()
+                        Button("合并本机离线数据到当前账号") {
+                            let outcome = container.migrateLocalGuestData()
+                            migrationToast = "已合并 \(outcome.listsMigrated) 个清单和 \(outcome.tasksMigrated) 条待办"
+                        }
+                    }
+                } header: {
+                    Text("本机离线数据合并")
+                } footer: {
+                    Text("检测到本机离线分区中有待合并的清单或待办，合并时会自动去重。")
                 }
             }
 
             if let migrationToast {
                 Section {
-                    Text(migrationToast)
-                        .font(.caption)
-                        .foregroundStyle(TodoColors.todayGreen)
+                    SettingsSectionNoticeRow(
+                        systemImage: "checkmark.circle.fill",
+                        text: migrationToast,
+                        color: TodoColors.todayGreen
+                    )
                 }
             }
+
+            SyncServerSettings()
 
             if auth.status != .guest {
                 Section("账号管理与安全") {
@@ -236,15 +402,20 @@ struct MacAccountSettingsView: View {
                         Link(destination: url) {
                             HStack {
                                 Text("管理账号")
+                                    .foregroundStyle(.primary)
                                 Spacer()
-                                Image(systemName: "arrow.up.right")
-                                    .foregroundStyle(.secondary)
+                                SettingsExternalLinkTrailing()
                             }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .help("在浏览器中修改账号资料和安全设置")
                     }
+
+                    Button("退出登录", role: .destructive) {
+                        isConfirmingSignOut = true
+                    }
+                    .disabled(auth.busy)
 
                     if let uid = auth.uid, !uid.isEmpty {
                         Button("注销账号…", role: .destructive) {
@@ -266,80 +437,56 @@ struct MacAccountSettingsView: View {
         }
     }
 
-    private var backupAndPreferencesTab: some View {
-        Form {
-            Section("启动偏好") {
-                Picker(
-                    "启动默认视图",
-                    selection: Binding(
-                        get: { StartupViewOption.fromRaw(startupViewRaw) },
-                        set: { startupViewRaw = $0.rawValue }
-                    )
-                ) {
-                    ForEach(StartupViewOption.platformOptions) { option in
-                        Text(option.displayTitle).tag(option)
-                    }
-                }
-                .accessibilityIdentifier("mac_settings_startup_view_picker")
-                Text("决定每次打开应用时默认进入的页面，仅保存在本机。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+    // MARK: - 数据与集成
 
-                Picker(
-                    "我的一天展示规则",
-                    selection: Binding(
-                        get: { MyDayDisplayStrategy.fromRaw(myDayStrategyRaw) },
-                        set: { myDayStrategyRaw = $0.rawValue }
-                    )
-                ) {
-                    ForEach(MyDayDisplayStrategy.allCases) { strategy in
-                        Text(strategy.displayTitle).tag(strategy)
-                    }
-                }
-                .accessibilityIdentifier("mac_settings_myday_strategy_picker")
-                Text(MyDayDisplayStrategy.fromRaw(myDayStrategyRaw).detailDescription)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+    private var dataAndIntegrationsTab: some View {
+        let partitionName = container.repository.activeUid == TodoConfig.localUid ? "本地离线" : "当前账号"
 
-            Section("反馈设置") {
-                Toggle("完成待办提示音", isOn: $completionSoundEnabled)
-                Toggle("完成待办触感反馈", isOn: $completionHapticsEnabled)
-            }
+        return Form {
+            Section {
+                LabeledContent("当前数据分区", value: partitionName)
 
-            Section("JSON 本地备份") {
-                Text("导出或导入当前分区（\(container.repository.activeUid == TodoConfig.localUid ? "本地离线" : "当前账号")）的清单与待办，导入时自动去重。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 12) {
-                    Button("导出 JSON 备份…") {
-                        exportDocument = TodoBackupJsonDocument(text: container.repository.exportBackupJson())
-                        isExporterPresented = true
-                    }
+                HStack(spacing: 10) {
+                    Spacer()
 
                     Button("导入 JSON 备份…") {
                         pendingImportTarget = (container.repository.activeUid, container.authSnapshot.sessionId)
                         isImporterPresented = true
                     }
+
+                    Button("导出 JSON 备份…") {
+                        exportDocument = TodoBackupJsonDocument(text: container.repository.exportBackupJson())
+                        isExporterPresented = true
+                    }
                 }
 
                 if let backupFeedback {
-                    Text(backupFeedback)
-                        .font(.caption)
-                        .foregroundStyle(backupIsError ? TodoColors.overdueRed : TodoColors.todayGreen)
+                    SettingsSectionNoticeRow(
+                        systemImage: backupIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                        text: backupFeedback,
+                        color: backupIsError ? TodoColors.overdueRed : TodoColors.todayGreen
+                    )
                 }
+            } header: {
+                Text("JSON 本地备份")
+            } footer: {
+                Text("导出或导入当前分区（\(partitionName)）的清单与待办，导入时自动去重。")
             }
 
             if let migrationUrl = TodoConfig.microsoftImportUrl {
-                Section("从微软 To Do 搬家") {
-                    Text("通过网页版发起短时只读授权进行单向搬家（支持按清单预览、去重补录与导出迁移报告），完成后自动同步到 Mac。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Button("在网页版打开搬家向导") {
+                Section {
+                    Button {
                         openURL(migrationUrl)
+                    } label: {
+                        HStack {
+                            Text("在网页版打开搬家向导")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            SettingsExternalLinkTrailing()
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
 
                     if container.authSnapshot.status == .authenticated {
                         let msStore = container.microsoftSyncStore
@@ -350,11 +497,17 @@ struct MacAccountSettingsView: View {
                             .disabled(msStore.isDisconnecting)
                         }
                         if let err = msStore.lastError {
-                            Text(err)
-                                .font(.caption)
-                                .foregroundStyle(TodoColors.overdueRed)
+                            SettingsSectionNoticeRow(
+                                systemImage: "exclamationmark.triangle.fill",
+                                text: err,
+                                color: TodoColors.overdueRed
+                            )
                         }
                     }
+                } header: {
+                    Text("从微软 To Do 搬家")
+                } footer: {
+                    Text("通过网页版发起短时只读授权进行单向搬家（支持按清单预览、去重补录与导出迁移报告），完成后自动同步到 Mac。")
                 }
                 .task(id: "\(container.authSnapshot.uid ?? "")|\(container.authSnapshot.sessionId ?? "")") {
                     if container.authSnapshot.status == .authenticated {
@@ -364,14 +517,23 @@ struct MacAccountSettingsView: View {
             }
 
             if let integrationsUrl = TodoConfig.integrationsUrl {
-                Section("外部集成") {
-                    Text("在网页版配置 Dot. 墨水屏后，云端会在任意端变更待办时同步刷新屏幕摘要。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Button("在网页版配置 Dot. 墨水屏") {
+                Section {
+                    Button {
                         openURL(integrationsUrl)
+                    } label: {
+                        HStack {
+                            Text("在网页版配置 Dot. 墨水屏")
+                                .foregroundStyle(.primary)
+                            Spacer()
+                            SettingsExternalLinkTrailing()
+                        }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                } header: {
+                    Text("外部集成")
+                } footer: {
+                    Text("在网页版配置 Dot. 墨水屏后，云端会在任意端变更待办时同步刷新屏幕摘要。")
                 }
             }
         }
@@ -428,40 +590,54 @@ struct MacAccountSettingsView: View {
         }
     }
 
-    private func macMembershipTierDisplay(_ entitlements: TodoEntitlementsSnapshot) -> YunleMembershipTierDisplay {
-        switch entitlements.tier {
-        case "member": return .member
-        case "self_hosted": return .selfHosted
-        default:
-            return entitlements.membershipStatus == "unavailable" ? .unavailable : .free
-        }
-    }
-
-    private func macTierBadgeAccent(_ entitlements: TodoEntitlementsSnapshot) -> Color? {
-        switch entitlements.tier {
-        case "member": return TodoColors.importantAmber
-        case "self_hosted": return nil
-        default:
-            return entitlements.membershipStatus == "unavailable" ? TodoColors.importantAmber : TodoColors.accent
-        }
-    }
+    // MARK: - 关于
 
     private var aboutTab: some View {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.1.0"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
 
         return Form {
-            Section("云待办 macOS") {
-                LabeledContent("版本", value: "\(version) (\(build))")
-
-                Button("问题反馈") { showingFeedback = true }
-                    .sheet(isPresented: $showingFeedback) {
-                        VStack {
-                            TodoSupportView(sessionId: container.authSnapshot.sessionId)
-                                .id(container.authSnapshot.sessionId)
-                            Button("关闭") { showingFeedback = false }
-                        }.padding().frame(width: 480, height: 500)
+            Section {
+                HStack(spacing: 14) {
+                    if let appIcon = NSApp.applicationIconImage {
+                        Image(nsImage: appIcon)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 44, height: 44)
+                            .accessibilityHidden(true)
                     }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("云待办")
+                            .font(.headline)
+                        Text("版本 \(version) (\(build))")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 2)
+
+                Button {
+                    showingFeedback = true
+                } label: {
+                    aboutActionLabel(
+                        "问题反馈",
+                        subtitle: "提交建议或排查问题",
+                        systemImage: "bubble.left.and.exclamationmark.bubble.right"
+                    )
+                }
+                .buttonStyle(.plain)
+                .sheet(isPresented: $showingFeedback) {
+                    VStack {
+                        TodoSupportView(sessionId: container.authSnapshot.sessionId)
+                            .id(container.authSnapshot.sessionId)
+                        Button("关闭") { showingFeedback = false }
+                    }
+                    .padding()
+                    .frame(width: 480, height: 500)
+                }
+
                 if let url = URL(string: TodoConfig.webOrigin), let host = url.host {
                     aboutLink("打开网页版", subtitle: host, icon: .system("safari"), url: url)
                 }
@@ -486,13 +662,49 @@ struct MacAccountSettingsView: View {
 
             if let copiedOfficialAccountName {
                 Section {
-                    Text("已复制「\(copiedOfficialAccountName)」，可在微信中搜索关注。")
-                        .font(.caption)
-                        .foregroundStyle(TodoColors.todayGreen)
+                    SettingsSectionNoticeRow(
+                        systemImage: "checkmark.circle.fill",
+                        text: "已复制「\(copiedOfficialAccountName)」，可在微信中搜索关注。",
+                        color: TodoColors.todayGreen
+                    )
                 }
             }
         }
         .formStyle(.grouped)
+    }
+
+    // MARK: - Helpers
+
+    private func syncStatusText(auth: AuthSnapshot, syncState: SyncUiState) -> String {
+        if auth.status == .reauthRequired {
+            return "需要重新授权"
+        }
+        return syncState.isSyncing ? "正在同步…" : "正常"
+    }
+
+    private func syncStatusColor(auth: AuthSnapshot, syncState: SyncUiState) -> Color {
+        if auth.status == .reauthRequired {
+            return TodoColors.overdueRed
+        }
+        return syncState.isSyncing ? TodoColors.accent : TodoColors.todayGreen
+    }
+
+    private func macMembershipTierDisplay(_ entitlements: TodoEntitlementsSnapshot) -> YunleMembershipTierDisplay {
+        switch entitlements.tier {
+        case "member": return .member
+        case "self_hosted": return .selfHosted
+        default:
+            return entitlements.membershipStatus == "unavailable" ? .unavailable : .free
+        }
+    }
+
+    private func macTierBadgeAccent(_ entitlements: TodoEntitlementsSnapshot) -> Color? {
+        switch entitlements.tier {
+        case "member": return TodoColors.importantAmber
+        case "self_hosted": return nil
+        default:
+            return entitlements.membershipStatus == "unavailable" ? TodoColors.importantAmber : TodoColors.accent
+        }
     }
 
     private func aboutLink(_ title: String, subtitle: String, icon: SupportMenuIcon, url: URL) -> some View {
@@ -500,5 +712,35 @@ struct MacAccountSettingsView: View {
             SupportAboutLabel(title, subtitle: subtitle, icon: icon)
         }
         .buttonStyle(.plain)
+    }
+
+    private func aboutActionLabel(_ title: String, subtitle: String, systemImage: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.system(size: 18))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 24, height: 24)
+                .frame(width: SettingsIconBadge.Metrics.containerSize)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.body)
+                    .foregroundStyle(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            Image(systemName: "chevron.right")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
+        }
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }
