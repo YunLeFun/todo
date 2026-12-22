@@ -2,11 +2,11 @@ package `fun`.yunle.todo.widget
 
 import android.appwidget.AppWidgetManager
 import android.content.Context
+import android.os.Bundle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.glance.ColorFilter
@@ -48,16 +48,12 @@ import `fun`.yunle.todo.data.TodoUiSnapshot
 import `fun`.yunle.todo.data.model.StartupViewPreferences
 import java.time.LocalDate
 
-class MyDayWidget : GlanceAppWidget() {
-    override val sizeMode: SizeMode = SizeMode.Responsive(
-        setOf(
-            DpSize(110.dp, 80.dp),
-            DpSize(200.dp, 80.dp),
-            DpSize(110.dp, 180.dp),
-            DpSize(220.dp, 180.dp),
-            DpSize(280.dp, 180.dp),
-        ),
-    )
+class MyDayWidget internal constructor(
+    private val capturedInput: MyDayRenderInput?,
+) : GlanceAppWidget() {
+    constructor() : this(null)
+
+    override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun onDelete(context: Context, glanceId: GlanceId) {
         val appWidgetId = runCatching {
@@ -70,15 +66,46 @@ class MyDayWidget : GlanceAppWidget() {
     }
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val app = context.applicationContext as TodoApplication
-        val repository = app.repository
+        val app = context.applicationContext as? TodoApplication ?: return
         val appWidgetId = runCatching {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
         }.getOrDefault(AppWidgetManager.INVALID_APPWIDGET_ID)
-        repository.refreshSnapshot(notifyWidgets = false)
 
+        val directInput = capturedInput
+        if (directInput != null) {
+            provideContent {
+                if (app.repository.snapshot.value.activeUid != directInput.snapshot.activeUid) {
+                    directInput.guardRejected.set(true)
+                    Box(modifier = GlanceModifier.fillMaxSize()) {}
+                    return@provideContent
+                }
+                val size = LocalSize.current
+                val layout = resolveListWidgetLayoutSpec(size)
+                val palette = resolveWidgetPalette(
+                    themeMode = directInput.config.themeMode,
+                    opacity = directInput.config.opacity,
+                    accentPreset = directInput.config.accentPreset,
+                )
+
+                MyDayWidgetContent(
+                    context = context,
+                    appWidgetId = appWidgetId,
+                    snapshot = directInput.snapshot,
+                    query = directInput.query,
+                    palette = palette,
+                    layout = layout,
+                    today = directInput.today,
+                )
+            }
+            return
+        }
+
+        // Managed Glance session fallback (e.g. API 26-31 GlanceRemoteViewsService): keep reactive,
+        // preserve exact LocalSize variants, and mark this widget as managed so TodoWidgetUpdater
+        // never skips corrective refreshes via cached fingerprints.
+        TodoWidgetUpdater.markManagedSessionObserved(appWidgetId)
         provideContent {
-            val snapshot by repository.snapshot.collectAsState()
+            val snapshot by app.repository.snapshot.collectAsState()
             val configRevision by WidgetPrefsStore.revision.collectAsState()
             val modeRevision by StartupViewPreferences.myDayModeRevision.collectAsState()
             val config = configRevision.let { WidgetPrefsStore.getMyDayConfig(context, appWidgetId) }
@@ -250,7 +277,8 @@ private fun MyDayWidgetContent(
 
         Column(
             modifier = GlanceModifier
-                .fillMaxSize()
+                .fillMaxWidth()
+                .defaultWeight()
                 .padding(horizontal = layout.paddingDp.dp, vertical = 8.dp),
         ) {
             if (query.activeTasks.isEmpty() && query.completedTasks.isEmpty()) {
@@ -292,7 +320,10 @@ private fun MyDayWidgetContent(
                 }
             } else {
                 LazyColumn(modifier = GlanceModifier.fillMaxSize()) {
-                    items(query.activeTasks, itemId = { it.id.hashCode().toLong() }) { task ->
+                    items(
+                        query.activeTasks,
+                        itemId = { stableWidgetTaskItemId(it.id, completedSection = false) },
+                    ) { task ->
                         WidgetTaskRow(
                             context = context,
                             task = task,
@@ -319,7 +350,7 @@ private fun MyDayWidgetContent(
                         }
                         items(
                             query.completedTasks,
-                            itemId = { it.id.hashCode().toLong() xor 0x6666L },
+                            itemId = { stableWidgetTaskItemId(it.id, completedSection = true) },
                         ) { task ->
                             WidgetTaskRow(
                                 context = context,
@@ -341,6 +372,40 @@ private fun MyDayWidgetContent(
 
 class MyDayWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = MyDayWidget()
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray,
+    ) {
+        dispatchDirectWidgetUpdate(context, WidgetKind.MY_DAY, appWidgetIds)
+    }
+
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: Bundle,
+    ) {
+        if (TodoWidgetUpdater.isManagedSessionObserved(appWidgetId)) {
+            super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+            dispatchDirectWidgetUpdate(
+                context,
+                WidgetKind.MY_DAY,
+                intArrayOf(appWidgetId),
+                newOptions,
+                claimBroadcastPendingResult = false,
+            )
+        } else {
+            dispatchDirectWidgetUpdate(
+                context,
+                WidgetKind.MY_DAY,
+                intArrayOf(appWidgetId),
+                newOptions,
+                claimBroadcastPendingResult = true,
+            )
+        }
+    }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         super.onDeleted(context, appWidgetIds)

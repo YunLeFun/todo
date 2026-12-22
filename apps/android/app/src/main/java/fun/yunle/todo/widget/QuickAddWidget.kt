@@ -2,6 +2,7 @@ package `fun`.yunle.todo.widget
 
 import android.appwidget.AppWidgetManager
 import android.content.Context
+import android.os.Bundle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -39,18 +40,14 @@ import androidx.glance.text.Text
 import androidx.glance.text.TextStyle
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.TodoApplication
-import `fun`.yunle.todo.data.model.StartupViewPreferences
 import java.time.LocalDate
 
-class QuickAddWidget : GlanceAppWidget() {
-    override val sizeMode: SizeMode = SizeMode.Responsive(
-        setOf(
-            DpSize(48.dp, 48.dp),
-            DpSize(130.dp, 48.dp),
-            DpSize(220.dp, 48.dp),
-            DpSize(130.dp, 110.dp),
-        ),
-    )
+class QuickAddWidget internal constructor(
+    private val capturedInput: QuickAddRenderInput?,
+) : GlanceAppWidget() {
+    constructor() : this(null)
+
+    override val sizeMode: SizeMode = SizeMode.Exact
 
     override suspend fun onDelete(context: Context, glanceId: GlanceId) {
         val appWidgetId = runCatching {
@@ -63,41 +60,55 @@ class QuickAddWidget : GlanceAppWidget() {
     }
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val repository = (context.applicationContext as TodoApplication).repository
+        val app = context.applicationContext as? TodoApplication ?: return
         val appWidgetId = runCatching {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
         }.getOrDefault(AppWidgetManager.INVALID_APPWIDGET_ID)
-        repository.refreshSnapshot(notifyWidgets = false)
 
-        provideContent {
-            val snapshot by repository.snapshot.collectAsState()
-            val configRevision by WidgetPrefsStore.revision.collectAsState()
-            val modeRevision by StartupViewPreferences.myDayModeRevision.collectAsState()
-            val config = configRevision.let { WidgetPrefsStore.getQuickAddConfig(context, appWidgetId) }
-            val myDayDisplayMode = modeRevision.let {
-                StartupViewPreferences(
-                    context.getSharedPreferences(StartupViewPreferences.PREFS_NAME, Context.MODE_PRIVATE),
-                ).getMyDayDisplayMode()
+        val directInput = capturedInput
+        if (directInput != null) {
+            provideContent {
+                val size = LocalSize.current
+                val mode = resolveQuickAddLayoutMode(size)
+                val palette = resolveWidgetPalette(directInput.config.themeMode, directInput.config.opacity)
+                val filterAccent = resolveFilterAccent(directInput.resolvedView.filterKey, directInput.config.themeMode)
+
+                QuickAddWidgetContent(
+                    context = context,
+                    appWidgetId = appWidgetId,
+                    size = size,
+                    mode = mode,
+                    resolvedView = directInput.resolvedView,
+                    palette = palette,
+                    filterAccent = filterAccent,
+                )
             }
-            val size = LocalSize.current
-            val mode = resolveQuickAddLayoutMode(size)
-            val query = queryTasksForWidget(
+            return
+        }
+
+        // Managed Glance session fallback: keep reactive, preserve exact LocalSize variants, and
+        // mark this widget as managed so TodoWidgetUpdater never skips corrective refreshes.
+        TodoWidgetUpdater.markManagedSessionObserved(appWidgetId)
+        provideContent {
+            val snapshot by app.repository.snapshot.collectAsState()
+            val configRevision by WidgetPrefsStore.revision.collectAsState()
+            val config = configRevision.let { WidgetPrefsStore.getQuickAddConfig(context, appWidgetId) }
+            val resolvedView = resolveWidgetView(
                 snapshot = snapshot,
                 filterKey = config.filterKey,
-                showCompleted = false,
                 today = LocalDate.now(),
-                maxActive = 0,
-                myDayDisplayMode = myDayDisplayMode,
             )
+            val size = LocalSize.current
+            val mode = resolveQuickAddLayoutMode(size)
             val palette = resolveWidgetPalette(config.themeMode, config.opacity)
-            val filterAccent = resolveFilterAccent(query.view.filterKey, config.themeMode)
+            val filterAccent = resolveFilterAccent(resolvedView.filterKey, config.themeMode)
 
             QuickAddWidgetContent(
                 context = context,
                 appWidgetId = appWidgetId,
                 size = size,
                 mode = mode,
-                resolvedView = query.view,
+                resolvedView = resolvedView,
                 palette = palette,
                 filterAccent = filterAccent,
             )
@@ -353,6 +364,40 @@ private fun QuickAddWidgetContent(
 
 class QuickAddWidgetReceiver : GlanceAppWidgetReceiver() {
     override val glanceAppWidget: GlanceAppWidget = QuickAddWidget()
+
+    override fun onUpdate(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetIds: IntArray,
+    ) {
+        dispatchDirectWidgetUpdate(context, WidgetKind.QUICK_ADD, appWidgetIds)
+    }
+
+    override fun onAppWidgetOptionsChanged(
+        context: Context,
+        appWidgetManager: AppWidgetManager,
+        appWidgetId: Int,
+        newOptions: Bundle,
+    ) {
+        if (TodoWidgetUpdater.isManagedSessionObserved(appWidgetId)) {
+            super.onAppWidgetOptionsChanged(context, appWidgetManager, appWidgetId, newOptions)
+            dispatchDirectWidgetUpdate(
+                context,
+                WidgetKind.QUICK_ADD,
+                intArrayOf(appWidgetId),
+                newOptions,
+                claimBroadcastPendingResult = false,
+            )
+        } else {
+            dispatchDirectWidgetUpdate(
+                context,
+                WidgetKind.QUICK_ADD,
+                intArrayOf(appWidgetId),
+                newOptions,
+                claimBroadcastPendingResult = true,
+            )
+        }
+    }
 
     override fun onDeleted(context: Context, appWidgetIds: IntArray) {
         super.onDeleted(context, appWidgetIds)

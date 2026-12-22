@@ -44,6 +44,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -52,6 +53,7 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.TodoListItem
 import `fun`.yunle.todo.ui.theme.TodoTheme
+import `fun`.yunle.todo.widget.TodoWidgetUpdater
 
 data class QuickAddDefaults(
     val inMyDay: Boolean = true,
@@ -87,6 +89,7 @@ class QuickAddActivity : ComponentActivity() {
                     initialNote = incomingNote,
                     initialDefaults = incomingDefaults,
                     incomingRevision = incomingRevision,
+                    currentRevision = { incomingRevision },
                     onDismiss = { finish() },
                 )
             }
@@ -197,12 +200,18 @@ private fun QuickAddOverlay(
     initialNote: String,
     initialDefaults: QuickAddDefaults,
     incomingRevision: Int,
+    currentRevision: () -> Int,
     onDismiss: () -> Unit,
 ) {
     val snapshot by repository.snapshot.collectAsState()
+    var committed by rememberSaveable(incomingRevision) { mutableStateOf(false) }
     val draftKey = rememberSaveable(incomingRevision) { java.util.UUID.randomUUID().toString() }
-    val restored = remember(draftKey) {
-        QuickAddDraftStore.getOrInit(draftKey, initialTitle, initialNote)
+    val restored = remember(draftKey, committed) {
+        if (committed) {
+            "" to ""
+        } else {
+            QuickAddDraftStore.getOrInit(draftKey, initialTitle, initialNote)
+        }
     }
     var title by remember(draftKey) { mutableStateOf(restored.first) }
     var note by remember(draftKey) { mutableStateOf(restored.second) }
@@ -211,10 +220,29 @@ private fun QuickAddOverlay(
     var important by rememberSaveable(incomingRevision) { mutableStateOf(initialDefaults.important) }
     var selectedListId by rememberSaveable(incomingRevision) { mutableStateOf(initialDefaults.listId) }
     var saveError by remember(incomingRevision) { mutableStateOf<String?>(null) }
+    val isSaving = committed
     val focusRequester = remember { FocusRequester() }
+    val context = LocalContext.current
 
     LaunchedEffect(incomingRevision) {
-        focusRequester.requestFocus()
+        if (!committed) {
+            focusRequester.requestFocus()
+        }
+    }
+
+    LaunchedEffect(committed, incomingRevision) {
+        if (!committed) return@LaunchedEffect
+        val savedRevision = incomingRevision
+        try {
+            TodoWidgetUpdater.updateAllBounded(
+                context = context,
+                timeoutMs = 2_000L,
+            )
+        } finally {
+            if (currentRevision() == savedRevision) {
+                onDismiss()
+            }
+        }
     }
 
     val trimmedTitle = title.trim()
@@ -240,7 +268,7 @@ private fun QuickAddOverlay(
     }
 
     fun saveAndClose() {
-        if (trimmedTitle.isEmpty()) return
+        if (committed || trimmedTitle.isEmpty()) return
         if (titleTooLong) {
             saveError = "标题最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符（当前 $titleLength）"
             return
@@ -261,7 +289,8 @@ private fun QuickAddOverlay(
             saveError = "保存待办失败，请检查标题与备注大小"
             return
         }
-        dismissAndClear()
+        QuickAddDraftStore.remove(draftKey)
+        committed = true
     }
 
     Box(
@@ -321,6 +350,7 @@ private fun QuickAddOverlay(
                         QuickAddDraftStore.put(draftKey, nextTitle, note)
                         saveError = null
                     },
+                    enabled = !isSaving,
                     placeholder = { Text("准备做什么？") },
                     isError = titleTooLong || saveError != null,
                     supportingText = when {
@@ -348,6 +378,7 @@ private fun QuickAddOverlay(
                             QuickAddDraftStore.put(draftKey, title, nextNote)
                             saveError = null
                         },
+                        enabled = !isSaving,
                         label = { Text("备注") },
                         isError = recordTooLarge,
                         supportingText = if (recordTooLarge) {
@@ -362,6 +393,7 @@ private fun QuickAddOverlay(
 
                 QuickAddChipsRow(
                     lists = snapshot.lists,
+                    enabled = !isSaving,
                     inMyDay = inMyDay,
                     dueToday = dueToday,
                     important = important,
@@ -378,9 +410,9 @@ private fun QuickAddOverlay(
                 ) {
                     Button(
                         onClick = { saveAndClose() },
-                        enabled = trimmedTitle.isNotEmpty() && !titleTooLong && !recordTooLarge,
+                        enabled = !isSaving && trimmedTitle.isNotEmpty() && !titleTooLong && !recordTooLarge,
                     ) {
-                        Text("保存待办")
+                        Text(if (isSaving) "保存中…" else "保存待办")
                     }
                 }
             }
@@ -391,6 +423,7 @@ private fun QuickAddOverlay(
 @Composable
 private fun QuickAddChipsRow(
     lists: List<TodoListItem>,
+    enabled: Boolean,
     inMyDay: Boolean,
     dueToday: Boolean,
     important: Boolean,
@@ -407,22 +440,26 @@ private fun QuickAddChipsRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         FilterChip(
+            enabled = enabled,
             selected = inMyDay,
             onClick = onToggleMyDay,
             label = { Text("我的一天") },
         )
         FilterChip(
+            enabled = enabled,
             selected = dueToday,
             onClick = onToggleToday,
             label = { Text("今天截止") },
         )
         FilterChip(
+            enabled = enabled,
             selected = important,
             onClick = onToggleImportant,
             label = { Text("重要") },
         )
         lists.forEach { list ->
             FilterChip(
+                enabled = enabled,
                 selected = selectedListId == list.id,
                 onClick = { onSelectList(list.id) },
                 label = { Text(list.value.title) },

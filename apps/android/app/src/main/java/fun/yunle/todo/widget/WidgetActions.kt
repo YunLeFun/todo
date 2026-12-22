@@ -27,7 +27,7 @@ class ToggleTaskAction : ActionCallback {
         val targetCompleted = parameters[WidgetTargetCompletedKey]
         val app = context.applicationContext as TodoApplication
         if (expectedUid != null && expectedUid != app.repository.activeUid) {
-            TodoWidgetUpdater.updateAll(context)
+            TodoWidgetUpdater.updateAllBounded(context)
             return
         }
         when (targetCompleted) {
@@ -38,7 +38,7 @@ class ToggleTaskAction : ActionCallback {
             false -> app.repository.setTaskStatusWithResult(taskId, TodoStatus.NOT_STARTED)
             null -> app.repository.toggleTaskCompletedWithResult(taskId)
         }
-        TodoWidgetUpdater.updateAll(context)
+        TodoWidgetUpdater.updateAllBounded(context)
     }
 }
 
@@ -52,11 +52,11 @@ class ToggleImportantAction : ActionCallback {
         val expectedUid = parameters[WidgetExpectedUidKey]
         val app = context.applicationContext as TodoApplication
         if (expectedUid != null && expectedUid != app.repository.activeUid) {
-            TodoWidgetUpdater.updateAll(context)
+            TodoWidgetUpdater.updateAllBounded(context)
             return
         }
         app.repository.toggleTaskImportant(taskId)
-        TodoWidgetUpdater.updateAll(context)
+        TodoWidgetUpdater.updateAllBounded(context)
     }
 }
 
@@ -71,7 +71,7 @@ class SyncNowAction : ActionCallback {
         if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
             app.triggerBackgroundSync(debounceMs = 0L)
         }
-        TodoWidgetUpdater.updateAll(context)
+        TodoWidgetUpdater.updateAllBounded(context, force = true)
     }
 }
 

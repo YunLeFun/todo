@@ -22,7 +22,7 @@ class WidgetDateChangeReceiver : BroadcastReceiver() {
         val appContext = context.applicationContext
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                TodoWidgetUpdater.updateAll(appContext)
+                TodoWidgetUpdater.updateAllBounded(appContext, force = true)
             } finally {
                 pendingResult.finish()
             }

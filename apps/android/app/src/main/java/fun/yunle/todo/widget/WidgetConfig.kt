@@ -168,6 +168,8 @@ object WidgetPrefsStore {
                 .remove("${prefix}accent")
         }
         editor.apply()
+        TodoWidgetUpdater.clearCache(appWidgetId)
+        WidgetRefreshScheduler.cancelForWidgetId(context, appWidgetId)
         _revision.value += 1L
     }
 }

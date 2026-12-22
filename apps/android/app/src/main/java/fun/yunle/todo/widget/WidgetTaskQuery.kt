@@ -53,6 +53,82 @@ enum class QuickAddLayoutMode {
     CARD,
 }
 
+fun resolveWidgetView(
+    snapshot: TodoUiSnapshot,
+    filterKey: String,
+    today: LocalDate = LocalDate.now(),
+): ResolvedWidgetView = when {
+    filterKey == "today" -> ResolvedWidgetView(
+        filterKey = "today",
+        title = "我的一天",
+        subtitle = TodoDateUtils.formatHeaderDate(today),
+        isFallback = false,
+        showListBadge = true,
+    )
+
+    filterKey == "important" -> ResolvedWidgetView(
+        filterKey = "important",
+        title = "重要",
+        subtitle = null,
+        isFallback = false,
+        showListBadge = true,
+    )
+
+    filterKey == "planned" -> ResolvedWidgetView(
+        filterKey = "planned",
+        title = "计划中",
+        subtitle = null,
+        isFallback = false,
+        showListBadge = true,
+    )
+
+    filterKey == "inbox" -> ResolvedWidgetView(
+        filterKey = "inbox",
+        title = "收集箱",
+        subtitle = null,
+        isFallback = false,
+        showListBadge = false,
+    )
+
+    filterKey == "all" -> ResolvedWidgetView(
+        filterKey = "all",
+        title = "全部待办",
+        subtitle = null,
+        isFallback = false,
+        showListBadge = true,
+    )
+
+    filterKey.startsWith("list:") -> {
+        val listId = filterKey.removePrefix("list:")
+        val customList = snapshot.lists.firstOrNull { it.id == listId }
+        if (customList != null) {
+            ResolvedWidgetView(
+                filterKey = filterKey,
+                title = customList.value.title,
+                subtitle = null,
+                isFallback = false,
+                showListBadge = false,
+            )
+        } else {
+            ResolvedWidgetView(
+                filterKey = "all",
+                title = "全部待办",
+                subtitle = "原清单已删除 · 点设置重选",
+                isFallback = true,
+                showListBadge = true,
+            )
+        }
+    }
+
+    else -> ResolvedWidgetView(
+        filterKey = "today",
+        title = "我的一天",
+        subtitle = TodoDateUtils.formatHeaderDate(today),
+        isFallback = false,
+        showListBadge = true,
+    )
+}
+
 fun queryTasksForWidget(
     snapshot: TodoUiSnapshot,
     filterKey: String,
@@ -62,99 +138,19 @@ fun queryTasksForWidget(
     maxCompleted: Int = 10,
     myDayDisplayMode: MyDayDisplayMode = MyDayDisplayMode.INCLUDE_OVERDUE,
 ): WidgetTaskQueryResult {
-    val view: ResolvedWidgetView
-    val predicate: (TodoTaskItem) -> Boolean
-
-    when {
-        filterKey == "today" -> {
-            view = ResolvedWidgetView(
-                filterKey = "today",
-                title = "我的一天",
-                subtitle = TodoDateUtils.formatHeaderDate(today),
-                isFallback = false,
-                showListBadge = true,
-            )
-            predicate = { it.value.matchesMyDayMode(myDayDisplayMode, today) }
+    val view = resolveWidgetView(snapshot = snapshot, filterKey = filterKey, today = today)
+    val predicate: (TodoTaskItem) -> Boolean = when {
+        view.filterKey == "today" -> { task -> task.value.matchesMyDayMode(myDayDisplayMode, today) }
+        view.filterKey == "important" -> { task -> task.value.isImportant }
+        view.filterKey == "planned" -> { task -> !task.value.dueDateKey.isNullOrBlank() }
+        view.filterKey == "inbox" -> { task -> task.value.listId.isNullOrBlank() }
+        view.filterKey == "all" -> { _ -> true }
+        view.filterKey.startsWith("list:") -> {
+            val listId = view.filterKey.removePrefix("list:")
+            val listPredicate: (TodoTaskItem) -> Boolean = { task -> task.value.listId == listId }
+            listPredicate
         }
-
-        filterKey == "important" -> {
-            view = ResolvedWidgetView(
-                filterKey = "important",
-                title = "重要",
-                subtitle = null,
-                isFallback = false,
-                showListBadge = true,
-            )
-            predicate = { it.value.isImportant }
-        }
-
-        filterKey == "planned" -> {
-            view = ResolvedWidgetView(
-                filterKey = "planned",
-                title = "计划中",
-                subtitle = null,
-                isFallback = false,
-                showListBadge = true,
-            )
-            predicate = { !it.value.dueDateKey.isNullOrBlank() }
-        }
-
-        filterKey == "inbox" -> {
-            view = ResolvedWidgetView(
-                filterKey = "inbox",
-                title = "收集箱",
-                subtitle = null,
-                isFallback = false,
-                showListBadge = false,
-            )
-            predicate = { it.value.listId.isNullOrBlank() }
-        }
-
-        filterKey == "all" -> {
-            view = ResolvedWidgetView(
-                filterKey = "all",
-                title = "全部待办",
-                subtitle = null,
-                isFallback = false,
-                showListBadge = true,
-            )
-            predicate = { true }
-        }
-
-        filterKey.startsWith("list:") -> {
-            val listId = filterKey.removePrefix("list:")
-            val customList = snapshot.lists.firstOrNull { it.id == listId }
-            if (customList != null) {
-                view = ResolvedWidgetView(
-                    filterKey = filterKey,
-                    title = customList.value.title,
-                    subtitle = null,
-                    isFallback = false,
-                    showListBadge = false,
-                )
-                predicate = { it.value.listId == listId }
-            } else {
-                view = ResolvedWidgetView(
-                    filterKey = "all",
-                    title = "全部待办",
-                    subtitle = "原清单已删除 · 点设置重选",
-                    isFallback = true,
-                    showListBadge = true,
-                )
-                predicate = { true }
-            }
-        }
-
-        else -> {
-            view = ResolvedWidgetView(
-                filterKey = "today",
-                title = "我的一天",
-                subtitle = TodoDateUtils.formatHeaderDate(today),
-                isFallback = false,
-                showListBadge = true,
-            )
-            predicate = { it.value.matchesMyDayMode(myDayDisplayMode, today) }
-        }
+        else -> { task -> task.value.matchesMyDayMode(myDayDisplayMode, today) }
     }
 
     val matching = snapshot.tasks.filter(predicate)
@@ -229,4 +225,15 @@ fun resolveQuickAddLayoutMode(size: DpSize): QuickAddLayoutMode = when {
     size.width >= 210.dp -> QuickAddLayoutMode.WIDE_BAR
     size.width >= 120.dp -> QuickAddLayoutMode.COMPACT_PILL
     else -> QuickAddLayoutMode.ICON_ONLY
+}
+
+fun stableWidgetTaskItemId(taskId: String, completedSection: Boolean = false): Long {
+    var h = 1125899906842597L
+    for (ch in taskId) {
+        h = 31L * h + ch.code.toLong()
+    }
+    if (completedSection) {
+        h = h xor 0x5A5A_5A5A_5A5A_5A5AL
+    }
+    return (h and 0x7FFF_FFFF_FFFF_FFFFL).let { if (it == 0L) 1L else it }
 }

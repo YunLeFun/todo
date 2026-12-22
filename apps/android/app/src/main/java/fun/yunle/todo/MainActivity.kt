@@ -70,6 +70,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         val app = application as TodoApplication
+        app.refreshWidgets()
         if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
             app.triggerBackgroundSync(debounceMs = 0L)
         }

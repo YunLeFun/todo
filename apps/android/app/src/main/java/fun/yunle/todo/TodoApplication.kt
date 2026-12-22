@@ -77,8 +77,10 @@ class TodoApplication : Application() {
             syncEngine = syncEngine,
             onDataChanged = {
                 appScope.launch {
-                    TodoWidgetUpdater.updateAll(this@TodoApplication)
                     reminderScheduler.reconcile(repoRef.snapshot.value)
+                }
+                appScope.launch {
+                    TodoWidgetUpdater.updateAll(this@TodoApplication)
                 }
             },
             onSyncRequested = {
@@ -225,6 +227,12 @@ class TodoApplication : Application() {
             triggerBackgroundSync(debounceMs = 0L)
         }
         return outcome
+    }
+
+    fun refreshWidgets() {
+        appScope.launch {
+            TodoWidgetUpdater.updateAll(this@TodoApplication)
+        }
     }
 
     fun signOut() {

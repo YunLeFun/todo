@@ -480,9 +480,7 @@ class TodoRepository(
                 lastError = errorMessage,
                 notices = if (notices != null && notices.isNotEmpty()) notices else _syncState.value.notices,
             )
-            if (notices != null && notices.isNotEmpty()) {
-                onDataChanged()
-            }
+            onDataChanged()
         }
     }
 
