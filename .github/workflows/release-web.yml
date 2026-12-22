@@ -1,4 +1,4 @@
-name: Release Web (EdgeOne Pages)
+name: Release Web (Promote to EdgeOne Makers)
 
 on:
   push:
@@ -6,86 +6,80 @@ on:
       - 'web-v*'
   workflow_dispatch:
     inputs:
-      environment:
-        description: Target EdgeOne Pages environment
-        type: choice
-        options: [production, preview]
-        default: production
       dry_run:
-        description: Validate, build, and upload artifact without deploying
-        type: boolean
-        default: false
-      skip_api_check:
-        description: Skip pre-flight todo-api /health check
+        description: Validate and upload CI artifact without promoting edgeone-release
         type: boolean
         default: false
 
 concurrency:
-  group: release-web-${{ inputs.environment || 'production' }}
+  group: release-web
   cancel-in-progress: false
 
 permissions:
   contents: read
 
 jobs:
-  build-and-deploy:
-    name: Build & Deploy Web to EdgeOne Pages
+  validate:
+    name: Validate & Build Web
+    if: github.event_name == 'workflow_dispatch' || (github.event.created && !github.event.deleted)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      release_label: ${{ steps.meta.outputs.release_label }}
+      should_promote: ${{ steps.meta.outputs.should_promote }}
+      entry_asset: ${{ steps.build.outputs.entry_asset }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
-      - name: Resolve release metadata & validate secrets
+      - name: Resolve release metadata & guard source ref
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
-          COMMIT_SHA: ${{ github.sha }}
-          INPUT_ENV: ${{ inputs.environment }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
-          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
         run: |
+          SHA="$(git rev-parse HEAD)"
+
           if [ "${EVENT_NAME}" = "push" ]; then
             if ! [[ "${REF_NAME}" =~ ^web-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
               echo "Release tag must match web-v<major>.<minor>.<patch> (got: ${REF_NAME})" >&2
               exit 1
             fi
-            TARGET_ENV="production"
-            DRY_RUN="false"
+            SHOULD_PROMOTE="true"
             RELEASE_LABEL="${REF_NAME}"
+          elif [ "${INPUT_DRY_RUN}" = "true" ]; then
+            SHOULD_PROMOTE="false"
+            RELEASE_LABEL="dry-run-${SHA:0:7}"
           else
-            TARGET_ENV="${INPUT_ENV:-production}"
-            DRY_RUN="${INPUT_DRY_RUN:-false}"
-            RELEASE_LABEL="manual-${COMMIT_SHA:0:7}"
+            if [ "${REF}" != "refs/heads/main" ]; then
+              echo "Manual production promotion must be dispatched from refs/heads/main (got: ${REF}). Use dry_run=true for other refs." >&2
+              exit 1
+            fi
+            SHOULD_PROMOTE="true"
+            RELEASE_LABEL="manual-${SHA:0:7}"
           fi
 
-          if [ "${DRY_RUN}" != "true" ] && [ -z "${EDGEONE_API_TOKEN}" ]; then
-            echo "Missing required secret EDGEONE_API_TOKEN. Create an API Token in the Tencent Cloud EdgeOne Makers console (China station) and add it to repository Secrets as EDGEONE_API_TOKEN." >&2
-            exit 1
+          if [ "${SHOULD_PROMOTE}" = "true" ]; then
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "${SHA}" refs/remotes/origin/main; then
+              echo "Commit ${SHA} is not an ancestor of origin/main; refusing to promote." >&2
+              exit 1
+            fi
           fi
 
           {
-            echo "environment=${TARGET_ENV}"
-            echo "dry_run=${DRY_RUN}"
+            echo "sha=${SHA}"
             echo "release_label=${RELEASE_LABEL}"
+            echo "should_promote=${SHOULD_PROMOTE}"
           } >> "${GITHUB_OUTPUT}"
-
-      - name: Pre-flight API health check
-        if: steps.meta.outputs.environment == 'production' && inputs.skip_api_check != true
-        run: |
-          HTTP_CODE="$(curl -sS -o /tmp/todo-health.json -w '%{http_code}' --connect-timeout 8 --max-time 15 https://todo-api.yunle.fun/health || true)"
-          case "${HTTP_CODE}" in
-            200)
-              echo "todo-api /health OK: $(cat /tmp/todo-health.json)"
-              ;;
-            ""|000|522|524)
-              echo "::warning::Could not reach https://todo-api.yunle.fun/health from GitHub runner (HTTP ${HTTP_CODE:-000} overseas/origin timeout); verify backend health locally or from mainland before promoting."
-              ;;
-            *)
-              echo "Unexpected HTTP ${HTTP_CODE} from https://todo-api.yunle.fun/health: $(cat /tmp/todo-health.json 2>/dev/null || true)" >&2
-              exit 1
-              ;;
-          esac
+          echo "Resolved release: label=${RELEASE_LABEL} sha=${SHA} promote=${SHOULD_PROMOTE}"
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -119,54 +113,58 @@ jobs:
             exit 1
           fi
           echo "entry_asset=${ENTRY_ASSET}" >> "${GITHUB_OUTPUT}"
-          echo "Built entry asset: ${ENTRY_ASSET}"
+          echo "Built CI validation entry asset: ${ENTRY_ASSET}"
 
-      - name: Upload Web build artifact
+      - name: Upload CI validation artifact
         uses: actions/upload-artifact@v4
         with:
-          name: yunle-todo-web-${{ steps.meta.outputs.release_label }}
+          name: yunle-todo-web-ci-${{ steps.meta.outputs.release_label }}
           path: apps/web/dist/
           if-no-files-found: error
           retention-days: 14
 
-      - name: Deploy to EdgeOne Pages
-        if: steps.meta.outputs.dry_run != 'true'
-        env:
-          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
-          EDGEONE_PAGES_API_REGION: china
-          EDGEONE_NO_DEPRECATION_WARNING: '1'
-          TARGET_ENV: ${{ steps.meta.outputs.environment }}
-        run: |
-          npx --yes edgeone@1.7.11 makers deploy apps/web/dist \
-            -n yunlefun-todo \
-            -e "${TARGET_ENV}" \
-            -a global \
-            --skip-ai-gateway-sync \
-            -t "${EDGEONE_API_TOKEN}"
+  promote:
+    name: Promote Commit to edgeone-release
+    needs: validate
+    if: needs.validate.outputs.should_promote == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout validated commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          fetch-depth: 0
 
-      - name: Verify live production deployment
-        if: steps.meta.outputs.dry_run != 'true' && steps.meta.outputs.environment == 'production'
+      - name: Fast-forward edgeone-release branch
         env:
-          EXPECTED_ENTRY: ${{ steps.build.outputs.entry_asset }}
+          TARGET_SHA: ${{ needs.validate.outputs.sha }}
+          RELEASE_LABEL: ${{ needs.validate.outputs.release_label }}
+          CI_ENTRY_ASSET: ${{ needs.validate.outputs.entry_asset }}
         run: |
-          REACHED=0
-          for attempt in 1 2 3 4 5 6; do
-            HTTP_CODE="$(curl -sS -o /tmp/todo-live.html -w '%{http_code}' --connect-timeout 8 --max-time 15 "https://todo.yunle.fun/?_cb=$(date +%s)-${attempt}" || true)"
-            if [ "${HTTP_CODE}" = "200" ]; then
-              REACHED=1
-              if grep -Fq "${EXPECTED_ENTRY}" /tmp/todo-live.html; then
-                echo "Verified live todo.yunle.fun serves ${EXPECTED_ENTRY}"
-                exit 0
-              fi
-              echo "Attempt ${attempt}/6: HTTP 200 but still serving previous bundle; waiting for ${EXPECTED_ENTRY}..."
-            else
-              echo "Attempt ${attempt}/6: HTTP ${HTTP_CODE:-000}; retrying..."
-            fi
-            sleep 5
-          done
-          if [ "${REACHED}" = "0" ]; then
-            echo "::warning::Could not reach https://todo.yunle.fun/ from GitHub runner; verify manually that ${EXPECTED_ENTRY} is live."
-            exit 0
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "${TARGET_SHA}" refs/remotes/origin/main; then
+            echo "Commit ${TARGET_SHA} is not an ancestor of origin/main; refusing to promote." >&2
+            exit 1
           fi
-          echo "Timed out waiting for https://todo.yunle.fun/ to serve ${EXPECTED_ENTRY}" >&2
-          exit 1
+
+          git push origin "${TARGET_SHA}:refs/heads/edgeone-release"
+
+          {
+            echo "### Web Release Promoted"
+            echo ""
+            echo "- **Label**: \`${RELEASE_LABEL}\`"
+            echo "- **Commit**: \`${TARGET_SHA}\`"
+            echo "- **Target branch**: \`edgeone-release\` (fast-forward only)"
+            echo "- **CI validation entry**: \`${CI_ENTRY_ASSET}\`"
+            echo ""
+            echo "> **Status: Promoted (NOT yet verified live)**"
+            echo "> EdgeOne Makers rebuilds and deploys \`edgeone-release\` asynchronously in China."
+            echo "> Confirm the Makers deployment matches \`${TARGET_SHA}\` and run mainland header/asset checks before closing the release."
+            echo "> Before promoting, ensure PostgreSQL migrations and the \`yunlefun-todo\` API container are already live and healthy."
+            echo ""
+            echo "**Rollback**:"
+            echo "- Immediate rollback: restore the previous successful deployment in the EdgeOne Makers console."
+            echo "- Permanent rollback: revert the commit on \`main\`, push, and cut a new \`web-v*\` tag (never force-push \`edgeone-release\`)."
+          } >> "${GITHUB_STEP_SUMMARY}"

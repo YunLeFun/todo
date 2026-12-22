@@ -1,7 +1,7 @@
 {
   "name": "yunlefun-todo",
   "nodeVersion": "24.18.0",
-  "installCommand": "pnpm install --frozen-lockfile",
+  "installCommand": "pnpm install --frozen-lockfile --filter @yunlefun/todo-web...",
   "buildCommand": "pnpm build",
   "outputDirectory": "apps/web/dist",
   "rewrites": [
