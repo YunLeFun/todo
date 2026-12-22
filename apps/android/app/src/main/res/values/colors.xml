@@ -4,4 +4,9 @@
     <color name="widget_preview_border">#E2E8F0</color>
     <color name="widget_preview_text">#0F172A</color>
     <color name="widget_preview_muted">#64748B</color>
+    <color name="widget_preview_primary">#2563EB</color>
+    <color name="widget_preview_on_primary">#FFFFFF</color>
+    <color name="widget_preview_myday_header">#2563EB</color>
+    <color name="widget_skeleton_primary">#E2E8F0</color>
+    <color name="widget_skeleton_secondary">#F1F5F9</color>
 </resources>

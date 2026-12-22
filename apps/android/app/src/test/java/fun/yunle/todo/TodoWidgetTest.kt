@@ -39,10 +39,15 @@ import `fun`.yunle.todo.widget.TodoListWidgetReceiver
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
 import `fun`.yunle.todo.widget.WidgetKind
 import `fun`.yunle.todo.widget.WidgetOpacity
+import `fun`.yunle.todo.widget.WidgetPinFeedback
+import `fun`.yunle.todo.widget.WidgetPinTone
 import `fun`.yunle.todo.widget.WidgetPrefsStore
 import `fun`.yunle.todo.widget.WidgetRefreshScheduler
 import `fun`.yunle.todo.widget.WidgetThemeMode
+import `fun`.yunle.todo.widget.buildBlockedPinFeedback
 import `fun`.yunle.todo.widget.formatTaskMeta
+import `fun`.yunle.todo.widget.isXiaomiFamilyDevice
+import `fun`.yunle.todo.widget.monitorPinWidgetOutcome
 import `fun`.yunle.todo.widget.queryTasksForWidget
 import `fun`.yunle.todo.widget.resolveListWidgetLayoutSpec
 import `fun`.yunle.todo.widget.resolveQuickAddLayoutMode
@@ -1388,6 +1393,270 @@ class TodoWidgetTest {
             TodoWidgetUpdater.awaitIdle()
             TodoWidgetUpdater.clearAllCaches()
             shadowManager.setAlwaysRecreateViewsDuringUpdate(false)
+        }
+    }
+
+    @Test
+    fun isXiaomiFamilyDeviceMatchesExpectedBrands() {
+        assertTrue(isXiaomiFamilyDevice(manufacturer = "Xiaomi", brand = "Xiaomi"))
+        assertTrue(isXiaomiFamilyDevice(manufacturer = "Xiaomi", brand = "Redmi"))
+        assertTrue(isXiaomiFamilyDevice(manufacturer = "XIAOMI", brand = "POCO"))
+        assertTrue(isXiaomiFamilyDevice(manufacturer = "blackshark", brand = "blackshark"))
+        assertFalse(isXiaomiFamilyDevice(manufacturer = "Google", brand = "google"))
+        assertFalse(isXiaomiFamilyDevice(manufacturer = "samsung", brand = "samsung"))
+    }
+
+    @Test
+    fun buildBlockedPinFeedbackProvidesOemSpecificGuidance() {
+        val xiaomi = buildBlockedPinFeedback(
+            widgetLabel = "我的一天",
+            providerClass = MyDayWidgetReceiver::class.java,
+            isXiaomiFamily = true,
+        )
+        assertEquals(WidgetPinTone.WARNING, xiaomi.tone)
+        assertTrue(xiaomi.showPermissionSettingsAction)
+        assertEquals("我的一天", xiaomi.retryWidgetLabel)
+        assertEquals(MyDayWidgetReceiver::class.java, xiaomi.retryProviderClass)
+        assertTrue(xiaomi.detail.orEmpty().contains("小米 / 澎湃 OS"))
+        assertTrue(xiaomi.detail.orEmpty().contains("桌面快捷方式"))
+
+        val generic = buildBlockedPinFeedback(
+            widgetLabel = "待办清单",
+            providerClass = TodoListWidgetReceiver::class.java,
+            isXiaomiFamily = false,
+        )
+        assertEquals(WidgetPinTone.WARNING, generic.tone)
+        assertTrue(generic.showPermissionSettingsAction)
+        assertFalse(generic.detail.orEmpty().contains("小米 / 澎湃 OS"))
+        assertTrue(generic.detail.orEmpty().contains("桌面快捷方式"))
+    }
+
+    @Test
+    fun monitorPinWidgetOutcomeReportsBlockedWhenFocusNeverLeavesAndNoIdAdded() = runTest {
+        val events = mutableListOf<WidgetPinFeedback>()
+        monitorPinWidgetOutcome(
+            widgetLabel = "我的一天",
+            providerClass = MyDayWidgetReceiver::class.java,
+            beforeIds = setOf(1),
+            readCurrentIds = { setOf(1) },
+            isHostForegroundFocused = { true },
+            onFeedback = { events.add(it) },
+            isXiaomiFamily = true,
+            dialogTimeoutMs = 150L,
+            pollIntervalMs = 50L,
+            postReturnGraceMs = 100L,
+        )
+        assertEquals(2, events.size)
+        assertEquals(WidgetPinTone.INFO, events.first().tone)
+        assertEquals(WidgetPinTone.WARNING, events.last().tone)
+        assertTrue(events.last().showPermissionSettingsAction)
+        assertTrue(events.last().title.contains("可能被系统权限拦截"))
+    }
+
+    @Test
+    fun monitorPinWidgetOutcomeReportsSuccessImmediatelyWhenWidgetIdAppears() = runTest {
+        val events = mutableListOf<WidgetPinFeedback>()
+        var ids = setOf(1)
+        var calls = 0
+        monitorPinWidgetOutcome(
+            widgetLabel = "快速添加",
+            providerClass = QuickAddWidgetReceiver::class.java,
+            beforeIds = setOf(1),
+            readCurrentIds = {
+                calls += 1
+                if (calls >= 2) ids = setOf(1, 2)
+                ids
+            },
+            isHostForegroundFocused = { true },
+            onFeedback = { events.add(it) },
+            dialogTimeoutMs = 300L,
+            pollIntervalMs = 50L,
+            postReturnGraceMs = 100L,
+        )
+        assertEquals(WidgetPinTone.SUCCESS, events.last().tone)
+        assertTrue(events.last().title.contains("已将「快速添加」添加到桌面"))
+    }
+
+    @Test
+    fun monitorPinWidgetOutcomeTracksDialogLossAndReturn() = runTest {
+        // Case 1: Dialog shown, returns with new widget ID -> SUCCESS
+        val successEvents = mutableListOf<WidgetPinFeedback>()
+        var focusStep = 0
+        var ids = setOf<Int>()
+        monitorPinWidgetOutcome(
+            widgetLabel = "我的一天",
+            providerClass = MyDayWidgetReceiver::class.java,
+            beforeIds = emptySet(),
+            readCurrentIds = { ids },
+            isHostForegroundFocused = {
+                focusStep += 1
+                when {
+                    focusStep == 1 -> false // dialog shown
+                    focusStep == 2 -> false // still in dialog
+                    else -> {
+                        ids = setOf(101)
+                        true // returned after confirming
+                    }
+                }
+            },
+            onFeedback = { successEvents.add(it) },
+            dialogTimeoutMs = 300L,
+            pollIntervalMs = 50L,
+            postReturnGraceMs = 150L,
+        )
+        assertTrue(successEvents.any { it.title.contains("已发起添加") })
+        assertEquals(WidgetPinTone.SUCCESS, successEvents.last().tone)
+
+        // Case 2: Dialog shown, returns with NO new widget ID -> NotConfirmed
+        val cancelEvents = mutableListOf<WidgetPinFeedback>()
+        var cancelStep = 0
+        monitorPinWidgetOutcome(
+            widgetLabel = "待办清单",
+            providerClass = TodoListWidgetReceiver::class.java,
+            beforeIds = emptySet(),
+            readCurrentIds = { emptySet() },
+            isHostForegroundFocused = {
+                cancelStep += 1
+                cancelStep >= 2 // loses focus once, then returns
+            },
+            onFeedback = { cancelEvents.add(it) },
+            isXiaomiFamily = true,
+            dialogTimeoutMs = 300L,
+            pollIntervalMs = 50L,
+            postReturnGraceMs = 150L,
+        )
+        assertTrue(cancelEvents.any { it.title.contains("已发起添加") })
+        assertEquals(WidgetPinTone.INFO, cancelEvents.last().tone)
+        assertTrue(cancelEvents.last().title.contains("未检测到「待办清单」添加到桌面"))
+        assertTrue(cancelEvents.last().showPermissionSettingsAction)
+    }
+
+    @Test
+    fun rapidRealDirectComposeUpdatesDoNotThrowConcurrentModification() = kotlinx.coroutines.runBlocking {
+        TodoWidgetUpdater.clearAllCaches()
+        TodoWidgetUpdater.directComposeOverride = null
+        val app = RuntimeEnvironment.getApplication() as TodoApplication
+        val appWidgetManager = AppWidgetManager.getInstance(app)
+        val shadowManager = shadowOf(appWidgetManager)
+        val todayKey = TodoDateUtils.todayKey()
+        val createdTasks = (1..5).mapNotNull { idx ->
+            app.repository.createTask(
+                title = "并发压测任务 $idx",
+                dueDateKey = todayKey,
+                myDayDate = todayKey,
+                important = idx % 2 == 0,
+            )
+        }
+        assertEquals(5, createdTasks.size)
+
+        val options = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 280)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 220)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 280)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 220)
+        }
+        val myDayId = shadowManager.createWidget(MyDayWidgetReceiver::class.java, R.layout.widget_loading)
+        val listId = shadowManager.createWidget(TodoListWidgetReceiver::class.java, R.layout.widget_loading)
+        val quickAddId = shadowManager.createWidget(QuickAddWidgetReceiver::class.java, R.layout.widget_loading)
+        @Suppress("DEPRECATION")
+        shadowManager.putWidgetInfo(
+            myDayId,
+            AppWidgetProviderInfo().apply { provider = ComponentName(app, MyDayWidgetReceiver::class.java) },
+        )
+        @Suppress("DEPRECATION")
+        shadowManager.putWidgetInfo(
+            listId,
+            AppWidgetProviderInfo().apply { provider = ComponentName(app, TodoListWidgetReceiver::class.java) },
+        )
+        @Suppress("DEPRECATION")
+        shadowManager.putWidgetInfo(
+            quickAddId,
+            AppWidgetProviderInfo().apply { provider = ComponentName(app, QuickAddWidgetReceiver::class.java) },
+        )
+        appWidgetManager.updateAppWidgetOptions(myDayId, options)
+        appWidgetManager.updateAppWidgetOptions(listId, options)
+        appWidgetManager.updateAppWidgetOptions(quickAddId, options)
+        shadowManager.setAlwaysRecreateViewsDuringUpdate(true)
+
+        fun isLoadingPlaceholder(view: View?): Boolean = view?.id == R.id.widget_loading_root
+
+        try {
+            repeat(15) { iteration ->
+                val ok = TodoWidgetUpdater.updateAllBounded(app, force = true, timeoutMs = 10_000L)
+                org.robolectric.shadows.ShadowLooper.idleMainLooper()
+                assertTrue("Expected updateAllBounded iteration $iteration to succeed without CME", ok)
+                assertFalse(
+                    "MyDay widget fell back to loading placeholder on iteration $iteration",
+                    isLoadingPlaceholder(shadowManager.getViewFor(myDayId)),
+                )
+                assertFalse(
+                    "List widget fell back to loading placeholder on iteration $iteration",
+                    isLoadingPlaceholder(shadowManager.getViewFor(listId)),
+                )
+                assertFalse(
+                    "QuickAdd widget fell back to loading placeholder on iteration $iteration",
+                    isLoadingPlaceholder(shadowManager.getViewFor(quickAddId)),
+                )
+            }
+        } finally {
+            createdTasks.forEach { app.repository.deleteTask(it.id) }
+            TodoWidgetUpdater.awaitIdle()
+            TodoWidgetUpdater.clearAllCaches()
+            shadowManager.setAlwaysRecreateViewsDuringUpdate(false)
+        }
+    }
+
+    @Test
+    fun placeholderSkeletonLayoutsAreRemoteViewsSafeInDayAndNightModes() {
+        val baseContext = RuntimeEnvironment.getApplication()
+        assertEquals(R.layout.widget_loading, TodoWidgetUpdater.placeholderLayoutFor(WidgetKind.LIST))
+        assertEquals(R.layout.widget_loading_my_day, TodoWidgetUpdater.placeholderLayoutFor(WidgetKind.MY_DAY))
+        assertEquals(R.layout.widget_loading_quick_add, TodoWidgetUpdater.placeholderLayoutFor(WidgetKind.QUICK_ADD))
+
+        val lightConfig = android.content.res.Configuration(baseContext.resources.configuration).apply {
+            uiMode = (uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                android.content.res.Configuration.UI_MODE_NIGHT_NO
+        }
+        val darkConfig = android.content.res.Configuration(baseContext.resources.configuration).apply {
+            uiMode = (uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK.inv()) or
+                android.content.res.Configuration.UI_MODE_NIGHT_YES
+        }
+        val lightContext = baseContext.createConfigurationContext(lightConfig)
+        val darkContext = baseContext.createConfigurationContext(darkConfig)
+
+        val lightSurface = androidx.core.content.ContextCompat.getColor(lightContext, R.color.widget_preview_surface)
+        val darkSurface = androidx.core.content.ContextCompat.getColor(darkContext, R.color.widget_preview_surface)
+        assertNotEquals("Widget surface color must adapt between light and dark mode", lightSurface, darkSurface)
+        val lightSkeleton = androidx.core.content.ContextCompat.getColor(lightContext, R.color.widget_skeleton_primary)
+        val darkSkeleton = androidx.core.content.ContextCompat.getColor(darkContext, R.color.widget_skeleton_primary)
+        assertNotEquals("Widget skeleton color must adapt between light and dark mode", lightSkeleton, darkSkeleton)
+
+        val allowedRemoteViewClasses = setOf<Class<*>>(
+            android.widget.LinearLayout::class.java,
+            android.widget.FrameLayout::class.java,
+            android.widget.ImageView::class.java,
+            android.widget.TextView::class.java,
+        )
+        fun assertRemoteViewsSafe(view: View) {
+            assertTrue(
+                "View class ${view.javaClass.name} must be RemoteViews-safe (never bare android.view.View)",
+                view.javaClass in allowedRemoteViewClasses,
+            )
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    assertRemoteViewsSafe(view.getChildAt(i))
+                }
+            }
+        }
+
+        for (kind in WidgetKind.entries) {
+            val layoutRes = TodoWidgetUpdater.placeholderLayoutFor(kind)
+            val lightRoot = android.view.LayoutInflater.from(lightContext).inflate(layoutRes, null)
+            val darkRoot = android.view.LayoutInflater.from(darkContext).inflate(layoutRes, null)
+            assertEquals("Light layout root id mismatch for $kind", R.id.widget_loading_root, lightRoot.id)
+            assertEquals("Dark layout root id mismatch for $kind", R.id.widget_loading_root, darkRoot.id)
+            assertRemoteViewsSafe(lightRoot)
+            assertRemoteViewsSafe(darkRoot)
         }
     }
 }

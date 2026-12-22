@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -124,6 +125,10 @@ object TodoWidgetUpdater {
     internal const val BROADCAST_DEADLINE_MS = 8_000L
 
     private val updaterScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Glance 1.1.1 runComposition() launches recomposition and RemoteViewsRoot.copy() as sibling
+    // coroutines inheriting the caller dispatcher; confining compose() to a single thread prevents
+    // ConcurrentModificationException on RemoteViewsRoot.children.
+    private val glanceComposeDispatcher = Dispatchers.Default.limitedParallelism(1)
     private val updateMutex = Mutex()
     private val refreshRequestLock = Any()
     private val ownershipLock = Any()
@@ -776,6 +781,12 @@ object TodoWidgetUpdater {
         }
     }
 
+    internal fun placeholderLayoutFor(kind: WidgetKind): Int = when (kind) {
+        WidgetKind.MY_DAY -> R.layout.widget_loading_my_day
+        WidgetKind.QUICK_ADD -> R.layout.widget_loading_quick_add
+        WidgetKind.LIST -> R.layout.widget_loading
+    }
+
     private fun clearVerifiedWidgetsOfKind(
         appContext: Context,
         appWidgetManager: AppWidgetManager,
@@ -787,7 +798,7 @@ object TodoWidgetUpdater {
                 .map { it.key }
         }
         for (appWidgetId in idsToClear) {
-            pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
+            pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId, kind)
         }
     }
 
@@ -795,10 +806,11 @@ object TodoWidgetUpdater {
         appContext: Context,
         appWidgetManager: AppWidgetManager,
         appWidgetId: Int,
+        kind: WidgetKind,
     ): Boolean = runCatching {
         appWidgetManager.updateAppWidget(
             appWidgetId,
-            RemoteViews(appContext.packageName, R.layout.widget_loading),
+            RemoteViews(appContext.packageName, placeholderLayoutFor(kind)),
         )
         synchronized(ownershipLock) {
             lastRenderedFingerprints.remove(appWidgetId)
@@ -831,12 +843,12 @@ object TodoWidgetUpdater {
 
         fun clearDisplayedIfAccountUnknownOrChanged() {
             if (sawStaleAccount || previousDisplayedUid == null || appWidgetId in managedSessionWidgetIds) {
-                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
+                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId, kind)
                 return
             }
             val currentUid = readActiveUidSafely(appContext)
             if (currentUid == null || previousDisplayedUid != currentUid) {
-                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
+                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId, kind)
             }
         }
 
@@ -932,16 +944,20 @@ object TodoWidgetUpdater {
             }
 
             val remoteViews = try {
-                withTimeout(DIRECT_COMPOSE_TIMEOUT_MS) {
-                    val override = directComposeOverride
-                    if (override != null) {
+                val override = directComposeOverride
+                if (override != null) {
+                    withTimeout(DIRECT_COMPOSE_TIMEOUT_MS) {
                         override(prepared.widget, appContext, glanceId, options)
-                    } else {
-                        prepared.widget.compose(
-                            context = appContext,
-                            id = glanceId,
-                            options = options,
-                        )
+                    }
+                } else {
+                    withContext(glanceComposeDispatcher) {
+                        withTimeout(DIRECT_COMPOSE_TIMEOUT_MS) {
+                            prepared.widget.compose(
+                                context = appContext,
+                                id = glanceId,
+                                options = options,
+                            )
+                        }
                     }
                 }
             } catch (err: CancellationException) {
@@ -959,6 +975,9 @@ object TodoWidgetUpdater {
             val activeUidNow = readActiveUidSafely(appContext)
             val uidChangedDuringCompose = activeUidNow == null || activeUidNow != prepared.fingerprint.activeUid
             if (remoteViews == null) {
+                if (!uidChangedDuringCompose && directComposeOverride == null && attempt == 0) {
+                    continue
+                }
                 lastRenderedFingerprints.remove(appWidgetId)
                 if (uidChangedDuringCompose) {
                     sawStaleAccount = true
@@ -971,7 +990,7 @@ object TodoWidgetUpdater {
             if (rejectedByGuard || uidChangedDuringCompose) {
                 // Clear any stale account content immediately before retrying so previous-account
                 // tasks never remain visible during the retry compose window.
-                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
+                pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId, kind)
                 enqueueFullRefreshRequest(force = false)
                 ensureFullRefreshRunning(appContext)
                 sawStaleAccount = true
@@ -1016,7 +1035,7 @@ object TodoWidgetUpdater {
             }
 
             // Active account changed while updateAppWidget() was publishing; clear immediately.
-            pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId)
+            pushNeutralPlaceholder(appContext, appWidgetManager, appWidgetId, kind)
             enqueueFullRefreshRequest(force = false)
             ensureFullRefreshRunning(appContext)
             sawStaleAccount = true
