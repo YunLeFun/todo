@@ -1,0 +1,150 @@
+name: Release Web (EdgeOne Pages)
+
+on:
+  push:
+    tags:
+      - 'web-v*'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target EdgeOne Pages environment
+        type: choice
+        options: [production, preview]
+        default: production
+      dry_run:
+        description: Validate, build, and upload artifact without deploying
+        type: boolean
+        default: false
+      skip_api_check:
+        description: Skip pre-flight todo-api /health check
+        type: boolean
+        default: false
+
+concurrency:
+  group: release-web-${{ inputs.environment || 'production' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-deploy:
+    name: Build & Deploy Web to EdgeOne Pages
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata & validate secrets
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+          INPUT_ENV: ${{ inputs.environment }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+        run: |
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if ! [[ "${REF_NAME}" =~ ^web-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Release tag must match web-v<major>.<minor>.<patch> (got: ${REF_NAME})" >&2
+              exit 1
+            fi
+            TARGET_ENV="production"
+            DRY_RUN="false"
+            RELEASE_LABEL="${REF_NAME}"
+          else
+            TARGET_ENV="${INPUT_ENV:-production}"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+            RELEASE_LABEL="manual-${COMMIT_SHA:0:7}"
+          fi
+
+          if [ "${DRY_RUN}" != "true" ] && [ -z "${EDGEONE_API_TOKEN}" ]; then
+            echo "Missing required secret EDGEONE_API_TOKEN. Create an API Token in the Tencent Cloud EdgeOne Makers console (China station) and add it to repository Secrets as EDGEONE_API_TOKEN." >&2
+            exit 1
+          fi
+
+          {
+            echo "environment=${TARGET_ENV}"
+            echo "dry_run=${DRY_RUN}"
+            echo "release_label=${RELEASE_LABEL}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Pre-flight API health check
+        if: steps.meta.outputs.environment == 'production' && inputs.skip_api_check != true
+        run: |
+          curl -fsS --max-time 10 https://todo-api.yunle.fun/health
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Lint, typecheck, test, and build Web
+        id: build
+        run: |
+          pnpm exec eslint apps/web
+          node scripts/sync-smart-add-routing.mjs --check
+          pnpm -C apps/web typecheck
+          pnpm -C apps/web test
+          pnpm -C apps/web build
+          for file in apps/web/dist/index.html apps/web/dist/edgeone.json apps/web/dist/sw.js; do
+            if [ ! -f "${file}" ]; then
+              echo "Expected build output missing: ${file}" >&2
+              exit 1
+            fi
+          done
+          ENTRY_ASSET="$(grep -oE '/assets/index-[A-Za-z0-9._-]+\.js' apps/web/dist/index.html | head -n 1)"
+          if [ -z "${ENTRY_ASSET}" ]; then
+            echo "Failed to detect built entry asset in apps/web/dist/index.html" >&2
+            exit 1
+          fi
+          echo "entry_asset=${ENTRY_ASSET}" >> "${GITHUB_OUTPUT}"
+          echo "Built entry asset: ${ENTRY_ASSET}"
+
+      - name: Upload Web build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: yunle-todo-web-${{ steps.meta.outputs.release_label }}
+          path: apps/web/dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Deploy to EdgeOne Pages
+        if: steps.meta.outputs.dry_run != 'true'
+        env:
+          EDGEONE_API_TOKEN: ${{ secrets.EDGEONE_API_TOKEN }}
+          EDGEONE_PAGES_API_REGION: china
+          EDGEONE_NO_DEPRECATION_WARNING: '1'
+          TARGET_ENV: ${{ steps.meta.outputs.environment }}
+        run: |
+          npx --yes edgeone@1.7.11 makers deploy apps/web/dist \
+            -n yunlefun-todo \
+            -e "${TARGET_ENV}" \
+            -a global \
+            --skip-ai-gateway-sync \
+            -t "${EDGEONE_API_TOKEN}"
+
+      - name: Verify live production deployment
+        if: steps.meta.outputs.dry_run != 'true' && steps.meta.outputs.environment == 'production'
+        env:
+          EXPECTED_ENTRY: ${{ steps.build.outputs.entry_asset }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            BODY="$(curl -fsS --max-time 10 "https://todo.yunle.fun/?_cb=$(date +%s)-${attempt}" || true)"
+            if printf '%s' "${BODY}" | grep -Fq "${EXPECTED_ENTRY}"; then
+              echo "Verified live todo.yunle.fun serves ${EXPECTED_ENTRY}"
+              exit 0
+            fi
+            echo "Attempt ${attempt}/6: waiting for ${EXPECTED_ENTRY} to propagate..."
+            sleep 5
+          done
+          echo "Timed out waiting for https://todo.yunle.fun/ to serve ${EXPECTED_ENTRY}" >&2
+          exit 1

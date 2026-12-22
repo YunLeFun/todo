@@ -204,7 +204,12 @@ pnpm macos:build
 
 ## 官方生产部署（`todo-api.yunle.fun` / Hono + PostgreSQL）
 
-官方线上仍保持分离架构：前端 SPA（`todo.yunle.fun`）部署在 EdgeOne Pages，后端（`todo-api.yunle.fun`）作为广州主机上的独立 Hono 容器对接现有 PostgreSQL `yunlefun_todos`（`todo_sync.*`）。
+官方线上仍保持分离架构：前端 SPA（`todo.yunle.fun`）部署在 EdgeOne Pages（直传项目 `yunlefun-todo`，**不直接关联 `main` 自动发布**，通过 [`.github/workflows/release-web.yml`](../.github/workflows/release-web.yml) 走 `web-v*` tag 或手动 `workflow_dispatch` 发布），后端（`todo-api.yunle.fun`）作为广州主机上的独立 Hono 容器对接现有 PostgreSQL `yunlefun_todos`（`todo_sync.*`）。
+
+> **官方 Web 发布流程**：
+> 1. 提前在仓库 **Settings → Secrets and variables → Actions** 配置 `EDGEONE_API_TOKEN`（从腾讯云中国站 EdgeOne Makers 控制台「API Token」创建）。
+> 2. 按顺序发版：**先执行 PostgreSQL 迁移 → 再升级并验收 `yunlefun-todo` 容器 → 最后触发 Web 发布**（推送 `web-v<major>.<minor>.<patch>` 标签，或在 GitHub Actions 手动运行 `Release Web (EdgeOne Pages)`）。
+> 3. Workflow 会在 `ubuntu-latest`（Node 24）执行 `todo-api` `/health` 预检、Web `eslint` / 路由同步校验 / `typecheck` / `test` / `build`、上传制品，然后指定 `EDGEONE_PAGES_API_REGION=china` 发布 `apps/web/dist` 至 `yunlefun-todo` 并校验线上入口资源哈希生效。
 
 广州生产环境由 Dokploy 的 `yunlefun-auth-hhup5l` 项目管理，Compose 文件位于 `/etc/dokploy/compose/yunlefun-auth-hhup5l/code/docker-compose.yml`。自 2026-12-16 起，认证与待办分别拥有独立网络空间。发布前核对 Dokploy 部署源和当前镜像，发布后从网关检查 `/health` 返回 200、匿名请求 `/v1/todos/sync` 返回 401，并验证账号状态查询。详见[认证发布与待办联动操作手册](https://github.com/YunLeFun/infra/blob/main/docs/runbook.md#广州认证发布与待办-api-联动)。
 
