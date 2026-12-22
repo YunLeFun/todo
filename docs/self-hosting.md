@@ -204,7 +204,7 @@ pnpm macos:build
 
 ## 官方生产部署（`todo-api.yunle.fun` / Hono + PostgreSQL）
 
-官方线上仍保持分离架构：前端 SPA（`todo.yunle.fun`）部署在 EdgeOne Makers（目标架构为绑定 `edgeone-release` 分支的 Git 关联项目 `yunlefun-todo-git`，关闭预览自动部署；不直接关联 `main`），通过 [`.github/workflows/release-web.yml`](../.github/workflows/release-web.yml) 走 `web-v*` tag 或手动 `workflow_dispatch`（仅限 `main` 分支）晋升发布；后端（`todo-api.yunle.fun`）作为广州主机上的独立 Hono 容器对接现有 PostgreSQL `yunlefun_todos`（`todo_sync.*`）。
+官方线上仍保持分离架构：前端 SPA（`todo.yunle.fun`）部署在 EdgeOne Makers（绑定 `edgeone-release` 分支的 Git 关联项目 `yunlefun-todo`，关闭预览自动部署；不直接关联 `main`），通过 [`.github/workflows/release-web.yml`](../.github/workflows/release-web.yml) 走 `web-v*` tag 或手动 `workflow_dispatch`（仅限 `main` 分支）晋升发布；后端（`todo-api.yunle.fun`）作为广州主机上的独立 Hono 容器对接现有 PostgreSQL `yunlefun_todos`（`todo_sync.*`）。
 
 > **官方 Web 发布流程（`web-v*` → `edgeone-release` → EdgeOne Makers）**：
 > 1. **顺序铁律**：**先执行 PostgreSQL 迁移 → 再升级并从大陆验收 `yunlefun-todo` 容器 → 最后晋升 Web**。
@@ -214,7 +214,6 @@ pnpm macos:build
 > 3. **双 Job 最小权限**：`validate` Job 以只读权限（`contents: read`、`persist-credentials: false`）校验标签/祖先关系及 Web `eslint` / 路由同步校验 / `typecheck` / `test` / `build` 并上传 14 天诊断制品；`promote` Job（`contents: write`）确认提交位于 `origin/main` 祖先链后，仅以 fast-forward 推送 `<sha>:refs/heads/edgeone-release`。
 > 4. **Makers 构建参数**：根目录 `./`、Node.js `24.18.0`、生产分支 `edgeone-release`、预览自动部署关闭、`installCommand` 为 `pnpm install --frozen-lockfile --filter @yunlefun/todo-web...`、`buildCommand` 为 `pnpm build`、`outputDirectory` 为 `apps/web/dist`；官方生产不配置 `VITE_TODO_*_ORIGIN` 覆盖变量，确保根 `edgeone.json` 的 CSP 与响应头规则一致生效。
 > 5. **验收与回滚**：GitHub Actions 通过仅代表已晋升至 `edgeone-release`（**Promoted**）；须在 EdgeOne Makers 确认构建成功并从大陆核验 `/`、`/assets/*.js`、`/sw.js`、`/manifest.webmanifest` 与 3 个回调路径的隐私响应头。紧急回滚走 Makers 控制台历史部署回滚；永久回滚在 `main` 上 `git revert` 后打新 `web-v*` 标签（严禁对 `edgeone-release` 强推）。重推相同 SHA 若需重建，直接在 Makers 控制台触发重部署。
-> 6. **迁移期说明**：旧直传项目 `yunlefun-todo` 与 `EDGEONE_API_TOKEN` 仅在 `todo.yunle.fun` 切绑至 `yunlefun-todo-git` 并完成验收后再撤销清理。
 
 广州生产环境由 Dokploy 的 `yunlefun-auth-hhup5l` 项目管理，Compose 文件位于 `/etc/dokploy/compose/yunlefun-auth-hhup5l/code/docker-compose.yml`。自 2026-12-16 起，认证与待办分别拥有独立网络空间。发布前核对 Dokploy 部署源和当前镜像，发布后从网关检查 `/health` 返回 200、匿名请求 `/v1/todos/sync` 返回 401，并验证账号状态查询。详见[认证发布与待办联动操作手册](https://github.com/YunLeFun/infra/blob/main/docs/runbook.md#广州认证发布与待办-api-联动)。
 
