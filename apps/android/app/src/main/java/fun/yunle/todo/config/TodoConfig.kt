@@ -27,6 +27,7 @@ object TodoConfig {
     val WEB_ORIGIN: String get() = activeServer ?: BuildConfig.TODO_WEB_ORIGIN.trim().trimEnd('/')
     val PRIVACY_POLICY_URL: String = BuildConfig.TODO_PRIVACY_POLICY_URL.trim()
     val ACCOUNT_MANAGEMENT_URL: String get() = activeServer?.let { "$it/api/auth/account" } ?: BuildConfig.TODO_ACCOUNT_MANAGEMENT_URL.trim()
+    val UPDATE_MANIFEST_URL: String = BuildConfig.TODO_ANDROID_UPDATE_MANIFEST_URL.trim()
     const val LOCAL_UID = "local"
 
     fun webActionUrl(action: String, webOrigin: String = WEB_ORIGIN): String? {

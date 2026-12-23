@@ -46,6 +46,10 @@ val todoRedirectUri = resolveTodoConfig("TODO_REDIRECT_URI", "$todoCallbackSchem
 val todoWebOrigin = resolveTodoConfigAllowEmpty("TODO_WEB_ORIGIN", "https://todo.yunle.fun").trimEnd('/')
 val todoPrivacyPolicyUrl = resolveTodoConfigAllowEmpty("TODO_PRIVACY_POLICY_URL", "https://www.yunle.fun/docs/privacy-policy")
 val todoAccountManagementUrl = resolveTodoConfigAllowEmpty("TODO_ACCOUNT_MANAGEMENT_URL", todoAuthOrigin)
+val todoAndroidUpdateManifestUrl = resolveTodoConfigAllowEmpty(
+    "TODO_ANDROID_UPDATE_MANIFEST_URL",
+    "https://dl.yunle.fun/todo/android-latest.json",
+)
 
 val parsedRedirectScheme = runCatching { URI(todoRedirectUri).scheme }.getOrNull()
 require(!parsedRedirectScheme.isNullOrBlank() && parsedRedirectScheme.equals(todoCallbackScheme, ignoreCase = true)) {
@@ -75,6 +79,7 @@ android {
         buildConfigField("String", "TODO_WEB_ORIGIN", "\"${escapeJavaLiteral(todoWebOrigin)}\"")
         buildConfigField("String", "TODO_PRIVACY_POLICY_URL", "\"${escapeJavaLiteral(todoPrivacyPolicyUrl)}\"")
         buildConfigField("String", "TODO_ACCOUNT_MANAGEMENT_URL", "\"${escapeJavaLiteral(todoAccountManagementUrl)}\"")
+        buildConfigField("String", "TODO_ANDROID_UPDATE_MANIFEST_URL", "\"${escapeJavaLiteral(todoAndroidUpdateManifestUrl)}\"")
     }
 
     signingConfigs {

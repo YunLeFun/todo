@@ -209,6 +209,7 @@ fun TodoHomeScreen(
     authManager: TodoAuthManager,
     sharedListsRepository: SharedListsRepository? = null,
     attachmentManager: TodoAttachmentManager? = null,
+    updateManager: `fun`.yunle.todo.update.AppUpdateManager? = null,
     pendingGuestMigrationPrompt: StateFlow<GuestMigrationPrompt?>? = null,
     initialTaskId: String? = null,
     onConsumedInitialTask: () -> Unit = {},
@@ -1412,6 +1413,7 @@ fun TodoHomeScreen(
             SyncInfoSheet(
                 authManager = authManager,
                 authSnapshot = authSnapshot,
+                updateManager = updateManager,
                 syncState = syncState,
                 activeUid = snapshot.activeUid,
                 pendingCount = snapshot.pendingMutationCount,
@@ -1593,6 +1595,34 @@ fun TodoHomeScreen(
                         Text("暂不导入")
                     }
                 },
+            )
+        }
+
+        val updateUiState = updateManager?.state?.collectAsState()?.value
+        val availableUpdate = updateUiState?.availableUpdate
+        if (
+            updateManager != null &&
+            updateUiState != null &&
+            updateUiState.showDialog &&
+            availableUpdate != null &&
+            activePrompt == null
+        ) {
+            AppUpdateDialog(
+                release = availableUpdate,
+                downloadState = updateUiState.downloadState,
+                onStartDownload = { updateManager.startDownloadAndInstall(context) },
+                onCancelDownload = { updateManager.cancelDownload() },
+                onOpenPermissionSettings = { updateManager.openUnknownSourcesSettings(context) },
+                onLaunchReadyInstall = { updateManager.launchReadyInstall(context) },
+                onOpenBrowser = { url ->
+                    try {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    } catch (_: Throwable) {
+                    }
+                },
+                onRemindLater = { updateManager.remindLater() },
+                onSkipVersion = { updateManager.skipAvailableUpdate() },
+                onDismiss = { updateManager.dismissDialog() },
             )
         }
     }
@@ -3416,6 +3446,7 @@ internal data class UsageHistory(
 private fun SyncInfoSheet(
     authManager: TodoAuthManager,
     authSnapshot: AuthSnapshot,
+    updateManager: `fun`.yunle.todo.update.AppUpdateManager? = null,
     syncState: SyncUiState,
     activeUid: String,
     pendingCount: Int,
@@ -3597,6 +3628,7 @@ private fun SyncInfoSheet(
         when (sheetPage) {
             "about" -> {
                 AboutSheetContent(
+                    updateManager = updateManager,
                     onBack = { sheetPage = "main" },
                     onDismiss = onDismiss,
                 )

@@ -88,6 +88,37 @@ jobs:
           cp "${APK_PATH}" "release-assets/yunle-todo.apk"
           cp "${APK_PATH}" "release-assets/yunle-todo-${{ steps.meta.outputs.tag }}.apk"
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
+          TAG="${{ steps.meta.outputs.tag }}" REPO="${GITHUB_REPOSITORY}" python3 - <<'PY'
+          import hashlib, json, os, re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          gradle_text = Path("apps/android/app/build.gradle.kts").read_text(encoding="utf-8")
+          code_match = re.search(r"versionCode\s*=\s*(\d+)", gradle_text)
+          name_match = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
+          if not code_match or not name_match:
+              raise SystemExit("Failed to read Android versionCode/versionName from build.gradle.kts")
+
+          apk_name = f"yunle-todo-{tag}.apk"
+          apk_sha = hashlib.sha256(Path("release-assets", apk_name).read_bytes()).hexdigest()
+          manifest = {
+              "schemaVersion": 1,
+              "tag": tag,
+              "versionName": name_match.group(1),
+              "versionCode": int(code_match.group(1)),
+              "apkFileName": apk_name,
+              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
+              "fallbackUrl": f"https://github.com/{repo}/releases/download/{tag}/yunle-todo.apk",
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "sha256": apk_sha,
+              "notes": "",
+          }
+          Path("release-assets/android-update.json").write_text(
+              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+              encoding="utf-8",
+          )
+          PY
 
       - name: Retain signed APK and checksums for this run
         uses: actions/upload-artifact@v4

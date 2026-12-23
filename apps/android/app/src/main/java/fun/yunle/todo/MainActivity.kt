@@ -29,6 +29,7 @@ class MainActivity : ComponentActivity() {
 
         val app = application as TodoApplication
         handleIncomingIntent(intent, app)
+        app.updateManager.scheduleAutomaticCheckIfDue()
 
         setContent {
             TodoTheme {
@@ -39,6 +40,7 @@ class MainActivity : ComponentActivity() {
                         authManager = app.authManager,
                         sharedListsRepository = app.sharedListsRepository,
                         attachmentManager = app.attachmentManager,
+                        updateManager = app.updateManager,
                         pendingGuestMigrationPrompt = app.pendingGuestMigrationPrompt,
                         initialTaskId = requestedTaskId,
                         onConsumedInitialTask = { requestedTaskId = null },
@@ -71,6 +73,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as TodoApplication
         app.refreshWidgets()
+        app.updateManager.onHostResumed(this)
         if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
             app.triggerBackgroundSync(debounceMs = 0L)
         }

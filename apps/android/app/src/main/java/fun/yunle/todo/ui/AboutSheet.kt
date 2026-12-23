@@ -28,9 +28,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import `fun`.yunle.todo.BuildConfig
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.update.AppUpdateManager
 
 internal data class YunleAppCatalogItem(
     val id: String,
@@ -151,11 +154,13 @@ internal object YunleAboutCatalog {
 
 @Composable
 internal fun AboutSheetContent(
+    updateManager: AppUpdateManager? = null,
     onBack: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
     var copiedOfficialAccountName by remember { mutableStateOf<String?>(null) }
+    val updateState = updateManager?.state?.collectAsState()?.value
 
     BackHandler(onBack = onBack)
 
@@ -247,6 +252,99 @@ internal fun AboutSheetContent(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
+                    }
+
+                    if (updateManager != null && updateState != null) {
+                        val available = updateState.availableUpdate
+                        val updateSubtitle = when {
+                            updateState.checking -> "正在检查更新…"
+                            available != null -> "发现新版本 v${available.versionName}，点击查看"
+                            !updateState.statusMessage.isNullOrBlank() -> updateState.statusMessage
+                            else -> "点击检查新版本"
+                        }
+                        val updateSubtitleColor = when {
+                            available != null && !updateState.checking -> MaterialTheme.colorScheme.primary
+                            updateState.statusIsError && !updateState.checking -> MaterialTheme.colorScheme.error
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !updateState.checking) {
+                                    if (available != null) {
+                                        updateManager.openAvailableUpdateDialog()
+                                    } else {
+                                        updateManager.checkForUpdates(manual = true)
+                                    }
+                                }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_sync),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "检查更新",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = updateSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = updateSubtitleColor,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            if (available != null && !updateState.checking) {
+                                Text(
+                                    text = "更新",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    updateManager.setAutomaticCheckEnabled(!updateState.automaticCheckEnabled)
+                                }
+                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
+                            ) {
+                                Text(
+                                    text = "自动检查更新",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                )
+                                Text(
+                                    text = "每天自动检查一次新版本",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Switch(
+                                checked = updateState.automaticCheckEnabled,
+                                onCheckedChange = { enabled ->
+                                    updateManager.setAutomaticCheckEnabled(enabled)
+                                },
+                            )
+                        }
                     }
 
                     if (TodoConfig.WEB_ORIGIN.isNotEmpty()) {
