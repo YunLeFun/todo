@@ -10,3 +10,8 @@ shellEmulator: true
 packages:
   - apps/web
   - apps/server
+
+overrides:
+  glob: '>=13.0.7'
+  katex: '>=0.18.2'
+  minimatch: '>=11.0.8'

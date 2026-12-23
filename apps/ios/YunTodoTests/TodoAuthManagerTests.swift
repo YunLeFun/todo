@@ -7,13 +7,28 @@ nonisolated final class TodoAuthManagerTests: XCTestCase {
     func testNativeContinuationOnlySendsProofForOfficialGuestFlow() throws {
         let manager = TodoAuthManager(storage: InMemoryAuthStorage())
         let url = try XCTUnwrap(manager.beginAuthUrl(expectedLoginUid: "alice"))
-        let req = try YunleNativeContinuation.makeRequest(uid: "alice", ticket: "opaque", url: url)
-        XCTAssertEqual(req.url?.absoluteString, "https://auth.yunle.fun/api/auth/native/continue")
-        let body = try JSONDecoder().decode([String: String].self, from: XCTUnwrap(req.httpBody))
-        XCTAssertEqual(Set(body.keys), ["uid", "ticket", "state", "nonce", "challenge"])
-        XCTAssertEqual(body["challenge"]?.count, 43)
+        var parts = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false))
+        let items = try XCTUnwrap(parts.queryItems)
+        parts.query = nil
+        func single(_ name: String) -> String? {
+            let values = items.filter { $0.name == name }
+            return values.count == 1 ? values.first?.value : nil
+        }
+        XCTAssertEqual(parts.string, "https://auth.yunle.fun/api/auth/oauth2/authorize")
+        XCTAssertEqual(single("client_id"), "todo-ios")
+        XCTAssertEqual(single("prompt"), "consent")
+        XCTAssertEqual(single("resource"), "https://todo-api.yunle.fun")
+        XCTAssertEqual(single("redirect_uri"), "fun.yunle.todo:/oauth/callback")
+        XCTAssertEqual(single("code_challenge_method"), "S256")
+        XCTAssertEqual(single("scope"), "openid profile offline_access todos:read todos:write")
+        XCTAssertFalse(single("state")?.isEmpty ?? true)
+        XCTAssertFalse(single("nonce")?.isEmpty ?? true)
+        XCTAssertEqual(single("code_challenge")?.count, 43)
+
         let other = try XCTUnwrap(manager.beginAuthUrl(switchAccount: true))
-        XCTAssertThrowsError(try YunleNativeContinuation.makeRequest(uid: "alice", ticket: "opaque", url: other))
+        let otherPrompt = URLComponents(url: other, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "prompt" }?.value
+        XCTAssertEqual(otherPrompt, "login consent select_account")
+        XCTAssertNotEqual(otherPrompt, "consent")
     }
 
     func testContinuationRejectsDifferentTodoSubjectBeforeSaving() async throws {

@@ -69,4 +69,4 @@ base64 -i /path/to/app.mobileprovision | tr -d '\n' | gh secret set APP_PROFILE_
 2. 进入云待办访客账号页，点「继续使用」后取消，再点一次并确认。两次均不应弹出网页。核对当前账号和待办归属，重启后验证独立续期。
 3. 用新授权分别验证云生退出、账号切换、安全设置撤销授权、超过 24 小时、断网和重复点击。失效时不得自动跳转，选择网页登录后若账号不同应拒绝写入。仅有旧版提示时应明确显示网页登录。
 
-云生和云待办暂时随源码附带公共 SDK 的 YunleNativeContinuation.swift，以兼容固定的 ylf 版本。更新到包含该文件的 SDK 时同时删除两端副本，并将请求组装测试迁至 SDK。
+`YunleNativeContinuation` 现由 `YunLeFun/ylf` 的 `YunleAuth` 直接提供，请求组装单元测试位于 SDK 仓库内；宿主仅验证发起授权 URL 的契约。

@@ -24,21 +24,21 @@
     "deploy": "wrangler deploy"
   },
   "dependencies": {
-    "@hono/node-server": "^2.1.12",
+    "@hono/node-server": "^2.1.13",
     "@yunlefun/auth": "0.7.0",
-    "hono": "^5.0.3",
+    "hono": "^5.0.5",
     "jose": "^6.3.1",
-    "openai": "7.76.0",
+    "openai": "7.82.1",
     "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261211.1",
-    "@electric-sql/pglite": "^0.6.3",
-    "@types/node": "^24.19.4",
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@electric-sql/pglite": "^0.6.4",
+    "@types/node": "^24.19.5",
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.16",
     "typescript": "^6.0.3",
     "vitest": "^5.1.2",
-    "wrangler": "^4.173.1"
+    "wrangler": "^4.177.0"
   }
 }
