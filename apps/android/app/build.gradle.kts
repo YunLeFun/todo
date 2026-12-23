@@ -157,6 +157,7 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
 
     implementation("fun.yunle:auth:0.6.0")
+    "directImplementation"("fun.yunle:updater:0.1.0")
     implementation("androidx.browser:browser:1.10.0")
     implementation("androidx.glance:glance-appwidget:1.2.0")
     implementation("androidx.glance:glance-material3:1.2.0")

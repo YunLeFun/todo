@@ -17,8 +17,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import `fun`.yunle.todo.update.AppUpdateDownloadState
-import `fun`.yunle.todo.update.AppUpdateRelease
+import `fun`.yunle.updater.AppUpdateDownloadState
+import `fun`.yunle.updater.AppUpdateRelease
 import java.util.Locale
 
 @Composable
@@ -57,9 +57,10 @@ internal fun AppUpdateDialog(
             ) {
                 when (downloadState) {
                     AppUpdateDownloadState.Idle -> {
-                        if (!release.notes.isNullOrBlank()) {
+                        val notesText = release.notes
+                        if (!notesText.isNullOrBlank()) {
                             Text(
-                                text = release.notes,
+                                text = notesText,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

@@ -28,3 +28,14 @@ if (providers.gradleProperty("useLocalYlfAuth").orNull == "true") {
         }
     }
 }
+
+if (providers.gradleProperty("useLocalYlfUpdater").orNull == "true") {
+    val localYlfAndroidUpdater = file("../../../ylf/packages/android-updater")
+    if (localYlfAndroidUpdater.isDirectory) {
+        includeBuild(localYlfAndroidUpdater) {
+            dependencySubstitution {
+                substitute(module("fun.yunle:updater")).using(project(":updater"))
+            }
+        }
+    }
+}
