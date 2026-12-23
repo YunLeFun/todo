@@ -415,7 +415,7 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
 
         var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
         await vm.ReloadSnapshotAsync();
-        vm.SelectFilter(TodoSmartFilter.All);
+        vm.SelectSmartFilter(TodoSmartFilter.All);
 
         vm.SortMode = TodoSortMode.Updated;
         Assert.Equal(
