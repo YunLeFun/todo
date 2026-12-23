@@ -31,6 +31,11 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+
       - name: Resolve release tag & validate signing secrets
         id: meta
         env:
@@ -53,6 +58,22 @@ jobs:
             exit 1
           fi
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+
+      - name: Validate R2 / S3 release configuration
+        id: r2_config
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
+          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
+          RELEASE_S3_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
+          RELEASE_S3_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
+          RELEASE_REQUIRE_R2: ${{ vars.RELEASE_REQUIRE_R2 }}
+        run: |
+          node scripts/publish-android-r2.mjs validate-r2-config \
+            --tag "${TAG}" \
+            --public-base-url https://dl.yunle.fun \
+            --app-prefix todo \
+            --github-output "${GITHUB_OUTPUT}"
 
       - name: Decode Android keystore
         env:
@@ -88,37 +109,18 @@ jobs:
           cp "${APK_PATH}" "release-assets/yunle-todo.apk"
           cp "${APK_PATH}" "release-assets/yunle-todo-${{ steps.meta.outputs.tag }}.apk"
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
-          TAG="${{ steps.meta.outputs.tag }}" REPO="${GITHUB_REPOSITORY}" python3 - <<'PY'
-          import hashlib, json, os, re
-          from pathlib import Path
-
-          tag = os.environ["TAG"]
-          repo = os.environ["REPO"]
-          gradle_text = Path("apps/android/app/build.gradle.kts").read_text(encoding="utf-8")
-          code_match = re.search(r"versionCode\s*=\s*(\d+)", gradle_text)
-          name_match = re.search(r'versionName\s*=\s*"([^"]+)"', gradle_text)
-          if not code_match or not name_match:
-              raise SystemExit("Failed to read Android versionCode/versionName from build.gradle.kts")
-
-          apk_name = f"yunle-todo-{tag}.apk"
-          apk_sha = hashlib.sha256(Path("release-assets", apk_name).read_bytes()).hexdigest()
-          manifest = {
-              "schemaVersion": 1,
-              "tag": tag,
-              "versionName": name_match.group(1),
-              "versionCode": int(code_match.group(1)),
-              "apkFileName": apk_name,
-              "apkUrl": f"https://github.com/{repo}/releases/download/{tag}/{apk_name}",
-              "fallbackUrl": f"https://github.com/{repo}/releases/download/{tag}/yunle-todo.apk",
-              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
-              "sha256": apk_sha,
-              "notes": "",
-          }
-          Path("release-assets/android-update.json").write_text(
-              json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
-              encoding="utf-8",
-          )
-          PY
+          EXTRA_ARGS=()
+          if [ "${{ steps.r2_config.outputs.r2_enabled }}" = "true" ]; then
+            EXTRA_ARGS+=(--r2-meta-dir r2-meta)
+          fi
+          node scripts/publish-android-r2.mjs generate-manifests \
+            --gradle apps/android/app/build.gradle.kts \
+            --assets-dir release-assets \
+            --tag "${{ steps.meta.outputs.tag }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --public-base-url https://dl.yunle.fun \
+            --app-prefix todo \
+            "${EXTRA_ARGS[@]}"
 
       - name: Retain signed APK and checksums for this run
         uses: actions/upload-artifact@v4
@@ -140,3 +142,25 @@ jobs:
               --title "云待办 ${TAG}" \
               --notes "在账号面板打开「同步服务」，填写自建 HTTPS 地址，检查并保存后完全重启应用。各服务数据独立保留。[下载其他平台](https://www.yunle.fun/apps/todo) · [自建指南](https://docs.yunle.fun/apps/todo)"
           fi
+
+      - name: Publish release artifacts & manifest to R2
+        if: steps.r2_config.outputs.r2_enabled == 'true'
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
+          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
+        run: |
+          node scripts/publish-android-r2.mjs publish-r2 \
+            --assets-dir release-assets \
+            --manifest r2-meta/android-latest.json \
+            --checksums r2-meta/SHA256SUMS.txt \
+            --tag "${TAG}" \
+            --bucket "${RELEASE_S3_BUCKET}" \
+            --endpoint "${RELEASE_S3_ENDPOINT}" \
+            --app-prefix todo \
+            --public-base-url https://dl.yunle.fun
