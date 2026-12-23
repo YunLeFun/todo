@@ -37,6 +37,12 @@ struct TaskListView: View {
     @State private var activeGroupQuickAddId: String? = nil
     @State private var groupQuickAddTitle: String = ""
     @State private var editMode: EditMode = .inactive
+    @State private var isMultiSelectMode: Bool = false
+    @State private var selectedTaskIds: Set<String> = []
+    @State private var isBatchMoveSheetPresented: Bool = false
+    @State private var isBatchDeleteConfirmPresented: Bool = false
+    @State private var isBatchActionRunning: Bool = false
+    @State private var isAddExistingSheetPresented: Bool = false
     @State private var pendingClearOverdueTaskIds: [String]? = nil
     @State private var coordinator = TaskCompletionCoordinator()
     @State private var externalCelebrationTriggers: [String: Int] = [:]
@@ -119,6 +125,31 @@ struct TaskListView: View {
             }
             : []
         let hasVisibleActiveTasks = filter == .planned ? !plannedDisplayedBuckets.isEmpty : !displayedActiveTasks.isEmpty
+        let visibleSelectableTaskIds: [String] = {
+            var ids: [String] = []
+            if filter == .planned {
+                ids.append(contentsOf: plannedDisplayedBuckets.flatMap { $0.tasks.map(\.id) })
+            } else if isTagGrouped && !groupedTagBuckets.isEmpty {
+                ids.append(contentsOf: groupedTagBuckets.flatMap { $0.items.map(\.id) })
+            } else {
+                ids.append(contentsOf: displayedActiveTasks.map(\.id))
+            }
+            if showCompleted {
+                ids.append(contentsOf: displayedCompletedTasks.map(\.id))
+            }
+            return Array(NSOrderedSet(array: ids)) as? [String] ?? ids
+        }()
+        let allVisibleSelected = !visibleSelectableTaskIds.isEmpty && Set(visibleSelectableTaskIds).isSubset(of: selectedTaskIds)
+        let selectedTaskObjects = snapshot.tasks.filter { selectedTaskIds.contains($0.id) }
+        let batchWillComplete = selectedTaskObjects.contains { !$0.value.isCompleted }
+        let batchWillAddMyDay = selectedTaskObjects.contains { !$0.value.isInMyDay(today: today) }
+        let batchWillMarkImportant = selectedTaskObjects.contains { !$0.value.isImportant }
+        let activeCustomList: TodoListItem? = {
+            if case let .customList(listId) = filter {
+                return snapshot.lists.first { $0.id == listId }
+            }
+            return nil
+        }()
         let listTitlesById = Dictionary(snapshot.lists.map { ($0.id, $0.value.title) }, uniquingKeysWith: { _, latest in latest })
         let showListChip: Bool = {
             if case .customList = filter { return false }
@@ -271,6 +302,12 @@ struct TaskListView: View {
                                 tagFilter = .all
                             }
                             .buttonStyle(.bordered)
+                        } else if activeCustomList != nil {
+                            Button("添加已有待办") {
+                                isAddExistingSheetPresented = true
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("ios_empty_add_existing_button")
                         }
                     }
                     .frame(maxWidth: .infinity)
@@ -411,7 +448,7 @@ struct TaskListView: View {
                             displayedSlice: displayedActiveTasks,
                             plannedHorizon: nil
                         )
-                        .moveDisabled(sortMode != .manual || !coordinator.lingerStore.isEmpty || tagFilter != .all)
+                        .moveDisabled(isMultiSelectMode || sortMode != .manual || !coordinator.lingerStore.isEmpty || tagFilter != .all)
                     }
                     .onMove { offsets, destination in
                         sortMode = .manual
@@ -457,13 +494,101 @@ struct TaskListView: View {
             await onSyncNow()
         }
         .bottomComposerBar {
-            QuickAddBar(
-                activeFilter: filter,
-                lists: snapshot.lists,
-                selectedTag: selectedTag,
-                availableTags: allWorkspaceTags,
-                onSubmit: onQuickAdd
-            )
+            ZStack {
+                QuickAddBar(
+                    activeFilter: filter,
+                    lists: snapshot.lists,
+                    selectedTag: selectedTag,
+                    availableTags: allWorkspaceTags,
+                    onSubmit: onQuickAdd
+                )
+                .opacity(isMultiSelectMode ? 0 : 1)
+                .allowsHitTesting(!isMultiSelectMode)
+                .accessibilityHidden(isMultiSelectMode)
+
+                if isMultiSelectMode {
+                    HStack(spacing: 4) {
+                        batchBarButton(
+                            title: batchWillComplete ? "完成" : "未完成",
+                            systemImage: batchWillComplete ? "checkmark.circle" : "arrow.uturn.backward",
+                            identifier: "ios_batch_complete",
+                            disabled: selectedTaskIds.isEmpty || isBatchActionRunning
+                        ) {
+                            let ids = Array(selectedTaskIds)
+                            let targetCompleted = batchWillComplete
+                            isBatchActionRunning = true
+                            Task {
+                                let count = await container.repository.batchSetTasksCompletedAsync(
+                                    taskIds: ids,
+                                    completed: targetCompleted,
+                                    today: today
+                                )
+                                isBatchActionRunning = false
+                                if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                                exitMultiSelect()
+                            }
+                        }
+                        batchBarButton(
+                            title: "移动",
+                            systemImage: "folder",
+                            identifier: "ios_batch_move",
+                            disabled: selectedTaskIds.isEmpty || isBatchActionRunning
+                        ) {
+                            isBatchMoveSheetPresented = true
+                        }
+                        batchBarButton(
+                            title: batchWillAddMyDay ? "今日" : "移出",
+                            systemImage: batchWillAddMyDay ? "sun.max" : "sun.max.slash",
+                            identifier: "ios_batch_myday",
+                            disabled: selectedTaskIds.isEmpty || isBatchActionRunning
+                        ) {
+                            let ids = Array(selectedTaskIds)
+                            let targetMyDay = batchWillAddMyDay
+                            isBatchActionRunning = true
+                            Task {
+                                let count = await container.repository.batchSetTasksMyDayAsync(
+                                    taskIds: ids,
+                                    inMyDay: targetMyDay,
+                                    today: today
+                                )
+                                isBatchActionRunning = false
+                                if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                                exitMultiSelect()
+                            }
+                        }
+                        batchBarButton(
+                            title: batchWillMarkImportant ? "重要" : "取消",
+                            systemImage: batchWillMarkImportant ? "star" : "star.slash",
+                            identifier: "ios_batch_important",
+                            disabled: selectedTaskIds.isEmpty || isBatchActionRunning
+                        ) {
+                            let ids = Array(selectedTaskIds)
+                            let targetImportant = batchWillMarkImportant
+                            isBatchActionRunning = true
+                            Task {
+                                let count = await container.repository.batchSetTasksImportantAsync(
+                                    taskIds: ids,
+                                    important: targetImportant
+                                )
+                                isBatchActionRunning = false
+                                if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                                exitMultiSelect()
+                            }
+                        }
+                        batchBarButton(
+                            title: "删除",
+                            systemImage: "trash",
+                            role: .destructive,
+                            identifier: "ios_batch_delete",
+                            disabled: selectedTaskIds.isEmpty || isBatchActionRunning
+                        ) {
+                            isBatchDeleteConfirmPresented = true
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                }
+            }
         }
         .navigationTitle(navigationTitle)
         .navigationBarTitleDisplayMode(.large)
@@ -481,6 +606,8 @@ struct TaskListView: View {
             groupQuickAddTitle = ""
             viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
             editMode = .inactive
+            exitMultiSelect()
+            isAddExistingSheetPresented = false
             coordinator.clearAll()
             externalCelebrationTriggers.removeAll()
         }
@@ -488,6 +615,8 @@ struct TaskListView: View {
             tagFilter = .all
             activeGroupQuickAddId = nil
             groupQuickAddTitle = ""
+            exitMultiSelect()
+            isAddExistingSheetPresented = false
             coordinator.clearAll()
             externalCelebrationTriggers.removeAll()
         }
@@ -499,6 +628,90 @@ struct TaskListView: View {
             let validCompletedIds = Set(latestTasks.filter(\.value.isCompleted).map(\.id))
             let activeIds = Set(latestTasks.filter { !$0.value.isCompleted }.map(\.id))
             coordinator.prune(validCompletedTaskIds: validCompletedIds, activeTaskIds: activeIds)
+        }
+        .onChange(of: visibleSelectableTaskIds) { _, nextVisible in
+            if isMultiSelectMode {
+                selectedTaskIds = selectedTaskIds.intersection(Set(nextVisible))
+            }
+        }
+        .confirmationDialog(
+            "删除选中的 \(selectedTaskIds.count) 条待办？",
+            isPresented: $isBatchDeleteConfirmPresented,
+            titleVisibility: .visible
+        ) {
+            Button("确认删除", role: .destructive) {
+                guard !isBatchActionRunning else { return }
+                let ids = Array(selectedTaskIds)
+                isBatchActionRunning = true
+                Task {
+                    let count = await container.repository.batchDeleteTasksAsync(taskIds: ids)
+                    isBatchActionRunning = false
+                    if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                    exitMultiSelect()
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("删除后将同步到其他设备，无法恢复。")
+        }
+        .sheet(isPresented: $isBatchMoveSheetPresented) {
+            NavigationStack {
+                List {
+                    Button("收集箱") {
+                        guard !isBatchActionRunning else { return }
+                        let ids = Array(selectedTaskIds)
+                        isBatchActionRunning = true
+                        isBatchMoveSheetPresented = false
+                        Task {
+                            let count = await container.repository.batchMoveTasksToListAsync(taskIds: ids, targetListId: nil)
+                            isBatchActionRunning = false
+                            if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                            exitMultiSelect()
+                        }
+                    }
+                    ForEach(snapshot.lists) { list in
+                        Button(list.value.title) {
+                            guard !isBatchActionRunning else { return }
+                            let ids = Array(selectedTaskIds)
+                            let targetId = list.id
+                            isBatchActionRunning = true
+                            isBatchMoveSheetPresented = false
+                            Task {
+                                let count = await container.repository.batchMoveTasksToListAsync(taskIds: ids, targetListId: targetId)
+                                isBatchActionRunning = false
+                                if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                                exitMultiSelect()
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("将 \(selectedTaskIds.count) 项移至…")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { isBatchMoveSheetPresented = false }
+                    }
+                }
+            }
+            .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $isAddExistingSheetPresented) {
+            if let activeCustomList {
+                AddExistingTasksSheet(
+                    targetList: activeCustomList,
+                    tasks: snapshot.tasks,
+                    lists: snapshot.lists
+                ) { ids in
+                    guard !isBatchActionRunning else { return }
+                    let targetId = activeCustomList.id
+                    isBatchActionRunning = true
+                    Task {
+                        let count = await container.repository.batchMoveTasksToListAsync(taskIds: ids, targetListId: targetId)
+                        isBatchActionRunning = false
+                        if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                    }
+                }
+            }
         }
         .confirmationDialog(
             "清除这 \(pendingClearOverdueTaskIds?.count ?? 0) 项已逾期任务的截止日期？",
@@ -532,7 +745,23 @@ struct TaskListView: View {
             }
 
             ToolbarItemGroup(placement: .topBarTrailing) {
-                if editMode == .active {
+                if isMultiSelectMode {
+                    Button(allVisibleSelected ? "取消全选" : "全选") {
+                        if allVisibleSelected {
+                            selectedTaskIds.removeAll()
+                        } else {
+                            selectedTaskIds = Set(visibleSelectableTaskIds)
+                        }
+                    }
+                    .disabled(visibleSelectableTaskIds.isEmpty)
+                    .accessibilityIdentifier("ios_multiselect_select_all")
+
+                    Button("完成") {
+                        exitMultiSelect()
+                    }
+                    .fontWeight(.semibold)
+                    .accessibilityIdentifier("ios_multiselect_done")
+                } else if editMode == .active {
                     Button("完成") {
                         withAnimation(.snappy) {
                             editMode = .inactive
@@ -586,6 +815,14 @@ struct TaskListView: View {
                             }
                         }
 
+                        if !visibleSelectableTaskIds.isEmpty {
+                            Button("多选待办", systemImage: "checklist") {
+                                isMultiSelectMode = true
+                                selectedTaskIds.removeAll()
+                            }
+                            .accessibilityIdentifier("ios_multiselect_button")
+                        }
+
                         if filter != .planned && activeTasks.count > 1 && tagFilter == .all && viewMode == .flat {
                             Button("调整顺序", systemImage: "arrow.up.arrow.down.square") {
                                 withAnimation(.snappy) {
@@ -597,6 +834,10 @@ struct TaskListView: View {
 
                         if case let .customList(listId) = filter {
                             Divider()
+                            Button("添加已有待办", systemImage: "text.badge.plus") {
+                                isAddExistingSheetPresented = true
+                            }
+                            .accessibilityIdentifier("ios_add_existing_button")
                             if let onCopyCustomListToShared {
                                 let copyLabel: String = switch authSnapshot.status {
                                 case .authenticated: "复制为共享清单"
@@ -648,6 +889,7 @@ struct TaskListView: View {
         let listTitle = task.value.listId.flatMap { listTitlesById[$0] }
         let inMyDay = task.value.isInMyDay()
         let isLingering = coordinator.lingerStore.contains(task.id)
+        let isSelected = selectedTaskIds.contains(task.id)
         TaskRowView(
             task: task,
             listTitle: listTitle,
@@ -656,6 +898,15 @@ struct TaskListView: View {
             isLingeringCompleted: isLingering,
             deferredError: snapshot.deferredTaskErrors[task.id],
             celebrationTrigger: externalCelebrationTriggers[task.id, default: 0],
+            isMultiSelectMode: isMultiSelectMode,
+            isMultiSelected: isSelected,
+            onToggleMultiSelect: {
+                if isSelected {
+                    selectedTaskIds.remove(task.id)
+                } else {
+                    selectedTaskIds.insert(task.id)
+                }
+            },
             onToggleComplete: {
                 handleToggleComplete(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)
             },
@@ -670,31 +921,35 @@ struct TaskListView: View {
                 }
             }
         )
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                triggerCompleteFromExternalAction(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)
-            } label: {
-                Label(
-                    (task.value.isCompleted || isLingering) ? "标为未完成" : "完成",
-                    systemImage: (task.value.isCompleted || isLingering) ? "arrow.uturn.backward" : "checkmark"
-                )
+        .swipeActions(edge: .leading, allowsFullSwipe: !isMultiSelectMode) {
+            if !isMultiSelectMode {
+                Button {
+                    triggerCompleteFromExternalAction(task, inDisplayedSlice: displayedSlice, plannedHorizon: plannedHorizon)
+                } label: {
+                    Label(
+                        (task.value.isCompleted || isLingering) ? "标为未完成" : "完成",
+                        systemImage: (task.value.isCompleted || isLingering) ? "arrow.uturn.backward" : "checkmark"
+                    )
+                }
+                .tint(TodoColors.accent)
             }
-            .tint(TodoColors.accent)
         }
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-            Button(role: .destructive) {
-                coordinator.discardLinger(taskId: task.id)
-                onDeleteTask(task)
-            } label: {
-                Label("删除", systemImage: "trash")
+            if !isMultiSelectMode {
+                Button(role: .destructive) {
+                    coordinator.discardLinger(taskId: task.id)
+                    onDeleteTask(task)
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+                Button {
+                    TodoFeedbackEngine.shared.playLightTap()
+                    onToggleMyDay(task)
+                } label: {
+                    Label(inMyDay ? "移出今天" : "我的一天", systemImage: inMyDay ? "sun.max.slash" : "sun.max")
+                }
+                .tint(TodoColors.importantAmber)
             }
-            Button {
-                TodoFeedbackEngine.shared.playLightTap()
-                onToggleMyDay(task)
-            } label: {
-                Label(inMyDay ? "移出今天" : "我的一天", systemImage: inMyDay ? "sun.max.slash" : "sun.max")
-            }
-            .tint(TodoColors.importantAmber)
         }
         .contextMenu {
             Button(
@@ -755,11 +1010,47 @@ struct TaskListView: View {
                 }
             }
             Divider()
+            Button("多选", systemImage: "checklist") {
+                isMultiSelectMode = true
+                selectedTaskIds = [task.id]
+            }
             Button("删除", systemImage: "trash", role: .destructive) {
                 coordinator.discardLinger(taskId: task.id)
                 onDeleteTask(task)
             }
         }
+    }
+
+    private func exitMultiSelect() {
+        isMultiSelectMode = false
+        selectedTaskIds.removeAll()
+        isBatchMoveSheetPresented = false
+        isBatchDeleteConfirmPresented = false
+    }
+
+    @ViewBuilder
+    private func batchBarButton(
+        title: String,
+        systemImage: String,
+        role: ButtonRole? = nil,
+        identifier: String,
+        disabled: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(role: role, action: action) {
+            VStack(spacing: 3) {
+                Image(systemName: systemImage)
+                    .font(.system(size: 17))
+                Text(title)
+                    .font(.caption2)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 4)
+        }
+        .disabled(disabled)
+        .accessibilityIdentifier(identifier)
+        .foregroundStyle(disabled ? Color.secondary.opacity(0.45) : (role == .destructive ? TodoColors.overdueRed : Color.primary))
     }
 
     private func requestClearOverdueDueDates(_ targets: [TodoTaskItem]) {

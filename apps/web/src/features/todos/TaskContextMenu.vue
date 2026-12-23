@@ -27,6 +27,7 @@ const emit = defineEmits<{
   setDueDate: [taskId: string, dueDate: string | null]
   moveToList: [taskId: string, listId: string | null]
   requestDelete: [taskId: string]
+  enterMultiSelect: [taskId: string]
 }>()
 
 const store = useTodoStore()
@@ -296,6 +297,19 @@ function act(fn: (taskId: string) => void) {
           <span class="i-lucide-folder-input text-fg-muted shrink-0 size-4" />
           <span class="flex-1">移动到清单</span>
           <span class="i-lucide-chevron-right text-fg-muted shrink-0 size-3.5" />
+        </button>
+
+        <div class="my-1 bg-border h-px" role="separator" />
+
+        <button
+          type="button"
+          role="menuitem"
+          data-testid="task-menu-multiselect"
+          class="text-xs px-2.5 py-2 text-left outline-none rounded-ylf-xs flex gap-2 w-full cursor-pointer items-center focus-visible:bg-bg-soft hover:bg-bg-soft"
+          @click="act(id => emit('enterMultiSelect', id))"
+        >
+          <span class="i-lucide-list-checks text-fg-muted shrink-0 size-4" />
+          <span>多选待办</span>
         </button>
 
         <div class="my-1 bg-border h-px" role="separator" />

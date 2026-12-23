@@ -957,6 +957,56 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
           },
         },
       },
+      '/v1/integrations/microsoft-todo/repair-timestamps': {
+        post: {
+          tags: ['Integrations'],
+          summary: '使用短时内存令牌无损回填已导入微软 To Do 任务的创建/修改时间',
+          description: '免费开放（无会员门禁）。服务端使用短时只读 Graph 访问令牌读取清单任务时间，自行派生主 ID 与旧 CLI 稳定 ID，仅推进 `change_seq` 不递增 `version`：`createdAt` 仅在为空时写入，`updatedAt` 仅在 `version === 1` 时修正，墓碑任务与无变更任务保持跳过。',
+          operationId: 'repairMicrosoftTodoTimestamps',
+          security: [
+            { bearerAuth: [] },
+            {
+              oauth2: ['todos:write'],
+            },
+          ],
+          requestBody: {
+            required: true,
+            content: {
+              'application/json': {
+                schema: { $ref: '#/components/schemas/MicrosoftTimestampRepairRequest' },
+              },
+            },
+          },
+          responses: {
+            200: {
+              description: '时间戳无损回填结果',
+              headers: subjectHeaderRef,
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/MicrosoftTimestampRepairReport' },
+                },
+              },
+            },
+            400: {
+              description: '请求参数或令牌格式无效',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            501: {
+              description: '当前存储后端不支持时间戳回填',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            ...standardAuthErrors,
+          },
+        },
+      },
       '/v1/integrations/microsoft-todo': {
         delete: {
           tags: ['Integrations'],
@@ -2551,6 +2601,13 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 { type: 'null' },
               ],
             },
+            createdAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+              description: '服务端持有的不可变创建时间（UTC ISO-8601）；历史迁移前记录为 null',
+            },
             updatedAt: { type: 'string', format: 'date-time' },
             deletedAt: {
               oneOf: [
@@ -2579,6 +2636,13 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                 { $ref: '#/components/schemas/TodoTaskValue' },
                 { type: 'null' },
               ],
+            },
+            createdAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+              description: '服务端持有的不可变创建时间（UTC ISO-8601）；历史迁移前记录为 null',
             },
             updatedAt: { type: 'string', format: 'date-time' },
             deletedAt: {
@@ -2704,6 +2768,20 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             kind: { type: 'string', const: 'list' },
             version: { type: 'integer', const: 0 },
             value: { $ref: '#/components/schemas/TodoListValue' },
+            createdAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+              description: '可选历史创建时间（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断）',
+            },
+            updatedAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+              description: '可选历史修改时间（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断）',
+            },
           },
         },
         ImportTaskMutationItem: {
@@ -2721,6 +2799,20 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             kind: { type: 'string', const: 'task' },
             version: { type: 'integer', const: 0 },
             value: { $ref: '#/components/schemas/TodoImportTaskValue' },
+            createdAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+              description: '可选历史创建时间（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断）',
+            },
+            updatedAt: {
+              oneOf: [
+                { type: 'string', format: 'date-time' },
+                { type: 'null' },
+              ],
+              description: '可选历史修改时间（不晚于服务端当前时间 + 5 分钟，超出当前时间部分按当前时间截断）',
+            },
           },
         },
         ImportMutationItem: {
@@ -2999,6 +3091,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
             oversizedTasks: { type: 'integer', minimum: 0 },
             importedAttachments: { type: 'integer', minimum: 0 },
             skippedAttachments: { type: 'integer', minimum: 0 },
+            repairedTasks: { type: 'integer', minimum: 0 },
           },
         },
         MicrosoftTodoStatus: {
@@ -3093,6 +3186,31 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
                   },
                 },
               },
+            },
+          },
+        },
+        MicrosoftTimestampRepairRequest: {
+          type: 'object',
+          required: ['msAccessToken', 'msListIds'],
+          properties: {
+            msAccessToken: { type: 'string', minLength: 1, maxLength: 8192 },
+            msListIds: {
+              type: 'array',
+              minItems: 1,
+              maxItems: 200,
+              items: { type: 'string', minLength: 1, maxLength: 512 },
+            },
+          },
+        },
+        MicrosoftTimestampRepairReport: {
+          type: 'object',
+          required: ['repairedCount', 'skippedCount', 'repairedTaskIds'],
+          properties: {
+            repairedCount: { type: 'integer', minimum: 0 },
+            skippedCount: { type: 'integer', minimum: 0 },
+            repairedTaskIds: {
+              type: 'array',
+              items: { type: 'string', format: 'uuid' },
             },
           },
         },

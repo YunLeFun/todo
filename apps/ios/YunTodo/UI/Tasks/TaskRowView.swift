@@ -8,6 +8,9 @@ struct TaskRowView: View {
     let isLingeringCompleted: Bool
     let deferredError: String?
     let celebrationTrigger: Int
+    let isMultiSelectMode: Bool
+    let isMultiSelected: Bool
+    let onToggleMultiSelect: (() -> Void)?
     let onToggleComplete: () -> Void
     let onToggleImportant: () -> Void
     let onTap: () -> Void
@@ -21,6 +24,9 @@ struct TaskRowView: View {
         isLingeringCompleted: Bool = false,
         deferredError: String? = nil,
         celebrationTrigger: Int = 0,
+        isMultiSelectMode: Bool = false,
+        isMultiSelected: Bool = false,
+        onToggleMultiSelect: (() -> Void)? = nil,
         onToggleComplete: @escaping () -> Void,
         onToggleImportant: @escaping () -> Void,
         onTap: @escaping () -> Void,
@@ -33,6 +39,9 @@ struct TaskRowView: View {
         self.isLingeringCompleted = isLingeringCompleted
         self.deferredError = deferredError
         self.celebrationTrigger = celebrationTrigger
+        self.isMultiSelectMode = isMultiSelectMode
+        self.isMultiSelected = isMultiSelected
+        self.onToggleMultiSelect = onToggleMultiSelect
         self.onToggleComplete = onToggleComplete
         self.onToggleImportant = onToggleImportant
         self.onTap = onTap
@@ -71,6 +80,9 @@ struct TaskRowView: View {
             isLingeringCompleted: isLingeringCompleted,
             hasMeta: hasMeta,
             celebrationTrigger: celebrationTrigger,
+            isMultiSelectMode: isMultiSelectMode,
+            isMultiSelected: isMultiSelected,
+            onToggleMultiSelect: onToggleMultiSelect,
             onToggleComplete: onToggleComplete,
             onToggleImportant: onToggleImportant,
             onTap: onTap

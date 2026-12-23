@@ -11,6 +11,9 @@ struct TaskRowChrome<Metadata: View>: View {
     let starAccessibilityLabel: String
     let checkboxSize: CGFloat
     let checkboxHitTargetSize: CGFloat
+    let isMultiSelectMode: Bool
+    let isMultiSelected: Bool
+    let onToggleMultiSelect: (() -> Void)?
     let onToggleComplete: () -> Void
     let onToggleImportant: () -> Void
     let onTap: (() -> Void)?
@@ -29,6 +32,9 @@ struct TaskRowChrome<Metadata: View>: View {
         starAccessibilityLabel: String? = nil,
         checkboxSize: CGFloat? = nil,
         checkboxHitTargetSize: CGFloat? = nil,
+        isMultiSelectMode: Bool = false,
+        isMultiSelected: Bool = false,
+        onToggleMultiSelect: (() -> Void)? = nil,
         onToggleComplete: @escaping () -> Void,
         onToggleImportant: @escaping () -> Void,
         onTap: (() -> Void)? = nil,
@@ -49,6 +55,9 @@ struct TaskRowChrome<Metadata: View>: View {
         self.checkboxSize = checkboxSize ?? MacTaskRowMetrics.checkboxSize
         self.checkboxHitTargetSize = checkboxHitTargetSize ?? MacTaskRowMetrics.controlSize
         #endif
+        self.isMultiSelectMode = isMultiSelectMode
+        self.isMultiSelected = isMultiSelected
+        self.onToggleMultiSelect = onToggleMultiSelect
         self.onToggleComplete = onToggleComplete
         self.onToggleImportant = onToggleImportant
         self.onTap = onTap
@@ -90,58 +99,81 @@ struct TaskRowChrome<Metadata: View>: View {
         .contentShape(Rectangle())
 
         HStack(alignment: centerAlignment, spacing: horizontalSpacing) {
-            TaskCompletionCheckbox(
-                isCompleted: isVisuallyCompleted,
-                accentColor: TodoColors.accent,
-                size: checkboxSize,
-                hitTargetSize: checkboxHitTargetSize,
-                isImportant: isImportant,
-                celebrationStyle: .firework,
-                celebrationTrigger: celebrationTrigger,
-                accessibilityLabel: checkboxAccessibilityLabel,
-                action: onToggleComplete
-            )
+            if isMultiSelectMode {
+                Button {
+                    onToggleMultiSelect?()
+                } label: {
+                    Image(systemName: isMultiSelected ? "checkmark.circle.fill" : "circle")
+                        .font(.system(size: checkboxSize))
+                        .foregroundStyle(isMultiSelected ? TodoColors.accent : Color.secondary.opacity(0.65))
+                        .frame(width: checkboxHitTargetSize, height: checkboxHitTargetSize)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(isMultiSelected ? "取消选中「\(title)」" : "选中「\(title)」")
 
-            if let onTap {
-                Button(action: onTap) {
+                Button {
+                    onToggleMultiSelect?()
+                } label: {
                     titleAndMeta
                 }
                 .foregroundStyle(.primary)
-                .opacity(isLingeringCompleted ? 0.62 : 1.0)
-                .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
+                .buttonStyle(.plain)
                 .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
             } else {
-                titleAndMeta
+                TaskCompletionCheckbox(
+                    isCompleted: isVisuallyCompleted,
+                    accentColor: TodoColors.accent,
+                    size: checkboxSize,
+                    hitTargetSize: checkboxHitTargetSize,
+                    isImportant: isImportant,
+                    celebrationStyle: .firework,
+                    celebrationTrigger: celebrationTrigger,
+                    accessibilityLabel: checkboxAccessibilityLabel,
+                    action: onToggleComplete
+                )
+
+                if let onTap {
+                    Button(action: onTap) {
+                        titleAndMeta
+                    }
+                    .foregroundStyle(.primary)
                     .opacity(isLingeringCompleted ? 0.62 : 1.0)
                     .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
-            }
+                    .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                } else {
+                    titleAndMeta
+                        .opacity(isLingeringCompleted ? 0.62 : 1.0)
+                        .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
+                }
 
-            Button {
-                TodoFeedbackEngine.shared.playLightTap()
-                onToggleImportant()
-            } label: {
-                #if os(iOS)
-                Image(systemName: isImportant ? "star.fill" : "star")
-                    .font(.system(size: min(starIconSize, 26)))
-                    .foregroundStyle(isImportant ? TodoColors.importantAmber : Color.secondary.opacity(0.65))
-                    .contentTransition(.symbolEffect(.replace))
-                    .frame(width: 44, height: 44)
-                    .contentShape(Rectangle())
+                Button {
+                    TodoFeedbackEngine.shared.playLightTap()
+                    onToggleImportant()
+                } label: {
+                    #if os(iOS)
+                    Image(systemName: isImportant ? "star.fill" : "star")
+                        .font(.system(size: min(starIconSize, 26)))
+                        .foregroundStyle(isImportant ? TodoColors.importantAmber : Color.secondary.opacity(0.65))
+                        .contentTransition(.symbolEffect(.replace))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                    #else
+                    MacTaskStarLabel(isImportant: isImportant)
+                    #endif
+                }
+                #if os(macOS)
+                .buttonStyle(.plain)
                 #else
-                MacTaskStarLabel(isImportant: isImportant)
+                .buttonStyle(.borderless)
+                #endif
+                .opacity(isLingeringCompleted ? 0.62 : 1.0)
+                .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
+                .accessibilityLabel(starAccessibilityLabel)
+                #if os(macOS)
+                .help(isImportant ? "取消重要" : "标为重要")
                 #endif
             }
-            #if os(macOS)
-            .buttonStyle(.plain)
-            #else
-            .buttonStyle(.borderless)
-            #endif
-            .opacity(isLingeringCompleted ? 0.62 : 1.0)
-            .animation(.easeInOut(duration: 0.24), value: isLingeringCompleted)
-            .accessibilityLabel(starAccessibilityLabel)
-            #if os(macOS)
-            .help(isImportant ? "取消重要" : "标为重要")
-            #endif
         }
         #if os(iOS)
         .listRowInsets(EdgeInsets(top: 2, leading: 6, bottom: 2, trailing: 6))

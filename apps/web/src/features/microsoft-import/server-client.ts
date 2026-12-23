@@ -5,11 +5,23 @@ export interface ServerMsSyncSummary {
   syncedAt: string
   newLists: number
   newTasks: number
+  repairedTasks?: number
   skippedDuplicates: number
   filteredCompleted: number
   oversizedTasks: number
   importedAttachments?: number
   skippedAttachments?: number
+}
+
+export interface MicrosoftTimestampRepairRequest {
+  msAccessToken: string
+  msListIds: string[]
+}
+
+export interface MicrosoftTimestampRepairReport {
+  repairedCount: number
+  skippedCount: number
+  repairedTaskIds: string[]
 }
 
 export interface MicrosoftAttachmentTransferRequest {
@@ -178,6 +190,26 @@ export function transferMicrosoftAttachments(
   return requestServerMsJson<MicrosoftAttachmentTransferReport>(
     config,
     '/transfer-attachments',
+    accessToken,
+    {
+      method: 'POST',
+      body,
+      signal,
+    },
+    fetchImpl,
+  )
+}
+
+export function repairMicrosoftTimestamps(
+  config: Pick<AuthConfig, 'apiOrigin'>,
+  accessToken: string,
+  body: MicrosoftTimestampRepairRequest,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<MicrosoftTimestampRepairReport> {
+  return requestServerMsJson<MicrosoftTimestampRepairReport>(
+    config,
+    '/repair-timestamps',
     accessToken,
     {
       method: 'POST',

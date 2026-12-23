@@ -106,6 +106,9 @@ function toMsLastSyncSummary(summary: ServerMsSyncSummary | null, cloudSynced: b
       : parsedMs,
     newLists: summary.newLists,
     newTasks: summary.newTasks,
+    ...(typeof summary.repairedTasks === 'number' && summary.repairedTasks > 0
+      ? { repairedTasks: summary.repairedTasks }
+      : {}),
     skippedDuplicates: summary.skippedDuplicates,
     filteredCompleted: summary.filteredCompleted,
     oversizedTasks: summary.oversizedTasks,
@@ -117,7 +120,14 @@ export function formatMsSyncSuccessToast(
   summary: MsLastSyncSummary,
   rejectedCount: number = 0,
 ): MsSyncToastPayload {
+  const repaired = summary.repairedTasks ?? 0
   if (summary.newTasks === 0 && summary.newLists === 0) {
+    if (repaired > 0) {
+      return {
+        message: `已无损补齐 ${repaired} 条历史待办的创建/修改时间`,
+        tone: 'success',
+      }
+    }
     if (summary.oversizedTasks > 0) {
       return {
         message: `微软 To Do 暂无可导入的新增待办（${summary.oversizedTasks} 条因体积超限已跳过）`,
@@ -136,6 +146,8 @@ export function formatMsSyncSuccessToast(
 
   if (summary.newTasks > 0 && summary.newLists > 0)
     message += `（含 ${summary.newLists} 个新清单）`
+  if (repaired > 0)
+    message += `，并补齐 ${repaired} 条历史时间`
 
   if (rejectedCount > 0) {
     message += `，${rejectedCount} 条未通过云端校验`

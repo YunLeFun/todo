@@ -471,12 +471,52 @@ export async function validateMutationRequest(
   }
 }
 
+const ISO_IMPORT_TS_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i
+const HAS_TZ_SUFFIX_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i
+export const MAX_IMPORT_FUTURE_SKEW_MS = 5 * 60_000
+
+/**
+ * Parse and normalize an optional ISO-8601 timestamp for import/repair paths into canonical UTC
+ * `YYYY-MM-DDTHH:mm:ss.sssZ`. Rejects malformed or far-future timestamps (> now + 5m) and clamps
+ * minor clock skew within `(now, now + 5m]` to `now`.
+ */
+export function normalizeOptionalImportTimestamp(
+  raw: unknown,
+  fieldName: string,
+  nowMs: number = Date.now(),
+): string | null {
+  if (raw === undefined || raw === null)
+    return null
+  if (typeof raw !== 'string')
+    throw new MutationValidationError(400, 'invalid_timestamp', `${fieldName} 必须是有效的 ISO-8601 时间字符串`)
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  const match = ISO_IMPORT_TS_RE.exec(trimmed)
+  if (!match)
+    throw new MutationValidationError(400, 'invalid_timestamp', `${fieldName} 必须是有效的 ISO-8601 时间字符串`)
+  const frac = match[7]
+    ? `.${match[7].slice(0, 3).padEnd(3, '0')}`
+    : ''
+  const tz = HAS_TZ_SUFFIX_RE.test(trimmed)
+    ? match[8]
+    : 'Z'
+  const normalized = `${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${frac}${tz}`
+  const parsedMs = Date.parse(normalized)
+  if (!Number.isFinite(parsedMs))
+    throw new MutationValidationError(400, 'invalid_timestamp', `${fieldName} 必须是有效的 ISO-8601 时间字符串`)
+  if (parsedMs > nowMs + MAX_IMPORT_FUTURE_SKEW_MS)
+    throw new MutationValidationError(400, 'invalid_timestamp', `${fieldName} 不能晚于当前时间`)
+  const clampedMs = Math.min(parsedMs, nowMs)
+  return new Date(clampedMs).toISOString()
+}
+
 /**
  * Parse and validate a `/v1/todos/import/preview` or `/v1/todos/import/apply` payload.
  */
 export async function validateImportRequest(
   rawBody: unknown,
-  options: { isWebClient?: boolean, dialect?: 'postgres' | 'sqlite' | 'd1' } = {},
+  options: { isWebClient?: boolean, dialect?: 'postgres' | 'sqlite' | 'd1', nowMs?: number } = {},
 ): Promise<ValidatedImportRecord[]> {
   if (!isPlainObject(rawBody))
     throw new MutationValidationError(400, 'invalid_import', '请求体必须是 JSON 对象')
@@ -484,6 +524,8 @@ export async function validateImportRequest(
   const mutations = rawBody.mutations
   if (!Array.isArray(mutations) || !mutations.length || mutations.length > MAX_IMPORT_RECORDS)
     throw new MutationValidationError(400, 'invalid_import', `导入批次数必须在 1 到 ${MAX_IMPORT_RECORDS} 之间`)
+
+  const nowMs = options.nowMs ?? Date.now()
 
   const recordIds = new Set<string>()
   const mutationIds = new Set<string>()
@@ -587,6 +629,11 @@ export async function validateImportRequest(
       hasExplicitGroup: kind === 'list' && 'group' in rawValue,
     })
 
+    let itemCreatedAt = normalizeOptionalImportTimestamp(item.createdAt, 'createdAt', nowMs)
+    const itemUpdatedAt = normalizeOptionalImportTimestamp(item.updatedAt, 'updatedAt', nowMs)
+    if (itemCreatedAt !== null && itemUpdatedAt !== null && Date.parse(itemCreatedAt) > Date.parse(itemUpdatedAt))
+      itemCreatedAt = itemUpdatedAt
+
     wireRecords.push({
       id: recordId,
       mutationId: requestId,
@@ -607,6 +654,12 @@ export async function validateImportRequest(
       rawValue: pgValue,
       listId,
       requestHash,
+      ...(itemCreatedAt !== null
+        ? { createdAt: itemCreatedAt }
+        : {}),
+      ...(itemUpdatedAt !== null
+        ? { updatedAt: itemUpdatedAt }
+        : {}),
     })
   }
 

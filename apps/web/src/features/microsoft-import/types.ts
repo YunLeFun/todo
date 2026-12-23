@@ -131,6 +131,7 @@ export interface MsLastSyncSummary {
   syncedAt: number
   newLists: number
   newTasks: number
+  repairedTasks?: number
   skippedDuplicates: number
   filteredCompleted: number
   oversizedTasks: number
@@ -173,13 +174,23 @@ export interface MsImportListSummary {
   activeTasks: number
   completedTasks: number
   newTasks: number
+  repairableTasks: number
   skippedDuplicates: number
   oversizedTasks: number
 }
 
 export type MsImportRecordInput
-  = | { id: string, kind: 'list', value: TodoListValue }
-    | { id: string, kind: 'task', value: TodoTaskValue }
+  = | { id: string, kind: 'list', value: TodoListValue, createdAt?: string | null, updatedAt?: string | null }
+    | { id: string, kind: 'task', value: TodoTaskValue, createdAt?: string | null, updatedAt?: string | null }
+
+export interface MsTimestampRepairTarget {
+  targetTaskId: string
+  msListId: string
+  msTaskId: string
+  createdAt: string | null
+  updatedAt: string | null
+  repairUpdatedAt: boolean
+}
 
 export interface MsAttachmentTarget {
   targetTaskId: string
@@ -198,4 +209,5 @@ export interface MsImportPlan {
   oversizedTaskTitles: string[]
   listSummaries: MsImportListSummary[]
   attachmentTargets: MsAttachmentTarget[]
+  repairTargets: MsTimestampRepairTarget[]
 }

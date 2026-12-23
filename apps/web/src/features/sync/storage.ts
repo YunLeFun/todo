@@ -1,4 +1,4 @@
-import type { PartitionMeta, QueuedMutation, TodoRecord } from './types'
+import type { PartitionMeta, QueuedMutation, TodoRecord, TodoTaskValue } from './types'
 
 const DB_NAME = 'yunlefun-todo-v1'
 const DB_VERSION = 2
@@ -21,6 +21,8 @@ export interface StorageBatchItem {
   mutation: QueuedMutation
   optimisticRecord: TodoRecord
   createOnly?: boolean
+  requireActiveListId?: string
+  requireEmptyList?: boolean
   buildValue?: (persisted: TodoRecord | null) => TodoRecord['value'] | undefined
 }
 
@@ -368,6 +370,35 @@ export function createIndexedDbStorage(dbName: string = DB_NAME): TodoStorage {
             continue
           }
 
+          if (item.requireActiveListId) {
+            const listRow = (await requestPromise(recordsStore.get([
+              uid,
+              item.requireActiveListId.toLowerCase(),
+            ]))) as StoredRecordRow | undefined
+            if (!listRow || listRow.kind !== 'list' || listRow.deletedAt !== null) {
+              skippedMutationIds.add(item.mutation.mutationId)
+              results.push({ created: false, mutation: null, record: null })
+              continue
+            }
+          }
+
+          if (item.requireEmptyList) {
+            const targetListId = item.optimisticRecord.id.toLowerCase()
+            const allUidRows = (await requestPromise(recordsStore.index('by_uid').getAll(uid))) as StoredRecordRow[]
+            const hasActiveMember = allUidRows.some(
+              row => row.kind === 'task'
+                && row.deletedAt === null
+                && row.value !== null
+                && typeof (row.value as TodoTaskValue).listId === 'string'
+                && (row.value as TodoTaskValue).listId!.toLowerCase() === targetListId,
+            )
+            if (hasActiveMember) {
+              skippedMutationIds.add(item.mutation.mutationId)
+              results.push({ created: false, mutation: null, record: null })
+              continue
+            }
+          }
+
           const persistedRow = (await requestPromise(recordsStore.get([uid, item.optimisticRecord.id]))) as StoredRecordRow | undefined
           const persisted = persistedRow
             ? stripUidShallow(persistedRow)
@@ -401,6 +432,9 @@ export function createIndexedDbStorage(dbName: string = DB_NAME): TodoStorage {
               ? effectiveVersion + 1
               : effectiveVersion,
             value: nextMutation.value,
+            createdAt: effectiveVersion === 0
+              ? (item.optimisticRecord.createdAt ?? item.optimisticRecord.updatedAt)
+              : (persisted?.createdAt ?? null),
             deletedAt: nextMutation.value === null
               ? item.optimisticRecord.updatedAt
               : null,
@@ -693,6 +727,37 @@ export function createMemoryStorage(): TodoStorage {
           continue
         }
 
+        if (item.requireActiveListId) {
+          const listRec = stagedRecords.get(item.requireActiveListId.toLowerCase())
+          if (!listRec || listRec.kind !== 'list' || listRec.deletedAt !== null) {
+            skippedMutationIds.add(item.mutation.mutationId)
+            results.push({ created: false, mutation: null, record: null })
+            continue
+          }
+        }
+
+        if (item.requireEmptyList) {
+          const targetListId = item.optimisticRecord.id.toLowerCase()
+          let hasActiveMember = false
+          for (const rec of stagedRecords.values()) {
+            if (
+              rec.kind === 'task'
+              && rec.deletedAt === null
+              && rec.value !== null
+              && typeof (rec.value as TodoTaskValue).listId === 'string'
+              && (rec.value as TodoTaskValue).listId!.toLowerCase() === targetListId
+            ) {
+              hasActiveMember = true
+              break
+            }
+          }
+          if (hasActiveMember) {
+            skippedMutationIds.add(item.mutation.mutationId)
+            results.push({ created: false, mutation: null, record: null })
+            continue
+          }
+        }
+
         const persisted = stagedRecords.get(item.optimisticRecord.id) ?? null
         const effectiveVersion = persisted && persisted.version > item.mutation.version
           ? persisted.version
@@ -723,6 +788,9 @@ export function createMemoryStorage(): TodoStorage {
             ? effectiveVersion + 1
             : effectiveVersion,
           value: nextMutation.value,
+          createdAt: effectiveVersion === 0
+            ? (item.optimisticRecord.createdAt ?? item.optimisticRecord.updatedAt)
+            : (persisted?.createdAt ?? null),
           deletedAt: nextMutation.value === null
             ? item.optimisticRecord.updatedAt
             : null,

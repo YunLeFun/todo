@@ -65,7 +65,8 @@ export interface RawCompletedCleanupCandidateRow {
 export interface CompletedCleanupCandidate {
   id: string
   version: number
-  completedAtMs: number
+  completedAtMs: number | null
+  sortAtMs: number
 }
 
 export interface RawTodoUsageSummaryRow {
@@ -79,13 +80,21 @@ export function selectCompletedCleanupMatches(
   cutoffMs: number | null,
 ): CompletedCleanupCandidate[] {
   return rows
-    .map(row => ({
-      id: row.id,
-      version: Number(row.version),
-      completedAtMs: resolveCompletedTaskTimestampMs(row.completed_dt, row.updated_at),
-    }))
-    .filter(item => cutoffMs === null || item.completedAtMs <= cutoffMs)
-    .sort((a, b) => (a.completedAtMs - b.completedAtMs) || a.id.localeCompare(b.id))
+    .map((row) => {
+      const completedAtMs = resolveCompletedTaskTimestampMs(row.completed_dt)
+      const fallbackMs = Date.parse(row.updated_at)
+      const sortAtMs = completedAtMs ?? (Number.isFinite(fallbackMs)
+        ? fallbackMs
+        : 0)
+      return {
+        id: row.id,
+        version: Number(row.version),
+        completedAtMs,
+        sortAtMs,
+      }
+    })
+    .filter(item => cutoffMs === null || (item.completedAtMs !== null && item.completedAtMs <= cutoffMs))
+    .sort((a, b) => (a.sortAtMs - b.sortAtMs) || a.id.localeCompare(b.id))
 }
 
 export function isMissingAttachmentsTableError(error: unknown): boolean {
@@ -137,24 +146,19 @@ export function subtractDaysIso(baseIso: string, days: number): string {
 
 export function resolveCompletedTaskTimestampMs(
   completedDateTimeRaw: unknown,
-  fallbackUpdatedAt: string,
-): number {
-  const fallbackMs = Date.parse(fallbackUpdatedAt)
-  const safeFallback = Number.isFinite(fallbackMs)
-    ? fallbackMs
-    : 0
+): number | null {
   if (typeof completedDateTimeRaw !== 'string')
-    return safeFallback
+    return null
   const trimmed = completedDateTimeRaw.trim()
   if (!trimmed || !ISO_DATE_TIME_PATTERN.test(trimmed))
-    return safeFallback
+    return null
   const normalized = HAS_TIMEZONE_SUFFIX_PATTERN.test(trimmed)
     ? trimmed.replace(' ', 'T')
     : `${trimmed.replace(' ', 'T')}Z`
   const parsed = Date.parse(normalized)
   return Number.isFinite(parsed)
     ? parsed
-    : safeFallback
+    : null
 }
 
 export function computeCompletedCleanupCutoffIso(
@@ -202,6 +206,7 @@ export interface RawTodoRecordRow {
   version: number
   value_json: string | null
   list_id: string | null
+  created_at?: string | null
   updated_at: string
   deleted_at: string | null
   change_seq: number
@@ -226,9 +231,35 @@ export function mapTodoRow(row: RawTodoRecordRow): TodoRecord {
     value: row.value_json
       ? JSON.parse(row.value_json)
       : null,
+    createdAt: row.created_at ?? null,
     updatedAt: row.updated_at,
     deletedAt: row.deleted_at ?? null,
   }
+}
+
+export function resolveImportRecordTimestamps(
+  item: { createdAt?: string | null, updatedAt?: string | null },
+  nowIso: string,
+): { createdAt: string | null, updatedAt: string } {
+  const hasCreated = item.createdAt !== undefined && item.createdAt !== null
+  const hasUpdated = item.updatedAt !== undefined && item.updatedAt !== null
+  if (!hasCreated && !hasUpdated)
+    return { createdAt: nowIso, updatedAt: nowIso }
+  let updatedAt = item.updatedAt ?? nowIso
+  const nowMs = Date.parse(nowIso)
+  const updatedMs = Date.parse(updatedAt)
+  if (Number.isFinite(nowMs) && Number.isFinite(updatedMs) && updatedMs > nowMs)
+    updatedAt = nowIso
+  let createdAt: string | null = hasCreated
+    ? (item.createdAt ?? null)
+    : null
+  if (createdAt !== null) {
+    const createdMs = Date.parse(createdAt)
+    const effectiveUpdatedMs = Date.parse(updatedAt)
+    if (Number.isFinite(createdMs) && Number.isFinite(effectiveUpdatedMs) && createdMs > effectiveUpdatedMs)
+      createdAt = updatedAt
+  }
+  return { createdAt, updatedAt }
 }
 
 export function buildEffectiveValueJson(
@@ -351,6 +382,9 @@ export function mapMicrosoftConnectionRow(row: RawMicrosoftConnectionRow): Store
       syncedAt: rawSummary.syncedAt,
       newLists: rawSummary.newLists,
       newTasks: rawSummary.newTasks,
+      ...(typeof rawSummary.repairedTasks === 'number'
+        ? { repairedTasks: rawSummary.repairedTasks }
+        : {}),
       skippedDuplicates: rawSummary.skippedDuplicates,
       filteredCompleted: rawSummary.filteredCompleted,
       oversizedTasks: rawSummary.oversizedTasks,

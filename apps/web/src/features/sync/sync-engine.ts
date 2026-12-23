@@ -1,6 +1,8 @@
 import type { TodoApiClient } from './api-client'
 import type { StorageBatchItem, TodoStorage } from './storage'
 import type {
+  ImportMutationItem,
+  ImportResponse,
   MutationSuccessResponse,
   PartitionMeta,
   QueuedMutation,
@@ -22,6 +24,8 @@ export interface EnqueueMutationBaseInput {
   dependsOnMutationId?: string
   removeGroup?: boolean
   createOnly?: boolean
+  requireActiveListId?: string
+  requireEmptyList?: boolean
 }
 
 export interface EnqueueMutationValueInput extends EnqueueMutationBaseInput {
@@ -92,6 +96,7 @@ export interface SyncEngine {
   ) => Promise<Array<EnqueueMutationResult | SkippedMutationResult>>
   syncPartition: (uid: string, expectedSessionId?: string, hooks?: SyncPartitionHooks) => Promise<SyncRunResult>
   exportSnapshot: (uid: string, remote: boolean, expectedSessionId?: string) => Promise<TodoExportSnapshot>
+  importApply?: (mutations: ImportMutationItem[], expectedUid?: string, expectedSessionId?: string) => Promise<ImportResponse>
 }
 
 function cloneJson<T>(value: T): T {
@@ -169,6 +174,7 @@ export function createSyncEngine(deps: {
           ? 1
           : 0,
         value: mutation.value,
+        createdAt: nowIso,
         updatedAt: nowIso,
         deletedAt: mutation.value === null
           ? nowIso
@@ -226,6 +232,9 @@ export function createSyncEngine(deps: {
         ? effectiveVersion + 1
         : effectiveVersion,
       value: mutation.value,
+      createdAt: effectiveVersion === 0
+        ? nowIso
+        : (persisted?.createdAt ?? null),
       updatedAt: nowIso,
       deletedAt: mutation.value === null
         ? nowIso
@@ -283,6 +292,9 @@ export function createSyncEngine(deps: {
                 : input.expectedVersion + 1)
             : (input.createOnly ? 0 : input.expectedVersion),
           value: initialValue,
+          ...(input.createOnly
+            ? { createdAt: nowIso }
+            : {}),
           updatedAt: nowIso,
           deletedAt: initialValue === null
             ? nowIso
@@ -292,6 +304,12 @@ export function createSyncEngine(deps: {
           mutation,
           optimisticRecord,
           createOnly: input.createOnly,
+          ...(input.requireActiveListId
+            ? { requireActiveListId: input.requireActiveListId }
+            : {}),
+          ...(input.requireEmptyList
+            ? { requireEmptyList: true }
+            : {}),
           ...(input.buildValue
             ? { buildValue: input.buildValue }
             : {}),
@@ -316,6 +334,32 @@ export function createSyncEngine(deps: {
           skippedMutationIds.add(input.mutationId)
         results.push({ record: null, mutation: null, skipped: true })
         continue
+      }
+      if (input.requireActiveListId) {
+        const listRec = (await storage.getRecord?.(uid, input.requireActiveListId.toLowerCase())) ?? null
+        if (!listRec || listRec.kind !== 'list' || listRec.deletedAt !== null) {
+          if (input.mutationId)
+            skippedMutationIds.add(input.mutationId)
+          results.push({ record: null, mutation: null, skipped: true })
+          continue
+        }
+      }
+      if (input.requireEmptyList) {
+        const targetListId = input.id.toLowerCase()
+        const allRecords = await storage.listRecords(uid)
+        const hasActiveMember = allRecords.some(
+          row => row.kind === 'task'
+            && row.deletedAt === null
+            && row.value !== null
+            && typeof (row.value as TodoTaskValue).listId === 'string'
+            && (row.value as TodoTaskValue).listId!.toLowerCase() === targetListId,
+        )
+        if (hasActiveMember) {
+          if (input.mutationId)
+            skippedMutationIds.add(input.mutationId)
+          results.push({ record: null, mutation: null, skipped: true })
+          continue
+        }
       }
       const res = await enqueueMutation(uid, input, options)
       if (res.skipped && input.mutationId)
@@ -634,5 +678,6 @@ export function createSyncEngine(deps: {
     enqueueMutationBatch,
     syncPartition,
     exportSnapshot,
+    importApply: apiClient.importApply.bind(apiClient),
   }
 }

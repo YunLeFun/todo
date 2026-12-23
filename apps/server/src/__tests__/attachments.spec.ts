@@ -21,7 +21,11 @@ const MIGRATION_0004 = readFileSync(
   fileURLToPath(new URL('../../migrations/0004_attachments.sql', import.meta.url).href),
   'utf8',
 )
-const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0004}`
+const MIGRATION_0012 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
+  'utf8',
+)
+const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0004}\n\n${MIGRATION_0012}`
 
 function makeValidPngBytes(width = 8, height = 8, extraTail: number[] = []): Uint8Array {
   // Full minimal PNG structure: signature (8) + IHDR chunk (25) + IDAT chunk (12) + IEND chunk (12) + optional extra bytes

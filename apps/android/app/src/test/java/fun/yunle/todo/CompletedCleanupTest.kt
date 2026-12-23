@@ -62,7 +62,7 @@ class CompletedCleanupTest {
             CompletedCleanupPreset.DAYS_90,
             nowMs,
         )
-        assertEquals(listOf("t-old-1", "t-old-2"), matched90.map { it.id })
+        assertEquals(listOf("t-old-1"), matched90.map { it.id })
 
         val matchedAll = CompletedCleanupTimestampHelper.filterCompletedTasks(
             listOf(oldNoTz, oldFallback, recent, active),

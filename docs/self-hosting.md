@@ -246,9 +246,9 @@ pnpm server:artifact
 > 2. **环境变量**：当配置了 `TODO_MEMBERSHIP_AUTHORITY_URL` + `TODO_MEMBERSHIP_AUTHORITY_SECRET`（推荐 `http://yunlefun-main-api:3816/internal/v1/finance/membership-authority`，向后兼容 `STORAGE_MEMBERSHIP_NATIVE_URL` `/internal/v1/finance/storage-membership` + `TODO_MEMBERSHIP_NATIVE_TOKEN` / `STORAGE_MEMBERSHIP_NATIVE_TOKEN`）、`AUTH_STATUS_URL` + `AUTH_STATUS_SECRET` 或 `TODO_ATTACHMENT_QUOTA_URL` + `TODO_ATTACHMENT_QUOTA_SECRET` 时，`TODO_ENFORCE_MEMBERSHIP` 默认开启；默认限制与引导参数为 `TODO_FREE_MAX_TASKS=2000`、`TODO_DOT_FREE_MANUAL_PUSH_COOLDOWN_SECONDS=60`、`TODO_MEMBERSHIP_URL=https://www.yunle.fun/pricing`。详见 [membership.md](./membership.md)。
 
 > **共享项目清单与标签字段迁移（SQLite / D1 / PostgreSQL 增量迁移）**：
-> 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`。
-> 2. **Cloudflare D1**：通过 `wrangler d1 migrations apply <db> --remote` 按序应用 `0005_shared_lists.sql` ~ `0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`。
-> 3. **PostgreSQL 生产库**（需以 schema owner `todo_sync_owner` 执行）：
+> 1. **Docker / Node SQLite**：进程启动自动按顺序应用到 `apps/server/migrations/0009_shared_list_group_tags.sql`、`0010_shared_list_admin.sql`、`0011_todo_mutations_retention.sql`、`0012_todo_record_created_at.sql`。
+> 2. **Cloudflare D1**：通过 `wrangler d1 migrations apply <db> --remote` 按序应用 `0005_shared_lists.sql` ~ `0012_todo_record_created_at.sql`。
+> 3. **PostgreSQL 生产库**（需以 schema owner `todo_sync_owner` 执行，含顶层 `created_at` 与无损时间戳修复函数 `20261224010000_todo_record_created_at_and_timestamp_repair.sql`）：
 >    ```bash
 >    TODO_SYNC_DATABASE_URL="postgresql://todo_sync_owner:<password>@10.0.0.3:5432/yunlefun_todo" \
 >    TODO_SYNC_DATABASE_CA=/etc/yunlefun/main-api/ca.crt \
@@ -270,6 +270,7 @@ pnpm server:artifact
 >      pnpm server:migrate:pg -- --only 20261214050000_shared_list_group_tags.sql
 >      pnpm server:migrate:pg -- --only 20261221010000_shared_list_admin.sql
 >      pnpm server:migrate:pg -- --only 20261222010000_todo_completed_cleanup_and_mutations_retention.sql
+>      pnpm server:migrate:pg -- --only 20261224010000_todo_record_created_at_and_timestamp_repair.sql
 >    ```
 >    个人回执裁剪与批量清理已完成待办还需在 SQLite/D1 侧应用 `0011_todo_mutations_retention.sql`（Node 本地 SQLite 启动自动应用；D1 通过 `wrangler d1 migrations apply` 应用）。
 >    可直接在 Docker Compose 的 `.env` 中覆盖防滥用上限变量（`docker-compose.yml` 已透传至容器）：`TODO_SHARED_MAX_OWNED_LISTS`（默认 `20`）、`TODO_SHARED_MAX_JOINED_LISTS`（`50`）、`TODO_SHARED_MAX_MEMBERS_PER_LIST`（`20`）、`TODO_SHARED_MAX_TASKS_PER_LIST`（`300`）、`TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST`（`5`）。使用方式见 [shared-lists.md](./shared-lists.md)。

@@ -100,6 +100,7 @@ describe('integrations API client & local preview', () => {
         title: '采购清单',
         group: null,
         value: { title: '采购清单' },
+        createdAt: null,
         updatedAt: '2026-12-07T01:00:00Z',
       },
     ]
@@ -114,6 +115,7 @@ describe('integrations API client & local preview', () => {
           listId,
           dueDateTime: { dateTime: '2026-12-06T00:00:00Z' },
         },
+        createdAt: null,
         updatedAt: '2026-12-07T02:00:00Z',
       },
       {
@@ -124,6 +126,7 @@ describe('integrations API client & local preview', () => {
           status: 'notStarted',
           myDayDate: '2026-12-07',
         },
+        createdAt: null,
         updatedAt: '2026-12-07T03:00:00Z',
       },
       {
@@ -134,6 +137,7 @@ describe('integrations API client & local preview', () => {
           status: 'completed',
           myDayDate: '2026-12-07',
         },
+        createdAt: null,
         updatedAt: '2026-12-07T04:00:00Z',
       },
     ]

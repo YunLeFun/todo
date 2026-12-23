@@ -3,7 +3,7 @@ import type { AttachmentQuotaResolver } from '../attachments/quota.js'
 import type { TodoAttachmentStore } from '../attachments/types.js'
 import type { ServerConfig } from '../config.js'
 import type { MicrosoftIntegrationStore, StoredMicrosoftConnection, StoredMicrosoftSyncSummary, TodoStore } from '../todo/store.js'
-import type { TodoListValue, TodoRecord, TodoStatus, TodoTaskValue, ValidatedImportRecord } from '../todo/types.js'
+import type { TodoListValue, TodoRecord, TodoStatus, TodoTaskValue, TodoTimestampRepairItem, ValidatedImportRecord } from '../todo/types.js'
 import {
   ATTACHMENT_RESERVATION_TTL_MS,
   detectImageContentType,
@@ -110,6 +110,8 @@ export interface MsTodoTask {
   'linkedResources'?: MsTodoLinkedResource[]
   'linkedResources@odata.nextLink'?: string
   'hasAttachments'?: boolean
+  'createdDateTime'?: string
+  'lastModifiedDateTime'?: string
 }
 
 export interface MsTodoTaskAttachment {
@@ -934,6 +936,48 @@ export interface ServerImportRecordInput {
   kind: 'list' | 'task'
   version: 0
   value: TodoListValue | TodoTaskValue
+  createdAt?: string | null
+  updatedAt?: string | null
+}
+
+const MS_ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i
+const MS_HAS_TZ_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i
+
+/**
+ * Normalize a Microsoft Graph timestamp (which may carry up to 7 fractional digits or omit `Z`)
+ * into canonical UTC `YYYY-MM-DDTHH:mm:ss.sssZ`, rejecting malformed or future values.
+ */
+export function normalizeMicrosoftTimestamp(
+  raw: string | undefined | null,
+  nowMs: number = Date.now(),
+): string | null {
+  if (typeof raw !== 'string')
+    return null
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  const match = MS_ISO_TS_RE.exec(trimmed)
+  if (!match)
+    return null
+  const frac = match[7]
+    ? `.${match[7].slice(0, 3).padEnd(3, '0')}`
+    : ''
+  const tz = MS_HAS_TZ_RE.test(trimmed)
+    ? match[8]
+    : 'Z'
+  const parsedMs = Date.parse(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${frac}${tz}`)
+  if (!Number.isFinite(parsedMs))
+    return null
+  const clampedMs = parsedMs > nowMs
+    ? nowMs
+    : parsedMs
+  return new Date(clampedMs).toISOString()
+}
+
+export interface MicrosoftTimestampRepairReport {
+  repairedCount: number
+  skippedCount: number
+  repairedTaskIds: string[]
 }
 
 export interface MsAttachmentImportTarget {
@@ -972,6 +1016,7 @@ export interface BuiltServerIncrementalPlan {
   listsToCreate: ServerImportRecordInput[]
   tasksToCreate: ServerImportRecordInput[]
   attachmentTargets: MsAttachmentImportTarget[]
+  timestampRepairs: TodoTimestampRepairItem[]
   skippedDuplicates: number
   filteredCompleted: number
   oversizedTasks: number
@@ -984,8 +1029,10 @@ export async function buildServerIncrementalImportPlan(
   options: {
     includeCompleted: boolean
     listIdMapping?: Record<string, string>
+    nowMs?: number
   },
 ): Promise<BuiltServerIncrementalPlan> {
+  const nowMs = options.nowMs ?? Date.now()
   const existingById = new Map<string, TodoRecord>()
   const activeListsByTitle = new Map<string, TodoRecord[]>()
 
@@ -1011,6 +1058,7 @@ export async function buildServerIncrementalImportPlan(
   const listsToCreate: ServerImportRecordInput[] = []
   const tasksToCreate: ServerImportRecordInput[] = []
   const attachmentTargets: MsAttachmentImportTarget[] = []
+  const timestampRepairs: TodoTimestampRepairItem[] = []
   const scheduledTaskIds = new Set<string>()
   const resolvedListMappings: Record<string, string> = {}
 
@@ -1103,17 +1151,36 @@ export async function buildServerIncrementalImportPlan(
           : (existingLegacy && existingLegacy.kind === 'task' && existingLegacy.deletedAt === null
               ? existingLegacy
               : null)
-        if (existingLive && msTask.hasAttachments === true) {
-          attachmentTargets.push({
-            targetTaskId: existingLive.id.toLowerCase(),
-            msListId: msList.id,
-            msTaskId: msTask.id,
-            ...(msTask.title?.trim()
-              ? {
-                  taskTitle: msTask.title.trim().slice(0, 120),
-                }
-              : {}),
-          })
+        if (existingLive) {
+          const msCreatedAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
+          const msUpdatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
+          const needsCreated = existingLive.createdAt === null && msCreatedAt !== null
+          const needsUpdated = existingLive.version === 1
+            && msUpdatedAt !== null
+            && msUpdatedAt !== existingLive.updatedAt
+          if (needsCreated || needsUpdated) {
+            timestampRepairs.push({
+              id: existingLive.id.toLowerCase(),
+              ...(needsCreated
+                ? { createdAt: msCreatedAt }
+                : {}),
+              ...(needsUpdated
+                ? { updatedAt: msUpdatedAt, updateUpdatedAtOnlyIfVersion: 1 }
+                : {}),
+            })
+          }
+          if (msTask.hasAttachments === true) {
+            attachmentTargets.push({
+              targetTaskId: existingLive.id.toLowerCase(),
+              msListId: msList.id,
+              msTaskId: msTask.id,
+              ...(msTask.title?.trim()
+                ? {
+                    taskTitle: msTask.title.trim().slice(0, 120),
+                  }
+                : {}),
+            })
+          }
         }
         continue
       }
@@ -1127,12 +1194,23 @@ export async function buildServerIncrementalImportPlan(
       scheduledTaskIds.add(taskId)
       listNewTasks += 1
       const mutationId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:server-import:${taskId}`)
+      const msCreatedAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
+      const msUpdatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
+      let effectiveCreatedAt = msCreatedAt
+      if (effectiveCreatedAt !== null && msUpdatedAt !== null && Date.parse(effectiveCreatedAt) > Date.parse(msUpdatedAt))
+        effectiveCreatedAt = msUpdatedAt
       tasksToCreate.push({
         id: taskId,
         mutationId,
         kind: 'task',
         version: 0,
         value: taskValue,
+        ...(effectiveCreatedAt !== null
+          ? { createdAt: effectiveCreatedAt }
+          : {}),
+        ...(msUpdatedAt !== null
+          ? { updatedAt: msUpdatedAt }
+          : {}),
       })
       if (msTask.hasAttachments === true) {
         attachmentTargets.push({
@@ -1165,6 +1243,7 @@ export async function buildServerIncrementalImportPlan(
     listsToCreate,
     tasksToCreate,
     attachmentTargets,
+    timestampRepairs,
     skippedDuplicates,
     filteredCompleted,
     oversizedTasks,
@@ -1579,6 +1658,7 @@ export async function transferMicrosoftAttachmentsWithToken(options: {
           mutationId,
           new Date(nowFn()).toISOString(),
           dims,
+          { preserveTaskUpdatedAt: true },
         )
         if (committed.status === 'ok') {
           importedCount += 1
@@ -1598,6 +1678,153 @@ export async function transferMicrosoftAttachmentsWithToken(options: {
     importedCount,
     skippedCount: skippedItems.length,
     skippedItems,
+  }
+}
+
+/**
+ * Repair `createdAt` (and conservatively `updatedAt` for untouched version=1 tasks) on existing
+ * live tasks by fetching authoritative timestamps directly from Microsoft Graph using an ephemeral
+ * access token. Derives primary and legacy CLI IDs server-side and never modifies task content or version.
+ */
+export async function repairMicrosoftTimestampsWithToken(options: {
+  uid: string
+  msAccessToken: string
+  msListIds: string[]
+  store: TodoStore
+  config: Pick<ServerConfig, 'msTodoGraphOrigin'>
+  fetchImpl?: typeof fetch
+  sleep?: (ms: number) => Promise<void>
+  now?: () => number
+}): Promise<MicrosoftTimestampRepairReport> {
+  const { uid, msAccessToken, msListIds, store, config } = options
+  if (!store.repairRecordTimestamps)
+    throw new MicrosoftIntegrationError(501, 'timestamp_repair_unavailable', '当前存储后端不支持时间戳回填')
+
+  const uniqueListIds = [
+    ...new Set(msListIds.map(id => id.trim()).filter(Boolean)),
+  ]
+  if (!uniqueListIds.length) {
+    return {
+      repairedCount: 0,
+      skippedCount: 0,
+      repairedTaskIds: [],
+    }
+  }
+
+  const nowFn = options.now ?? (() => Date.now())
+  const nowMs = nowFn()
+  const nowIso = new Date(nowMs).toISOString()
+  const fetchImpl = options.fetchImpl ?? fetch
+  const sleep = options.sleep ?? defaultSleep
+  const expectedOrigin = new URL(config.msTodoGraphOrigin).origin
+
+  const liveRecords = await store.exportLiveRecords(uid)
+  const liveTasksById = new Map<string, TodoRecord>()
+  for (const record of liveRecords) {
+    if (record.kind === 'task' && record.deletedAt === null)
+      liveTasksById.set(record.id.toLowerCase(), record)
+  }
+
+  if (liveTasksById.size === 0) {
+    return {
+      repairedCount: 0,
+      skippedCount: 0,
+      repairedTaskIds: [],
+    }
+  }
+
+  const repairs: TodoTimestampRepairItem[] = []
+  const seenTaskIds = new Set<string>()
+  let skippedCount = 0
+
+  for (const msListId of uniqueListIds) {
+    const encodedListId = encodeURIComponent(msListId)
+    const selectUrl = `${config.msTodoGraphOrigin}/v1.0/me/todo/lists/${encodedListId}/tasks?$select=id,createdDateTime,lastModifiedDateTime`
+    const plainUrl = `${config.msTodoGraphOrigin}/v1.0/me/todo/lists/${encodedListId}/tasks`
+
+    let tasks: MsTodoTask[]
+    try {
+      tasks = await fetchAllPages<MsTodoTask>(
+        selectUrl,
+        msAccessToken,
+        expectedOrigin,
+        fetchImpl,
+        sleep,
+      )
+    }
+    catch (error) {
+      if (
+        error instanceof MicrosoftIntegrationError
+        && error.graphStatus !== undefined
+        && EXPAND_FALLBACK_STATUSES.has(error.graphStatus)
+      ) {
+        tasks = await fetchAllPages<MsTodoTask>(
+          plainUrl,
+          msAccessToken,
+          expectedOrigin,
+          fetchImpl,
+          sleep,
+        )
+      }
+      else {
+        throw error
+      }
+    }
+
+    for (const msTask of tasks) {
+      if (!msTask || typeof msTask.id !== 'string' || !msTask.id.trim())
+        continue
+      const primaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask.id}`)
+      const legacyId = await legacyCliStableId([
+        LEGACY_CLI_BACKUP_FORMAT,
+        'task',
+        msListId,
+        msTask.id,
+      ])
+      const existing = liveTasksById.get(primaryId) ?? liveTasksById.get(legacyId)
+      if (!existing)
+        continue
+      const normalizedId = existing.id.toLowerCase()
+      if (seenTaskIds.has(normalizedId))
+        continue
+      seenTaskIds.add(normalizedId)
+
+      const msCreatedAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
+      const msUpdatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
+      const needsCreated = existing.createdAt === null && msCreatedAt !== null
+      const needsUpdated = existing.version === 1
+        && msUpdatedAt !== null
+        && msUpdatedAt !== existing.updatedAt
+
+      if (!needsCreated && !needsUpdated) {
+        skippedCount += 1
+        continue
+      }
+
+      repairs.push({
+        id: normalizedId,
+        ...(needsCreated
+          ? { createdAt: msCreatedAt }
+          : {}),
+        ...(needsUpdated
+          ? { updatedAt: msUpdatedAt, updateUpdatedAtOnlyIfVersion: 1 }
+          : {}),
+      })
+    }
+  }
+
+  const repairedTaskIds: string[] = []
+  for (let i = 0; i < repairs.length; i += 200) {
+    const chunk = repairs.slice(i, i + 200)
+    const res = await store.repairRecordTimestamps(uid, chunk, nowIso)
+    repairedTaskIds.push(...res.repairedIds)
+    skippedCount += res.skippedIds.length
+  }
+
+  return {
+    repairedCount: repairedTaskIds.length,
+    skippedCount,
+    repairedTaskIds,
   }
 }
 
@@ -1712,6 +1939,7 @@ export async function runServerMicrosoftSync(options: {
   const plan = await buildServerIncrementalImportPlan(fetched, existingRecords, {
     includeCompleted,
     listIdMapping: currentConn.listIdMapping,
+    nowMs: nowFn(),
   })
 
   const orderedRecords = [
@@ -1728,7 +1956,11 @@ export async function runServerMicrosoftSync(options: {
   for (const batch of chunkImportRecords(orderedRecords)) {
     const validated: ValidatedImportRecord[] = await validateImportRequest(
       { mutations: batch },
-      { isWebClient: false, dialect: store.dialect },
+      {
+        isWebClient: false,
+        dialect: store.dialect,
+        nowMs: nowFn(),
+      },
     )
     const result = await store.importBatch(uid, validated, true, nowIso())
     for (const item of result.items) {
@@ -1744,6 +1976,15 @@ export async function runServerMicrosoftSync(options: {
       else if (item.status === 'existing' || item.status === 'deleted') {
         extraSkipped += 1
       }
+    }
+  }
+
+  let repairedTasks = 0
+  if (store.repairRecordTimestamps && plan.timestampRepairs.length > 0) {
+    const repairIso = nowIso()
+    for (let i = 0; i < plan.timestampRepairs.length; i += 200) {
+      const res = await store.repairRecordTimestamps(uid, plan.timestampRepairs.slice(i, i + 200), repairIso)
+      repairedTasks += res.repairedIds.length
     }
   }
 
@@ -1776,6 +2017,9 @@ export async function runServerMicrosoftSync(options: {
     syncedAt,
     newLists,
     newTasks,
+    ...(repairedTasks > 0
+      ? { repairedTasks }
+      : {}),
     skippedDuplicates: plan.skippedDuplicates + extraSkipped,
     filteredCompleted: plan.filteredCompleted,
     oversizedTasks: plan.oversizedTasks,

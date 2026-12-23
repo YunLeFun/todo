@@ -108,6 +108,7 @@ describe('projectPersonalTasksForSharedCopy', () => {
       {
         id: 'task-1',
         version: 1,
+        createdAt: null,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '整理官网文案',
@@ -142,6 +143,7 @@ describe('projectPersonalTasksForSharedCopy', () => {
       {
         id: 'task-2',
         version: 1,
+        createdAt: null,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '已完成历史任务',
@@ -176,6 +178,7 @@ describe('projectPersonalTasksForSharedCopy', () => {
       {
         id: 'dup-and-cjk',
         version: 1,
+        createdAt: null,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '大载荷待办',
@@ -207,6 +210,7 @@ describe('projectPersonalTasksForSharedCopy', () => {
       {
         id: 'hundred-steps',
         version: 1,
+        createdAt: null,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '100 Subtasks Task',
@@ -227,6 +231,7 @@ describe('projectPersonalTasksForSharedCopy', () => {
       {
         id: 'tags-proj',
         version: 1,
+        createdAt: null,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '带多标签任务',
@@ -243,6 +248,7 @@ describe('projectPersonalTasksForSharedCopy', () => {
       {
         id: 'tags-fallback',
         version: 1,
+        createdAt: null,
         updatedAt: '2026-12-14T00:00:00Z',
         value: {
           title: '极限载荷待办',

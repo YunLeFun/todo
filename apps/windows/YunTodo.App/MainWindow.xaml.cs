@@ -115,6 +115,8 @@ public sealed partial class MainWindow : Window
 
     private bool _suppressInspectorEvents;
     private bool _suppressTaskSelectionEvents;
+    private bool _isMultiSelectMode;
+    private readonly HashSet<string> _selectedTaskIds = new(StringComparer.OrdinalIgnoreCase);
     private bool _isSharedMode;
     private bool _allowExit;
     private readonly Updates.UpdateCoordinator _updates;
@@ -577,6 +579,7 @@ public sealed partial class MainWindow : Window
             or nameof(TodoWorkspaceViewModel.SelectedTagFilter)
             or nameof(TodoWorkspaceViewModel.CurrentViewTitle)
             or nameof(TodoWorkspaceViewModel.CurrentViewMode)
+            or nameof(TodoWorkspaceViewModel.SortMode)
             or nameof(TodoWorkspaceViewModel.MyDayDisplayMode)
             or nameof(TodoWorkspaceViewModel.InViewTagFilter)
             or nameof(TodoWorkspaceViewModel.UncategorizedCount)
@@ -776,8 +779,16 @@ public sealed partial class MainWindow : Window
         if ((scopes & UiRefreshScope.Banners) != 0)
             SyncBanners();
 
+        if (viewChanged)
+        {
+            ExitMultiSelectState();
+        }
+
         if (_isSharedMode)
         {
+            ExitMultiSelectState();
+            AddExistingTasksButton.Visibility = Visibility.Collapsed;
+            MultiSelectButton.Visibility = Visibility.Collapsed;
             if (HasMatchingSharedSnapshot())
             {
                 var snapshot = _activeSharedSnapshot!;
@@ -798,6 +809,7 @@ public sealed partial class MainWindow : Window
                     SharedRefreshButton.IsEnabled = !_isSharedListLoading;
                     QuickAddBox.IsEnabled = true;
                     RebuildSharedMembersAvatars();
+                    SortModeButton.Visibility = Visibility.Collapsed;
                     UpdateViewModeToggleVisual(isByTag);
                 }
 
@@ -827,6 +839,7 @@ public sealed partial class MainWindow : Window
                     SharedRefreshButton.IsEnabled = !_isSharedListLoading;
                     QuickAddBox.IsEnabled = false;
                     SharedMembersAvatarPanel.Visibility = Visibility.Collapsed;
+                    SortModeButton.Visibility = Visibility.Collapsed;
                     UpdateViewModeToggleVisual(false);
                 }
 
@@ -869,9 +882,24 @@ public sealed partial class MainWindow : Window
                     ? Visibility.Visible
                     : Visibility.Collapsed;
                 MyDayStrategyButtonText.Text = MyDayDisplayModeResolver.GetShortLabel(ViewModel.MyDayDisplayMode);
+                SortModeButton.Visibility = Visibility.Visible;
+                SortModeButtonText.Text = ViewModel.SortMode == TodoSortMode.Default
+                    ? "排序"
+                    : GetSortModeLabel(ViewModel.SortMode);
+                foreach (var flyoutItem in SortModeFlyout.Items)
+                {
+                    if (flyoutItem is ToggleMenuFlyoutItem toggleItem
+                        && Enum.TryParse<TodoSortMode>(toggleItem.Tag as string, out var itemMode))
+                    {
+                        toggleItem.IsChecked = itemMode == ViewModel.SortMode;
+                    }
+                }
                 ViewModeToggleButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.Planned
                     ? Visibility.Collapsed
                     : Visibility.Visible;
+                AddExistingTasksButton.Visibility = ViewModel.CurrentFilter == TodoSmartFilter.CustomList && !string.IsNullOrWhiteSpace(ViewModel.SelectedListId)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
 
                 if (ViewModel.PendingOutboxCount > 0)
                 {
@@ -891,6 +919,16 @@ public sealed partial class MainWindow : Window
 
             if ((scopes & UiRefreshScope.TaskList) != 0)
                 SyncPersonalTasksUi(isDark, today, isByTag, viewChanged);
+
+            if ((scopes & (UiRefreshScope.HeaderAndTheme | UiRefreshScope.TaskList)) != 0)
+            {
+                var visibleCount = GetVisibleSelectablePersonalTaskIds().Count;
+                MultiSelectButton.Visibility = visibleCount > 0 || _isMultiSelectMode
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+                MultiSelectButtonText.Text = _isMultiSelectMode ? "取消多选" : "多选";
+                SyncMultiSelectBarUi();
+            }
 
             if ((scopes & UiRefreshScope.Inspector) != 0)
                 SyncInspectorFromViewModel();
@@ -1522,6 +1560,8 @@ public sealed partial class MainWindow : Window
             BuildPersonalCompletedTaskRows(IsDarkTheme, ViewModel.Today, CompletedTasksView);
             _personalCompletedRowsDirty = false;
         }
+        if (_isMultiSelectMode)
+            SyncMultiSelectBarUi();
     }
 
     private void OnPersonalGroupedCompletedExpanderExpanding(Expander sender, ExpanderExpandingEventArgs args)
@@ -1530,6 +1570,17 @@ public sealed partial class MainWindow : Window
         {
             BuildPersonalCompletedTaskRows(IsDarkTheme, ViewModel.Today, PersonalGroupedCompletedTasksView);
             _personalCompletedRowsDirty = false;
+        }
+        if (_isMultiSelectMode)
+            SyncMultiSelectBarUi();
+    }
+
+    private void OnPersonalCompletedExpanderCollapsed(Expander sender, ExpanderCollapsedEventArgs args)
+    {
+        if (_isMultiSelectMode)
+        {
+            SyncMultiSelectBarUi();
+            RefreshMultiSelectRowsVisual();
         }
     }
 
@@ -1764,6 +1815,7 @@ public sealed partial class MainWindow : Window
         foreach (var task in ViewModel.ActiveTasks)
         {
             var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
+            var isMultiSelected = _isMultiSelectMode && _selectedTaskIds.Contains(task.Id);
             var row = TaskRowViewModel.FromPersonal(
                 task,
                 _currentTheme,
@@ -1771,9 +1823,11 @@ public sealed partial class MainWindow : Window
                 ViewModel.ResolveListTitle,
                 today,
                 isSelected,
-                isDark);
+                isDark,
+                _isMultiSelectMode,
+                isMultiSelected);
             nextRows.Add(row);
-            if (isSelected)
+            if (isSelected && !_isMultiSelectMode)
                 activeSelection = row;
         }
 
@@ -1800,6 +1854,7 @@ public sealed partial class MainWindow : Window
         foreach (var task in ViewModel.CompletedTasks)
         {
             var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
+            var isMultiSelected = _isMultiSelectMode && _selectedTaskIds.Contains(task.Id);
             var row = TaskRowViewModel.FromPersonal(
                 task,
                 _currentTheme,
@@ -1807,9 +1862,11 @@ public sealed partial class MainWindow : Window
                 ViewModel.ResolveListTitle,
                 today,
                 isSelected,
-                isDark);
+                isDark,
+                _isMultiSelectMode,
+                isMultiSelected);
             nextRows.Add(row);
-            if (isSelected)
+            if (isSelected && !_isMultiSelectMode)
                 completedSelection = row;
         }
 
@@ -1926,6 +1983,7 @@ public sealed partial class MainWindow : Window
     {
         CollapseInspector();
         _searchDebounceTimer?.Stop();
+        ExitMultiSelectState();
         ExitSharedMode();
         _sharedLists.Clear();
         _sharedActiveTasks.Clear();
@@ -2259,6 +2317,16 @@ public sealed partial class MainWindow : Window
 
             SyncInspectorOptions(InspectorMoveListCombo, _inspectorLists, "任务 (收件箱)", ViewModel.DraftListId,
                 ViewModel.CustomLists.Select(list => (list.Id, list.Title)), StringComparison.OrdinalIgnoreCase);
+
+            var createdLabel = FormatDetailTimestamp(task.CreatedAt);
+            var updatedLabel = FormatDetailTimestamp(task.UpdatedAt);
+            InspectorCreatedAtText.Text = createdLabel is not null ? $"创建于 {createdLabel}" : "";
+            InspectorCreatedAtText.Visibility = createdLabel is not null ? Visibility.Visible : Visibility.Collapsed;
+            InspectorUpdatedAtText.Text = updatedLabel is not null ? $"更新于 {updatedLabel}" : "";
+            InspectorUpdatedAtText.Visibility = updatedLabel is not null ? Visibility.Visible : Visibility.Collapsed;
+            InspectorTimestampsPanel.Visibility = createdLabel is not null || updatedLabel is not null
+                ? Visibility.Visible
+                : Visibility.Collapsed;
         }
         finally
         {
@@ -2463,10 +2531,381 @@ public sealed partial class MainWindow : Window
     private void OnSharedTagsBoxTextChanged(object sender, TextChangedEventArgs e) =>
         RebuildInspectorTagsPreview(SharedTagsPreviewPanel, SharedTagsBox.Text, IsDarkTheme);
 
+    private List<string> GetVisibleSelectablePersonalTaskIds()
+    {
+        var ids = new List<string>();
+        foreach (var task in ViewModel.ActiveTasks)
+            ids.Add(task.Id);
+        var isGroupedOrPlanned = PersonalGroupedScroll.Visibility == Visibility.Visible;
+        var completedExpanded = isGroupedOrPlanned
+            ? PersonalGroupedCompletedExpander.IsExpanded
+            : CompletedExpander.IsExpanded;
+        if (completedExpanded)
+        {
+            foreach (var task in ViewModel.CompletedTasks)
+                ids.Add(task.Id);
+        }
+        return ids.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    private void ExitMultiSelectState()
+    {
+        var wasActive = _isMultiSelectMode;
+        _isMultiSelectMode = false;
+        _selectedTaskIds.Clear();
+        MultiSelectActionBar.Visibility = Visibility.Collapsed;
+        QuickAddCardBorder.Visibility = Visibility.Visible;
+        MultiSelectButtonText.Text = "多选";
+        if (wasActive)
+        {
+            RefreshMultiSelectRowsVisual();
+            if (PersonalGroupedScroll.Visibility == Visibility.Visible)
+                FlushScopeImmediate(UiRefreshScope.TaskList);
+        }
+    }
+
+    private void RefreshMultiSelectRowsVisual()
+    {
+        var isDark = IsDarkTheme;
+        foreach (var row in _personalActiveRows)
+            row.SetMultiSelectState(_isMultiSelectMode, _isMultiSelectMode && _selectedTaskIds.Contains(row.TaskId), _currentTheme.AccentBrush, isDark);
+        foreach (var row in _personalCompletedRows)
+            row.SetMultiSelectState(_isMultiSelectMode, _isMultiSelectMode && _selectedTaskIds.Contains(row.TaskId), _currentTheme.AccentBrush, isDark);
+        if (PersonalGroupedScroll.Visibility == Visibility.Visible)
+            FlushScopeImmediate(UiRefreshScope.TaskList);
+    }
+
+    private void SyncMultiSelectBarUi()
+    {
+        if (!_isMultiSelectMode)
+        {
+            MultiSelectActionBar.Visibility = Visibility.Collapsed;
+            QuickAddCardBorder.Visibility = Visibility.Visible;
+            MultiSelectButtonText.Text = "多选";
+            return;
+        }
+
+        var visibleIds = GetVisibleSelectablePersonalTaskIds();
+        var visibleSet = new HashSet<string>(visibleIds, StringComparer.OrdinalIgnoreCase);
+        _selectedTaskIds.RemoveWhere(id => !visibleSet.Contains(id));
+
+        var selectedCount = _selectedTaskIds.Count;
+        var hasSelection = selectedCount > 0;
+        var allSelected = visibleIds.Count > 0 && visibleIds.All(id => _selectedTaskIds.Contains(id));
+
+        MultiSelectActionBar.Visibility = Visibility.Visible;
+        QuickAddCardBorder.Visibility = Visibility.Collapsed;
+        MultiSelectButtonText.Text = "取消多选";
+        MultiSelectCountText.Text = selectedCount == 0 ? "请选择待办" : $"已选 {selectedCount} 项";
+        MultiSelectAllBtn.Content = allSelected ? "取消全选" : $"全选 ({visibleIds.Count})";
+        MultiSelectAllBtn.IsEnabled = visibleIds.Count > 0;
+
+        var selectedTasks = ViewModel.ActiveTasks
+            .Concat(ViewModel.CompletedTasks)
+            .Where(t => _selectedTaskIds.Contains(t.Id))
+            .GroupBy(t => t.Id, StringComparer.OrdinalIgnoreCase)
+            .Select(g => g.First())
+            .ToList();
+
+        var willComplete = selectedTasks.Any(t => !t.IsCompleted);
+        var willAddMyDay = selectedTasks.Any(t => !t.IsInMyDay(ViewModel.Today));
+        var willMarkImportant = selectedTasks.Any(t => !t.IsImportant);
+
+        BatchCompleteBtn.Content = willComplete ? "标记完成" : "标为未完成";
+        BatchMyDayBtn.Content = willAddMyDay ? "加入今天" : "移出今天";
+        BatchImportantBtn.Content = willMarkImportant ? "标为重要" : "取消重要";
+
+        BatchCompleteBtn.IsEnabled = hasSelection;
+        BatchMoveBtn.IsEnabled = hasSelection;
+        BatchMyDayBtn.IsEnabled = hasSelection;
+        BatchImportantBtn.IsEnabled = hasSelection;
+        BatchDeleteBtn.IsEnabled = hasSelection;
+    }
+
+    private void OnToggleMultiSelectClick(object sender, RoutedEventArgs e)
+    {
+        if (_isMultiSelectMode)
+        {
+            ExitMultiSelectState();
+        }
+        else
+        {
+            _isMultiSelectMode = true;
+            _selectedTaskIds.Clear();
+            CloseInspector();
+        }
+        RefreshMultiSelectRowsVisual();
+        SyncMultiSelectBarUi();
+    }
+
+    private void OnExitMultiSelectClick(object sender, RoutedEventArgs e)
+    {
+        ExitMultiSelectState();
+        RefreshMultiSelectRowsVisual();
+    }
+
+    private void OnMultiSelectAllClick(object sender, RoutedEventArgs e)
+    {
+        var visibleIds = GetVisibleSelectablePersonalTaskIds();
+        var allSelected = visibleIds.Count > 0 && visibleIds.All(id => _selectedTaskIds.Contains(id));
+        _selectedTaskIds.Clear();
+        if (!allSelected)
+        {
+            foreach (var id in visibleIds)
+                _selectedTaskIds.Add(id);
+        }
+        RefreshMultiSelectRowsVisual();
+        SyncMultiSelectBarUi();
+    }
+
+    private async void OnBatchCompleteClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedTaskIds.Count == 0)
+            return;
+        var ids = _selectedTaskIds.ToList();
+        var willComplete = ViewModel.ActiveTasks
+            .Concat(ViewModel.CompletedTasks)
+            .Where(t => _selectedTaskIds.Contains(t.Id))
+            .Any(t => !t.IsCompleted);
+        await ViewModel.BatchSetTasksCompletedAsync(ids, willComplete);
+        ExitMultiSelectState();
+        FlushPendingUiSync();
+    }
+
+    private void OnBatchMoveClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedTaskIds.Count == 0 || sender is not FrameworkElement anchor)
+            return;
+
+        var flyout = new MenuFlyout();
+        var ids = _selectedTaskIds.ToList();
+
+        var inboxItem = new MenuFlyoutItem { Text = "任务 (收件箱)", Icon = new FontIcon { Glyph = "\uE80F" } };
+        inboxItem.Click += async (_, _) =>
+        {
+            await ViewModel.BatchMoveTasksToListAsync(ids, null);
+            ExitMultiSelectState();
+            FlushPendingUiSync();
+        };
+        flyout.Items.Add(inboxItem);
+
+        if (ViewModel.CustomLists.Count > 0)
+            flyout.Items.Add(new MenuFlyoutSeparator());
+
+        foreach (var list in ViewModel.CustomLists)
+        {
+            var targetId = list.Id;
+            var item = new MenuFlyoutItem { Text = list.Title, Icon = new FontIcon { Glyph = "\uE8FD" } };
+            item.Click += async (_, _) =>
+            {
+                await ViewModel.BatchMoveTasksToListAsync(ids, targetId);
+                ExitMultiSelectState();
+                FlushPendingUiSync();
+            };
+            flyout.Items.Add(item);
+        }
+
+        flyout.ShowAt(anchor);
+    }
+
+    private async void OnBatchMyDayClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedTaskIds.Count == 0)
+            return;
+        var ids = _selectedTaskIds.ToList();
+        var addToMyDay = ViewModel.ActiveTasks
+            .Concat(ViewModel.CompletedTasks)
+            .Where(t => _selectedTaskIds.Contains(t.Id))
+            .Any(t => !t.IsInMyDay(ViewModel.Today));
+        await ViewModel.BatchSetTasksMyDayAsync(ids, addToMyDay);
+        ExitMultiSelectState();
+        FlushPendingUiSync();
+    }
+
+    private async void OnBatchImportantClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedTaskIds.Count == 0)
+            return;
+        var ids = _selectedTaskIds.ToList();
+        var markImportant = ViewModel.ActiveTasks
+            .Concat(ViewModel.CompletedTasks)
+            .Where(t => _selectedTaskIds.Contains(t.Id))
+            .Any(t => !t.IsImportant);
+        await ViewModel.BatchSetTasksImportantAsync(ids, markImportant);
+        ExitMultiSelectState();
+        FlushPendingUiSync();
+    }
+
+    private async void OnBatchDeleteClick(object sender, RoutedEventArgs e)
+    {
+        if (_selectedTaskIds.Count == 0)
+            return;
+        var ids = _selectedTaskIds.ToList();
+        var dialog = new ContentDialog
+        {
+            Title = $"删除选中的 {ids.Count} 条待办？",
+            Content = "删除后将同步到其他设备，无法恢复。",
+            PrimaryButtonText = "确认删除",
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+        var originatingScope = TagColorScope;
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary)
+        {
+            if (!string.Equals(TagColorScope, originatingScope, StringComparison.Ordinal))
+                return;
+            await ViewModel.BatchDeleteTasksAsync(ids);
+            ExitMultiSelectState();
+            FlushPendingUiSync();
+        }
+    }
+
+    private async void OnAddExistingTasksClick(object sender, RoutedEventArgs e)
+    {
+        if (string.IsNullOrWhiteSpace(ViewModel.SelectedListId))
+            return;
+        await ShowAddExistingTasksDialogAsync(ViewModel.SelectedListId);
+    }
+
+    private async Task ShowAddExistingTasksDialogAsync(string targetListId)
+    {
+        var targetList = ViewModel.CustomLists.FirstOrDefault(l => string.Equals(l.Id, targetListId, StringComparison.OrdinalIgnoreCase));
+        if (targetList is null)
+            return;
+
+        var originatingScope = TagColorScope;
+        var selectedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var includeCompleted = false;
+        var searchBox = new TextBox { PlaceholderText = "搜索待办标题、来源清单或 #标签…" };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(searchBox, "WinAddExistingSearchBox");
+        var includeDoneCheck = new CheckBox { Content = "显示已完成", IsChecked = false };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(includeDoneCheck, "WinAddExistingIncludeCompletedCheckBox");
+        var selectAllBtn = new Button { Content = "全选当前筛选", Padding = new Thickness(8, 4, 8, 4) };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(selectAllBtn, "WinAddExistingSelectAllButton");
+        var listPanel = new StackPanel { Spacing = 4 };
+        var scrollViewer = new ScrollViewer { MaxHeight = 320, Content = listPanel };
+        var dialog = new ContentDialog
+        {
+            Title = $"添加已有待办到「{targetList.Title}」",
+            PrimaryButtonText = "移入清单 (0)",
+            IsPrimaryButtonEnabled = false,
+            CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootGrid.XamlRoot,
+        };
+
+        List<TodoTaskItem> currentCandidates = [];
+
+        void UpdatePickerSelectionControls()
+        {
+            var allSelected = currentCandidates.Count > 0 && currentCandidates.All(t => selectedIds.Contains(t.Id));
+            selectAllBtn.Content = allSelected ? "取消全选" : $"全选当前筛选 ({currentCandidates.Count})";
+            selectAllBtn.IsEnabled = currentCandidates.Count > 0;
+            dialog.PrimaryButtonText = $"移入清单 ({selectedIds.Count})";
+            dialog.IsPrimaryButtonEnabled = selectedIds.Count > 0;
+        }
+
+        void RenderCandidates()
+        {
+            currentCandidates = ViewModel.GetExistingTasksOutsideList(targetListId, includeCompleted, searchBox.Text).ToList();
+            listPanel.Children.Clear();
+            UpdatePickerSelectionControls();
+
+            if (currentCandidates.Count == 0)
+            {
+                listPanel.Children.Add(new TextBlock
+                {
+                    Text = string.IsNullOrWhiteSpace(searchBox.Text) ? "没有可移入的已有待办" : "没有匹配的待办",
+                    Opacity = 0.65,
+                    Margin = new Thickness(0, 24, 0, 24),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                });
+                return;
+            }
+
+            foreach (var task in currentCandidates)
+            {
+                var taskId = task.Id;
+                var sourceLabel = string.IsNullOrWhiteSpace(task.ListId) ? "任务 (收件箱)" : ViewModel.ResolveListTitle(task.ListId);
+                var cb = new CheckBox
+                {
+                    IsChecked = selectedIds.Contains(taskId),
+                    Content = new StackPanel
+                    {
+                        Children =
+                        {
+                            new TextBlock { Text = task.Title, TextTrimming = TextTrimming.CharacterEllipsis },
+                            new TextBlock { Text = sourceLabel, FontSize = 11, Opacity = 0.65 },
+                        },
+                    },
+                };
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(cb, $"WinAddExistingRow_{taskId}");
+                cb.Checked += (_, _) =>
+                {
+                    selectedIds.Add(taskId);
+                    UpdatePickerSelectionControls();
+                };
+                cb.Unchecked += (_, _) =>
+                {
+                    selectedIds.Remove(taskId);
+                    UpdatePickerSelectionControls();
+                };
+                listPanel.Children.Add(cb);
+            }
+        }
+
+        searchBox.TextChanged += (_, _) => RenderCandidates();
+        includeDoneCheck.Checked += (_, _) => { includeCompleted = true; RenderCandidates(); };
+        includeDoneCheck.Unchecked += (_, _) => { includeCompleted = false; RenderCandidates(); };
+        selectAllBtn.Click += (_, _) =>
+        {
+            var allSelected = currentCandidates.Count > 0 && currentCandidates.All(t => selectedIds.Contains(t.Id));
+            foreach (var task in currentCandidates)
+            {
+                if (allSelected)
+                    selectedIds.Remove(task.Id);
+                else
+                    selectedIds.Add(task.Id);
+            }
+            RenderCandidates();
+        };
+
+        var controlsRow = new Grid();
+        controlsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        controlsRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        controlsRow.Children.Add(includeDoneCheck);
+        Grid.SetColumn(selectAllBtn, 1);
+        controlsRow.Children.Add(selectAllBtn);
+
+        dialog.Content = new StackPanel
+        {
+            Width = 420,
+            Spacing = 10,
+            Children = { searchBox, controlsRow, scrollViewer },
+        };
+
+        RenderCandidates();
+        if (await dialog.ShowAsync() == ContentDialogResult.Primary && selectedIds.Count > 0)
+        {
+            if (!string.Equals(TagColorScope, originatingScope, StringComparison.Ordinal))
+                return;
+            await ViewModel.BatchMoveTasksToListAsync(selectedIds.ToList(), targetListId);
+            FlushPendingUiSync();
+        }
+    }
+
     private void OnCloseInspectorClick(object sender, RoutedEventArgs e) => CloseInspector();
 
     private void OnEscapeAcceleratorInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args)
     {
+        if (_isMultiSelectMode)
+        {
+            args.Handled = true;
+            ExitMultiSelectState();
+            RefreshMultiSelectRowsVisual();
+            return;
+        }
         if (ViewModel.SelectedTask is not null || _selectedSharedTask is not null)
         {
             args.Handled = true;
@@ -3721,17 +4160,59 @@ public sealed partial class MainWindow : Window
         if (sender is not FrameworkElement { Tag: string listId })
             return;
 
+        var taskCount = ViewModel.GetListTaskCount(listId);
+        RadioButton? moveRadio = null;
+        RadioButton? deleteRadio = null;
+
+        object content;
+        if (taskCount > 0)
+        {
+            var panel = new StackPanel { Spacing = 10 };
+            panel.Children.Add(new TextBlock
+            {
+                Text = $"该清单下共有 {taskCount} 条待办（含已完成），请选择处理方式：",
+                TextWrapping = TextWrapping.Wrap,
+            });
+            moveRadio = new RadioButton
+            {
+                GroupName = "DeleteListMode",
+                Content = "仅删除清单（待办移至任务（收件箱））",
+                IsChecked = true,
+            };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(moveRadio, "WinDeleteListMoveRadio");
+            deleteRadio = new RadioButton
+            {
+                GroupName = "DeleteListMode",
+                Content = $"同时删除清单与这 {taskCount} 条待办（无法恢复）",
+            };
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(deleteRadio, "WinDeleteListPurgeRadio");
+            panel.Children.Add(moveRadio);
+            panel.Children.Add(deleteRadio);
+            content = panel;
+        }
+        else
+        {
+            content = "删除操作会同步到云端，确认后无法恢复该清单。";
+        }
+
         var dialog = new ContentDialog
         {
             Title = "删除清单",
-            Content = "删除后该清单中的待办将自动移至「任务 (收件箱)」，确定继续？",
-            PrimaryButtonText = "删除",
+            Content = content,
+            PrimaryButtonText = "确认删除",
             CloseButtonText = "取消",
+            DefaultButton = ContentDialogButton.Close,
             XamlRoot = RootGrid.XamlRoot,
         };
 
+        var originatingScope = TagColorScope;
         if (await dialog.ShowAsync() == ContentDialogResult.Primary)
-            await ViewModel.DeleteListAsync(listId);
+        {
+            if (!string.Equals(TagColorScope, originatingScope, StringComparison.Ordinal))
+                return;
+            var deleteTasks = taskCount > 0 && deleteRadio?.IsChecked == true;
+            await ViewModel.DeleteListAsync(listId, deleteTasks);
+        }
     }
 
     private void RebuildPersonalListsSidebar(bool isDark)
@@ -4050,6 +4531,10 @@ public sealed partial class MainWindow : Window
     private MenuFlyout CreateListMenuFlyout(string listId)
     {
         var flyout = new MenuFlyout();
+
+        var addExistingItem = new MenuFlyoutItem { Text = "添加已有待办…", Tag = listId, Icon = new FontIcon { Glyph = "\uE710" } };
+        addExistingItem.Click += async (_, _) => await ShowAddExistingTasksDialogAsync(listId);
+        flyout.Items.Add(addExistingItem);
 
         var groupItem = new MenuFlyoutItem { Text = "设置分组", Tag = listId, Icon = new FontIcon { Glyph = "\uE8B7" } };
         groupItem.Click += OnGroupListClick;
@@ -4653,6 +5138,24 @@ public sealed partial class MainWindow : Window
 
         if (sender is ListView lv && lv.SelectedItem is TaskRowViewModel { PersonalTask: { } selected } rowVm)
         {
+            if (_isMultiSelectMode)
+            {
+                _suppressTaskSelectionEvents = true;
+                try
+                {
+                    lv.SelectedItem = null;
+                }
+                finally
+                {
+                    _suppressTaskSelectionEvents = false;
+                }
+                if (!_selectedTaskIds.Add(selected.Id))
+                    _selectedTaskIds.Remove(selected.Id);
+                rowVm.SetMultiSelectState(true, _selectedTaskIds.Contains(selected.Id), _currentTheme.AccentBrush, IsDarkTheme);
+                SyncMultiSelectBarUi();
+                return;
+            }
+
             var isDark = IsDarkTheme;
             _suppressTaskSelectionEvents = true;
             try
@@ -6483,6 +6986,23 @@ public sealed partial class MainWindow : Window
 
         flyout.Items.Add(new MenuFlyoutSeparator());
 
+        var multiSelectItem = new MenuFlyoutItem
+        {
+            Text = "多选待办",
+            Icon = new FontIcon { Glyph = "\uE762" },
+        };
+        multiSelectItem.Click += (_, _) =>
+        {
+            _isMultiSelectMode = true;
+            _selectedTaskIds.Clear();
+            _selectedTaskIds.Add(task.Id);
+            RefreshMultiSelectRowsVisual();
+            SyncMultiSelectBarUi();
+        };
+        flyout.Items.Add(multiSelectItem);
+
+        flyout.Items.Add(new MenuFlyoutSeparator());
+
         var deleteItem = new MenuFlyoutItem
         {
             Text = "删除待办",
@@ -6734,6 +7254,35 @@ public sealed partial class MainWindow : Window
         finally
         {
             _viewModesSaveGate.Release();
+        }
+    }
+
+    private static string GetSortModeLabel(TodoSortMode mode) => mode switch
+    {
+        TodoSortMode.Manual => "手动排序",
+        TodoSortMode.DueDate => "按截止日期",
+        TodoSortMode.Importance => "按重要性",
+        TodoSortMode.Updated => "按最近更新",
+        TodoSortMode.Created => "按创建时间",
+        _ => "默认排序",
+    };
+
+    private static string? FormatDetailTimestamp(string? iso)
+    {
+        var parsed = CompletedCleanupTimestampHelper.ParseTimestamp(iso)?.ToLocalTime();
+        if (parsed is null)
+            return null;
+        var localNow = DateTimeOffset.Now;
+        var format = parsed.Value.Year == localNow.Year ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm";
+        return parsed.Value.ToString(format, System.Globalization.CultureInfo.GetCultureInfo("zh-CN"));
+    }
+
+    private void OnSelectSortModeClick(object sender, RoutedEventArgs e)
+    {
+        if (sender is MenuFlyoutItem item
+            && Enum.TryParse<TodoSortMode>(item.Tag as string, out var mode))
+        {
+            ViewModel.SortMode = mode;
         }
     }
 
@@ -7123,6 +7672,7 @@ public sealed partial class MainWindow : Window
             foreach (var task in section.Tasks)
             {
                 var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
+                var isMultiSelected = _isMultiSelectMode && _selectedTaskIds.Contains(task.Id);
                 var rowVm = TaskRowViewModel.FromPersonal(
                     task,
                     _currentTheme,
@@ -7130,12 +7680,22 @@ public sealed partial class MainWindow : Window
                     ViewModel.ResolveListTitle,
                     today,
                     isSelected,
-                    isDark);
+                    isDark,
+                    _isMultiSelectMode,
+                    isMultiSelected);
                 rowsStack.Children.Add(BuildGroupedTaskRow(
                     rowVm,
                     isDark,
                     onSelect: cardBorder =>
                     {
+                        if (_isMultiSelectMode)
+                        {
+                            if (!_selectedTaskIds.Add(task.Id))
+                                _selectedTaskIds.Remove(task.Id);
+                            SyncMultiSelectBarUi();
+                            FlushScopeImmediate(UiRefreshScope.TaskList);
+                            return;
+                        }
                         SelectGroupedTaskCard(cardBorder, IsDarkTheme);
                         RunBatchedUiAction(() => ViewModel.SelectTask(task), UiRefreshScope.Inspector);
                     }));
@@ -7171,6 +7731,7 @@ public sealed partial class MainWindow : Window
                 buildRow: task =>
                 {
                     var isSelected = string.Equals(task.Id, selectedId, StringComparison.OrdinalIgnoreCase);
+                    var isMultiSelected = _isMultiSelectMode && _selectedTaskIds.Contains(task.Id);
                     var rowVm = TaskRowViewModel.FromPersonal(
                         task,
                         _currentTheme,
@@ -7178,12 +7739,22 @@ public sealed partial class MainWindow : Window
                         ViewModel.ResolveListTitle,
                         today,
                         isSelected,
-                        isDark);
+                        isDark,
+                        _isMultiSelectMode,
+                        isMultiSelected);
                     return BuildGroupedTaskRow(
                         rowVm,
                         isDark,
                         onSelect: cardBorder =>
                         {
+                            if (_isMultiSelectMode)
+                            {
+                                if (!_selectedTaskIds.Add(task.Id))
+                                    _selectedTaskIds.Remove(task.Id);
+                                SyncMultiSelectBarUi();
+                                FlushScopeImmediate(UiRefreshScope.TaskList);
+                                return;
+                            }
                             SelectGroupedTaskCard(cardBorder, IsDarkTheme);
                             RunBatchedUiAction(() => ViewModel.SelectTask(task), UiRefreshScope.Inspector);
                         });
@@ -7438,32 +8009,67 @@ public sealed partial class MainWindow : Window
         cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         cardGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var checkCircle = new Border
+        var isPersonalMulti = rowVm.PersonalTask is not null && rowVm.IsMultiSelectMode;
+        FrameworkElement leadingControl;
+        Button? multiSelectBtn = null;
+        if (isPersonalMulti)
         {
-            Width = 20,
-            Height = 20,
-            CornerRadius = new CornerRadius(10),
-            BorderThickness = new Thickness(1.75),
-            Background = rowVm.CheckCircleBackground,
-            BorderBrush = rowVm.CheckCircleBorderBrush,
-            Child = new FontIcon
+            var selectCircle = new Border
             {
-                Glyph = "\uE73E",
-                FontSize = 11,
-                Foreground = TodoViewTheme.WhiteBrush,
-                Visibility = rowVm.CheckGlyphVisibility,
-            },
-        };
-        var checkBtn = new Button
+                Width = 20,
+                Height = 20,
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1.75),
+                Background = rowVm.MultiSelectBackground,
+                BorderBrush = rowVm.MultiSelectBorderBrush,
+                Child = new FontIcon
+                {
+                    Glyph = rowVm.MultiSelectGlyph,
+                    FontSize = 11,
+                    Foreground = TodoViewTheme.WhiteBrush,
+                },
+            };
+            multiSelectBtn = new Button
+            {
+                Style = Application.Current.Resources["TaskCheckHitButtonStyle"] as Style,
+                Tag = rowVm.TaskId,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -2, 0, 0),
+                Content = selectCircle,
+            };
+            ToolTipService.SetToolTip(multiSelectBtn, "选择待办");
+            leadingControl = multiSelectBtn;
+        }
+        else
         {
-            Style = Application.Current.Resources["TaskCheckHitButtonStyle"] as Style,
-            Tag = rowVm.TaskId,
-            VerticalAlignment = VerticalAlignment.Top,
-            Margin = new Thickness(0, -2, 0, 0),
-            Content = checkCircle,
-        };
-        ToolTipService.SetToolTip(checkBtn, "切换完成状态");
-        checkBtn.Click += OnTaskRowToggleCompletedClick;
+            var checkCircle = new Border
+            {
+                Width = 20,
+                Height = 20,
+                CornerRadius = new CornerRadius(10),
+                BorderThickness = new Thickness(1.75),
+                Background = rowVm.CheckCircleBackground,
+                BorderBrush = rowVm.CheckCircleBorderBrush,
+                Child = new FontIcon
+                {
+                    Glyph = "\uE73E",
+                    FontSize = 11,
+                    Foreground = TodoViewTheme.WhiteBrush,
+                    Visibility = rowVm.CheckGlyphVisibility,
+                },
+            };
+            var checkBtn = new Button
+            {
+                Style = Application.Current.Resources["TaskCheckHitButtonStyle"] as Style,
+                Tag = rowVm.TaskId,
+                VerticalAlignment = VerticalAlignment.Top,
+                Margin = new Thickness(0, -2, 0, 0),
+                Content = checkCircle,
+            };
+            ToolTipService.SetToolTip(checkBtn, "切换完成状态");
+            checkBtn.Click += OnTaskRowToggleCompletedClick;
+            leadingControl = checkBtn;
+        }
 
         var textStack = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
         textStack.Children.Add(new TextBlock
@@ -7551,15 +8157,16 @@ public sealed partial class MainWindow : Window
             Tag = rowVm.TaskId,
             VerticalAlignment = VerticalAlignment.Top,
             Margin = new Thickness(0, -2, 0, 0),
+            Visibility = isPersonalMulti ? Visibility.Collapsed : Visibility.Visible,
             Content = new FontIcon { Glyph = rowVm.StarGlyph, Foreground = rowVm.StarForeground, FontSize = 15 },
         };
         ToolTipService.SetToolTip(starBtn, "切换重要标记");
         starBtn.Click += OnTaskRowToggleImportantClick;
 
-        Grid.SetColumn(checkBtn, 0);
+        Grid.SetColumn(leadingControl, 0);
         Grid.SetColumn(textBtn, 1);
         Grid.SetColumn(starBtn, 2);
-        cardGrid.Children.Add(checkBtn);
+        cardGrid.Children.Add(leadingControl);
         cardGrid.Children.Add(textBtn);
         cardGrid.Children.Add(starBtn);
 
@@ -7568,9 +8175,9 @@ public sealed partial class MainWindow : Window
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(10, 8, 10, 8),
             Background = Application.Current.Resources["CardBackgroundFillColorDefaultBrush"] as Brush,
-            BorderBrush = rowVm.IsSelected ? _currentTheme.AccentBrush : TodoViewTheme.CardStrokeBrush(isDark),
+            BorderBrush = rowVm.CardBorderBrush,
             BorderThickness = new Thickness(1),
-            CanDrag = rowVm.PersonalTask is not null,
+            CanDrag = rowVm.PersonalTask is not null && !isPersonalMulti,
             DataContext = rowVm,
             Child = cardGrid,
         };
@@ -7591,6 +8198,8 @@ public sealed partial class MainWindow : Window
         }
         if (rowVm.IsSelected)
             _selectedGroupedCardBorder = cardBorder;
+        if (multiSelectBtn is not null)
+            multiSelectBtn.Click += (_, _) => onSelect(cardBorder);
         textBtn.Click += (_, _) => onSelect(cardBorder);
         cardBorder.RightTapped += OnTaskRowRightTapped;
         return cardBorder;

@@ -351,6 +351,9 @@ public sealed record SyncRecord
     [JsonIgnore(Condition = JsonIgnoreCondition.Never)]
     public JsonElement? Value { get; init; }
 
+    [JsonPropertyName("createdAt")]
+    public string? CreatedAt { get; init; }
+
     [JsonPropertyName("updatedAt")]
     public required string UpdatedAt { get; init; }
 
@@ -1310,6 +1313,9 @@ public static class CompletedCleanupTimestampHelper
             : null;
     }
 
+    public static DateTimeOffset? ResolveCompletedTimestampOrNull(TodoTaskValue value) =>
+        ParseTimestamp(value.CompletedDateTime?.DateTime);
+
     public static DateTimeOffset ResolveCompletedTimestamp(TodoTaskValue value, string updatedAt) =>
         ParseTimestamp(value.CompletedDateTime?.DateTime)
         ?? ParseTimestamp(updatedAt)
@@ -1328,7 +1334,11 @@ public static class CompletedCleanupTimestampHelper
         if (days is null)
             return true;
 
+        var completedAt = ResolveCompletedTimestampOrNull(value);
+        if (completedAt is null)
+            return false;
+
         var cutoff = now.AddDays(-days.Value);
-        return ResolveCompletedTimestamp(value, updatedAt) <= cutoff;
+        return completedAt.Value <= cutoff;
     }
 }

@@ -91,6 +91,7 @@ import androidx.compose.ui.window.DialogProperties
 import `fun`.yunle.todo.R
 import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
+import `fun`.yunle.todo.data.model.CompletedCleanupTimestampHelper
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.TodoTagHelper
 import `fun`.yunle.todo.data.model.TodoChecklistChange
@@ -114,12 +115,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.URI
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+
+private fun formatDetailTimestamp(iso: String?): String? {
+    val millis = CompletedCleanupTimestampHelper.parseEpochMillis(iso) ?: return null
+    val zone = ZoneId.systemDefault()
+    val dateTime = Instant.ofEpochMilli(millis).atZone(zone)
+    val sameYear = dateTime.year == ZonedDateTime.now(zone).year
+    val pattern = if (sameYear) "M月d日 HH:mm" else "yyyy年M月d日 HH:mm"
+    return dateTime.format(DateTimeFormatter.ofPattern(pattern, Locale.SIMPLIFIED_CHINESE))
+}
 
 internal data class ChecklistDraftRow(
     val key: String,
@@ -1728,6 +1740,32 @@ fun TaskDetailSheet(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            val createdLabel = remember(task.createdAt) { formatDetailTimestamp(task.createdAt) }
+            val updatedLabel = remember(task.updatedAt) { formatDetailTimestamp(task.updatedAt) }
+            if (createdLabel != null || updatedLabel != null) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (createdLabel != null) {
+                        Text(
+                            text = "创建于 $createdLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("task_detail_created_at"),
+                        )
+                    }
+                    if (updatedLabel != null) {
+                        Text(
+                            text = "更新于 $updatedLabel",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.testTag("task_detail_updated_at"),
+                        )
                     }
                 }
             }

@@ -657,9 +657,14 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
     return
   }
 
+  const isMultiSelect = Boolean(listPaneRef.value?.isMultiSelectMode)
+
   if (event.key === 'Enter' && keyboardTaskId.value && target === document.body) {
     event.preventDefault()
-    store.selectedTaskId = keyboardTaskId.value
+    if (isMultiSelect)
+      listPaneRef.value?.toggleTaskSelection(keyboardTaskId.value)
+    else
+      store.selectedTaskId = keyboardTaskId.value
     return
   }
 
@@ -673,8 +678,16 @@ useEventListener(window, 'keydown', (event: KeyboardEvent) => {
           : null)
     if (targetId) {
       event.preventDefault()
-      void listPaneRef.value?.toggleCompleteWithUndo(targetId)
+      if (isMultiSelect)
+        listPaneRef.value?.toggleTaskSelection(targetId)
+      else
+        void listPaneRef.value?.toggleCompleteWithUndo(targetId)
     }
+    return
+  }
+
+  if (isMultiSelect && (lower === 's' || lower === 't' || lower === 'd' || event.key === 'Delete' || event.key === 'Backspace')) {
+    event.preventDefault()
     return
   }
 

@@ -243,6 +243,47 @@ class TodoLocalStoreTest {
     }
 
     @Test
+    fun deleteListWithDeleteTasksQueuesTaskDeletesBeforeListDelete() {
+        val context = RuntimeEnvironment.getApplication()
+        val store = SqliteTodoLocalStore(context)
+        val uid = "u-del-list"
+        val listId = "11111111-1111-4111-8111-111111111111"
+        val taskIdA = "22222222-2222-4222-8222-222222222222"
+        val taskIdB = "33333333-3333-4333-8333-333333333333"
+        val otherTaskId = "44444444-4444-4444-8444-444444444444"
+
+        store.putRecords(
+            uid,
+            listOf(
+                TodoRecord(listId, TodoRecordKind.LIST, 2, TodoJson.buildListJson("待删清单"), "2026-12-01T08:00:00Z"),
+                TodoRecord(taskIdA, TodoRecordKind.TASK, 3, TodoJson.buildNewTaskJson("任务A", listId = listId), "2026-12-01T08:00:01Z"),
+                TodoRecord(taskIdB, TodoRecordKind.TASK, 1, TodoJson.buildNewTaskJson("任务B", listId = listId), "2026-12-01T08:00:02Z"),
+                TodoRecord(otherTaskId, TodoRecordKind.TASK, 1, TodoJson.buildNewTaskJson("无关任务"), "2026-12-01T08:00:03Z"),
+            ),
+        )
+
+        val deleted = store.deleteList(
+            uid = uid,
+            listId = listId,
+            deleteTasks = true,
+            localOnly = false,
+            createdAt = 10_000L,
+            nowIso = "2026-12-02T00:00:00Z",
+        )
+        assertTrue(deleted)
+
+        val mutations = store.listMutations(uid)
+        assertEquals(3, mutations.size)
+        assertEquals(listOf(TodoRecordKind.TASK, TodoRecordKind.TASK, TodoRecordKind.LIST), mutations.map { it.kind })
+        assertTrue(mutations.all { it.valueJson == null })
+        assertEquals(listId, mutations.last().id)
+        assertNotNull(store.getRecord(uid, taskIdA)?.deletedAt)
+        assertNotNull(store.getRecord(uid, taskIdB)?.deletedAt)
+        assertNotNull(store.getRecord(uid, listId)?.deletedAt)
+        assertNull(store.getRecord(uid, otherTaskId)?.deletedAt)
+    }
+
+    @Test
     fun upgradeFromV1PlacesRetriedListCreationBeforeDependentTask() {
         val context = RuntimeEnvironment.getApplication()
         val dbFile = context.getDatabasePath("yunle_todo.db")

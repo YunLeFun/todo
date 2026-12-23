@@ -68,6 +68,67 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task BatchTaskOperationsAndDeleteListWithTasksWorkEndToEnd()
+    {
+        var today = new DateOnly(2026, 12, 24);
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(new TodoPartitionKey("official", "uid-batch"));
+
+        var listA = await repo.CreateListAsync("A");
+        var listB = await repo.CreateListAsync("B");
+        var t1 = await repo.CreateTaskAsync("一", listA, today: today);
+        var t2 = await repo.CreateTaskAsync("二", listId: null, today: today);
+        var t3 = await repo.CreateTaskAsync("三", listB, today: today);
+
+        Assert.Equal(0, await repo.BatchMoveTasksToListAsync([t1], "99999999-9999-4999-8999-999999999999"));
+        Assert.Equal(2, await repo.BatchMoveTasksToListAsync([t1, t2, t3], listB));
+        Assert.Equal(2, await repo.BatchSetTasksImportantAsync([t1, t2], true));
+        Assert.Equal(2, await repo.BatchSetTasksMyDayAsync([t1, t2], true, today));
+        Assert.Equal(2, await repo.BatchSetTasksCompletedAsync([t1, t2], true, today));
+        Assert.Equal(1, await repo.BatchSetTasksCompletedAsync([t1], false, today));
+
+        var afterBatch = await repo.LoadSnapshotAsync(today);
+        var task1 = afterBatch.Tasks.Single(t => t.Id == t1);
+        Assert.Equal(listB, task1.ListId);
+        Assert.True(task1.IsImportant);
+        Assert.True(task1.IsInMyDay(today));
+        Assert.False(task1.IsCompleted);
+        Assert.True(afterBatch.Tasks.Single(t => t.Id == t2).IsCompleted);
+
+        Assert.True(await repo.DeleteListAsync(listB, deleteTasks: true));
+        var afterDeleteList = await repo.LoadSnapshotAsync(today);
+        Assert.Empty(afterDeleteList.Tasks);
+
+        var kept = await repo.CreateTaskAsync("保留", today: today);
+        Assert.Equal(1, await repo.BatchDeleteTasksAsync([kept]));
+        Assert.Empty((await repo.LoadSnapshotAsync(today)).Tasks);
+    }
+
+    [Fact]
+    public async Task BatchSetTasksCompletedIsIdempotentAndExistingPickerMatchesHashTags()
+    {
+        var today = new DateOnly(2026, 12, 24);
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(new TodoPartitionKey("official", "uid-idemp"));
+
+        var listId = await repo.CreateListAsync("目标");
+        var tDone = await repo.CreateTaskAsync("已完成项", listId: null, today: today);
+        var tTagged = await repo.CreateTaskAsync("无标题关键词", listId: null, today: today, tags: ["工作"]);
+
+        Assert.Equal(1, await repo.BatchSetTasksCompletedAsync([tDone], completed: true, today));
+        // Calling completed: true again must be a no-op rather than toggling back to open
+        Assert.Equal(0, await repo.BatchSetTasksCompletedAsync([tDone], completed: true, today));
+        Assert.True((await repo.LoadSnapshotAsync(today)).Tasks.Single(t => t.Id == tDone).IsCompleted);
+
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.ReloadSnapshotAsync();
+        var hashMatches = vm.GetExistingTasksOutsideList(listId, includeCompleted: false, searchQuery: "#工作");
+        Assert.Single(hashMatches);
+        Assert.Equal(tTagged, hashMatches[0].Id);
+        Assert.Empty(vm.GetExistingTasksOutsideList(listId, includeCompleted: false, searchQuery: "#"));
+    }
+
+    [Fact]
     public async Task GuestMigrationIsIdempotentAndRemapsListReferences()
     {
         var today = new DateOnly(2026, 12, 14);
@@ -298,5 +359,72 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         Assert.Null(SharedChecklistHelper.MoveStep(initialSteps, -1, 0));
         Assert.True(SharedChecklistHelper.HasOrderOrContentChanged(initialSteps, sharedReordered!));
         Assert.False(SharedChecklistHelper.HasOrderOrContentChanged(initialSteps, initialSteps));
+    }
+
+    [Fact]
+    public async Task SortModeCreatedAndUpdatedUseEpochDescendingWithIdTieBreaker()
+    {
+        var today = new DateOnly(2026, 12, 24);
+        var partition = new TodoPartitionKey("official", "uid-sort-1");
+        await using var repo = new TodoRepository(_tempDir);
+        await repo.InitializeAsync(partition);
+
+        var rawStore = new SqliteTodoStore(partition, _tempDir);
+        await using (rawStore)
+        {
+            await rawStore.ApplyPulledRecordsSkippingPendingAsync(
+                [
+                    new SyncRecord
+                    {
+                        Id = "b-tie",
+                        Kind = TodoRecordKind.Task,
+                        Version = 1,
+                        Value = JsonDocument.Parse("""{"title":"Tie B","status":"notStarted"}""").RootElement.Clone(),
+                        CreatedAt = "2024-05-01T08:00:00.000Z",
+                        UpdatedAt = "2025-01-02T00:00:00.000Z",
+                    },
+                    new SyncRecord
+                    {
+                        Id = "a-tie",
+                        Kind = TodoRecordKind.Task,
+                        Version = 1,
+                        Value = JsonDocument.Parse("""{"title":"Tie A","status":"notStarted"}""").RootElement.Clone(),
+                        CreatedAt = "2024-05-01T08:00:00Z",
+                        UpdatedAt = "2025-01-02T00:00:00Z",
+                    },
+                    new SyncRecord
+                    {
+                        Id = "c-newest-created-oldest-updated",
+                        Kind = TodoRecordKind.Task,
+                        Version = 1,
+                        Value = JsonDocument.Parse("""{"title":"Newest Created","status":"notStarted"}""").RootElement.Clone(),
+                        CreatedAt = "2026-06-01T10:00:00.000Z",
+                        UpdatedAt = "2024-01-01T00:00:00.000Z",
+                    },
+                    new SyncRecord
+                    {
+                        Id = "d-null-created-newest-updated",
+                        Kind = TodoRecordKind.Task,
+                        Version = 1,
+                        Value = JsonDocument.Parse("""{"title":"Null Created","status":"notStarted"}""").RootElement.Clone(),
+                        CreatedAt = null,
+                        UpdatedAt = "2026-12-01T00:00:00.000Z",
+                    },
+                ]);
+        }
+
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.ReloadSnapshotAsync();
+        vm.SelectFilter(TodoSmartFilter.All);
+
+        vm.SortMode = TodoSortMode.Updated;
+        Assert.Equal(
+            new[] { "d-null-created-newest-updated", "a-tie", "b-tie", "c-newest-created-oldest-updated" },
+            vm.ActiveTasks.Select(t => t.Id));
+
+        vm.SortMode = TodoSortMode.Created;
+        Assert.Equal(
+            new[] { "d-null-created-newest-updated", "c-newest-created-oldest-updated", "a-tie", "b-tie" },
+            vm.ActiveTasks.Select(t => t.Id));
     }
 }

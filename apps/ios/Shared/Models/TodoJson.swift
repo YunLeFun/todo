@@ -513,6 +513,12 @@ nonisolated enum TodoJson {
         } else {
             valueJson = nil
         }
+        let createdAt: String?
+        if let rawCreated = obj["createdAt"], !(rawCreated is NSNull), let str = rawCreated as? String {
+            createdAt = str
+        } else {
+            createdAt = nil
+        }
         let deletedAt: String?
         if let rawDeleted = obj["deletedAt"], !(rawDeleted is NSNull), let str = rawDeleted as? String {
             deletedAt = str
@@ -524,6 +530,7 @@ nonisolated enum TodoJson {
             kind: kind,
             version: version,
             valueJson: valueJson,
+            createdAt: createdAt,
             updatedAt: updatedAt,
             deletedAt: deletedAt
         )
@@ -535,6 +542,7 @@ nonisolated enum TodoJson {
             "kind": record.kind.rawValue,
             "version": record.version,
             "updatedAt": record.updatedAt,
+            "createdAt": record.createdAt ?? NSNull(),
         ]
         if let valueJson = record.valueJson, var parsed = jsonObject(from: valueJson) {
             if record.kind == .task, parsed["categories"] != nil {

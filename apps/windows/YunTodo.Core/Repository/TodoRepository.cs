@@ -85,7 +85,8 @@ public sealed record TodoTaskItem(
     string Id,
     TodoTaskValue Value,
     long Version,
-    string UpdatedAt
+    string UpdatedAt,
+    string? CreatedAt = null
 )
 {
     public string Title => Value.Title;
@@ -320,7 +321,7 @@ public sealed class TodoRepository : IAsyncDisposable
                     if (taskVal is null)
                         continue;
 
-                    var item = new TodoTaskItem(rec.Id, taskVal, rec.Version, rec.UpdatedAt);
+                    var item = new TodoTaskItem(rec.Id, taskVal, rec.Version, rec.UpdatedAt, rec.CreatedAt);
                     tasks.Add(item);
 
                     if (!item.IsCompleted)
@@ -700,12 +701,79 @@ public sealed class TodoRepository : IAsyncDisposable
             .ToList();
     }
 
-    public Task<bool> DeleteListAsync(string listId, CancellationToken cancellationToken = default)
+    public Task<bool> DeleteListAsync(string listId, bool deleteTasks = false, CancellationToken cancellationToken = default)
     {
         var (store, _, _, localOnly) = SnapshotPartitionState();
-        var (createdAtMs, nowIso) = AllocateStamp(reserve: 64);
+        var (createdAtMs, nowIso) = AllocateStamp(reserve: 1024);
         return Task.Run(
-            () => store.DeleteListAndMoveTasksToInboxAsync(listId, localOnly, createdAtMs, nowIso, cancellationToken),
+            () => store.DeleteListAsync(listId, deleteTasks, localOnly, createdAtMs, nowIso, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<int> BatchDeleteTasksAsync(IReadOnlyList<string> taskIds, CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp(Math.Max(1, taskIds.Count));
+        return Task.Run(
+            () => store.BatchDeleteTasksAsync(taskIds, localOnly, createdAtMs, nowIso, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<int> BatchMoveTasksToListAsync(
+        IReadOnlyList<string> taskIds,
+        string? targetListId,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp(Math.Max(1, taskIds.Count));
+        return Task.Run(
+            () => store.BatchMoveTasksToListAsync(taskIds, targetListId, localOnly, createdAtMs, nowIso, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<int> BatchSetTasksImportantAsync(
+        IReadOnlyList<string> taskIds,
+        bool important,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp(Math.Max(1, taskIds.Count));
+        return Task.Run(
+            () => store.BatchSetTasksImportantAsync(taskIds, important, localOnly, createdAtMs, nowIso, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<int> BatchSetTasksMyDayAsync(
+        IReadOnlyList<string> taskIds,
+        bool inMyDay,
+        DateOnly today,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp(Math.Max(1, taskIds.Count));
+        return Task.Run(
+            () => store.BatchSetTasksMyDayAsync(taskIds, inMyDay, today, localOnly, createdAtMs, nowIso, cancellationToken),
+            cancellationToken);
+    }
+
+    public Task<int> BatchSetTasksCompletedAsync(
+        IReadOnlyList<string> taskIds,
+        bool completed,
+        DateOnly today,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, partition, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp(Math.Max(2, taskIds.Count * 2));
+        return Task.Run(
+            () => store.BatchSetTasksCompletedAsync(
+                taskIds,
+                completed,
+                today,
+                partition.Subject,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                cancellationToken),
             cancellationToken);
     }
 

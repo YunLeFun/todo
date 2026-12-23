@@ -237,6 +237,9 @@ fun TaskCardShell(
     modifier: Modifier = Modifier,
     onLongClick: (() -> Unit)? = null,
     hasMeta: Boolean = true,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelection: (() -> Unit)? = null,
     trailingControls: (@Composable RowScope.() -> Unit)? = null,
     metaContent: (@Composable FlowRowScope.() -> Unit)? = null,
 ) {
@@ -246,20 +249,33 @@ fun TaskCardShell(
         label = "taskCardAlpha",
     )
 
-    val clickModifier = if (onLongClick != null) {
+    val clickModifier = if (selectionMode) {
+        Modifier.clickable { onToggleSelection?.invoke() }
+    } else if (onLongClick != null) {
         Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)
     } else {
         Modifier.clickable(onClick = onClick)
     }
 
+    val cardColor = if (selectionMode && isSelected) {
+        MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f)
+    } else {
+        MaterialTheme.colorScheme.surface
+    }
+    val borderColor = if (selectionMode && isSelected) {
+        MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+    } else {
+        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.68f)
+    }
+
     Surface(
         shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
+        color = cardColor,
         tonalElevation = 0.dp,
         shadowElevation = 0.dp,
         border = BorderStroke(
-            width = 1.dp,
-            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.68f),
+            width = if (selectionMode && isSelected) 1.5.dp else 1.dp,
+            color = borderColor,
         ),
         modifier = modifier
             .fillMaxWidth()
@@ -272,11 +288,58 @@ fun TaskCardShell(
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            AnimatedTaskCheckbox(
-                checked = completed,
-                onToggle = onToggleComplete,
-                contentDescription = checkContentDescription,
-            )
+            if (selectionMode) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.size(44.dp),
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(22.dp)
+                            .clip(CircleShape)
+                            .background(
+                                if (isSelected) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    Color.Transparent
+                                },
+                            )
+                            .let { base ->
+                                if (isSelected) {
+                                    base
+                                } else {
+                                    base.padding(0.dp)
+                                }
+                            },
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_check),
+                                contentDescription = "已选中",
+                                tint = MaterialTheme.colorScheme.onPrimary,
+                                modifier = Modifier.size(14.dp),
+                            )
+                        } else {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color.Transparent,
+                                border = BorderStroke(
+                                    1.75.dp,
+                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f),
+                                ),
+                                modifier = Modifier.size(22.dp),
+                            ) {}
+                        }
+                    }
+                }
+            } else {
+                AnimatedTaskCheckbox(
+                    checked = completed,
+                    onToggle = onToggleComplete,
+                    contentDescription = checkContentDescription,
+                )
+            }
 
             Column(
                 modifier = Modifier
@@ -309,17 +372,19 @@ fun TaskCardShell(
                 }
             }
 
-            if (trailingControls != null) {
+            if (!selectionMode && trailingControls != null) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     content = trailingControls,
                 )
             }
 
-            AnimatedStarButton(
-                important = important,
-                onToggle = onToggleImportant,
-            )
+            if (!selectionMode) {
+                AnimatedStarButton(
+                    important = important,
+                    onToggle = onToggleImportant,
+                )
+            }
         }
     }
 }

@@ -32,6 +32,7 @@ export interface TodoRecord {
   kind: TodoRecordKind
   version: number
   value: TodoListValue | TodoTaskValue | null
+  createdAt: string | null
   updatedAt: string
   deletedAt: string | null
 }
@@ -75,6 +76,20 @@ export interface ValidatedImportRecord {
   rawValue?: TodoListValue | TodoTaskValue
   listId: string | null
   requestHash: string
+  createdAt?: string | null
+  updatedAt?: string | null
+}
+
+export interface TodoTimestampRepairItem {
+  id: string
+  createdAt?: string | null
+  updatedAt?: string | null
+  updateUpdatedAtOnlyIfVersion?: number | null
+}
+
+export interface TodoTimestampRepairResult {
+  repairedIds: string[]
+  skippedIds: string[]
 }
 
 export type MutationApplyResult

@@ -753,6 +753,7 @@ data class TodoRecord(
     val valueJson: String?,
     val updatedAt: String,
     val deletedAt: String? = null,
+    val createdAt: String? = null,
 )
 
 data class QueuedMutation(
@@ -809,6 +810,7 @@ data class TodoListItem(
     val version: Int,
     val value: TodoListValue,
     val updatedAt: String,
+    val createdAt: String? = null,
 )
 
 data class TodoTaskItem(
@@ -816,6 +818,7 @@ data class TodoTaskItem(
     val version: Int,
     val value: TodoTaskValue,
     val updatedAt: String,
+    val createdAt: String? = null,
 )
 
 data class TodoAttachmentQuota(
@@ -1032,10 +1035,8 @@ object CompletedCleanupTimestampHelper {
             ?: runCatching { java.time.Instant.parse(normalized).toEpochMilli() }.getOrNull()
     }
 
-    fun completedEpochMillis(task: TodoTaskItem): Long {
-        parseEpochMillis(task.value.completedDateTime?.dateTime)?.let { return it }
-        return parseEpochMillis(task.updatedAt) ?: 0L
-    }
+    fun completedEpochMillis(task: TodoTaskItem): Long? =
+        parseEpochMillis(task.value.completedDateTime?.dateTime)
 
     fun filterCompletedTasks(
         tasks: List<TodoTaskItem>,
@@ -1047,8 +1048,12 @@ object CompletedCleanupTimestampHelper {
             .filter { task ->
                 if (!task.value.isCompleted) return@filter false
                 if (cutoffMillis == null) return@filter true
-                completedEpochMillis(task) <= cutoffMillis
+                val completedMs = completedEpochMillis(task) ?: return@filter false
+                completedMs <= cutoffMillis
             }
-            .sortedWith(compareBy<TodoTaskItem> { completedEpochMillis(it) }.thenBy { it.id })
+            .sortedWith(
+                compareBy<TodoTaskItem> { completedEpochMillis(it) ?: (parseEpochMillis(it.updatedAt) ?: 0L) }
+                    .thenBy { it.id },
+            )
     }
 }

@@ -35,7 +35,8 @@ const MIGRATION_GROUP_TAGS_SQL = readFileSync(
   'utf8',
 )
 const ADMIN_SQL = readFileSync(fileURLToPath(new URL('../../migrations/0010_shared_list_admin.sql', import.meta.url).href), 'utf8')
-const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}\n\n${MIGRATION_RENAME_TAGS_SQL}\n\n${MIGRATION_GROUP_TAGS_SQL}\n${ADMIN_SQL}`
+const CREATED_AT_SQL = readFileSync(fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href), 'utf8')
+const FULL_MIGRATION_SQL = `${MIGRATION_INIT_SQL}\n\n${MIGRATION_SHARED_SQL}\n\n${MIGRATION_SHARED_COLLAB_DELETE_SQL}\n\n${MIGRATION_SHARED_AVATAR_SQL}\n\n${MIGRATION_RENAME_TAGS_SQL}\n\n${MIGRATION_GROUP_TAGS_SQL}\n${ADMIN_SQL}\n${CREATED_AT_SQL}`
 
 interface TestAppOptions {
   driver: 'node-sqlite' | 'd1'

@@ -65,6 +65,13 @@ nonisolated extension TodoFilter {
 }
 
 nonisolated extension TodoSortMode {
+    private static func compareTimestampDescending(_ lhs: TodoTaskItem, _ rhs: TodoTaskItem, lhsTs: String?, rhsTs: String?) -> Bool {
+        let lDate = CompletedCleanupTimestampHelper.parseIsoTimestamp(lhsTs ?? lhs.updatedAt) ?? Date(timeIntervalSince1970: 0)
+        let rDate = CompletedCleanupTimestampHelper.parseIsoTimestamp(rhsTs ?? rhs.updatedAt) ?? Date(timeIntervalSince1970: 0)
+        if lDate != rDate { return lDate > rDate }
+        return lhs.id < rhs.id
+    }
+
     func sortTasks(_ tasks: [TodoTaskItem]) -> [TodoTaskItem] {
         switch self {
         case .default:
@@ -75,7 +82,7 @@ nonisolated extension TodoSortMode {
                 let lDate = lhs.value.dueDateKey ?? "9999-99-99"
                 let rDate = rhs.value.dueDateKey ?? "9999-99-99"
                 if lDate != rDate { return lDate < rDate }
-                return lhs.updatedAt > rhs.updatedAt
+                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
             }
         case .manual:
             return tasks.sorted { lhs, rhs in
@@ -84,7 +91,7 @@ nonisolated extension TodoSortMode {
                 if lOrder != rOrder {
                     return lOrder < rOrder
                 }
-                return lhs.updatedAt > rhs.updatedAt
+                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
             }
         case .dueDate:
             return tasks.sorted { lhs, rhs in
@@ -94,17 +101,23 @@ nonisolated extension TodoSortMode {
                 if lhs.value.isImportant != rhs.value.isImportant {
                     return lhs.value.isImportant
                 }
-                return lhs.updatedAt > rhs.updatedAt
+                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
             }
         case .importance:
             return tasks.sorted { lhs, rhs in
                 if lhs.value.isImportant != rhs.value.isImportant {
                     return lhs.value.isImportant
                 }
-                return lhs.updatedAt > rhs.updatedAt
+                return Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
             }
         case .updated:
-            return tasks.sorted { $0.updatedAt > $1.updatedAt }
+            return tasks.sorted { lhs, rhs in
+                Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.updatedAt, rhsTs: rhs.updatedAt)
+            }
+        case .created:
+            return tasks.sorted { lhs, rhs in
+                Self.compareTimestampDescending(lhs, rhs, lhsTs: lhs.createdAt, rhsTs: rhs.createdAt)
+            }
         }
     }
 }
@@ -136,6 +149,25 @@ nonisolated enum TodoSearchHelper {
             return true
         }
         return false
+    }
+}
+
+nonisolated enum TodoTimestampFormatter {
+    static func formatDetailTimestamp(
+        _ iso: String?,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String? {
+        guard let date = CompletedCleanupTimestampHelper.parseIsoTimestamp(iso) else {
+            return nil
+        }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.calendar = calendar
+        formatter.timeZone = calendar.timeZone
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        formatter.dateFormat = sameYear ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm"
+        return formatter.string(from: date)
     }
 }
 

@@ -1467,6 +1467,16 @@ private nonisolated final class InMemoryFallbackTodoStore: TodoLocalStore, @unch
         throw unavailableError
     }
     func confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord) throws { throw unavailableError }
+    func deleteList(
+        uid: String,
+        listId: String,
+        deleteTasks: Bool,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String
+    ) throws -> Bool {
+        throw unavailableError
+    }
     func deleteListAndMoveTasksToInbox(
         uid: String,
         listId: String,
@@ -1474,6 +1484,16 @@ private nonisolated final class InMemoryFallbackTodoStore: TodoLocalStore, @unch
         createdAt: Int64,
         nowIso: String
     ) throws -> Bool {
+        throw unavailableError
+    }
+    func batchMoveTasksToList(
+        uid: String,
+        taskIds: [String],
+        targetListId: String?,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String
+    ) throws -> Int {
         throw unavailableError
     }
     func createSharedTaskValidatingList(

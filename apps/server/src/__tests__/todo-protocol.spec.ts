@@ -16,6 +16,9 @@ const MIGRATION_SQL = `${readFileSync(
 )}\n\n${readFileSync(
   fileURLToPath(new URL('../../migrations/0011_todo_mutations_retention.sql', import.meta.url).href),
   'utf8',
+)}\n\n${readFileSync(
+  fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
+  'utf8',
 )}`
 
 function makeTestApp(driver: 'node-sqlite' | 'd1') {
@@ -1439,33 +1442,34 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
          VALUES (?, ?, ?, ?, 'committed', 'a.jpg', 'image/jpeg', 123, 'sha', 'obj/a.jpg', ?, ?, ?)`,
       ).run(uid, 'att-1', tasks[1].id, 'mut-att-1', oldIso, oldIso, oldIso)
 
-      // Dry-run older_than_days=90 should match tasks 2 & 3 and 1 attachment
+      // Dry-run older_than_days=90 should match only task 2 (valid old completedDt) and 1 attachment.
+      // Task 3 (invalid completedDt) must be skipped by age-based cleanup even with old updatedAt.
       const preview = await store.cleanupCompletedTasks!(uid, {
         mode: 'older_than_days',
         olderThanDays: 90,
         dryRun: true,
         limit: 1,
       }, nowIso)
-      expect(preview.matchedCount).toBe(2)
+      expect(preview.matchedCount).toBe(1)
       expect(preview.deletedCount).toBe(0)
-      expect(preview.remainingCount).toBe(2)
+      expect(preview.remainingCount).toBe(1)
       expect(preview.hasMore).toBe(false)
       expect(preview.affectedAttachmentCount).toBe(1)
       expect(preview.usage).toEqual({ activeTasks: 1, totalLiveTasks: 4, totalLiveLists: 0 })
 
       const mutCountBeforeCleanup = Number((dbRef.db?.prepare(`SELECT COUNT(*) AS cnt FROM todo_mutations WHERE uid = ?`).get(uid) as { cnt: number }).cnt)
 
-      // First batch limit=1 deletes oldest (task 2, noTzOldIso) and marks attachment deleted
+      // First batch deletes task 2 (noTzOldIso) and marks attachment deleted
       const batch1 = await store.cleanupCompletedTasks!(uid, {
         mode: 'older_than_days',
         olderThanDays: 90,
         dryRun: false,
         limit: 1,
       }, nowIso)
-      expect(batch1.matchedCount).toBe(2)
+      expect(batch1.matchedCount).toBe(1)
       expect(batch1.deletedCount).toBe(1)
-      expect(batch1.remainingCount).toBe(1)
-      expect(batch1.hasMore).toBe(true)
+      expect(batch1.remainingCount).toBe(0)
+      expect(batch1.hasMore).toBe(false)
       expect(batch1.affectedAttachmentCount).toBe(1)
 
       const attRow = dbRef.db?.prepare(`SELECT status FROM todo_attachments WHERE uid = ? AND id = 'att-1'`).get(uid) as { status: string }
@@ -1475,26 +1479,26 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       const mutCountAfterCleanup = Number((dbRef.db?.prepare(`SELECT COUNT(*) AS cnt FROM todo_mutations WHERE uid = ?`).get(uid) as { cnt: number }).cnt)
       expect(mutCountAfterCleanup).toBe(mutCountBeforeCleanup)
 
-      // Second batch deletes task 3
+      // Repeated older_than_days=90 is a no-op (tasks 3 and 4 remain)
       const batch2 = await store.cleanupCompletedTasks!(uid, {
         mode: 'older_than_days',
         olderThanDays: 90,
         dryRun: false,
         limit: 10,
       }, nowIso)
-      expect(batch2.deletedCount).toBe(1)
+      expect(batch2.deletedCount).toBe(0)
       expect(batch2.remainingCount).toBe(0)
       expect(batch2.hasMore).toBe(false)
-      expect(batch2.usage).toEqual({ activeTasks: 1, totalLiveTasks: 2, totalLiveLists: 0 })
+      expect(batch2.usage).toEqual({ activeTasks: 1, totalLiveTasks: 3, totalLiveLists: 0 })
 
-      // Mode 'all' deletes only the remaining completed task (task 4), leaving active task 1 intact
+      // Mode 'all' deletes both remaining completed tasks (task 3 with invalid completedDt and task 4), leaving active task 1 intact
       const batchAll = await store.cleanupCompletedTasks!(uid, {
         mode: 'all',
         olderThanDays: null,
         dryRun: false,
         limit: 200,
       }, nowIso)
-      expect(batchAll.deletedCount).toBe(1)
+      expect(batchAll.deletedCount).toBe(2)
       expect(batchAll.usage).toEqual({ activeTasks: 1, totalLiveTasks: 1, totalLiveLists: 0 })
 
       // Verify retention pruning deletes mutations older than 30 days on next write
@@ -1552,6 +1556,154 @@ describe.each(['node-sqlite', 'd1'] as const)('/v1/todos protocol parity (%s)', 
       expect(okPreviewRes.status).toBe(200)
       expect(changedEvents).toBe(0)
       expect(cleanedAttachmentCounts).toEqual([])
+    }
+    finally {
+      dbRef.db?.close()
+    }
+  })
+
+  it('tracks immutable server-owned createdAt, preserves historical import timestamps, and repairs timestamps without bumping version', async () => {
+    const dbRef: { db: DatabaseSync | null } = { db: null }
+    const store = (() => {
+      if (driver === 'node-sqlite') {
+        const db = new DatabaseSync(':memory:')
+        initNodeSqliteSchema(db, MIGRATION_SQL)
+        dbRef.db = db
+        return createNodeSqliteStore(db)
+      }
+      const { db, d1 } = createD1TestDatabase(MIGRATION_SQL)
+      dbRef.db = db
+      return createD1Store(d1)
+    })()
+    const uid = 'u-ts-repair'
+    const tCreate = '2026-12-20T08:00:00.000Z'
+    const tEdit = '2026-12-21T09:00:00.000Z'
+    const tBackfillCreated = '2022-03-04T05:06:07.890Z'
+    const tBackfillUpdated = '2022-05-06T07:08:09.123Z'
+    const idOrdinary = '33333333-3333-4333-8333-000000000001'
+    const mutOrdinary = '44444444-4444-4444-8444-000000000001'
+    const idImport = '33333333-3333-4333-8333-000000000002'
+    const mutImport = '44444444-4444-4444-8444-000000000002'
+
+    try {
+      // Ordinary create sets createdAt = now; edit preserves createdAt.
+      const created = await store.applyMutation(uid, {
+        mutationId: mutOrdinary,
+        id: idOrdinary,
+        kind: 'task',
+        version: 0,
+        value: { title: '普通任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'h-create',
+        preserveGroupWhenOmitted: false,
+      }, tCreate)
+      expect(created.status).toBe('ok')
+      if (created.status === 'ok') {
+        expect(created.record.createdAt).toBe(tCreate)
+        expect(created.record.updatedAt).toBe(tCreate)
+      }
+
+      const edited = await store.applyMutation(uid, {
+        mutationId: '44444444-4444-4444-8444-000000000011',
+        id: idOrdinary,
+        kind: 'task',
+        version: 1,
+        value: { title: '普通任务-已改', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'h-edit',
+        preserveGroupWhenOmitted: false,
+      }, tEdit)
+      expect(edited.status).toBe('ok')
+      if (edited.status === 'ok') {
+        expect(edited.record.createdAt).toBe(tCreate)
+        expect(edited.record.updatedAt).toBe(tEdit)
+      }
+
+      // Import preserves historical createdAt/updatedAt while keeping mutation receipt created_at at server now.
+      const importNow = '2026-12-24T01:00:00.000Z'
+      const imported = await store.importBatch(uid, [
+        {
+          id: idImport,
+          mutationId: mutImport,
+          kind: 'task',
+          value: { title: '历史导入任务', status: 'notStarted' },
+          listId: null,
+          requestHash: 'h-import',
+          createdAt: tBackfillCreated,
+          updatedAt: tBackfillUpdated,
+        },
+      ], true, importNow)
+      expect(imported.items[0].status).toBe('created')
+
+      const pageBefore = await store.syncPage(uid, '0', 50)
+      const importedRec = pageBefore.records.find(r => r.id === idImport)!
+      expect(importedRec.version).toBe(1)
+      expect(importedRec.createdAt).toBe(tBackfillCreated)
+      expect(importedRec.updatedAt).toBe(tBackfillUpdated)
+      const mutRow = dbRef.db?.prepare(`SELECT created_at FROM todo_mutations WHERE uid = ? AND mutation_id = ?`).get(uid, mutImport) as { created_at: string }
+      expect(mutRow.created_at).toBe(importNow)
+
+      // Simulate legacy row with created_at = NULL and version = 1; repair updates created_at & updated_at without bumping version.
+      dbRef.db?.prepare(`UPDATE todo_records SET created_at = NULL, updated_at = ? WHERE uid = ? AND id = ?`).run(importNow, uid, idImport)
+      const repair1 = await store.repairRecordTimestamps!(uid, [
+        {
+          id: idImport,
+          createdAt: tBackfillCreated,
+          updatedAt: tBackfillUpdated,
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+        {
+          // Already edited (version 2) must NOT have updatedAt overwritten.
+          id: idOrdinary,
+          createdAt: '2020-01-01T00:00:00.000Z',
+          updatedAt: '2020-01-02T00:00:00.000Z',
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+      ], '2026-12-24T02:00:00.000Z')
+      expect(repair1.repairedIds).toEqual([idImport])
+      expect(repair1.skippedIds).toEqual([idOrdinary])
+
+      const afterRepair = await store.syncPage(uid, pageBefore.cursor, 50)
+      expect(afterRepair.records).toHaveLength(1)
+      expect(afterRepair.records[0].id).toBe(idImport)
+      expect(afterRepair.records[0].version).toBe(1)
+      expect(afterRepair.records[0].createdAt).toBe(tBackfillCreated)
+      expect(afterRepair.records[0].updatedAt).toBe(tBackfillUpdated)
+
+      // Replaying same-version mutation receipt returns fresh repaired timestamps (not stale receipt).
+      const replay = await store.applyMutation(uid, {
+        mutationId: mutImport,
+        id: idImport,
+        kind: 'task',
+        version: 0,
+        value: { title: '历史导入任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'h-import',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-24T03:00:00.000Z')
+      expect(replay.status).toBe('ok')
+      if (replay.status === 'ok') {
+        expect(replay.record.createdAt).toBe(tBackfillCreated)
+        expect(replay.record.updatedAt).toBe(tBackfillUpdated)
+      }
+
+      // Repeated repair is a silent no-op and does NOT advance cursor.
+      const repair2 = await store.repairRecordTimestamps!(uid, [
+        {
+          id: idImport,
+          createdAt: '2019-01-01T00:00:00.000Z',
+          updatedAt: tBackfillUpdated,
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+      ], '2026-12-24T03:00:00.000Z')
+      expect(repair2.repairedIds).toEqual([])
+      expect(repair2.skippedIds).toEqual([idImport])
+      const noChanges = await store.syncPage(uid, afterRepair.cursor, 50)
+      expect(noChanges.records).toHaveLength(0)
+      expect(noChanges.cursor).toBe(afterRepair.cursor)
     }
     finally {
       dbRef.db?.close()

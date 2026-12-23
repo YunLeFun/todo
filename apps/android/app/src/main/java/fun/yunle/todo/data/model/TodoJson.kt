@@ -463,6 +463,8 @@ object TodoJson {
             valueRaw is JSONObject -> valueRaw.toString()
             else -> valueRaw.toString()
         }
+        val createdRaw = obj.opt("createdAt")
+        val createdAt = if (createdRaw == null || createdRaw == JSONObject.NULL) null else createdRaw.toString()
         val deletedRaw = obj.opt("deletedAt")
         val deletedAt = if (deletedRaw == null || deletedRaw == JSONObject.NULL) null else deletedRaw.toString()
         return TodoRecord(
@@ -470,6 +472,7 @@ object TodoJson {
             kind = TodoRecordKind.fromWire(obj.getString("kind")),
             version = obj.getInt("version"),
             valueJson = valueJson,
+            createdAt = createdAt,
             updatedAt = obj.getString("updatedAt"),
             deletedAt = deletedAt,
         )
@@ -498,6 +501,7 @@ object TodoJson {
             valueObj.remove("categories")
         }
         put("value", valueObj ?: JSONObject.NULL)
+        put("createdAt", record.createdAt ?: JSONObject.NULL)
         put("updatedAt", record.updatedAt)
         put("deletedAt", record.deletedAt ?: JSONObject.NULL)
     }

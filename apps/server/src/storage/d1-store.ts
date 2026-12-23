@@ -31,6 +31,8 @@ import type {
   TodoImportItemResult,
   TodoImportResult,
   TodoRecord,
+  TodoTimestampRepairItem,
+  TodoTimestampRepairResult,
   ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
@@ -72,6 +74,7 @@ import {
   PRUNE_TODO_MUTATIONS_FOR_ATTEMPT_SQL,
   PRUNE_TODO_MUTATIONS_SQL,
   removeAttachmentFromTaskValue,
+  resolveImportRecordTimestamps,
   SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL,
   SELECT_TODO_USAGE_SUMMARY_SQL,
   selectCompletedCleanupMatches,
@@ -128,7 +131,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           : cursorBigInt.toString()
         const { results } = await db
           .prepare(
-            `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
              FROM todo_records
              WHERE uid = ? AND change_seq > CAST(? AS INTEGER)
              ORDER BY change_seq ASC
@@ -172,9 +175,26 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
 
         if (existingMut) {
           if (existingMut.request_hash === mutation.requestHash) {
+            const cachedRecord = JSON.parse(existingMut.response_json) as TodoRecord
+            const currentRow = await db
+              .prepare(
+                `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+                 FROM todo_records WHERE uid = ? AND id = ?`,
+              )
+              .bind(uid, mutation.id)
+              .first<RawTodoRecordRow>()
+            if (currentRow && Number(currentRow.version) === cachedRecord.version) {
+              return {
+                status: 'ok',
+                record: mapTodoRow(currentRow),
+              }
+            }
             return {
               status: 'ok',
-              record: JSON.parse(existingMut.response_json) as TodoRecord,
+              record: {
+                ...cachedRecord,
+                createdAt: cachedRecord.createdAt ?? null,
+              },
             }
           }
           return { status: 'conflict', error: 'mutation_reused' }
@@ -183,7 +203,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         if (mutation.version === 0 && mutation.value === null) {
           const currentRow = await db
             .prepare(
-              `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+              `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
              FROM todo_records WHERE uid = ? AND id = ?`,
             )
             .bind(uid, mutation.id)
@@ -245,6 +265,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             rawValueJson,
             mutation.listId,
             nowIso,
+            nowIso,
             uid,
             attemptId,
             uid,
@@ -261,9 +282,9 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           writeStmt = db
             .prepare(
               `INSERT INTO todo_records (
-               uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+               uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
              )
-             SELECT ?, ?, ?, 1, ?, ?, ?, NULL, (SELECT last_seq FROM todo_user_seq WHERE uid = ?), ?
+             SELECT ?, ?, ?, 1, ?, ?, ?, ?, NULL, (SELECT last_seq FROM todo_user_seq WHERE uid = ?), ?
              WHERE NOT EXISTS (SELECT 1 FROM todo_mutations WHERE uid = ? AND mutation_id = ?)
                AND NOT EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ?)
                AND (? IS NULL OR EXISTS (
@@ -370,6 +391,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                'kind', r.kind,
                'version', r.version,
                'value', CASE WHEN r.value_json IS NULL THEN NULL ELSE json(r.value_json) END,
+               'createdAt', r.created_at,
                'updatedAt', r.updated_at,
                'deletedAt', r.deleted_at
              ),
@@ -388,7 +410,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
 
         const readRecordStmt = db
           .prepare(
-            `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
            FROM todo_records WHERE uid = ? AND id = ?`,
           )
           .bind(uid, mutation.id)
@@ -472,9 +494,20 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         const mutRow = batchResults[3]?.results?.[0] as RawMutationRow | undefined
         if (mutRow) {
           if (mutRow.request_hash === mutation.requestHash) {
+            const cachedRecord = JSON.parse(mutRow.response_json) as TodoRecord
+            const freshRow = batchResults[4]?.results?.[0] as RawTodoRecordRow | undefined
+            if (freshRow && Number(freshRow.version) === cachedRecord.version) {
+              return {
+                status: 'ok',
+                record: mapTodoRow(freshRow),
+              }
+            }
             return {
               status: 'ok',
-              record: JSON.parse(mutRow.response_json) as TodoRecord,
+              record: {
+                ...cachedRecord,
+                createdAt: cachedRecord.createdAt ?? null,
+              },
             }
           }
           return { status: 'conflict', error: 'mutation_reused' }
@@ -535,7 +568,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           while (true) {
             const { results } = await db
               .prepare(
-                `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+                `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
                FROM todo_records
                WHERE uid = ?
                  AND deleted_at IS NULL
@@ -632,7 +665,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             readStmts.push(
               db
                 .prepare(
-                  `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+                  `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
                    FROM todo_records WHERE uid = ? AND id IN (${placeholders})`,
                 )
                 .bind(uid, ...slice),
@@ -772,12 +805,14 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         for (const entry of toInsert) {
           const { item, resultIdx } = entry
           const valueJson = JSON.stringify(item.value)
+          const resolvedTs = resolveImportRecordTimestamps(item, nowIso)
           const finalRecord: TodoRecord = {
             id: item.id,
             kind: item.kind,
             version: 1,
             value: item.value,
-            updatedAt: nowIso,
+            createdAt: resolvedTs.createdAt,
+            updatedAt: resolvedTs.updatedAt,
             deletedAt: null,
           }
           const finalJson = JSON.stringify(finalRecord)
@@ -798,7 +833,8 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             item.kind,
             valueJson,
             item.listId,
-            nowIso,
+            resolvedTs.createdAt,
+            resolvedTs.updatedAt,
             uid,
             attemptId,
             uid,
@@ -815,8 +851,8 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
           writeStmts.push(
             db
               .prepare(
-                `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id)
-                 SELECT ?, ?, ?, 1, ?, ?, ?, NULL, (SELECT last_seq FROM todo_user_seq WHERE uid = ?), ?
+                `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id)
+                 SELECT ?, ?, ?, 1, ?, ?, ?, ?, NULL, (SELECT last_seq FROM todo_user_seq WHERE uid = ?), ?
                  WHERE NOT EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ?)
                    AND NOT EXISTS (SELECT 1 FROM todo_mutations WHERE uid = ? AND mutation_id = ?)
                    AND (? IS NULL OR EXISTS (SELECT 1 FROM todo_records WHERE uid = ? AND id = ? AND kind = 'list' AND deleted_at IS NULL))${itemLimitSql}
@@ -903,6 +939,148 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
         }
 
         return { items: results }
+      })
+    },
+
+    async repairRecordTimestamps(
+      uid: string,
+      repairs: TodoTimestampRepairItem[],
+      nowIso: string = new Date().toISOString(),
+    ): Promise<TodoTimestampRepairResult> {
+      if (!repairs.length)
+        return { repairedIds: [], skippedIds: [] }
+      const nowMs = Date.parse(nowIso)
+      const maxSkewMs = 5 * 60 * 1000
+      return withD1Guard(async () => {
+        const repairedIds: string[] = []
+        const skippedIds: string[] = []
+        const uniqueIds = [
+          ...new Set(repairs.map(item => item.id.toLowerCase())),
+        ]
+        const rowsById = new Map<string, RawTodoRecordRow>()
+        for (let i = 0; i < uniqueIds.length; i += 45) {
+          const slice = uniqueIds.slice(i, i + 45)
+          const placeholders = slice.map(() => '?').join(', ')
+          const { results } = await db
+            .prepare(
+              `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+               FROM todo_records WHERE uid = ? AND deleted_at IS NULL AND id IN (${placeholders})`,
+            )
+            .bind(uid, ...slice)
+            .all<RawTodoRecordRow>()
+          for (const row of results)
+            rowsById.set(row.id.toLowerCase(), row)
+        }
+
+        const planned: Array<{
+          id: string
+          expectedVersion: number
+          expectedCreatedAt: string | null
+          expectedUpdatedAt: string
+          nextCreatedAt: string | null
+          nextUpdatedAt: string
+        }> = []
+
+        for (const item of repairs) {
+          const recordId = item.id.toLowerCase()
+          const row = rowsById.get(recordId)
+          if (!row) {
+            skippedIds.push(recordId)
+            continue
+          }
+          const origCreatedAt = row.created_at ?? null
+          let nextCreatedAt: string | null = origCreatedAt
+          if (nextCreatedAt === null && typeof item.createdAt === 'string' && item.createdAt.trim()) {
+            const ms = Date.parse(item.createdAt)
+            if (Number.isFinite(ms)) {
+              if (!Number.isFinite(nowMs) || ms <= nowMs)
+                nextCreatedAt = new Date(ms).toISOString()
+              else if (ms <= nowMs + maxSkewMs)
+                nextCreatedAt = new Date(nowMs).toISOString()
+            }
+          }
+          let nextUpdatedAt = row.updated_at
+          const versionOk = item.updateUpdatedAtOnlyIfVersion === undefined
+            || item.updateUpdatedAtOnlyIfVersion === null
+            || Number(row.version) === item.updateUpdatedAtOnlyIfVersion
+          if (versionOk && typeof item.updatedAt === 'string' && item.updatedAt.trim()) {
+            const ms = Date.parse(item.updatedAt)
+            if (Number.isFinite(ms)) {
+              if (!Number.isFinite(nowMs) || ms <= nowMs)
+                nextUpdatedAt = new Date(ms).toISOString()
+              else if (ms <= nowMs + maxSkewMs)
+                nextUpdatedAt = new Date(nowMs).toISOString()
+            }
+          }
+          if (nextCreatedAt !== null) {
+            const createdMs = Date.parse(nextCreatedAt)
+            const updatedMs = Date.parse(nextUpdatedAt)
+            if (Number.isFinite(createdMs) && Number.isFinite(updatedMs) && createdMs > updatedMs) {
+              if (origCreatedAt === null)
+                nextCreatedAt = nextUpdatedAt
+              else
+                nextUpdatedAt = nextCreatedAt
+            }
+          }
+          if (nextCreatedAt === origCreatedAt && nextUpdatedAt === row.updated_at) {
+            skippedIds.push(recordId)
+            continue
+          }
+          planned.push({
+            id: recordId,
+            expectedVersion: Number(row.version),
+            expectedCreatedAt: origCreatedAt,
+            expectedUpdatedAt: row.updated_at,
+            nextCreatedAt,
+            nextUpdatedAt,
+          })
+          // Reflect staged update for duplicate IDs within the same batch.
+          rowsById.set(recordId, {
+            ...row,
+            created_at: nextCreatedAt,
+            updated_at: nextUpdatedAt,
+          })
+        }
+
+        if (planned.length > 0) {
+          const stmts: S[] = []
+          for (const p of planned) {
+            stmts.push(
+              db
+                .prepare(`INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1) ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1`)
+                .bind(uid),
+              db
+                .prepare(
+                  `UPDATE todo_records
+                   SET created_at = ?, updated_at = ?, change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
+                   WHERE uid = ? AND id = ? AND deleted_at IS NULL AND version = ?
+                     AND ((created_at IS NULL AND ? IS NULL) OR created_at = ?)
+                     AND updated_at = ?`,
+                )
+                .bind(
+                  p.nextCreatedAt,
+                  p.nextUpdatedAt,
+                  uid,
+                  uid,
+                  p.id,
+                  p.expectedVersion,
+                  p.expectedCreatedAt,
+                  p.expectedCreatedAt,
+                  p.expectedUpdatedAt,
+                ),
+            )
+          }
+          const batchRes = await db.batch(stmts)
+          for (let i = 0; i < planned.length; i += 1) {
+            const changes = batchRes[i * 2 + 1]?.meta?.changes ?? 0
+            if (changes > 0)
+              repairedIds.push(planned[i].id)
+            else
+              skippedIds.push(planned[i].id)
+          }
+        }
+
+        return { repairedIds, skippedIds }
       })
     },
 
@@ -2148,6 +2326,7 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
       mutationIdRaw: string,
       nowIso = new Date().toISOString(),
       verifiedDims?: { width: number, height: number },
+      options?: { preserveTaskUpdatedAt?: boolean },
     ): Promise<CommitAttachmentResult> {
       return withD1Guard(async () => {
         const taskId = taskIdRaw.toLowerCase()
@@ -2213,13 +2392,18 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
             return { status: 'conflict', error: updatedValue.error }
 
           const expectedVersion = Number(taskRow.version)
-          const writeRes = await db.batch([
-            db
-              .prepare(`INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1) ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1`)
-              .bind(uid),
-            db
-              .prepare(
-                `UPDATE todo_records
+          const updateRecordSql = options?.preserveTaskUpdatedAt
+            ? `UPDATE todo_records
+                 SET version = version + 1,
+                     value_json = ?,
+                     change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
+                 WHERE uid = ? AND id = ? AND version = ? AND deleted_at IS NULL
+                   AND EXISTS (
+                     SELECT 1 FROM todo_attachments
+                     WHERE uid = ? AND id = ? AND status = 'reserved'
+                       AND (reservation_expires_at IS NULL OR reservation_expires_at > ?)
+                   )`
+            : `UPDATE todo_records
                  SET version = version + 1,
                      value_json = ?,
                      updated_at = ?,
@@ -2229,9 +2413,34 @@ export function createD1Store<S extends D1PreparedStatementLike<S>>(db: D1Databa
                      SELECT 1 FROM todo_attachments
                      WHERE uid = ? AND id = ? AND status = 'reserved'
                        AND (reservation_expires_at IS NULL OR reservation_expires_at > ?)
-                   )`,
-              )
-              .bind(updatedValue.serializedJson, nowIso, uid, uid, taskId, expectedVersion, uid, attachmentId, nowIso),
+                   )`
+          const updateRecordArgs = options?.preserveTaskUpdatedAt
+            ? [
+                updatedValue.serializedJson,
+                uid,
+                uid,
+                taskId,
+                expectedVersion,
+                uid,
+                attachmentId,
+                nowIso,
+              ]
+            : [
+                updatedValue.serializedJson,
+                nowIso,
+                uid,
+                uid,
+                taskId,
+                expectedVersion,
+                uid,
+                attachmentId,
+                nowIso,
+              ]
+          const writeRes = await db.batch([
+            db
+              .prepare(`INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1) ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1`)
+              .bind(uid),
+            db.prepare(updateRecordSql).bind(...updateRecordArgs),
             db
               .prepare(
                 `UPDATE todo_attachments

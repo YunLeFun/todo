@@ -32,6 +32,8 @@ import type {
   TodoImportItemResult,
   TodoImportResult,
   TodoRecord,
+  TodoTimestampRepairItem,
+  TodoTimestampRepairResult,
   ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
@@ -71,6 +73,7 @@ import {
   mapUserRow,
   PRUNE_TODO_MUTATIONS_SQL,
   removeAttachmentFromTaskValue,
+  resolveImportRecordTimestamps,
   SELECT_COMPLETED_CLEANUP_CANDIDATES_SQL,
   SELECT_TODO_USAGE_SUMMARY_SQL,
   selectCompletedCleanupMatches,
@@ -166,7 +169,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           ? Number(cursorBigInt)
           : cursorBigInt
         const rows = db.prepare(
-          `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
            FROM todo_records
            WHERE uid = ? AND change_seq > ?
            ORDER BY change_seq ASC
@@ -202,20 +205,30 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
            FROM todo_mutations WHERE uid = ? AND mutation_id = ?`,
         ).get(uid, mutation.mutationId) as unknown as RawMutationRow | undefined
 
+        const existingRow = (db.prepare(
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+           FROM todo_records WHERE uid = ? AND id = ?`,
+        ).get(uid, mutation.id) as unknown as RawTodoRecordRow | undefined) ?? null
+
         if (existingMut) {
           if (existingMut.request_hash === mutation.requestHash) {
+            const cachedRecord = JSON.parse(existingMut.response_json) as TodoRecord
+            if (existingRow && Number(existingRow.version) === cachedRecord.version) {
+              return {
+                status: 'ok',
+                record: mapTodoRow(existingRow),
+              }
+            }
             return {
               status: 'ok',
-              record: JSON.parse(existingMut.response_json) as TodoRecord,
+              record: {
+                ...cachedRecord,
+                createdAt: cachedRecord.createdAt ?? null,
+              },
             }
           }
           return { status: 'conflict', error: 'mutation_reused' }
         }
-
-        const existingRow = (db.prepare(
-          `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
-           FROM todo_records WHERE uid = ? AND id = ?`,
-        ).get(uid, mutation.id) as unknown as RawTodoRecordRow | undefined) ?? null
 
         if (mutation.version === 0) {
           if (mutation.value === null || existingRow !== null) {
@@ -294,9 +307,9 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
 
         if (mutation.version === 0) {
           db.prepare(
-            `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id)
-             VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
-          ).run(uid, mutation.id, mutation.kind, nextVersion, effectiveValueJson, mutation.listId, nowIso, seq)
+            `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
+          ).run(uid, mutation.id, mutation.kind, nextVersion, effectiveValueJson, mutation.listId, nowIso, nowIso, seq)
         }
         else {
           db.prepare(
@@ -329,6 +342,9 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           value: effectiveValueJson
             ? JSON.parse(effectiveValueJson)
             : null,
+          createdAt: mutation.version === 0
+            ? nowIso
+            : (existingRow?.created_at ?? null),
           updatedAt: nowIso,
           deletedAt,
         }
@@ -348,7 +364,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
     async exportLiveRecords(uid: string): Promise<TodoRecord[]> {
       return withSqliteGuard(() => {
         const rows = db.prepare(
-          `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
            FROM todo_records
            WHERE uid = ? AND deleted_at IS NULL
            ORDER BY kind ASC, id ASC`,
@@ -411,7 +427,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
 
         for (const item of ordered) {
           const existing = db.prepare(
-            `SELECT uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id
+            `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
              FROM todo_records WHERE uid = ? AND id = ?`,
           ).get(uid, item.id) as unknown as RawTodoRecordRow | undefined
 
@@ -460,18 +476,20 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
             ).get(uid) as { last_seq: number }
             const nextSeq = Number(seqRow.last_seq)
             const valueJson = JSON.stringify(item.value)
+            const resolvedTs = resolveImportRecordTimestamps(item, nowIso)
 
             db.prepare(
-              `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, updated_at, deleted_at, change_seq, attempt_id)
-               VALUES (?, ?, ?, 1, ?, ?, ?, NULL, ?, NULL)`,
-            ).run(uid, item.id, item.kind, valueJson, item.listId, nowIso, nextSeq)
+              `INSERT INTO todo_records (uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id)
+               VALUES (?, ?, ?, 1, ?, ?, ?, ?, NULL, ?, NULL)`,
+            ).run(uid, item.id, item.kind, valueJson, item.listId, resolvedTs.createdAt, resolvedTs.updatedAt, nextSeq)
 
             const finalRecord: TodoRecord = {
               id: item.id,
               kind: item.kind,
               version: 1,
               value: item.value,
-              updatedAt: nowIso,
+              createdAt: resolvedTs.createdAt,
+              updatedAt: resolvedTs.updatedAt,
               deletedAt: null,
             }
             db.prepare(
@@ -505,6 +523,94 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
       return applyChanges
         ? runImmediate(db, execute)
         : withSqliteGuard(execute)
+    },
+
+    async repairRecordTimestamps(
+      uid: string,
+      repairs: TodoTimestampRepairItem[],
+      nowIso: string = new Date().toISOString(),
+    ): Promise<TodoTimestampRepairResult> {
+      if (!repairs.length)
+        return { repairedIds: [], skippedIds: [] }
+      const nowMs = Date.parse(nowIso)
+      const maxSkewMs = 5 * 60 * 1000
+      return runImmediate(db, () => {
+        const repairedIds: string[] = []
+        const skippedIds: string[] = []
+
+        const selectStmt = db.prepare(
+          `SELECT uid, id, kind, version, value_json, list_id, created_at, updated_at, deleted_at, change_seq, attempt_id
+           FROM todo_records WHERE uid = ? AND id = ? AND deleted_at IS NULL`,
+        )
+        const seqStmt = db.prepare(
+          `INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1)
+           ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1
+           RETURNING last_seq`,
+        )
+        const updateStmt = db.prepare(
+          `UPDATE todo_records
+           SET created_at = ?, updated_at = ?, change_seq = ?
+           WHERE uid = ? AND id = ? AND deleted_at IS NULL`,
+        )
+
+        for (const item of repairs) {
+          const recordId = item.id.toLowerCase()
+          const row = selectStmt.get(uid, recordId) as unknown as RawTodoRecordRow | undefined
+          if (!row) {
+            skippedIds.push(recordId)
+            continue
+          }
+
+          const origCreatedAt = row.created_at ?? null
+          let nextCreatedAt: string | null = origCreatedAt
+          if (nextCreatedAt === null && typeof item.createdAt === 'string' && item.createdAt.trim()) {
+            const ms = Date.parse(item.createdAt)
+            if (Number.isFinite(ms)) {
+              if (!Number.isFinite(nowMs) || ms <= nowMs)
+                nextCreatedAt = new Date(ms).toISOString()
+              else if (ms <= nowMs + maxSkewMs)
+                nextCreatedAt = new Date(nowMs).toISOString()
+            }
+          }
+
+          let nextUpdatedAt = row.updated_at
+          const versionOk = item.updateUpdatedAtOnlyIfVersion === undefined
+            || item.updateUpdatedAtOnlyIfVersion === null
+            || Number(row.version) === item.updateUpdatedAtOnlyIfVersion
+          if (versionOk && typeof item.updatedAt === 'string' && item.updatedAt.trim()) {
+            const ms = Date.parse(item.updatedAt)
+            if (Number.isFinite(ms)) {
+              if (!Number.isFinite(nowMs) || ms <= nowMs)
+                nextUpdatedAt = new Date(ms).toISOString()
+              else if (ms <= nowMs + maxSkewMs)
+                nextUpdatedAt = new Date(nowMs).toISOString()
+            }
+          }
+
+          if (nextCreatedAt !== null) {
+            const createdMs = Date.parse(nextCreatedAt)
+            const updatedMs = Date.parse(nextUpdatedAt)
+            if (Number.isFinite(createdMs) && Number.isFinite(updatedMs) && createdMs > updatedMs) {
+              if (origCreatedAt === null)
+                nextCreatedAt = nextUpdatedAt
+              else
+                nextUpdatedAt = nextCreatedAt
+            }
+          }
+
+          const changed = nextCreatedAt !== origCreatedAt || nextUpdatedAt !== row.updated_at
+          if (!changed) {
+            skippedIds.push(recordId)
+            continue
+          }
+
+          const seqRow = seqStmt.get(uid) as { last_seq: number }
+          updateStmt.run(nextCreatedAt, nextUpdatedAt, Number(seqRow.last_seq), uid, recordId)
+          repairedIds.push(recordId)
+        }
+
+        return { repairedIds, skippedIds }
+      })
     },
 
     async cleanupCompletedTasks(
@@ -1508,6 +1614,7 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
       mutationIdRaw: string,
       nowIso = new Date().toISOString(),
       verifiedDims?: { width: number, height: number },
+      options?: { preserveTaskUpdatedAt?: boolean },
     ): Promise<CommitAttachmentResult> {
       return runImmediate(db, () => {
         const taskId = taskIdRaw.toLowerCase()
@@ -1583,14 +1690,25 @@ export function createNodeSqliteStore(db: DatabaseSync): TodoStore & AuthStore &
           `INSERT INTO todo_user_seq(uid, last_seq) VALUES (?, 1)
            ON CONFLICT(uid) DO UPDATE SET last_seq = last_seq + 1`,
         ).run(uid)
-        db.prepare(
-          `UPDATE todo_records
-           SET version = version + 1,
-               value_json = ?,
-               updated_at = ?,
-               change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
-           WHERE uid = ? AND id = ? AND deleted_at IS NULL`,
-        ).run(updatedValue.serializedJson, nowIso, uid, uid, taskId)
+        if (options?.preserveTaskUpdatedAt) {
+          db.prepare(
+            `UPDATE todo_records
+             SET version = version + 1,
+                 value_json = ?,
+                 change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
+             WHERE uid = ? AND id = ? AND deleted_at IS NULL`,
+          ).run(updatedValue.serializedJson, uid, uid, taskId)
+        }
+        else {
+          db.prepare(
+            `UPDATE todo_records
+             SET version = version + 1,
+                 value_json = ?,
+                 updated_at = ?,
+                 change_seq = (SELECT last_seq FROM todo_user_seq WHERE uid = ?)
+             WHERE uid = ? AND id = ? AND deleted_at IS NULL`,
+          ).run(updatedValue.serializedJson, nowIso, uid, uid, taskId)
+        }
 
         const updatedTask = db.prepare(
           `SELECT * FROM todo_records WHERE uid = ? AND id = ?`,

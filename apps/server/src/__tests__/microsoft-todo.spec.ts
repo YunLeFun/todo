@@ -26,7 +26,11 @@ const MIGRATION_0004 = readFileSync(
   fileURLToPath(new URL('../../migrations/0004_attachments.sql', import.meta.url).href),
   'utf8',
 )
-const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}\n\n${MIGRATION_0004}`
+const MIGRATION_0012 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
+  'utf8',
+)
+const MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}\n\n${MIGRATION_0004}\n\n${MIGRATION_0012}`
 
 const TEST_ENCRYPTION_KEY = 'test-ms-todo-encryption-secret-32bytes-minimum!'
 
@@ -1684,5 +1688,153 @@ describe('server Microsoft To Do integration', () => {
       { id: '3', displayName: 'C' },
     ])
     expect(noTimestamps.map(entry => entry.item.displayName)).toEqual(['A', 'B', 'C'])
+  })
+
+  it('repairs historical Microsoft timestamps without membership gate, skips tombstones, and preserves updatedAt on version > 1', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const uid = 'free-user-repair'
+    const msListId = 'ms-list-1'
+    const msTaskV1 = 'ms-task-v1'
+    const msTaskV2 = 'ms-task-v2'
+    const msTaskDeleted = 'ms-task-del'
+    const idV1 = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskV1}`)
+    const idV2 = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskV2}`)
+    const idDel = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskDeleted}`)
+    const importIso = '2026-12-24T00:00:00.000Z'
+    const editedIso = '2026-12-24T01:00:00.000Z'
+
+    try {
+      await store.applyMutation(uid, {
+        mutationId: '11111111-1111-4111-8111-000000000001',
+        id: idV1,
+        kind: 'task',
+        version: 0,
+        value: { title: '未编辑历史任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r1',
+        preserveGroupWhenOmitted: false,
+      }, importIso)
+      await store.applyMutation(uid, {
+        mutationId: '11111111-1111-4111-8111-000000000002',
+        id: idV2,
+        kind: 'task',
+        version: 0,
+        value: { title: '已编辑历史任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r2',
+        preserveGroupWhenOmitted: false,
+      }, importIso)
+      await store.applyMutation(uid, {
+        mutationId: '11111111-1111-4111-8111-000000000003',
+        id: idV2,
+        kind: 'task',
+        version: 1,
+        value: { title: '已编辑历史任务-改', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r3',
+        preserveGroupWhenOmitted: false,
+      }, editedIso)
+      await store.applyMutation(uid, {
+        mutationId: '11111111-1111-4111-8111-000000000004',
+        id: idDel,
+        kind: 'task',
+        version: 0,
+        value: { title: '已删除任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r4',
+        preserveGroupWhenOmitted: false,
+      }, importIso)
+      await store.applyMutation(uid, {
+        mutationId: '11111111-1111-4111-8111-000000000005',
+        id: idDel,
+        kind: 'task',
+        version: 1,
+        value: null,
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r5',
+        preserveGroupWhenOmitted: false,
+      }, editedIso)
+
+      // Simulate pre-migration legacy rows with NULL created_at.
+      db.prepare(`UPDATE todo_records SET created_at = NULL WHERE uid = ?`).run(uid)
+
+      const config = resolveServerConfig({
+        AUTH_MODE: 'external',
+        PUBLIC_ORIGIN: 'https://todo-api.example.com',
+        CORS_ORIGINS: 'https://todo.example.com',
+        WEB_CLIENT_IDS: 'todo-web',
+      })
+      const app = createServerApp({
+        config,
+        store,
+        authVerifier: createAuthVerifier(),
+        now: () => Date.parse('2026-12-24T02:00:00.000Z'),
+        fetchImpl: async (url) => {
+          expect(String(url)).toContain('/tasks?$select=id,createdDateTime,lastModifiedDateTime')
+          return new Response(JSON.stringify({
+            value: [
+              { id: msTaskV1, createdDateTime: '2021-01-02T03:04:05.6789012Z', lastModifiedDateTime: '2021-02-03T04:05:06.0000000Z' },
+              { id: msTaskV2, createdDateTime: '2020-01-02T03:04:05.0000000Z', lastModifiedDateTime: '2020-02-03T04:05:06.0000000Z' },
+              { id: msTaskDeleted, createdDateTime: '2019-01-02T03:04:05.0000000Z', lastModifiedDateTime: '2019-02-03T04:05:06.0000000Z' },
+            ],
+          }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        },
+      })
+
+      const res = await app.request('/v1/integrations/microsoft-todo/repair-timestamps', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${uid}.todo-web`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          msAccessToken: 'ephemeral-ms-read-token-1234',
+          msListIds: [msListId],
+        }),
+      })
+      expect(res.status).toBe(200)
+      const report = await res.json() as { repairedCount: number, repairedTaskIds: string[] }
+      expect(report.repairedCount).toBe(2)
+      expect(report.repairedTaskIds.sort()).toEqual([idV1, idV2].sort())
+
+      const live = await store.exportLiveRecords(uid)
+      const rV1 = live.find(r => r.id === idV1)!
+      const rV2 = live.find(r => r.id === idV2)!
+      expect(rV1.version).toBe(1)
+      expect(rV1.createdAt).toBe('2021-01-02T03:04:05.678Z')
+      expect(rV1.updatedAt).toBe('2021-02-03T04:05:06.000Z')
+      expect(rV2.version).toBe(2)
+      expect(rV2.createdAt).toBe('2020-01-02T03:04:05.000Z')
+      expect(rV2.updatedAt).toBe(editedIso)
+
+      // Repeat is idempotent no-op.
+      const res2 = await app.request('/v1/integrations/microsoft-todo/repair-timestamps', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${uid}.todo-web`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          msAccessToken: 'ephemeral-ms-read-token-1234',
+          msListIds: [msListId],
+        }),
+      })
+      expect(res2.status).toBe(200)
+      const report2 = await res2.json() as { repairedCount: number }
+      expect(report2.repairedCount).toBe(0)
+    }
+    finally {
+      db.close()
+    }
   })
 })

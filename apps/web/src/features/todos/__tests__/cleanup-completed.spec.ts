@@ -70,16 +70,23 @@ describe('completed task cleanup in todo store', () => {
 
     const preview90 = await store.previewCompletedCleanup('older_than_days', 90)
     expect(preview90).toEqual({
-      matchedCount: 2,
+      matchedCount: 1,
       deletedCount: 0,
       affectedAttachmentCount: 0,
       isCloud: false,
     })
 
     const exec90 = await store.executeCompletedCleanup('older_than_days', 90)
-    expect(exec90.deletedCount).toBe(2)
-    expect(store.tasks.filter(t => t.value.status === 'completed').map(t => t.id)).toEqual(['10000000-0000-4000-8000-000000000003'])
+    expect(exec90.deletedCount).toBe(1)
+    expect(store.tasks.filter(t => t.value.status === 'completed').map(t => t.id)).toEqual([
+      '10000000-0000-4000-8000-000000000003',
+      '10000000-0000-4000-8000-000000000002',
+    ])
     expect(store.tasks.filter(t => t.value.status !== 'completed').map(t => t.id)).toEqual(['10000000-0000-4000-8000-000000000004'])
+
+    const execAll = await store.executeCompletedCleanup('all', null)
+    expect(execAll.deletedCount).toBe(2)
+    expect(store.tasks.map(t => t.id)).toEqual(['10000000-0000-4000-8000-000000000004'])
   })
 
   it('loops cloud cleanup batches until hasMore is false', async () => {

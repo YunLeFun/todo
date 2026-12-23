@@ -19,7 +19,8 @@ public sealed record StoredTodoRecord(
     long Version,
     string? ValueJson,
     string UpdatedAt,
-    string? DeletedAt
+    string? DeletedAt,
+    string? CreatedAt = null
 );
 
 public sealed record OutboxMutation(
@@ -369,8 +370,17 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         return new RecurringCompletionOutcome(updatedParent ?? existing, spawnedRecord);
     }
 
-    public async Task<bool> DeleteListAndMoveTasksToInboxAsync(
+    public Task<bool> DeleteListAndMoveTasksToInboxAsync(
         string listId,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default) =>
+        DeleteListAsync(listId, deleteTasks: false, localOnly, createdAtMs, nowIso, cancellationToken);
+
+    public async Task<bool> DeleteListAsync(
+        string listId,
+        bool deleteTasks,
         bool localOnly,
         long createdAtMs,
         string nowIso,
@@ -399,20 +409,39 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                 if (taskValue is null || !string.Equals(taskValue.ListId, normalizedListId, StringComparison.OrdinalIgnoreCase))
                     continue;
 
-                var movedTask = taskValue with { ListId = null };
-                await ApplyMutationDraftLockedAsync(
-                    conn,
-                    tx,
-                    taskRecord.Id,
-                    TodoRecordKind.Task,
-                    taskRecord,
-                    new MutationDraft(TodoJson.SerializeTaskValue(movedTask)),
-                    localOnly,
-                    createdAtMs + offset,
-                    nowIso,
-                    mutationIdOverride: null,
-                    dependsOnMutationId: null,
-                    cancellationToken).ConfigureAwait(false);
+                if (deleteTasks)
+                {
+                    await ApplyMutationDraftLockedAsync(
+                        conn,
+                        tx,
+                        taskRecord.Id,
+                        TodoRecordKind.Task,
+                        taskRecord,
+                        new MutationDraft(null, IsDelete: true),
+                        localOnly,
+                        createdAtMs + offset,
+                        nowIso,
+                        mutationIdOverride: null,
+                        dependsOnMutationId: null,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    var movedTask = taskValue with { ListId = null };
+                    await ApplyMutationDraftLockedAsync(
+                        conn,
+                        tx,
+                        taskRecord.Id,
+                        TodoRecordKind.Task,
+                        taskRecord,
+                        new MutationDraft(TodoJson.SerializeTaskValue(movedTask)),
+                        localOnly,
+                        createdAtMs + offset,
+                        nowIso,
+                        mutationIdOverride: null,
+                        dependsOnMutationId: null,
+                        cancellationToken).ConfigureAwait(false);
+                }
                 offset++;
             }
 
@@ -432,6 +461,330 @@ public sealed class SqliteTodoStore : IAsyncDisposable
 
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
             return true;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task<int> BatchDeleteTasksAsync(
+        IReadOnlyList<string> taskIds,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default)
+    {
+        var uniqueIds = taskIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (uniqueIds.Count == 0)
+            return 0;
+
+        var deleted = 0;
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var offset = 0L;
+
+            foreach (var taskId in uniqueIds)
+            {
+                var record = await GetRecordLockedAsync(conn, tx, taskId, cancellationToken).ConfigureAwait(false);
+                if (record is null || record.Kind != TodoRecordKind.Task || record.DeletedAt is not null)
+                    continue;
+
+                await ApplyMutationDraftLockedAsync(
+                    conn,
+                    tx,
+                    record.Id,
+                    TodoRecordKind.Task,
+                    record,
+                    new MutationDraft(null, IsDelete: true),
+                    localOnly,
+                    createdAtMs + offset,
+                    nowIso,
+                    mutationIdOverride: null,
+                    dependsOnMutationId: null,
+                    cancellationToken).ConfigureAwait(false);
+                deleted++;
+                offset++;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return deleted;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task<int> BatchMoveTasksToListAsync(
+        IReadOnlyList<string> taskIds,
+        string? targetListId,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default)
+    {
+        var uniqueIds = taskIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (uniqueIds.Count == 0)
+            return 0;
+
+        var normalizedTarget = string.IsNullOrWhiteSpace(targetListId) ? null : targetListId.Trim().ToLowerInvariant();
+        var moved = 0;
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+
+            if (normalizedTarget is not null)
+            {
+                var targetList = await GetRecordLockedAsync(conn, tx, normalizedTarget, cancellationToken).ConfigureAwait(false);
+                if (targetList is null || targetList.Kind != TodoRecordKind.List || targetList.DeletedAt is not null)
+                {
+                    await tx.RollbackAsync(cancellationToken).ConfigureAwait(false);
+                    return 0;
+                }
+            }
+
+            var offset = 0L;
+            foreach (var taskId in uniqueIds)
+            {
+                var record = await GetRecordLockedAsync(conn, tx, taskId, cancellationToken).ConfigureAwait(false);
+                if (record is null || record.Kind != TodoRecordKind.Task || record.DeletedAt is not null)
+                    continue;
+
+                var taskValue = TodoJson.ParseTaskValue(record.ValueJson);
+                if (taskValue is null)
+                    continue;
+
+                var currentListId = string.IsNullOrWhiteSpace(taskValue.ListId) ? null : taskValue.ListId.Trim().ToLowerInvariant();
+                if (string.Equals(currentListId, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var updated = taskValue with { ListId = normalizedTarget };
+                await ApplyMutationDraftLockedAsync(
+                    conn,
+                    tx,
+                    record.Id,
+                    TodoRecordKind.Task,
+                    record,
+                    new MutationDraft(TodoJson.SerializeTaskValue(updated)),
+                    localOnly,
+                    createdAtMs + offset,
+                    nowIso,
+                    mutationIdOverride: null,
+                    dependsOnMutationId: null,
+                    cancellationToken).ConfigureAwait(false);
+                moved++;
+                offset++;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return moved;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task<int> BatchSetTasksImportantAsync(
+        IReadOnlyList<string> taskIds,
+        bool important,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default)
+    {
+        var uniqueIds = taskIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (uniqueIds.Count == 0)
+            return 0;
+
+        var targetImportance = important ? TodoImportance.High : TodoImportance.Normal;
+        var updatedCount = 0;
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var offset = 0L;
+
+            foreach (var taskId in uniqueIds)
+            {
+                var record = await GetRecordLockedAsync(conn, tx, taskId, cancellationToken).ConfigureAwait(false);
+                if (record is null || record.Kind != TodoRecordKind.Task || record.DeletedAt is not null)
+                    continue;
+
+                var taskValue = TodoJson.ParseTaskValue(record.ValueJson);
+                if (taskValue is null || taskValue.IsImportant == important)
+                    continue;
+
+                var updated = taskValue with { Importance = targetImportance };
+                await ApplyMutationDraftLockedAsync(
+                    conn,
+                    tx,
+                    record.Id,
+                    TodoRecordKind.Task,
+                    record,
+                    new MutationDraft(TodoJson.SerializeTaskValue(updated)),
+                    localOnly,
+                    createdAtMs + offset,
+                    nowIso,
+                    mutationIdOverride: null,
+                    dependsOnMutationId: null,
+                    cancellationToken).ConfigureAwait(false);
+                updatedCount++;
+                offset++;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return updatedCount;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task<int> BatchSetTasksCompletedAsync(
+        IReadOnlyList<string> taskIds,
+        bool completed,
+        DateOnly today,
+        string uid,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default)
+    {
+        var uniqueIds = taskIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (uniqueIds.Count == 0)
+            return 0;
+
+        var targetStatus = completed ? TodoStatus.Completed : TodoStatus.NotStarted;
+        var updatedCount = 0;
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var offset = 0L;
+
+            foreach (var taskId in uniqueIds)
+            {
+                var record = await GetRecordLockedAsync(conn, tx, taskId, cancellationToken).ConfigureAwait(false);
+                if (record is null || record.Kind != TodoRecordKind.Task || record.DeletedAt is not null)
+                    continue;
+
+                var taskValue = TodoJson.ParseTaskValue(record.ValueJson);
+                if (taskValue is null || taskValue.IsCompleted == completed)
+                    continue;
+
+                await CompleteTaskLockedAsync(
+                    conn,
+                    tx,
+                    record.Id,
+                    record,
+                    taskValue,
+                    wasCompleted: taskValue.IsCompleted,
+                    targetStatus: targetStatus,
+                    localOnly: localOnly,
+                    today: today,
+                    uid: uid,
+                    createdAtMs: createdAtMs + offset,
+                    nowIso: nowIso,
+                    cancellationToken: cancellationToken).ConfigureAwait(false);
+                updatedCount++;
+                offset += 2;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return updatedCount;
+        }
+        finally
+        {
+            _dbLock.Release();
+        }
+    }
+
+    public async Task<int> BatchSetTasksMyDayAsync(
+        IReadOnlyList<string> taskIds,
+        bool inMyDay,
+        DateOnly today,
+        bool localOnly,
+        long createdAtMs,
+        string nowIso,
+        CancellationToken cancellationToken = default)
+    {
+        var uniqueIds = taskIds
+            .Where(id => !string.IsNullOrWhiteSpace(id))
+            .Select(id => id.Trim().ToLowerInvariant())
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        if (uniqueIds.Count == 0)
+            return 0;
+
+        var todayKey = TodoJson.FormatDateKey(today);
+        var updatedCount = 0;
+        await _dbLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            var conn = await EnsureOpenAndMigratedLockedAsync(cancellationToken).ConfigureAwait(false);
+            await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+            var offset = 0L;
+
+            foreach (var taskId in uniqueIds)
+            {
+                var record = await GetRecordLockedAsync(conn, tx, taskId, cancellationToken).ConfigureAwait(false);
+                if (record is null || record.Kind != TodoRecordKind.Task || record.DeletedAt is not null)
+                    continue;
+
+                var taskValue = TodoJson.ParseTaskValue(record.ValueJson);
+                if (taskValue is null)
+                    continue;
+
+                var currentlyInMyDay = string.Equals(taskValue.MyDayDate, todayKey, StringComparison.Ordinal);
+                if (currentlyInMyDay == inMyDay)
+                    continue;
+
+                var updated = taskValue with { MyDayDate = inMyDay ? todayKey : null };
+                await ApplyMutationDraftLockedAsync(
+                    conn,
+                    tx,
+                    record.Id,
+                    TodoRecordKind.Task,
+                    record,
+                    new MutationDraft(TodoJson.SerializeTaskValue(updated)),
+                    localOnly,
+                    createdAtMs + offset,
+                    nowIso,
+                    mutationIdOverride: null,
+                    dependsOnMutationId: null,
+                    cancellationToken).ConfigureAwait(false);
+                updatedCount++;
+                offset++;
+            }
+
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
+            return updatedCount;
         }
         finally
         {
@@ -676,7 +1029,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             await UpsertRecordAsync(
                 conn,
                 tx,
-                new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt),
+                new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt),
                 cancellationToken).ConfigureAwait(false);
 
             await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
@@ -719,7 +1072,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                 await UpsertRecordAsync(
                     conn,
                     tx,
-                    new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt),
+                    new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt),
                     cancellationToken).ConfigureAwait(false);
             }
             else
@@ -736,7 +1089,8 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                         serverRecord.Version,
                         null,
                         deleteAt,
-                        deleteAt);
+                        deleteAt,
+                        local?.CreatedAt ?? serverRecord.CreatedAt);
                     await UpsertRecordAsync(conn, tx, tombstone, cancellationToken).ConfigureAwait(false);
                     await InsertOutboxLockedAsync(
                         conn,
@@ -759,7 +1113,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                     await UpsertRecordAsync(
                         conn,
                         tx,
-                        new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt),
+                        new StoredTodoRecord(normalizedId, serverRecord.Kind, serverRecord.Version, valueJson, serverRecord.UpdatedAt, serverRecord.DeletedAt, serverRecord.CreatedAt ?? local.CreatedAt),
                         cancellationToken).ConfigureAwait(false);
                 }
             }
@@ -1037,7 +1391,8 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                         conflictRecord.Version,
                         valueJson,
                         conflictRecord.UpdatedAt,
-                        conflictRecord.DeletedAt),
+                        conflictRecord.DeletedAt,
+                        conflictRecord.CreatedAt),
                     cancellationToken).ConfigureAwait(false);
             }
             else if (!string.IsNullOrWhiteSpace(deleteRecordId))
@@ -1354,7 +1709,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                 return null;
             }
 
-            var tombstone = new StoredTodoRecord(normalizedId, kind, baseVersion, null, nowIso, nowIso);
+            var tombstone = new StoredTodoRecord(normalizedId, kind, baseVersion, null, nowIso, nowIso, existing?.CreatedAt);
             await UpsertRecordAsync(conn, tx, tombstone, cancellationToken).ConfigureAwait(false);
             await DeleteUndispatchedOutboxForRecordLockedAsync(conn, tx, normalizedId, cancellationToken).ConfigureAwait(false);
 
@@ -1378,7 +1733,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             return tombstone;
         }
 
-        var nextRecord = new StoredTodoRecord(normalizedId, kind, baseVersion, draft.ValueJson, nowIso, null);
+        var nextRecord = new StoredTodoRecord(normalizedId, kind, baseVersion, draft.ValueJson, nowIso, null, existing is null ? nowIso : existing.CreatedAt);
         await UpsertRecordAsync(conn, tx, nextRecord, cancellationToken).ConfigureAwait(false);
 
         if (!localOnly)
@@ -1437,6 +1792,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                     kind TEXT NOT NULL,
                     version INTEGER NOT NULL,
                     value_json TEXT,
+                    created_at TEXT,
                     updated_at TEXT NOT NULL,
                     deleted_at TEXT
                 );
@@ -1466,10 +1822,28 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);
         }
 
+        await EnsureRecordsColumnsLockedAsync(conn, cancellationToken).ConfigureAwait(false);
         await EnsureOutboxColumnsLockedAsync(conn, cancellationToken).ConfigureAwait(false);
 
         _connection = conn;
         return conn;
+    }
+
+    private static async Task EnsureRecordsColumnsLockedAsync(SqliteConnection conn, CancellationToken cancellationToken)
+    {
+        await using var tx = (SqliteTransaction)await conn.BeginTransactionAsync(cancellationToken).ConfigureAwait(false);
+        var existingCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        await using (var pragmaCmd = conn.CreateCommand())
+        {
+            pragmaCmd.Transaction = tx;
+            pragmaCmd.CommandText = "PRAGMA table_info(records);";
+            await using var reader = await pragmaCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
+                existingCols.Add(reader.GetString(1));
+        }
+        if (!existingCols.Contains("created_at"))
+            await ExecuteSimpleSqlAsync(conn, tx, "ALTER TABLE records ADD COLUMN created_at TEXT;", cancellationToken).ConfigureAwait(false);
+        await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
     }
 
     private static async Task EnsureOutboxColumnsLockedAsync(SqliteConnection conn, CancellationToken cancellationToken)
@@ -1539,7 +1913,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
                         await UpsertRecordAsync(
                             conn,
                             tx,
-                            new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, null, remote.UpdatedAt, remote.DeletedAt),
+                            new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, null, remote.UpdatedAt, remote.DeletedAt, remote.CreatedAt),
                             cancellationToken).ConfigureAwait(false);
                         applied++;
                         continue;
@@ -1560,7 +1934,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             await UpsertRecordAsync(
                 conn,
                 tx,
-                new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, valueJson, remote.UpdatedAt, remote.DeletedAt),
+                new StoredTodoRecord(normalizedId, remote.Kind, remote.Version, valueJson, remote.UpdatedAt, remote.DeletedAt, remote.CreatedAt),
                 cancellationToken).ConfigureAwait(false);
             applied++;
         }
@@ -1576,7 +1950,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
     {
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
-        cmd.CommandText = "SELECT id, kind, version, value_json, updated_at, deleted_at FROM records WHERE id = $id LIMIT 1;";
+        cmd.CommandText = "SELECT id, kind, version, value_json, updated_at, deleted_at, created_at FROM records WHERE id = $id LIMIT 1;";
         cmd.Parameters.AddWithValue("$id", normalizedId);
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
         if (!await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
@@ -1605,7 +1979,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         }
 
         var whereSql = whereClauses.Count > 0 ? $"WHERE {string.Join(" AND ", whereClauses)}" : "";
-        cmd.CommandText = $"SELECT id, kind, version, value_json, updated_at, deleted_at FROM records {whereSql} ORDER BY updated_at ASC;";
+        cmd.CommandText = $"SELECT id, kind, version, value_json, updated_at, deleted_at, created_at FROM records {whereSql} ORDER BY updated_at ASC;";
 
         var results = new List<StoredTodoRecord>();
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
@@ -1628,7 +2002,8 @@ public sealed class SqliteTodoStore : IAsyncDisposable
             Version: reader.GetInt64(2),
             ValueJson: reader.IsDBNull(3) ? null : reader.GetString(3),
             UpdatedAt: reader.GetString(4),
-            DeletedAt: reader.IsDBNull(5) ? null : reader.GetString(5));
+            DeletedAt: reader.IsDBNull(5) ? null : reader.GetString(5),
+            CreatedAt: reader.IsDBNull(6) ? null : reader.GetString(6));
     }
 
     private static async Task<OutboxMutation?> LoadOutboxForRecordLockedAsync(
@@ -1924,12 +2299,13 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         await using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            INSERT INTO records (id, kind, version, value_json, updated_at, deleted_at)
-            VALUES ($id, $kind, $version, $valueJson, $updatedAt, $deletedAt)
+            INSERT INTO records (id, kind, version, value_json, created_at, updated_at, deleted_at)
+            VALUES ($id, $kind, $version, $valueJson, $createdAt, $updatedAt, $deletedAt)
             ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 version = excluded.version,
                 value_json = excluded.value_json,
+                created_at = excluded.created_at,
                 updated_at = excluded.updated_at,
                 deleted_at = excluded.deleted_at;
             """;
@@ -1937,6 +2313,7 @@ public sealed class SqliteTodoStore : IAsyncDisposable
         cmd.Parameters.AddWithValue("$kind", record.Kind == TodoRecordKind.List ? "list" : "task");
         cmd.Parameters.AddWithValue("$version", record.Version);
         cmd.Parameters.AddWithValue("$valueJson", (object?)record.ValueJson ?? DBNull.Value);
+        cmd.Parameters.AddWithValue("$createdAt", (object?)record.CreatedAt ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$updatedAt", record.UpdatedAt);
         cmd.Parameters.AddWithValue("$deletedAt", (object?)record.DeletedAt ?? DBNull.Value);
         await cmd.ExecuteNonQueryAsync(cancellationToken).ConfigureAwait(false);

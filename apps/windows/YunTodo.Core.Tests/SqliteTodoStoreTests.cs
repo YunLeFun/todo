@@ -88,4 +88,37 @@ public sealed class SqliteTodoStoreTests : IAsyncLifetime
         Assert.Equal(2, allIncludingTombstones.Count);
         Assert.Contains(allIncludingTombstones, r => r.Id == remoteDeletedId && r.DeletedAt is not null && r.ValueJson is null);
     }
+
+    [Fact]
+    public async Task DeleteListWithDeleteTasksQueuesTaskDeletesBeforeListDelete()
+    {
+        await using var store = new SqliteTodoStore(new TodoPartitionKey("official", "uid-purge"), _tempDir);
+        var listId = "11111111-1111-4111-8111-111111111111";
+        var taskId = "22222222-2222-4222-8222-222222222222";
+        var otherId = "33333333-3333-4333-8333-333333333333";
+
+        await store.SaveLocalEditWithOutboxAsync(
+            new StoredTodoRecord(listId, TodoRecordKind.List, 1, """{"title":"待删清单"}""", "2026-12-14T00:00:00Z", null),
+            new OutboxMutation("mut-l", listId, TodoRecordKind.List, 0, """{"title":"待删清单"}""", false, 10));
+        await store.SaveLocalEditWithOutboxAsync(
+            new StoredTodoRecord(taskId, TodoRecordKind.Task, 1, $$$"""{"title":"成员","status":"notStarted","listId":"{{{listId}}}"}""", "2026-12-14T00:01:00Z", null),
+            new OutboxMutation("mut-t", taskId, TodoRecordKind.Task, 0, $$$"""{"title":"成员","status":"notStarted","listId":"{{{listId}}}"}""", false, 11));
+        await store.SaveLocalEditWithOutboxAsync(
+            new StoredTodoRecord(otherId, TodoRecordKind.Task, 1, """{"title":"保留","status":"notStarted"}""", "2026-12-14T00:02:00Z", null),
+            new OutboxMutation("mut-o", otherId, TodoRecordKind.Task, 0, """{"title":"保留","status":"notStarted"}""", false, 12));
+
+        Assert.True(await store.DeleteListAsync(listId, deleteTasks: true, localOnly: false, 100, "2026-12-15T00:00:00Z"));
+
+        var outbox = await store.GetOutboxAsync();
+        var deleteOps = outbox.Where(m => m.PayloadJson is null).ToList();
+        Assert.Equal(2, deleteOps.Count);
+        Assert.Equal(TodoRecordKind.Task, deleteOps[0].Kind);
+        Assert.Equal(taskId, deleteOps[0].RecordId);
+        Assert.Equal(TodoRecordKind.List, deleteOps[1].Kind);
+        Assert.Equal(listId, deleteOps[1].RecordId);
+
+        var remaining = await store.GetAllRecordsAsync(includeDeleted: false);
+        Assert.Single(remaining);
+        Assert.Equal(otherId, remaining[0].Id);
+    }
 }

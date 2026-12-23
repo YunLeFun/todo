@@ -39,7 +39,7 @@ import { formatHeaderDate } from './date-utils'
 import { parseListTitle } from './list-title'
 import { getMyDayStrategyMeta, MYDAY_STRATEGY_OPTIONS } from './myday-strategy'
 import QuickAddBar from './QuickAddBar.vue'
-import { TASK_DRAG_MIME, TASK_DRAG_TEXT_PREFIX, useTodoStore } from './store'
+import { isTaskInMyDay, TASK_DRAG_MIME, TASK_DRAG_TEXT_PREFIX, useTodoStore } from './store'
 import TaskContextMenu from './TaskContextMenu.vue'
 import TaskItem from './TaskItem.vue'
 import { useToast } from './use-toast'
@@ -56,6 +56,7 @@ const emit = defineEmits<{
 }>()
 
 const MyDaySuggestionsDialog = defineAsyncComponent(() => import('./MyDaySuggestionsDialog.vue'))
+const AddExistingTasksDialog = defineAsyncComponent(() => import('./AddExistingTasksDialog.vue'))
 
 interface Props {
   keyboardTaskId?: string | null
@@ -87,6 +88,13 @@ const pendingDeleteTask = shallowRef<TodoTaskItem | null>(null)
 const deletingPersonalTask = shallowRef(false)
 const pendingBatchClearOverdueIds = shallowRef<string[] | null>(null)
 const batchUpdatingOverdue = shallowRef(false)
+const isMultiSelectMode = ref(false)
+const selectedTaskIds = ref<string[]>([])
+const lastMultiSelectAnchorId = ref<string | null>(null)
+const batchMoveMenuOpen = ref(false)
+const batchDeleteConfirmOpen = ref(false)
+const batchActionBusy = ref(false)
+const addExistingDialogOpen = ref(false)
 const contextMenuOpen = ref(false)
 const contextMenuTaskId = ref<string | null>(null)
 const contextMenuPos = ref<TaskContextMenuPosition>({ x: 0, y: 0 })
@@ -107,6 +115,7 @@ watch(debouncedSearch, (val) => {
 
 const sortLabels: Record<TodoSortMode, string> = {
   updated: '最近更新',
+  created: '创建时间',
   dueDate: '截止日期',
   importance: '重要优先',
   manual: '自定义排序',
@@ -115,6 +124,7 @@ const sortLabels: Record<TodoSortMode, string> = {
 function cycleSortMode() {
   const order: TodoSortMode[] = [
     'updated',
+    'created',
     'dueDate',
     'importance',
     'manual',
@@ -958,6 +968,277 @@ const hasActiveTagOutsideList = computed(() => {
   return !store.currentViewTags.some(item => tagLookupKey(item.label) === currentKey)
 })
 
+function exitMultiSelect() {
+  isMultiSelectMode.value = false
+  selectedTaskIds.value = []
+  lastMultiSelectAnchorId.value = null
+  batchMoveMenuOpen.value = false
+  batchDeleteConfirmOpen.value = false
+}
+
+function enterMultiSelect(preselectedTaskId?: string) {
+  isMultiSelectMode.value = true
+  selectedTaskIds.value = preselectedTaskId
+    ? [preselectedTaskId]
+    : []
+  lastMultiSelectAnchorId.value = preselectedTaskId ?? null
+  batchMoveMenuOpen.value = false
+  batchDeleteConfirmOpen.value = false
+}
+
+const selectedTaskIdSet = computed(() => new Set(selectedTaskIds.value))
+
+const visibleSelectableTaskIds = computed<string[]>(() => {
+  const ids: string[] = []
+  if (isCompletedView.value) {
+    for (const task of displayedCompletedTasks.value)
+      ids.push(task.id)
+    return ids
+  }
+  if (displayedPlannedGroups.value.length) {
+    for (const group of displayedPlannedGroups.value) {
+      for (const task of group.tasks)
+        ids.push(task.id)
+    }
+  }
+  else if (isTagGrouped.value && displayedTagGroups.value.length) {
+    for (const group of displayedTagGroups.value) {
+      for (const task of group.items)
+        ids.push(task.id)
+    }
+  }
+  else {
+    for (const task of displayedActiveTasks.value)
+      ids.push(task.id)
+  }
+  if (showCompleted.value) {
+    for (const task of displayedCompletedTasks.value)
+      ids.push(task.id)
+  }
+  return [
+    ...new Set(ids),
+  ]
+})
+
+watch(visibleSelectableTaskIds, (allowed) => {
+  if (!isMultiSelectMode.value)
+    return
+  const allowedSet = new Set(allowed)
+  const next = selectedTaskIds.value.filter(id => allowedSet.has(id))
+  if (next.length !== selectedTaskIds.value.length)
+    selectedTaskIds.value = next
+})
+
+watch(
+  () => [
+    JSON.stringify(store.activeNav),
+    store.activeUid,
+  ] as const,
+  () => {
+    exitMultiSelect()
+    addExistingDialogOpen.value = false
+  },
+)
+
+const allVisibleSelected = computed(() => {
+  const ids = visibleSelectableTaskIds.value
+  return ids.length > 0 && ids.every(id => selectedTaskIdSet.value.has(id))
+})
+
+const selectedTaskItems = computed<TodoTaskItem[]>(() => {
+  if (!selectedTaskIds.value.length)
+    return []
+  return store.tasks.filter(t => selectedTaskIdSet.value.has(t.id))
+})
+
+const batchWillComplete = computed(() => selectedTaskItems.value.some(t => t.value.status !== 'completed'))
+const batchWillAddMyDay = computed(() => selectedTaskItems.value.some(t => !isTaskInMyDay(t.value, store.todayKey)))
+const batchWillMarkImportant = computed(() => selectedTaskItems.value.some(t => t.value.importance !== 'high'))
+
+function toggleTaskSelection(taskId: string, event?: MouseEvent) {
+  const ids = visibleSelectableTaskIds.value
+  if (!ids.includes(taskId))
+    return
+  if (event?.shiftKey && lastMultiSelectAnchorId.value && ids.includes(lastMultiSelectAnchorId.value) && ids.includes(taskId)) {
+    const start = ids.indexOf(lastMultiSelectAnchorId.value)
+    const end = ids.indexOf(taskId)
+    const [from, to] = start <= end
+      ? [start, end]
+      : [end, start]
+    const range = ids.slice(from, to + 1)
+    selectedTaskIds.value = [
+      ...new Set([
+        ...selectedTaskIds.value,
+        ...range,
+      ]),
+    ]
+    lastMultiSelectAnchorId.value = taskId
+    return
+  }
+  if (selectedTaskIdSet.value.has(taskId))
+    selectedTaskIds.value = selectedTaskIds.value.filter(id => id !== taskId)
+  else
+    selectedTaskIds.value = [...selectedTaskIds.value, taskId]
+  lastMultiSelectAnchorId.value = taskId
+}
+
+function toggleSelectAllVisible() {
+  if (allVisibleSelected.value)
+    selectedTaskIds.value = []
+  else
+    selectedTaskIds.value = [...visibleSelectableTaskIds.value]
+}
+
+async function handleBatchToggleCompleted() {
+  if (!selectedTaskIds.value.length || batchActionBusy.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  const markCompleted = batchWillComplete.value
+  batchActionBusy.value = true
+  try {
+    const count = await store.batchSetTasksCompleted(selectedTaskIds.value, markCompleted)
+    exitMultiSelect()
+    if (count > 0 && store.activeUid === originUid && sessionId.value === originSessionId) {
+      showToast({
+        message: markCompleted
+          ? `已标记完成 ${count} 条待办`
+          : `已将 ${count} 条待办标为未完成`,
+        scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      })
+    }
+  }
+  finally {
+    batchActionBusy.value = false
+  }
+}
+
+async function handleBatchMoveToList(targetListId: string | null) {
+  if (!selectedTaskIds.value.length || batchActionBusy.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  batchMoveMenuOpen.value = false
+  batchActionBusy.value = true
+  try {
+    const count = await store.batchMoveTasksToList(selectedTaskIds.value, targetListId)
+    exitMultiSelect()
+    if (count > 0 && store.activeUid === originUid && sessionId.value === originSessionId) {
+      const targetName = targetListId
+        ? (store.listTitleMap.get(targetListId) ?? '目标清单')
+        : '收集箱'
+      showToast({
+        message: `已将 ${count} 条待办移至「${targetName}」`,
+        scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      })
+    }
+  }
+  finally {
+    batchActionBusy.value = false
+  }
+}
+
+async function handleBatchToggleMyDay() {
+  if (!selectedTaskIds.value.length || batchActionBusy.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  const addToMyDay = batchWillAddMyDay.value
+  batchActionBusy.value = true
+  try {
+    const count = await store.batchSetTasksMyDay(selectedTaskIds.value, addToMyDay)
+    exitMultiSelect()
+    if (count > 0 && store.activeUid === originUid && sessionId.value === originSessionId) {
+      showToast({
+        message: addToMyDay
+          ? `已将 ${count} 条待办加入「我的一天」`
+          : `已将 ${count} 条待办移出「我的一天」`,
+        scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      })
+    }
+  }
+  finally {
+    batchActionBusy.value = false
+  }
+}
+
+async function handleBatchToggleImportant() {
+  if (!selectedTaskIds.value.length || batchActionBusy.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  const markImportant = batchWillMarkImportant.value
+  batchActionBusy.value = true
+  try {
+    const count = await store.batchSetTasksImportant(selectedTaskIds.value, markImportant)
+    exitMultiSelect()
+    if (count > 0 && store.activeUid === originUid && sessionId.value === originSessionId) {
+      showToast({
+        message: markImportant
+          ? `已将 ${count} 条待办标为重要`
+          : `已取消 ${count} 条待办的重要标记`,
+        scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      })
+    }
+  }
+  finally {
+    batchActionBusy.value = false
+  }
+}
+
+async function confirmBatchDelete() {
+  if (!selectedTaskIds.value.length || batchActionBusy.value)
+    return
+  const originUid = store.activeUid
+  const originSessionId = sessionId.value
+  batchActionBusy.value = true
+  try {
+    const count = await store.batchDeleteTasks(selectedTaskIds.value)
+    exitMultiSelect()
+    if (count > 0 && store.activeUid === originUid && sessionId.value === originSessionId) {
+      showToast({
+        message: `已删除 ${count} 条待办`,
+        scopeKey: `${originUid}:${originSessionId ?? ''}`,
+      })
+    }
+  }
+  finally {
+    batchActionBusy.value = false
+  }
+}
+
+function handleAddExistingMoved(count: number) {
+  if (!currentCustomList.value || count <= 0)
+    return
+  showToast({
+    message: `已将 ${count} 条待办移入「${currentCustomList.value.title}」`,
+    scopeKey: `${store.activeUid}:${sessionId.value ?? ''}`,
+  })
+}
+
+function handleMultiSelectEscape(event: KeyboardEvent) {
+  if (event.key !== 'Escape' || !isMultiSelectMode.value)
+    return
+  if (batchDeleteConfirmOpen.value || batchMoveMenuOpen.value)
+    return
+  event.preventDefault()
+  exitMultiSelect()
+}
+
+watch(isMultiSelectMode, (active) => {
+  if (typeof window === 'undefined')
+    return
+  if (active)
+    window.addEventListener('keydown', handleMultiSelectEscape)
+  else
+    window.removeEventListener('keydown', handleMultiSelectEscape)
+})
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined')
+    window.removeEventListener('keydown', handleMultiSelectEscape)
+})
+
 function clearAllFilters() {
   clearSearch()
   store.tagFilter = { kind: 'all' }
@@ -978,6 +1259,8 @@ defineExpose({
   focusQuickAdd,
   focusSearch,
   toggleCompleteWithUndo,
+  isMultiSelectMode,
+  toggleTaskSelection,
   navigableTasks: displayedNavigableTasks,
 })
 </script>
@@ -1131,6 +1414,35 @@ defineExpose({
           </button>
 
           <button
+            v-if="visibleSelectableTaskIds.length > 0 || isMultiSelectMode"
+            type="button"
+            data-testid="toggle-multiselect-button"
+            :title="isMultiSelectMode ? '退出多选' : '多选待办'"
+            :aria-label="isMultiSelectMode ? '退出多选' : '多选待办'"
+            class="text-xs rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto"
+            :class="isMultiSelectMode
+              ? 'bg-brand-soft text-brand font-medium'
+              : 'text-fg-muted [@media(hover:hover)]:hover:text-fg [@media(hover:hover)]:hover:bg-fg/5'"
+            @click="isMultiSelectMode ? exitMultiSelect() : enterMultiSelect()"
+          >
+            <span class="i-lucide-check-square size-3.5" />
+            <span class="hidden sm:inline">{{ isMultiSelectMode ? '取消多选' : '多选' }}</span>
+          </button>
+
+          <button
+            v-if="currentCustomList"
+            type="button"
+            data-testid="add-existing-tasks-button"
+            title="添加已有待办"
+            aria-label="添加已有待办"
+            class="text-xs text-fg-muted rounded-ylf-sm inline-flex gap-1.5 h-8.5 w-8.5 cursor-pointer transition items-center justify-center sm:px-2.5 sm:w-auto [@media(hover:hover)]:hover:text-brand [@media(hover:hover)]:hover:bg-brand-soft"
+            @click="addExistingDialogOpen = true"
+          >
+            <span class="i-lucide-list-plus size-3.5" />
+            <span class="hidden sm:inline">添加已有</span>
+          </button>
+
+          <button
             v-if="currentCustomList"
             type="button"
             data-testid="copy-list-to-shared-button"
@@ -1265,7 +1577,95 @@ defineExpose({
         </div>
 
         <div
+          v-if="isMultiSelectMode"
+          data-testid="multiselect-action-bar"
+          class="px-3.5 py-2.5 border border-brand/35 rounded-ylf bg-surface flex flex-wrap gap-2 shadow-sm items-center justify-between"
+        >
+          <div class="flex gap-2 items-center">
+            <span class="text-xs text-fg font-semibold tabular-nums">
+              已选 {{ selectedTaskIds.length }} 项
+            </span>
+            <button
+              type="button"
+              data-testid="multiselect-select-all"
+              :disabled="!visibleSelectableTaskIds.length || batchActionBusy"
+              class="text-xs text-brand font-medium px-2 py-1 rounded-ylf-xs cursor-pointer transition hover:bg-brand-soft disabled:opacity-45"
+              @click="toggleSelectAllVisible"
+            >
+              {{ allVisibleSelected ? '取消全选' : `全选 (${visibleSelectableTaskIds.length})` }}
+            </button>
+          </div>
+
+          <div class="flex flex-wrap gap-1.5 items-center">
+            <button
+              type="button"
+              data-testid="batch-complete-button"
+              :disabled="!selectedTaskIds.length || batchActionBusy"
+              class="text-xs text-fg px-2.5 py-1 border border-border rounded-ylf-xs bg-surface inline-flex gap-1 cursor-pointer transition items-center hover:bg-bg-soft disabled:opacity-45 disabled:cursor-not-allowed"
+              @click="handleBatchToggleCompleted"
+            >
+              <span :class="batchWillComplete ? 'i-lucide-check-circle-2' : 'i-lucide-rotate-ccw'" class="size-3.5" />
+              <span>{{ batchWillComplete ? '标记完成' : '标为未完成' }}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="batch-move-button"
+              :disabled="!selectedTaskIds.length || batchActionBusy"
+              class="text-xs text-fg px-2.5 py-1 border border-border rounded-ylf-xs bg-surface inline-flex gap-1 cursor-pointer transition items-center hover:bg-bg-soft disabled:opacity-45 disabled:cursor-not-allowed"
+              @click="batchMoveMenuOpen = true"
+            >
+              <span class="i-lucide-folder-input size-3.5" />
+              <span>移动</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="batch-myday-button"
+              :disabled="!selectedTaskIds.length || batchActionBusy"
+              class="text-xs text-fg px-2.5 py-1 border border-border rounded-ylf-xs bg-surface inline-flex gap-1 cursor-pointer transition items-center hover:bg-bg-soft disabled:opacity-45 disabled:cursor-not-allowed"
+              @click="handleBatchToggleMyDay"
+            >
+              <span class="i-lucide-sun size-3.5" />
+              <span>{{ batchWillAddMyDay ? '加入今天' : '移出今天' }}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="batch-important-button"
+              :disabled="!selectedTaskIds.length || batchActionBusy"
+              class="text-xs text-fg px-2.5 py-1 border border-border rounded-ylf-xs bg-surface inline-flex gap-1 cursor-pointer transition items-center hover:bg-bg-soft disabled:opacity-45 disabled:cursor-not-allowed"
+              @click="handleBatchToggleImportant"
+            >
+              <span :class="batchWillMarkImportant ? 'i-lucide-star' : 'i-lucide-star-off'" class="size-3.5" />
+              <span>{{ batchWillMarkImportant ? '标为重要' : '取消重要' }}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="batch-delete-button"
+              :disabled="!selectedTaskIds.length || batchActionBusy"
+              class="text-xs text-danger-text px-2.5 py-1 border border-danger/35 rounded-ylf-xs bg-danger-soft/45 inline-flex gap-1 cursor-pointer transition items-center hover:bg-danger-soft disabled:opacity-45 disabled:cursor-not-allowed"
+              @click="batchDeleteConfirmOpen = true"
+            >
+              <span class="i-lucide-trash-2 size-3.5" />
+              <span>删除</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="multiselect-exit-button"
+              class="text-xs text-fg-muted px-2 py-1 rounded-ylf-xs cursor-pointer transition hover:text-fg hover:bg-bg-soft"
+              @click="exitMultiSelect"
+            >
+              取消
+            </button>
+          </div>
+        </div>
+
+        <div
           v-if="!isCompletedView"
+          v-show="!isMultiSelectMode"
           :class="mobileQuickAddOpen ? 'block' : 'hidden md:block'"
         >
           <QuickAddBar
@@ -1394,6 +1794,8 @@ defineExpose({
                 task.updatedAt,
                 task.value,
                 store.selectedTaskId === task.id,
+                isMultiSelectMode,
+                selectedTaskIdSet.has(task.id),
                 keyboardTaskId === task.id,
                 lingeringEntries.has(task.id),
                 store.deferredTaskErrors.get(task.id) ?? '',
@@ -1402,18 +1804,20 @@ defineExpose({
                 showMyDayBadges,
                 store.todayKey,
                 isTaskReminderOverdue(task),
-                !lingeringEntries.has(task.id),
+                !isMultiSelectMode && !lingeringEntries.has(task.id),
                 canDragReorder,
                 draggedTaskId === task.id,
                 dragOverTaskId === task.id ? dragDropPosition : null,
               ]"
               :task="task"
               :selected="store.selectedTaskId === task.id"
+              :selection-mode="isMultiSelectMode"
+              :multi-selected="selectedTaskIdSet.has(task.id)"
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
               :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
-              :draggable="!lingeringEntries.has(task.id)"
-              :show-reorder-handle="canDragReorder"
+              :draggable="!isMultiSelectMode && !lingeringEntries.has(task.id)"
+              :show-reorder-handle="!isMultiSelectMode && canDragReorder"
               :dragging="draggedTaskId === task.id"
               :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
               :today-key="store.todayKey"
@@ -1422,6 +1826,7 @@ defineExpose({
               :show-list-badge="showListBadges"
               :show-my-day-badge="showMyDayBadges"
               @select="id => store.selectedTaskId = id"
+              @toggle-select="toggleTaskSelection"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
               @select-tag="toggleTagFilter"
@@ -1509,10 +1914,12 @@ defineExpose({
                   :key="task.id"
                   :task="task"
                   :selected="store.selectedTaskId === task.id"
+                  :selection-mode="isMultiSelectMode"
+                  :multi-selected="selectedTaskIdSet.has(task.id)"
                   :keyboard-focused="keyboardTaskId === task.id"
                   :lingering-completed="lingeringEntries.has(task.id)"
                   :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
-                  :draggable="!lingeringEntries.has(task.id)"
+                  :draggable="!isMultiSelectMode && !lingeringEntries.has(task.id)"
                   :dragging="draggedTaskId === task.id"
                   :today-key="store.todayKey"
                   :now-ms="store.nowMs"
@@ -1521,6 +1928,7 @@ defineExpose({
                   :show-my-day-badge="showMyDayBadges"
                   :show-due-badge="group.key === 'overdue' || group.key === 'later'"
                   @select="id => store.selectedTaskId = id"
+                  @toggle-select="toggleTaskSelection"
                   @toggle-complete="toggleCompleteWithUndo"
                   @toggle-important="store.toggleTaskImportant"
                   @select-tag="toggleTagFilter"
@@ -1611,10 +2019,12 @@ defineExpose({
                   :key="task.id"
                   :task="task"
                   :selected="store.selectedTaskId === task.id"
+                  :selection-mode="isMultiSelectMode"
+                  :multi-selected="selectedTaskIdSet.has(task.id)"
                   :keyboard-focused="keyboardTaskId === task.id"
                   :lingering-completed="lingeringEntries.has(task.id)"
                   :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
-                  :draggable="!lingeringEntries.has(task.id)"
+                  :draggable="!isMultiSelectMode && !lingeringEntries.has(task.id)"
                   :dragging="draggedTaskId === task.id"
                   :today-key="store.todayKey"
                   :now-ms="store.nowMs"
@@ -1622,6 +2032,7 @@ defineExpose({
                   :show-list-badge="showListBadges"
                   :show-my-day-badge="showMyDayBadges"
                   @select="id => store.selectedTaskId = id"
+                  @toggle-select="toggleTaskSelection"
                   @toggle-complete="toggleCompleteWithUndo"
                   @toggle-important="store.toggleTaskImportant"
                   @select-tag="toggleTagFilter"
@@ -1647,6 +2058,8 @@ defineExpose({
                 task.updatedAt,
                 task.value,
                 store.selectedTaskId === task.id,
+                isMultiSelectMode,
+                selectedTaskIdSet.has(task.id),
                 keyboardTaskId === task.id,
                 lingeringEntries.has(task.id),
                 store.deferredTaskErrors.get(task.id) ?? '',
@@ -1655,18 +2068,20 @@ defineExpose({
                 showMyDayBadges,
                 store.todayKey,
                 isTaskReminderOverdue(task),
-                !lingeringEntries.has(task.id),
+                !isMultiSelectMode && !lingeringEntries.has(task.id),
                 canDragReorder,
                 draggedTaskId === task.id,
                 dragOverTaskId === task.id ? dragDropPosition : null,
               ]"
               :task="task"
               :selected="store.selectedTaskId === task.id"
+              :selection-mode="isMultiSelectMode"
+              :multi-selected="selectedTaskIdSet.has(task.id)"
               :keyboard-focused="keyboardTaskId === task.id"
               :lingering-completed="lingeringEntries.has(task.id)"
               :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
-              :draggable="!lingeringEntries.has(task.id)"
-              :show-reorder-handle="canDragReorder"
+              :draggable="!isMultiSelectMode && !lingeringEntries.has(task.id)"
+              :show-reorder-handle="!isMultiSelectMode && canDragReorder"
               :dragging="draggedTaskId === task.id"
               :drop-indicator="dragOverTaskId === task.id && draggedTaskId !== task.id ? dragDropPosition : null"
               :today-key="store.todayKey"
@@ -1675,6 +2090,7 @@ defineExpose({
               :show-list-badge="showListBadges"
               :show-my-day-badge="showMyDayBadges"
               @select="id => store.selectedTaskId = id"
+              @toggle-select="toggleTaskSelection"
               @toggle-complete="toggleCompleteWithUndo"
               @toggle-important="store.toggleTaskImportant"
               @select-tag="toggleTagFilter"
@@ -1702,7 +2118,7 @@ defineExpose({
             <p class="text-xs text-fg-muted mx-auto mt-1 max-w-360px">
               {{ hasActiveFilterOrSearch ? '试试清除标签筛选、清空搜索关键词或切换其他清单' : activeTheme.emptyDescription }}
             </p>
-            <div class="mt-4">
+            <div class="mt-4 flex flex-wrap gap-2 justify-center">
               <button
                 v-if="hasActiveFilterOrSearch"
                 type="button"
@@ -1711,15 +2127,26 @@ defineExpose({
               >
                 {{ store.tagFilter.kind !== 'all' && !store.searchQuery ? '清除标签筛选' : '清空筛选条件' }}
               </button>
-              <button
-                v-else
-                type="button"
-                class="text-xs text-brand font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand-soft inline-flex gap-1.5 cursor-pointer transition items-center hover:text-fg-onAccent hover:bg-brand"
-                @click="focusQuickAdd"
-              >
-                <span class="i-lucide-plus size-3.5" />
-                新建待办
-              </button>
+              <template v-else>
+                <button
+                  type="button"
+                  class="text-xs text-brand font-medium px-3.5 py-1.5 rounded-ylf-sm bg-brand-soft inline-flex gap-1.5 cursor-pointer transition items-center hover:text-fg-onAccent hover:bg-brand"
+                  @click="focusQuickAdd"
+                >
+                  <span class="i-lucide-plus size-3.5" />
+                  新建待办
+                </button>
+                <button
+                  v-if="currentCustomList"
+                  type="button"
+                  data-testid="empty-add-existing-tasks-button"
+                  class="text-xs text-fg px-3.5 py-1.5 border border-border rounded-ylf-sm bg-surface inline-flex gap-1.5 cursor-pointer transition items-center hover:bg-bg-soft"
+                  @click="addExistingDialogOpen = true"
+                >
+                  <span class="i-lucide-list-plus size-3.5" />
+                  添加已有待办
+                </button>
+              </template>
             </div>
           </div>
 
@@ -1749,6 +2176,8 @@ defineExpose({
                   task.updatedAt,
                   task.value,
                   store.selectedTaskId === task.id,
+                  isMultiSelectMode,
+                  selectedTaskIdSet.has(task.id),
                   keyboardTaskId === task.id,
                   lingeringEntries.has(task.id),
                   store.deferredTaskErrors.get(task.id) ?? '',
@@ -1757,15 +2186,17 @@ defineExpose({
                   showMyDayBadges,
                   store.todayKey,
                   isTaskReminderOverdue(task),
-                  !lingeringEntries.has(task.id),
+                  !isMultiSelectMode && !lingeringEntries.has(task.id),
                   draggedTaskId === task.id,
                 ]"
                 :task="task"
                 :selected="store.selectedTaskId === task.id"
+                :selection-mode="isMultiSelectMode"
+                :multi-selected="selectedTaskIdSet.has(task.id)"
                 :keyboard-focused="keyboardTaskId === task.id"
                 :lingering-completed="lingeringEntries.has(task.id)"
                 :deferred-error="store.deferredTaskErrors.get(task.id) ?? null"
-                :draggable="!lingeringEntries.has(task.id)"
+                :draggable="!isMultiSelectMode && !lingeringEntries.has(task.id)"
                 :dragging="draggedTaskId === task.id"
                 :today-key="store.todayKey"
                 :now-ms="store.nowMs"
@@ -1773,6 +2204,7 @@ defineExpose({
                 :show-list-badge="showListBadges"
                 :show-my-day-badge="showMyDayBadges"
                 @select="id => store.selectedTaskId = id"
+                @toggle-select="toggleTaskSelection"
                 @toggle-complete="toggleCompleteWithUndo"
                 @toggle-important="store.toggleTaskImportant"
                 @select-tag="toggleTagFilter"
@@ -1835,6 +2267,100 @@ defineExpose({
       @set-due-date="handleContextMenuSetDueDate"
       @move-to-list="handleContextMenuMoveToList"
       @request-delete="requestDeletePersonalTask"
+      @enter-multi-select="enterMultiSelect"
+    />
+
+    <DialogRoot v-model:open="batchMoveMenuOpen">
+      <DialogPortal>
+        <DialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
+        <DialogContent
+          data-testid="batch-move-dialog"
+          class="p-5 border border-border rounded-ylf-lg bg-surface max-w-360px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        >
+          <DialogTitle class="text-base text-fg font-semibold">
+            将选中的 {{ selectedTaskIds.length }} 项移至…
+          </DialogTitle>
+          <div class="mt-3 max-h-300px overflow-y-auto space-y-1">
+            <button
+              type="button"
+              data-testid="batch-move-target-inbox"
+              class="text-sm text-fg px-3 py-2 text-left rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center hover:bg-bg-soft"
+              @click="handleBatchMoveToList(null)"
+            >
+              <span class="i-lucide-inbox text-fg-muted shrink-0 size-4" />
+              <span>收集箱</span>
+            </button>
+            <button
+              v-for="list in store.lists"
+              :key="list.id"
+              type="button"
+              :data-testid="`batch-move-target-${list.id}`"
+              class="text-sm text-fg px-3 py-2 text-left rounded-ylf-sm flex gap-2 w-full cursor-pointer transition items-center hover:bg-bg-soft"
+              @click="handleBatchMoveToList(list.id)"
+            >
+              <span class="i-lucide-list text-fg-muted shrink-0 size-4" />
+              <span class="truncate">{{ list.title }}</span>
+            </button>
+          </div>
+          <div class="mt-4 flex justify-end">
+            <DialogClose as-child>
+              <button
+                type="button"
+                class="text-xs text-fg-muted px-3.5 py-1.5 border border-border rounded-ylf-sm cursor-pointer transition hover:text-fg hover:bg-bg-soft"
+              >
+                取消
+              </button>
+            </DialogClose>
+          </div>
+        </DialogContent>
+      </DialogPortal>
+    </DialogRoot>
+
+    <AlertDialogRoot v-model:open="batchDeleteConfirmOpen">
+      <AlertDialogPortal>
+        <AlertDialogOverlay class="bg-black/35 inset-0 fixed backdrop-blur-xs z-ylf-overlay" />
+        <AlertDialogContent
+          data-testid="batch-delete-dialog"
+          class="p-5 border border-border rounded-ylf-lg bg-surface max-w-400px w-[calc(100vw-2rem)] shadow-panel left-1/2 top-1/2 fixed z-ylf-modal focus:outline-none -translate-x-1/2 -translate-y-1/2"
+        >
+          <AlertDialogTitle class="text-base text-fg font-semibold">
+            删除选中的 {{ selectedTaskIds.length }} 条待办？
+          </AlertDialogTitle>
+          <AlertDialogDescription class="text-xs text-fg-muted leading-relaxed mt-1.5">
+            删除后将同步到其他设备，无法恢复。
+          </AlertDialogDescription>
+          <div class="mt-4 flex gap-2 justify-end">
+            <AlertDialogCancel as-child>
+              <button
+                type="button"
+                :disabled="batchActionBusy"
+                class="text-xs text-fg-muted px-3.5 py-1.5 border border-border rounded-ylf-sm cursor-pointer transition hover:text-fg hover:bg-bg-soft disabled:opacity-50"
+              >
+                取消
+              </button>
+            </AlertDialogCancel>
+            <AlertDialogAction as-child>
+              <button
+                type="button"
+                data-testid="batch-delete-confirm"
+                :disabled="batchActionBusy"
+                class="text-xs text-fg-onAccent font-medium px-3.5 py-1.5 rounded-ylf-sm bg-danger cursor-pointer transition hover:bg-danger-hover disabled:opacity-50"
+                @click="confirmBatchDelete"
+              >
+                {{ batchActionBusy ? '删除中…' : '确认删除' }}
+              </button>
+            </AlertDialogAction>
+          </div>
+        </AlertDialogContent>
+      </AlertDialogPortal>
+    </AlertDialogRoot>
+
+    <AddExistingTasksDialog
+      v-if="currentCustomList && addExistingDialogOpen"
+      v-model:open="addExistingDialogOpen"
+      :target-list-id="currentCustomList.id"
+      :target-list-title="currentCustomList.title"
+      @moved="handleAddExistingMoved"
     />
 
     <AlertDialogRoot

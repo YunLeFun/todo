@@ -35,6 +35,16 @@ public enum TodoSmartFilter
     Tag,
 }
 
+public enum TodoSortMode
+{
+    Default,
+    Updated,
+    Created,
+    DueDate,
+    Importance,
+    Manual,
+}
+
 public sealed class TodoWorkspaceViewModel : ObservableObject
 {
     private readonly TodoRepository _repository;
@@ -42,7 +52,18 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
     private readonly Func<DateOnly> _todayProvider;
 
     private TodoSmartFilter _currentFilter = TodoSmartFilter.MyDay;
+    private TodoSortMode _sortMode = TodoSortMode.Default;
     private MyDayDisplayMode _myDayDisplayMode = MyDayDisplayMode.IncludeOverdue;
+
+    public TodoSortMode SortMode
+    {
+        get => _sortMode;
+        set
+        {
+            if (SetProperty(ref _sortMode, value))
+                ApplyCurrentFilter();
+        }
+    }
     private string? _selectedListId;
     private string? _selectedTagFilter;
     private string _searchQuery = "";
@@ -1330,15 +1351,106 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         await ReloadSnapshotAsync(cancellationToken);
     }
 
-    public async Task DeleteListAsync(string listId, CancellationToken cancellationToken = default)
+    public int GetListTaskCount(string listId)
     {
-        await _repository.DeleteListAsync(listId, cancellationToken);
+        if (string.IsNullOrWhiteSpace(listId))
+            return 0;
+        return _allTasks.Count(t => string.Equals(t.ListId, listId, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public IReadOnlyList<TodoTaskItem> GetExistingTasksOutsideList(
+        string targetListId,
+        bool includeCompleted,
+        string? searchQuery = null)
+    {
+        var normalizedTarget = targetListId.Trim().ToLowerInvariant();
+        var q = searchQuery?.Trim() ?? "";
+        var hasHashPrefix = q.StartsWith('#') || q.StartsWith('＃');
+        var tagQuery = hasHashPrefix ? q.TrimStart('#', '＃').Trim() : q;
+        return _allTasks
+            .Where(t =>
+            {
+                if (string.Equals(t.ListId, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                    return false;
+                if (!includeCompleted && t.IsCompleted)
+                    return false;
+                if (string.IsNullOrEmpty(q))
+                    return true;
+                if (t.Title.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                var sourceLabel = string.IsNullOrWhiteSpace(t.ListId) ? "任务 (收件箱)" : ResolveListTitle(t.ListId);
+                if (sourceLabel.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (string.IsNullOrEmpty(tagQuery))
+                    return false;
+                return t.Tags.Any(tag => tag.Contains(tagQuery, StringComparison.OrdinalIgnoreCase));
+            })
+            .OrderBy(t => t.IsCompleted)
+            .ThenByDescending(t => t.UpdatedAt, StringComparer.Ordinal)
+            .ToList();
+    }
+
+    public async Task DeleteListAsync(string listId, bool deleteTasks = false, CancellationToken cancellationToken = default)
+    {
+        await _repository.DeleteListAsync(listId, deleteTasks, cancellationToken);
         if (string.Equals(SelectedListId, listId, StringComparison.OrdinalIgnoreCase))
         {
             CurrentFilter = TodoSmartFilter.MyDay;
             SelectedListId = null;
         }
         await ReloadSnapshotAsync(cancellationToken);
+    }
+
+    public async Task<int> BatchDeleteTasksAsync(IReadOnlyList<string> taskIds, CancellationToken cancellationToken = default)
+    {
+        var count = await _repository.BatchDeleteTasksAsync(taskIds, cancellationToken);
+        if (count > 0)
+            await ReloadSnapshotAsync(cancellationToken);
+        return count;
+    }
+
+    public async Task<int> BatchMoveTasksToListAsync(
+        IReadOnlyList<string> taskIds,
+        string? targetListId,
+        CancellationToken cancellationToken = default)
+    {
+        var count = await _repository.BatchMoveTasksToListAsync(taskIds, targetListId, cancellationToken);
+        if (count > 0)
+            await ReloadSnapshotAsync(cancellationToken);
+        return count;
+    }
+
+    public async Task<int> BatchSetTasksCompletedAsync(
+        IReadOnlyList<string> taskIds,
+        bool completed,
+        CancellationToken cancellationToken = default)
+    {
+        var count = await _repository.BatchSetTasksCompletedAsync(taskIds, completed, _todayProvider(), cancellationToken);
+        if (count > 0)
+            await ReloadSnapshotAsync(cancellationToken);
+        return count;
+    }
+
+    public async Task<int> BatchSetTasksImportantAsync(
+        IReadOnlyList<string> taskIds,
+        bool important,
+        CancellationToken cancellationToken = default)
+    {
+        var count = await _repository.BatchSetTasksImportantAsync(taskIds, important, cancellationToken);
+        if (count > 0)
+            await ReloadSnapshotAsync(cancellationToken);
+        return count;
+    }
+
+    public async Task<int> BatchSetTasksMyDayAsync(
+        IReadOnlyList<string> taskIds,
+        bool inMyDay,
+        CancellationToken cancellationToken = default)
+    {
+        var count = await _repository.BatchSetTasksMyDayAsync(taskIds, inMyDay, _todayProvider(), cancellationToken);
+        if (count > 0)
+            await ReloadSnapshotAsync(cancellationToken);
+        return count;
     }
 
     public async Task<GuestMigrationOutcome> MigrateGuestDataAsync(CancellationToken cancellationToken = default)
@@ -1508,13 +1620,49 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
             _ => "全部待办",
         };
 
+        static long UpdatedEpochMs(TodoTaskItem t) =>
+            (CompletedCleanupTimestampHelper.ParseTimestamp(t.UpdatedAt) ?? DateTimeOffset.UnixEpoch).ToUnixTimeMilliseconds();
+
+        static long CreatedEpochMs(TodoTaskItem t) =>
+            (CompletedCleanupTimestampHelper.ParseTimestamp(t.CreatedAt ?? t.UpdatedAt) ?? DateTimeOffset.UnixEpoch).ToUnixTimeMilliseconds();
+
         var filteredList = filtered.ToList();
+        var activeSource = filteredList.Where(t => !t.IsCompleted);
+        IEnumerable<TodoTaskItem> sortedActive = _sortMode switch
+        {
+            TodoSortMode.Updated => activeSource
+                .OrderByDescending(UpdatedEpochMs)
+                .ThenBy(t => t.Id, StringComparer.Ordinal),
+            TodoSortMode.Created => activeSource
+                .OrderByDescending(CreatedEpochMs)
+                .ThenBy(t => t.Id, StringComparer.Ordinal),
+            TodoSortMode.DueDate => activeSource
+                .OrderBy(t => t.DueDate ?? DateOnly.MaxValue)
+                .ThenByDescending(t => t.IsImportant)
+                .ThenByDescending(UpdatedEpochMs)
+                .ThenBy(t => t.Id, StringComparer.Ordinal),
+            TodoSortMode.Importance => activeSource
+                .OrderByDescending(t => t.IsImportant)
+                .ThenBy(t => t.DueDate ?? DateOnly.MaxValue)
+                .ThenByDescending(UpdatedEpochMs)
+                .ThenBy(t => t.Id, StringComparer.Ordinal),
+            TodoSortMode.Manual => activeSource
+                .OrderBy(t => t.Value.SortOrder is { } s && double.IsFinite(s) ? s : double.PositiveInfinity)
+                .ThenByDescending(UpdatedEpochMs)
+                .ThenBy(t => t.Id, StringComparer.Ordinal),
+            _ => activeSource
+                .OrderByDescending(t => t.IsImportant)
+                .ThenBy(t => t.DueDate ?? DateOnly.MaxValue)
+                .ThenByDescending(UpdatedEpochMs)
+                .ThenBy(t => t.Id, StringComparer.Ordinal),
+        };
+
         ActiveTasks.Clear();
-        foreach (var task in filteredList.Where(t => !t.IsCompleted).OrderByDescending(t => t.IsImportant).ThenBy(t => t.DueDate ?? DateOnly.MaxValue).ThenBy(t => t.UpdatedAt, StringComparer.Ordinal))
+        foreach (var task in sortedActive)
             ActiveTasks.Add(task);
 
         CompletedTasks.Clear();
-        foreach (var task in filteredList.Where(t => t.IsCompleted).OrderByDescending(t => t.UpdatedAt, StringComparer.Ordinal))
+        foreach (var task in filteredList.Where(t => t.IsCompleted).OrderByDescending(UpdatedEpochMs).ThenBy(t => t.Id, StringComparer.Ordinal))
             CompletedTasks.Add(task);
     }
 

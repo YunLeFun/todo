@@ -49,11 +49,17 @@ const lastSummaryText = computed(() => {
   const s = msSync.connection.value.lastSyncSummary
   if (!s)
     return null
-  if (s.newTasks === 0 && s.newLists === 0)
+  const repaired = s.repairedTasks ?? 0
+  if (s.newTasks === 0 && s.newLists === 0) {
+    if (repaired > 0)
+      return `上次已无损补齐 ${repaired} 条历史待办时间`
     return `上次暂无新增（已自动跳过 ${s.skippedDuplicates} 条已有记录）`
+  }
   let text = `上次迁入 ${s.newTasks} 条待办${s.newLists > 0
     ? `、${s.newLists} 个清单`
     : ''}`
+  if (repaired > 0)
+    text += `、补齐 ${repaired} 条时间`
   if (typeof s.importedAttachments === 'number' && s.importedAttachments > 0)
     text += `、${s.importedAttachments} 张图片`
   return text

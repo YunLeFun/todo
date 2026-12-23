@@ -8,18 +8,22 @@ import type {
   MsImportFetchProgress,
   MsImportFlowMode,
 } from './types'
+import type { ImportMutationItem } from '@/features/sync'
 import type { ImportCommitResult, SyncOutcome } from '@/features/todos/store'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { getMicrosoftImportConfig, getTodoConfig } from '@/config/env'
 import { sharedTokenManager, useAuth, useEntitlements } from '@/features/auth'
+import { createTodoApiClient } from '@/features/sync'
 import { GUEST_PARTITION, useTodoStore } from '@/features/todos/store'
 import { fetchMicrosoftTaskAttachmentsMeta, fetchMicrosoftTodoWorkspace } from './graph-client'
 import {
   buildMicrosoftImportPlan,
   loadPersistedListMapping,
+  MS_TODO_UUID_NAMESPACE,
   SAFE_RECORD_VALUE_BYTES,
   savePersistedListMapping,
+  uuidv5,
 } from './mapper'
 import {
   consumePendingMsImportFlow,
@@ -27,7 +31,7 @@ import {
   MS_IMPORT_CALLBACK_PATH,
   startMicrosoftImportAuth,
 } from './oauth'
-import { transferMicrosoftAttachments } from './server-client'
+import { repairMicrosoftTimestamps, transferMicrosoftAttachments } from './server-client'
 import {
   clearMsMemoryTokens,
   getMsConnectionMetadata,
@@ -79,6 +83,7 @@ interface MigrationReportPayload {
   summary: {
     newLists: number
     newTasks: number
+    repairedTasks: number
     cloudConfirmed: number
     localOnly: number
     rejected: number
@@ -116,6 +121,7 @@ const workspace = shallowRef<MsFetchedWorkspace | null>(null)
 const selectedListIds = ref<Set<string>>(new Set())
 const includeCompleted = ref(false)
 const transferAttachments = ref(true)
+const repairTimestamps = ref(true)
 const plan = shallowRef<BuiltMicrosoftImportPlan | null>(null)
 const planToken = ref(0)
 const confirming = ref(false)
@@ -125,6 +131,8 @@ const commitResult = ref<ImportCommitResult | null>(null)
 const syncOutcome = ref<SyncOutcome | null>(null)
 const syncingCloud = ref(false)
 const transferringAttachments = ref(false)
+const repairingTimestamps = ref(false)
+const repairedTasksCount = ref(0)
 const rejectedCount = ref(0)
 const cloudConfirmedCount = ref(0)
 const localOnlyCount = ref(0)
@@ -420,7 +428,8 @@ async function handleConfirmImport() {
     if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
       return
     plan.value = latestPlan
-    if (!latestPlan.items.length && !latestPlan.attachmentTargets.length)
+    const canRepair = repairTimestamps.value && latestPlan.repairTargets.length > 0
+    if (!latestPlan.items.length && !latestPlan.attachmentTargets.length && !canRepair)
       return
 
     phase.value = 'importing'
@@ -428,6 +437,7 @@ async function handleConfirmImport() {
     rejectedCount.value = 0
     cloudConfirmedCount.value = 0
     localOnlyCount.value = 0
+    repairedTasksCount.value = 0
     syncOutcome.value = null
     syncErrorMessages.value = []
     importedAttachmentsCount.value = 0
@@ -441,7 +451,134 @@ async function handleConfirmImport() {
       skipped: 0,
       aborted: false,
     }
-    if (latestPlan.items.length > 0) {
+
+    const useCloudImportApi = targetUid !== GUEST_PARTITION
+      && isAuthenticated.value
+      && !needsReauth.value
+      && (typeof navigator === 'undefined' || navigator.onLine !== false)
+
+    if (latestPlan.items.length > 0 && useCloudImportApi) {
+      const todoConfig = getTodoConfig()
+      const apiClient = createTodoApiClient({
+        apiOrigin: todoConfig.apiOrigin,
+        tokenManager: sharedTokenManager,
+      })
+      const encoder = new TextEncoder()
+      const orderedItems = [
+        ...latestPlan.items.filter(i => i.kind === 'list'),
+        ...latestPlan.items.filter(i => i.kind === 'task'),
+      ]
+      const itemById = new Map(orderedItems.map(i => [
+        i.id.toLowerCase(),
+        i,
+      ]))
+      const mutations: ImportMutationItem[] = []
+      for (const item of orderedItems) {
+        const mutationId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:web-import:${targetUid}:${item.id.toLowerCase()}`)
+        mutations.push({
+          mutationId,
+          id: item.id.toLowerCase(),
+          kind: item.kind,
+          version: 0,
+          value: item.value,
+          ...(item.createdAt !== undefined
+            ? { createdAt: item.createdAt }
+            : {}),
+          ...(item.updatedAt !== undefined
+            ? { updatedAt: item.updatedAt }
+            : {}),
+        })
+      }
+
+      const batches: ImportMutationItem[][] = []
+      let currentBatch: ImportMutationItem[] = []
+      let currentBytes = 2
+      for (const m of mutations) {
+        const itemBytes = encoder.encode(JSON.stringify(m)).byteLength + 1
+        if (currentBatch.length >= 50 || (currentBatch.length > 0 && currentBytes + itemBytes > 85_000)) {
+          batches.push(currentBatch)
+          currentBatch = []
+          currentBytes = 2
+        }
+        currentBatch.push(m)
+        currentBytes += itemBytes
+      }
+      if (currentBatch.length > 0)
+        batches.push(currentBatch)
+
+      let importedLists = 0
+      let importedTasks = 0
+      let skipped = 0
+      let rejected = 0
+      const importedIds: string[] = []
+      const overflowItems: typeof latestPlan.items = []
+      let processed = 0
+      syncingCloud.value = true
+      try {
+        for (const batch of batches) {
+          if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
+            return
+          const res = await apiClient.importApply(batch, targetUid, targetSessionId ?? undefined)
+          for (const entry of res.items) {
+            const orig = itemById.get(entry.id.toLowerCase())
+            if (entry.status === 'created') {
+              importedIds.push(entry.id.toLowerCase())
+              if (orig?.kind === 'list')
+                importedLists += 1
+              else
+                importedTasks += 1
+            }
+            else if (entry.status === 'existing' || entry.status === 'deleted') {
+              skipped += 1
+            }
+            else if (entry.status === 'limit_exceeded' && orig) {
+              overflowItems.push(orig)
+            }
+            else {
+              rejected += 1
+            }
+          }
+          processed += batch.length
+          importProgress.value = { done: processed, total: orderedItems.length }
+        }
+        result = {
+          importedLists,
+          importedTasks,
+          importedIds,
+          skipped,
+          aborted: false,
+        }
+        cloudConfirmedCount.value = importedIds.length
+        rejectedCount.value = rejected
+        if (overflowItems.length > 0) {
+          const localOverflow = await store.importRecords(overflowItems, {
+            expectedUid: targetUid,
+            expectedSessionId: targetSessionId,
+            signal: importSignal,
+          })
+          result.importedLists += localOverflow.importedLists
+          result.importedTasks += localOverflow.importedTasks
+          result.importedIds.push(...localOverflow.importedIds)
+          localOnlyCount.value = localOverflow.importedIds.length
+          if (localOverflow.syncPromise)
+            void localOverflow.syncPromise.catch(() => {})
+        }
+        if (importedLists > 0 || importedTasks > 0) {
+          savePersistedListMapping(targetUid, latestPlan.resolvedListMappings)
+          const outcome = await store.syncNow()
+          if (!isFlowActive(targetUid, targetSessionId))
+            return
+          syncOutcome.value = outcome
+        }
+        else {
+          syncOutcome.value = 'synced'
+        }
+      }
+      finally {
+        syncingCloud.value = false
+      }
+    }
+    else if (latestPlan.items.length > 0) {
       result = await store.importRecords(latestPlan.items, {
         expectedUid: targetUid,
         expectedSessionId: targetUid === GUEST_PARTITION
@@ -457,7 +594,7 @@ async function handleConfirmImport() {
       return
     commitResult.value = result
 
-    if (result.importedLists > 0 || result.importedTasks > 0)
+    if (!useCloudImportApi && (result.importedLists > 0 || result.importedTasks > 0))
       savePersistedListMapping(targetUid, latestPlan.resolvedListMappings)
 
     if (result.aborted) {
@@ -477,7 +614,7 @@ async function handleConfirmImport() {
       return
     }
 
-    if (result.syncPromise) {
+    if (!useCloudImportApi && result.syncPromise) {
       syncingCloud.value = true
       try {
         const outcome = await result.syncPromise
@@ -514,8 +651,63 @@ async function handleConfirmImport() {
         syncingCloud.value = false
       }
     }
-    else {
+    else if (!useCloudImportApi) {
       localOnlyCount.value = result.importedIds.length
+    }
+
+    // Losslessly backfill missing createdAt (and updatedAt for untouched version=1 tasks).
+    if (canRepair && isFlowActive(targetUid, targetSessionId)) {
+      repairingTimestamps.value = true
+      try {
+        if (targetUid === GUEST_PARTITION) {
+          repairedTasksCount.value = await store.repairLocalRecordTimestamps(
+            latestPlan.repairTargets.map(t => ({
+              id: t.targetTaskId,
+              createdAt: t.createdAt,
+              updatedAt: t.updatedAt,
+              repairUpdatedAt: t.repairUpdatedAt,
+            })),
+          )
+        }
+        else if (ephemeralMsAccessToken && isAuthenticated.value && !needsReauth.value) {
+          const uniqueMsListIds = [
+            ...new Set(latestPlan.repairTargets.map(t => t.msListId)),
+          ].slice(0, 200)
+          if (uniqueMsListIds.length > 0) {
+            const accessToken = await sharedTokenManager.getAccessToken({
+              expectedUid: targetUid,
+              expectedSessionId: targetSessionId ?? undefined,
+            })
+            if (!isFlowActive(targetUid, targetSessionId))
+              return
+            const report = await repairMicrosoftTimestamps(
+              getTodoConfig(),
+              accessToken,
+              {
+                msAccessToken: ephemeralMsAccessToken,
+                msListIds: uniqueMsListIds,
+              },
+              fetch,
+              operationController?.signal,
+            )
+            if (!isFlowActive(targetUid, targetSessionId))
+              return
+            repairedTasksCount.value = report.repairedCount
+            if (report.repairedCount > 0) {
+              const pullOutcome = await store.syncNow()
+              if (!isFlowActive(targetUid, targetSessionId))
+                return
+              syncOutcome.value = pullOutcome
+            }
+          }
+        }
+      }
+      catch {
+        // Non-fatal: keep newly imported records and report partial success.
+      }
+      finally {
+        repairingTimestamps.value = false
+      }
     }
 
     // Handle Microsoft To Do attachments using the ephemeral access token before wiping it.
@@ -648,6 +840,7 @@ async function handleConfirmImport() {
       summary: {
         newLists: result.importedLists,
         newTasks: result.importedTasks,
+        repairedTasks: repairedTasksCount.value,
         cloudConfirmed: cloudConfirmedCount.value,
         localOnly: localOnlyCount.value,
         rejected: rejectedCount.value,
@@ -666,6 +859,9 @@ async function handleConfirmImport() {
       syncedAt: Date.now(),
       newLists: result.importedLists,
       newTasks: result.importedTasks,
+      ...(repairedTasksCount.value > 0
+        ? { repairedTasks: repairedTasksCount.value }
+        : {}),
       skippedDuplicates: latestPlan.skippedTasksCount + result.skipped,
       filteredCompleted: latestPlan.filteredCompletedCount,
       oversizedTasks: latestPlan.oversizedTasksCount,
@@ -961,7 +1157,10 @@ onMounted(async () => {
       <!-- Preview -->
       <template v-else-if="phase === 'preview' && plan">
         <!-- Flat hairline summary strip -->
-        <div class="border-y border-border grid grid-cols-3 divide-border divide-x">
+        <div
+          class="border-y border-border grid divide-border divide-x"
+          :class="plan.repairTargets.length > 0 ? 'grid-cols-2 sm:grid-cols-4' : 'grid-cols-3'"
+        >
           <div class="px-5 py-4 sm:px-8">
             <div class="text-2xl text-fg leading-none tracking-tight font-semibold tabular-nums">
               {{ formatCount(plan.newListsCount) }}
@@ -979,6 +1178,14 @@ onMounted(async () => {
             </div>
             <div class="text-xs text-fg-muted mt-1.5">
               新增待办
+            </div>
+          </div>
+          <div v-if="plan.repairTargets.length > 0" class="px-5 py-4 sm:px-8">
+            <div class="text-2xl text-accent-green-text leading-none tracking-tight font-semibold tabular-nums">
+              {{ formatCount(plan.repairTargets.length) }}
+            </div>
+            <div class="text-xs text-fg-muted mt-1.5">
+              可补齐时间
             </div>
           </div>
           <div class="px-5 py-4 sm:px-8">
@@ -1072,6 +1279,18 @@ onMounted(async () => {
                 <span v-if="!includeCompleted && plan.filteredCompletedCount > 0" class="text-fg-muted tabular-nums">
                   ({{ formatCount(plan.filteredCompletedCount) }} 已跳过)
                 </span>
+              </label>
+
+              <label
+                v-if="plan.repairTargets.length > 0"
+                class="text-[13px] text-fg flex gap-1.5 cursor-pointer select-none items-center"
+              >
+                <input
+                  v-model="repairTimestamps"
+                  type="checkbox"
+                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer"
+                >
+                <span>补齐历史时间（{{ formatCount(plan.repairTargets.length) }}）</span>
               </label>
 
               <label
@@ -1208,7 +1427,7 @@ onMounted(async () => {
           </button>
           <button
             type="button"
-            :disabled="(!plan.items.length && !plan.attachmentTargets.length) || confirming"
+            :disabled="(!plan.items.length && !plan.attachmentTargets.length && !(repairTimestamps && plan.repairTargets.length > 0)) || confirming"
             class="text-[13px] text-fg-onAccent font-medium px-4.5 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition-colors items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
             @click="handleConfirmImport"
           >
@@ -1216,9 +1435,11 @@ onMounted(async () => {
               {{
                 plan.items.length
                   ? `确认搬家 ${formatCount(plan.items.length)} 条记录`
-                  : plan.attachmentTargets.length
-                    ? '补录图片附件'
-                    : '没有可搬家的新记录'
+                  : (repairTimestamps && plan.repairTargets.length > 0)
+                    ? `无损补齐 ${formatCount(plan.repairTargets.length)} 条历史时间`
+                    : plan.attachmentTargets.length
+                      ? '补录图片附件'
+                      : '没有可搬家的新记录'
               }}
             </span>
           </button>
@@ -1230,6 +1451,7 @@ onMounted(async () => {
         <div class="px-6 py-6 border-t border-border space-y-3 sm:px-8">
           <div class="text-[13px] text-fg-muted flex items-center justify-between tabular-nums">
             <span v-if="syncingCloud || store.syncing">正在上传待办到云端（待发送 {{ formatCount(store.pendingCount) }} 条）…</span>
+            <span v-else-if="repairingTimestamps">正在无损补齐历史创建/修改时间…</span>
             <span v-else-if="transferringAttachments">正在转存微软图片附件至云端并生成报告…</span>
             <span v-else>正在写入本地待办…</span>
             <span>{{ formatCount(importProgress.done) }} / {{ formatCount(importProgress.total) }}（{{ importProgressPercent }}%）</span>
@@ -1250,6 +1472,9 @@ onMounted(async () => {
             <p class="text-sm text-fg leading-relaxed">
               已迁入 <strong class="font-semibold tabular-nums">{{ formatCount(commitResult.importedLists) }}</strong> 个清单与
               <strong class="text-brand font-semibold tabular-nums">{{ formatCount(commitResult.importedTasks) }}</strong> 条待办
+              <template v-if="repairedTasksCount > 0">
+                ，并补齐 <strong class="text-accent-green-text font-semibold tabular-nums">{{ formatCount(repairedTasksCount) }}</strong> 条历史时间
+              </template>
               <template v-if="importedAttachmentsCount > 0">
                 ，并转存 <strong class="text-accent-green-text font-semibold tabular-nums">{{ formatCount(importedAttachmentsCount) }}</strong> 张图片附件
               </template>

@@ -461,15 +461,33 @@ struct TodoRootView: View {
                 set: { if !$0 { deletingListId = nil } }
             )
         ) {
-            Button("删除清单（待办移至收集箱）", role: .destructive) {
+            let memberCount = deletingListId.map { id in
+                snapshot.tasks.filter { $0.value.listId == id }.count
+            } ?? 0
+            Button(memberCount > 0 ? "仅删除清单（待办移至收集箱）" : "确认删除", role: memberCount > 0 ? nil : .destructive) {
                 if let id = deletingListId {
-                    repo.deleteList(listId: id)
+                    repo.deleteList(listId: id, deleteTasks: false)
                 }
                 deletingListId = nil
             }
+            if memberCount > 0 {
+                Button("同时删除清单与待办（\(memberCount) 条）", role: .destructive) {
+                    if let id = deletingListId {
+                        repo.deleteList(listId: id, deleteTasks: true)
+                    }
+                    deletingListId = nil
+                }
+            }
             Button("取消", role: .cancel) { deletingListId = nil }
         } message: {
-            Text("该清单中的待办不会被删除，将自动移回收集箱。")
+            let memberCount = deletingListId.map { id in
+                snapshot.tasks.filter { $0.value.listId == id }.count
+            } ?? 0
+            Text(
+                memberCount > 0
+                    ? "该清单下共有 \(memberCount) 条待办（含已完成），请选择处理方式。同时删除将同步到云端且无法恢复。"
+                    : "删除操作会同步到云端，确认后无法恢复该清单。"
+            )
         }
         .overlay(alignment: .bottom) {
             let isShowingTaskList = (horizontalSizeClass == .regular) || !compactPath.isEmpty
@@ -668,8 +686,10 @@ struct TodoRootView: View {
             onAssignListGroup: { listId, group in
                 repo.setListGroup(listId: listId, group: group)
             },
-            onDeleteList: { listId in
-                repo.deleteList(listId: listId)
+            onDeleteList: { listId, deleteTasks, expectedUid in
+                Task {
+                    _ = await repo.deleteListAsync(listId: listId, deleteTasks: deleteTasks, expectedUid: expectedUid)
+                }
             },
             onRenameGroup: { groupId, newName in
                 repo.renameListGroup(groupId: groupId, newName: newName)

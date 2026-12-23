@@ -28,6 +28,7 @@ class TodoDatabaseHelper(
                 kind TEXT NOT NULL,
                 version INTEGER NOT NULL,
                 value_json TEXT,
+                created_at TEXT,
                 updated_at TEXT NOT NULL,
                 deleted_at TEXT,
                 PRIMARY KEY (uid, id)
@@ -139,9 +140,12 @@ class TodoDatabaseHelper(
                 """.trimIndent(),
             )
         }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE todo_records ADD COLUMN created_at TEXT")
+        }
     }
 
     companion object {
-        private const val DB_VERSION = 6
+        private const val DB_VERSION = 7
     }
 }

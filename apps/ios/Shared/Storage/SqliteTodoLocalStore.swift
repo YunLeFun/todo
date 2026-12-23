@@ -66,11 +66,13 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             kind TEXT NOT NULL,
             version INTEGER NOT NULL,
             value_json TEXT,
+            created_at TEXT,
             updated_at TEXT NOT NULL,
             deleted_at TEXT,
             PRIMARY KEY (uid, id)
         );
         """)
+        try ensureColumnExists(table: "todo_records", column: "created_at", definition: "TEXT")
         try executeUnprepared("""
         CREATE INDEX IF NOT EXISTS idx_records_uid_kind ON todo_records(uid, kind, deleted_at);
         """)
@@ -109,7 +111,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     func tryListRecords(uid: String) throws -> [TodoRecord] {
         try withLockedDatabase { _ in
-            let sql = "SELECT id, kind, version, value_json, updated_at, deleted_at FROM todo_records WHERE uid = ?;"
+            let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ?;"
             let stmt = try prepare(sql)
             defer { sqlite3_finalize(stmt) }
             bindText(stmt, index: 1, value: uid)
@@ -310,6 +312,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                     kind: existing.kind,
                     version: canSafelyRebase ? max(existing.version, serverRecord.version) : existing.version,
                     valueJson: nextValueJson,
+                    createdAt: existing.createdAt ?? serverRecord.createdAt,
                     updatedAt: max(existing.updatedAt, serverRecord.updatedAt),
                     deletedAt: existing.deletedAt
                 )
@@ -460,6 +463,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 kind: kind,
                 version: localOnly ? effectiveVersion + 1 : effectiveVersion,
                 valueJson: valueJson,
+                createdAt: persisted == nil ? nowIso : persisted?.createdAt,
                 updatedAt: nowIso,
                 deletedAt: valueJson == nil ? nowIso : nil
             )
@@ -577,6 +581,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 kind: .task,
                 version: localOnly ? effectiveVersion + 1 : effectiveVersion,
                 valueJson: valueJson,
+                createdAt: persisted?.createdAt,
                 updatedAt: nowIso,
                 deletedAt: valueJson == nil ? nowIso : nil
             )
@@ -670,6 +675,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                             kind: .task,
                             version: localOnly ? 1 : 0,
                             valueJson: childJson,
+                            createdAt: nowIso,
                             updatedAt: nowIso,
                             deletedAt: nil
                         )
@@ -693,6 +699,24 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         createdAt: Int64,
         nowIso: String
     ) throws -> Bool {
+        try deleteList(
+            uid: uid,
+            listId: listId,
+            deleteTasks: false,
+            localOnly: localOnly,
+            createdAt: createdAt,
+            nowIso: nowIso
+        )
+    }
+
+    func deleteList(
+        uid: String,
+        listId: String,
+        deleteTasks: Bool,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String
+    ) throws -> Bool {
         let normalizedListId = listId.lowercased()
         return try withTransaction {
             guard let existingList = try readRecord(uid: uid, id: normalizedListId),
@@ -703,7 +727,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
             }
 
             var memberTasks: [TodoRecord] = []
-            let taskStmt = try prepare("SELECT id, kind, version, value_json, updated_at, deleted_at FROM todo_records WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL AND value_json IS NOT NULL;")
+            let taskStmt = try prepare("SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ? AND kind = 'task' AND deleted_at IS NULL AND value_json IS NOT NULL;")
             defer { sqlite3_finalize(taskStmt) }
             bindText(taskStmt, index: 1, value: uid)
             while true {
@@ -727,40 +751,71 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 else {
                     continue
                 }
-                let nextJson = TodoJson.updateTaskJson(existingRawJson: raw, listId: .set(nil), nowIso: nowIso)
                 let taskVer = try effectiveRecordVersion(uid: uid, normalizedId: task.id, persistedVersion: task.version)
-                if !localOnly {
-                    let baseValueJson = try resolveBaseValueJson(
-                        uid: uid,
-                        normalizedId: task.id,
-                        fallback: raw
-                    )
-                    let taskMut = QueuedMutation(
-                        uid: uid,
-                        mutationId: UUID().uuidString.lowercased(),
+                if deleteTasks {
+                    if !localOnly {
+                        let taskMut = QueuedMutation(
+                            uid: uid,
+                            mutationId: UUID().uuidString.lowercased(),
+                            id: task.id,
+                            kind: .task,
+                            version: taskVer,
+                            valueJson: nil,
+                            createdAt: nextTimestamp,
+                            attempts: 0,
+                            lastError: nil,
+                            removeGroup: false
+                        )
+                        nextTimestamp += 1
+                        let seq = try allocateNextSequence(uid: uid)
+                        try insertOrReplaceMutation(taskMut, seq: seq)
+                    }
+                    let deletedTask = TodoRecord(
                         id: task.id,
                         kind: .task,
-                        version: taskVer,
-                        valueJson: nextJson,
-                        createdAt: nextTimestamp,
-                        attempts: 0,
-                        lastError: nil,
-                        removeGroup: false,
-                        baseValueJson: baseValueJson
+                        version: localOnly ? taskVer + 1 : taskVer,
+                        valueJson: nil,
+                        createdAt: task.createdAt,
+                        updatedAt: nowIso,
+                        deletedAt: nowIso
                     )
-                    nextTimestamp += 1
-                    let seq = try allocateNextSequence(uid: uid)
-                    try insertOrReplaceMutation(taskMut, seq: seq)
+                    try upsertRecord(uid: uid, record: deletedTask)
+                } else {
+                    let nextJson = TodoJson.updateTaskJson(existingRawJson: raw, listId: .set(nil), nowIso: nowIso)
+                    if !localOnly {
+                        let baseValueJson = try resolveBaseValueJson(
+                            uid: uid,
+                            normalizedId: task.id,
+                            fallback: raw
+                        )
+                        let taskMut = QueuedMutation(
+                            uid: uid,
+                            mutationId: UUID().uuidString.lowercased(),
+                            id: task.id,
+                            kind: .task,
+                            version: taskVer,
+                            valueJson: nextJson,
+                            createdAt: nextTimestamp,
+                            attempts: 0,
+                            lastError: nil,
+                            removeGroup: false,
+                            baseValueJson: baseValueJson
+                        )
+                        nextTimestamp += 1
+                        let seq = try allocateNextSequence(uid: uid)
+                        try insertOrReplaceMutation(taskMut, seq: seq)
+                    }
+                    let updatedTask = TodoRecord(
+                        id: task.id,
+                        kind: .task,
+                        version: localOnly ? taskVer + 1 : taskVer,
+                        valueJson: nextJson,
+                        createdAt: task.createdAt,
+                        updatedAt: nowIso,
+                        deletedAt: nil
+                    )
+                    try upsertRecord(uid: uid, record: updatedTask)
                 }
-                let updatedTask = TodoRecord(
-                    id: task.id,
-                    kind: .task,
-                    version: localOnly ? taskVer + 1 : taskVer,
-                    valueJson: nextJson,
-                    updatedAt: nowIso,
-                    deletedAt: nil
-                )
-                try upsertRecord(uid: uid, record: updatedTask)
             }
 
             let listVer = try effectiveRecordVersion(uid: uid, normalizedId: normalizedListId, persistedVersion: existingList.version)
@@ -785,11 +840,108 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 kind: .list,
                 version: localOnly ? listVer + 1 : listVer,
                 valueJson: nil,
+                createdAt: existingList.createdAt,
                 updatedAt: nowIso,
                 deletedAt: nowIso
             )
             try upsertRecord(uid: uid, record: tombstonedList)
             return true
+        }
+    }
+
+    func batchMoveTasksToList(
+        uid: String,
+        taskIds: [String],
+        targetListId: String?,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String
+    ) throws -> Int {
+        var seen = Set<String>()
+        var uniqueIds: [String] = []
+        uniqueIds.reserveCapacity(taskIds.count)
+        for raw in taskIds {
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty && seen.insert(normalized).inserted {
+                uniqueIds.append(normalized)
+            }
+        }
+        guard !uniqueIds.isEmpty else { return 0 }
+
+        let normalizedTarget: String? = targetListId.flatMap { raw in
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return trimmed.isEmpty ? nil : trimmed
+        }
+
+        return try withTransaction {
+            if let normalizedTarget {
+                guard let targetList = try readRecord(uid: uid, id: normalizedTarget),
+                      targetList.kind == .list,
+                      targetList.deletedAt == nil
+                else {
+                    return 0
+                }
+            }
+
+            var moved = 0
+            var nextTimestamp = createdAt
+            for taskId in uniqueIds {
+                guard let persisted = try readRecord(uid: uid, id: taskId),
+                      persisted.kind == .task,
+                      persisted.deletedAt == nil,
+                      let rawJson = persisted.valueJson,
+                      let parsed = TodoJson.parseTaskValue(rawJson)
+                else {
+                    continue
+                }
+                let currentListId: String? = parsed.listId.flatMap { raw in
+                    let lowered = raw.lowercased()
+                    return lowered.isEmpty ? nil : lowered
+                }
+                if currentListId == normalizedTarget {
+                    continue
+                }
+                let nextJson = TodoJson.updateTaskJson(existingRawJson: rawJson, listId: .set(normalizedTarget), nowIso: nowIso)
+                guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                    continue
+                }
+                let taskVer = try effectiveRecordVersion(uid: uid, normalizedId: taskId, persistedVersion: persisted.version)
+                if !localOnly {
+                    let baseValueJson = try resolveBaseValueJson(
+                        uid: uid,
+                        normalizedId: taskId,
+                        fallback: rawJson
+                    )
+                    let taskMut = QueuedMutation(
+                        uid: uid,
+                        mutationId: UUID().uuidString.lowercased(),
+                        id: taskId,
+                        kind: .task,
+                        version: taskVer,
+                        valueJson: nextJson,
+                        createdAt: nextTimestamp,
+                        attempts: 0,
+                        lastError: nil,
+                        removeGroup: false,
+                        baseValueJson: baseValueJson
+                    )
+                    nextTimestamp += 1
+                    let seq = try allocateNextSequence(uid: uid)
+                    try insertOrReplaceMutation(taskMut, seq: seq)
+                }
+                let updatedTask = TodoRecord(
+                    id: taskId,
+                    kind: .task,
+                    version: localOnly ? taskVer + 1 : taskVer,
+                    valueJson: nextJson,
+                    createdAt: persisted.createdAt,
+                    updatedAt: nowIso,
+                    deletedAt: nil
+                )
+                try upsertRecord(uid: uid, record: updatedTask)
+                moved += 1
+            }
+            return moved
         }
     }
 
@@ -845,6 +997,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
                 kind: .task,
                 version: localOnly ? effectiveVersion + 1 : effectiveVersion,
                 valueJson: valueJson,
+                createdAt: nowIso,
                 updatedAt: nowIso,
                 deletedAt: nil
             )
@@ -1115,7 +1268,7 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     private func readRecord(uid: String, id: String) throws -> TodoRecord? {
         let normalizedId = id.lowercased()
-        let sql = "SELECT id, kind, version, value_json, updated_at, deleted_at FROM todo_records WHERE uid = ? AND id = ? LIMIT 1;"
+        let sql = "SELECT id, kind, version, value_json, created_at, updated_at, deleted_at FROM todo_records WHERE uid = ? AND id = ? LIMIT 1;"
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
         bindText(stmt, index: 1, value: uid)
@@ -1132,8 +1285,8 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
 
     private func upsertRecord(uid: String, record: TodoRecord) throws {
         let sql = """
-        INSERT OR REPLACE INTO todo_records (uid, id, kind, version, value_json, updated_at, deleted_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?);
+        INSERT OR REPLACE INTO todo_records (uid, id, kind, version, value_json, created_at, updated_at, deleted_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?);
         """
         let stmt = try prepare(sql)
         defer { sqlite3_finalize(stmt) }
@@ -1142,8 +1295,9 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         bindText(stmt, index: 3, value: record.kind.rawValue)
         sqlite3_bind_int(stmt, 4, Int32(record.version))
         bindOptionalText(stmt, index: 5, value: record.valueJson)
-        bindText(stmt, index: 6, value: record.updatedAt)
-        bindOptionalText(stmt, index: 7, value: record.deletedAt)
+        bindOptionalText(stmt, index: 6, value: record.createdAt)
+        bindText(stmt, index: 7, value: record.updatedAt)
+        bindOptionalText(stmt, index: 8, value: record.deletedAt)
         try stepDone(stmt)
     }
 
@@ -1252,18 +1406,20 @@ nonisolated final class SqliteTodoLocalStore: TodoLocalStore, @unchecked Sendabl
         guard let id = columnText(stmt, index: 0),
               let kindRaw = columnText(stmt, index: 1),
               let kind = TodoRecordKind.fromWire(kindRaw),
-              let updatedAt = columnText(stmt, index: 4)
+              let updatedAt = columnText(stmt, index: 5)
         else {
             return nil
         }
         let version = Int(sqlite3_column_int(stmt, 2))
         let valueJson = columnText(stmt, index: 3)
-        let deletedAt = columnText(stmt, index: 5)
+        let createdAt = columnText(stmt, index: 4)
+        let deletedAt = columnText(stmt, index: 6)
         return TodoRecord(
             id: id,
             kind: kind,
             version: version,
             valueJson: valueJson,
+            createdAt: createdAt,
             updatedAt: updatedAt,
             deletedAt: deletedAt
         )

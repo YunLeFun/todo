@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { createServerApp } from '../app.js'
 import { resolveServerConfig } from '../config.js'
 import { buildPgPoolConfig, createPostgresTodoStore } from '../storage/postgres-store.js'
+import { StoreBadRequestError } from '../todo/store.js'
 
 function createFakePgPool() {
   const client: PgClientLike = {
@@ -1624,6 +1625,297 @@ describe('postgresTodoStore and official TODO_SYNC_* / TODO_AUTH_* env parity', 
       )
       expect(pgAttStatus.rows[0]?.status).toBe('deleted')
       await pg.exec('SET ROLE postgres;')
+    }
+    finally {
+      await pg.close()
+    }
+  }, 30_000)
+
+  it('executes createdAt, historical import, same-version repairRecordTimestamps, fresh stale-receipt replay, and undated completed-cleanup protection in real PGlite as todo_sync_api', async () => {
+    const pg = new PGlite()
+    const migDir = fileURLToPath(new URL('../../migrations/postgres', import.meta.url).href)
+    const files = readdirSync(migDir).filter(f => f.endsWith('.sql')).sort()
+    await pg.exec('CREATE ROLE todo_sync_owner SUPERUSER; CREATE ROLE todo_sync_api; SET ROLE todo_sync_owner;')
+    for (const file of files)
+      await pg.exec(readFileSync(join(migDir, file), 'utf8'))
+
+    const pgPool: PgPoolLike = {
+      async connect(): Promise<PgClientLike> {
+        return {
+          async query<T = Record<string, unknown>>(text: string, values?: unknown[]) {
+            const res = await pg.query(text, values)
+            if (text.trim().toLowerCase().startsWith('begin'))
+              await pg.exec('SET LOCAL ROLE todo_sync_api;')
+            return { rows: res.rows as unknown as T[] }
+          },
+          release() {},
+        }
+      },
+      async end() {},
+      on() {},
+    }
+
+    const store = createPostgresTodoStore({ pool: pgPool })
+    const uid = 'pg-ts-repair-user'
+    const isoUtcRe = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
+    try {
+      // 1. Historical import preserves canonical UTC createdAt / updatedAt
+      const importListId = '11111111-1111-4111-8111-111111111101'
+      const importListMutId = '22222222-2222-4222-8222-222222222201'
+      const importTaskId = '11111111-1111-4111-8111-111111111102'
+      const importTaskMutId = '22222222-2222-4222-8222-222222222202'
+      const histCreated = '2024-03-01T08:00:00.000Z'
+      const histUpdated = '2024-03-02T09:30:00.000Z'
+
+      const importRes = await store.importBatch(
+        uid,
+        [
+          {
+            id: importListId,
+            mutationId: importListMutId,
+            kind: 'list',
+            value: { title: 'PG 历史清单' },
+            listId: null,
+            requestHash: 'pg-imp-list',
+            createdAt: '2024-03-01T08:00:00Z',
+            updatedAt: '2024-03-02T09:30:00Z',
+          },
+          {
+            id: importTaskId,
+            mutationId: importTaskMutId,
+            kind: 'task',
+            value: { title: 'PG 历史待办', status: 'notStarted', listId: importListId },
+            listId: importListId,
+            requestHash: 'pg-imp-task',
+            createdAt: histCreated,
+            updatedAt: histUpdated,
+          },
+        ],
+        true,
+      )
+      expect(importRes.items).toEqual([
+        { id: importListId, status: 'created' },
+        { id: importTaskId, status: 'created' },
+      ])
+
+      const initialPage = await store.syncPage(uid, '0', 50)
+      expect(initialPage.records).toHaveLength(2)
+      for (const rec of initialPage.records) {
+        expect(rec.createdAt).toBe(histCreated)
+        expect(rec.updatedAt).toBe(histUpdated)
+        expect(rec.createdAt).toMatch(isoUtcRe)
+        expect(rec.updatedAt).toMatch(isoUtcRe)
+      }
+
+      // 2. Future timestamp (> now + 5m) is rejected with 22023 -> StoreBadRequestError
+      const farFuture = new Date(Date.now() + 60 * 60 * 1000).toISOString()
+      await expect(
+        store.importBatch(
+          uid,
+          [
+            {
+              id: '11111111-1111-4111-8111-111111111199',
+              mutationId: '22222222-2222-4222-8222-222222222299',
+              kind: 'task',
+              value: { title: '未来任务', status: 'notStarted' },
+              listId: null,
+              requestHash: 'pg-imp-future',
+              createdAt: farFuture,
+            },
+          ],
+          true,
+        ),
+      ).rejects.toThrow(StoreBadRequestError)
+
+      // 3. Seed legacy rows: v1 null created_at, v2 null created_at, tombstone, and a mutation-created v1 record
+      const legacyV1Id = '33333333-3333-4333-8333-333333333301'
+      const legacyV2Id = '33333333-3333-4333-8333-333333333302'
+      const tombstoneId = '33333333-3333-4333-8333-333333333303'
+      const receiptV1Id = '33333333-3333-4333-8333-333333333304'
+      const receiptV1MutId = '44444444-4444-4444-8444-444444444404'
+      const v2OrigUpdated = '2026-12-20T10:00:00.000Z'
+
+      const receiptCreate = await store.applyMutation(uid, {
+        mutationId: receiptV1MutId,
+        id: receiptV1Id,
+        kind: 'task',
+        version: 0,
+        value: { title: 'PG 收据回放待办', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-receipt-v1',
+        preserveGroupWhenOmitted: false,
+      })
+      expect(receiptCreate.status).toBe('ok')
+
+      await pg.exec('SET ROLE todo_sync_owner;')
+      await pg.query(
+        `UPDATE todo_sync.records SET created_at = NULL WHERE owner_uid = $1 AND id = $2::uuid`,
+        [uid, receiptV1Id],
+      )
+      await pg.query(
+        `INSERT INTO todo_sync.records (owner_uid, id, kind, version, change_seq, value, created_at, updated_at, deleted_at)
+         VALUES
+           ($1, $2::uuid, 'task', 1, (SELECT change_seq + 1 FROM todo_sync.accounts WHERE owner_uid = $1), '{"title":"Legacy V1","status":"notStarted"}'::jsonb, NULL, '2026-12-20T08:00:00.000Z', NULL),
+           ($1, $3::uuid, 'task', 2, (SELECT change_seq + 2 FROM todo_sync.accounts WHERE owner_uid = $1), '{"title":"Legacy V2","status":"notStarted"}'::jsonb, NULL, $5::timestamptz, NULL),
+           ($1, $4::uuid, 'task', 2, (SELECT change_seq + 3 FROM todo_sync.accounts WHERE owner_uid = $1), NULL, NULL, '2026-12-20T11:00:00.000Z', '2026-12-20T11:00:00.000Z')`,
+        [
+          uid,
+          legacyV1Id,
+          legacyV2Id,
+          tombstoneId,
+          v2OrigUpdated,
+        ],
+      )
+      await pg.query(
+        `UPDATE todo_sync.accounts SET change_seq = change_seq + 3 WHERE owner_uid = $1`,
+        [uid],
+      )
+      await pg.exec('SET ROLE postgres;')
+
+      const beforeRepairPage = await store.syncPage(uid, '0', 50)
+      const cursorBeforeRepair = beforeRepairPage.cursor
+
+      // 4. Repair timestamps: v1 updated, receiptV1 updated, v2 fills createdAt only, tombstone skipped
+      const repairV1Created = '2023-06-10T04:00:00.000Z'
+      const repairV1Updated = '2023-06-12T06:30:00.000Z'
+      const repairV2Created = '2023-05-01T01:00:00.000Z'
+
+      const repairRes = await store.repairRecordTimestamps!(uid, [
+        {
+          id: legacyV1Id,
+          createdAt: repairV1Created,
+          updatedAt: repairV1Updated,
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+        {
+          id: receiptV1Id,
+          createdAt: repairV1Created,
+          updatedAt: repairV1Updated,
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+        {
+          id: legacyV2Id,
+          createdAt: repairV2Created,
+          updatedAt: '2023-05-02T02:00:00.000Z',
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+        {
+          id: tombstoneId,
+          createdAt: repairV1Created,
+          updatedAt: repairV1Updated,
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+      ])
+      expect(repairRes.repairedIds.sort()).toEqual([legacyV1Id, legacyV2Id, receiptV1Id].sort())
+      expect(repairRes.skippedIds).toEqual([tombstoneId])
+
+      const deltaPage = await store.syncPage(uid, cursorBeforeRepair, 50)
+      const deltaById = new Map(deltaPage.records.map(r => [r.id, r]))
+      expect(deltaById.get(legacyV1Id)?.version).toBe(1)
+      expect(deltaById.get(legacyV1Id)?.createdAt).toBe(repairV1Created)
+      expect(deltaById.get(legacyV1Id)?.updatedAt).toBe(repairV1Updated)
+      expect(deltaById.get(legacyV2Id)?.version).toBe(2)
+      expect(deltaById.get(legacyV2Id)?.createdAt).toBe(repairV2Created)
+      expect(deltaById.get(legacyV2Id)?.updatedAt).toBe(v2OrigUpdated)
+
+      // 5. Re-running repair with earlier createdAt/updatedAt preserves immutable createdAt and clamps updatedAt >= createdAt
+      const cursorAfterFirstRepair = deltaPage.cursor
+      const immutableCheck = await store.repairRecordTimestamps!(uid, [
+        {
+          id: legacyV1Id,
+          createdAt: '2022-01-01T00:00:00.000Z',
+          updatedAt: '2022-01-02T00:00:00.000Z',
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+      ])
+      expect(immutableCheck.repairedIds).toEqual([legacyV1Id])
+      const immutableDelta = await store.syncPage(uid, cursorAfterFirstRepair, 50)
+      expect(immutableDelta.records).toHaveLength(1)
+      expect(immutableDelta.records[0]?.createdAt).toBe(repairV1Created)
+      expect(immutableDelta.records[0]?.updatedAt).toBe(repairV1Created)
+      expect(immutableDelta.records[0]?.version).toBe(1)
+
+      // 6. No-op repair skips and does not advance change_seq
+      const noopRes = await store.repairRecordTimestamps!(uid, [
+        {
+          id: legacyV1Id,
+          createdAt: repairV1Created,
+          updatedAt: repairV1Created,
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+      ])
+      expect(noopRes).toEqual({
+        repairedIds: [],
+        skippedIds: [legacyV1Id],
+      })
+      const noopDelta = await store.syncPage(uid, immutableDelta.cursor, 50)
+      expect(noopDelta.records).toHaveLength(0)
+      expect(noopDelta.cursor).toBe(immutableDelta.cursor)
+
+      // 7. Replaying original applyMutation receipt returns fresh same-version repaired timestamps
+      const replayRes = await store.applyMutation(uid, {
+        mutationId: receiptV1MutId,
+        id: receiptV1Id,
+        kind: 'task',
+        version: 0,
+        value: { title: 'PG 收据回放待办', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'pg-receipt-v1',
+        preserveGroupWhenOmitted: false,
+      })
+      expect(replayRes.status).toBe('ok')
+      if (replayRes.status === 'ok') {
+        expect(replayRes.record.version).toBe(1)
+        expect(replayRes.record.createdAt).toBe(repairV1Created)
+        expect(replayRes.record.updatedAt).toBe(repairV1Updated)
+      }
+
+      // 8. Undated completed task with backfilled old updatedAt is skipped by older_than_days but deleted by mode: 'all'
+      const undatedCompletedId = '55555555-5555-4555-8555-555555555501'
+      const undatedCompletedMutId = '66666666-6666-4666-8666-666666666601'
+      const oldTs = '2024-01-01T00:00:00.000Z'
+      const importedUndated = await store.importBatch(
+        uid,
+        [
+          {
+            id: undatedCompletedId,
+            mutationId: undatedCompletedMutId,
+            kind: 'task',
+            value: { title: '无完成时间已完成', status: 'completed' },
+            listId: null,
+            requestHash: 'pg-undated-completed',
+            createdAt: oldTs,
+            updatedAt: oldTs,
+          },
+        ],
+        true,
+      )
+      expect(importedUndated.items).toEqual([
+        { id: undatedCompletedId, status: 'created' },
+      ])
+      const verifyOldCompleted = (await store.syncPage(uid, noopDelta.cursor, 50)).records.find(r => r.id === undatedCompletedId)
+      expect(verifyOldCompleted?.createdAt).toBe(oldTs)
+      expect(verifyOldCompleted?.updatedAt).toBe(oldTs)
+
+      const cleanupAged = await store.cleanupCompletedTasks!(uid, {
+        mode: 'older_than_days',
+        olderThanDays: 90,
+        dryRun: true,
+        limit: 200,
+      })
+      expect(cleanupAged.matchedCount).toBe(0)
+
+      const cleanupAll = await store.cleanupCompletedTasks!(uid, {
+        mode: 'all',
+        olderThanDays: null,
+        dryRun: false,
+        limit: 200,
+      })
+      expect(cleanupAll.matchedCount).toBe(1)
+      expect(cleanupAll.deletedCount).toBe(1)
     }
     finally {
       await pg.close()

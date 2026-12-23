@@ -87,6 +87,33 @@ function canonical(value) {
   return value
 }
 
+function normalizeBackupTimestamp(raw) {
+  if (typeof raw !== 'string')
+    return null
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  const match = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i.exec(trimmed)
+  if (!match)
+    return null
+  const frac = match[3]
+    ? `.${match[3].slice(0, 3).padEnd(3, '0')}`
+    : ''
+  const tz = match[4] || 'Z'
+  const ms = Date.parse(`${match[1]}T${match[2]}${frac}${tz}`)
+  if (!Number.isFinite(ms))
+    return null
+  return new Date(ms).toISOString()
+}
+
+function sameOptionalTimestamp(a, b) {
+  if (a === undefined)
+    return true
+  const normA = normalizeBackupTimestamp(a)
+  const normB = normalizeBackupTimestamp(b)
+  return normA === normB
+}
+
 export function verifyImport(mutations, destination) {
   if (destination?.format !== nativeFormat || destination.version !== 1 || !Array.isArray(destination.records))
     throw new Error('Todo API returned an invalid destination backup')
@@ -107,7 +134,9 @@ export function verifyImport(mutations, destination) {
       continue
     }
     if (record.kind !== mutation.kind || record.deletedAt
-      || JSON.stringify(canonical(record.value)) !== JSON.stringify(canonical(mutation.value))) {
+      || JSON.stringify(canonical(record.value)) !== JSON.stringify(canonical(mutation.value))
+      || !sameOptionalTimestamp(mutation.createdAt, record.createdAt)
+      || !sameOptionalTimestamp(mutation.updatedAt, record.updatedAt)) {
       mismatched++
       continue
     }
@@ -215,6 +244,8 @@ function importMicrosoft(backup) {
           : task.checklistItems,
         linkedResources: task.linkedResources,
       }
+      const createdAt = normalizeBackupTimestamp(task.createdDateTime)
+      const updatedAt = normalizeBackupTimestamp(task.lastModifiedDateTime) ?? createdAt
       records.push({
         id: stableId([
           microsoftFormat,
@@ -224,6 +255,12 @@ function importMicrosoft(backup) {
         ]),
         kind: 'task',
         value: taskValue,
+        ...(createdAt
+          ? { createdAt }
+          : {}),
+        ...(updatedAt
+          ? { updatedAt }
+          : {}),
       })
     }
   }
@@ -292,12 +329,20 @@ export function makeImport(backup) {
         : rest
     }
     seen.add(id)
+    const createdAt = normalizeBackupTimestamp(record.createdAt)
+    const updatedAt = normalizeBackupTimestamp(record.updatedAt)
     return {
       mutationId: stableId([backup.format, id, normalized]),
       id,
       kind: record.kind,
       version: 0,
       value: normalized,
+      ...(createdAt !== null
+        ? { createdAt }
+        : {}),
+      ...(updatedAt !== null
+        ? { updatedAt }
+        : {}),
     }
   })
   return {

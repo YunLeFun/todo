@@ -11,6 +11,7 @@ public sealed record TodoBackupRecord
     public required TodoRecordKind Kind { get; init; }
     public long? Version { get; init; }
     public required JsonElement Value { get; init; }
+    public string? CreatedAt { get; init; }
     public string? UpdatedAt { get; init; }
     public string? DeletedAt { get; init; }
 }
@@ -73,6 +74,7 @@ public static class TodoBackupService
                 Kind = rec.Kind,
                 Version = rec.Version,
                 Value = doc.RootElement.Clone(),
+                CreatedAt = rec.CreatedAt,
                 UpdatedAt = rec.UpdatedAt,
             });
         }

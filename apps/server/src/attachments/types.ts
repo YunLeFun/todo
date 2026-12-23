@@ -137,6 +137,7 @@ export interface TodoAttachmentStore {
     mutationId: string,
     nowIso?: string,
     verifiedDims?: { width: number, height: number },
+    options?: { preserveTaskUpdatedAt?: boolean },
   ) => Promise<CommitAttachmentResult>
   deleteAttachment: (
     uid: string,

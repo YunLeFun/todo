@@ -1289,21 +1289,430 @@ final class TodoRepository {
         return restored
     }
 
-    func deleteList(listId: String) {
-        do {
-            let deleted = try syncEngine.deleteListAndMoveTasksToInbox(
-                uid: activeUid,
-                listId: listId,
-                localOnly: isLocalOnly
-            )
-            if deleted {
-                lastActionError = nil
-                snapshot = buildSnapshot(uid: activeUid)
-                notifyMutated()
-            }
-        } catch {
-            lastActionError = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+    @discardableResult
+    func deleteList(listId: String, deleteTasks: Bool = false, expectedUid: String? = nil) -> Bool {
+        if let expectedUid, expectedUid != activeUid {
+            return false
         }
+        let result = Self.runDeleteList(
+            engine: syncEngine,
+            uid: activeUid,
+            listId: listId,
+            deleteTasks: deleteTasks,
+            localOnly: isLocalOnly
+        )
+        if let error = result.error {
+            lastActionError = error
+        }
+        if result.deleted {
+            if result.error == nil { lastActionError = nil }
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+        }
+        return result.deleted
+    }
+
+    @discardableResult
+    func deleteListAsync(listId: String, deleteTasks: Bool = false, expectedUid: String? = nil) async -> Bool {
+        let capturedUid = activeUid
+        if let expectedUid, expectedUid != capturedUid {
+            return false
+        }
+        let capturedLocalOnly = isLocalOnly
+        let engine = syncEngine
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runDeleteList(
+                engine: engine,
+                uid: capturedUid,
+                listId: listId,
+                deleteTasks: deleteTasks,
+                localOnly: capturedLocalOnly
+            )
+        }.value
+        guard activeUid == capturedUid else { return false }
+        if let error = result.error {
+            lastActionError = error
+        }
+        if result.deleted {
+            if result.error == nil { lastActionError = nil }
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+        }
+        return result.deleted
+    }
+
+    @discardableResult
+    func batchDeleteTasks(taskIds: [String]) -> Int {
+        let result = Self.runBatchDelete(
+            engine: syncEngine,
+            uid: activeUid,
+            taskIds: taskIds,
+            localOnly: isLocalOnly
+        )
+        return applyBatchResult(result)
+    }
+
+    @discardableResult
+    func batchMoveTasksToList(taskIds: [String], targetListId: String?) -> Int {
+        let result = Self.runBatchMove(
+            engine: syncEngine,
+            uid: activeUid,
+            taskIds: taskIds,
+            targetListId: targetListId,
+            localOnly: isLocalOnly
+        )
+        return applyBatchResult(result)
+    }
+
+    @discardableResult
+    func batchSetTasksCompleted(taskIds: [String], completed: Bool, today: Date = Date()) -> Int {
+        let result = Self.runBatchSetCompleted(
+            engine: syncEngine,
+            uid: activeUid,
+            taskIds: taskIds,
+            completed: completed,
+            localOnly: isLocalOnly,
+            today: today
+        )
+        return applyBatchResult(result)
+    }
+
+    @discardableResult
+    func batchSetTasksImportant(taskIds: [String], important: Bool) -> Int {
+        let result = Self.runBatchSetImportant(
+            engine: syncEngine,
+            uid: activeUid,
+            taskIds: taskIds,
+            important: important,
+            localOnly: isLocalOnly
+        )
+        return applyBatchResult(result)
+    }
+
+    @discardableResult
+    func batchSetTasksMyDay(taskIds: [String], inMyDay: Bool, today: Date = Date()) -> Int {
+        let result = Self.runBatchSetMyDay(
+            engine: syncEngine,
+            uid: activeUid,
+            taskIds: taskIds,
+            inMyDay: inMyDay,
+            localOnly: isLocalOnly,
+            today: today
+        )
+        return applyBatchResult(result)
+    }
+
+    func batchDeleteTasksAsync(taskIds: [String]) async -> Int {
+        let capturedUid = activeUid
+        let capturedLocalOnly = isLocalOnly
+        let engine = syncEngine
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runBatchDelete(engine: engine, uid: capturedUid, taskIds: taskIds, localOnly: capturedLocalOnly)
+        }.value
+        guard activeUid == capturedUid else { return 0 }
+        return applyBatchResult(result)
+    }
+
+    func batchMoveTasksToListAsync(taskIds: [String], targetListId: String?) async -> Int {
+        let capturedUid = activeUid
+        let capturedLocalOnly = isLocalOnly
+        let engine = syncEngine
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runBatchMove(
+                engine: engine,
+                uid: capturedUid,
+                taskIds: taskIds,
+                targetListId: targetListId,
+                localOnly: capturedLocalOnly
+            )
+        }.value
+        guard activeUid == capturedUid else { return 0 }
+        return applyBatchResult(result)
+    }
+
+    func batchSetTasksCompletedAsync(taskIds: [String], completed: Bool, today: Date = Date()) async -> Int {
+        let capturedUid = activeUid
+        let capturedLocalOnly = isLocalOnly
+        let engine = syncEngine
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runBatchSetCompleted(
+                engine: engine,
+                uid: capturedUid,
+                taskIds: taskIds,
+                completed: completed,
+                localOnly: capturedLocalOnly,
+                today: today
+            )
+        }.value
+        guard activeUid == capturedUid else { return 0 }
+        return applyBatchResult(result)
+    }
+
+    func batchSetTasksImportantAsync(taskIds: [String], important: Bool) async -> Int {
+        let capturedUid = activeUid
+        let capturedLocalOnly = isLocalOnly
+        let engine = syncEngine
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runBatchSetImportant(
+                engine: engine,
+                uid: capturedUid,
+                taskIds: taskIds,
+                important: important,
+                localOnly: capturedLocalOnly
+            )
+        }.value
+        guard activeUid == capturedUid else { return 0 }
+        return applyBatchResult(result)
+    }
+
+    func batchSetTasksMyDayAsync(taskIds: [String], inMyDay: Bool, today: Date = Date()) async -> Int {
+        let capturedUid = activeUid
+        let capturedLocalOnly = isLocalOnly
+        let engine = syncEngine
+        let result = await Task.detached(priority: .userInitiated) {
+            Self.runBatchSetMyDay(
+                engine: engine,
+                uid: capturedUid,
+                taskIds: taskIds,
+                inMyDay: inMyDay,
+                localOnly: capturedLocalOnly,
+                today: today
+            )
+        }.value
+        guard activeUid == capturedUid else { return 0 }
+        return applyBatchResult(result)
+    }
+
+    private func applyBatchResult(_ result: (count: Int, error: String?)) -> Int {
+        if let error = result.error {
+            lastActionError = error
+        }
+        if result.count > 0 {
+            if result.error == nil { lastActionError = nil }
+            snapshot = buildSnapshot(uid: activeUid)
+            notifyMutated()
+        }
+        return result.count
+    }
+
+    nonisolated private static func runDeleteList(
+        engine: TodoSyncEngine,
+        uid: String,
+        listId: String,
+        deleteTasks: Bool,
+        localOnly: Bool
+    ) -> (deleted: Bool, error: String?) {
+        do {
+            let deleted = try engine.deleteList(
+                uid: uid,
+                listId: listId,
+                deleteTasks: deleteTasks,
+                localOnly: localOnly
+            )
+            return (deleted, nil)
+        } catch {
+            return (false, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func runBatchDelete(
+        engine: TodoSyncEngine,
+        uid: String,
+        taskIds: [String],
+        localOnly: Bool
+    ) -> (count: Int, error: String?) {
+        let uniqueIds = normalizeBatchTaskIds(taskIds)
+        guard !uniqueIds.isEmpty else { return (0, nil) }
+        var deleted = 0
+        do {
+            for taskId in uniqueIds {
+                let res = try engine.enqueuePatch(
+                    uid: uid,
+                    id: taskId,
+                    kind: .task,
+                    localOnly: localOnly
+                ) { persisted in
+                    guard let persisted, persisted.kind == .task, persisted.deletedAt == nil else {
+                        return .abort
+                    }
+                    return .apply(valueJson: nil)
+                }
+                if res != nil { deleted += 1 }
+            }
+            return (deleted, nil)
+        } catch {
+            return (deleted, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func runBatchMove(
+        engine: TodoSyncEngine,
+        uid: String,
+        taskIds: [String],
+        targetListId: String?,
+        localOnly: Bool
+    ) -> (count: Int, error: String?) {
+        let uniqueIds = normalizeBatchTaskIds(taskIds)
+        guard !uniqueIds.isEmpty else { return (0, nil) }
+        do {
+            let moved = try engine.batchMoveTasksToList(
+                uid: uid,
+                taskIds: uniqueIds,
+                targetListId: targetListId,
+                localOnly: localOnly
+            )
+            return (moved, nil)
+        } catch {
+            return (0, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func runBatchSetCompleted(
+        engine: TodoSyncEngine,
+        uid: String,
+        taskIds: [String],
+        completed: Bool,
+        localOnly: Bool,
+        today: Date
+    ) -> (count: Int, error: String?) {
+        let uniqueIds = normalizeBatchTaskIds(taskIds)
+        guard !uniqueIds.isEmpty else { return (0, nil) }
+        var updated = 0
+        do {
+            for taskId in uniqueIds {
+                let res = try engine.mutateTaskAndSpawnRecurrenceIfNeeded(
+                    uid: uid,
+                    taskId: taskId,
+                    localOnly: localOnly,
+                    today: today
+                ) { persisted in
+                    guard let persisted, persisted.kind == .task, persisted.deletedAt == nil,
+                          let rawJson = persisted.valueJson,
+                          let parsed = TodoJson.parseTaskValue(rawJson)
+                    else {
+                        return .abort
+                    }
+                    if parsed.isCompleted == completed {
+                        return .abort
+                    }
+                    let nextJson = TodoJson.updateTaskJson(
+                        existingRawJson: rawJson,
+                        status: completed ? .completed : .notStarted
+                    )
+                    guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                        return .abort
+                    }
+                    return .apply(valueJson: nextJson)
+                }
+                if res != nil { updated += 1 }
+            }
+            return (updated, nil)
+        } catch {
+            return (updated, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func runBatchSetImportant(
+        engine: TodoSyncEngine,
+        uid: String,
+        taskIds: [String],
+        important: Bool,
+        localOnly: Bool
+    ) -> (count: Int, error: String?) {
+        let uniqueIds = normalizeBatchTaskIds(taskIds)
+        guard !uniqueIds.isEmpty else { return (0, nil) }
+        var updated = 0
+        do {
+            for taskId in uniqueIds {
+                let res = try engine.enqueuePatch(
+                    uid: uid,
+                    id: taskId,
+                    kind: .task,
+                    localOnly: localOnly
+                ) { persisted in
+                    guard let persisted, persisted.kind == .task, persisted.deletedAt == nil,
+                          let rawJson = persisted.valueJson,
+                          let parsed = TodoJson.parseTaskValue(rawJson)
+                    else {
+                        return .abort
+                    }
+                    if parsed.isImportant == important {
+                        return .abort
+                    }
+                    let nextJson = TodoJson.updateTaskJson(
+                        existingRawJson: rawJson,
+                        importance: important ? .high : .normal
+                    )
+                    guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                        return .abort
+                    }
+                    return .apply(valueJson: nextJson)
+                }
+                if res != nil { updated += 1 }
+            }
+            return (updated, nil)
+        } catch {
+            return (updated, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func runBatchSetMyDay(
+        engine: TodoSyncEngine,
+        uid: String,
+        taskIds: [String],
+        inMyDay: Bool,
+        localOnly: Bool,
+        today: Date
+    ) -> (count: Int, error: String?) {
+        let uniqueIds = normalizeBatchTaskIds(taskIds)
+        guard !uniqueIds.isEmpty else { return (0, nil) }
+        let targetDate: String? = inMyDay ? TodoDateUtils.todayKey(today: today) : nil
+        var updated = 0
+        do {
+            for taskId in uniqueIds {
+                let res = try engine.enqueuePatch(
+                    uid: uid,
+                    id: taskId,
+                    kind: .task,
+                    localOnly: localOnly
+                ) { persisted in
+                    guard let persisted, persisted.kind == .task, persisted.deletedAt == nil,
+                          let rawJson = persisted.valueJson,
+                          let parsed = TodoJson.parseTaskValue(rawJson)
+                    else {
+                        return .abort
+                    }
+                    if parsed.isInMyDay(today: today) == inMyDay {
+                        return .abort
+                    }
+                    let nextJson = TodoJson.updateTaskJson(
+                        existingRawJson: rawJson,
+                        myDayDate: .set(targetDate)
+                    )
+                    guard TodoJson.fitsMutationPayloadLimit(nextJson) else {
+                        return .abort
+                    }
+                    return .apply(valueJson: nextJson)
+                }
+                if res != nil { updated += 1 }
+            }
+            return (updated, nil)
+        } catch {
+            return (updated, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+        }
+    }
+
+    nonisolated private static func normalizeBatchTaskIds(_ taskIds: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        result.reserveCapacity(taskIds.count)
+        for raw in taskIds {
+            let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalized.isEmpty && seen.insert(normalized).inserted {
+                result.append(normalized)
+            }
+        }
+        return result
     }
 
     func tryExportBackupJson() throws -> String {
@@ -1697,7 +2106,7 @@ final class TodoRepository {
         else {
             return nil
         }
-        return TodoListItem(id: record.id, version: record.version, value: parsed, updatedAt: record.updatedAt)
+        return TodoListItem(id: record.id, version: record.version, value: parsed, createdAt: record.createdAt, updatedAt: record.updatedAt)
     }
 
     private func toTaskItem(_ record: TodoRecord) -> TodoTaskItem? {
@@ -1707,7 +2116,7 @@ final class TodoRepository {
         else {
             return nil
         }
-        return TodoTaskItem(id: record.id, version: record.version, value: parsed, updatedAt: record.updatedAt)
+        return TodoTaskItem(id: record.id, version: record.version, value: parsed, createdAt: record.createdAt, updatedAt: record.updatedAt)
     }
 
     nonisolated static func deterministicMigrationId(namespace: String, sourceId: String) -> String {

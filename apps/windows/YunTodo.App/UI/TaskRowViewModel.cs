@@ -11,6 +11,8 @@ namespace YunTodo.App.UI;
 public sealed class TaskRowViewModel : INotifyPropertyChanged
 {
     private bool _isSelected;
+    private bool _isMultiSelectMode;
+    private bool _isMultiSelected;
     private Brush _cardBorderBrush = null!;
 
     public event PropertyChangedEventHandler? PropertyChanged;
@@ -24,6 +26,22 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
         get => _isSelected;
         init => _isSelected = value;
     }
+    public bool IsMultiSelectMode
+    {
+        get => _isMultiSelectMode;
+        init => _isMultiSelectMode = value;
+    }
+    public bool IsMultiSelected
+    {
+        get => _isMultiSelected;
+        init => _isMultiSelected = value;
+    }
+    public Visibility MultiSelectVisibility => _isMultiSelectMode ? Visibility.Visible : Visibility.Collapsed;
+    public Visibility CheckButtonVisibility => _isMultiSelectMode ? Visibility.Collapsed : Visibility.Visible;
+    public Visibility StarButtonVisibility => _isMultiSelectMode ? Visibility.Collapsed : Visibility.Visible;
+    public string MultiSelectGlyph => _isMultiSelected ? "\uE73E" : "";
+    public Brush MultiSelectBackground { get; set; } = TodoViewTheme.TransparentBrush;
+    public Brush MultiSelectBorderBrush { get; set; } = TodoViewTheme.TransparentBrush;
     public TodoTaskItem? PersonalTask { get; init; }
     public SharedTaskRecord? SharedTask { get; init; }
 
@@ -85,6 +103,26 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardBorderBrush)));
     }
 
+    public void SetMultiSelectState(bool isMode, bool isChecked, Brush accentBrush, bool isDark)
+    {
+        _isMultiSelectMode = isMode;
+        _isMultiSelected = isChecked;
+        MultiSelectBackground = isChecked ? accentBrush : TodoViewTheme.TransparentBrush;
+        MultiSelectBorderBrush = isChecked ? accentBrush : TodoViewTheme.CheckCircleBorderIdleBrush(isDark);
+        _cardBorderBrush = (isMode && isChecked) || (!isMode && _isSelected)
+            ? accentBrush
+            : TodoViewTheme.CardStrokeBrush(isDark);
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsMultiSelectMode)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsMultiSelected)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(MultiSelectVisibility)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CheckButtonVisibility)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(StarButtonVisibility)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(MultiSelectGlyph)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(MultiSelectBackground)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(MultiSelectBorderBrush)));
+        PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(CardBorderBrush)));
+    }
+
     public static TaskRowViewModel FromPersonal(
         TodoTaskItem task,
         ViewThemeSpec theme,
@@ -92,7 +130,9 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
         Func<string?, string> resolveListTitle,
         DateOnly today,
         bool isSelected,
-        bool isDark)
+        bool isDark,
+        bool isMultiSelectMode = false,
+        bool isMultiSelected = false)
     {
         var muted = TodoViewTheme.MutedBrush(isDark);
         var showList = currentFilter is not TodoSmartFilter.CustomList and not TodoSmartFilter.Inbox;
@@ -135,6 +175,10 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
             IsCompleted = task.IsCompleted,
             IsImportant = task.IsImportant,
             IsSelected = isSelected,
+            IsMultiSelectMode = isMultiSelectMode,
+            IsMultiSelected = isMultiSelected,
+            MultiSelectBackground = isMultiSelected ? theme.AccentBrush : TodoViewTheme.TransparentBrush,
+            MultiSelectBorderBrush = isMultiSelected ? theme.AccentBrush : TodoViewTheme.CheckCircleBorderIdleBrush(isDark),
             PersonalTask = task,
             CheckCircleBackground = task.IsCompleted ? theme.AccentBrush : TodoViewTheme.TransparentBrush,
             CheckCircleBorderBrush = task.IsCompleted
@@ -166,7 +210,7 @@ public sealed class TaskRowViewModel : INotifyPropertyChanged
             TagBadge1Visibility = tagBadges.Count > 1 ? Visibility.Visible : Visibility.Collapsed,
             TagBadge2 = tagBadges.Count > 2 ? tagBadges[2] : TodoViewTheme.EmptyTagBadge,
             TagBadge2Visibility = tagBadges.Count > 2 ? Visibility.Visible : Visibility.Collapsed,
-            CardBorderBrush = isSelected ? theme.AccentBrush : TodoViewTheme.CardStrokeBrush(isDark),
+            CardBorderBrush = (isMultiSelectMode ? isMultiSelected : isSelected) ? theme.AccentBrush : TodoViewTheme.CardStrokeBrush(isDark),
             MutedBrush = muted,
         };
     }

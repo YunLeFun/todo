@@ -10,10 +10,13 @@ import { createD1Store } from '../storage/d1-store.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 import { createD1TestDatabase } from './d1-shim.js'
 
-const MIGRATION_SQL = readFileSync(
+const MIGRATION_SQL = `${readFileSync(
   fileURLToPath(new URL('../../migrations/0001_init.sql', import.meta.url).href),
   'utf8',
-)
+)}\n\n${readFileSync(
+  fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
+  'utf8',
+)}`
 
 function extractHiddenFields(html: string): Record<string, string> {
   const fields: Record<string, string> = {}

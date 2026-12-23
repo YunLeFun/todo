@@ -3,6 +3,8 @@ import type {
   CommitAttachmentResponse,
   CompletedCleanupRequest,
   CompletedCleanupResponse,
+  ImportMutationItem,
+  ImportResponse,
   MutationConflictResponse,
   MutationSuccessResponse,
   PresignAttachmentRequest,
@@ -51,6 +53,7 @@ export interface TodoApiClientOptions {
 export interface TodoApiClient {
   sync: (cursor: string, limit?: number, expectedUid?: string, expectedSessionId?: string) => Promise<SyncPageResponse>
   applyMutation: (mutation: QueuedMutation, expectedUid?: string, expectedSessionId?: string) => Promise<MutationSuccessResponse>
+  importApply: (mutations: ImportMutationItem[], expectedUid?: string, expectedSessionId?: string) => Promise<ImportResponse>
   exportSnapshot: (expectedUid?: string, expectedSessionId?: string) => Promise<TodoExportSnapshot>
   cleanupCompletedTasks: (body: CompletedCleanupRequest, expectedUid?: string, expectedSessionId?: string) => Promise<CompletedCleanupResponse>
   getEntitlements: (options?: { refresh?: boolean, expectedUid?: string, expectedSessionId?: string }) => Promise<TodoEntitlementsSnapshot>
@@ -188,6 +191,25 @@ export function createTodoApiClient(options: TodoApiClientOptions): TodoApiClien
         throw await parseError(response)
 
       return response.json() as Promise<MutationSuccessResponse>
+    },
+
+    async importApply(mutations, expectedUid, expectedSessionId) {
+      const response = await requestWithAuth('/v1/todos/import/apply', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ mutations }),
+      }, expectedUid, expectedSessionId)
+
+      if (!response.ok)
+        throw await parseError(response)
+
+      const subject = response.headers.get('Yunle-Todo-Subject')?.trim() ?? null
+      if (expectedUid && subject !== expectedUid)
+        throw new SubjectMismatchError(expectedUid, subject)
+
+      return response.json() as Promise<ImportResponse>
     },
 
     async exportSnapshot(expectedUid, expectedSessionId) {

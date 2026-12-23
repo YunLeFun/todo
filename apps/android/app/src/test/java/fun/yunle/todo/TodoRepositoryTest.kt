@@ -110,6 +110,61 @@ class TodoRepositoryTest {
     }
 
     @Test
+    fun deletingListWithDeleteTasksRemovesMemberTasksAndKeepsOtherTasks() {
+        val repo = createRepository()
+        val list = repo.createList("临时清单")!!
+        val memberA = repo.createTask(title = "成员A", listId = list.id)!!
+        val memberB = repo.createTask(title = "成员B", listId = list.id)!!
+        val other = repo.createTask(title = "保留任务")!!
+
+        assertFalse(repo.deleteList(list.id, deleteTasks = true, expectedUid = "other-uid"))
+        assertNotNull(repo.snapshot.value.lists.firstOrNull { it.id == list.id })
+        assertNotNull(repo.getTask(memberA.id))
+        assertNotNull(repo.getTask(memberB.id))
+
+        assertTrue(repo.deleteList(list.id, deleteTasks = true))
+        assertTrue(repo.snapshot.value.lists.isEmpty())
+        assertNull(repo.getTask(memberA.id))
+        assertNull(repo.getTask(memberB.id))
+        assertNotNull(repo.getTask(other.id))
+    }
+
+    @Test
+    fun batchTaskOperationsUpdateOnlyEligibleTasks() {
+        val repo = createRepository()
+        val today = java.time.LocalDate.of(2026, 12, 24)
+        val listA = repo.createList("A")!!
+        val listB = repo.createList("B")!!
+        val t1 = repo.createTask(title = "一", listId = listA.id)!!
+        val t2 = repo.createTask(title = "二", listId = null)!!
+        val t3 = repo.createTask(title = "三", listId = listB.id)!!
+
+        assertEquals(0, repo.batchMoveTasksToList(listOf(t1.id), "99999999-9999-4999-8999-999999999999"))
+        assertEquals(2, repo.batchMoveTasksToList(listOf(t1.id, t2.id, t3.id), listB.id))
+        assertEquals(listB.id, repo.getTask(t1.id)?.value?.listId)
+        assertEquals(listB.id, repo.getTask(t2.id)?.value?.listId)
+
+        assertEquals(2, repo.batchSetTasksImportant(listOf(t1.id, t2.id), true))
+        assertTrue(repo.getTask(t1.id)!!.value.isImportant)
+        assertTrue(repo.getTask(t2.id)!!.value.isImportant)
+        assertEquals(2, repo.batchSetTasksImportant(listOf(t1.id, t2.id), false))
+
+        assertEquals(2, repo.batchSetTasksMyDay(listOf(t1.id, t2.id), true, today))
+        assertTrue(repo.getTask(t1.id)!!.value.isInMyDay(today))
+        assertEquals(2, repo.batchSetTasksMyDay(listOf(t1.id, t2.id), false, today))
+
+        assertEquals(2, repo.batchSetTasksCompleted(listOf(t1.id, t2.id), true, today))
+        assertTrue(repo.getTask(t1.id)!!.value.isCompleted)
+        assertEquals(1, repo.batchSetTasksCompleted(listOf(t1.id), false, today))
+        assertTrue(!repo.getTask(t1.id)!!.value.isCompleted)
+
+        assertEquals(2, repo.batchDeleteTasks(listOf(t1.id, t3.id)))
+        assertNull(repo.getTask(t1.id))
+        assertNotNull(repo.getTask(t2.id))
+        assertNull(repo.getTask(t3.id))
+    }
+
+    @Test
     fun widgetTasksPrioritizeTodayAndOverdueBeforeFutureAndImportant() {
         val repo = createRepository()
         val todayKey = TodoDateUtils.todayKey()

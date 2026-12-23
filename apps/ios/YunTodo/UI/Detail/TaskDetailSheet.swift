@@ -764,6 +764,25 @@ struct TaskDetailSheet: View {
                         }
                         Button("取消", role: .cancel) {}
                     }
+                } footer: {
+                    let createdLabel = TodoTimestampFormatter.formatDetailTimestamp(task.createdAt)
+                    let updatedLabel = TodoTimestampFormatter.formatDetailTimestamp(task.updatedAt)
+                    if createdLabel != nil || updatedLabel != nil {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if let createdLabel {
+                                Text("创建于 \(createdLabel)")
+                                    .accessibilityIdentifier("task_detail_created_at")
+                            }
+                            if let updatedLabel {
+                                Text("更新于 \(updatedLabel)")
+                                    .accessibilityIdentifier("task_detail_updated_at")
+                            }
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .padding(.top, 4)
+                    }
                 }
             }
             .scrollDismissesKeyboard(.interactively)

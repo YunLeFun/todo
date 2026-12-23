@@ -117,8 +117,25 @@ export interface TodoRecord {
   kind: TodoRecordKind
   version: number
   value: TodoListValue | TodoTaskValue | null
+  createdAt?: string | null
   updatedAt: string
   deletedAt: string | null
+}
+
+export type TodoImportStatus = 'ready' | 'created' | 'existing' | 'conflict' | 'deleted' | 'missing_list' | 'limit_exceeded'
+
+export interface ImportMutationItem {
+  mutationId: string
+  id: string
+  kind: TodoRecordKind
+  version: 0
+  value: TodoListValue | TodoTaskValue
+  createdAt?: string | null
+  updatedAt?: string | null
+}
+
+export interface ImportResponse {
+  items: Array<{ id: string, status: TodoImportStatus }>
 }
 
 export interface QueuedMutation {

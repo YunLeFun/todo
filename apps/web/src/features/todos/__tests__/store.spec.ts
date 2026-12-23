@@ -1100,15 +1100,47 @@ describe('useTodoStore', () => {
     const storage = createMemoryStorage()
     const groupStorage = createMemoryGroupStorage()
     const pushed: unknown[] = []
+    let authedUid: string | null = null
+    const remoteRecords = new Map<string, TodoRecord>()
+    let remoteSeq = 0
     const apiClient = createTodoApiClient({
       apiOrigin: 'https://todo-api.yunle.fun',
       tokenManager: {
         getAccessToken: async () => 'tok',
       },
-      fetchImpl: async (input) => {
+      fetchImpl: async (input, init) => {
         const url = String(input)
         if (url.includes('/v1/todos/export'))
           throw new Error('network error')
+        if (url.includes('/v1/todos/import/apply')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            mutations: Array<{
+              id: string
+              kind: 'list' | 'task'
+              value: TodoRecord['value']
+              createdAt?: string
+              updatedAt?: string
+            }>
+          }
+          const items = body.mutations.map((m) => {
+            const id = m.id.toLowerCase()
+            remoteSeq += 1
+            remoteRecords.set(id, {
+              id,
+              kind: m.kind,
+              version: 1,
+              value: m.value,
+              createdAt: m.createdAt ?? '2026-12-04T09:00:00.000Z',
+              updatedAt: m.updatedAt ?? '2026-12-04T09:00:00.000Z',
+              deletedAt: null,
+            })
+            return { id, status: 'created' }
+          })
+          return new Response(JSON.stringify({ items }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json', 'Yunle-Todo-Subject': authedUid ?? 'uid-restore' },
+          })
+        }
         if (url.includes('/v1/todos/mutations')) {
           pushed.push(url)
           return Response.json({
@@ -1122,11 +1154,19 @@ describe('useTodoStore', () => {
             },
           })
         }
-        return Response.json({ records: [], cursor: '0', hasMore: false })
+        return new Response(JSON.stringify({
+          records: [
+            ...remoteRecords.values(),
+          ],
+          cursor: String(remoteSeq),
+          hasMore: false,
+        }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Yunle-Todo-Subject': authedUid ?? 'uid-restore' },
+        })
       },
     })
     const syncEngine = createSyncEngine({ storage, apiClient })
-    let authedUid: string | null = null
     let online = false
 
     const pinia = createPinia()
@@ -1669,8 +1709,97 @@ describe('useTodoStore', () => {
     expect(store.tasks.find(t => t.id === overdueOne.id)?.value.dueDateTime?.dateTime).toContain(yesterday)
     expect(store.tasks.find(t => t.id === overdueTwo.id)?.value.dueDateTime?.dateTime).toContain(twoDaysAgo)
 
+    // Batch actions & deleteList with deleteTasks
+    const movedCount = await store.batchMoveTasksToList([overdueOne.id, overdueTwo.id], listB!.id)
+    expect(movedCount).toBe(2)
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.listId).toBe(listB!.id)
+    expect(await store.batchMoveTasksToList([overdueOne.id], listB!.id)).toBe(0)
+
+    expect(await store.batchSetTasksImportant([overdueOne.id, overdueTwo.id], true)).toBe(2)
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.importance).toBe('high')
+    expect(await store.batchSetTasksImportant([overdueOne.id, overdueTwo.id], false)).toBe(2)
+
+    expect(await store.batchSetTasksMyDay([overdueOne.id, overdueTwo.id], true)).toBe(2)
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.myDayDate).toBe(today)
+    expect(await store.batchSetTasksMyDay([overdueOne.id, overdueTwo.id], false)).toBe(2)
+
+    expect(await store.batchSetTasksCompleted([overdueOne.id, overdueTwo.id], true)).toBe(2)
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.status).toBe('completed')
+    expect(await store.batchSetTasksCompleted([overdueOne.id], false)).toBe(1)
+    expect(store.tasks.find(t => t.id === overdueOne.id)?.value.status).toBe('notStarted')
+
+    // Deleting list with deleteTasks removes member tasks before deleting the list
+    const memberCountBefore = store.tasks.filter(t => t.value.listId === listB!.id).length
+    expect(memberCountBefore).toBeGreaterThanOrEqual(2)
+    await store.deleteList(listB!.id, { deleteTasks: true })
+    expect(store.lists.some(l => l.id === listB!.id)).toBe(false)
+    expect(store.tasks.some(t => t.value.listId === listB!.id)).toBe(false)
+
+    // Batch delete remaining task
+    const futureId = futureTask.id
+    expect(await store.batchDeleteTasks([futureId])).toBe(1)
+    expect(store.tasks.some(t => t.id === futureId)).toBe(false)
+
     // Restore default strategy for subsequent tests
     store.setMyDayDisplayStrategy('includeOverdue')
+  })
+
+  it('rejects dangling batch move and stale deleteList purge against shared storage', async () => {
+    setActivePinia(createPinia())
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.refreshFromStorage()
+    await store.createList('清单A')
+    await store.createList('清单B')
+    const listA = store.lists.find(l => l.title === '清单A')!
+    const listB = store.lists.find(l => l.title === '清单B')!
+    await store.createTask({ title: '任务1', listId: listA.id })
+    await store.createTask({ title: '任务2', listId: listA.id })
+    const task1 = store.tasks.find(t => t.value.title === '任务1')!
+    const task2 = store.tasks.find(t => t.value.title === '任务2')!
+
+    // Simulate another tab moving task1 from A -> B in storage before stale store runs deleteList(A, { deleteTasks: true })
+    const persistedT1 = (await storage.getRecord?.('guest', task1.id))!
+    await storage.putRecords('guest', [
+      {
+        ...persistedT1,
+        version: persistedT1.version + 1,
+        value: { ...(persistedT1.value as import('@/features/sync').TodoTaskValue), listId: listB.id },
+      },
+    ])
+    await store.deleteList(listA.id, { deleteTasks: true })
+    const afterPurgeT1 = await storage.getRecord?.('guest', task1.id)
+    expect(afterPurgeT1?.deletedAt).toBeNull()
+    expect((afterPurgeT1?.value as Record<string, unknown>)?.listId).toBe(listB.id)
+    expect((await storage.getRecord?.('guest', task2.id))?.deletedAt).not.toBeNull()
+
+    // Simulate another tab deleting destination listB before batchMoveTasksToList
+    const persistedB = (await storage.getRecord?.('guest', listB.id))!
+    await storage.putRecords('guest', [
+      {
+        ...persistedB,
+        version: persistedB.version + 1,
+        value: null,
+        deletedAt: new Date().toISOString(),
+      },
+    ])
+    await store.refreshFromStorage()
+    await store.createTask({ title: '待移任务' })
+    const newTask = store.tasks.find(t => t.value.title === '待移任务')!
+    expect(await store.batchMoveTasksToList([newTask.id], listB.id)).toBe(0)
   })
 
   it('reorders checklist items by selector while preserving checked state and metadata', async () => {
@@ -1764,5 +1893,170 @@ describe('useTodoStore', () => {
     expect(await store.reorderChecklistItems('task-reorder-no-id', { displayName: '甲', occurrence: 1 }, 0)).toBe(true)
     const noIdTask = store.tasks.find(t => t.id === 'task-reorder-no-id')!
     expect(noIdTask.value.checklistItems?.map(s => s.isChecked)).toEqual([true, false, false])
+  })
+
+  it('guards recurring batch completion, persisted-storage deleteList/batchMove races, deferred publishing, and expectedUid', async () => {
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await store.switchPartition(null)
+
+    const today = store.todayKey
+
+    // 1. batchSetTasksCompleted keeps recurring completion atomic when child write fails.
+    await store.createTask({
+      title: '循环批量任务',
+      dueDate: today,
+      recurrence: {
+        pattern: { type: 'daily', interval: 1 },
+        range: { type: 'noEnd', startDate: today },
+      },
+    })
+    const recurringTask = store.tasks.find(t => t.value.title === '循环批量任务')!
+    const realBatch = syncEngine.enqueueMutationBatch
+    let failOnce = true
+    syncEngine.enqueueMutationBatch = async (uid, inputs, opts) => {
+      if (failOnce && inputs.length === 2 && inputs[0]?.id === recurringTask.id) {
+        failOnce = false
+        throw new Error('simulated child write failure')
+      }
+      return realBatch(uid, inputs, opts)
+    }
+    await expect(store.batchSetTasksCompleted([recurringTask.id], true)).rejects.toThrow('simulated child write failure')
+    syncEngine.enqueueMutationBatch = realBatch
+    expect(store.tasks.find(t => t.id === recurringTask.id)?.value.status).toBe('notStarted')
+    expect(store.tasks.filter(t => t.value.title === '循环批量任务')).toHaveLength(1)
+
+    const completedCount = await store.batchSetTasksCompleted([recurringTask.id], true)
+    expect(completedCount).toBe(1)
+    expect(store.tasks.find(t => t.id === recurringTask.id)?.value.status).toBe('completed')
+    expect(store.tasks.filter(t => t.value.title === '循环批量任务')).toHaveLength(2)
+
+    // 2a. deleteList trusts persisted storage when another tab moved the last task out.
+    await store.createList('已空清单')
+    const emptyViaTab = store.lists.find(l => l.title === '已空清单')!
+    await store.createTask({ title: '被移出的待办', listId: emptyViaTab.id })
+    const movedOutTask = store.tasks.find(t => t.value.title === '被移出的待办')!
+    const persistedMovedOut = (await storage.getRecord!('guest', movedOutTask.id))!
+    await storage.putRecords('guest', [
+      {
+        ...persistedMovedOut,
+        version: persistedMovedOut.version + 1,
+        value: { ...(persistedMovedOut.value as unknown as Record<string, unknown>), listId: null } as unknown as TodoRecord['value'],
+      },
+    ])
+    // Cache is intentionally stale (still thinks movedOutTask is inside emptyViaTab).
+    await store.deleteList(emptyViaTab.id)
+    expect(store.lists.find(l => l.id === emptyViaTab.id)).toBeUndefined()
+    expect(await storage.getRecord!('guest', movedOutTask.id)).toMatchObject({ deletedAt: null })
+
+    // 2b. deleteList without flags refuses when another tab moved a task into storage.
+    await store.createList('被迁入清单')
+    const filledViaTab = store.lists.find(l => l.title === '被迁入清单')!
+    await store.createTask({ title: '外部迁入任务' })
+    const movedInTask = store.tasks.find(t => t.value.title === '外部迁入任务')!
+    const persistedMovedIn = (await storage.getRecord!('guest', movedInTask.id))!
+    await storage.putRecords('guest', [
+      {
+        ...persistedMovedIn,
+        version: persistedMovedIn.version + 1,
+        value: { ...(persistedMovedIn.value as unknown as Record<string, unknown>), listId: filledViaTab.id } as unknown as TodoRecord['value'],
+      },
+    ])
+    await store.deleteList(filledViaTab.id)
+    expect(store.lists.find(l => l.id === filledViaTab.id)).toBeTruthy()
+    expect(await storage.getRecord!('guest', filledViaTab.id)).toMatchObject({ deletedAt: null })
+
+    // 2c. deleteList with deleteTasks skips a task concurrently moved out of the list in storage.
+    await store.createList('并发删清单')
+    const purgeRaceList = store.lists.find(l => l.title === '并发删清单')!
+    await store.createTask({ title: '并发逃逸任务', listId: purgeRaceList.id })
+    const escapeTask = store.tasks.find(t => t.value.title === '并发逃逸任务')!
+    let movedBeforePurge = false
+    syncEngine.enqueueMutationBatch = async (uid, inputs, opts) => {
+      if (!movedBeforePurge && inputs.some(i => i.id === purgeRaceList.id)) {
+        movedBeforePurge = true
+        const rec = (await storage.getRecord!(uid, escapeTask.id))!
+        await storage.putRecords(uid, [
+          {
+            ...rec,
+            version: rec.version + 1,
+            value: { ...(rec.value as unknown as Record<string, unknown>), listId: null } as unknown as TodoRecord['value'],
+          },
+        ])
+      }
+      return realBatch(uid, inputs, opts)
+    }
+    await store.deleteList(purgeRaceList.id, { deleteTasks: true })
+    syncEngine.enqueueMutationBatch = realBatch
+    expect(store.lists.find(l => l.id === purgeRaceList.id)).toBeUndefined()
+    expect((await storage.getRecord!('guest', escapeTask.id))?.deletedAt).toBeNull()
+
+    // 3. batchMoveTasksToList refuses moving into a list deleted concurrently right before write.
+    await store.createList('即将被删目标')
+    const dyingTarget = store.lists.find(l => l.title === '即将被删目标')!
+    store.activeNav = { type: 'smart', key: 'inbox' }
+    await store.createTask({ title: '待移动任务' })
+    const movingTask = store.tasks.find(t => t.value.title === '待移动任务')!
+    let deletedTargetBeforeMove = false
+    syncEngine.enqueueMutationBatch = async (uid, inputs, opts) => {
+      if (!deletedTargetBeforeMove && inputs[0]?.id === movingTask.id && inputs[0]?.requireActiveListId === dyingTarget.id) {
+        deletedTargetBeforeMove = true
+        const rec = (await storage.getRecord!(uid, dyingTarget.id))!
+        await storage.putRecords(uid, [
+          {
+            ...rec,
+            version: rec.version + 1,
+            value: null,
+            deletedAt: new Date().toISOString(),
+          },
+        ])
+      }
+      return realBatch(uid, inputs, opts)
+    }
+    expect(await store.batchMoveTasksToList([movingTask.id], dyingTarget.id)).toBe(0)
+    syncEngine.enqueueMutationBatch = realBatch
+    expect((await storage.getRecord!('guest', movingTask.id))?.value).toMatchObject({ title: '待移动任务' })
+    expect(((await storage.getRecord!('guest', movingTask.id))?.value as { listId?: string | null })?.listId ?? null).toBeNull()
+
+    // 4. publishDeferredBatch does not overwrite newer concurrent edits/deletes on earlier batch item.
+    await store.createTask({ title: '任务A' })
+    await store.createTask({ title: '任务B' })
+    const taskA = store.tasks.find(t => t.value.title === '任务A')!
+    const taskB = store.tasks.find(t => t.value.title === '任务B')!
+    const realEnqueue = syncEngine.enqueueMutation
+    let editedADuringB = false
+    syncEngine.enqueueMutation = (async (uid: string, input: Parameters<typeof realEnqueue>[1], opts?: Parameters<typeof realEnqueue>[2]) => {
+      if (!editedADuringB && input.id === taskB.id) {
+        editedADuringB = true
+        await store.updateTask(taskA.id, { title: '任务A新标题' })
+      }
+      return realEnqueue(uid, input, opts)
+    }) as typeof syncEngine.enqueueMutation
+    await store.batchSetTasksImportant([taskA.id, taskB.id], true)
+    syncEngine.enqueueMutation = realEnqueue
+    expect(store.tasks.find(t => t.id === taskA.id)?.value.title).toBe('任务A新标题')
+    expect(store.tasks.find(t => t.id === taskA.id)?.value.importance).toBe('high')
+    expect(store.tasks.find(t => t.id === taskB.id)?.value.importance).toBe('high')
+
+    // 5. deleteList with mismatched expectedUid aborts cleanly.
+    await store.createList('受保护清单')
+    const protectedList = store.lists.find(l => l.title === '受保护清单')!
+    await store.deleteList(protectedList.id, { deleteTasks: true, expectedUid: 'other-account' })
+    expect(store.lists.find(l => l.id === protectedList.id)).toBeTruthy()
   })
 })

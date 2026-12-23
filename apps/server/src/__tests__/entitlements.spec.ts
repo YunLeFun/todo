@@ -40,7 +40,11 @@ const MIGRATION_0011 = readFileSync(
   fileURLToPath(new URL('../../migrations/0011_todo_mutations_retention.sql', import.meta.url).href),
   'utf8',
 )
-const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}\n\n${MIGRATION_0004}\n\n${MIGRATION_0011}`
+const MIGRATION_0012 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
+  'utf8',
+)
+const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0003}\n\n${MIGRATION_0004}\n\n${MIGRATION_0011}\n\n${MIGRATION_0012}`
 
 const TEST_KEY = 'test-entitlements-encryption-key-at-least-32-bytes!'
 

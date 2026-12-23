@@ -57,6 +57,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -70,12 +71,14 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
@@ -130,6 +133,7 @@ import `fun`.yunle.todo.ui.shared.SharedListPane
 import `fun`.yunle.todo.auth.AuthStatus
 import `fun`.yunle.todo.auth.TodoAuthManager
 import `fun`.yunle.todo.config.TodoConfig
+import `fun`.yunle.todo.data.model.CompletedCleanupTimestampHelper
 import `fun`.yunle.todo.data.DueTone
 import `fun`.yunle.todo.data.PlannedHorizon
 import `fun`.yunle.todo.data.BackupImportOutcome
@@ -195,6 +199,7 @@ enum class TodoSortMode(val key: String, val label: String) {
     DUE_DATE("due", "按截止日期"),
     IMPORTANCE("importance", "按重要性"),
     UPDATED("updated", "按最近更新"),
+    CREATED("created", "按创建时间"),
     ;
 
     companion object {
@@ -310,8 +315,16 @@ fun TodoHomeScreen(
     }
     var showCreateListDialog by rememberSaveable { mutableStateOf(false) }
     var managingListId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeleteListId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeleteOriginUid by rememberSaveable { mutableStateOf<String?>(null) }
     var showSyncSheet by rememberSaveable { mutableStateOf(false) }
     var showMyDaySuggestions by rememberSaveable { mutableStateOf(false) }
+    var isMultiSelectMode by rememberSaveable { mutableStateOf(false) }
+    var selectedTaskIds by remember { mutableStateOf(emptySet<String>()) }
+    var addExistingTargetListId by rememberSaveable { mutableStateOf<String?>(null) }
+    var showBatchMoveSheet by rememberSaveable { mutableStateOf(false) }
+    var showBatchDeleteConfirm by rememberSaveable { mutableStateOf(false) }
+    var isBatchActionBusy by remember { mutableStateOf(false) }
     var showSmartAddSheet by rememberSaveable { mutableStateOf(false) }
     var smartAddInitialText by rememberSaveable { mutableStateOf("") }
     var smartAddOwnerUid by rememberSaveable { mutableStateOf<String?>(null) }
@@ -438,6 +451,14 @@ fun TodoHomeScreen(
                 isAuthenticated = authSnapshot.status == AuthStatus.AUTHENTICATED,
             )
             editingTaskId = null
+            pendingDeleteListId = null
+            pendingDeleteOriginUid = null
+            managingListId = null
+            addExistingTargetListId = null
+            isMultiSelectMode = false
+            selectedTaskIds = emptySet()
+            showBatchMoveSheet = false
+            showBatchDeleteConfirm = false
             filterKey = resolved.filterKey
             isShowingListsOverview = resolved.showListsOverview
             pendingStartupSharedListId = resolved.pendingSharedListId
@@ -498,6 +519,11 @@ fun TodoHomeScreen(
 
     LaunchedEffect(filterKey, snapshot.activeUid) {
         tagFilter = TodoTagHelper.TagFilter.All
+        isMultiSelectMode = false
+        selectedTaskIds = emptySet()
+        showBatchMoveSheet = false
+        showBatchDeleteConfirm = false
+        addExistingTargetListId = null
     }
 
     val todayKey = TodoDateUtils.todayKey(today)
@@ -576,6 +602,47 @@ fun TodoHomeScreen(
         filteredTasks
             .filter { it.value.isCompleted }
             .sortedByDescending { it.updatedAt }
+    }
+
+    val visibleSelectableTaskIds = remember(activeTasks, completedTasks, showCompleted) {
+        buildList {
+            activeTasks.forEach { add(it.id) }
+            if (showCompleted) {
+                completedTasks.forEach { add(it.id) }
+            }
+        }
+    }
+
+    LaunchedEffect(visibleSelectableTaskIds, isMultiSelectMode) {
+        if (isMultiSelectMode) {
+            val allowed = visibleSelectableTaskIds.toSet()
+            val pruned = selectedTaskIds.intersect(allowed)
+            if (pruned != selectedTaskIds) {
+                selectedTaskIds = pruned
+            }
+        }
+    }
+
+    fun exitMultiSelect() {
+        isMultiSelectMode = false
+        selectedTaskIds = emptySet()
+        showBatchMoveSheet = false
+        showBatchDeleteConfirm = false
+    }
+
+    fun toggleTaskSelection(taskId: String) {
+        selectedTaskIds = if (taskId in selectedTaskIds) {
+            selectedTaskIds - taskId
+        } else {
+            selectedTaskIds + taskId
+        }
+    }
+
+    fun showBatchFeedback(message: String) {
+        scope.launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(message = message, duration = SnackbarDuration.Short)
+        }
     }
 
     val plannedSections = remember(activeTasks, activeFilter, isSearching, sortMode, today) {
@@ -778,8 +845,10 @@ fun TodoHomeScreen(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isExpanded = maxWidth >= 600.dp
 
-        BackHandler(enabled = !isExpanded && !isShowingListsOverview) {
-            if (isSearchOpen) {
+        BackHandler(enabled = isMultiSelectMode || (!isExpanded && !isShowingListsOverview)) {
+            if (isMultiSelectMode) {
+                exitMultiSelect()
+            } else if (isSearchOpen) {
                 isSearchOpen = false
                 searchQuery = ""
             } else {
@@ -909,6 +978,94 @@ fun TodoHomeScreen(
                         onSearchQueryChange = { searchQuery = it },
                         onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
+                        onOpenAddExisting = { listId -> addExistingTargetListId = listId },
+                        isMultiSelectMode = isMultiSelectMode,
+                        selectedTaskIds = selectedTaskIds,
+                        visibleSelectableTaskIds = visibleSelectableTaskIds,
+                        onEnterMultiSelect = { preselectedId ->
+                            isMultiSelectMode = true
+                            selectedTaskIds = preselectedId?.let { setOf(it) } ?: emptySet()
+                        },
+                        onExitMultiSelect = ::exitMultiSelect,
+                        onToggleSelectTask = ::toggleTaskSelection,
+                        onToggleSelectAll = {
+                            val allSet = visibleSelectableTaskIds.toSet()
+                            selectedTaskIds = if (allSet.isNotEmpty() && selectedTaskIds.containsAll(allSet)) {
+                                emptySet()
+                            } else {
+                                allSet
+                            }
+                        },
+                        onBatchToggleCompleted = {
+                            if (!isBatchActionBusy && selectedTaskIds.isNotEmpty()) {
+                                val ids = selectedTaskIds.toList()
+                                val originUid = snapshot.activeUid
+                                val targets = snapshot.tasks.filter { it.id in selectedTaskIds }
+                                if (targets.isNotEmpty()) {
+                                    val markCompleted = targets.any { !it.value.isCompleted }
+                                    isBatchActionBusy = true
+                                    scope.launch {
+                                        val count = withContext(Dispatchers.IO) {
+                                            repository.batchSetTasksCompleted(ids, markCompleted, today, expectedUid = originUid)
+                                        }
+                                        isBatchActionBusy = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        exitMultiSelect()
+                                        if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                            showBatchFeedback(if (markCompleted) "已标记完成 $count 条待办" else "已将 $count 条待办标为未完成")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onOpenBatchMove = { showBatchMoveSheet = true },
+                        onBatchToggleMyDay = {
+                            if (!isBatchActionBusy && selectedTaskIds.isNotEmpty()) {
+                                val ids = selectedTaskIds.toList()
+                                val originUid = snapshot.activeUid
+                                val targets = snapshot.tasks.filter { it.id in selectedTaskIds }
+                                if (targets.isNotEmpty()) {
+                                    val addToMyDay = targets.any { !it.value.isInMyDay(today) }
+                                    isBatchActionBusy = true
+                                    scope.launch {
+                                        val count = withContext(Dispatchers.IO) {
+                                            repository.batchSetTasksMyDay(ids, addToMyDay, today, expectedUid = originUid)
+                                        }
+                                        isBatchActionBusy = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        exitMultiSelect()
+                                        if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                            showBatchFeedback(if (addToMyDay) "已将 $count 条待办加入「我的一天」" else "已将 $count 条待办移出「我的一天」")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onBatchToggleImportant = {
+                            if (!isBatchActionBusy && selectedTaskIds.isNotEmpty()) {
+                                val ids = selectedTaskIds.toList()
+                                val originUid = snapshot.activeUid
+                                val targets = snapshot.tasks.filter { it.id in selectedTaskIds }
+                                if (targets.isNotEmpty()) {
+                                    val markImportant = targets.any { !it.value.isImportant }
+                                    isBatchActionBusy = true
+                                    scope.launch {
+                                        val count = withContext(Dispatchers.IO) {
+                                            repository.batchSetTasksImportant(ids, markImportant, expectedUid = originUid)
+                                        }
+                                        isBatchActionBusy = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        exitMultiSelect()
+                                        if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                            showBatchFeedback(if (markImportant) "已将 $count 条待办标为重要" else "已取消 $count 条待办的重要标记")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onRequestBatchDelete = {
+                            if (selectedTaskIds.isNotEmpty()) showBatchDeleteConfirm = true
+                        },
                         onOpenSyncSheet = { showSyncSheet = true },
                         onOpenMyDaySuggestions = { showMyDaySuggestions = true },
                         onToggleShowCompleted = { showCompleted = !showCompleted },
@@ -1079,6 +1236,94 @@ fun TodoHomeScreen(
                         onSearchQueryChange = { searchQuery = it },
                         onSortModeChange = { sortModeKey = it.key },
                         onManageActiveList = { listId -> managingListId = listId },
+                        onOpenAddExisting = { listId -> addExistingTargetListId = listId },
+                        isMultiSelectMode = isMultiSelectMode,
+                        selectedTaskIds = selectedTaskIds,
+                        visibleSelectableTaskIds = visibleSelectableTaskIds,
+                        onEnterMultiSelect = { preselectedId ->
+                            isMultiSelectMode = true
+                            selectedTaskIds = preselectedId?.let { setOf(it) } ?: emptySet()
+                        },
+                        onExitMultiSelect = ::exitMultiSelect,
+                        onToggleSelectTask = ::toggleTaskSelection,
+                        onToggleSelectAll = {
+                            val allSet = visibleSelectableTaskIds.toSet()
+                            selectedTaskIds = if (allSet.isNotEmpty() && selectedTaskIds.containsAll(allSet)) {
+                                emptySet()
+                            } else {
+                                allSet
+                            }
+                        },
+                        onBatchToggleCompleted = {
+                            if (!isBatchActionBusy && selectedTaskIds.isNotEmpty()) {
+                                val ids = selectedTaskIds.toList()
+                                val originUid = snapshot.activeUid
+                                val targets = snapshot.tasks.filter { it.id in selectedTaskIds }
+                                if (targets.isNotEmpty()) {
+                                    val markCompleted = targets.any { !it.value.isCompleted }
+                                    isBatchActionBusy = true
+                                    scope.launch {
+                                        val count = withContext(Dispatchers.IO) {
+                                            repository.batchSetTasksCompleted(ids, markCompleted, today, expectedUid = originUid)
+                                        }
+                                        isBatchActionBusy = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        exitMultiSelect()
+                                        if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                            showBatchFeedback(if (markCompleted) "已标记完成 $count 条待办" else "已将 $count 条待办标为未完成")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onOpenBatchMove = { showBatchMoveSheet = true },
+                        onBatchToggleMyDay = {
+                            if (!isBatchActionBusy && selectedTaskIds.isNotEmpty()) {
+                                val ids = selectedTaskIds.toList()
+                                val originUid = snapshot.activeUid
+                                val targets = snapshot.tasks.filter { it.id in selectedTaskIds }
+                                if (targets.isNotEmpty()) {
+                                    val addToMyDay = targets.any { !it.value.isInMyDay(today) }
+                                    isBatchActionBusy = true
+                                    scope.launch {
+                                        val count = withContext(Dispatchers.IO) {
+                                            repository.batchSetTasksMyDay(ids, addToMyDay, today, expectedUid = originUid)
+                                        }
+                                        isBatchActionBusy = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        exitMultiSelect()
+                                        if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                            showBatchFeedback(if (addToMyDay) "已将 $count 条待办加入「我的一天」" else "已将 $count 条待办移出「我的一天」")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onBatchToggleImportant = {
+                            if (!isBatchActionBusy && selectedTaskIds.isNotEmpty()) {
+                                val ids = selectedTaskIds.toList()
+                                val originUid = snapshot.activeUid
+                                val targets = snapshot.tasks.filter { it.id in selectedTaskIds }
+                                if (targets.isNotEmpty()) {
+                                    val markImportant = targets.any { !it.value.isImportant }
+                                    isBatchActionBusy = true
+                                    scope.launch {
+                                        val count = withContext(Dispatchers.IO) {
+                                            repository.batchSetTasksImportant(ids, markImportant, expectedUid = originUid)
+                                        }
+                                        isBatchActionBusy = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        exitMultiSelect()
+                                        if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                            showBatchFeedback(if (markImportant) "已将 $count 条待办标为重要" else "已取消 $count 条待办的重要标记")
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onRequestBatchDelete = {
+                            if (selectedTaskIds.isNotEmpty()) showBatchDeleteConfirm = true
+                        },
                         onOpenSyncSheet = { showSyncSheet = true },
                         onOpenMyDaySuggestions = { showMyDaySuggestions = true },
                         onToggleShowCompleted = { showCompleted = !showCompleted },
@@ -1319,9 +1564,115 @@ fun TodoHomeScreen(
                     handleMoveTaskToList(actionMenuTask, listId)
                 },
                 onDelete = {
+                    val targetId = actionMenuTask.id
                     actionMenuTaskId = null
-                    repository.deleteTask(actionMenuTask.id)
+                    repository.deleteTask(targetId)
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                },
+                onEnterMultiSelect = {
+                    val targetId = actionMenuTask.id
+                    actionMenuTaskId = null
+                    isMultiSelectMode = true
+                    selectedTaskIds = setOf(targetId)
+                },
+            )
+        }
+
+        if (showBatchMoveSheet) {
+            BatchMoveToListSheet(
+                selectedCount = selectedTaskIds.size,
+                lists = snapshot.lists,
+                onDismiss = { showBatchMoveSheet = false },
+                onMoveToList = { targetListId ->
+                    if (!isBatchActionBusy) {
+                        val ids = selectedTaskIds.toList()
+                        val originUid = snapshot.activeUid
+                        showBatchMoveSheet = false
+                        isBatchActionBusy = true
+                        scope.launch {
+                            val count = withContext(Dispatchers.IO) {
+                                repository.batchMoveTasksToList(ids, targetListId, expectedUid = originUid)
+                            }
+                            isBatchActionBusy = false
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            exitMultiSelect()
+                            if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                val destName = targetListId?.let { repository.snapshot.value.listTitleById(it) } ?: "收集箱"
+                                showBatchFeedback("已将 $count 条待办移至「$destName」")
+                            }
+                        }
+                    }
+                },
+            )
+        }
+
+        if (showBatchDeleteConfirm && selectedTaskIds.isNotEmpty()) {
+            AlertDialog(
+                onDismissRequest = { showBatchDeleteConfirm = false },
+                title = { Text("删除选中的 ${selectedTaskIds.size} 条待办？") },
+                text = { Text("删除后将同步到其他设备，无法恢复。") },
+                confirmButton = {
+                    TextButton(
+                        enabled = !isBatchActionBusy,
+                        onClick = {
+                            if (!isBatchActionBusy) {
+                                val ids = selectedTaskIds.toList()
+                                val originUid = snapshot.activeUid
+                                showBatchDeleteConfirm = false
+                                isBatchActionBusy = true
+                                scope.launch {
+                                    val count = withContext(Dispatchers.IO) {
+                                        repository.batchDeleteTasks(ids, expectedUid = originUid)
+                                    }
+                                    isBatchActionBusy = false
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    exitMultiSelect()
+                                    if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                        showBatchFeedback("已删除 $count 条待办")
+                                    }
+                                }
+                            }
+                        },
+                    ) {
+                        Text("确认删除", color = MaterialTheme.colorScheme.error)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                        Text("取消")
+                    }
+                },
+            )
+        }
+
+        val addExistingList = addExistingTargetListId?.let { targetId ->
+            snapshot.lists.firstOrNull { it.id == targetId }
+        }
+        if (addExistingList != null) {
+            AddExistingTasksSheet(
+                targetList = addExistingList,
+                tasks = snapshot.tasks,
+                lists = snapshot.lists,
+                today = today,
+                onDismiss = { addExistingTargetListId = null },
+                onConfirmMove = { ids ->
+                    if (!isBatchActionBusy) {
+                        val originUid = snapshot.activeUid
+                        val targetListId = addExistingList.id
+                        val targetListTitle = addExistingList.value.title
+                        addExistingTargetListId = null
+                        isBatchActionBusy = true
+                        scope.launch {
+                            val count = withContext(Dispatchers.IO) {
+                                repository.batchMoveTasksToList(ids.toList(), targetListId, expectedUid = originUid)
+                            }
+                            isBatchActionBusy = false
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            if (count > 0 && repository.snapshot.value.activeUid == originUid) {
+                                showBatchFeedback("已将 $count 条待办移入「$targetListTitle」")
+                            }
+                        }
+                    }
                 },
             )
         }
@@ -1391,17 +1742,61 @@ fun TodoHomeScreen(
                     }
                 },
                 onDelete = {
-                    val deletingActive = filterKey == "list:${managingList.id}"
-                    repository.deleteList(managingList.id)
-                    if (deletingActive) {
-                        switchFilter("today")
-                        isSearchOpen = false
-                        searchQuery = ""
-                        if (!isExpanded) {
-                            isShowingListsOverview = true
+                    val targetId = managingList.id
+                    managingListId = null
+                    pendingDeleteListId = targetId
+                    pendingDeleteOriginUid = snapshot.activeUid
+                },
+            )
+        }
+
+        val pendingDeleteList = pendingDeleteListId?.let { id -> snapshot.lists.firstOrNull { it.id == id } }
+        if (pendingDeleteList != null) {
+            val memberCount = remember(snapshot.tasks, pendingDeleteList.id) {
+                snapshot.tasks.count { it.value.listId == pendingDeleteList.id }
+            }
+            DeleteListConfirmDialog(
+                listTitle = pendingDeleteList.value.title,
+                taskCount = memberCount,
+                onDismiss = {
+                    pendingDeleteListId = null
+                    pendingDeleteOriginUid = null
+                },
+                onConfirm = { deleteTasks ->
+                    if (isBatchActionBusy) return@DeleteListConfirmDialog
+                    val targetId = pendingDeleteList.id
+                    val targetTitle = pendingDeleteList.value.title
+                    val originUid = pendingDeleteOriginUid
+                    val deletingActive = filterKey == "list:$targetId"
+                    pendingDeleteListId = null
+                    pendingDeleteOriginUid = null
+                    if (originUid == null || originUid != snapshot.activeUid) return@DeleteListConfirmDialog
+                    scope.launch {
+                        isBatchActionBusy = true
+                        val deleted = try {
+                            withContext(Dispatchers.IO) {
+                                repository.deleteList(targetId, deleteTasks = deleteTasks, expectedUid = originUid)
+                            }
+                        } finally {
+                            isBatchActionBusy = false
+                        }
+                        if (deleted && repository.snapshot.value.activeUid == originUid) {
+                            if (deletingActive) {
+                                switchFilter("today")
+                                isSearchOpen = false
+                                searchQuery = ""
+                                if (!isExpanded) {
+                                    isShowingListsOverview = true
+                                }
+                            }
+                            val msg = when {
+                                memberCount > 0 && deleteTasks -> "已删除清单「$targetTitle」及其中 $memberCount 条待办"
+                                memberCount > 0 -> "已删除清单「$targetTitle」，$memberCount 条待办已移至收集箱"
+                                else -> "已删除清单「$targetTitle」"
+                            }
+                            showBatchFeedback(msg)
                         }
                     }
-                    managingListId = null
                 },
             )
         }
@@ -1645,6 +2040,19 @@ private fun TaskListPane(
     onSearchQueryChange: (String) -> Unit,
     onSortModeChange: (TodoSortMode) -> Unit,
     onManageActiveList: (String) -> Unit,
+    onOpenAddExisting: (String) -> Unit = {},
+    isMultiSelectMode: Boolean = false,
+    selectedTaskIds: Set<String> = emptySet(),
+    visibleSelectableTaskIds: List<String> = emptyList(),
+    onEnterMultiSelect: (preselectedTaskId: String?) -> Unit = {},
+    onExitMultiSelect: () -> Unit = {},
+    onToggleSelectTask: (String) -> Unit = {},
+    onToggleSelectAll: () -> Unit = {},
+    onBatchToggleCompleted: () -> Unit = {},
+    onOpenBatchMove: () -> Unit = {},
+    onBatchToggleMyDay: () -> Unit = {},
+    onBatchToggleImportant: () -> Unit = {},
+    onRequestBatchDelete: () -> Unit = {},
     onOpenSyncSheet: () -> Unit,
     onOpenMyDaySuggestions: () -> Unit,
     onToggleShowCompleted: () -> Unit,
@@ -1668,18 +2076,62 @@ private fun TaskListPane(
     var activeGroupQuickAddId by remember(activeFilter) { mutableStateOf<String?>(null) }
     var groupQuickAddTitle by remember(activeFilter) { mutableStateOf("") }
 
+    val allVisibleSelected = remember(visibleSelectableTaskIds, selectedTaskIds) {
+        visibleSelectableTaskIds.isNotEmpty() && selectedTaskIds.containsAll(visibleSelectableTaskIds)
+    }
+    val selectedTaskObjects = remember(activeTasks, completedTasks, selectedTaskIds) {
+        if (selectedTaskIds.isEmpty()) emptyList()
+        else (activeTasks + completedTasks).filter { it.id in selectedTaskIds }
+    }
+    val batchWillComplete = remember(selectedTaskObjects) {
+        selectedTaskObjects.any { !it.value.isCompleted }
+    }
+    val batchWillAddMyDay = remember(selectedTaskObjects, today) {
+        selectedTaskObjects.any { !it.value.isInMyDay(today) }
+    }
+    val batchWillMarkImportant = remember(selectedTaskObjects) {
+        selectedTaskObjects.any { !it.value.isImportant }
+    }
+
+    var quickAddDraftText by rememberSaveable { mutableStateOf("") }
+    var quickAddInMyDay by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Today) }
+    var quickAddDueToday by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Planned) }
+    var quickAddImportant by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Important) }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         bottomBar = {
-            DockedQuickAddBar(
-                activeFilter = activeFilter,
-                selectedTag = selectedTag,
-                availableTags = allWorkspaceTags,
-                onSubmit = onCreateTask,
-                onOpenSmartAdd = { text, clear -> onOpenSmartAdd(text, clear, selectedTag) },
-            )
+            if (isMultiSelectMode) {
+                MultiSelectBatchActionBar(
+                    selectedCount = selectedTaskIds.size,
+                    willComplete = batchWillComplete,
+                    willAddMyDay = batchWillAddMyDay,
+                    willMarkImportant = batchWillMarkImportant,
+                    onToggleComplete = onBatchToggleCompleted,
+                    onMove = onOpenBatchMove,
+                    onToggleMyDay = onBatchToggleMyDay,
+                    onToggleImportant = onBatchToggleImportant,
+                    onDelete = onRequestBatchDelete,
+                )
+            } else {
+                DockedQuickAddBar(
+                    activeFilter = activeFilter,
+                    selectedTag = selectedTag,
+                    availableTags = allWorkspaceTags,
+                    draftText = quickAddDraftText,
+                    onDraftTextChange = { quickAddDraftText = it },
+                    inMyDay = quickAddInMyDay,
+                    onInMyDayChange = { quickAddInMyDay = it },
+                    dueToday = quickAddDueToday,
+                    onDueTodayChange = { quickAddDueToday = it },
+                    important = quickAddImportant,
+                    onImportantChange = { quickAddImportant = it },
+                    onSubmit = onCreateTask,
+                    onOpenSmartAdd = { text, clear -> onOpenSmartAdd(text, clear, selectedTag) },
+                )
+            }
         },
     ) { innerPadding ->
         Column(
@@ -1688,7 +2140,41 @@ private fun TaskListPane(
                 .padding(innerPadding)
                 .statusBarsPadding(),
         ) {
-            Row(
+            if (isMultiSelectMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onExitMultiSelect,
+                            modifier = Modifier.testTag("android_multiselect_close"),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = "退出多选",
+                                tint = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Text(
+                            text = if (selectedTaskIds.isEmpty()) "请选择待办" else "已选 ${selectedTaskIds.size} 项",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onBackground,
+                        )
+                    }
+                    TextButton(
+                        enabled = visibleSelectableTaskIds.isNotEmpty(),
+                        onClick = onToggleSelectAll,
+                        modifier = Modifier.testTag("android_multiselect_select_all"),
+                    ) {
+                        Text(if (allVisibleSelected) "取消全选" else "全选")
+                    }
+                }
+            } else Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(
@@ -1837,57 +2323,83 @@ private fun TaskListPane(
                             modifier = Modifier.size(20.dp),
                         )
                     }
-                    Box {
-                        IconButton(onClick = { showSortMenu = true }) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_sort),
-                                contentDescription = "排序方式",
-                                tint = if (sortMode != TodoSortMode.DEFAULT) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(20.dp),
-                            )
-                        }
-                        DropdownMenu(
-                            expanded = showSortMenu,
-                            onDismissRequest = { showSortMenu = false },
-                        ) {
-                            TodoSortMode.entries.forEach { mode ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = mode.label,
-                                            fontWeight = if (mode == sortMode) FontWeight.SemiBold else FontWeight.Normal,
-                                            color = if (mode == sortMode) {
-                                                MaterialTheme.colorScheme.primary
-                                            } else {
-                                                MaterialTheme.colorScheme.onSurface
-                                            },
-                                        )
-                                    },
-                                    trailingIcon = if (mode == sortMode) {
-                                        {
-                                            Icon(
-                                                painter = painterResource(R.drawable.ic_check),
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(16.dp),
-                                            )
-                                        }
+                    if (!isMultiSelectMode) {
+                        Box {
+                            IconButton(onClick = { showSortMenu = true }) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_sort),
+                                    contentDescription = "排序方式",
+                                    tint = if (sortMode != TodoSortMode.DEFAULT) {
+                                        MaterialTheme.colorScheme.primary
                                     } else {
-                                        null
+                                        MaterialTheme.colorScheme.onSurfaceVariant
                                     },
-                                    onClick = {
-                                        onSortModeChange(mode)
-                                        showSortMenu = false
-                                    },
+                                    modifier = Modifier.size(20.dp),
                                 )
+                            }
+                            DropdownMenu(
+                                expanded = showSortMenu,
+                                onDismissRequest = { showSortMenu = false },
+                            ) {
+                                TodoSortMode.entries.forEach { mode ->
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                text = mode.label,
+                                                fontWeight = if (mode == sortMode) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (mode == sortMode) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                            )
+                                        },
+                                        trailingIcon = if (mode == sortMode) {
+                                            {
+                                                Icon(
+                                                    painter = painterResource(R.drawable.ic_check),
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp),
+                                                )
+                                            }
+                                        } else {
+                                            null
+                                        },
+                                        onClick = {
+                                            onSortModeChange(mode)
+                                            showSortMenu = false
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
+                    if (activeTasks.isNotEmpty() || (showCompleted && completedTasks.isNotEmpty())) {
+                        IconButton(
+                            onClick = { onEnterMultiSelect(null) },
+                            modifier = Modifier.testTag("android_multiselect_button"),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_checklist),
+                                contentDescription = "多选待办",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
+                    }
                     if (!isSearching && activeFilter is TodoFilter.CustomList) {
+                        IconButton(
+                            onClick = { onOpenAddExisting(activeFilter.listId) },
+                            modifier = Modifier.testTag("android_add_existing_tasks_button"),
+                        ) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_add),
+                                contentDescription = "添加已有待办",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                         IconButton(onClick = { onManageActiveList(activeFilter.listId) }) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_more_vert),
@@ -2036,6 +2548,15 @@ private fun TaskListPane(
                             TextButton(onClick = { onChangeTagFilter(TodoTagHelper.TagFilter.All) }) {
                                 Text("清除标签筛选")
                             }
+                        } else if (!isSearching && activeFilter is TodoFilter.CustomList) {
+                            OutlinedButton(
+                                onClick = { onOpenAddExisting(activeFilter.listId) },
+                                modifier = Modifier
+                                    .padding(top = 8.dp)
+                                    .testTag("android_empty_add_existing_tasks_button"),
+                            ) {
+                                Text("添加已有待办")
+                            }
                         }
                     }
                 }
@@ -2175,7 +2696,7 @@ private fun TaskListPane(
                             }
                             items(sectionTasks, key = { it.id }) { task ->
                                 SwipeToDeleteContainer(
-                                    enabled = true,
+                                    enabled = !isMultiSelectMode,
                                     onRequestDelete = { pendingDeleteTask = task },
                                     modifier = Modifier.animateItem(),
                                 ) {
@@ -2184,6 +2705,9 @@ private fun TaskListPane(
                                         listTitle = listTitleForTask(task),
                                         today = today,
                                         deferredError = deferredTaskErrors[task.id],
+                                        selectionMode = isMultiSelectMode,
+                                        isSelected = task.id in selectedTaskIds,
+                                        onToggleSelection = { onToggleSelectTask(task.id) },
                                         onToggleComplete = { onToggleComplete(task) },
                                         onToggleImportant = { onToggleImportant(task) },
                                         onClickTag = { tag ->
@@ -2309,7 +2833,7 @@ private fun TaskListPane(
                             }
                             items(bucket.items, key = { it.id }) { task ->
                                 SwipeToDeleteContainer(
-                                    enabled = true,
+                                    enabled = !isMultiSelectMode,
                                     onRequestDelete = { pendingDeleteTask = task },
                                     modifier = Modifier.animateItem(),
                                 ) {
@@ -2322,6 +2846,9 @@ private fun TaskListPane(
                                         },
                                         today = today,
                                         deferredError = deferredTaskErrors[task.id],
+                                        selectionMode = isMultiSelectMode,
+                                        isSelected = task.id in selectedTaskIds,
+                                        onToggleSelection = { onToggleSelectTask(task.id) },
                                         onToggleComplete = { onToggleComplete(task) },
                                         onToggleImportant = { onToggleImportant(task) },
                                         onClickTag = { tag ->
@@ -2336,14 +2863,15 @@ private fun TaskListPane(
                             }
                         }
                     } else {
-                        val showReorderControls = sortMode == TodoSortMode.MANUAL &&
+                        val showReorderControls = !isMultiSelectMode &&
+                            sortMode == TodoSortMode.MANUAL &&
                             activeFilter !is TodoFilter.Planned &&
                             !isSearching &&
                             tagFilter == TodoTagHelper.TagFilter.All &&
                             activeTasks.size > 1
                         itemsIndexed(activeTasks, key = { _, task -> task.id }) { index, task ->
                             SwipeToDeleteContainer(
-                                enabled = !showReorderControls,
+                                enabled = !isMultiSelectMode && !showReorderControls,
                                 onRequestDelete = { pendingDeleteTask = task },
                                 modifier = Modifier.animateItem(),
                             ) {
@@ -2356,6 +2884,9 @@ private fun TaskListPane(
                                     },
                                     today = today,
                                     deferredError = deferredTaskErrors[task.id],
+                                    selectionMode = isMultiSelectMode,
+                                    isSelected = task.id in selectedTaskIds,
+                                    onToggleSelection = { onToggleSelectTask(task.id) },
                                     onToggleComplete = { onToggleComplete(task) },
                                     onToggleImportant = { onToggleImportant(task) },
                                     onClickTag = { tag ->
@@ -2386,7 +2917,7 @@ private fun TaskListPane(
                         if (showCompleted) {
                             items(completedTasks, key = { it.id }) { task ->
                                 SwipeToDeleteContainer(
-                                    enabled = true,
+                                    enabled = !isMultiSelectMode,
                                     onRequestDelete = { pendingDeleteTask = task },
                                     modifier = Modifier.animateItem(),
                                 ) {
@@ -2399,6 +2930,9 @@ private fun TaskListPane(
                                         },
                                         today = today,
                                         deferredError = deferredTaskErrors[task.id],
+                                        selectionMode = isMultiSelectMode,
+                                        isSelected = task.id in selectedTaskIds,
+                                        onToggleSelection = { onToggleSelectTask(task.id) },
                                         onToggleComplete = { onToggleComplete(task) },
                                         onToggleImportant = { onToggleImportant(task) },
                                         onClickTag = { tag ->
@@ -2455,6 +2989,13 @@ internal fun matchesSearch(task: TodoTaskItem, listTitle: String?, query: String
     return task.value.checklistItems.any { it.displayName.contains(query, ignoreCase = true) }
 }
 
+private fun updatedEpochDescKey(task: TodoTaskItem): Long =
+    CompletedCleanupTimestampHelper.parseEpochMillis(task.updatedAt) ?: 0L
+
+private fun createdEpochDescKey(task: TodoTaskItem): Long =
+    CompletedCleanupTimestampHelper.parseEpochMillis(task.createdAt ?: task.updatedAt)
+        ?: updatedEpochDescKey(task)
+
 private fun sortActiveTasks(
     tasks: List<TodoTaskItem>,
     sortMode: TodoSortMode,
@@ -2465,25 +3006,36 @@ private fun sortActiveTasks(
         compareByDescending<TodoTaskItem> { it.value.matchesMyDayMode(myDayDisplayMode, today) }
             .thenBy { it.value.dueDateKey ?: "9999-99-99" }
             .thenByDescending { it.value.isImportant }
-            .thenByDescending { it.updatedAt },
+            .thenByDescending { updatedEpochDescKey(it) }
+            .thenBy { it.id },
     )
     TodoSortMode.MANUAL -> tasks.sortedWith(
         compareBy<TodoTaskItem> {
             it.value.sortOrder?.takeIf { order -> order.isFinite() } ?: Double.POSITIVE_INFINITY
         }
-            .thenByDescending { it.updatedAt },
+            .thenByDescending { updatedEpochDescKey(it) }
+            .thenBy { it.id },
     )
     TodoSortMode.DUE_DATE -> tasks.sortedWith(
         compareBy<TodoTaskItem> { it.value.dueDateKey ?: "9999-99-99" }
             .thenByDescending { it.value.isImportant }
-            .thenByDescending { it.updatedAt },
+            .thenByDescending { updatedEpochDescKey(it) }
+            .thenBy { it.id },
     )
     TodoSortMode.IMPORTANCE -> tasks.sortedWith(
         compareByDescending<TodoTaskItem> { it.value.isImportant }
             .thenBy { it.value.dueDateKey ?: "9999-99-99" }
-            .thenByDescending { it.updatedAt },
+            .thenByDescending { updatedEpochDescKey(it) }
+            .thenBy { it.id },
     )
-    TodoSortMode.UPDATED -> tasks.sortedByDescending { it.updatedAt }
+    TodoSortMode.UPDATED -> tasks.sortedWith(
+        compareByDescending<TodoTaskItem> { updatedEpochDescKey(it) }
+            .thenBy { it.id },
+    )
+    TodoSortMode.CREATED -> tasks.sortedWith(
+        compareByDescending<TodoTaskItem> { createdEpochDescKey(it) }
+            .thenBy { it.id },
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -2497,6 +3049,9 @@ internal fun TaskRowCard(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
     onClickTag: ((String) -> Unit)? = null,
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onToggleSelection: (() -> Unit)? = null,
     showReorderControls: Boolean = false,
     canMoveUp: Boolean = false,
     canMoveDown: Boolean = false,
@@ -2546,6 +3101,9 @@ internal fun TaskRowCard(
         onClick = onClick,
         onLongClick = onLongClick,
         hasMeta = hasMeta,
+        selectionMode = selectionMode,
+        isSelected = isSelected,
+        onToggleSelection = onToggleSelection,
         trailingControls = if (showReorderControls) {
             {
                 IconButton(
@@ -2747,18 +3305,19 @@ private fun DockedQuickAddBar(
     activeFilter: TodoFilter,
     selectedTag: String? = null,
     availableTags: List<String> = emptyList(),
+    draftText: String,
+    onDraftTextChange: (String) -> Unit,
+    inMyDay: Boolean,
+    onInMyDayChange: (Boolean) -> Unit,
+    dueToday: Boolean,
+    onDueTodayChange: (Boolean) -> Unit,
+    important: Boolean,
+    onImportantChange: (Boolean) -> Unit,
     onSubmit: (title: String, inMyDay: Boolean, dueToday: Boolean, important: Boolean, tags: List<String>) -> Unit,
     onOpenSmartAdd: (initialText: String, onClearInput: () -> Unit) -> Unit = { _, _ -> },
 ) {
-    var text by rememberSaveable { mutableStateOf("") }
+    val text = draftText
     var isFocused by remember { mutableStateOf(false) }
-    var inMyDay by remember(activeFilter) {
-        mutableStateOf(activeFilter is TodoFilter.Today)
-    }
-    var dueToday by remember(activeFilter) {
-        mutableStateOf(activeFilter is TodoFilter.Planned)
-    }
-    var important by remember(activeFilter) { mutableStateOf(activeFilter is TodoFilter.Important) }
 
     val parsedPreview = remember(text, selectedTag) {
         TodoTagHelper.parseQuickAddTags(text, selectedTag?.let { listOf(it) }.orEmpty())
@@ -2787,7 +3346,7 @@ private fun DockedQuickAddBar(
     fun submit() {
         if (trimmed.isEmpty() || titleTooLong) return
         onSubmit(trimmed, inMyDay, dueToday, important, parsedPreview.tags)
-        text = ""
+        onDraftTextChange("")
     }
 
     Surface(
@@ -2815,7 +3374,7 @@ private fun DockedQuickAddBar(
                         FilterChip(
                             selected = false,
                             onClick = {
-                                text = TodoTagHelper.applyTagAutocomplete(text, candidate)
+                                onDraftTextChange(TodoTagHelper.applyTagAutocomplete(text, candidate))
                             },
                             leadingIcon = {
                                 Box(
@@ -2841,7 +3400,7 @@ private fun DockedQuickAddBar(
                 ) {
                     FilterChip(
                         selected = inMyDay,
-                        onClick = { inMyDay = !inMyDay },
+                        onClick = { onInMyDayChange(!inMyDay) },
                         label = { Text("我的一天") },
                         leadingIcon = {
                             Icon(
@@ -2853,7 +3412,7 @@ private fun DockedQuickAddBar(
                     )
                     FilterChip(
                         selected = dueToday,
-                        onClick = { dueToday = !dueToday },
+                        onClick = { onDueTodayChange(!dueToday) },
                         label = { Text("今天截止") },
                         leadingIcon = {
                             Icon(
@@ -2865,7 +3424,7 @@ private fun DockedQuickAddBar(
                     )
                     FilterChip(
                         selected = important,
-                        onClick = { important = !important },
+                        onClick = { onImportantChange(!important) },
                         label = { Text("重要") },
                         leadingIcon = {
                             Icon(
@@ -2905,7 +3464,7 @@ private fun DockedQuickAddBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 IconButton(
-                    onClick = { onOpenSmartAdd(text) { text = "" } },
+                    onClick = { onOpenSmartAdd(text) { onDraftTextChange("") } },
                     modifier = Modifier.size(36.dp),
                 ) {
                     Icon(
@@ -2932,7 +3491,7 @@ private fun DockedQuickAddBar(
                     }
                     BasicTextField(
                         value = text,
-                        onValueChange = { text = it },
+                        onValueChange = { onDraftTextChange(it) },
                         singleLine = true,
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurface,
@@ -3158,7 +3717,6 @@ private fun ManageListDialog(
     var titleDirty by remember(list.id) { mutableStateOf(false) }
     var groupDirty by remember(list.id) { mutableStateOf(false) }
     var saveError by remember(list.id) { mutableStateOf<String?>(null) }
-    var confirmDelete by remember(list.id) { mutableStateOf(false) }
 
     LaunchedEffect(list.id, list.version, list.value.title, list.value.groupId) {
         if (!titleDirty) {
@@ -3288,16 +3846,10 @@ private fun ManageListDialog(
         dismissButton = {
             Row {
                 TextButton(
-                    onClick = {
-                        if (confirmDelete) {
-                            onDelete()
-                        } else {
-                            confirmDelete = true
-                        }
-                    },
+                    onClick = onDelete,
                 ) {
                     Text(
-                        text = if (confirmDelete) "确认删除" else "删除清单",
+                        text = "删除清单",
                         color = MaterialTheme.colorScheme.error,
                     )
                 }
@@ -4615,6 +5167,473 @@ private fun DataAndIntegrationsSheetContent(
     }
 }
 
+@Composable
+private fun MultiSelectBatchActionBar(
+    selectedCount: Int,
+    willComplete: Boolean,
+    willAddMyDay: Boolean,
+    willMarkImportant: Boolean,
+    onToggleComplete: () -> Unit,
+    onMove: () -> Unit,
+    onToggleMyDay: () -> Unit,
+    onToggleImportant: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val enabled = selectedCount > 0
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 3.dp,
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .testTag("android_multiselect_action_bar"),
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 6.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                BatchActionBarItem(
+                    iconRes = R.drawable.ic_check,
+                    label = if (willComplete) "完成" else "未完成",
+                    enabled = enabled,
+                    onClick = onToggleComplete,
+                    modifier = Modifier.testTag("android_batch_complete"),
+                )
+                BatchActionBarItem(
+                    iconRes = R.drawable.ic_folder,
+                    label = "移动",
+                    enabled = enabled,
+                    onClick = onMove,
+                    modifier = Modifier.testTag("android_batch_move"),
+                )
+                BatchActionBarItem(
+                    iconRes = R.drawable.ic_today,
+                    label = if (willAddMyDay) "今日" else "移出今日",
+                    enabled = enabled,
+                    onClick = onToggleMyDay,
+                    modifier = Modifier.testTag("android_batch_myday"),
+                )
+                BatchActionBarItem(
+                    iconRes = if (willMarkImportant) R.drawable.ic_star else R.drawable.ic_star_outline,
+                    label = if (willMarkImportant) "重要" else "取消星标",
+                    enabled = enabled,
+                    onClick = onToggleImportant,
+                    modifier = Modifier.testTag("android_batch_important"),
+                )
+                BatchActionBarItem(
+                    iconRes = R.drawable.ic_delete,
+                    label = "删除",
+                    enabled = enabled,
+                    tint = if (enabled) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+                    onClick = onDelete,
+                    modifier = Modifier.testTag("android_batch_delete"),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BatchActionBarItem(
+    iconRes: Int,
+    label: String,
+    enabled: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    tint: Color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Icon(
+            painter = painterResource(iconRes),
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(20.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            maxLines = 1,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun BatchMoveToListSheet(
+    selectedCount: Int,
+    lists: List<TodoListItem>,
+    onDismiss: () -> Unit,
+    onMoveToList: (String?) -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                text = "将选中的 $selectedCount 项移至…",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                modifier = Modifier.padding(bottom = 8.dp),
+            )
+            TextButton(
+                onClick = { onMoveToList(null) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("收集箱", modifier = Modifier.fillMaxWidth())
+            }
+            if (lists.isNotEmpty()) {
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+            }
+            LazyColumn(modifier = Modifier.height((lists.size * 52).coerceAtMost(320).dp)) {
+                items(lists, key = { it.id }) { list ->
+                    TextButton(
+                        onClick = { onMoveToList(list.id) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = list.value.title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DeleteListConfirmDialog(
+    listTitle: String,
+    taskCount: Int,
+    onDismiss: () -> Unit,
+    onConfirm: (deleteTasks: Boolean) -> Unit,
+) {
+    var deleteTasks by remember(listTitle, taskCount) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("删除清单「$listTitle」？") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (taskCount > 0) {
+                    Text(
+                        text = "该清单下还有 $taskCount 条待办（含已完成），请选择处理方式：",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (!deleteTasks) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { deleteTasks = false }
+                            .testTag("android_delete_list_move_option"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                        ) {
+                            RadioButton(selected = !deleteTasks, onClick = { deleteTasks = false })
+                            Column {
+                                Text("仅删除清单（待办移至收集箱）", style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
+                                Text("保留所有待办，自动移回收集箱并同步。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (deleteTasks) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { deleteTasks = true }
+                            .testTag("android_delete_list_purge_option"),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp),
+                        ) {
+                            RadioButton(selected = deleteTasks, onClick = { deleteTasks = true })
+                            Column {
+                                Text(
+                                    "同时删除清单与这 $taskCount 条待办",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                    color = MaterialTheme.colorScheme.error,
+                                )
+                                Text(
+                                    "清单内的所有待办（含已完成）将被永久删除并同步到云端，无法恢复。",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "删除操作会同步到云端，确认后无法恢复该清单。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onConfirm(taskCount > 0 && deleteTasks) },
+                modifier = Modifier.testTag("android_delete_list_confirm"),
+            ) {
+                Text(
+                    text = if (taskCount > 0 && deleteTasks) "确认删除全部" else "确认删除",
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消")
+            }
+        },
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AddExistingTasksSheet(
+    targetList: TodoListItem,
+    tasks: List<TodoTaskItem>,
+    lists: List<TodoListItem>,
+    today: LocalDate,
+    onDismiss: () -> Unit,
+    onConfirmMove: (Set<String>) -> Unit,
+) {
+    var query by remember(targetList.id) { mutableStateOf("") }
+    var includeCompleted by remember(targetList.id) { mutableStateOf(false) }
+    var selectedIds by remember(targetList.id) { mutableStateOf(emptySet<String>()) }
+
+    val listTitles = remember(lists) { lists.associate { it.id to it.value.title } }
+    val candidates = remember(tasks, targetList.id, query, includeCompleted, listTitles) {
+        val trimmed = query.trim()
+        tasks.filter { task ->
+            if (task.value.listId == targetList.id) return@filter false
+            if (!includeCompleted && task.value.isCompleted) return@filter false
+            if (trimmed.isEmpty()) return@filter true
+            val listTitle = task.value.listId?.let { listTitles[it] } ?: "收集箱"
+            matchesSearch(task, listTitle, trimmed)
+        }.sortedWith(
+            compareBy<TodoTaskItem> { it.value.isCompleted }
+                .thenByDescending { it.updatedAt },
+        )
+    }
+
+    val filteredIds = remember(candidates) { candidates.map { it.id }.toSet() }
+    val allFilteredSelected = filteredIds.isNotEmpty() && selectedIds.containsAll(filteredIds)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "添加已有待办到「${targetList.value.title}」",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("搜索待办标题、来源清单或 #标签…") },
+                singleLine = true,
+                leadingIcon = {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_search),
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                },
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { query = "" }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_close),
+                                contentDescription = "清空搜索",
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("android_add_existing_search"),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.clickable { includeCompleted = !includeCompleted },
+                ) {
+                    Switch(
+                        checked = includeCompleted,
+                        onCheckedChange = { includeCompleted = it },
+                        modifier = Modifier.testTag("android_add_existing_include_completed"),
+                    )
+                    Text("显示已完成", style = MaterialTheme.typography.bodySmall)
+                }
+
+                TextButton(
+                    enabled = filteredIds.isNotEmpty(),
+                    onClick = {
+                        selectedIds = if (allFilteredSelected) {
+                            selectedIds - filteredIds
+                        } else {
+                            selectedIds + filteredIds
+                        }
+                    },
+                    modifier = Modifier.testTag("android_add_existing_select_all"),
+                ) {
+                    Text(if (allFilteredSelected) "取消全选" else "全选当前筛选 (${filteredIds.size})")
+                }
+            }
+
+            if (candidates.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (query.isBlank()) "没有可移入的已有待办" else "没有匹配的待办",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(candidates, key = { it.id }) { task ->
+                        val checked = task.id in selectedIds
+                        val sourceLabel = task.value.listId?.let { listTitles[it] } ?: "收集箱"
+                        val dueLabel = TodoDateUtils.formatDueDisplay(task.value.dueDateKey, today)?.label
+                        val meta = listOfNotNull(sourceLabel, dueLabel).joinToString(" · ")
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (checked) {
+                                MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    selectedIds = if (checked) selectedIds - task.id else selectedIds + task.id
+                                }
+                                .testTag("android_add_existing_row_${task.id}"),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { next ->
+                                        selectedIds = if (next) selectedIds + task.id else selectedIds - task.id
+                                    },
+                                )
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Text(
+                                        text = task.value.title,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            textDecoration = if (task.value.isCompleted) TextDecoration.LineThrough else TextDecoration.None,
+                                        ),
+                                        color = if (task.value.isCompleted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = meta,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("取消")
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    enabled = selectedIds.isNotEmpty(),
+                    onClick = { onConfirmMove(selectedIds) },
+                    modifier = Modifier.testTag("android_add_existing_confirm"),
+                ) {
+                    Text("移入清单 (${selectedIds.size})")
+                }
+            }
+        }
+    }
+}
+
 private fun checkNotificationPermission(context: Context): Boolean {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return true
     return ContextCompat.checkSelfPermission(
@@ -5020,6 +6039,7 @@ private fun TaskActionsBottomSheet(
     onSetDueDate: (String?) -> Unit,
     onMoveToList: (String?) -> Unit,
     onDelete: () -> Unit,
+    onEnterMultiSelect: () -> Unit = {},
 ) {
     var showMovePicker by remember(task.id) { mutableStateOf(false) }
     val inMyDay = task.value.isInMyDay(today)
@@ -5113,6 +6133,16 @@ private fun TaskActionsBottomSheet(
                 ) {
                     Text(
                         text = "移动到清单…",
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                TextButton(
+                    onClick = onEnterMultiSelect,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "多选待办",
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }

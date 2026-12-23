@@ -171,15 +171,42 @@ nonisolated final class TodoSyncEngine: @unchecked Sendable {
         )
     }
 
+    func deleteList(
+        uid: String,
+        listId: String,
+        deleteTasks: Bool = false,
+        localOnly: Bool
+    ) throws -> Bool {
+        let stamp = allocateTimestamp(reserve: 64)
+        return try localStore.deleteList(
+            uid: uid,
+            listId: listId,
+            deleteTasks: deleteTasks,
+            localOnly: localOnly,
+            createdAt: stamp.createdAt,
+            nowIso: stamp.nowIso
+        )
+    }
+
     func deleteListAndMoveTasksToInbox(
         uid: String,
         listId: String,
         localOnly: Bool
     ) throws -> Bool {
-        let stamp = allocateTimestamp()
-        return try localStore.deleteListAndMoveTasksToInbox(
+        try deleteList(uid: uid, listId: listId, deleteTasks: false, localOnly: localOnly)
+    }
+
+    func batchMoveTasksToList(
+        uid: String,
+        taskIds: [String],
+        targetListId: String?,
+        localOnly: Bool
+    ) throws -> Int {
+        let stamp = allocateTimestamp(reserve: Int64(max(1, taskIds.count)))
+        return try localStore.batchMoveTasksToList(
             uid: uid,
-            listId: listId,
+            taskIds: taskIds,
+            targetListId: targetListId,
             localOnly: localOnly,
             createdAt: stamp.createdAt,
             nowIso: stamp.nowIso

@@ -70,13 +70,29 @@ interface TodoLocalStore {
         transform: (persisted: TodoRecord?) -> MutationDraft,
     ): RecurringCompletionResult?
 
+    fun deleteList(
+        uid: String,
+        listId: String,
+        deleteTasks: Boolean = false,
+        localOnly: Boolean,
+        createdAt: Long,
+        nowIso: String,
+    ): Boolean
+
     fun deleteListAndMoveTasksToInbox(
         uid: String,
         listId: String,
         localOnly: Boolean,
         createdAt: Long,
         nowIso: String,
-    ): Boolean
+    ): Boolean = deleteList(
+        uid = uid,
+        listId = listId,
+        deleteTasks = false,
+        localOnly = localOnly,
+        createdAt = createdAt,
+        nowIso = nowIso,
+    )
 
     fun confirmMutation(uid: String, mutationId: String, serverRecord: TodoRecord)
     fun resolveDroppedMutation(
@@ -315,6 +331,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                     existing.copy(
                         version = if (canSafelyRebase) maxOf(existing.version, serverRecord.version) else existing.version,
                         valueJson = nextValueJson,
+                        createdAt = existing.createdAt ?: serverRecord.createdAt,
                         updatedAt = maxOf(existing.updatedAt, serverRecord.updatedAt),
                     ),
                 )
@@ -426,6 +443,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 kind = kind,
                 version = if (localOnly) effectiveVersion + 1 else effectiveVersion,
                 valueJson = draft.valueJson,
+                createdAt = if (persisted == null) nowIso else persisted.createdAt,
                 updatedAt = nowIso,
                 deletedAt = if (draft.valueJson == null) nowIso else null,
             )
@@ -491,6 +509,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 kind = TodoRecordKind.TASK,
                 version = if (localOnly) effectiveVersion + 1 else effectiveVersion,
                 valueJson = draft.valueJson,
+                createdAt = persisted?.createdAt,
                 updatedAt = nowIso,
                 deletedAt = if (draft.valueJson == null) nowIso else null,
             )
@@ -595,6 +614,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                             kind = TodoRecordKind.TASK,
                             version = if (localOnly) 1 else 0,
                             valueJson = childJson,
+                            createdAt = nowIso,
                             updatedAt = nowIso,
                             deletedAt = null,
                         )
@@ -617,6 +637,22 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
     override fun deleteListAndMoveTasksToInbox(
         uid: String,
         listId: String,
+        localOnly: Boolean,
+        createdAt: Long,
+        nowIso: String,
+    ): Boolean = deleteList(
+        uid = uid,
+        listId = listId,
+        deleteTasks = false,
+        localOnly = localOnly,
+        createdAt = createdAt,
+        nowIso = nowIso,
+    )
+
+    override fun deleteList(
+        uid: String,
+        listId: String,
+        deleteTasks: Boolean,
         localOnly: Boolean,
         createdAt: Long,
         nowIso: String,
@@ -650,12 +686,6 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                 val raw = task.valueJson ?: continue
                 val parsed = runCatching { TodoJson.parseTaskValue(raw) }.getOrNull() ?: continue
                 if (parsed.listId?.lowercase() != normalizedListId) continue
-                val updatedTaskJson = TodoJson.updateTaskJson(
-                    existingRawJson = raw,
-                    listId = OptionalPatch.Set(null),
-                    nowIso = nowIso,
-                )
-                if (!TodoJson.fitsMutationPayloadLimit(updatedTaskJson)) continue
 
                 val maxQueuedTaskVersion = db.rawQuery(
                     "SELECT COALESCE(MAX(version), 0) FROM $TABLE_MUTATIONS WHERE uid = ? AND id = ?",
@@ -664,35 +694,75 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                     if (cursor.moveToFirst()) cursor.getInt(0) else 0
                 }
                 val taskEffectiveVersion = maxOf(task.version, maxQueuedTaskVersion)
-                if (!localOnly) {
-                    val baseValueJson = resolveBaseValueJson(db, uid, task.id.lowercase(), raw)
-                    val taskMutation = QueuedMutation(
-                        uid = uid,
-                        mutationId = UUID.randomUUID().toString(),
-                        id = task.id.lowercase(),
-                        kind = TodoRecordKind.TASK,
-                        version = taskEffectiveVersion,
-                        valueJson = updatedTaskJson,
-                        createdAt = createdAt + seqOffset,
-                        attempts = 0,
-                        baseValueJson = baseValueJson,
+
+                if (deleteTasks) {
+                    if (!localOnly) {
+                        val taskMutation = QueuedMutation(
+                            uid = uid,
+                            mutationId = UUID.randomUUID().toString(),
+                            id = task.id.lowercase(),
+                            kind = TodoRecordKind.TASK,
+                            version = taskEffectiveVersion,
+                            valueJson = null,
+                            createdAt = createdAt + seqOffset,
+                            attempts = 0,
+                        )
+                        val nextSeq = allocateNextSequence(db, uid)
+                        insertOrReplaceMutation(db, taskMutation, nextSeq)
+                        seqOffset += 1L
+                    }
+                    upsertRecord(
+                        db,
+                        uid,
+                        TodoRecord(
+                            id = task.id.lowercase(),
+                            kind = TodoRecordKind.TASK,
+                            version = if (localOnly) taskEffectiveVersion + 1 else taskEffectiveVersion,
+                            valueJson = null,
+                            createdAt = task.createdAt,
+                            updatedAt = nowIso,
+                            deletedAt = nowIso,
+                        ),
                     )
-                    val nextSeq = allocateNextSequence(db, uid)
-                    insertOrReplaceMutation(db, taskMutation, nextSeq)
-                    seqOffset += 1L
+                } else {
+                    val updatedTaskJson = TodoJson.updateTaskJson(
+                        existingRawJson = raw,
+                        listId = OptionalPatch.Set(null),
+                        nowIso = nowIso,
+                    )
+                    if (!TodoJson.fitsMutationPayloadLimit(updatedTaskJson)) continue
+
+                    if (!localOnly) {
+                        val baseValueJson = resolveBaseValueJson(db, uid, task.id.lowercase(), raw)
+                        val taskMutation = QueuedMutation(
+                            uid = uid,
+                            mutationId = UUID.randomUUID().toString(),
+                            id = task.id.lowercase(),
+                            kind = TodoRecordKind.TASK,
+                            version = taskEffectiveVersion,
+                            valueJson = updatedTaskJson,
+                            createdAt = createdAt + seqOffset,
+                            attempts = 0,
+                            baseValueJson = baseValueJson,
+                        )
+                        val nextSeq = allocateNextSequence(db, uid)
+                        insertOrReplaceMutation(db, taskMutation, nextSeq)
+                        seqOffset += 1L
+                    }
+                    upsertRecord(
+                        db,
+                        uid,
+                        TodoRecord(
+                            id = task.id.lowercase(),
+                            kind = TodoRecordKind.TASK,
+                            version = if (localOnly) taskEffectiveVersion + 1 else taskEffectiveVersion,
+                            valueJson = updatedTaskJson,
+                            createdAt = task.createdAt,
+                            updatedAt = nowIso,
+                            deletedAt = null,
+                        ),
+                    )
                 }
-                upsertRecord(
-                    db,
-                    uid,
-                    TodoRecord(
-                        id = task.id.lowercase(),
-                        kind = TodoRecordKind.TASK,
-                        version = if (localOnly) taskEffectiveVersion + 1 else taskEffectiveVersion,
-                        valueJson = updatedTaskJson,
-                        updatedAt = nowIso,
-                        deletedAt = null,
-                    ),
-                )
             }
 
             val maxQueuedListVersion = db.rawQuery(
@@ -724,6 +794,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
                     kind = TodoRecordKind.LIST,
                     version = if (localOnly) listEffectiveVersion + 1 else listEffectiveVersion,
                     valueJson = null,
+                    createdAt = existingList.createdAt,
                     updatedAt = nowIso,
                     deletedAt = nowIso,
                 ),
@@ -1078,6 +1149,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
             put("kind", record.kind.wireValue)
             put("version", record.version)
             if (record.valueJson != null) put("value_json", record.valueJson) else putNull("value_json")
+            if (record.createdAt != null) put("created_at", record.createdAt) else putNull("created_at")
             put("updated_at", record.updatedAt)
             if (record.deletedAt != null) put("deleted_at", record.deletedAt) else putNull("deleted_at")
         }
@@ -1089,8 +1161,9 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         kind = TodoRecordKind.fromWire(getString(1)),
         version = getInt(2),
         valueJson = if (isNull(3)) null else getString(3),
-        updatedAt = getString(4),
-        deletedAt = if (isNull(5)) null else getString(5),
+        createdAt = if (isNull(4)) null else getString(4),
+        updatedAt = getString(5),
+        deletedAt = if (isNull(6)) null else getString(6),
     )
 
     private fun Cursor.toQueuedMutation(): QueuedMutation = QueuedMutation(
@@ -1114,7 +1187,7 @@ class SqliteTodoLocalStore(context: Context) : TodoLocalStore {
         private const val TABLE_META = "partition_meta"
         private const val TABLE_LIST_GROUP_PREFS = "list_group_prefs"
 
-        private val RECORD_COLUMNS = arrayOf("id", "kind", "version", "value_json", "updated_at", "deleted_at")
+        private val RECORD_COLUMNS = arrayOf("id", "kind", "version", "value_json", "created_at", "updated_at", "deleted_at")
         private val MUTATION_COLUMNS = arrayOf(
             "uid",
             "mutation_id",

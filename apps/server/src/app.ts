@@ -564,6 +564,7 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
         }
       : undefined,
     entitlementResolver: resolvedEntitlementResolver,
+    eventHub,
     onTodosChanged: integrationDispatcher
       ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
       : undefined,

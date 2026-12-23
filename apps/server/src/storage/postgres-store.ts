@@ -25,6 +25,8 @@ import type {
   SyncPage,
   TodoImportResult,
   TodoRecord,
+  TodoTimestampRepairItem,
+  TodoTimestampRepairResult,
   ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
@@ -78,6 +80,7 @@ const OPERATION_SQL = {
   todo_sync_apply: 'select todo_sync.todo_sync_apply($1::uuid, $2::uuid, $3::text, $4::integer, $5::jsonb) as result',
   todo_sync_export: 'select todo_sync.todo_sync_export() as result',
   todo_sync_import: 'select todo_sync.todo_sync_import($1::jsonb, $2::boolean) as result',
+  todo_sync_repair_timestamps: 'select todo_sync.todo_sync_repair_timestamps($1::jsonb) as result',
   todo_cleanup_completed: 'select todo_sync.todo_cleanup_completed($1::timestamptz, $2::boolean, $3::integer) as result',
 } as const
 
@@ -86,6 +89,7 @@ interface TodoOperations {
   todo_sync_apply: [mutationId: string, id: string, kind: 'list' | 'task', version: number, value: unknown]
   todo_sync_export: []
   todo_sync_import: [batchJson: string, applyChanges: boolean]
+  todo_sync_repair_timestamps: [repairsJson: string]
   todo_cleanup_completed: [cutoffIso: string | null, dryRun: boolean, limit: number]
 }
 
@@ -362,11 +366,17 @@ export function createPostgresTodoStore(
       options?: TodoMutationStoreOptions,
     ): Promise<TodoImportResult> {
       const batchJson = JSON.stringify(
-        items.map(({ id, mutationId, kind, value, rawValue }) => ({
+        items.map(({ id, mutationId, kind, value, rawValue, createdAt, updatedAt }) => ({
           id,
           mutationId,
           kind,
           value: rawValue ?? value,
+          ...(createdAt !== undefined
+            ? { createdAt }
+            : {}),
+          ...(updatedAt !== undefined
+            ? { updatedAt }
+            : {}),
         })),
       )
       const result = await runForUser(
@@ -399,6 +409,28 @@ export function createPostgresTodoStore(
       return {
         items: result.items as TodoImportResult['items'],
       }
+    },
+
+    async repairRecordTimestamps(
+      uid: string,
+      repairs: TodoTimestampRepairItem[],
+    ): Promise<TodoTimestampRepairResult> {
+      if (!repairs.length)
+        return { repairedIds: [], skippedIds: [] }
+      const result = await runForUser(
+        uid,
+        'todo_sync_repair_timestamps',
+        [
+          JSON.stringify(repairs),
+        ],
+      )
+      const repairedIds = Array.isArray(result.repairedIds)
+        ? result.repairedIds.filter((v): v is string => typeof v === 'string')
+        : []
+      const skippedIds = Array.isArray(result.skippedIds)
+        ? result.skippedIds.filter((v): v is string => typeof v === 'string')
+        : []
+      return { repairedIds, skippedIds }
     },
 
     async cleanupCompletedTasks(
@@ -1058,6 +1090,7 @@ export function createPostgresTodoStore(
       mutationIdRaw: string,
       nowIso = new Date().toISOString(),
       verifiedDims?: { width: number, height: number },
+      options?: { preserveTaskUpdatedAt?: boolean },
     ): Promise<CommitAttachmentResult> {
       return await runIntegrationTx(uid, async (client) => {
         const taskId = taskIdRaw.toLowerCase()
@@ -1084,10 +1117,11 @@ export function createPostgresTodoStore(
           kind: string
           version: number
           value: Record<string, unknown> | null
+          created_at: string | Date | null
           updated_at: string | Date
           deleted_at: string | Date | null
         }>(
-          `select id::text as id, kind, version, value, updated_at, deleted_at
+          `select id::text as id, kind, version, value, created_at, updated_at, deleted_at
            from todo_sync.records where owner_uid = $1 and id = $2::uuid`,
           [uid, taskId],
         )
@@ -1104,6 +1138,7 @@ export function createPostgresTodoStore(
               kind: 'task',
               version: Number(taskRow.version),
               value: taskRow.value as TodoRecord['value'],
+              createdAt: toIsoStringOrNull(taskRow.created_at),
               updatedAt: toIsoStringOrNull(taskRow.updated_at) ?? nowIso,
               deletedAt: null,
             },
@@ -1169,20 +1204,33 @@ export function createPostgresTodoStore(
           kind: string
           version: number
           value: Record<string, unknown> | null
+          created_at: string | Date | null
           updated_at: string | Date
           deleted_at: string | Date | null
         }>(
-          `update todo_sync.records
-           set version = version + 1, change_seq = $3::bigint, value = $4::jsonb, updated_at = $5::timestamptz
-           where owner_uid = $1 and id = $2::uuid and deleted_at is null
-           returning id::text as id, kind, version, value, updated_at, deleted_at`,
-          [
-            uid,
-            taskId,
-            nextSeq,
-            updatedValue.serializedJson,
-            nowIso,
-          ],
+          options?.preserveTaskUpdatedAt
+            ? `update todo_sync.records
+               set version = version + 1, change_seq = $3::bigint, value = $4::jsonb
+               where owner_uid = $1 and id = $2::uuid and deleted_at is null
+               returning id::text as id, kind, version, value, created_at, updated_at, deleted_at`
+            : `update todo_sync.records
+               set version = version + 1, change_seq = $3::bigint, value = $4::jsonb, updated_at = $5::timestamptz
+               where owner_uid = $1 and id = $2::uuid and deleted_at is null
+               returning id::text as id, kind, version, value, created_at, updated_at, deleted_at`,
+          options?.preserveTaskUpdatedAt
+            ? [
+                uid,
+                taskId,
+                nextSeq,
+                updatedValue.serializedJson,
+              ]
+            : [
+                uid,
+                taskId,
+                nextSeq,
+                updatedValue.serializedJson,
+                nowIso,
+              ],
         )
         const nextTask = updatedRes.rows[0]
         return {
@@ -1193,6 +1241,7 @@ export function createPostgresTodoStore(
             kind: 'task',
             version: Number(nextTask.version),
             value: nextTask.value as TodoRecord['value'],
+            createdAt: toIsoStringOrNull(nextTask.created_at),
             updatedAt: toIsoStringOrNull(nextTask.updated_at) ?? nowIso,
             deletedAt: null,
           },
@@ -1227,10 +1276,11 @@ export function createPostgresTodoStore(
           kind: string
           version: number
           value: Record<string, unknown> | null
+          created_at: string | Date | null
           updated_at: string | Date
           deleted_at: string | Date | null
         }>(
-          `select id::text as id, kind, version, value, updated_at, deleted_at
+          `select id::text as id, kind, version, value, created_at, updated_at, deleted_at
            from todo_sync.records where owner_uid = $1 and id = $2::uuid`,
           [uid, taskId],
         )
@@ -1248,6 +1298,7 @@ export function createPostgresTodoStore(
               kind: 'task',
               version: Number(taskRow.version),
               value: taskRow.value as TodoRecord['value'],
+              createdAt: toIsoStringOrNull(taskRow.created_at),
               updatedAt: toIsoStringOrNull(taskRow.updated_at) ?? nowIso,
               deletedAt: null,
             },
@@ -1290,7 +1341,7 @@ export function createPostgresTodoStore(
             `update todo_sync.records
              set version = version + 1, change_seq = $3::bigint, value = $4::jsonb, updated_at = $5::timestamptz
              where owner_uid = $1 and id = $2::uuid and deleted_at is null
-             returning id::text as id, kind, version, value, updated_at, deleted_at`,
+             returning id::text as id, kind, version, value, created_at, updated_at, deleted_at`,
             [
               uid,
               taskId,
@@ -1309,6 +1360,7 @@ export function createPostgresTodoStore(
             kind: 'task',
             version: Number(nextTask.version),
             value: nextTask.value as TodoRecord['value'],
+            createdAt: toIsoStringOrNull(nextTask.created_at),
             updatedAt: toIsoStringOrNull(nextTask.updated_at) ?? nowIso,
             deletedAt: null,
           },

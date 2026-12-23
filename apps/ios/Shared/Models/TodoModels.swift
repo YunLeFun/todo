@@ -826,6 +826,7 @@ nonisolated struct TodoRecord: Equatable, Hashable, Sendable {
     var kind: TodoRecordKind
     var version: Int
     var valueJson: String?
+    var createdAt: String? = nil
     var updatedAt: String
     var deletedAt: String?
 }
@@ -883,6 +884,7 @@ nonisolated struct TodoListItem: Equatable, Hashable, Sendable, Identifiable {
     var id: String
     var version: Int
     var value: TodoListValue
+    var createdAt: String? = nil
     var updatedAt: String
 }
 
@@ -890,6 +892,7 @@ nonisolated struct TodoTaskItem: Equatable, Hashable, Sendable, Identifiable {
     var id: String
     var version: Int
     var value: TodoTaskValue
+    var createdAt: String? = nil
     var updatedAt: String
 }
 
@@ -1133,6 +1136,7 @@ nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
     case dueDate = "due"
     case importance = "importance"
     case updated = "updated"
+    case created = "created"
 
     var label: String {
         switch self {
@@ -1141,6 +1145,7 @@ nonisolated enum TodoSortMode: String, CaseIterable, Sendable {
         case .dueDate: return "按截止日期"
         case .importance: return "按重要性"
         case .updated: return "按最近更新"
+        case .created: return "按创建时间"
         }
     }
 }
@@ -1309,11 +1314,8 @@ nonisolated enum CompletedCleanupTimestampHelper {
         return nil
     }
 
-    static func completedTimestamp(for task: TodoTaskItem) -> Date {
-        if let dt = parseIsoTimestamp(task.value.completedDateTime?.dateTime) {
-            return dt
-        }
-        return parseIsoTimestamp(task.updatedAt) ?? Date(timeIntervalSince1970: 0)
+    static func completedTimestamp(for task: TodoTaskItem) -> Date? {
+        return parseIsoTimestamp(task.value.completedDateTime?.dateTime)
     }
 
     static func filterCompletedTasks(
@@ -1325,11 +1327,12 @@ nonisolated enum CompletedCleanupTimestampHelper {
         return tasks.filter { task in
             guard task.value.status == .completed else { return false }
             guard let cutoff else { return true }
-            return completedTimestamp(for: task) <= cutoff
+            guard let completedAt = completedTimestamp(for: task) else { return false }
+            return completedAt <= cutoff
         }
         .sorted { lhs, rhs in
-            let lDate = completedTimestamp(for: lhs)
-            let rDate = completedTimestamp(for: rhs)
+            let lDate = completedTimestamp(for: lhs) ?? parseIsoTimestamp(lhs.updatedAt) ?? Date(timeIntervalSince1970: 0)
+            let rDate = completedTimestamp(for: rhs) ?? parseIsoTimestamp(rhs.updatedAt) ?? Date(timeIntervalSince1970: 0)
             if lDate != rDate { return lDate < rDate }
             return lhs.id < rhs.id
         }

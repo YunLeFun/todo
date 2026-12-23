@@ -23,6 +23,8 @@ interface Props {
   checkAriaLabel?: string
   tags?: string[]
   showMeta?: boolean
+  selectionMode?: boolean
+  multiSelected?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -39,10 +41,13 @@ const props = withDefaults(defineProps<Props>(), {
   checkAriaLabel: '切换待办完成状态',
   tags: () => [],
   showMeta: true,
+  selectionMode: false,
+  multiSelected: false,
 })
 
 const emit = defineEmits<{
   select: [taskId: string]
+  toggleSelect: [taskId: string, event: MouseEvent]
   toggleComplete: [taskId: string]
   toggleImportant: [taskId: string]
   selectTag: [tag: string]
@@ -55,6 +60,14 @@ const emit = defineEmits<{
   dragEnd: []
 }>()
 
+function handleRowClick(event: MouseEvent) {
+  if (props.selectionMode) {
+    emit('toggleSelect', props.taskId, event)
+    return
+  }
+  emit('select', props.taskId)
+}
+
 const isVisuallyCompleted = computed(() => props.completed || props.lingeringCompleted)
 const visibleTags = computed(() => props.tags.slice(0, 3))
 const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
@@ -64,27 +77,31 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
   <div
     role="button"
     tabindex="0"
-    :draggable="draggable || undefined"
+    :draggable="(!selectionMode && draggable) || undefined"
     :data-task-id="dataAttr === 'personal' ? taskId : undefined"
     :data-shared-task-id="dataAttr === 'shared' ? taskId : undefined"
-    :aria-current="selected ? 'true' : undefined"
+    :aria-current="selectionMode ? (multiSelected ? 'true' : undefined) : (selected ? 'true' : undefined)"
+    :aria-pressed="selectionMode ? multiSelected : undefined"
     class="todo-task-row todo-row-virtual group px-3 py-2.5 rounded-ylf-sm flex gap-3 min-h-44px cursor-pointer transition-[background-color,opacity] items-start relative"
     :class="[
-      selected
-        ? 'bg-fg/6 dark:bg-white/9'
-        : keyboardFocused
-          ? 'bg-fg/4 dark:bg-white/5'
-          : '[@media(hover:hover)]:hover:bg-fg/[3.5%] dark:[@media(hover:hover)]:hover:bg-white/4',
+      selectionMode && multiSelected
+        ? 'bg-brand-soft/65 ring-1 ring-brand/40'
+        : selected && !selectionMode
+          ? 'bg-fg/6 dark:bg-white/9'
+          : keyboardFocused
+            ? 'bg-fg/4 dark:bg-white/5'
+            : '[@media(hover:hover)]:hover:bg-fg/[3.5%] dark:[@media(hover:hover)]:hover:bg-white/4',
       lingeringCompleted ? 'opacity-65' : '',
       dragging ? 'opacity-45' : '',
     ]"
-    @click="emit('select', taskId)"
-    @keydown.enter.self="emit('select', taskId)"
-    @contextmenu="hasMoreMenu && emit('contextMenu', taskId, $event)"
-    @dragstart="draggable && emit('dragStart', taskId, $event)"
-    @dragover="draggable && emit('dragOver', taskId, $event)"
-    @drop="draggable && emit('dropTask', taskId, $event)"
-    @dragend="draggable && emit('dragEnd')"
+    @click="handleRowClick"
+    @keydown.enter.self="selectionMode ? emit('toggleSelect', taskId, $event as unknown as MouseEvent) : emit('select', taskId)"
+    @keydown.space.self="selectionMode && ($event.preventDefault(), emit('toggleSelect', taskId, $event as unknown as MouseEvent))"
+    @contextmenu="!selectionMode && hasMoreMenu && emit('contextMenu', taskId, $event)"
+    @dragstart="!selectionMode && draggable && emit('dragStart', taskId, $event)"
+    @dragover="!selectionMode && draggable && emit('dragOver', taskId, $event)"
+    @drop="!selectionMode && draggable && emit('dropTask', taskId, $event)"
+    @dragend="!selectionMode && draggable && emit('dragEnd')"
   >
     <span
       v-if="dropIndicator === 'before'"
@@ -97,12 +114,25 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
       class="rounded-full bg-brand h-0.5 pointer-events-none bottom-0 left-2 right-2 absolute z-1"
     />
     <span
-      v-if="showReorderHandle"
+      v-if="!selectionMode && showReorderHandle"
       aria-hidden="true"
       class="i-lucide-grip-vertical text-fg-subtle opacity-0 size-3.5 pointer-events-none transition-opacity left-0.5 top-3.5 absolute [@media(hover:hover)]:group-hover:opacity-70"
     />
 
+    <span
+      v-if="selectionMode"
+      data-testid="task-multiselect-checkbox"
+      aria-hidden="true"
+      class="mt-0.5 rounded-full shrink-0 grid h-5 w-5 transition place-items-center"
+      :class="multiSelected
+        ? 'bg-brand text-fg-onAccent'
+        : 'border border-border-strong bg-surface'"
+    >
+      <span v-if="multiSelected" class="i-lucide-check size-3" />
+    </span>
+
     <TaskCheckbox
+      v-else
       :checked="isVisuallyCompleted"
       :disabled="disabled"
       :label="checkAriaLabel"
@@ -150,7 +180,7 @@ const overflowTagCount = computed(() => Math.max(0, props.tags.length - 3))
       <slot name="extra" />
     </div>
 
-    <div class="flex shrink-0 gap-0.5 items-center">
+    <div v-if="!selectionMode" class="flex shrink-0 gap-0.5 items-center">
       <button
         v-if="hasMoreMenu"
         type="button"

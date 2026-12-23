@@ -40,6 +40,7 @@ struct MacTodoRootView: View {
     @State private var renamingList: TodoListItem?
     @State private var renameListTitle: String = ""
     @State private var deletingList: TodoListItem?
+    @State private var deletingListOriginUid: String?
     @State private var assigningNewGroupList: TodoListItem?
     @State private var newGroupNameText: String = ""
     @State private var renamingGroup: TodoListGroupRef?
@@ -90,6 +91,7 @@ struct MacTodoRootView: View {
                 },
                 onDeleteList: { list in
                     deletingList = list
+                    deletingListOriginUid = snapshot.activeUid
                 },
                 onCopyListToShared: { list in
                     guard let uid = container.authSnapshot.uid, !uid.isEmpty else { return }
@@ -273,24 +275,72 @@ struct MacTodoRootView: View {
             }
             Button("取消", role: .cancel) { renamingList = nil }
         }
+        .onChange(of: snapshot.activeUid) { _, _ in
+            deletingList = nil
+            deletingListOriginUid = nil
+            renamingList = nil
+        }
         .confirmationDialog(
             "删除清单「\(deletingList?.value.title ?? "")」？",
             isPresented: Binding(
                 get: { deletingList != nil },
-                set: { if !$0 { deletingList = nil } }
+                set: {
+                    if !$0 {
+                        deletingList = nil
+                        deletingListOriginUid = nil
+                    }
+                }
             ),
             titleVisibility: .visible
         ) {
-            Button("删除清单（待办移入收集箱）", role: .destructive) {
-                if let target = deletingList {
-                    repo.deleteList(listId: target.id)
-                    if case let .personal(.customList(id)) = activeRoute, id == target.id {
-                        activeRoute = .personal(.inbox)
+            let memberCount = deletingList.map { target in
+                snapshot.tasks.filter { $0.value.listId == target.id }.count
+            } ?? 0
+            Button(memberCount > 0 ? "仅删除清单（待办移入收集箱）" : "确认删除", role: memberCount > 0 ? nil : .destructive) {
+                let target = deletingList
+                let originUid = deletingListOriginUid
+                deletingList = nil
+                deletingListOriginUid = nil
+                if let target, let originUid, originUid == snapshot.activeUid {
+                    Task {
+                        let deleted = await repo.deleteListAsync(listId: target.id, deleteTasks: false, expectedUid: originUid)
+                        if deleted, repo.activeUid == originUid, case let .personal(.customList(id)) = activeRoute, id == target.id {
+                            activeRoute = .personal(.inbox)
+                        }
                     }
                 }
-                deletingList = nil
             }
-            Button("取消", role: .cancel) { deletingList = nil }
+            .accessibilityIdentifier("mac_delete_list_move_confirm")
+            if memberCount > 0 {
+                Button("同时删除清单与这 \(memberCount) 条待办", role: .destructive) {
+                    let target = deletingList
+                    let originUid = deletingListOriginUid
+                    deletingList = nil
+                    deletingListOriginUid = nil
+                    if let target, let originUid, originUid == snapshot.activeUid {
+                        Task {
+                            let deleted = await repo.deleteListAsync(listId: target.id, deleteTasks: true, expectedUid: originUid)
+                            if deleted, repo.activeUid == originUid, case let .personal(.customList(id)) = activeRoute, id == target.id {
+                                activeRoute = .personal(.inbox)
+                            }
+                        }
+                    }
+                }
+                .accessibilityIdentifier("mac_delete_list_purge_confirm")
+            }
+            Button("取消", role: .cancel) {
+                deletingList = nil
+                deletingListOriginUid = nil
+            }
+        } message: {
+            let memberCount = deletingList.map { target in
+                snapshot.tasks.filter { $0.value.listId == target.id }.count
+            } ?? 0
+            Text(
+                memberCount > 0
+                    ? "该清单下共有 \(memberCount) 条待办（含已完成），请选择处理方式。同时删除将同步到云端且无法恢复。"
+                    : "删除操作会同步到云端，确认后无法恢复该清单。"
+            )
         }
         .sheet(item: $createSharedRequest) { req in
             MacCreateSharedListSheet(
@@ -470,6 +520,7 @@ struct MacTodoRootView: View {
                 },
                 onDeleteList: { list in
                     deletingList = list
+                    deletingListOriginUid = snapshot.activeUid
                 },
                 onCopyListToShared: { list in
                     guard let uid = container.authSnapshot.uid, !uid.isEmpty else { return }

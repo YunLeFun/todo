@@ -15,6 +15,23 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         XCTAssertNil(writingDraftURL(in: "https://example.org/" + link))
     }
 
+    func testFormatDetailTimestampHandlesSameYearPreviousYearAndInvalid() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = ISO8601DateFormatter().date(from: "2026-12-24T10:00:00Z")!
+
+        XCTAssertEqual(
+            TodoTimestampFormatter.formatDetailTimestamp("2026-12-20T08:15:00.000Z", now: now, calendar: calendar),
+            "12月20日 08:15"
+        )
+        XCTAssertEqual(
+            TodoTimestampFormatter.formatDetailTimestamp("2024-03-01T09:05:00Z", now: now, calendar: calendar),
+            "2024年3月1日 09:05"
+        )
+        XCTAssertNil(TodoTimestampFormatter.formatDetailTimestamp(nil, now: now, calendar: calendar))
+        XCTAssertNil(TodoTimestampFormatter.formatDetailTimestamp("not-a-timestamp", now: now, calendar: calendar))
+    }
+
     @MainActor
     private func makeRepo(
         onChanged: @escaping @MainActor () -> Void = {}
@@ -107,6 +124,94 @@ nonisolated final class TodoRepositoryTests: XCTestCase {
         XCTAssertTrue(repo.snapshot.lists.isEmpty)
         let remaining = try XCTUnwrap(repo.getTask(taskId: task.id))
         XCTAssertNil(remaining.value.listId)
+    }
+
+    @MainActor
+    func testDeletingListWithDeleteTasksAndBatchActions() throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let listA = try XCTUnwrap(repo.createList(title: "A"))
+        let listB = try XCTUnwrap(repo.createList(title: "B"))
+        let t1 = try XCTUnwrap(repo.createTask(title: "一", listId: listA.id))
+        let t2 = try XCTUnwrap(repo.createTask(title: "二"))
+        let t3 = try XCTUnwrap(repo.createTask(title: "三", listId: listB.id))
+
+        XCTAssertEqual(repo.batchMoveTasksToList(taskIds: [t1.id], targetListId: "99999999-9999-4999-8999-999999999999"), 0)
+        XCTAssertEqual(repo.batchMoveTasksToList(taskIds: [t1.id, t2.id, t3.id], targetListId: listB.id), 2)
+        XCTAssertEqual(repo.getTask(taskId: t1.id)?.value.listId, listB.id)
+
+        XCTAssertEqual(repo.batchSetTasksImportant(taskIds: [t1.id, t2.id], important: true), 2)
+        XCTAssertTrue(repo.getTask(taskId: t1.id)?.value.isImportant == true)
+        XCTAssertEqual(repo.batchSetTasksImportant(taskIds: [t1.id, t2.id], important: false), 2)
+
+        XCTAssertEqual(repo.batchSetTasksMyDay(taskIds: [t1.id, t2.id], inMyDay: true), 2)
+        XCTAssertTrue(repo.getTask(taskId: t1.id)?.value.isInMyDay() == true)
+        XCTAssertEqual(repo.batchSetTasksMyDay(taskIds: [t1.id, t2.id], inMyDay: false), 2)
+
+        XCTAssertEqual(repo.batchSetTasksCompleted(taskIds: [t1.id, t2.id], completed: true), 2)
+        XCTAssertTrue(repo.getTask(taskId: t1.id)?.value.isCompleted == true)
+        XCTAssertEqual(repo.batchSetTasksCompleted(taskIds: [t1.id], completed: false), 1)
+        XCTAssertFalse(repo.getTask(taskId: t1.id)?.value.isCompleted == true)
+
+        repo.deleteList(listId: listB.id, deleteTasks: true)
+        XCTAssertNil(repo.getTask(taskId: t1.id))
+        XCTAssertNil(repo.getTask(taskId: t2.id))
+        XCTAssertNil(repo.getTask(taskId: t3.id))
+
+        let kept = try XCTUnwrap(repo.createTask(title: "单独删"))
+        XCTAssertEqual(repo.batchDeleteTasks(taskIds: [kept.id]), 1)
+        XCTAssertNil(repo.getTask(taskId: kept.id))
+    }
+
+    @MainActor
+    func testAsyncBatchActionsAndDeleteListAsync() async throws {
+        let (repo, _, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        let listA = try XCTUnwrap(repo.createList(title: "AsyncA"))
+        let listB = try XCTUnwrap(repo.createList(title: "AsyncB"))
+        let t1 = try XCTUnwrap(repo.createTask(title: "异步一", listId: listA.id))
+        let t2 = try XCTUnwrap(repo.createTask(title: "异步二"))
+
+        let movedMissing = await repo.batchMoveTasksToListAsync(taskIds: [t1.id], targetListId: "99999999-9999-4999-8999-999999999999")
+        XCTAssertEqual(movedMissing, 0)
+        let movedCount = await repo.batchMoveTasksToListAsync(taskIds: [t1.id, t2.id], targetListId: listB.id)
+        XCTAssertEqual(movedCount, 2)
+        XCTAssertEqual(repo.getTask(taskId: t1.id)?.value.listId, listB.id)
+        XCTAssertEqual(repo.getTask(taskId: t2.id)?.value.listId, listB.id)
+
+        let importantCount = await repo.batchSetTasksImportantAsync(taskIds: [t1.id, t2.id], important: true)
+        XCTAssertEqual(importantCount, 2)
+        XCTAssertTrue(repo.getTask(taskId: t1.id)?.value.isImportant == true)
+
+        let myDayCount = await repo.batchSetTasksMyDayAsync(taskIds: [t1.id, t2.id], inMyDay: true)
+        XCTAssertEqual(myDayCount, 2)
+        XCTAssertTrue(repo.getTask(taskId: t2.id)?.value.isInMyDay() == true)
+
+        let completedCount = await repo.batchSetTasksCompletedAsync(taskIds: [t1.id, t2.id], completed: true)
+        XCTAssertEqual(completedCount, 2)
+        XCTAssertTrue(repo.getTask(taskId: t1.id)?.value.isCompleted == true)
+
+        let wrongUidDeleted = await repo.deleteListAsync(listId: listB.id, deleteTasks: true, expectedUid: "wrong-uid")
+        XCTAssertFalse(wrongUidDeleted)
+        XCTAssertNotNil(repo.getTask(taskId: t1.id))
+
+        let deletedList = await repo.deleteListAsync(listId: listB.id, deleteTasks: true, expectedUid: repo.activeUid)
+        XCTAssertTrue(deletedList)
+        XCTAssertNil(repo.getTask(taskId: t1.id))
+        XCTAssertNil(repo.getTask(taskId: t2.id))
+
+        let extra = try XCTUnwrap(repo.createTask(title: "异步删除"))
+        let deletedTasks = await repo.batchDeleteTasksAsync(taskIds: [extra.id])
+        XCTAssertEqual(deletedTasks, 1)
+        XCTAssertNil(repo.getTask(taskId: extra.id))
     }
 
     @MainActor
@@ -788,15 +893,21 @@ extension TodoRepositoryTests {
         repo.refreshSnapshot()
 
         let preview = repo.previewLocalCompletedCleanup(preset: .days90, now: now)
-        XCTAssertEqual(preview.matchedCount, 2)
+        XCTAssertEqual(preview.matchedCount, 1)
         XCTAssertEqual(preview.deletedCount, 0)
         XCTAssertFalse(preview.isCloud)
 
         let executed = repo.executeLocalCompletedCleanup(preset: .days90, now: now)
-        XCTAssertEqual(executed.deletedCount, 2)
+        XCTAssertEqual(executed.deletedCount, 1)
         XCTAssertNil(repo.getTask(taskId: "clean-old-1"))
-        XCTAssertNil(repo.getTask(taskId: "clean-old-2"))
+        XCTAssertNotNil(repo.getTask(taskId: "clean-old-2"))
         XCTAssertNotNil(repo.getTask(taskId: "clean-recent-1"))
+        XCTAssertNotNil(repo.getTask(taskId: "clean-active-1"))
+
+        let executedAll = repo.executeLocalCompletedCleanup(preset: .all, now: now)
+        XCTAssertEqual(executedAll.deletedCount, 2)
+        XCTAssertNil(repo.getTask(taskId: "clean-old-2"))
+        XCTAssertNil(repo.getTask(taskId: "clean-recent-1"))
         XCTAssertNotNil(repo.getTask(taskId: "clean-active-1"))
     }
 

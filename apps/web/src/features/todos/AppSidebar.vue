@@ -2,7 +2,7 @@
 import type { SidebarOverflowMenuItem } from './SidebarOverflowMenu.vue'
 import type { SmartViewKey, TodoListGroupView, TodoListItem } from './store'
 import { useDark, useStorage, useToggle } from '@vueuse/core'
-import { computed, defineAsyncComponent, ref } from 'vue'
+import { computed, defineAsyncComponent, ref, watch } from 'vue'
 import { getAppSubtitle } from '@/config/env'
 import { useAuth } from '@/features/auth'
 import { useSharedListsStore } from '@/features/shared/store'
@@ -79,13 +79,29 @@ const listDialogMode = ref<'create' | 'edit'>('create')
 const editingList = ref<TodoListItem | null>(null)
 const listDialogGroupId = ref<string | null>(null)
 const pendingDeleteList = ref<TodoListItem | null>(null)
+const pendingDeleteListOriginUid = ref<string | null>(null)
 const deleteDialogOpen = computed({
   get: () => Boolean(pendingDeleteList.value),
   set: (value: boolean) => {
-    if (!value)
+    if (!value) {
       pendingDeleteList.value = null
+      pendingDeleteListOriginUid.value = null
+    }
   },
 })
+
+function openDeleteList(list: TodoListItem) {
+  pendingDeleteList.value = list
+  pendingDeleteListOriginUid.value = store.activeUid
+}
+
+watch(
+  () => store.activeUid,
+  () => {
+    pendingDeleteList.value = null
+    pendingDeleteListOriginUid.value = null
+  },
+)
 
 const groupDialogOpen = ref(false)
 const groupDialogMode = ref<'create' | 'rename'>('create')
@@ -158,11 +174,19 @@ const pendingDeleteTaskCount = computed(() => {
   return store.tasks.filter(t => t.value.listId === listId).length
 })
 
-async function confirmDeleteList() {
-  if (!pendingDeleteList.value)
-    return
-  await store.deleteList(pendingDeleteList.value.id, { moveTasksToInbox: true })
+async function confirmDeleteList(mode: 'move' | 'delete' = 'move') {
+  const target = pendingDeleteList.value
+  const originUid = pendingDeleteListOriginUid.value
   pendingDeleteList.value = null
+  pendingDeleteListOriginUid.value = null
+  if (!target || !originUid || originUid !== store.activeUid)
+    return
+  await store.deleteList(
+    target.id,
+    mode === 'delete'
+      ? { deleteTasks: true, expectedUid: originUid }
+      : { moveTasksToInbox: true, expectedUid: originUid },
+  )
 }
 
 function openCreateGroup() {
@@ -678,7 +702,7 @@ async function onUngroupedDrop(event: DragEvent) {
                     @select="selectList"
                     @edit="openEditList"
                     @copy-to-shared="handleCopyListToShared"
-                    @delete="pendingDeleteList = $event"
+                    @delete="openDeleteList"
                     @dragstart="onListDragStart"
                     @dragend="onListDragEnd"
                     @task-dragover="onTaskListTargetDragOver"
@@ -714,7 +738,7 @@ async function onUngroupedDrop(event: DragEvent) {
               @select="selectList"
               @edit="openEditList"
               @copy-to-shared="handleCopyListToShared"
-              @delete="pendingDeleteList = $event"
+              @delete="openDeleteList"
               @dragstart="onListDragStart"
               @dragend="onListDragEnd"
               @task-dragover="onTaskListTargetDragOver"

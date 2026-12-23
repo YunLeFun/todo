@@ -104,23 +104,36 @@ class TodoSyncEngine(
         )
     }
 
-    fun deleteListAndMoveTasksToInbox(
+    fun deleteList(
         uid: String,
         listId: String,
+        deleteTasks: Boolean = false,
         localOnly: Boolean = false,
     ): Boolean {
         val nowMs = System.currentTimeMillis()
         val createdAt = lastCreatedAt.updateAndGet { prev -> maxOf(nowMs, prev + 10L) }
         val nowIso = Instant.ofEpochMilli(nowMs).toString()
 
-        return localStore.deleteListAndMoveTasksToInbox(
+        return localStore.deleteList(
             uid = uid,
             listId = listId,
+            deleteTasks = deleteTasks,
             localOnly = localOnly,
             createdAt = createdAt,
             nowIso = nowIso,
         )
     }
+
+    fun deleteListAndMoveTasksToInbox(
+        uid: String,
+        listId: String,
+        localOnly: Boolean = false,
+    ): Boolean = deleteList(
+        uid = uid,
+        listId = listId,
+        deleteTasks = false,
+        localOnly = localOnly,
+    )
 
     suspend fun syncPartition(uid: String, expectedSessionId: String? = null): SyncRunResult {
         val mutex = partitionMutexes.getOrPut(uid) { Mutex() }

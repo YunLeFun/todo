@@ -2,6 +2,7 @@ import type { Context } from 'hono'
 import type { AuthPrincipal, AuthVerifier } from '../auth/types.js'
 import type { ServerConfig } from '../config.js'
 import type { EntitlementResolver, MembershipCheckStatus } from '../entitlements/types.js'
+import type { TodoEventHub } from '../todo/events.js'
 import type {
   MicrosoftIntegrationStore,
   StoredMicrosoftConnection,
@@ -25,6 +26,7 @@ import {
   buildMicrosoftServerAuthorizeUrl,
   exchangeMicrosoftServerCode,
   MicrosoftIntegrationError,
+  repairMicrosoftTimestampsWithToken,
   runServerMicrosoftSync,
   transferMicrosoftAttachmentsWithToken,
 } from './microsoft-todo.js'
@@ -32,6 +34,7 @@ import {
 const MAX_BODY_BYTES = 16 * 1024
 const MAX_TRANSFER_BODY_BYTES = 128 * 1024
 const MAX_TRANSFER_ITEMS = 50
+const MAX_REPAIR_LIST_IDS = 200
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const STATE_TTL_MS = 20 * 60 * 1000
 const CALLBACK_CACHE_TTL_MS = 5 * 60 * 1000
@@ -44,6 +47,7 @@ export interface CreateMicrosoftTodoRoutesOptions {
   authVerifier: AuthVerifier
   attachmentImporter?: MicrosoftAttachmentImporter
   entitlementResolver?: EntitlementResolver
+  eventHub?: TodoEventHub
   onTodosChanged?: (uid: string, waitUntil?: (promise: Promise<unknown>) => void) => void
   fetchImpl?: typeof fetch
   sleep?: (ms: number) => Promise<void>
@@ -827,8 +831,10 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
 
           if (raceOutcome.status === 'ok') {
             syncSummary = raceOutcome.summary
-            if (syncSummary.newTasks > 0 || syncSummary.newLists > 0)
+            if (syncSummary.newTasks > 0 || syncSummary.newLists > 0 || (syncSummary.repairedTasks ?? 0) > 0) {
+              options.eventHub?.publish(oauthState.uid, 'import')
               options.onTodosChanged?.(oauthState.uid, waitUntil)
+            }
           }
           else if (raceOutcome.status === 'error') {
             syncFailed = true
@@ -837,8 +843,10 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
             syncTimedOut = true
             const backgroundSync = syncPromise.then(
               (summary) => {
-                if (summary.newTasks > 0 || summary.newLists > 0)
+                if (summary.newTasks > 0 || summary.newLists > 0 || (summary.repairedTasks ?? 0) > 0) {
+                  options.eventHub?.publish(oauthState.uid, 'import')
                   options.onTodosChanged?.(oauthState.uid, waitUntil)
+                }
                 setCachedOutcome(buildSuccessOutcome(oauthState, {
                   syncSummary: summary,
                   syncFailed: false,
@@ -946,8 +954,10 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         sleep: options.sleep,
         now: options.now,
       })
-      if (summary.newTasks > 0 || summary.newLists > 0)
+      if (summary.newTasks > 0 || summary.newLists > 0 || (summary.repairedTasks ?? 0) > 0) {
+        options.eventHub?.publish(principalOrResp.uid, 'import')
         options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
+      }
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
       return c.json(summary, 200)
@@ -1104,8 +1114,69 @@ export function createMicrosoftTodoRoutes(options: CreateMicrosoftTodoRoutesOpti
         sleep: options.sleep,
         now: options.now,
       })
-      if (report.importedCount > 0)
+      if (report.importedCount > 0) {
+        options.eventHub?.publish(principalOrResp.uid, 'import')
         options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
+      }
+      c.header('Yunle-Todo-Subject', principalOrResp.uid)
+      c.header('Cache-Control', 'private, no-store')
+      return c.json(report, 200)
+    }
+    catch (error) {
+      const handled = handleRouteError(c, error)
+      if (handled)
+        return handled
+      throw error
+    }
+  })
+
+  app.post('/repair-timestamps', async (c) => {
+    const principalOrResp = await requireAuth(c, 'todos:write')
+    if (principalOrResp instanceof Response)
+      return principalOrResp
+
+    if (!store.repairRecordTimestamps) {
+      return sendJsonError(c, 501, 'timestamp_repair_unavailable', '当前存储后端不支持时间戳回填')
+    }
+
+    const bodyOrResp = await readOptionalJsonBody(c, MAX_TRANSFER_BODY_BYTES)
+    if (bodyOrResp instanceof Response)
+      return bodyOrResp
+
+    const rawToken = typeof bodyOrResp.msAccessToken === 'string'
+      ? bodyOrResp.msAccessToken.trim()
+      : ''
+    if (!rawToken || rawToken.length > 8192) {
+      return sendJsonError(c, 400, 'invalid_token', '缺少有效的微软 Graph 访问令牌')
+    }
+
+    if (!Array.isArray(bodyOrResp.msListIds) || bodyOrResp.msListIds.length === 0 || bodyOrResp.msListIds.length > MAX_REPAIR_LIST_IDS) {
+      return sendJsonError(c, 400, 'invalid_list_ids', `msListIds 必须为 1-${MAX_REPAIR_LIST_IDS} 个清单 ID 数组`)
+    }
+
+    const msListIds: string[] = []
+    for (const rawId of bodyOrResp.msListIds) {
+      if (typeof rawId !== 'string' || !rawId.trim() || rawId.trim().length > 512) {
+        return sendJsonError(c, 400, 'invalid_list_ids', 'msListIds 包含无效的清单 ID')
+      }
+      msListIds.push(rawId.trim())
+    }
+
+    try {
+      const report = await repairMicrosoftTimestampsWithToken({
+        uid: principalOrResp.uid,
+        msAccessToken: rawToken,
+        msListIds,
+        store,
+        config,
+        fetchImpl: options.fetchImpl,
+        sleep: options.sleep,
+        now: options.now,
+      })
+      if (report.repairedCount > 0) {
+        options.eventHub?.publish(principalOrResp.uid, 'import')
+        options.onTodosChanged?.(principalOrResp.uid, tryGetWaitUntil(c))
+      }
       c.header('Yunle-Todo-Subject', principalOrResp.uid)
       c.header('Cache-Control', 'private, no-store')
       return c.json(report, 200)

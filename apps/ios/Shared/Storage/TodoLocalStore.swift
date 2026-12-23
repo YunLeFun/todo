@@ -61,6 +61,15 @@ nonisolated protocol TodoLocalStore: Sendable {
         transform: (TodoRecord?) -> MutationDraft
     ) throws -> RecurringCompletionResult?
 
+    func deleteList(
+        uid: String,
+        listId: String,
+        deleteTasks: Bool,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String
+    ) throws -> Bool
+
     func deleteListAndMoveTasksToInbox(
         uid: String,
         listId: String,
@@ -68,6 +77,15 @@ nonisolated protocol TodoLocalStore: Sendable {
         createdAt: Int64,
         nowIso: String
     ) throws -> Bool
+
+    func batchMoveTasksToList(
+        uid: String,
+        taskIds: [String],
+        targetListId: String?,
+        localOnly: Bool,
+        createdAt: Int64,
+        nowIso: String
+    ) throws -> Int
 
     func createSharedTaskValidatingList(
         uid: String,

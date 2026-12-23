@@ -4,6 +4,7 @@ import type {
   MsImportListSummary,
   MsImportPlan,
   MsImportRecordInput,
+  MsTimestampRepairTarget,
   MsTodoChecklistItem,
   MsTodoDateTime,
   MsTodoTask,
@@ -404,12 +405,44 @@ export function savePersistedListMapping(
   }
 }
 
+const MS_ISO_TS_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?$/i
+const MS_HAS_TZ_RE = /(?:Z|[+-]\d{2}:?\d{2})$/i
+
+/**
+ * Normalize a Microsoft Graph timestamp (up to 7 fractional digits or missing `Z`)
+ * into canonical UTC `YYYY-MM-DDTHH:mm:ss.sssZ`, clamping values past `nowMs`.
+ */
+export function normalizeMicrosoftIso(
+  raw: string | undefined | null,
+  nowMs: number = Date.now(),
+): string | null {
+  if (typeof raw !== 'string')
+    return null
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  const match = MS_ISO_TS_RE.exec(trimmed)
+  if (!match)
+    return null
+  const frac = match[7]
+    ? `.${match[7].slice(0, 3).padEnd(3, '0')}`
+    : ''
+  const tz = MS_HAS_TZ_RE.test(trimmed)
+    ? match[8]
+    : 'Z'
+  const parsedMs = Date.parse(`${match[1]}-${match[2]}-${match[3]}T${match[4]}:${match[5]}:${match[6]}${frac}${tz}`)
+  if (!Number.isFinite(parsedMs))
+    return null
+  return new Date(Math.min(parsedMs, nowMs)).toISOString()
+}
+
 export interface BuildMicrosoftImportPlanOptions {
   selectedListIds: Set<string>
   includeCompleted: boolean
   tzOffsetMinutes?: number
   listIdMapping?: Record<string, string>
   skipEmptyNewLists?: boolean
+  nowMs?: number
 }
 
 export interface BuiltMicrosoftImportPlan extends MsImportPlan {
@@ -468,9 +501,11 @@ export async function buildMicrosoftImportPlan(
   const listsToCreate: MsImportRecordInput[] = []
   const tasksToCreate: MsImportRecordInput[] = []
   const attachmentTargets: MsAttachmentTarget[] = []
+  const repairTargets: MsTimestampRepairTarget[] = []
   const listSummaries: MsImportListSummary[] = []
   const scheduledTaskIds = new Set<string>()
   const resolvedListMappings: Record<string, string> = {}
+  const nowMs = options.nowMs ?? Date.now()
 
   let skippedTasksCount = 0
   let filteredCompletedCount = 0
@@ -545,6 +580,7 @@ export async function buildMicrosoftImportPlan(
     let completedTasks = 0
     let activeTasks = 0
     let listNewTasks = 0
+    let listRepairableTasks = 0
     let listSkippedDuplicates = 0
     let listOversizedTasks = 0
 
@@ -584,17 +620,36 @@ export async function buildMicrosoftImportPlan(
           : (existingLegacy && existingLegacy.kind === 'task' && existingLegacy.deletedAt === null
               ? existingLegacy
               : null)
-        if (existingLive && msTask.hasAttachments === true) {
-          attachmentTargets.push({
-            targetTaskId: existingLive.id.toLowerCase(),
-            msListId: msList.id,
-            msTaskId: msTask.id,
-            ...(msTask.title?.trim()
-              ? {
-                  taskTitle: msTask.title.trim().slice(0, 120),
-                }
-              : {}),
-          })
+        if (existingLive) {
+          const msCreatedAt = normalizeMicrosoftIso(msTask.createdDateTime, nowMs)
+          const msUpdatedAt = normalizeMicrosoftIso(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
+          const needsCreated = (existingLive.createdAt ?? null) === null && msCreatedAt !== null
+          const needsUpdated = existingLive.version === 1
+            && msUpdatedAt !== null
+            && Date.parse(msUpdatedAt) !== Date.parse(existingLive.updatedAt)
+          if (needsCreated || needsUpdated) {
+            listRepairableTasks += 1
+            repairTargets.push({
+              targetTaskId: existingLive.id.toLowerCase(),
+              msListId: msList.id,
+              msTaskId: msTask.id,
+              createdAt: needsCreated ? msCreatedAt : null,
+              updatedAt: needsUpdated ? msUpdatedAt : null,
+              repairUpdatedAt: needsUpdated,
+            })
+          }
+          if (msTask.hasAttachments === true) {
+            attachmentTargets.push({
+              targetTaskId: existingLive.id.toLowerCase(),
+              msListId: msList.id,
+              msTaskId: msTask.id,
+              ...(msTask.title?.trim()
+                ? {
+                    taskTitle: msTask.title.trim().slice(0, 120),
+                  }
+                : {}),
+            })
+          }
         }
         continue
       }
@@ -609,10 +664,20 @@ export async function buildMicrosoftImportPlan(
 
       scheduledTaskIds.add(taskId)
       listNewTasks += 1
+      let msCreatedAt = normalizeMicrosoftIso(msTask.createdDateTime, nowMs)
+      const msUpdatedAt = normalizeMicrosoftIso(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
+      if (msCreatedAt !== null && msUpdatedAt !== null && Date.parse(msCreatedAt) > Date.parse(msUpdatedAt))
+        msCreatedAt = msUpdatedAt
       tasksToCreate.push({
         id: taskId,
         kind: 'task',
         value: taskValue,
+        ...(msCreatedAt !== null
+          ? { createdAt: msCreatedAt }
+          : {}),
+        ...(msUpdatedAt !== null
+          ? { updatedAt: msUpdatedAt }
+          : {}),
       })
       if (msTask.hasAttachments === true) {
         attachmentTargets.push({
@@ -654,6 +719,7 @@ export async function buildMicrosoftImportPlan(
       activeTasks,
       completedTasks,
       newTasks: listNewTasks,
+      repairableTasks: listRepairableTasks,
       skippedDuplicates: listSkippedDuplicates,
       oversizedTasks: listOversizedTasks,
     })
@@ -672,6 +738,7 @@ export async function buildMicrosoftImportPlan(
     oversizedTaskTitles,
     listSummaries,
     attachmentTargets,
+    repairTargets,
     resolvedListMappings,
   }
 }

@@ -15,7 +15,7 @@ struct ListsOverviewView: View {
     let onCreateList: (_ title: String, _ group: TodoListGroupRef?) -> Void
     let onRenameList: (_ listId: String, _ newTitle: String) -> Void
     let onAssignListGroup: (_ listId: String, _ group: TodoListGroupRef?) -> Void
-    let onDeleteList: (_ listId: String) -> Void
+    let onDeleteList: (_ listId: String, _ deleteTasks: Bool, _ expectedUid: String) -> Void
     let onRenameGroup: (_ groupId: String, _ newName: String) -> Void
     let onUngroup: (_ groupId: String) -> Void
     let onToggleGroupCollapsed: (_ groupId: String) -> Void
@@ -52,6 +52,7 @@ struct ListsOverviewView: View {
     @State private var newGroupNameText: String = ""
 
     @State private var deletingList: TodoListItem?
+    @State private var deletingListOriginUid: String?
 
     @State private var renamingGroup: TodoListGroupRef?
     @State private var renameGroupText: String = ""
@@ -316,22 +317,56 @@ struct ListsOverviewView: View {
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
+        .onChange(of: snapshot.activeUid) { _, _ in
+            deletingList = nil
+            deletingListOriginUid = nil
+        }
         .alert(
             "删除清单「\(deletingList?.value.title ?? "")」？",
             isPresented: Binding(
                 get: { deletingList != nil },
-                set: { if !$0 { deletingList = nil } }
+                set: {
+                    if !$0 {
+                        deletingList = nil
+                        deletingListOriginUid = nil
+                    }
+                }
             )
         ) {
-            Button("删除清单（待办移至收集箱）", role: .destructive) {
-                if let list = deletingList {
-                    onDeleteList(list.id)
+            let memberCount = deletingList.map { target in
+                snapshot.tasks.filter { $0.value.listId == target.id }.count
+            } ?? 0
+            Button(memberCount > 0 ? "仅删除清单（待办移至收集箱）" : "确认删除", role: memberCount > 0 ? nil : .destructive) {
+                if let list = deletingList, let originUid = deletingListOriginUid, originUid == snapshot.activeUid {
+                    onDeleteList(list.id, false, originUid)
                 }
                 deletingList = nil
+                deletingListOriginUid = nil
             }
-            Button("取消", role: .cancel) { deletingList = nil }
+            .accessibilityIdentifier("ios_delete_list_move_confirm")
+            if memberCount > 0 {
+                Button("同时删除清单与待办（\(memberCount) 条）", role: .destructive) {
+                    if let list = deletingList, let originUid = deletingListOriginUid, originUid == snapshot.activeUid {
+                        onDeleteList(list.id, true, originUid)
+                    }
+                    deletingList = nil
+                    deletingListOriginUid = nil
+                }
+                .accessibilityIdentifier("ios_delete_list_purge_confirm")
+            }
+            Button("取消", role: .cancel) {
+                deletingList = nil
+                deletingListOriginUid = nil
+            }
         } message: {
-            Text("该清单中的待办不会被删除，将自动移回收集箱。")
+            let memberCount = deletingList.map { target in
+                snapshot.tasks.filter { $0.value.listId == target.id }.count
+            } ?? 0
+            Text(
+                memberCount > 0
+                    ? "该清单下共有 \(memberCount) 条待办（含已完成），请选择处理方式。同时删除将同步到云端且无法恢复。"
+                    : "删除操作会同步到云端，确认后无法恢复该清单。"
+            )
         }
     }
 
@@ -1219,6 +1254,7 @@ struct ListsOverviewView: View {
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button {
                 deletingList = list
+                deletingListOriginUid = snapshot.activeUid
             } label: {
                 Label("删除", systemImage: "trash")
             }
@@ -1246,6 +1282,7 @@ struct ListsOverviewView: View {
             Divider()
             Button("删除清单", systemImage: "trash", role: .destructive) {
                 deletingList = list
+                deletingListOriginUid = snapshot.activeUid
             }
         }
     }

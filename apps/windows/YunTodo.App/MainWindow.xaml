@@ -22,6 +22,19 @@
                     BorderThickness="1"
                     RightTapped="OnTaskRowRightTapped">
                     <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                        <Border
+                            Grid.Column="0"
+                            Width="20"
+                            Height="20"
+                            Margin="6,2,6,0"
+                            CornerRadius="10"
+                            BorderThickness="1.75"
+                            VerticalAlignment="Top"
+                            Background="{x:Bind MultiSelectBackground, Mode=OneWay}"
+                            BorderBrush="{x:Bind MultiSelectBorderBrush, Mode=OneWay}"
+                            Visibility="{x:Bind MultiSelectVisibility, Mode=OneWay}">
+                            <FontIcon Glyph="{x:Bind MultiSelectGlyph, Mode=OneWay}" FontSize="11" Foreground="White" />
+                        </Border>
                         <Button
                             Grid.Column="0"
                             Style="{StaticResource TaskCheckHitButtonStyle}"
@@ -29,6 +42,7 @@
                             Tag="{x:Bind TaskId}"
                             VerticalAlignment="Top"
                             Margin="0,-2,0,0"
+                            Visibility="{x:Bind CheckButtonVisibility, Mode=OneWay}"
                             Click="OnTaskRowToggleCompletedClick">
                             <Border
                                 Width="20"
@@ -135,6 +149,7 @@
                             Tag="{x:Bind TaskId}"
                             VerticalAlignment="Top"
                             Margin="0,-2,0,0"
+                            Visibility="{x:Bind StarButtonVisibility, Mode=OneWay}"
                             Click="OnTaskRowToggleImportantClick">
                             <FontIcon Glyph="{x:Bind StarGlyph}" Foreground="{x:Bind StarForeground}" FontSize="15" />
                         </Button>
@@ -152,6 +167,19 @@
                     BorderThickness="1"
                     RightTapped="OnTaskRowRightTapped">
                     <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                        <Border
+                            Grid.Column="0"
+                            Width="20"
+                            Height="20"
+                            Margin="6,2,6,0"
+                            CornerRadius="10"
+                            BorderThickness="1.75"
+                            VerticalAlignment="Top"
+                            Background="{x:Bind MultiSelectBackground, Mode=OneWay}"
+                            BorderBrush="{x:Bind MultiSelectBorderBrush, Mode=OneWay}"
+                            Visibility="{x:Bind MultiSelectVisibility, Mode=OneWay}">
+                            <FontIcon Glyph="{x:Bind MultiSelectGlyph, Mode=OneWay}" FontSize="11" Foreground="White" />
+                        </Border>
                         <Button
                             Grid.Column="0"
                             Style="{StaticResource TaskCheckHitButtonStyle}"
@@ -159,6 +187,7 @@
                             Tag="{x:Bind TaskId}"
                             VerticalAlignment="Top"
                             Margin="0,-2,0,0"
+                            Visibility="{x:Bind CheckButtonVisibility, Mode=OneWay}"
                             Click="OnTaskRowToggleCompletedClick">
                             <Border
                                 Width="20"
@@ -226,6 +255,7 @@
                             Tag="{x:Bind TaskId}"
                             VerticalAlignment="Top"
                             Margin="0,-2,0,0"
+                            Visibility="{x:Bind StarButtonVisibility, Mode=OneWay}"
                             Click="OnTaskRowToggleImportantClick">
                             <FontIcon Glyph="{x:Bind StarGlyph}" Foreground="{x:Bind StarForeground}" FontSize="15" />
                         </Button>
@@ -580,6 +610,41 @@
                                     <FontIcon Glyph="&#xE72C;" FontSize="13" />
                                 </Button>
 
+                                <Button x:Name="AddExistingTasksButton" Style="{StaticResource HeaderActionButtonStyle}" Visibility="Collapsed" ToolTipService.ToolTip="从收集箱或其他清单批量添加已有待办" Click="OnAddExistingTasksClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE710;" FontSize="12" />
+                                        <TextBlock Text="添加已有" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <Button x:Name="MultiSelectButton" Style="{StaticResource HeaderActionButtonStyle}" Visibility="Collapsed" ToolTipService.ToolTip="多选待办进行批量操作" Click="OnToggleMultiSelectClick">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE762;" FontSize="13" />
+                                        <TextBlock x:Name="MultiSelectButtonText" Text="多选" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                </Button>
+
+                                <Button
+                                    x:Name="SortModeButton"
+                                    Style="{StaticResource HeaderActionButtonStyle}"
+                                    AutomationProperties.AutomationId="SortModeButton"
+                                    ToolTipService.ToolTip="切换待办排序方式">
+                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                        <FontIcon Glyph="&#xE8CB;" FontSize="13" />
+                                        <TextBlock x:Name="SortModeButtonText" Text="排序" VerticalAlignment="Center" />
+                                    </StackPanel>
+                                    <Button.Flyout>
+                                        <MenuFlyout x:Name="SortModeFlyout">
+                                            <ToggleMenuFlyoutItem Text="默认排序" Tag="Default" Click="OnSelectSortModeClick" />
+                                            <ToggleMenuFlyoutItem Text="手动排序" Tag="Manual" Click="OnSelectSortModeClick" />
+                                            <ToggleMenuFlyoutItem Text="按截止日期" Tag="DueDate" Click="OnSelectSortModeClick" />
+                                            <ToggleMenuFlyoutItem Text="按重要性" Tag="Importance" Click="OnSelectSortModeClick" />
+                                            <ToggleMenuFlyoutItem Text="按最近更新" Tag="Updated" Click="OnSelectSortModeClick" />
+                                            <ToggleMenuFlyoutItem Text="按创建时间" Tag="Created" Click="OnSelectSortModeClick" />
+                                        </MenuFlyout>
+                                    </Button.Flyout>
+                                </Button>
+
                                 <Button x:Name="ViewModeToggleButton" Style="{StaticResource HeaderActionButtonStyle}" Click="OnToggleViewModeClick">
                                     <StackPanel Orientation="Horizontal" Spacing="6">
                                         <FontIcon x:Name="ViewModeToggleIcon" Glyph="&#xE8EC;" FontSize="13" />
@@ -634,6 +699,30 @@
 
                         <!-- Elevated Quick Add Card & #tag Autocomplete -->
                         <StackPanel Grid.Row="3" Spacing="6">
+                            <Border
+                                x:Name="MultiSelectActionBar"
+                                CornerRadius="8"
+                                Padding="12,7"
+                                Visibility="Collapsed"
+                                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                                BorderBrush="{ThemeResource AccentFillColorDefaultBrush}"
+                                BorderThickness="1">
+                                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="8">
+                                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                        <TextBlock x:Name="MultiSelectCountText" Text="已选 0 项" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center" />
+                                        <Button x:Name="MultiSelectAllBtn" Content="全选" Padding="8,4" FontSize="12" Click="OnMultiSelectAllClick" />
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                        <Button x:Name="BatchCompleteBtn" Content="标记完成" Padding="10,4" FontSize="12" Click="OnBatchCompleteClick" />
+                                        <Button x:Name="BatchMoveBtn" Content="移动" Padding="10,4" FontSize="12" Click="OnBatchMoveClick" />
+                                        <Button x:Name="BatchMyDayBtn" Content="加入今天" Padding="10,4" FontSize="12" Click="OnBatchMyDayClick" />
+                                        <Button x:Name="BatchImportantBtn" Content="标为重要" Padding="10,4" FontSize="12" Click="OnBatchImportantClick" />
+                                        <Button x:Name="BatchDeleteBtn" Content="删除" Padding="10,4" FontSize="12" Click="OnBatchDeleteClick" />
+                                        <Button Content="取消" Padding="10,4" FontSize="12" Click="OnExitMultiSelectClick" />
+                                    </StackPanel>
+                                </Grid>
+                            </Border>
+
                             <Border
                                 x:Name="QuickAddCardBorder"
                                 CornerRadius="8"
@@ -702,7 +791,8 @@
                                         HorizontalAlignment="Stretch"
                                         HorizontalContentAlignment="Stretch"
                                         Visibility="Collapsed"
-                                        Expanding="OnCompletedExpanderExpanding">
+                                        Expanding="OnCompletedExpanderExpanding"
+                                        Collapsed="OnPersonalCompletedExpanderCollapsed">
                                         <ListView
                                             x:Name="CompletedTasksView"
                                             SelectionMode="Single"
@@ -732,7 +822,8 @@
                                         HorizontalAlignment="Stretch"
                                         HorizontalContentAlignment="Stretch"
                                         Visibility="Collapsed"
-                                        Expanding="OnPersonalGroupedCompletedExpanderExpanding">
+                                        Expanding="OnPersonalGroupedCompletedExpanderExpanding"
+                                        Collapsed="OnPersonalCompletedExpanderCollapsed">
                                         <ListView
                                             x:Name="PersonalGroupedCompletedTasksView"
                                             SelectionMode="Single"
@@ -1073,6 +1164,11 @@
                                     <TextBox x:Name="InspectorNoteBox" PlaceholderText="添加备注..." AcceptsReturn="True" TextWrapping="Wrap" MinHeight="88" />
                                 </StackPanel>
                             </Border>
+
+                            <StackPanel x:Name="InspectorTimestampsPanel" Spacing="2" Padding="4,2,4,0" Visibility="Collapsed">
+                                <TextBlock x:Name="InspectorCreatedAtText" AutomationProperties.AutomationId="InspectorCreatedAtText" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
+                                <TextBlock x:Name="InspectorUpdatedAtText" AutomationProperties.AutomationId="InspectorUpdatedAtText" Style="{ThemeResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
+                            </StackPanel>
                         </StackPanel>
                     </ScrollViewer>
 

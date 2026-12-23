@@ -347,6 +347,43 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
         XCTAssertNil(TodoJson.parseTaskValue(try XCTUnwrap(shared.valueJson))?.listId)
     }
 
+    func testDeleteListWithDeleteTasksQueuesTaskDeletesBeforeListDelete() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let uid = "u-purge"
+        let listId = "11111111-1111-4111-8111-111111111111"
+        let taskId = "22222222-2222-4222-8222-222222222222"
+        let otherId = "33333333-3333-4333-8333-333333333333"
+
+        try store.putRecords(uid: uid, records: [
+            TodoRecord(id: listId, kind: .list, version: 1, valueJson: TodoJson.buildListJson(title: "待删"), updatedAt: "2026-12-01T08:00:00Z"),
+            TodoRecord(id: taskId, kind: .task, version: 2, valueJson: TodoJson.buildNewTaskJson(title: "成员", listId: listId), updatedAt: "2026-12-01T08:01:00Z"),
+            TodoRecord(id: otherId, kind: .task, version: 1, valueJson: TodoJson.buildNewTaskJson(title: "保留"), updatedAt: "2026-12-01T08:02:00Z"),
+        ])
+
+        XCTAssertTrue(
+            try store.deleteList(
+                uid: uid,
+                listId: listId,
+                deleteTasks: true,
+                localOnly: false,
+                createdAt: 100,
+                nowIso: "2026-12-02T00:00:00Z"
+            )
+        )
+
+        let mutations = store.listMutations(uid: uid)
+        XCTAssertEqual(mutations.count, 2)
+        XCTAssertEqual(mutations.map(\.kind), [.task, .list])
+        XCTAssertTrue(mutations.allSatisfy { $0.valueJson == nil })
+        XCTAssertEqual(mutations.last?.id, listId)
+        XCTAssertNotNil(store.getRecord(uid: uid, id: taskId)?.deletedAt)
+        XCTAssertNotNil(store.getRecord(uid: uid, id: listId)?.deletedAt)
+        XCTAssertNil(store.getRecord(uid: uid, id: otherId)?.deletedAt)
+    }
+
     func testResolveDroppedMutationSkipsWhenVersionRebasedInQueue() throws {
         let dbURL = makeTempDBURL()
         defer { try? FileManager.default.removeItem(at: dbURL) }
@@ -391,5 +428,79 @@ nonisolated final class SqliteTodoLocalStoreTests: XCTestCase {
         XCTAssertFalse(dropped)
         XCTAssertEqual(store.listMutations(uid: uid).map(\.version), [2])
         XCTAssertEqual(store.getRecord(uid: uid, id: "task-rebase")?.version, 2)
+    }
+
+    func testBatchMoveTasksToListChecksDestinationInsideTransaction() throws {
+        let dbURL = makeTempDBURL()
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+
+        let store = try SqliteTodoLocalStore(databaseURL: dbURL)
+        let uid = "u-batch-move"
+        _ = try store.mutateRecordAndEnqueue(
+            uid: uid,
+            id: "list-dest",
+            kind: .list,
+            localOnly: false,
+            createdAt: 1,
+            nowIso: "2026-12-01T08:00:00Z"
+        ) { _ in .apply(valueJson: #"{"title":"目标清单"}"#) }
+        _ = try store.mutateRecordAndEnqueue(
+            uid: uid,
+            id: "task-1",
+            kind: .task,
+            localOnly: false,
+            createdAt: 2,
+            nowIso: "2026-12-01T08:00:01Z"
+        ) { _ in .apply(valueJson: TodoJson.buildNewTaskJson(title: "待办一")) }
+        _ = try store.mutateRecordAndEnqueue(
+            uid: uid,
+            id: "task-2",
+            kind: .task,
+            localOnly: false,
+            createdAt: 3,
+            nowIso: "2026-12-01T08:00:02Z"
+        ) { _ in .apply(valueJson: TodoJson.buildNewTaskJson(title: "待办二")) }
+
+        let moved = try store.batchMoveTasksToList(
+            uid: uid,
+            taskIds: ["task-1", "task-2", "task-missing"],
+            targetListId: "list-dest",
+            localOnly: false,
+            createdAt: 10,
+            nowIso: "2026-12-01T08:01:00Z"
+        )
+        XCTAssertEqual(moved, 2)
+        XCTAssertEqual(TodoJson.parseTaskValue(try XCTUnwrap(store.getRecord(uid: uid, id: "task-1")?.valueJson))?.listId, "list-dest")
+        XCTAssertEqual(TodoJson.parseTaskValue(try XCTUnwrap(store.getRecord(uid: uid, id: "task-2")?.valueJson))?.listId, "list-dest")
+
+        let movedAgain = try store.batchMoveTasksToList(
+            uid: uid,
+            taskIds: ["task-1"],
+            targetListId: "list-dest",
+            localOnly: false,
+            createdAt: 20,
+            nowIso: "2026-12-01T08:02:00Z"
+        )
+        XCTAssertEqual(movedAgain, 0)
+
+        // Deleted list cannot receive moved tasks.
+        _ = try store.deleteList(
+            uid: uid,
+            listId: "list-dest",
+            deleteTasks: false,
+            localOnly: false,
+            createdAt: 30,
+            nowIso: "2026-12-01T08:03:00Z"
+        )
+        let movedIntoDeleted = try store.batchMoveTasksToList(
+            uid: uid,
+            taskIds: ["task-1"],
+            targetListId: "list-dest",
+            localOnly: false,
+            createdAt: 40,
+            nowIso: "2026-12-01T08:04:00Z"
+        )
+        XCTAssertEqual(movedIntoDeleted, 0)
+        XCTAssertNil(TodoJson.parseTaskValue(try XCTUnwrap(store.getRecord(uid: uid, id: "task-1")?.valueJson))?.listId)
     }
 }

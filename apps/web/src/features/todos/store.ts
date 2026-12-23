@@ -7,6 +7,7 @@ import type {
   CompletedCleanupMode,
   CompletedCleanupResponse,
   EnqueueMutationInput,
+  ImportMutationItem,
   LocalListGroup,
   SyncEngine,
   SyncNotice,
@@ -68,7 +69,7 @@ import {
 import { useToast } from './use-toast'
 
 export type SmartViewKey = 'today' | 'important' | 'planned' | 'inbox' | 'all' | 'completed'
-export type TodoSortMode = 'updated' | 'dueDate' | 'importance' | 'manual'
+export type TodoSortMode = 'updated' | 'created' | 'dueDate' | 'importance' | 'manual'
 export type SyncOutcome = 'synced' | 'pending' | 'offline' | 'unauthenticated' | 'reauth_required' | 'conflict' | 'error' | 'aborted'
 export type ChecklistItemSelector = number | { id?: string, displayName: string, occurrence?: number }
 
@@ -95,6 +96,7 @@ export interface TodoListItem {
   title: string
   group: TodoListGroupRef | null
   value: TodoListValue
+  createdAt: string | null
   updatedAt: string
 }
 
@@ -111,6 +113,7 @@ export interface TodoTaskItem {
   id: string
   version: number
   value: TodoTaskValue
+  createdAt: string | null
   updatedAt: string
 }
 
@@ -128,8 +131,8 @@ export interface ViewProgress {
 }
 
 export type ImportRecordInput
-  = | { id: string, kind: 'list', value: TodoListValue }
-    | { id: string, kind: 'task', value: TodoTaskValue }
+  = | { id: string, kind: 'list', value: TodoListValue, createdAt?: string | null, updatedAt?: string | null }
+    | { id: string, kind: 'task', value: TodoTaskValue, createdAt?: string | null, updatedAt?: string | null }
 
 export interface ImportCommitResult {
   importedLists: number
@@ -198,12 +201,26 @@ function compareAsc(a: string, b: string): number {
       : 0
 }
 
-function compareDesc(a: string, b: string): number {
-  return a > b
-    ? -1
-    : a < b
-      ? 1
-      : 0
+function parseTimestampMs(raw: string | null | undefined): number {
+  if (!raw)
+    return 0
+  const parsed = Date.parse(raw)
+  return Number.isFinite(parsed)
+    ? parsed
+    : 0
+}
+
+function compareTaskByTimestampDesc(
+  a: { id: string, updatedAt: string },
+  b: { id: string, updatedAt: string },
+  ta: string | null | undefined,
+  tb: string | null | undefined,
+): number {
+  const ma = parseTimestampMs(ta ?? a.updatedAt)
+  const mb = parseTimestampMs(tb ?? b.updatedAt)
+  if (ma !== mb)
+    return mb - ma
+  return a.id.localeCompare(b.id)
 }
 
 function formatLocalDateKey(date: Date = new Date()): string {
@@ -430,6 +447,7 @@ export const useTodoStore = defineStore('todo', () => {
       id: record.id,
       version: record.version,
       value: record.value as TodoTaskValue,
+      createdAt: record.createdAt ?? null,
       updatedAt: record.updatedAt,
     }
   }
@@ -445,6 +463,7 @@ export const useTodoStore = defineStore('todo', () => {
       title: value.title,
       group: normalizeListGroup(value.group),
       value,
+      createdAt: record.createdAt ?? null,
       updatedAt: record.updatedAt,
     }
   }
@@ -460,6 +479,7 @@ export const useTodoStore = defineStore('todo', () => {
           title: value.title,
           group: normalizeListGroup(value.group),
           value,
+          createdAt: record.createdAt ?? null,
           updatedAt: record.updatedAt,
         })
       }
@@ -475,11 +495,12 @@ export const useTodoStore = defineStore('todo', () => {
           id: record.id,
           version: record.version,
           value: record.value as TodoTaskValue,
+          createdAt: record.createdAt ?? null,
           updatedAt: record.updatedAt,
         })
       }
     }
-    return items.sort((a, b) => compareDesc(a.updatedAt, b.updatedAt))
+    return items.sort((a, b) => compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt))
   })
 
   const listTitleMap = computed(() => new Map(lists.value.map(item => [item.id, item.title])))
@@ -666,17 +687,20 @@ export const useTodoStore = defineStore('todo', () => {
     if (activeNav.value.type === 'smart' && activeNav.value.key === 'completed')
       return []
     const active = filteredTasks.value.filter(task => task.value.status !== 'completed')
+    if (sortMode.value === 'created') {
+      return [...active].sort((a, b) => compareTaskByTimestampDesc(a, b, a.createdAt, b.createdAt))
+    }
     if (sortMode.value === 'dueDate') {
       return [...active].sort((a, b) => {
         const da = extractDueDateInput(a.value)
         const db = extractDueDateInput(b.value)
         if (da && db)
-          return compareAsc(da, db) || compareDesc(a.updatedAt, b.updatedAt)
+          return compareAsc(da, db) || compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
         if (da)
           return -1
         if (db)
           return 1
-        return compareDesc(a.updatedAt, b.updatedAt)
+        return compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
       })
     }
     if (sortMode.value === 'importance') {
@@ -687,7 +711,7 @@ export const useTodoStore = defineStore('todo', () => {
         const ib = b.value.importance === 'high'
           ? 1
           : 0
-        return ib - ia || compareDesc(a.updatedAt, b.updatedAt)
+        return ib - ia || compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
       })
     }
     if (sortMode.value === 'manual') {
@@ -700,7 +724,7 @@ export const useTodoStore = defineStore('todo', () => {
           : Number.POSITIVE_INFINITY
         if (sa !== sb)
           return sa - sb
-        return compareDesc(a.updatedAt, b.updatedAt)
+        return compareTaskByTimestampDesc(a, b, a.updatedAt, b.updatedAt)
       })
     }
     return active
@@ -1309,8 +1333,14 @@ export const useTodoStore = defineStore('todo', () => {
     targetUid = activeUid.value,
     targetEpoch = partitionEpoch,
     buildValue?: (persisted: TodoRecord | null) => TodoListValue | TodoTaskValue | null | undefined,
-    options?: { removeGroup?: boolean, deferSync?: boolean, dependsOnMutationId?: string },
-  ): Promise<{ ok: boolean, record?: TodoRecord, mutationId?: string }> {
+    options?: {
+      removeGroup?: boolean
+      deferSync?: boolean
+      deferPublish?: boolean
+      dependsOnMutationId?: string
+      requireActiveListId?: string
+    },
+  ): Promise<{ ok: boolean, record?: TodoRecord, mutationId?: string, localOnly?: boolean, seq?: number }> {
     const localOnly = targetUid === GUEST_PARTITION
     const removeGroupFlag = options?.removeGroup === true
       ? { removeGroup: true }
@@ -1318,56 +1348,92 @@ export const useTodoStore = defineStore('todo', () => {
     const dependsOnFlag = options?.dependsOnMutationId && !localOnly
       ? { dependsOnMutationId: options.dependsOnMutationId }
       : {}
-    const res = buildValue
-      ? await engine.enqueueMutation(
-          targetUid,
-          {
-            id,
-            kind,
-            expectedVersion,
-            buildValue,
-            ...removeGroupFlag,
-            ...dependsOnFlag,
-          },
-          { localOnly },
-        )
-      : await engine.enqueueMutation(
-          targetUid,
-          {
-            id,
-            kind,
-            expectedVersion,
-            value,
-            ...removeGroupFlag,
-            ...dependsOnFlag,
-          },
-          { localOnly },
-        )
+    const requireActiveListFlag = options?.requireActiveListId
+      ? { requireActiveListId: options.requireActiveListId }
+      : {}
+    const input = buildValue
+      ? {
+          id,
+          kind,
+          expectedVersion,
+          buildValue,
+          ...removeGroupFlag,
+          ...dependsOnFlag,
+          ...requireActiveListFlag,
+        }
+      : {
+          id,
+          kind,
+          expectedVersion,
+          value,
+          ...removeGroupFlag,
+          ...dependsOnFlag,
+          ...requireActiveListFlag,
+        }
+    const res = options?.requireActiveListId
+      ? (await engine.enqueueMutationBatch(targetUid, [input], { localOnly }))[0] ?? { record: null, mutation: null, skipped: true as const }
+      : await engine.enqueueMutation(targetUid, input, { localOnly })
     if (res.skipped)
       return { ok: false }
     const { record, mutation } = res
     if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
       return { ok: false }
+    let seq: number | undefined
     if (kind === 'task') {
       const seqKey = `${targetUid}:${record.id}`
-      taskMutationSeq.set(seqKey, (taskMutationSeq.get(seqKey) ?? 0) + 1)
+      seq = (taskMutationSeq.get(seqKey) ?? 0) + 1
+      taskMutationSeq.set(seqKey, seq)
     }
-    const next = new Map(recordsMap.value)
-    next.set(record.id, record)
-    recordsMap.value = next
-    if (!localOnly)
-      pendingCount.value += 1
-    if (kind === 'list')
-      reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
-    if (!options?.deferSync && canSyncRemotely())
+    if (!options?.deferPublish) {
+      const next = new Map(recordsMap.value)
+      next.set(record.id, record)
+      recordsMap.value = next
+      if (!localOnly)
+        pendingCount.value += 1
+      if (kind === 'list')
+        reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
+    }
+    if (!options?.deferSync && !options?.deferPublish && canSyncRemotely())
       void syncNow()
     return {
       ok: true,
       record,
+      localOnly,
+      ...(seq !== undefined
+        ? { seq }
+        : {}),
       mutationId: localOnly
         ? undefined
         : mutation.mutationId,
     }
+  }
+
+  function publishDeferredBatch(
+    stagedRecords: Map<string, { record: TodoRecord, seq: number }>,
+    pendingDelta: number,
+    targetUid: string,
+    targetEpoch: number,
+  ) {
+    if (!stagedRecords.size)
+      return
+    if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+      return
+    const next = new Map(recordsMap.value)
+    let hasListChange = false
+    for (const [id, entry] of stagedRecords) {
+      if (entry.record.kind === 'task' && (taskMutationSeq.get(`${targetUid}:${id}`) ?? 0) !== entry.seq)
+        continue
+      next.set(id, entry.record)
+      if (entry.record.kind === 'list')
+        hasListChange = true
+    }
+    recordsMap.value = next
+    if (pendingDelta > 0)
+      pendingCount.value += pendingDelta
+    if (hasListChange)
+      reconcileGroupsFromLists({ authoritative: false, uid: targetUid, epoch: targetEpoch })
+    if (canSyncRemotely())
+      void syncNow()
   }
 
   async function commitMutation(
@@ -1489,7 +1555,18 @@ export const useTodoStore = defineStore('todo', () => {
     targetUid: string,
     targetEpoch: number,
     applyPatch: (task: TodoTaskValue) => TodoTaskValue | undefined,
-  ): Promise<{ ok: boolean, record?: TodoRecord, mutationId?: string, spawnedChildId?: string }> {
+    options?: { deferPublish?: boolean, deferSync?: boolean },
+  ): Promise<{
+    ok: boolean
+    record?: TodoRecord
+    mutationId?: string
+    spawnedChildId?: string
+    spawnedChildRecord?: TodoRecord
+    localOnly?: boolean
+    addedPending?: number
+    parentSeq?: number
+    childSeq?: number
+  }> {
     const localOnly = targetUid === GUEST_PARTITION
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -1555,32 +1632,43 @@ export const useTodoStore = defineStore('todo', () => {
       }
 
       const childResult = results[1]
-      const nextRecords = new Map(recordsMap.value)
-      nextRecords.set(parentResult.record.id, parentResult.record)
-      taskMutationSeq.set(`${targetUid}:${parentResult.record.id}`, (taskMutationSeq.get(`${targetUid}:${parentResult.record.id}`) ?? 0) + 1)
+      const parentSeq = (taskMutationSeq.get(`${targetUid}:${parentResult.record.id}`) ?? 0) + 1
+      taskMutationSeq.set(`${targetUid}:${parentResult.record.id}`, parentSeq)
       let addedPending = localOnly ? 0 : 1
       let spawnedChildId: string | undefined
+      let spawnedChildRecord: TodoRecord | undefined
+      let childSeq: number | undefined
 
       if (childResult && !childResult.skipped) {
-        nextRecords.set(childResult.record.id, childResult.record)
-        taskMutationSeq.set(`${targetUid}:${childResult.record.id}`, (taskMutationSeq.get(`${targetUid}:${childResult.record.id}`) ?? 0) + 1)
+        childSeq = (taskMutationSeq.get(`${targetUid}:${childResult.record.id}`) ?? 0) + 1
+        taskMutationSeq.set(`${targetUid}:${childResult.record.id}`, childSeq)
         if (!localOnly)
           addedPending += 1
         spawnedChildId = childResult.record.id
+        spawnedChildRecord = childResult.record
       }
 
-      recordsMap.value = nextRecords
-      if (addedPending > 0)
-        pendingCount.value += addedPending
-      if (canSyncRemotely())
-        void syncNow()
+      if (!options?.deferPublish) {
+        const nextRecords = new Map(recordsMap.value)
+        nextRecords.set(parentResult.record.id, parentResult.record)
+        if (spawnedChildRecord)
+          nextRecords.set(spawnedChildRecord.id, spawnedChildRecord)
+        recordsMap.value = nextRecords
+        if (addedPending > 0)
+          pendingCount.value += addedPending
+        if (!options?.deferSync && canSyncRemotely())
+          void syncNow()
+      }
 
       return {
         ok: true,
         record: parentResult.record,
+        localOnly,
+        addedPending,
+        parentSeq,
         mutationId: localOnly ? undefined : parentResult.mutation.mutationId,
         ...(spawnedChildId
-          ? { spawnedChildId }
+          ? { spawnedChildId, spawnedChildRecord, childSeq }
           : {}),
       }
     }
@@ -2601,78 +2689,452 @@ export const useTodoStore = defineStore('todo', () => {
     return changed
   }
 
-  async function deleteList(listId: string, options?: { moveTasksToInbox?: boolean }) {
-    const targetList = getListById(listId)
-    if (!targetList)
+  async function deleteList(listId: string, options?: { moveTasksToInbox?: boolean, deleteTasks?: boolean, expectedUid?: string }) {
+    if (options?.expectedUid && options.expectedUid !== activeUid.value)
       return
-    const memberTaskIds = tasks.value
-      .filter(t => t.value.listId === listId)
-      .map(t => t.id)
+    const originatingUid = activeUid.value
+    const originatingEpoch = partitionEpoch
+    const localOnly = originatingUid === GUEST_PARTITION
 
-    if (memberTaskIds.length > 0 && !options?.moveTasksToInbox) {
-      pushNotice({ kind: 'conflict', message: '请先移动或删除该清单下的待办，再删除清单。' })
-      return
-    }
-
-    if (memberTaskIds.length > 0 && options?.moveTasksToInbox) {
-      const targetUid = activeUid.value
-      const targetEpoch = partitionEpoch
-      for (const taskId of memberTaskIds) {
-        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+    await serializeRecordOp(listId, async (targetUid, targetEpoch) => {
+      if (targetEpoch !== originatingEpoch || targetUid !== originatingUid)
+        return
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const persistedRecords = await storage.listRecords(targetUid)
+        if (partitionEpoch !== originatingEpoch || activeUid.value !== originatingUid)
           return
-        const moved = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
-          const currentTask = getTaskById(taskId)
-          if (!currentTask || currentTask.value.listId !== listId)
-            return true
-          const committed = await commitMutation(
-            currentTask.id,
+        const persistedList = persistedRecords.find(
+          r => r.id === listId && r.kind === 'list' && r.deletedAt === null,
+        )
+        if (!persistedList)
+          return
+        const memberTasks = persistedRecords.filter(
+          r => r.kind === 'task'
+            && r.deletedAt === null
+            && r.value !== null
+            && (r.value as TodoTaskValue).listId === listId,
+        )
+        if (memberTasks.length > 0 && !options?.moveTasksToInbox && !options?.deleteTasks) {
+          pushNotice({ kind: 'conflict', message: '请先移动或删除该清单下的待办，再删除清单。' })
+          return
+        }
+
+        const batchInputs: EnqueueMutationInput[] = []
+        if (memberTasks.length > 0 && options?.deleteTasks) {
+          for (const member of memberTasks) {
+            batchInputs.push({
+              id: member.id,
+              kind: 'task',
+              expectedVersion: member.version,
+              buildValue: (persisted) => {
+                if (!persisted || persisted.kind !== 'task' || persisted.deletedAt !== null)
+                  return undefined
+                if ((persisted.value as TodoTaskValue | null)?.listId !== listId)
+                  return undefined
+                return null
+              },
+            })
+          }
+        }
+        else if (memberTasks.length > 0 && options?.moveTasksToInbox) {
+          for (const member of memberTasks) {
+            batchInputs.push({
+              id: member.id,
+              kind: 'task',
+              expectedVersion: member.version,
+              buildValue: persisted => withActiveTask(persisted, (task) => {
+                if (task.listId !== listId)
+                  return undefined
+                return buildUpdatedTaskValue(task, { listId: null })
+              }),
+            })
+          }
+        }
+
+        batchInputs.push({
+          id: persistedList.id,
+          kind: 'list',
+          expectedVersion: persistedList.version,
+          requireEmptyList: true,
+          buildValue: (persisted) => {
+            if (!persisted || persisted.kind !== 'list' || persisted.deletedAt !== null)
+              return undefined
+            return null
+          },
+        })
+
+        let results: Awaited<ReturnType<typeof engine.enqueueMutationBatch>>
+        try {
+          results = await engine.enqueueMutationBatch(targetUid, batchInputs, { localOnly })
+        }
+        catch {
+          if (partitionEpoch !== originatingEpoch || activeUid.value !== originatingUid)
+            return
+          pushNotice({
+            kind: 'error',
+            message: options?.deleteTasks
+              ? '删除部分待办失败，已中止删除清单，请重试。'
+              : '移动部分待办到收集箱失败，请重试。',
+          })
+          return
+        }
+        if (partitionEpoch !== originatingEpoch || activeUid.value !== originatingUid)
+          return
+
+        const staged = new Map<string, { record: TodoRecord, seq: number }>()
+        let pendingDelta = 0
+        for (const res of results) {
+          if (!res || res.skipped || !res.record)
+            continue
+          let seq = 0
+          if (res.record.kind === 'task') {
+            const seqKey = `${targetUid}:${res.record.id}`
+            seq = (taskMutationSeq.get(seqKey) ?? 0) + 1
+            taskMutationSeq.set(seqKey, seq)
+            if (options?.deleteTasks && selectedTaskId.value === res.record.id)
+              selectedTaskId.value = null
+          }
+          staged.set(res.record.id, { record: res.record, seq })
+          if (!localOnly)
+            pendingDelta += 1
+        }
+        publishDeferredBatch(staged, pendingDelta, targetUid, targetEpoch)
+
+        const listResult = results[results.length - 1]
+        if (listResult && !listResult.skipped) {
+          if (activeNav.value.type === 'list' && activeNav.value.listId === listId)
+            activeNav.value = { type: 'smart', key: 'inbox' }
+          return
+        }
+
+        const persistedListAfter = (await storage.getRecord?.(targetUid, listId)) ?? null
+        if (partitionEpoch !== originatingEpoch || activeUid.value !== originatingUid)
+          return
+        if (!persistedListAfter || persistedListAfter.kind !== 'list' || persistedListAfter.deletedAt !== null)
+          return
+        if ((options?.deleteTasks || options?.moveTasksToInbox) && attempt === 0)
+          continue
+        pushNotice({ kind: 'conflict', message: '请先移动或删除该清单下的待办，再删除清单。' })
+        return
+      }
+    })
+  }
+
+  async function batchDeleteTasks(taskIds: string[]): Promise<number> {
+    const uniqueIds = [
+      ...new Set(taskIds.filter(Boolean)),
+    ]
+    if (!uniqueIds.length)
+      return 0
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const staged = new Map<string, { record: TodoRecord, seq: number }>()
+    let pendingDelta = 0
+    let count = 0
+    try {
+      for (const taskId of uniqueIds) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          break
+        const deleted = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+          if (opEpoch !== targetEpoch || opUid !== targetUid)
+            return false
+          const current = getTaskById(taskId)
+          if (!current)
+            return false
+          const res = await commitMutationDetailed(
+            current.id,
             'task',
-            currentTask.version,
+            current.version,
+            null,
+            opUid,
+            opEpoch,
+            (persisted) => {
+              if (!persisted || persisted.kind !== 'task' || persisted.deletedAt !== null)
+                return undefined
+              return null
+            },
+            { deferPublish: true, deferSync: true },
+          )
+          if (res.ok && res.record) {
+            staged.set(res.record.id, { record: res.record, seq: res.seq ?? 0 })
+            if (!res.localOnly)
+              pendingDelta += 1
+            if (selectedTaskId.value === taskId)
+              selectedTaskId.value = null
+            return true
+          }
+          return false
+        })
+        if (deleted)
+          count += 1
+      }
+    }
+    finally {
+      publishDeferredBatch(staged, pendingDelta, targetUid, targetEpoch)
+    }
+    return count
+  }
+
+  async function batchMoveTasksToList(taskIds: string[], targetListId: string | null): Promise<number> {
+    const uniqueIds = [
+      ...new Set(taskIds.filter(Boolean)),
+    ]
+    if (!uniqueIds.length)
+      return 0
+    const normalizedTarget = targetListId?.trim() || null
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const staged = new Map<string, { record: TodoRecord, seq: number }>()
+    let pendingDelta = 0
+    let count = 0
+    try {
+      for (const taskId of uniqueIds) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          break
+        const moved = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+          if (opEpoch !== targetEpoch || opUid !== targetUid)
+            return false
+          const current = getTaskById(taskId)
+          if (!current)
+            return false
+          const res = await commitMutationDetailed(
+            current.id,
+            'task',
+            current.version,
             null,
             opUid,
             opEpoch,
             persisted => withActiveTask(persisted, (task) => {
-              if (task.listId !== listId)
+              const currentListId = task.listId ?? null
+              if (currentListId === normalizedTarget)
                 return undefined
-              return buildUpdatedTaskValue(task, { listId: null })
+              return buildUpdatedTaskValue(task, { listId: normalizedTarget })
             }),
+            {
+              deferPublish: true,
+              deferSync: true,
+              ...(normalizedTarget
+                ? { requireActiveListId: normalizedTarget }
+                : {}),
+            },
           )
-          if (committed)
+          if (res.ok && res.record) {
+            staged.set(res.record.id, { record: res.record, seq: res.seq ?? 0 })
+            if (!res.localOnly)
+              pendingDelta += 1
             return true
-          return !tasks.value.some(t => t.id === taskId && t.value.listId === listId)
+          }
+          return false
         })
-        if (!moved) {
-          pushNotice({ kind: 'error', message: '移动部分待办到收集箱失败，请重试。' })
-          return
+        if (moved)
+          count += 1
+      }
+    }
+    finally {
+      publishDeferredBatch(staged, pendingDelta, targetUid, targetEpoch)
+    }
+    return count
+  }
+
+  async function batchSetTasksCompleted(taskIds: string[], completed: boolean): Promise<number> {
+    const uniqueIds = [
+      ...new Set(taskIds.filter(Boolean)),
+    ]
+    if (!uniqueIds.length)
+      return 0
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const staged = new Map<string, { record: TodoRecord, seq: number }>()
+    let pendingDelta = 0
+    let count = 0
+    try {
+      for (const taskId of uniqueIds) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          break
+        const task = getTaskById(taskId)
+        if (!task)
+          continue
+        const isCompleted = task.value.status === 'completed'
+        if (isCompleted === completed)
+          continue
+        if (completed) {
+          const outcome = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+            if (opEpoch !== targetEpoch || opUid !== targetUid)
+              return false
+            const current = getTaskById(taskId)
+            if (!current || current.value.status === 'completed')
+              return false
+            const res = await commitTaskMutationWithRecurrence(
+              current,
+              opUid,
+              opEpoch,
+              t => t.status === 'completed'
+                ? undefined
+                : buildUpdatedTaskValue(t, { status: 'completed' }),
+              { deferPublish: true, deferSync: true },
+            )
+            if (!res.ok || !res.record)
+              return false
+            staged.set(res.record.id, { record: res.record, seq: res.parentSeq ?? 0 })
+            if (res.spawnedChildRecord)
+              staged.set(res.spawnedChildRecord.id, { record: res.spawnedChildRecord, seq: res.childSeq ?? 0 })
+            pendingDelta += res.addedPending ?? 0
+            return true
+          })
+          if (outcome)
+            count += 1
+        }
+        else {
+          const reopened = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+            if (opEpoch !== targetEpoch || opUid !== targetUid)
+              return false
+            const current = getTaskById(taskId)
+            if (!current || current.value.status !== 'completed')
+              return false
+            const res = await commitMutationDetailed(
+              current.id,
+              'task',
+              current.version,
+              null,
+              opUid,
+              opEpoch,
+              persisted => withActiveTask(persisted, (t) => {
+                if (t.status !== 'completed')
+                  return undefined
+                return buildUpdatedTaskValue(t, { status: 'notStarted' })
+              }),
+              { deferPublish: true, deferSync: true },
+            )
+            if (res.ok && res.record) {
+              staged.set(res.record.id, { record: res.record, seq: res.seq ?? 0 })
+              if (!res.localOnly)
+                pendingDelta += 1
+              return true
+            }
+            return false
+          })
+          if (reopened)
+            count += 1
         }
       }
     }
+    finally {
+      publishDeferredBatch(staged, pendingDelta, targetUid, targetEpoch)
+    }
+    return count
+  }
 
-    await serializeRecordOp(listId, async (targetUid, targetEpoch) => {
-      const current = getListById(listId)
-      if (!current)
-        return
-      const hasTasks = tasks.value.some(t => t.value.listId === listId)
-      if (hasTasks) {
-        pushNotice({ kind: 'conflict', message: '请先移动或删除该清单下的待办，再删除清单。' })
-        return
+  async function batchSetTasksImportant(taskIds: string[], important: boolean): Promise<number> {
+    const uniqueIds = [
+      ...new Set(taskIds.filter(Boolean)),
+    ]
+    if (!uniqueIds.length)
+      return 0
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const staged = new Map<string, { record: TodoRecord, seq: number }>()
+    let pendingDelta = 0
+    let count = 0
+    try {
+      for (const taskId of uniqueIds) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          break
+        const updated = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+          if (opEpoch !== targetEpoch || opUid !== targetUid)
+            return false
+          const current = getTaskById(taskId)
+          if (!current)
+            return false
+          const res = await commitMutationDetailed(
+            current.id,
+            'task',
+            current.version,
+            null,
+            opUid,
+            opEpoch,
+            persisted => withActiveTask(persisted, (task) => {
+              const isImportant = task.importance === 'high'
+              if (isImportant === important)
+                return undefined
+              return buildUpdatedTaskValue(task, {
+                importance: important ? 'high' : 'normal',
+              })
+            }),
+            { deferPublish: true, deferSync: true },
+          )
+          if (res.ok && res.record) {
+            staged.set(res.record.id, { record: res.record, seq: res.seq ?? 0 })
+            if (!res.localOnly)
+              pendingDelta += 1
+            return true
+          }
+          return false
+        })
+        if (updated)
+          count += 1
       }
-      if (activeNav.value.type === 'list' && activeNav.value.listId === listId)
-        activeNav.value = { type: 'smart', key: 'inbox' }
-      await commitMutation(
-        current.id,
-        'list',
-        current.version,
-        null,
-        targetUid,
-        targetEpoch,
-        (persisted) => {
-          if (!persisted || persisted.kind !== 'list' || persisted.deletedAt !== null)
-            return undefined
-          return null
-        },
-      )
-    })
+    }
+    finally {
+      publishDeferredBatch(staged, pendingDelta, targetUid, targetEpoch)
+    }
+    return count
+  }
+
+  async function batchSetTasksMyDay(taskIds: string[], inMyDay: boolean): Promise<number> {
+    const uniqueIds = [
+      ...new Set(taskIds.filter(Boolean)),
+    ]
+    if (!uniqueIds.length)
+      return 0
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const liveToday = getLiveTodayKey()
+    const staged = new Map<string, { record: TodoRecord, seq: number }>()
+    let pendingDelta = 0
+    let count = 0
+    try {
+      for (const taskId of uniqueIds) {
+        if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+          break
+        const updated = await serializeRecordOp(taskId, async (opUid, opEpoch) => {
+          if (opEpoch !== targetEpoch || opUid !== targetUid)
+            return false
+          const current = getTaskById(taskId)
+          if (!current)
+            return false
+          const res = await commitMutationDetailed(
+            current.id,
+            'task',
+            current.version,
+            null,
+            opUid,
+            opEpoch,
+            persisted => withActiveTask(persisted, (task) => {
+              const currentlyInMyDay = isTaskInMyDay(task, liveToday)
+              if (currentlyInMyDay === inMyDay)
+                return undefined
+              return buildUpdatedTaskValue(task, {
+                myDayDate: inMyDay ? liveToday : null,
+              })
+            }),
+            { deferPublish: true, deferSync: true },
+          )
+          if (res.ok && res.record) {
+            staged.set(res.record.id, { record: res.record, seq: res.seq ?? 0 })
+            if (!res.localOnly)
+              pendingDelta += 1
+            return true
+          }
+          return false
+        })
+        if (updated)
+          count += 1
+      }
+    }
+    finally {
+      publishDeferredBatch(staged, pendingDelta, targetUid, targetEpoch)
+    }
+    return count
   }
 
   async function exportJson(): Promise<TodoExportSnapshot> {
@@ -2977,6 +3439,16 @@ export const useTodoStore = defineStore('todo', () => {
           id: normalizedId,
           kind: 'list',
           value: cloned,
+          ...(typeof rec.createdAt === 'string' && rec.createdAt.trim()
+            ? {
+                createdAt: rec.createdAt.trim(),
+              }
+            : {}),
+          ...(typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+            ? {
+                updatedAt: rec.updatedAt.trim(),
+              }
+            : {}),
         })
       }
       else if (rec.kind === 'task') {
@@ -3004,6 +3476,16 @@ export const useTodoStore = defineStore('todo', () => {
           id: normalizedId,
           kind: 'task',
           value: cloned,
+          ...(typeof rec.createdAt === 'string' && rec.createdAt.trim()
+            ? {
+                createdAt: rec.createdAt.trim(),
+              }
+            : {}),
+          ...(typeof rec.updatedAt === 'string' && rec.updatedAt.trim()
+            ? {
+                updatedAt: rec.updatedAt.trim(),
+              }
+            : {}),
         })
       }
       else {
@@ -3042,10 +3524,227 @@ export const useTodoStore = defineStore('todo', () => {
         delete task.value.listId
     }
 
-    return await importRecords([
+    const allInputs: ImportRecordInput[] = [
       ...listInputs,
       ...taskInputs,
-    ], options)
+    ]
+
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const initialAuth = getAuth()
+    const targetSessionId = initialAuth.sessionId ?? null
+    const BACKUP_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+    function hasBackupContextChanged(): boolean {
+      if (options?.expectedUid && activeUid.value !== options.expectedUid)
+        return true
+      if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+        return true
+      const currentAuth = getAuth()
+      const currentUid = currentAuth.uid ?? GUEST_PARTITION
+      if (currentUid !== targetUid)
+        return true
+      if (
+        targetUid !== GUEST_PARTITION
+        && options?.expectedSessionId !== undefined
+        && (currentAuth.sessionId ?? null) !== options.expectedSessionId
+      ) {
+        return true
+      }
+      if (
+        targetUid !== GUEST_PARTITION
+        && options?.expectedSessionId === undefined
+        && (currentAuth.sessionId ?? null) !== targetSessionId
+      ) {
+        return true
+      }
+      return false
+    }
+
+    if (
+      targetUid !== GUEST_PARTITION
+      && isOnlineNow()
+      && typeof engine.importApply === 'function'
+    ) {
+      if (hasBackupContextChanged()) {
+        return {
+          importedLists: 0,
+          importedTasks: 0,
+          skipped: 0,
+          aborted: true,
+          importedIds: [],
+        }
+      }
+
+      const pendingItems: ImportRecordInput[] = []
+      let preSkipped = 0
+      for (const item of allInputs) {
+        if (recordsMap.value.has(item.id.toLowerCase()))
+          preSkipped += 1
+        else
+          pendingItems.push(item)
+      }
+
+      if (pendingItems.length === 0) {
+        return {
+          importedLists: 0,
+          importedTasks: 0,
+          skipped: preSkipped,
+          aborted: false,
+          importedIds: [],
+        }
+      }
+
+      if (pendingItems.every(item => BACKUP_UUID_RE.test(item.id))) {
+        const nowMs = Date.now()
+        const maxSkewMs = 5 * 60 * 1000
+        const normalizeTs = (raw: string | null | undefined): string | null => {
+          if (typeof raw !== 'string' || !raw.trim())
+            return null
+          const ms = Date.parse(raw)
+          if (!Number.isFinite(ms) || ms > nowMs + maxSkewMs)
+            return null
+          return new Date(Math.min(ms, nowMs)).toISOString()
+        }
+
+        const itemById = new Map<string, ImportRecordInput>()
+        const wireItems: ImportMutationItem[] = []
+        for (const item of pendingItems) {
+          const normalizedId = item.id.toLowerCase()
+          itemById.set(normalizedId, item)
+          let createdAt = normalizeTs(item.createdAt)
+          const updatedAt = normalizeTs(item.updatedAt)
+          if (createdAt && updatedAt && Date.parse(createdAt) > Date.parse(updatedAt))
+            createdAt = updatedAt
+          const mutationId = await deterministicMigrationId(targetUid, `backup-import:${normalizedId}`)
+          wireItems.push({
+            mutationId,
+            id: normalizedId,
+            kind: item.kind,
+            version: 0,
+            value: item.value,
+            ...(createdAt
+              ? { createdAt }
+              : {}),
+            ...(updatedAt
+              ? { updatedAt }
+              : {}),
+          })
+        }
+
+        let importedLists = 0
+        let importedTasks = 0
+        let skipped = preSkipped
+        let limitError: string | undefined
+        const importedIds: string[] = []
+        const BATCH_SIZE = 50
+        let sentAnyBatch = false
+
+        try {
+          for (let offset = 0; offset < wireItems.length; offset += BATCH_SIZE) {
+            if (hasBackupContextChanged()) {
+              return {
+                importedLists,
+                importedTasks,
+                skipped,
+                aborted: true,
+                importedIds,
+              }
+            }
+
+            const batch = wireItems.slice(offset, offset + BATCH_SIZE)
+            const res = await engine.importApply(
+              batch,
+              targetUid,
+              targetSessionId ?? undefined,
+            )
+            sentAnyBatch = true
+
+            if (hasBackupContextChanged()) {
+              return {
+                importedLists,
+                importedTasks,
+                skipped,
+                aborted: true,
+                importedIds,
+              }
+            }
+
+            for (const entry of res.items) {
+              const orig = itemById.get(entry.id.toLowerCase())
+              if (entry.status === 'created') {
+                importedIds.push(entry.id.toLowerCase())
+                if (orig?.kind === 'list')
+                  importedLists += 1
+                else
+                  importedTasks += 1
+              }
+              else if (entry.status === 'limit_exceeded') {
+                limitError = '已达到当前账号待办数量上限，部分记录未导入'
+              }
+              else {
+                skipped += 1
+              }
+            }
+
+            if (limitError)
+              break
+          }
+        }
+        catch (error) {
+          if (
+            !sentAnyBatch
+            && importedIds.length === 0
+            && (error instanceof TypeError || (error instanceof Error && error.name === 'AbortError'))
+          ) {
+            return await importRecords(allInputs, options)
+          }
+          if (error instanceof ReauthRequiredError) {
+            if (deps.markReauthRequired)
+              deps.markReauthRequired(targetUid, targetSessionId ?? undefined)
+            else
+              sharedTokenManager.markReauthRequired(targetUid, targetSessionId ?? undefined)
+            return {
+              importedLists,
+              importedTasks,
+              skipped,
+              aborted: true,
+              error: '登录状态已过期，请重新登录后再试',
+              importedIds,
+            }
+          }
+          const message = error instanceof Error
+            ? error.message
+            : '云端导入备份失败，请稍后重试'
+          if (importedIds.length > 0 && !hasBackupContextChanged())
+            await syncNow().catch(() => {})
+          return {
+            importedLists,
+            importedTasks,
+            skipped,
+            aborted: true,
+            error: message,
+            importedIds,
+          }
+        }
+
+        if (importedIds.length > 0 && !hasBackupContextChanged())
+          await syncNow()
+
+        return {
+          importedLists,
+          importedTasks,
+          skipped,
+          aborted: false,
+          ...(limitError
+            ? { error: limitError }
+            : {}),
+          importedIds,
+        }
+      }
+    }
+
+    return await importRecords(allInputs, options)
   }
 
   function getAllRecords(): TodoRecord[] {
@@ -3144,8 +3843,22 @@ export const useTodoStore = defineStore('todo', () => {
           skipped += 1
         }
         else {
-          nextRecords.set(res.record.id, res.record)
-          importedIds.push(res.record.id)
+          let finalRecord = res.record
+          if (localOnly && (item.createdAt !== undefined || item.updatedAt !== undefined)) {
+            const patchedRecord: TodoRecord = {
+              ...finalRecord,
+              ...(item.createdAt !== undefined
+                ? { createdAt: item.createdAt }
+                : {}),
+              ...(item.updatedAt !== undefined && item.updatedAt !== null
+                ? { updatedAt: item.updatedAt }
+                : {}),
+            }
+            await storage.putRecords(targetUid, [patchedRecord])
+            finalRecord = patchedRecord
+          }
+          nextRecords.set(finalRecord.id, finalRecord)
+          importedIds.push(finalRecord.id)
           if (item.kind === 'list')
             importedLists += 1
           else
@@ -3219,24 +3932,68 @@ export const useTodoStore = defineStore('todo', () => {
     }
   }
 
-  function resolveLocalCompletedTimestampMs(task: TodoTaskItem): number {
-    const fallbackMs = Date.parse(task.updatedAt)
-    const safeFallback = Number.isFinite(fallbackMs)
-      ? fallbackMs
-      : 0
+  async function repairLocalRecordTimestamps(
+    repairs: Array<{ id: string, createdAt?: string | null, updatedAt?: string | null, repairUpdatedAt?: boolean }>,
+  ): Promise<number> {
+    if (!repairs.length)
+      return 0
+    const targetUid = activeUid.value
+    const targetEpoch = partitionEpoch
+    const toPersist: TodoRecord[] = []
+    const nowMsVal = Date.now()
+    for (const item of repairs) {
+      const id = item.id.toLowerCase()
+      const existing = recordsMap.value.get(id)
+      if (!existing || existing.deletedAt !== null)
+        continue
+      let nextCreatedAt: string | null = existing.createdAt ?? null
+      if (nextCreatedAt === null && item.createdAt) {
+        const ms = Date.parse(item.createdAt)
+        if (Number.isFinite(ms) && ms <= nowMsVal)
+          nextCreatedAt = new Date(ms).toISOString()
+      }
+      let nextUpdatedAt = existing.updatedAt
+      if (item.repairUpdatedAt && existing.version === 1 && item.updatedAt) {
+        const ms = Date.parse(item.updatedAt)
+        if (Number.isFinite(ms) && ms <= nowMsVal)
+          nextUpdatedAt = new Date(ms).toISOString()
+      }
+      if (nextCreatedAt !== null && Date.parse(nextCreatedAt) > Date.parse(nextUpdatedAt))
+        nextCreatedAt = nextUpdatedAt
+      if (nextCreatedAt === (existing.createdAt ?? null) && nextUpdatedAt === existing.updatedAt)
+        continue
+      toPersist.push({
+        ...existing,
+        createdAt: nextCreatedAt,
+        updatedAt: nextUpdatedAt,
+      })
+    }
+    if (!toPersist.length)
+      return 0
+    if (partitionEpoch !== targetEpoch || activeUid.value !== targetUid)
+      return 0
+    await storage.putRecords(targetUid, toPersist)
+    const nextMap = new Map(recordsMap.value)
+    for (const rec of toPersist)
+      nextMap.set(rec.id, rec)
+    recordsMap.value = nextMap
+    return toPersist.length
+  }
+
+  function resolveLocalCompletedTimestampMs(task: TodoTaskItem): number | null {
     const rawDt = task.value.completedDateTime?.dateTime
     if (typeof rawDt !== 'string')
-      return safeFallback
+      return null
     const trimmed = rawDt.trim()
     if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/i.test(trimmed))
-      return safeFallback
+      return null
     const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(trimmed)
       ? trimmed.replace(' ', 'T')
       : `${trimmed.replace(' ', 'T')}Z`
     const parsed = Date.parse(normalized)
     return Number.isFinite(parsed)
       ? parsed
-      : safeFallback
+      : null
   }
 
   function filterLocalCompletedTasks(mode: CompletedCleanupMode, olderThanDays: number | null, nowMsVal = Date.now()): TodoTaskItem[] {
@@ -3249,9 +4006,14 @@ export const useTodoStore = defineStore('todo', () => {
           return false
         if (cutoffMs === null)
           return true
-        return resolveLocalCompletedTimestampMs(task) <= cutoffMs
+        const completedMs = resolveLocalCompletedTimestampMs(task)
+        return completedMs !== null && completedMs <= cutoffMs
       })
-      .sort((a, b) => resolveLocalCompletedTimestampMs(a) - resolveLocalCompletedTimestampMs(b) || a.id.localeCompare(b.id))
+      .sort((a, b) => {
+        const ma = resolveLocalCompletedTimestampMs(a) ?? parseTimestampMs(a.updatedAt)
+        const mb = resolveLocalCompletedTimestampMs(b) ?? parseTimestampMs(b.updatedAt)
+        return (ma - mb) || a.id.localeCompare(b.id)
+      })
   }
 
   function getCleanupApiFn() {
@@ -3438,6 +4200,11 @@ export const useTodoStore = defineStore('todo', () => {
     updateTask,
     moveTaskToList,
     batchUpdateOverdueDueDate,
+    batchDeleteTasks,
+    batchMoveTasksToList,
+    batchSetTasksCompleted,
+    batchSetTasksImportant,
+    batchSetTasksMyDay,
     restoreTaskDueDates,
     reorderTasks,
     completeTask,
@@ -3470,6 +4237,7 @@ export const useTodoStore = defineStore('todo', () => {
     importBackupJson,
     getAllRecords,
     importRecords,
+    repairLocalRecordTimestamps,
     refreshTodayKey,
     dismissNotice,
   }

@@ -23,7 +23,11 @@ const MIGRATION_0002 = readFileSync(
   fileURLToPath(new URL('../../migrations/0002_integrations.sql', import.meta.url).href),
   'utf8',
 )
-const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}`
+const MIGRATION_0012 = readFileSync(
+  fileURLToPath(new URL('../../migrations/0012_todo_record_created_at.sql', import.meta.url).href),
+  'utf8',
+)
+const FULL_MIGRATION_SQL = `${MIGRATION_0001}\n\n${MIGRATION_0002}\n\n${MIGRATION_0012}`
 
 function makeIntegrationTestApp(
   driver: 'node-sqlite' | 'd1',
@@ -109,6 +113,7 @@ describe('integration secret crypto & summary helpers', () => {
         kind: 'list',
         version: 1,
         value: { title: '工作清单' },
+        createdAt: null,
         updatedAt: '2026-12-07T01:00:00Z',
         deletedAt: null,
       },
@@ -122,6 +127,7 @@ describe('integration secret crypto & summary helpers', () => {
           myDayDate: '2026-12-07',
           listId,
         },
+        createdAt: null,
         updatedAt: '2026-12-07T01:00:00Z',
         deletedAt: null,
       },
@@ -135,6 +141,7 @@ describe('integration secret crypto & summary helpers', () => {
           importance: 'high',
           dueDateTime: { dateTime: '2026-12-06T00:00:00Z' },
         },
+        createdAt: null,
         updatedAt: '2026-12-07T02:00:00Z',
         deletedAt: null,
       },
@@ -147,6 +154,7 @@ describe('integration secret crypto & summary helpers', () => {
           status: 'completed',
           myDayDate: '2026-12-07',
         },
+        createdAt: null,
         updatedAt: '2026-12-07T03:00:00Z',
         deletedAt: null,
       },
@@ -159,6 +167,7 @@ describe('integration secret crypto & summary helpers', () => {
           status: 'notStarted',
           dueDateTime: { dateTime: '2026-12-09T00:00:00Z' },
         },
+        createdAt: null,
         updatedAt: '2026-12-07T04:00:00Z',
         deletedAt: null,
       },

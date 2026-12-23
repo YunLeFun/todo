@@ -5,6 +5,8 @@ import type {
   SyncPage,
   TodoImportResult,
   TodoRecord,
+  TodoTimestampRepairItem,
+  TodoTimestampRepairResult,
   ValidatedCompletedCleanupInput,
   ValidatedImportRecord,
   ValidatedMutationInput,
@@ -52,6 +54,11 @@ export interface TodoStore {
     nowIso?: string,
     options?: TodoMutationStoreOptions,
   ) => Promise<TodoImportResult>
+  repairRecordTimestamps?: (
+    uid: string,
+    repairs: TodoTimestampRepairItem[],
+    nowIso?: string,
+  ) => Promise<TodoTimestampRepairResult>
   cleanupCompletedTasks?: (
     uid: string,
     input: ValidatedCompletedCleanupInput,
@@ -194,6 +201,7 @@ export interface StoredMicrosoftSyncSummary {
   syncedAt: string
   newLists: number
   newTasks: number
+  repairedTasks?: number
   skippedDuplicates: number
   filteredCompleted: number
   oversizedTasks: number

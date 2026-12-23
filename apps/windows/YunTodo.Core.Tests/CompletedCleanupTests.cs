@@ -35,10 +35,11 @@ public sealed class CompletedCleanupTests
         };
 
         Assert.True(CompletedCleanupTimestampHelper.MatchesPreset(oldNoTz, "2026-12-20T00:00:00Z", CompletedCleanupPreset.Days90, now));
-        Assert.True(CompletedCleanupTimestampHelper.MatchesPreset(oldFallback, "2026-08-01T00:00:00Z", CompletedCleanupPreset.Days90, now));
+        Assert.False(CompletedCleanupTimestampHelper.MatchesPreset(oldFallback, "2026-08-01T00:00:00Z", CompletedCleanupPreset.Days90, now));
         Assert.False(CompletedCleanupTimestampHelper.MatchesPreset(recent, "2026-12-10T00:00:00Z", CompletedCleanupPreset.Days90, now));
         Assert.False(CompletedCleanupTimestampHelper.MatchesPreset(active, "2026-07-01T00:00:00Z", CompletedCleanupPreset.Days90, now));
 
+        Assert.True(CompletedCleanupTimestampHelper.MatchesPreset(oldFallback, "2026-08-01T00:00:00Z", CompletedCleanupPreset.All, now));
         Assert.True(CompletedCleanupTimestampHelper.MatchesPreset(recent, "2026-12-10T00:00:00Z", CompletedCleanupPreset.All, now));
         Assert.False(CompletedCleanupTimestampHelper.MatchesPreset(active, "2026-07-01T00:00:00Z", CompletedCleanupPreset.All, now));
     }

@@ -493,6 +493,12 @@ const checklistProgress = computed(() => {
   }
 })
 
+const createdTimeMeta = computed(() => {
+  if (!task.value?.createdAt)
+    return null
+  return formatRelativeTimestamp(task.value.createdAt, store.nowMs)
+})
+
 const updatedTimeMeta = computed(() => {
   if (!task.value)
     return { label: '', full: '' }
@@ -1623,7 +1629,10 @@ async function handleDeleteTask() {
     </div>
 
     <div class="safe-bottom text-xs text-fg-muted px-4 py-3 border-t border-border/60 flex items-center justify-between">
-      <span :title="updatedTimeMeta.full" class="tabular-nums">更新于 {{ updatedTimeMeta.label }}</span>
+      <div class="flex flex-col gap-0.5 tabular-nums">
+        <span v-if="createdTimeMeta" :title="createdTimeMeta.full">创建于 {{ createdTimeMeta.label }}</span>
+        <span :title="updatedTimeMeta.full">更新于 {{ updatedTimeMeta.label }}</span>
+      </div>
 
       <AlertDialogRoot>
         <AlertDialogTrigger as-child>

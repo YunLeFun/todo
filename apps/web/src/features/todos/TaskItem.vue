@@ -29,6 +29,8 @@ interface Props {
   showReorderHandle?: boolean
   dragging?: boolean
   dropIndicator?: 'before' | 'after' | null
+  selectionMode?: boolean
+  multiSelected?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -44,10 +46,13 @@ const props = withDefaults(defineProps<Props>(), {
   showReorderHandle: false,
   dragging: false,
   dropIndicator: null,
+  selectionMode: false,
+  multiSelected: false,
 })
 
 const emit = defineEmits<{
   select: [taskId: string]
+  toggleSelect: [taskId: string, event: MouseEvent]
   toggleComplete: [taskId: string]
   toggleImportant: [taskId: string]
   selectTag: [tag: string]
@@ -175,9 +180,12 @@ const hasAnyMeta = computed(() => {
     :has-more-menu="true"
     :dragging="dragging"
     :drop-indicator="dropIndicator"
+    :selection-mode="selectionMode"
+    :multi-selected="multiSelected"
     :tags="tags"
     :show-meta="hasAnyMeta"
     @select="emit('select', $event)"
+    @toggle-select="(id, event) => emit('toggleSelect', id, event)"
     @toggle-complete="emit('toggleComplete', $event)"
     @toggle-important="emit('toggleImportant', $event)"
     @select-tag="emit('selectTag', $event)"
