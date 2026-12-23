@@ -14,6 +14,8 @@ export interface MsTodoChecklistItem {
   id?: string
   displayName?: string
   isChecked?: boolean
+  createdDateTime?: string
+  checkedDateTime?: string
 }
 
 export interface MsTodoLinkedResource {

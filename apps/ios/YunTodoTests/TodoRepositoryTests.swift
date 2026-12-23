@@ -799,4 +799,44 @@ extension TodoRepositoryTests {
         XCTAssertNotNil(repo.getTask(taskId: "clean-recent-1"))
         XCTAssertNotNil(repo.getTask(taskId: "clean-active-1"))
     }
+
+    @MainActor
+    func testReorderChecklistItemsAndApplyReorderDeltaPreservesRemoteAdditions() throws {
+        let (repo, store, defaults, suite, url) = try makeRepo()
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: url)
+        }
+        let raw = #"{"title":"步骤重排","status":"notStarted","checklistItems":[{"id":"s1","displayName":"一","isChecked":true,"createdDateTime":"2026-01-01T00:00:00Z"},{"id":"s2","displayName":"二","isChecked":false,"createdDateTime":"2026-01-02T00:00:00Z"},{"id":"s3","displayName":"三","isChecked":false,"createdDateTime":"2026-01-03T00:00:00Z"}]}"#
+        try store.putRecords(uid: TodoConfig.localUid, records: [
+            TodoRecord(id: "task-step-reorder", kind: .task, version: 1, valueJson: raw, updatedAt: "2026-01-03T00:00:00Z"),
+        ])
+        repo.refreshSnapshot()
+
+        let moved = try XCTUnwrap(repo.moveChecklistItem(taskId: "task-step-reorder", fromIndex: 2, toIndex: 0))
+        XCTAssertEqual(moved.value.checklistItems.map(\.displayName), ["三", "一", "二"])
+        XCTAssertTrue(moved.value.checklistItems[1].isChecked)
+        XCTAssertTrue(moved.value.rawJson.contains("2026-01-01T00:00:00Z"))
+
+        let movedOffsets = try XCTUnwrap(repo.reorderChecklistItems(taskId: "task-step-reorder", fromOffsets: IndexSet(integer: 0), toOffset: 3))
+        XCTAssertEqual(movedOffsets.value.checklistItems.map(\.displayName), ["一", "二", "三"])
+
+        // No-op & out-of-bounds return nil
+        XCTAssertNil(repo.moveChecklistItem(taskId: "task-step-reorder", fromIndex: 1, toIndex: 1))
+        XCTAssertNil(repo.moveChecklistItem(taskId: "task-step-reorder", fromIndex: -1, toIndex: 0))
+
+        // Delta merge preserves concurrent remote addition at the tail
+        let baseWithRemote = [
+            TodoChecklistItem(id: "s1", displayName: "一", isChecked: false),
+            TodoChecklistItem(id: "s2", displayName: "二", isChecked: false),
+            TodoChecklistItem(id: "remote-4", displayName: "远程四", isChecked: false),
+            TodoChecklistItem(id: "s3", displayName: "三", isChecked: false),
+        ]
+        let merged = TodoRepository.applyChecklistChanges(
+            [.reordered(orderedIds: ["s3", "s1", "s2"]), .setChecked(id: "s3", isChecked: true)],
+            to: baseWithRemote
+        )
+        XCTAssertEqual(merged.map(\.displayName), ["三", "一", "二", "远程四"])
+        XCTAssertTrue(merged[0].isChecked)
+    }
 }

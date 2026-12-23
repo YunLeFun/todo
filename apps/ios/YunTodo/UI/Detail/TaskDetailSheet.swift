@@ -51,6 +51,7 @@ struct TaskDetailSheet: View {
     @State private var newTagText: String = ""
     @State private var noteText: String
     @State private var checklistRows: [ChecklistDraftRow]
+    @State private var checklistBaseIds: Set<String>
     @State private var pendingChecklistChanges: [TodoChecklistChange] = []
     @State private var checklistFullArrayDirty = false
     @State private var newStepText: String = ""
@@ -146,6 +147,7 @@ struct TaskDetailSheet: View {
         _tags = State(initialValue: TodoTagHelper.readTaskTags(task.value.tags))
         _noteText = State(initialValue: TodoJson.extractPlainTextNote(task.value.body))
         _checklistRows = State(initialValue: Self.buildDraftRows(from: task.value.checklistItems, preserving: []))
+        _checklistBaseIds = State(initialValue: Set(task.value.checklistItems.compactMap { $0.id?.isEmpty == false ? $0.id : nil }))
     }
 
     var body: some View {
@@ -248,7 +250,15 @@ struct TaskDetailSheet: View {
 
                     ForEach(checklistRows) { row in
                         let item = row.item
-                        HStack(spacing: 10) {
+                        let rowIndex = checklistRows.firstIndex(where: { $0.id == row.id })
+                        HStack(spacing: 8) {
+                            if checklistRows.count > 1 {
+                                Image(systemName: "line.3.horizontal")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+
                             TaskCompletionCheckbox(
                                 isCompleted: item.isChecked,
                                 accentColor: TodoColors.accent,
@@ -287,6 +297,38 @@ struct TaskDetailSheet: View {
                             .buttonStyle(.borderless)
                             .accessibilityLabel("删除子步骤「\(item.displayName)」")
                         }
+                        .accessibilityIdentifier("checklist_row_\(row.id)")
+                        .accessibilityAction(named: "上移") {
+                            moveChecklistRow(row, direction: -1)
+                        }
+                        .accessibilityAction(named: "下移") {
+                            moveChecklistRow(row, direction: 1)
+                        }
+                        .contextMenu {
+                            if checklistRows.count > 1 {
+                                Button {
+                                    moveChecklistRow(row, direction: -1)
+                                } label: {
+                                    Label("上移", systemImage: "arrow.up")
+                                }
+                                .disabled((rowIndex ?? 0) <= 0)
+
+                                Button {
+                                    moveChecklistRow(row, direction: 1)
+                                } label: {
+                                    Label("下移", systemImage: "arrow.down")
+                                }
+                                .disabled((rowIndex ?? checklistRows.count - 1) >= checklistRows.count - 1)
+                            }
+                            Button(role: .destructive) {
+                                removeChecklistRow(row)
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                    .onMove { offsets, destination in
+                        moveChecklistRows(fromOffsets: offsets, toOffset: destination)
                     }
                     .onDelete { offsets in
                         for index in offsets.sorted(by: >) {
@@ -308,8 +350,13 @@ struct TaskDetailSheet: View {
                         .disabled(newStepText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 } header: {
-                    HStack {
+                    HStack(spacing: 8) {
                         Text("子步骤")
+                        if checklistRows.count > 1 {
+                            Text("长按拖动排序")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
                         Spacer()
                         if !checklistRows.isEmpty {
                             Text("\(checklistRows.filter(\.item.isChecked).count)/\(checklistRows.count)")
@@ -768,10 +815,22 @@ struct TaskDetailSheet: View {
                 }
                 if !noteDirty { noteText = TodoJson.extractPlainTextNote(latest.value.body) }
                 // Merge pending local checklist edits on top of latest server/local checklist unless full array draft is active
+                let latestIds = Set(latest.value.checklistItems.compactMap { $0.id?.isEmpty == false ? $0.id : nil })
                 if !checklistFullArrayDirty {
                     let merged = TodoRepository.applyChecklistChanges(pendingChecklistChanges, to: latest.value.checklistItems)
                     checklistRows = Self.buildDraftRows(from: merged, preserving: checklistRows)
+                } else {
+                    // Preserve newly synced remote items even while a legacy full-array reorder is active.
+                    let existingIds = Set(checklistRows.compactMap { $0.item.id?.isEmpty == false ? $0.item.id : nil })
+                    let newlyAdded = latest.value.checklistItems.filter { item in
+                        guard let id = item.id, !id.isEmpty else { return false }
+                        return !checklistBaseIds.contains(id) && !existingIds.contains(id)
+                    }
+                    if !newlyAdded.isEmpty {
+                        checklistRows.append(contentsOf: Self.buildDraftRows(from: newlyAdded, preserving: []))
+                    }
                 }
+                checklistBaseIds.formUnion(latestIds)
             }
             .onChange(of: selectedPhotoItem) { _, newItem in
                 guard let newItem else { return }
@@ -868,6 +927,39 @@ struct TaskDetailSheet: View {
         } else {
             checklistFullArrayDirty = true
             pendingChecklistChanges.removeAll()
+        }
+    }
+
+    private func moveChecklistRows(fromOffsets: IndexSet, toOffset: Int) {
+        guard checklistRows.count > 1, !fromOffsets.isEmpty else { return }
+        TodoFeedbackEngine.shared.playLightTap()
+        checklistRows.move(fromOffsets: fromOffsets, toOffset: toOffset)
+        recordChecklistReorderChange()
+    }
+
+    private func moveChecklistRow(_ row: ChecklistDraftRow, direction: Int) {
+        guard let index = checklistRows.firstIndex(where: { $0.id == row.id }) else { return }
+        let target = index + direction
+        guard checklistRows.indices.contains(target) else { return }
+        TodoFeedbackEngine.shared.playLightTap()
+        let destination = direction > 0 ? target + 1 : target
+        checklistRows.move(fromOffsets: IndexSet(integer: index), toOffset: destination)
+        recordChecklistReorderChange()
+    }
+
+    private func recordChecklistReorderChange() {
+        var seen = Set<String>()
+        var ids: [String] = []
+        for row in checklistRows {
+            guard let rawId = row.item.id, !rawId.isEmpty, seen.insert(rawId).inserted else {
+                checklistFullArrayDirty = true
+                pendingChecklistChanges.removeAll()
+                return
+            }
+            ids.append(rawId)
+        }
+        if !checklistFullArrayDirty {
+            pendingChecklistChanges.append(.reordered(orderedIds: ids))
         }
     }
 

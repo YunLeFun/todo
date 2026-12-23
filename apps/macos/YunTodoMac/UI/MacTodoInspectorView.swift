@@ -2,6 +2,32 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct MacPersonalStepDragPayload: Codable {
+    let taskId: String
+    let stepId: String?
+    let index: Int
+
+    static let prefix = "yunle-personal-step-json:"
+
+    func encoded() -> String {
+        guard let data = try? JSONEncoder().encode(self),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return ""
+        }
+        return Self.prefix + json
+    }
+
+    static func decode(from raw: String) -> MacPersonalStepDragPayload? {
+        guard raw.hasPrefix(prefix),
+              let data = String(raw.dropFirst(prefix.count)).data(using: .utf8)
+        else {
+            return nil
+        }
+        return try? JSONDecoder().decode(MacPersonalStepDragPayload.self, from: data)
+    }
+}
+
 struct MacTodoInspectorView: View {
     let task: TodoTaskItem
     @Bindable var container: TodoAppContainer
@@ -14,6 +40,7 @@ struct MacTodoInspectorView: View {
     @State private var noteDraft: String = ""
     @State private var noteDirty: Bool = false
     @State private var newStepTitle: String = ""
+    @State private var dropTargetStepIndex: Int?
     @State private var newTagText: String = ""
     @State private var tagErrorMessage: String? = nil
     @State private var showCustomDuePicker: Bool = false
@@ -349,8 +376,17 @@ struct MacTodoInspectorView: View {
             }
 
             Section("子步骤（\(task.value.checklistDone)/\(task.value.checklistTotal)）") {
+                let stepCount = task.value.checklistItems.count
                 ForEach(Array(task.value.checklistItems.enumerated()), id: \.element.localIdentity) { index, item in
-                    HStack(spacing: 8) {
+                    HStack(spacing: 6) {
+                        if stepCount > 1 {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .help("拖动以调整步骤顺序")
+                                .accessibilityHidden(true)
+                        }
+
                         Button {
                             if !item.isChecked {
                                 TodoFeedbackEngine.shared.playSubtaskCompleted()
@@ -369,6 +405,32 @@ struct MacTodoInspectorView: View {
                             .foregroundStyle(item.isChecked ? .secondary : .primary)
                             .frame(maxWidth: .infinity, alignment: .leading)
 
+                        if stepCount > 1 {
+                            Button {
+                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index - 1)
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+                            .accessibilityIdentifier("mac_step_move_up_\(item.localIdentity)")
+                            .help("上移步骤")
+
+                            Button {
+                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index + 1)
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index >= stepCount - 1)
+                            .accessibilityIdentifier("mac_step_move_down_\(item.localIdentity)")
+                            .help("下移步骤")
+                        }
+
                         Button {
                             _ = repo.removeChecklistItem(taskId: task.id, itemIndex: index)
                         } label: {
@@ -379,6 +441,77 @@ struct MacTodoInspectorView: View {
                         .buttonStyle(.borderless)
                         .accessibilityLabel("删除子步骤 \(item.displayName)")
                         .help("删除子步骤")
+                    }
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(
+                                dropTargetStepIndex == index ? TodoColors.accent : Color.clear,
+                                lineWidth: 1.5
+                            )
+                    )
+                    .accessibilityIdentifier("mac_step_row_\(item.localIdentity)")
+                    .draggable(MacPersonalStepDragPayload(taskId: task.id, stepId: item.id, index: index).encoded()) {
+                        Text(item.displayName)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .dropDestination(for: String.self) { items, _ in
+                        defer {
+                            dropTargetStepIndex = nil
+                        }
+                        guard let raw = items.first,
+                              let payload = MacPersonalStepDragPayload.decode(from: raw),
+                              payload.taskId == task.id
+                        else {
+                            return false
+                        }
+                        let currentItems = task.value.checklistItems
+                        let sourceIndex: Int?
+                        if let payloadStepId = payload.stepId, !payloadStepId.isEmpty {
+                            sourceIndex = currentItems.firstIndex(where: { $0.id == payloadStepId })
+                        } else if currentItems.indices.contains(payload.index) {
+                            sourceIndex = payload.index
+                        } else {
+                            sourceIndex = nil
+                        }
+                        guard let resolvedSource = sourceIndex,
+                              currentItems.indices.contains(index),
+                              resolvedSource != index
+                        else {
+                            return false
+                        }
+                        return repo.moveChecklistItem(taskId: task.id, fromIndex: resolvedSource, toIndex: index) != nil
+                    } isTargeted: { targeted in
+                        if targeted {
+                            dropTargetStepIndex = index
+                        } else if dropTargetStepIndex == index {
+                            dropTargetStepIndex = nil
+                        }
+                    }
+                    .contextMenu {
+                        if stepCount > 1 {
+                            Button {
+                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index - 1)
+                            } label: {
+                                Label("上移", systemImage: "arrow.up")
+                            }
+                            .disabled(index == 0)
+
+                            Button {
+                                _ = repo.moveChecklistItem(taskId: task.id, fromIndex: index, toIndex: index + 1)
+                            } label: {
+                                Label("下移", systemImage: "arrow.down")
+                            }
+                            .disabled(index >= stepCount - 1)
+                        }
+                        Button(role: .destructive) {
+                            _ = repo.removeChecklistItem(taskId: task.id, itemIndex: index)
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
                     }
                 }
 
@@ -556,6 +689,7 @@ struct MacTodoInspectorView: View {
 
     private func syncDraftsFromTask(force: Bool = false) {
         if force {
+            dropTargetStepIndex = nil
             titleDirty = false
             noteDirty = false
             showCustomDuePicker = false

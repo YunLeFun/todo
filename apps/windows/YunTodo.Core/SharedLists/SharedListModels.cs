@@ -344,3 +344,47 @@ public static partial class SharedInviteTokenParser
         return null;
     }
 }
+
+public static class SharedChecklistHelper
+{
+    public static IReadOnlyList<TodoChecklistItem>? MoveStep(
+        IReadOnlyList<TodoChecklistItem>? items,
+        int fromIndex,
+        int toIndex)
+    {
+        if (items is null || items.Count <= 1)
+            return null;
+        if (fromIndex < 0 || fromIndex >= items.Count)
+            return null;
+        var targetIndex = Math.Clamp(toIndex, 0, items.Count - 1);
+        if (fromIndex == targetIndex)
+            return null;
+
+        var copy = items.ToList();
+        var moved = copy[fromIndex];
+        copy.RemoveAt(fromIndex);
+        copy.Insert(targetIndex, moved);
+        return copy;
+    }
+
+    public static bool HasOrderOrContentChanged(
+        IReadOnlyList<TodoChecklistItem>? original,
+        IReadOnlyList<TodoChecklistItem> current)
+    {
+        var origCount = original?.Count ?? 0;
+        if (origCount != current.Count)
+            return true;
+        if (original is null)
+            return false;
+        for (var i = 0; i < origCount; i++)
+        {
+            if (!string.Equals(original[i].Id, current[i].Id, StringComparison.Ordinal)
+                || !string.Equals(original[i].DisplayName, current[i].DisplayName, StringComparison.Ordinal)
+                || original[i].IsChecked != current[i].IsChecked)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+}

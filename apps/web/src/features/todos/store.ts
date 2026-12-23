@@ -2236,6 +2236,43 @@ export const useTodoStore = defineStore('todo', () => {
     return Boolean(committed)
   }
 
+  async function reorderChecklistItems(
+    taskId: string,
+    fromSelector: ChecklistItemSelector,
+    toIndex: number,
+  ): Promise<boolean> {
+    const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
+      const current = getTaskById(taskId)
+      const list = current?.value.checklistItems
+      if (!current || !list || list.length <= 1)
+        return false
+      return await commitMutation(
+        current.id,
+        'task',
+        current.version,
+        null,
+        targetUid,
+        targetEpoch,
+        persisted => withActiveTask(persisted, (task) => {
+          const persistedList = task.checklistItems
+          if (!persistedList || persistedList.length <= 1)
+            return undefined
+          const fromIdx = resolveChecklistIndex(persistedList, fromSelector)
+          if (fromIdx === -1)
+            return undefined
+          const targetIdx = Math.max(0, Math.min(persistedList.length - 1, Math.trunc(toIndex)))
+          if (fromIdx === targetIdx)
+            return undefined
+          const items = [...persistedList]
+          const [moved] = items.splice(fromIdx, 1)
+          items.splice(targetIdx, 0, moved)
+          return buildUpdatedTaskValue(task, { checklistItems: items })
+        }),
+      )
+    })
+    return Boolean(committed)
+  }
+
   async function deleteTask(taskId: string): Promise<boolean> {
     const committed = await serializeRecordOp(taskId, async (targetUid, targetEpoch) => {
       const current = getTaskById(taskId)
@@ -3412,6 +3449,7 @@ export const useTodoStore = defineStore('todo', () => {
     addChecklistItem,
     toggleChecklistItem,
     removeChecklistItem,
+    reorderChecklistItems,
     deleteTask,
     previewCompletedCleanup,
     executeCompletedCleanup,

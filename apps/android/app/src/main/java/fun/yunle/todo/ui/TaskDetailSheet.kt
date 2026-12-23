@@ -63,6 +63,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -76,7 +77,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +93,7 @@ import `fun`.yunle.todo.data.TodoDateUtils
 import `fun`.yunle.todo.data.TodoRepository
 import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.TodoTagHelper
+import `fun`.yunle.todo.data.model.TodoChecklistChange
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoCloudAttachment
 import `fun`.yunle.todo.data.model.TodoCustomRecurrenceEndMode
@@ -115,6 +121,11 @@ import java.time.ZonedDateTime
 import java.util.Locale
 import java.util.UUID
 
+internal data class ChecklistDraftRow(
+    val key: String,
+    val item: TodoChecklistItem,
+)
+
 internal data class TaskDetailDraft(
     val title: String,
     val completed: Boolean,
@@ -127,7 +138,10 @@ internal data class TaskDetailDraft(
     val myDayDate: String?,
     val tags: List<String> = emptyList(),
     val noteText: String,
-    val checklistItems: List<TodoChecklistItem>,
+    val checklistRows: List<ChecklistDraftRow>,
+    val checklistBaseItems: List<TodoChecklistItem> = emptyList(),
+    val pendingChecklistChanges: List<TodoChecklistChange> = emptyList(),
+    val checklistFullArrayDirty: Boolean = false,
     val newStepText: String = "",
     val newTagText: String = "",
     val titleDirty: Boolean = false,
@@ -140,9 +154,52 @@ internal data class TaskDetailDraft(
     val myDayDirty: Boolean = false,
     val tagsDirty: Boolean = false,
     val noteDirty: Boolean = false,
-    val checklistDirty: Boolean = false,
 ) {
+    val checklistItems: List<TodoChecklistItem> get() = checklistRows.map { it.item }
+    val checklistDirty: Boolean get() = checklistFullArrayDirty || pendingChecklistChanges.isNotEmpty()
+
     companion object {
+        fun uniqueRawId(rows: List<ChecklistDraftRow>, index: Int): String? {
+            val rawId = rows.getOrNull(index)?.item?.id ?: return null
+            if (rawId.isEmpty()) return null
+            return if (rows.count { it.item.id == rawId } == 1) rawId else null
+        }
+
+        fun allUniqueRawIds(rows: List<ChecklistDraftRow>): List<String>? {
+            val seen = HashSet<String>()
+            val ids = ArrayList<String>(rows.size)
+            for (row in rows) {
+                val rawId = row.item.id
+                if (rawId.isNullOrEmpty() || !seen.add(rawId)) return null
+                ids.add(rawId)
+            }
+            return ids
+        }
+
+        fun buildDraftRows(
+            items: List<TodoChecklistItem>,
+            preserving: List<ChecklistDraftRow> = emptyList(),
+        ): List<ChecklistDraftRow> {
+            val seen = HashSet<String>()
+            return items.mapIndexed { index, item ->
+                val explicit = item.id?.takeIf { it.isNotEmpty() }
+                val key = when {
+                    explicit != null && seen.add(explicit) -> explicit
+                    index < preserving.size &&
+                        preserving[index].item.id.isNullOrEmpty() &&
+                        seen.add(preserving[index].key) -> preserving[index].key
+                    else -> {
+                        var generated = "step-${UUID.randomUUID().toString().lowercase()}"
+                        while (!seen.add(generated)) {
+                            generated = "step-${UUID.randomUUID().toString().lowercase()}"
+                        }
+                        generated
+                    }
+                }
+                ChecklistDraftRow(key = key, item = item)
+            }
+        }
+
         fun fromTask(task: TodoTaskItem): TaskDetailDraft = TaskDetailDraft(
             title = task.value.title,
             completed = task.value.isCompleted,
@@ -155,24 +212,44 @@ internal data class TaskDetailDraft(
             myDayDate = task.value.myDayDate,
             tags = TodoTagHelper.readTaskTags(task.value.tags),
             noteText = TodoJson.extractPlainTextNote(task.value.body),
-            checklistItems = task.value.checklistItems,
+            checklistRows = buildDraftRows(task.value.checklistItems),
+            checklistBaseItems = task.value.checklistItems,
         )
     }
 
-    fun reconcile(task: TodoTaskItem): TaskDetailDraft = copy(
-        title = if (titleDirty) title else task.value.title,
-        completed = if (completedDirty) completed else task.value.isCompleted,
-        important = if (importantDirty) important else task.value.isImportant,
-        selectedListId = if (listDirty) selectedListId else task.value.listId,
-        selectedDueDate = if (dueDateDirty) selectedDueDate else task.value.dueDateKey,
-        reminderDateTime = if (reminderDirty) reminderDateTime else task.value.reminderDateTime,
-        isReminderOn = if (reminderDirty) isReminderOn else task.value.isReminderOn,
-        recurrence = if (recurrenceDirty) recurrence else task.value.recurrence,
-        myDayDate = if (myDayDirty) myDayDate else task.value.myDayDate,
-        tags = if (tagsDirty) tags else TodoTagHelper.readTaskTags(task.value.tags),
-        noteText = if (noteDirty) noteText else TodoJson.extractPlainTextNote(task.value.body),
-        checklistItems = if (checklistDirty) checklistItems else task.value.checklistItems,
-    )
+    fun reconcile(task: TodoTaskItem): TaskDetailDraft {
+        val nextRows = if (checklistFullArrayDirty) {
+            val baseIds = checklistBaseItems.mapNotNull { it.id?.takeIf { id -> id.isNotEmpty() } }.toSet()
+            val existingIds = checklistRows.mapNotNull { it.item.id?.takeIf { id -> id.isNotEmpty() } }.toSet()
+            val newlyAdded = task.value.checklistItems.filter { item ->
+                val rawId = item.id
+                !rawId.isNullOrEmpty() && rawId !in baseIds && rawId !in existingIds
+            }
+            if (newlyAdded.isNotEmpty()) {
+                checklistRows + buildDraftRows(newlyAdded, preserving = emptyList())
+            } else {
+                checklistRows
+            }
+        } else {
+            val merged = TodoRepository.applyChecklistChanges(pendingChecklistChanges, task.value.checklistItems)
+            buildDraftRows(merged, preserving = checklistRows)
+        }
+        return copy(
+            title = if (titleDirty) title else task.value.title,
+            completed = if (completedDirty) completed else task.value.isCompleted,
+            important = if (importantDirty) important else task.value.isImportant,
+            selectedListId = if (listDirty) selectedListId else task.value.listId,
+            selectedDueDate = if (dueDateDirty) selectedDueDate else task.value.dueDateKey,
+            reminderDateTime = if (reminderDirty) reminderDateTime else task.value.reminderDateTime,
+            isReminderOn = if (reminderDirty) isReminderOn else task.value.isReminderOn,
+            recurrence = if (recurrenceDirty) recurrence else task.value.recurrence,
+            myDayDate = if (myDayDirty) myDayDate else task.value.myDayDate,
+            tags = if (tagsDirty) tags else TodoTagHelper.readTaskTags(task.value.tags),
+            noteText = if (noteDirty) noteText else TodoJson.extractPlainTextNote(task.value.body),
+            checklistRows = nextRows,
+            checklistBaseItems = task.value.checklistItems,
+        )
+    }
 }
 
 internal object TaskDetailDraftStore {
@@ -217,6 +294,7 @@ fun TaskDetailSheet(
         tags: OptionalPatch<List<String>>,
         noteText: OptionalPatch<String?>,
         checklistItems: OptionalPatch<List<TodoChecklistItem>>,
+        checklistChanges: List<TodoChecklistChange>,
     ) -> String?,
     onDelete: () -> Unit,
     attachmentManager: TodoAttachmentManager? = null,
@@ -405,16 +483,22 @@ fun TaskDetailSheet(
 
     fun addDraftStep() {
         if (trimmedStep.isEmpty() || stepTooLong) return
+        val stepId = UUID.randomUUID().toString().lowercase()
         val nextStep = TodoChecklistItem(
-            id = UUID.randomUUID().toString().lowercase(),
+            id = stepId,
             displayName = trimmedStep,
             isChecked = false,
         )
-        updateDraft {
-            it.copy(
-                checklistItems = it.checklistItems + nextStep,
+        updateDraft { cur ->
+            val nextRows = cur.checklistRows + ChecklistDraftRow(key = stepId, item = nextStep)
+            cur.copy(
+                checklistRows = nextRows,
+                pendingChecklistChanges = if (cur.checklistFullArrayDirty) {
+                    emptyList()
+                } else {
+                    cur.pendingChecklistChanges + TodoChecklistChange.Added(nextStep)
+                },
                 newStepText = "",
-                checklistDirty = true,
             )
         }
     }
@@ -503,18 +587,78 @@ fun TaskDetailSheet(
 
             // Steps / Subtasks
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                val totalSteps = checklistItems.size
-                val doneSteps = checklistItems.count { it.isChecked }
+                val checklistRows = draft.checklistRows
+                val totalSteps = checklistRows.size
+                val doneSteps = checklistRows.count { it.item.isChecked }
+                val dragState = rememberChecklistDragReorderState(
+                    scopeKey = draftKey,
+                    spacing = 0.dp,
+                    defaultRowHeightPx = 96f,
+                )
+
+                fun recordOrderChangeOrFallback(
+                    rows: List<ChecklistDraftRow>,
+                    fullDirty: Boolean,
+                    pending: List<TodoChecklistChange>,
+                ): Pair<List<TodoChecklistChange>, Boolean> {
+                    if (fullDirty) return emptyList<TodoChecklistChange>() to true
+                    val ids = TaskDetailDraft.allUniqueRawIds(rows)
+                    return if (ids != null) {
+                        (pending + TodoChecklistChange.Reordered(ids)) to false
+                    } else {
+                        emptyList<TodoChecklistChange>() to true
+                    }
+                }
+
+                fun swapStepAtomically(rowKey: String, delta: Int): Boolean {
+                    var swapped = false
+                    updateDraft { cur ->
+                        val rows = cur.checklistRows
+                        val fromIdx = rows.indexOfFirst { it.key == rowKey }
+                        val toIdx = fromIdx + delta
+                        if (fromIdx == -1 || toIdx !in rows.indices || fromIdx == toIdx) {
+                            return@updateDraft cur
+                        }
+                        swapped = true
+                        val mutable = rows.toMutableList()
+                        val moved = mutable.removeAt(fromIdx)
+                        mutable.add(toIdx, moved)
+                        val (nextChanges, nextFullDirty) = recordOrderChangeOrFallback(
+                            mutable,
+                            cur.checklistFullArrayDirty,
+                            cur.pendingChecklistChanges,
+                        )
+                        cur.copy(
+                            checklistRows = mutable,
+                            pendingChecklistChanges = nextChanges,
+                            checklistFullArrayDirty = nextFullDirty,
+                        )
+                    }
+                    return swapped
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        text = "步骤",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = "步骤",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (totalSteps > 1) {
+                            Text(
+                                text = "长按拖动排序",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                            )
+                        }
+                    }
                     if (totalSteps > 0) {
                         Text(
                             text = "$doneSteps/$totalSteps",
@@ -539,73 +683,164 @@ fun TaskDetailSheet(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column(modifier = Modifier.padding(vertical = 4.dp)) {
-                            checklistItems.forEachIndexed { index, step ->
-                                fun toggleStep() {
-                                    updateDraft { cur ->
-                                        cur.copy(
-                                            checklistItems = cur.checklistItems.mapIndexed { i, item ->
-                                                if (i == index) item.copy(isChecked = !item.isChecked) else item
-                                            },
-                                            checklistDirty = true,
-                                        )
-                                    }
-                                }
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { toggleStep() }
-                                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    IconButton(
-                                        onClick = { toggleStep() },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(
-                                            painter = painterResource(
-                                                if (step.isChecked) {
-                                                    R.drawable.ic_checkbox_checked
-                                                } else {
-                                                    R.drawable.ic_checkbox_unchecked
-                                                },
-                                            ),
-                                            contentDescription = if (step.isChecked) "取消步骤完成" else "完成步骤",
-                                            tint = Color.Unspecified,
-                                            modifier = Modifier.size(18.dp),
-                                        )
-                                    }
-                                    Text(
-                                        text = step.displayName,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = if (step.isChecked) {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurface
-                                        },
-                                        textDecoration = if (step.isChecked) {
-                                            TextDecoration.LineThrough
-                                        } else {
-                                            TextDecoration.None
-                                        },
-                                        modifier = Modifier.weight(1f),
-                                    )
-                                    IconButton(
-                                        onClick = {
-                                            updateDraft { cur ->
+                            checklistRows.forEachIndexed { index, draftRow ->
+                                val rowKey = draftRow.key
+                                val step = draftRow.item
+                                key(rowKey) {
+                                    val isDragging = dragState.isDragging(rowKey)
+                                    val currentKeysProvider = { draft.checklistRows.map { it.key } }
+                                    fun toggleStep() {
+                                        updateDraft { cur ->
+                                            val liveIdx = cur.checklistRows.indexOfFirst { it.key == rowKey }
+                                            if (liveIdx == -1) return@updateDraft cur
+                                            val target = cur.checklistRows[liveIdx].item
+                                            val nextChecked = !target.isChecked
+                                            val updatedRows = cur.checklistRows.mapIndexed { i, r ->
+                                                if (i == liveIdx) r.copy(item = r.item.copy(isChecked = nextChecked)) else r
+                                            }
+                                            val stepId = TaskDetailDraft.uniqueRawId(cur.checklistRows, liveIdx)
+                                            if (stepId != null && !cur.checklistFullArrayDirty) {
                                                 cur.copy(
-                                                    checklistItems = cur.checklistItems.filterIndexed { i, _ -> i != index },
-                                                    checklistDirty = true,
+                                                    checklistRows = updatedRows,
+                                                    pendingChecklistChanges = cur.pendingChecklistChanges +
+                                                        TodoChecklistChange.SetChecked(stepId, nextChecked),
+                                                )
+                                            } else {
+                                                cur.copy(
+                                                    checklistRows = updatedRows,
+                                                    pendingChecklistChanges = emptyList(),
+                                                    checklistFullArrayDirty = true,
                                                 )
                                             }
-                                        },
-                                        modifier = Modifier.size(34.dp),
+                                        }
+                                    }
+                                    val accessibilityActions = buildList {
+                                        if (index > 0) {
+                                            add(
+                                                CustomAccessibilityAction("上移步骤") {
+                                                    swapStepAtomically(rowKey, -1)
+                                                },
+                                            )
+                                        }
+                                        if (index < checklistRows.lastIndex) {
+                                            add(
+                                                CustomAccessibilityAction("下移步骤") {
+                                                    swapStepAtomically(rowKey, +1)
+                                                },
+                                            )
+                                        }
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("checklist_step_row_$rowKey")
+                                            .checklistReorderContainer(
+                                                state = dragState,
+                                                rowKey = rowKey,
+                                                draggingContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                shadowElevationPx = 10f,
+                                            )
+                                            .semantics {
+                                                if (accessibilityActions.isNotEmpty()) {
+                                                    customActions = accessibilityActions
+                                                }
+                                            }
+                                            .checklistLongPressReorder(
+                                                enabled = totalSteps > 1,
+                                                state = dragState,
+                                                rowKey = rowKey,
+                                                currentKeys = currentKeysProvider,
+                                                onSwap = ::swapStepAtomically,
+                                            )
+                                            .clickable(enabled = !isDragging) { toggleStep() }
+                                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Icon(
-                                            painter = painterResource(R.drawable.ic_close),
-                                            contentDescription = "删除步骤",
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(16.dp),
+                                        if (totalSteps > 1) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(28.dp)
+                                                    .testTag("checklist_step_drag_$rowKey")
+                                                    .checklistHandleReorder(
+                                                        enabled = true,
+                                                        state = dragState,
+                                                        rowKey = rowKey,
+                                                        currentKeys = currentKeysProvider,
+                                                        onSwap = ::swapStepAtomically,
+                                                    ),
+                                                contentAlignment = Alignment.Center,
+                                            ) {
+                                                Icon(
+                                                    painter = painterResource(R.drawable.ic_drag_handle),
+                                                    contentDescription = "拖动调整步骤顺序",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                                    modifier = Modifier.size(18.dp),
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { toggleStep() },
+                                            modifier = Modifier.size(34.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(
+                                                    if (step.isChecked) {
+                                                        R.drawable.ic_checkbox_checked
+                                                    } else {
+                                                        R.drawable.ic_checkbox_unchecked
+                                                    },
+                                                ),
+                                                contentDescription = if (step.isChecked) "取消步骤完成" else "完成步骤",
+                                                tint = Color.Unspecified,
+                                                modifier = Modifier.size(18.dp),
+                                            )
+                                        }
+                                        Text(
+                                            text = step.displayName,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (step.isChecked) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurface
+                                            },
+                                            textDecoration = if (step.isChecked) {
+                                                TextDecoration.LineThrough
+                                            } else {
+                                                TextDecoration.None
+                                            },
+                                            modifier = Modifier.weight(1f),
                                         )
+                                        IconButton(
+                                            onClick = {
+                                                updateDraft { cur ->
+                                                    val liveIdx = cur.checklistRows.indexOfFirst { it.key == rowKey }
+                                                    if (liveIdx == -1) return@updateDraft cur
+                                                    val stepId = TaskDetailDraft.uniqueRawId(cur.checklistRows, liveIdx)
+                                                    val remaining = cur.checklistRows.filterIndexed { i, _ -> i != liveIdx }
+                                                    if (stepId != null && !cur.checklistFullArrayDirty) {
+                                                        cur.copy(
+                                                            checklistRows = remaining,
+                                                            pendingChecklistChanges = cur.pendingChecklistChanges +
+                                                                TodoChecklistChange.Removed(stepId),
+                                                        )
+                                                    } else {
+                                                        cur.copy(
+                                                            checklistRows = remaining,
+                                                            pendingChecklistChanges = emptyList(),
+                                                            checklistFullArrayDirty = true,
+                                                        )
+                                                    }
+                                                }
+                                            },
+                                            modifier = Modifier.size(34.dp),
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_close),
+                                                contentDescription = "删除步骤",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1523,16 +1758,26 @@ fun TaskDetailSheet(
                             saveError = "步骤最多 ${TodoRepository.MAX_TITLE_LENGTH} 个字符"
                             return@Button
                         }
-                        val effectiveChecklist = if (trimmedStep.isNotEmpty()) {
-                            checklistItems + TodoChecklistItem(
+                        val pendingAddedStep = if (trimmedStep.isNotEmpty()) {
+                            TodoChecklistItem(
                                 id = UUID.randomUUID().toString().lowercase(),
                                 displayName = trimmedStep,
                                 isChecked = false,
                             )
                         } else {
+                            null
+                        }
+                        val effectiveChecklist = if (pendingAddedStep != null) {
+                            checklistItems + pendingAddedStep
+                        } else {
                             checklistItems
                         }
-                        val checklistDirtyOrPendingStep = draft.checklistDirty || trimmedStep.isNotEmpty()
+                        val effectiveChecklistChanges = when {
+                            draft.checklistFullArrayDirty -> emptyList()
+                            pendingAddedStep != null -> draft.pendingChecklistChanges + TodoChecklistChange.Added(pendingAddedStep)
+                            else -> draft.pendingChecklistChanges
+                        }
+                        val checklistDirtyOrPendingStep = draft.checklistDirty || pendingAddedStep != null
 
                         val titlePatch = if (draft.titleDirty && trimmedTitle != task.value.title.trim()) {
                             trimmedTitle
@@ -1612,10 +1857,19 @@ fun TaskDetailSheet(
                         } else {
                             OptionalPatch.Unchanged
                         }
-                        val checklistPatch = if (checklistDirtyOrPendingStep && effectiveChecklist != task.value.checklistItems) {
+                        val checklistPatch = if (
+                            draft.checklistFullArrayDirty &&
+                            checklistDirtyOrPendingStep &&
+                            effectiveChecklist != task.value.checklistItems
+                        ) {
                             OptionalPatch.Set(effectiveChecklist)
                         } else {
                             OptionalPatch.Unchanged
+                        }
+                        val checklistChangesToSave = if (!draft.checklistFullArrayDirty) {
+                            effectiveChecklistChanges
+                        } else {
+                            emptyList()
                         }
 
                         if (
@@ -1630,7 +1884,8 @@ fun TaskDetailSheet(
                             myDayPatch is OptionalPatch.Unchanged &&
                             tagsPatch is OptionalPatch.Unchanged &&
                             notePatch is OptionalPatch.Unchanged &&
-                            checklistPatch is OptionalPatch.Unchanged
+                            checklistPatch is OptionalPatch.Unchanged &&
+                            checklistChangesToSave.isEmpty()
                         ) {
                             dismissAndClear()
                         } else {
@@ -1647,14 +1902,28 @@ fun TaskDetailSheet(
                                 tagsPatch,
                                 notePatch,
                                 checklistPatch,
+                                checklistChangesToSave,
                             )
                             if (error != null) {
-                                if (trimmedStep.isNotEmpty() || pendingTagRaw.isNotEmpty()) {
+                                if (pendingAddedStep != null || pendingTagRaw.isNotEmpty()) {
                                     updateDraft(clearError = false) {
+                                        val nextRows = if (pendingAddedStep != null) {
+                                            it.checklistRows + ChecklistDraftRow(
+                                                key = pendingAddedStep.id!!,
+                                                item = pendingAddedStep,
+                                            )
+                                        } else {
+                                            it.checklistRows
+                                        }
+                                        val nextChanges = if (pendingAddedStep != null && !it.checklistFullArrayDirty) {
+                                            it.pendingChecklistChanges + TodoChecklistChange.Added(pendingAddedStep)
+                                        } else {
+                                            it.pendingChecklistChanges
+                                        }
                                         it.copy(
-                                            checklistItems = if (trimmedStep.isNotEmpty()) effectiveChecklist else it.checklistItems,
-                                            newStepText = if (trimmedStep.isNotEmpty()) "" else it.newStepText,
-                                            checklistDirty = it.checklistDirty || trimmedStep.isNotEmpty(),
+                                            checklistRows = nextRows,
+                                            pendingChecklistChanges = nextChanges,
+                                            newStepText = if (pendingAddedStep != null) "" else it.newStepText,
                                             tags = if (pendingTagRaw.isNotEmpty()) effectiveTags else it.tags,
                                             newTagText = if (pendingTagRaw.isNotEmpty()) "" else it.newTagText,
                                             tagsDirty = it.tagsDirty || effectiveTags != it.tags,

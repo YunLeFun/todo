@@ -1215,6 +1215,63 @@ public sealed class TodoWorkspaceViewModel : ObservableObject
         await ReloadSnapshotAsync(cancellationToken);
     }
 
+    public async Task<bool> MoveChecklistStepAsync(int fromIndex, int toIndex, CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null || SelectedChecklistItems.Count <= 1)
+            return false;
+        if (fromIndex < 0 || fromIndex >= SelectedChecklistItems.Count)
+            return false;
+        var targetIndex = Math.Clamp(toIndex, 0, SelectedChecklistItems.Count - 1);
+        if (fromIndex == targetIndex)
+            return false;
+
+        var rawStepId = SelectedChecklistItems[fromIndex].Id;
+        var expectedStepId = !string.IsNullOrEmpty(rawStepId)
+            && SelectedChecklistItems.Count(item => string.Equals(item.Id, rawStepId, StringComparison.Ordinal)) == 1
+            ? rawStepId
+            : null;
+
+        var changed = await _repository.MoveChecklistStepAsync(
+            SelectedTask.Id,
+            fromIndex,
+            targetIndex,
+            expectedStepId: expectedStepId,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+        if (changed)
+            await ReloadSnapshotAsync(cancellationToken);
+        return changed;
+    }
+
+    public async Task<bool> CommitChecklistOrderAsync(CancellationToken cancellationToken = default)
+    {
+        if (SelectedTask is null)
+            return false;
+
+        var current = SelectedChecklistItems.ToList();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        List<string>? orderedUniqueIds = new(current.Count);
+        foreach (var item in current)
+        {
+            if (string.IsNullOrEmpty(item.Id) || !seen.Add(item.Id))
+            {
+                orderedUniqueIds = null;
+                break;
+            }
+            orderedUniqueIds.Add(item.Id);
+        }
+
+        var changed = await _repository.CommitChecklistOrderAsync(
+            SelectedTask.Id,
+            orderedUniqueIds,
+            current,
+            today: _todayProvider(),
+            cancellationToken: cancellationToken);
+        if (changed)
+            await ReloadSnapshotAsync(cancellationToken);
+        return changed;
+    }
+
     public async Task DeleteSelectedTaskAsync(CancellationToken cancellationToken = default)
     {
         if (SelectedTask is null)

@@ -154,8 +154,12 @@ public sealed partial class MainWindow : Window
     private string? _sharedListsStructureSignature;
     private string? _inspectorLoadedTaskId;
     private bool _inspectorHasUnsavedEdits;
+    private readonly record struct SharedMutationResult(bool Saved, int? SavedVersion, bool VersionConflict);
+
     private string? _sharedInspectorLoadedTaskId;
     private bool _sharedInspectorHasUnsavedEdits;
+    private int? _sharedDraftBaseVersion;
+    private readonly ObservableCollection<TodoChecklistItem> _sharedChecklistItems = [];
     private long _sharedDraftRevision;
 
     private UiRefreshScope _pendingScopes;
@@ -213,6 +217,7 @@ public sealed partial class MainWindow : Window
         SharedGroupedCompletedTasksView.ItemsSource = Array.Empty<TaskRowViewModel>();
         _sharedLists.CollectionChanged += (_, _) => UpdateSharedListsSectionLayout();
         ChecklistView.ItemsSource = ViewModel.SelectedChecklistItems;
+        SharedChecklistView.ItemsSource = _sharedChecklistItems;
         AttachmentsListView.ItemsSource = ViewModel.SelectedAttachments;
         NoticesListView.ItemsSource = ViewModel.Notices;
         LoadPersistedViewModes();
@@ -2268,6 +2273,9 @@ public sealed partial class MainWindow : Window
         {
             _sharedInspectorLoadedTaskId = null;
             _sharedInspectorHasUnsavedEdits = false;
+            _sharedDraftBaseVersion = null;
+            _sharedChecklistItems.Clear();
+            SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
             SetInspectorOpen(false);
             return;
         }
@@ -2277,6 +2285,9 @@ public sealed partial class MainWindow : Window
         {
             _sharedInspectorLoadedTaskId = task.Id;
             _sharedInspectorHasUnsavedEdits = false;
+            _sharedDraftBaseVersion = task.Version;
+            SharedNewStepBox.Text = "";
+            SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
         }
         var shouldResetSharedDrafts = !isSameSharedTask || !_sharedInspectorHasUnsavedEdits;
 
@@ -2296,6 +2307,7 @@ public sealed partial class MainWindow : Window
         {
             if (shouldResetSharedDrafts)
             {
+                _sharedDraftBaseVersion = task.Version;
                 SharedInspectorTitleBox.Text = task.Value?.Title ?? "";
                 SharedNoteBox.Text = task.Value?.Body?.Content ?? "";
                 SharedTagsBox.Text = task.Value?.Tags is { Count: > 0 } t ? string.Join(", ", t) : "";
@@ -2305,6 +2317,12 @@ public sealed partial class MainWindow : Window
                 SyncInspectorOptions(SharedAssigneeCombo, _inspectorAssignees, "未分配负责人", task.Value?.AssigneeUid,
                     snapshot.Members.Select(m => (m.Uid, string.IsNullOrWhiteSpace(m.DisplayName) ? m.Uid : m.DisplayName)),
                     StringComparison.Ordinal);
+                _sharedChecklistItems.Clear();
+                if (task.Value?.ChecklistItems is { Count: > 0 } sharedSteps)
+                {
+                    foreach (var step in sharedSteps)
+                        _sharedChecklistItems.Add(step);
+                }
             }
 
             SharedCompleteCircle.Background = task.IsCompleted ? _currentTheme.AccentBrush : TodoViewTheme.TransparentBrush;
@@ -4811,6 +4829,137 @@ public sealed partial class MainWindow : Window
             await ViewModel.RemoveChecklistStepAsync(stepId);
     }
 
+    private async void OnChecklistDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        if (args.DropResult == DataPackageOperation.None)
+            return;
+        await ViewModel.CommitChecklistOrderAsync();
+    }
+
+    private static int ResolveChecklistItemIndex(
+        ListView listView,
+        object sender,
+        ObservableCollection<TodoChecklistItem> items)
+    {
+        if (sender is DependencyObject start)
+        {
+            var current = start;
+            while (current is not null)
+            {
+                if (current is ListViewItem container)
+                {
+                    var containerIndex = listView.IndexFromContainer(container);
+                    if (containerIndex >= 0 && containerIndex < items.Count)
+                        return containerIndex;
+                    break;
+                }
+                current = VisualTreeHelper.GetParent(current);
+            }
+        }
+        if (sender is FrameworkElement { DataContext: TodoChecklistItem item })
+        {
+            for (var i = 0; i < items.Count; i++)
+            {
+                if (ReferenceEquals(items[i], item))
+                    return i;
+            }
+        }
+        return -1;
+    }
+
+    private async void OnMoveChecklistStepUpClick(object sender, RoutedEventArgs e)
+    {
+        var idx = ResolveChecklistItemIndex(ChecklistView, sender, ViewModel.SelectedChecklistItems);
+        if (idx > 0)
+            await ViewModel.MoveChecklistStepAsync(idx, idx - 1);
+    }
+
+    private async void OnMoveChecklistStepDownClick(object sender, RoutedEventArgs e)
+    {
+        var idx = ResolveChecklistItemIndex(ChecklistView, sender, ViewModel.SelectedChecklistItems);
+        if (idx >= 0 && idx < ViewModel.SelectedChecklistItems.Count - 1)
+            await ViewModel.MoveChecklistStepAsync(idx, idx + 1);
+    }
+
+    private void OnAddSharedChecklistStepClick(object sender, RoutedEventArgs e) =>
+        AddSharedChecklistStepFromInput();
+
+    private void OnSharedNewStepKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Enter)
+        {
+            e.Handled = true;
+            AddSharedChecklistStepFromInput();
+        }
+    }
+
+    private void AddSharedChecklistStepFromInput()
+    {
+        var text = SharedNewStepBox.Text.Trim();
+        if (string.IsNullOrEmpty(text))
+            return;
+
+        SharedNewStepBox.Text = "";
+        _sharedChecklistItems.Add(new TodoChecklistItem
+        {
+            Id = Guid.NewGuid().ToString("D").ToLowerInvariant(),
+            DisplayName = text,
+            IsChecked = false,
+        });
+        MarkSharedInspectorDraftDirty();
+    }
+
+    private void OnToggleSharedChecklistStepClick(object sender, RoutedEventArgs e)
+    {
+        var idx = ResolveChecklistItemIndex(SharedChecklistView, sender, _sharedChecklistItems);
+        if (idx < 0 || idx >= _sharedChecklistItems.Count)
+            return;
+        _sharedChecklistItems[idx] = _sharedChecklistItems[idx] with
+        {
+            IsChecked = !_sharedChecklistItems[idx].IsChecked,
+        };
+        MarkSharedInspectorDraftDirty();
+    }
+
+    private void OnRemoveSharedChecklistStepClick(object sender, RoutedEventArgs e)
+    {
+        var idx = ResolveChecklistItemIndex(SharedChecklistView, sender, _sharedChecklistItems);
+        if (idx < 0 || idx >= _sharedChecklistItems.Count)
+            return;
+        _sharedChecklistItems.RemoveAt(idx);
+        MarkSharedInspectorDraftDirty();
+    }
+
+    private void OnMoveSharedChecklistStepUpClick(object sender, RoutedEventArgs e)
+    {
+        var idx = ResolveChecklistItemIndex(SharedChecklistView, sender, _sharedChecklistItems);
+        if (idx <= 0)
+            return;
+        var moved = _sharedChecklistItems[idx];
+        _sharedChecklistItems.RemoveAt(idx);
+        _sharedChecklistItems.Insert(idx - 1, moved);
+        MarkSharedInspectorDraftDirty();
+    }
+
+    private void OnMoveSharedChecklistStepDownClick(object sender, RoutedEventArgs e)
+    {
+        var idx = ResolveChecklistItemIndex(SharedChecklistView, sender, _sharedChecklistItems);
+        if (idx < 0 || idx >= _sharedChecklistItems.Count - 1)
+            return;
+        var moved = _sharedChecklistItems[idx];
+        _sharedChecklistItems.RemoveAt(idx);
+        _sharedChecklistItems.Insert(idx + 1, moved);
+        MarkSharedInspectorDraftDirty();
+    }
+
+    private void OnSharedChecklistDragItemsCompleted(ListViewBase sender, DragItemsCompletedEventArgs args)
+    {
+        if (args.DropResult == DataPackageOperation.None)
+            return;
+        if (SharedChecklistHelper.HasOrderOrContentChanged(_selectedSharedTask?.Value?.ChecklistItems, _sharedChecklistItems))
+            MarkSharedInspectorDraftDirty();
+    }
+
     private async void OnUploadAttachmentClick(object sender, RoutedEventArgs e)
     {
         var deploymentKey = _app.Deployment.DeploymentKey;
@@ -6090,8 +6239,17 @@ public sealed partial class MainWindow : Window
             && _selectedSharedTask?.Value is { } val
             && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
         {
+            var submittedTaskId = _selectedSharedTask.Id;
+            var preVersion = _selectedSharedTask.Version;
             var next = val with { Status = val.IsCompleted ? TodoStatus.NotStarted : TodoStatus.Completed };
-            await ExecuteSharedMutationAsync(_selectedSharedTask.Id, _selectedSharedTask.Version, next, subject);
+            var res = await ExecuteSharedMutationAsync(submittedTaskId, preVersion, next, subject);
+            if (res.Saved
+                && string.Equals(_selectedSharedTask?.Id, submittedTaskId, StringComparison.Ordinal)
+                && _sharedDraftBaseVersion == preVersion
+                && res.SavedVersion is { } nextVer)
+            {
+                _sharedDraftBaseVersion = nextVer;
+            }
         }
     }
 
@@ -6101,8 +6259,17 @@ public sealed partial class MainWindow : Window
             && _selectedSharedTask?.Value is { } val
             && _app.Coordinator.AuthClient.CurrentSnapshot.Subject is { } subject)
         {
+            var submittedTaskId = _selectedSharedTask.Id;
+            var preVersion = _selectedSharedTask.Version;
             var next = val with { Importance = val.IsImportant ? TodoImportance.Normal : TodoImportance.High };
-            await ExecuteSharedMutationAsync(_selectedSharedTask.Id, _selectedSharedTask.Version, next, subject);
+            var res = await ExecuteSharedMutationAsync(submittedTaskId, preVersion, next, subject);
+            if (res.Saved
+                && string.Equals(_selectedSharedTask?.Id, submittedTaskId, StringComparison.Ordinal)
+                && _sharedDraftBaseVersion == preVersion
+                && res.SavedVersion is { } nextVer)
+            {
+                _sharedDraftBaseVersion = nextVer;
+            }
         }
     }
 
@@ -6118,7 +6285,23 @@ public sealed partial class MainWindow : Window
     private async void OnSaveSharedInspectorClick(object sender, RoutedEventArgs e) =>
         await SaveSharedInspectorAsync();
 
-    private async Task<bool> SaveSharedInspectorAsync()
+    private void OnSharedConflictUseLatestClick(object sender, RoutedEventArgs e)
+    {
+        SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
+        _sharedInspectorHasUnsavedEdits = false;
+        _sharedDraftBaseVersion = _selectedSharedTask?.Version;
+        SyncSharedInspectorFromSelection();
+    }
+
+    private async void OnSharedConflictOverwriteClick(object sender, RoutedEventArgs e)
+    {
+        SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
+        var latestVersion = _selectedSharedTask?.Version;
+        _sharedDraftBaseVersion = latestVersion;
+        await SaveSharedInspectorAsync(latestVersion);
+    }
+
+    private async Task<bool> SaveSharedInspectorAsync(int? expectedVersionOverride = null)
     {
         if (!HasMatchingSharedSnapshot()
             || _selectedSharedTask?.Value is not { } current
@@ -6148,14 +6331,30 @@ public sealed partial class MainWindow : Window
             Body = nextNote,
             DueDateTime = nextDue,
             AssigneeUid = nextAssignee,
+            ChecklistItems = _sharedChecklistItems.Count > 0 ? _sharedChecklistItems.ToList() : null,
             Tags = nextTags.Count > 0 ? nextTags : null,
         };
         var taskId = _selectedSharedTask.Id;
+        var expectedVersion = expectedVersionOverride ?? _sharedDraftBaseVersion ?? _selectedSharedTask.Version;
         var revision = _sharedDraftRevision;
-        var saved = await ExecuteSharedMutationAsync(taskId, _selectedSharedTask.Version, next, subject);
-        if (saved && _selectedSharedTask?.Id == taskId && revision == _sharedDraftRevision)
-            _sharedInspectorHasUnsavedEdits = false;
-        return saved;
+        var res = await ExecuteSharedMutationAsync(taskId, expectedVersion, next, subject);
+        if (string.Equals(_selectedSharedTask?.Id, taskId, StringComparison.Ordinal))
+        {
+            if (res.Saved)
+            {
+                SharedInspectorConflictBanner.Visibility = Visibility.Collapsed;
+                if (res.SavedVersion is { } savedVer)
+                    _sharedDraftBaseVersion = savedVer;
+                if (revision == _sharedDraftRevision)
+                    _sharedInspectorHasUnsavedEdits = false;
+            }
+            else if (res.VersionConflict)
+            {
+                SharedInspectorConflictText.Text = "协作者刚刚修改了这条待办，可采用最新版本或覆盖保存当前修改：";
+                SharedInspectorConflictBanner.Visibility = Visibility.Visible;
+            }
+        }
+        return res.Saved;
     }
 
     private async void OnDeleteSharedInspectorClick(object sender, RoutedEventArgs e)
@@ -6409,10 +6608,10 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async Task<bool> ExecuteSharedMutationAsync(string taskId, int expectedVersion, SharedTaskValue? value, string subject)
+    private async Task<SharedMutationResult> ExecuteSharedMutationAsync(string taskId, int expectedVersion, SharedTaskValue? value, string subject)
     {
         if (!HasMatchingSharedSnapshot())
-            return false;
+            return new SharedMutationResult(false, null, false);
 
         var snapshot = _activeSharedSnapshot!;
         var listId = snapshot.List.Id;
@@ -6420,13 +6619,13 @@ public sealed partial class MainWindow : Window
         var generation = _sharedNavGeneration;
         var deploymentKey = _app.Deployment.DeploymentKey;
         if (!string.Equals(_app.Coordinator.AuthClient.CurrentSnapshot.Subject, subject, StringComparison.Ordinal))
-            return false;
+            return new SharedMutationResult(false, null, false);
 
         var seq = _sharedCacheOrder.NextSequence();
         var originStore = _app.GetActiveSharedListsStoreForPartition(deploymentKey, subject);
         try
         {
-            _ = await _app.SharedApiClient.MutateTaskAsync(
+            var outcome = await _app.SharedApiClient.MutateTaskAsync(
                 listId,
                 Guid.NewGuid().ToString("D").ToLowerInvariant(),
                 taskId,
@@ -6436,7 +6635,7 @@ public sealed partial class MainWindow : Window
                 subject);
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
-            return true;
+            return new SharedMutationResult(true, outcome.Task?.Version, false);
         }
         catch (SharedApiException ex) when (ex.Code == "not_a_member")
         {
@@ -6449,13 +6648,14 @@ public sealed partial class MainWindow : Window
                 ViewModel.StatusBannerMessage = ex.Message;
                 await LoadSharedSnapshotAsync(listId, forceRefresh: true);
             }
+            return new SharedMutationResult(false, null, true);
         }
         catch (Exception ex)
         {
             if (IsCurrentSharedRequest(generation, listId, deploymentKey, subject))
                 ViewModel.StatusBannerMessage = $"共享清单更新失败：{ex.Message}";
         }
-        return false;
+        return new SharedMutationResult(false, null, false);
     }
 
     private TodoTaskViewMode GetCurrentSharedViewMode(string listId) =>

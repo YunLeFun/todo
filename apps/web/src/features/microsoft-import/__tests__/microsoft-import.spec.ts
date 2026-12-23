@@ -2054,4 +2054,60 @@ describe('microsoft-import one-click incremental sync', () => {
       authSpy.mockRestore()
     }
   })
+
+  it('sorts imported Microsoft checklist items chronologically ascending by createdDateTime', async () => {
+    const mapped = await mapMicrosoftTaskToValue({
+      id: 'ms-task-steps-order',
+      title: '多步骤任务',
+      checklistItems: [
+        {
+          id: 'c',
+          displayName: '第三步',
+          isChecked: false,
+          createdDateTime: '2026-01-10T08:00:00.1234569Z',
+        },
+        { id: 'missing-1', displayName: '无时间1', isChecked: false },
+        {
+          id: 'a',
+          displayName: '第一步',
+          isChecked: true,
+          createdDateTime: '2026-01-09T23:59:59.0000000Z',
+        },
+        {
+          id: 'b',
+          displayName: '第二步',
+          isChecked: false,
+          createdDateTime: '2026-01-10T08:00:00.1234561Z',
+        },
+        { id: 'missing-2', displayName: '无时间2', isChecked: false },
+        { displayName: '无ID同时间A', isChecked: false, createdDateTime: '2026-01-10T09:00:00Z' },
+        { displayName: '无ID同时间B', isChecked: false, createdDateTime: '2026-01-10T09:00:00.0000000Z' },
+      ],
+    }, undefined)
+
+    expect(mapped.checklistItems?.map(s => s.displayName)).toEqual([
+      '第一步',
+      '第二步',
+      '第三步',
+      '无ID同时间A',
+      '无ID同时间B',
+      '无时间1',
+      '无时间2',
+    ])
+    expect(mapped.checklistItems?.[0]?.isChecked).toBe(true)
+    // Missing item.id uses pre-sort originalIndex (5 and 6) for deterministic UUIDv5 IDs.
+    expect(mapped.checklistItems?.[3]?.id).toBe(await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:step:ms-task-steps-order:5'))
+    expect(mapped.checklistItems?.[4]?.id).toBe(await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:step:ms-task-steps-order:6'))
+
+    const noTimestamps = await mapMicrosoftTaskToValue({
+      id: 'ms-task-no-ts',
+      title: '无时间戳步骤',
+      checklistItems: [
+        { id: '1', displayName: 'A', isChecked: false },
+        { id: '2', displayName: 'B', isChecked: false },
+        { id: '3', displayName: 'C', isChecked: false },
+      ],
+    }, undefined)
+    expect(noTimestamps.checklistItems?.map(s => s.displayName)).toEqual(['A', 'B', 'C'])
+  })
 })

@@ -947,6 +947,152 @@ public sealed class TodoRepository : IAsyncDisposable
             cancellationToken: cancellationToken), cancellationToken);
     }
 
+    public Task<bool> MoveChecklistStepAsync(
+        string taskId,
+        int fromIndex,
+        int toIndex,
+        string? expectedStepId = null,
+        DateOnly? today = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp();
+        _ = today;
+
+        return Task.Run(async () =>
+        {
+            var changed = false;
+            await store.MutateRecordAndEnqueueAsync(
+                taskId,
+                TodoRecordKind.Task,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    var current = existing is { DeletedAt: null } ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
+                    var list = current?.ChecklistItems;
+                    if (current is null || list is null || list.Count <= 1)
+                        return null;
+
+                    var sourceIdx = -1;
+                    if (!string.IsNullOrEmpty(expectedStepId))
+                    {
+                        var matches = 0;
+                        var firstMatch = -1;
+                        for (var i = 0; i < list.Count; i++)
+                        {
+                            if (string.Equals(list[i].Id, expectedStepId, StringComparison.Ordinal))
+                            {
+                                matches++;
+                                firstMatch = i;
+                            }
+                        }
+                        if (matches == 1)
+                            sourceIdx = firstMatch;
+                        else if (matches > 1 && fromIndex >= 0 && fromIndex < list.Count)
+                            sourceIdx = fromIndex;
+                        else
+                            return null;
+                    }
+                    else if (fromIndex >= 0 && fromIndex < list.Count)
+                    {
+                        sourceIdx = fromIndex;
+                    }
+                    else
+                    {
+                        return null;
+                    }
+
+                    var targetIdx = Math.Clamp(toIndex, 0, list.Count - 1);
+                    if (sourceIdx == targetIdx)
+                        return null;
+
+                    var reordered = list.ToList();
+                    var moved = reordered[sourceIdx];
+                    reordered.RemoveAt(sourceIdx);
+                    reordered.Insert(targetIdx, moved);
+                    changed = true;
+
+                    var next = current with { ChecklistItems = reordered };
+                    return new MutationDraft(TodoJson.SerializeTaskValue(next));
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return changed;
+        }, cancellationToken);
+    }
+
+    public Task<bool> CommitChecklistOrderAsync(
+        string taskId,
+        IReadOnlyList<string>? orderedUniqueIds,
+        IReadOnlyList<TodoChecklistItem> fallbackItems,
+        DateOnly? today = null,
+        CancellationToken cancellationToken = default)
+    {
+        var (store, _, _, localOnly) = SnapshotPartitionState();
+        var (createdAtMs, nowIso) = AllocateStamp();
+        _ = today;
+
+        return Task.Run(async () =>
+        {
+            var changed = false;
+            await store.MutateRecordAndEnqueueAsync(
+                taskId,
+                TodoRecordKind.Task,
+                localOnly,
+                createdAtMs,
+                nowIso,
+                existing =>
+                {
+                    var current = existing is { DeletedAt: null } ? TodoJson.ParseTaskValue(existing.ValueJson) : null;
+                    var existingList = current?.ChecklistItems;
+                    if (current is null || existingList is null || existingList.Count <= 1)
+                        return null;
+
+                    List<TodoChecklistItem> nextList;
+                    if (orderedUniqueIds is { Count: > 0 })
+                    {
+                        var remaining = existingList.ToList();
+                        nextList = new List<TodoChecklistItem>(existingList.Count);
+                        foreach (var id in orderedUniqueIds)
+                        {
+                            if (string.IsNullOrEmpty(id))
+                                continue;
+                            var matchIdx = remaining.FindIndex(item => string.Equals(item.Id, id, StringComparison.Ordinal));
+                            if (matchIdx >= 0)
+                            {
+                                nextList.Add(remaining[matchIdx]);
+                                remaining.RemoveAt(matchIdx);
+                            }
+                        }
+                        // Preserve any concurrently added remote steps at the end.
+                        nextList.AddRange(remaining);
+                    }
+                    else
+                    {
+                        var knownIds = new HashSet<string>(
+                            fallbackItems.Select(i => i.Id).Where(id => !string.IsNullOrEmpty(id))!,
+                            StringComparer.Ordinal);
+                        nextList = fallbackItems.ToList();
+                        foreach (var item in existingList)
+                        {
+                            if (!string.IsNullOrEmpty(item.Id) && !knownIds.Contains(item.Id))
+                                nextList.Add(item);
+                        }
+                    }
+
+                    if (!SharedLists.SharedChecklistHelper.HasOrderOrContentChanged(existingList, nextList))
+                        return null;
+
+                    changed = true;
+                    var next = current with { ChecklistItems = nextList };
+                    return new MutationDraft(TodoJson.SerializeTaskValue(next));
+                },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            return changed;
+        }, cancellationToken);
+    }
+
     public Task SnoozeTaskReminderAsync(
         string taskId,
         DateTimeOffset snoozeUntilUtc,

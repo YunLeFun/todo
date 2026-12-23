@@ -4,6 +4,7 @@ import type {
   MsImportListSummary,
   MsImportPlan,
   MsImportRecordInput,
+  MsTodoChecklistItem,
   MsTodoDateTime,
   MsTodoTask,
 } from './types'
@@ -179,6 +180,63 @@ function fitBodyWithinRecordLimit(value: TodoTaskValue, plainNote: string): void
   }
 }
 
+interface ChecklistSortKey {
+  epochMs: number
+  subMs: number
+}
+
+function parseChecklistCreatedSortKey(raw: string | undefined): ChecklistSortKey | null {
+  if (typeof raw !== 'string')
+    return null
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  const epochMs = Date.parse(trimmed)
+  if (!Number.isFinite(epochMs))
+    return null
+  const fracMatch = /\.(\d+)/.exec(trimmed)
+  const frac = fracMatch
+    ? fracMatch[1].padEnd(7, '0')
+    : '0000000'
+  const subMs = Number.parseInt(frac.slice(3, 7), 10)
+  return {
+    epochMs,
+    subMs: Number.isFinite(subMs)
+      ? subMs
+      : 0,
+  }
+}
+
+/**
+ * Sort Microsoft To Do checklist items chronologically ascending by `createdDateTime`
+ * (with sub-millisecond precision and stable original-index tie-breaker).
+ */
+export function sortMicrosoftChecklistItems(
+  items: readonly MsTodoChecklistItem[],
+): Array<{ item: MsTodoChecklistItem, originalIndex: number }> {
+  return items
+    .map((item, originalIndex) => ({
+      item,
+      originalIndex,
+      sortKey: parseChecklistCreatedSortKey(item?.createdDateTime),
+    }))
+    .sort((a, b) => {
+      if (a.sortKey && b.sortKey) {
+        if (a.sortKey.epochMs !== b.sortKey.epochMs)
+          return a.sortKey.epochMs - b.sortKey.epochMs
+        if (a.sortKey.subMs !== b.sortKey.subMs)
+          return a.sortKey.subMs - b.sortKey.subMs
+        return a.originalIndex - b.originalIndex
+      }
+      if (a.sortKey && !b.sortKey)
+        return -1
+      if (!a.sortKey && b.sortKey)
+        return 1
+      return a.originalIndex - b.originalIndex
+    })
+    .map(({ item, originalIndex }) => ({ item, originalIndex }))
+}
+
 /**
  * Convert a Microsoft Graph `todoTask` into a `@yunlefun/todo` `TodoTaskValue`.
  */
@@ -257,14 +315,13 @@ export async function mapMicrosoftTaskToValue(
 
   if (Array.isArray(msTask.checklistItems) && msTask.checklistItems.length) {
     const checklistItems: TodoChecklistItem[] = []
-    for (let idx = 0; idx < msTask.checklistItems.length; idx++) {
-      const item = msTask.checklistItems[idx]
+    for (const { item, originalIndex } of sortMicrosoftChecklistItems(msTask.checklistItems)) {
       const displayName = (item.displayName ?? '').trim()
       if (!displayName)
         continue
       const stepId = await uuidv5(
         MS_TODO_UUID_NAMESPACE,
-        `ms-todo:step:${msTask.id}:${item.id || idx}`,
+        `ms-todo:step:${msTask.id}:${item.id || originalIndex}`,
       )
       checklistItems.push({
         id: stepId,

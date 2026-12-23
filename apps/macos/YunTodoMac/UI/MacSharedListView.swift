@@ -900,6 +900,31 @@ struct MacSharedListView: View {
     }
 }
 
+private struct MacSharedStepDragPayload: Codable {
+    let taskId: String
+    let stepId: String
+
+    static let prefix = "yunle-shared-step-json:"
+
+    func encoded() -> String {
+        guard let data = try? JSONEncoder().encode(self),
+              let json = String(data: data, encoding: .utf8)
+        else {
+            return ""
+        }
+        return Self.prefix + json
+    }
+
+    static func decode(from raw: String) -> MacSharedStepDragPayload? {
+        guard raw.hasPrefix(prefix),
+              let data = String(raw.dropFirst(prefix.count)).data(using: .utf8)
+        else {
+            return nil
+        }
+        return try? JSONDecoder().decode(MacSharedStepDragPayload.self, from: data)
+    }
+}
+
 struct MacSharedTaskInspectorView: View {
     let listId: String
     let task: SharedTaskRecord
@@ -929,8 +954,10 @@ struct MacSharedTaskInspectorView: View {
     @State private var tagErrorMessage: String?
     @State private var noteDraft: String = ""
     @State private var noteDirty: Bool = false
+    @State private var draftBaseVersion: Int = 0
     @State private var checklistDraft: [SharedChecklistItem] = []
     @State private var checklistDirty: Bool = false
+    @State private var dropTargetStepIndex: Int?
     @State private var newStepTitle: String = ""
     @State private var newLinkUrl: String = ""
     @State private var newLinkLabel: String = ""
@@ -957,12 +984,26 @@ struct MacSharedTaskInspectorView: View {
                         Text(conflict.message)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Button("加载云端最新版本") {
-                            store.clearConflict()
-                            syncFromTask(force: true)
+                        HStack(spacing: 8) {
+                            Button("加载云端最新版本") {
+                                store.clearConflict()
+                                syncFromTask(force: true)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityIdentifier("mac_shared_conflict_use_latest")
+
+                            if let serverTask = conflict.serverTask, serverTask.deletedAt == nil {
+                                Button("覆盖保存我的修改") {
+                                    store.clearConflict()
+                                    draftBaseVersion = serverTask.version
+                                    Task { await saveChanges(expectedVersionOverride: serverTask.version) }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .accessibilityIdentifier("mac_shared_conflict_overwrite")
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
                 }
             }
@@ -1043,23 +1084,70 @@ struct MacSharedTaskInspectorView: View {
             }
 
             Section("子步骤") {
-                ForEach($checklistDraft) { $item in
-                    HStack(spacing: 8) {
+                let stepCount = checklistDraft.count
+                ForEach(Array(checklistDraft.enumerated()), id: \.element.id) { index, item in
+                    HStack(spacing: 6) {
+                        if stepCount > 1 {
+                            Image(systemName: "line.3.horizontal")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
+                                .help("拖动以调整步骤顺序")
+                                .accessibilityHidden(true)
+                        }
+
                         Button {
-                            item.isChecked.toggle()
-                            checklistDirty = true
+                            if let idx = checklistDraft.firstIndex(where: { $0.id == item.id }) {
+                                checklistDraft[idx].isChecked.toggle()
+                                checklistDirty = true
+                            }
                         } label: {
                             Image(systemName: item.isChecked ? "checkmark.circle.fill" : "circle")
                                 .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)
                         }
                         .buttonStyle(.borderless)
+
                         TextField("子步骤", text: Binding(
-                            get: { item.displayName },
-                            set: {
-                                item.displayName = $0
-                                checklistDirty = true
+                            get: {
+                                checklistDraft.first(where: { $0.id == item.id })?.displayName ?? item.displayName
+                            },
+                            set: { next in
+                                if let idx = checklistDraft.firstIndex(where: { $0.id == item.id }) {
+                                    checklistDraft[idx].displayName = next
+                                    checklistDirty = true
+                                }
                             }
                         ))
+
+                        if stepCount > 1 {
+                            Button {
+                                guard index > 0 else { return }
+                                checklistDraft.swapAt(index, index - 1)
+                                checklistDirty = true
+                            } label: {
+                                Image(systemName: "chevron.up")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+                            .accessibilityIdentifier("mac_shared_step_move_up_\(item.id)")
+                            .help("上移步骤")
+
+                            Button {
+                                guard index < stepCount - 1 else { return }
+                                checklistDraft.swapAt(index, index + 1)
+                                checklistDirty = true
+                            } label: {
+                                Image(systemName: "chevron.down")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index >= stepCount - 1)
+                            .accessibilityIdentifier("mac_shared_step_move_down_\(item.id)")
+                            .help("下移步骤")
+                        }
+
                         Button {
                             checklistDraft.removeAll { $0.id == item.id }
                             checklistDirty = true
@@ -1071,6 +1159,73 @@ struct MacSharedTaskInspectorView: View {
                         .buttonStyle(.borderless)
                         .accessibilityLabel("删除子步骤 \(item.displayName)")
                         .help("删除子步骤")
+                    }
+                    .padding(.vertical, 2)
+                    .padding(.horizontal, 4)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(
+                                dropTargetStepIndex == index ? TodoColors.accent : Color.clear,
+                                lineWidth: 1.5
+                            )
+                    )
+                    .accessibilityIdentifier("mac_shared_step_row_\(item.id)")
+                    .draggable(MacSharedStepDragPayload(taskId: task.id, stepId: item.id).encoded()) {
+                        Text(item.displayName)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                    }
+                    .dropDestination(for: String.self) { items, _ in
+                        defer {
+                            dropTargetStepIndex = nil
+                        }
+                        guard let raw = items.first,
+                              let payload = MacSharedStepDragPayload.decode(from: raw),
+                              payload.taskId == task.id,
+                              let sourceIndex = checklistDraft.firstIndex(where: { $0.id == payload.stepId }),
+                              checklistDraft.indices.contains(index),
+                              sourceIndex != index
+                        else {
+                            return false
+                        }
+                        let moved = checklistDraft.remove(at: sourceIndex)
+                        checklistDraft.insert(moved, at: index)
+                        checklistDirty = true
+                        return true
+                    } isTargeted: { targeted in
+                        if targeted {
+                            dropTargetStepIndex = index
+                        } else if dropTargetStepIndex == index {
+                            dropTargetStepIndex = nil
+                        }
+                    }
+                    .contextMenu {
+                        if stepCount > 1 {
+                            Button {
+                                guard index > 0 else { return }
+                                checklistDraft.swapAt(index, index - 1)
+                                checklistDirty = true
+                            } label: {
+                                Label("上移", systemImage: "arrow.up")
+                            }
+                            .disabled(index == 0)
+
+                            Button {
+                                guard index < stepCount - 1 else { return }
+                                checklistDraft.swapAt(index, index + 1)
+                                checklistDirty = true
+                            } label: {
+                                Label("下移", systemImage: "arrow.down")
+                            }
+                            .disabled(index >= stepCount - 1)
+                        }
+                        Button(role: .destructive) {
+                            checklistDraft.removeAll { $0.id == item.id }
+                            checklistDirty = true
+                        } label: {
+                            Label("删除", systemImage: "trash")
+                        }
                     }
                 }
 
@@ -1167,8 +1322,21 @@ struct MacSharedTaskInspectorView: View {
         }
     }
 
+    private var hasAnyDirtyDraft: Bool {
+        titleDirty
+            || didEditStatus
+            || importanceDirty
+            || didEditDueDate
+            || assigneeDirty
+            || tagsDirty
+            || noteDirty
+            || checklistDirty
+            || linksDirty
+    }
+
     private func syncFromTask(force: Bool = false) {
         let val = task.value
+        let shouldResetBaseVersion = force || !hasAnyDirtyDraft
         if force || !titleDirty {
             titleDraft = val?.title ?? ""
             titleDirty = false
@@ -1202,6 +1370,7 @@ struct MacSharedTaskInspectorView: View {
             tagsDirty = false
         }
         if force {
+            dropTargetStepIndex = nil
             showDueDatePopover = false
             newTagText = ""
             tagErrorMessage = nil
@@ -1218,6 +1387,9 @@ struct MacSharedTaskInspectorView: View {
         if force || !linksDirty {
             linkedResourcesDraft = val?.linkedResources ?? []
             linksDirty = false
+        }
+        if shouldResetBaseVersion {
+            draftBaseVersion = task.version
         }
     }
 
@@ -1242,7 +1414,7 @@ struct MacSharedTaskInspectorView: View {
         newLinkLabel = ""
     }
 
-    private func saveChanges() async {
+    private func saveChanges(expectedVersionOverride: Int? = nil) async {
         let trimmedTitle = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty else { return }
         if trimmedTitle.contains("\u{0}") || noteDraft.contains("\u{0}") {
@@ -1321,13 +1493,22 @@ struct MacSharedTaskInspectorView: View {
         let submittedChecklist = checklistDraft
         let submittedLinks = linkedResourcesDraft
 
+        let submittedListId = listId
+        let submittedTaskId = task.id
+        let expectedVersion = expectedVersionOverride ?? (draftBaseVersion > 0 ? draftBaseVersion : task.version)
         do {
-            _ = try await store.mutateTask(
-                listId: listId,
-                taskId: task.id,
-                expectedVersion: task.version,
+            let outcome = try await store.mutateTask(
+                listId: submittedListId,
+                taskId: submittedTaskId,
+                expectedVersion: expectedVersion,
                 value: nextValue
             )
+            guard listId == submittedListId && task.id == submittedTaskId else {
+                return
+            }
+            if let savedVersion = outcome.task?.version {
+                draftBaseVersion = savedVersion
+            }
             if titleDraft == submittedTitle {
                 titleDirty = false
             }
@@ -1383,22 +1564,33 @@ struct MacSharedTaskInspectorView: View {
             }
             TodoFeedbackEngine.shared.playLightTap()
         } catch {
+            guard listId == submittedListId && task.id == submittedTaskId else {
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }
 
     private func deleteTask() async {
+        let submittedListId = listId
+        let submittedTaskId = task.id
         isSaving = true
         defer { isSaving = false }
         do {
             _ = try await store.mutateTask(
-                listId: listId,
-                taskId: task.id,
+                listId: submittedListId,
+                taskId: submittedTaskId,
                 expectedVersion: task.version,
                 value: nil
             )
+            guard listId == submittedListId && task.id == submittedTaskId else {
+                return
+            }
             onDeleted()
         } catch {
+            guard listId == submittedListId && task.id == submittedTaskId else {
+                return
+            }
             errorMessage = error.localizedDescription
         }
     }

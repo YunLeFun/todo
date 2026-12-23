@@ -13,6 +13,7 @@ export default defineConfig({
       include: [
         /\.(vue|svelte|[jt]sx|mdx?|astro|elm|php|phtml|html)($|\?)/,
         'src/features/todos/view-theme.ts',
+        'src/features/todos/use-checklist-reorder.ts',
         'src/features/sync/tags.ts',
       ],
     },

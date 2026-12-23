@@ -197,6 +197,13 @@ data class TodoChecklistItem(
     val rawJson: String? = null,
 )
 
+sealed interface TodoChecklistChange {
+    data class Added(val item: TodoChecklistItem) : TodoChecklistChange
+    data class SetChecked(val id: String, val isChecked: Boolean) : TodoChecklistChange
+    data class Removed(val id: String) : TodoChecklistChange
+    data class Reordered(val orderedIds: List<String>) : TodoChecklistChange
+}
+
 data class TodoLinkedResource(
     val id: String? = null,
     val webUrl: String? = null,

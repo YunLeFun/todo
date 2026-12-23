@@ -59,6 +59,7 @@ import { addDaysToKey, formatCustomDueDateLabel, formatRelativeTimestamp, getNex
 import { parseListTitle } from './list-title'
 import { isTaskInMyDay, STATUS_LABELS, useTodoStore } from './store'
 import TaskAttachmentsCard from './TaskAttachmentsCard.vue'
+import { useChecklistReorder } from './use-checklist-reorder'
 import { useToast } from './use-toast'
 
 const props = defineProps<{
@@ -750,6 +751,58 @@ function getChecklistSelector(items: TodoChecklistItem[], index: number) {
   return { displayName: item.displayName, occurrence }
 }
 
+const canReorderChecklist = computed(() => (task.value?.value.checklistItems?.length ?? 0) > 1)
+function getChecklistStableKey(items: TodoChecklistItem[], index: number): string {
+  const item = items[index]
+  if (!item)
+    return `pos:${index}:missing`
+  const rawId = item.id
+  if (typeof rawId === 'string' && rawId.length > 0) {
+    let count = 0
+    for (let i = 0; i < items.length; i++) {
+      if (items[i]?.id === rawId)
+        count++
+    }
+    if (count === 1)
+      return `id:${rawId}`
+  }
+  return `pos:${index}:${typeof rawId === 'string' || typeof rawId === 'number'
+    ? String(rawId)
+    : ''}:${item.displayName}`
+}
+
+const checklistReorder = useChecklistReorder({
+  getScopeKey: () => task.value?.id ?? '',
+  getItemKeys: () => {
+    const items = task.value?.value.checklistItems ?? []
+    return items.map((_item, idx) => getChecklistStableKey(items, idx))
+  },
+  getItemCount: () => task.value?.value.checklistItems?.length ?? 0,
+  onReorder: async (payload) => {
+    const current = task.value
+    const items = current?.value.checklistItems
+    if (!current || current.id !== payload.scopeKey || !items)
+      return
+    const liveIndex = items.findIndex((_item, idx) => getChecklistStableKey(items, idx) === payload.itemKey)
+    if (liveIndex === -1 || liveIndex === payload.toIndex || !items[liveIndex])
+      return
+    const ok = await store.reorderChecklistItems(
+      current.id,
+      getChecklistSelector(items, liveIndex),
+      payload.toIndex,
+    )
+    if (ok)
+      markSaved()
+  },
+})
+
+watch(
+  () => task.value?.id,
+  () => {
+    checklistReorder.resetState()
+  },
+)
+
 async function handleDeleteTask() {
   if (!task.value)
     return
@@ -934,8 +987,29 @@ async function handleDeleteTask() {
           <li
             v-for="(item, index) in task.value.checklistItems"
             :key="item.id ?? index"
-            class="group py-1.5 flex gap-2.5 items-center"
+            :ref="(el) => checklistReorder.setItemRef(index, el)"
+            data-testid="checklist-item"
+            :draggable="canReorderChecklist || undefined"
+            class="group py-1.5 flex gap-2 transition-opacity items-center"
+            :class="checklistReorder.rowIndicatorClass(index)"
+            @dragstart="canReorderChecklist && checklistReorder.onDragStart(index, $event)"
+            @dragover="canReorderChecklist && checklistReorder.onDragOver(index, $event)"
+            @drop="canReorderChecklist && checklistReorder.onDrop(index, $event)"
+            @dragend="checklistReorder.onDragEnd()"
+            @pointerdown="canReorderChecklist && checklistReorder.onRowPointerDown(index, $event)"
           >
+            <button
+              v-if="canReorderChecklist"
+              type="button"
+              data-testid="checklist-drag-handle"
+              aria-label="拖动调整步骤顺序，或按上下方向键移动"
+              title="拖动排序（或按 ↑/↓ 移动）"
+              class="text-fg-subtle/70 rounded-ylf-2xs shrink-0 grid h-6 w-4.5 cursor-grab transition place-items-center touch-none focus-visible:text-brand hover:text-fg -ml-1 focus-visible:outline-none hover:bg-fg/5 active:cursor-grabbing focus-visible:ring-2 focus-visible:ring-brand/30"
+              @pointerdown="checklistReorder.onHandlePointerDown(index, $event)"
+              @keydown="checklistReorder.onHandleKeydown(index, $event)"
+            >
+              <span class="i-lucide-grip-vertical size-3.5" />
+            </button>
             <button
               type="button"
               role="checkbox"

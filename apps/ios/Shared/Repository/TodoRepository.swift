@@ -774,6 +774,30 @@ final class TodoRepository {
         }
     }
 
+    @discardableResult
+    func reorderChecklistItems(taskId: String, fromOffsets: IndexSet, toOffset: Int) -> TodoTaskItem? {
+        mutateTaskChecklist(taskId: taskId) { existing in
+            guard existing.count > 1, !fromOffsets.isEmpty else { return nil }
+            var copy = existing
+            copy.move(fromOffsets: fromOffsets, toOffset: toOffset)
+            guard copy != existing else { return nil }
+            return copy
+        }
+    }
+
+    @discardableResult
+    func moveChecklistItem(taskId: String, fromIndex: Int, toIndex: Int) -> TodoTaskItem? {
+        mutateTaskChecklist(taskId: taskId) { existing in
+            guard existing.count > 1, existing.indices.contains(fromIndex) else { return nil }
+            let targetIndex = min(max(0, toIndex), existing.count - 1)
+            guard fromIndex != targetIndex else { return nil }
+            var copy = existing
+            let moved = copy.remove(at: fromIndex)
+            copy.insert(moved, at: targetIndex)
+            return copy
+        }
+    }
+
     private func mutateTaskChecklist(
         taskId: String,
         transform: ([TodoChecklistItem]) -> [TodoChecklistItem]?
@@ -1551,6 +1575,19 @@ final class TodoRepository {
                 }
             case .removed(let id):
                 result.removeAll { $0.id == id }
+            case .reordered(let orderedIds):
+                var remaining = result
+                var reordered: [TodoChecklistItem] = []
+                for id in orderedIds {
+                    guard !id.isEmpty,
+                          let idx = remaining.firstIndex(where: { $0.id == id })
+                    else {
+                        continue
+                    }
+                    reordered.append(remaining.remove(at: idx))
+                }
+                reordered.append(contentsOf: remaining)
+                result = reordered
             }
         }
         return result

@@ -664,4 +664,68 @@ class TodoRepositoryTest {
         assertEquals(1, repo.restoreTaskDueDates(cleared, expectedUid = repo.snapshot.value.activeUid))
         assertEquals(yesterdayKey, repo.getTask(overdue1.id)?.value?.dueDateKey)
     }
+
+    @Test
+    fun reorderChecklistItemsMovesStepsAndPreservesMetadata() {
+        val repo = createRepository()
+        val task = repo.createTask(title = "步骤排序测试")!!
+        repo.addChecklistItem(task.id, "步骤一")
+        repo.addChecklistItem(task.id, "步骤二")
+        val added3 = repo.addChecklistItem(task.id, "步骤三")!!
+        repo.toggleChecklistItem(task.id, 0)
+
+        // Move last step to first
+        val movedBackward = repo.reorderChecklistItems(added3.id, fromIndex = 2, toIndex = 0)!!
+        assertEquals(listOf("步骤三", "步骤一", "步骤二"), movedBackward.value.checklistItems.map { it.displayName })
+        assertTrue(movedBackward.value.checklistItems[1].isChecked)
+
+        // Move first step to last (clamped)
+        val movedForward = repo.reorderChecklistItems(task.id, fromIndex = 0, toIndex = 99)!!
+        assertEquals(listOf("步骤一", "步骤二", "步骤三"), movedForward.value.checklistItems.map { it.displayName })
+        assertTrue(movedForward.value.checklistItems[0].isChecked)
+
+        // No-op and out-of-bounds return null
+        assertNull(repo.reorderChecklistItems(task.id, fromIndex = 1, toIndex = 1))
+        assertNull(repo.reorderChecklistItems(task.id, fromIndex = -1, toIndex = 1))
+        assertNull(repo.reorderChecklistItems(task.id, fromIndex = 5, toIndex = 0))
+    }
+
+    @Test
+    fun applyChecklistChangesReorderPreservesConcurrentRemoteStep() {
+        val repo = createRepository()
+        val task = repo.createTask(title = "并发步骤重排")!!
+        val s1 = repo.addChecklistItem(task.id, "一")!!.value.checklistItems.last().id!!
+        val s2 = repo.addChecklistItem(task.id, "二")!!.value.checklistItems.last().id!!
+        val s3 = repo.addChecklistItem(task.id, "三")!!.value.checklistItems.last().id!!
+
+        // Simulate concurrent remote addition before local reorder delta is saved
+        val remote = repo.addChecklistItem(task.id, "远程四")!!.value.checklistItems.last()
+        repo.toggleChecklistItem(task.id, 1)
+
+        val updated = repo.updateTask(
+            taskId = task.id,
+            checklistChanges = listOf(
+                `fun`.yunle.todo.data.model.TodoChecklistChange.Reordered(listOf(s3, s1, s2)),
+                `fun`.yunle.todo.data.model.TodoChecklistChange.SetChecked(s3, true),
+            ),
+        )!!
+        assertEquals(listOf("三", "一", "二", remote.displayName), updated.value.checklistItems.map { it.displayName })
+        assertTrue(updated.value.checklistItems[0].isChecked)
+        assertTrue(updated.value.checklistItems[2].isChecked)
+
+        // Exact raw ID matching keeps whitespace-distinct IDs separate and removes only one match.
+        val baseDup = listOf(
+            `fun`.yunle.todo.data.model.TodoChecklistItem(id = "same-id", displayName = "无空格", isChecked = false),
+            `fun`.yunle.todo.data.model.TodoChecklistItem(id = " same-id ", displayName = "带空格", isChecked = false),
+        )
+        val afterToggleAndRemove = TodoRepository.applyChecklistChanges(
+            changes = listOf(
+                `fun`.yunle.todo.data.model.TodoChecklistChange.SetChecked(" same-id ", true),
+                `fun`.yunle.todo.data.model.TodoChecklistChange.Removed("same-id"),
+            ),
+            base = baseDup,
+        )
+        assertEquals(listOf("带空格"), afterToggleAndRemove.map { it.displayName })
+        assertTrue(afterToggleAndRemove[0].isChecked)
+    }
 }

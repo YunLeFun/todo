@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { SharedTaskChecklistItem, SharedTaskLinkedResource, SharedTaskRecord, SharedTaskValue } from './types'
 import type { TodoStatus } from '@/features/sync'
+import type { ChecklistReorderEvent } from '@/features/todos/use-checklist-reorder'
 import { computed, shallowRef, watch } from 'vue'
 import { useAuth } from '@/features/auth'
 import {
@@ -14,6 +15,7 @@ import {
   TODO_STATUSES,
 } from '@/features/sync'
 import { STATUS_LABELS } from '@/features/todos/store'
+import { useChecklistReorder } from '@/features/todos/use-checklist-reorder'
 import { useToast } from '@/features/todos/use-toast'
 import TagColorMenu from '../todos/TagColorMenu.vue'
 import MemberAvatar from './MemberAvatar.vue'
@@ -353,6 +355,52 @@ async function handleRemoveStep(stepId: string) {
     return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
   })
 }
+
+async function handleReorderStep(payload: ChecklistReorderEvent) {
+  if (!task.value || task.value.id !== payload.scopeKey)
+    return
+  const currentSteps = task.value.value?.checklistItems
+  if (!currentSteps || currentSteps.length <= 1)
+    return
+  if (!payload.itemKey || !payload.targetItemKey || payload.itemKey === payload.targetItemKey)
+    return
+  await saveMutation((latest) => {
+    const current = latest.value!.checklistItems ?? []
+    if (current.length <= 1)
+      return null
+    const sourceIdx = current.findIndex(item => item.id === payload.itemKey)
+    const anchorIdx = current.findIndex(item => item.id === payload.targetItemKey)
+    if (sourceIdx < 0 || anchorIdx < 0 || sourceIdx === anchorIdx)
+      return null
+    let insertIdx = payload.placement === 'before'
+      ? anchorIdx
+      : anchorIdx + 1
+    if (sourceIdx < insertIdx)
+      insertIdx -= 1
+    if (insertIdx === sourceIdx || insertIdx < 0 || insertIdx >= current.length)
+      return null
+    const nextItems = [...current]
+    const [moved] = nextItems.splice(sourceIdx, 1)
+    nextItems.splice(insertIdx, 0, moved)
+    return buildCleanValueFrom(latest.value!, { checklistItems: nextItems })
+  })
+}
+
+const canReorderSharedChecklist = computed(() => (task.value?.value?.checklistItems?.length ?? 0) > 1)
+const sharedChecklistReorder = useChecklistReorder({
+  getScopeKey: () => task.value?.id ?? '',
+  getItemKeys: () => (task.value?.value?.checklistItems ?? []).map(item => item.id),
+  getItemCount: () => task.value?.value?.checklistItems?.length ?? 0,
+  dragMime: 'application/x-yunle-todo-shared-step',
+  onReorder: handleReorderStep,
+})
+
+watch(
+  () => task.value?.id,
+  () => {
+    sharedChecklistReorder.resetState()
+  },
+)
 
 async function handleAddLink() {
   const rawUrl = newLinkUrl.value.trim()
@@ -728,10 +776,31 @@ async function handleOverwriteFromConflict() {
         <span class="text-xs text-fg-muted font-medium block">子步骤</span>
         <ul v-if="task.value.checklistItems?.length" class="space-y-1.5">
           <li
-            v-for="step in task.value.checklistItems"
+            v-for="(step, idx) in task.value.checklistItems"
             :key="step.id"
-            class="text-xs flex gap-2 items-center"
+            :ref="(el) => sharedChecklistReorder.setItemRef(idx, el)"
+            data-testid="shared-checklist-item"
+            :draggable="canReorderSharedChecklist || undefined"
+            class="text-xs flex gap-1.5 transition-opacity items-center"
+            :class="sharedChecklistReorder.rowIndicatorClass(idx)"
+            @dragstart="canReorderSharedChecklist && sharedChecklistReorder.onDragStart(idx, $event)"
+            @dragover="canReorderSharedChecklist && sharedChecklistReorder.onDragOver(idx, $event)"
+            @drop="canReorderSharedChecklist && sharedChecklistReorder.onDrop(idx, $event)"
+            @dragend="sharedChecklistReorder.onDragEnd()"
+            @pointerdown="canReorderSharedChecklist && sharedChecklistReorder.onRowPointerDown(idx, $event)"
           >
+            <button
+              v-if="canReorderSharedChecklist"
+              type="button"
+              data-testid="shared-checklist-drag-handle"
+              aria-label="拖动调整步骤顺序，或按上下方向键移动"
+              title="拖动排序（或按 ↑/↓ 移动）"
+              class="text-fg-subtle/70 rounded-ylf-2xs shrink-0 grid h-5 w-4 cursor-grab transition place-items-center touch-none focus-visible:text-brand hover:text-fg -ml-1 focus-visible:outline-none hover:bg-fg/5 active:cursor-grabbing focus-visible:ring-2 focus-visible:ring-brand/30"
+              @pointerdown="sharedChecklistReorder.onHandlePointerDown(idx, $event)"
+              @keydown="sharedChecklistReorder.onHandleKeydown(idx, $event)"
+            >
+              <span class="i-lucide-grip-vertical size-3" />
+            </button>
             <input
               type="checkbox"
               :checked="step.isChecked"

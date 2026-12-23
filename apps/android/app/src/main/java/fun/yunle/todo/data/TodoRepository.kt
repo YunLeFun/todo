@@ -11,6 +11,7 @@ import `fun`.yunle.todo.data.model.OptionalPatch
 import `fun`.yunle.todo.data.model.SyncNotice
 import `fun`.yunle.todo.data.model.SyncRunResult
 import `fun`.yunle.todo.data.model.TodoTagHelper
+import `fun`.yunle.todo.data.model.TodoChecklistChange
 import `fun`.yunle.todo.data.model.TodoChecklistItem
 import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoEntitlementsSnapshot
@@ -937,6 +938,7 @@ class TodoRepository(
         tags: OptionalPatch<List<String>> = OptionalPatch.Unchanged,
         noteText: OptionalPatch<String?> = OptionalPatch.Unchanged,
         checklistItems: OptionalPatch<List<TodoChecklistItem>> = OptionalPatch.Unchanged,
+        checklistChanges: List<TodoChecklistChange> = emptyList(),
         sortOrder: OptionalPatch<Double?> = OptionalPatch.Unchanged,
     ): TodoTaskItem? {
         if (title != null && !isValidTitle(title.trim())) return null
@@ -949,6 +951,12 @@ class TodoRepository(
             ) { persisted ->
                 val rawJson = persisted?.valueJson ?: return@completeTaskWithRecurrence MutationDraft.Abort
                 if (persisted.deletedAt != null) return@completeTaskWithRecurrence MutationDraft.Abort
+                val resolvedChecklistPatch = if (checklistChanges.isNotEmpty()) {
+                    val currentParsed = TodoJson.parseTaskValue(rawJson)
+                    OptionalPatch.Set(applyChecklistChanges(checklistChanges, currentParsed.checklistItems))
+                } else {
+                    checklistItems
+                }
                 val nextJson = TodoJson.updateTaskJson(
                     existingRawJson = rawJson,
                     title = title,
@@ -962,7 +970,7 @@ class TodoRepository(
                     myDayDate = myDayDate,
                     tags = tags,
                     noteText = noteText,
-                    checklistItems = checklistItems,
+                    checklistItems = resolvedChecklistPatch,
                     sortOrder = sortOrder,
                 )
                 if (!TodoJson.fitsMutationPayloadLimit(nextJson)) {
@@ -1053,6 +1061,18 @@ class TodoRepository(
         mutateTaskChecklist(taskId) { existing ->
             if (itemIndex !in existing.indices) return@mutateTaskChecklist null
             existing.filterIndexed { idx, _ -> idx != itemIndex }
+        }
+
+    fun reorderChecklistItems(taskId: String, fromIndex: Int, toIndex: Int): TodoTaskItem? =
+        mutateTaskChecklist(taskId) { existing ->
+            if (existing.size <= 1) return@mutateTaskChecklist null
+            if (fromIndex !in existing.indices) return@mutateTaskChecklist null
+            val targetIndex = toIndex.coerceIn(0, existing.lastIndex)
+            if (fromIndex == targetIndex) return@mutateTaskChecklist null
+            val mutable = existing.toMutableList()
+            val moved = mutable.removeAt(fromIndex)
+            mutable.add(targetIndex, moved)
+            mutable
         }
 
     private fun mutateTaskChecklist(
@@ -1866,6 +1886,51 @@ class TodoRepository(
                 noteText = noteText,
             )
             return !TodoJson.fitsMutationPayloadLimit(payload)
+        }
+
+        fun applyChecklistChanges(
+            changes: List<TodoChecklistChange>,
+            base: List<TodoChecklistItem>,
+        ): List<TodoChecklistItem> {
+            val result = base.toMutableList()
+            for (change in changes) {
+                when (change) {
+                    is TodoChecklistChange.Added -> {
+                        val addedId = change.item.id?.takeIf { it.isNotEmpty() }
+                        if (addedId != null && result.any { it.id == addedId }) {
+                            continue
+                        }
+                        result.add(change.item)
+                    }
+                    is TodoChecklistChange.SetChecked -> {
+                        val idx = result.indexOfFirst { it.id == change.id }
+                        if (idx != -1) {
+                            result[idx] = result[idx].copy(isChecked = change.isChecked)
+                        }
+                    }
+                    is TodoChecklistChange.Removed -> {
+                        val idx = result.indexOfFirst { it.id == change.id }
+                        if (idx != -1) {
+                            result.removeAt(idx)
+                        }
+                    }
+                    is TodoChecklistChange.Reordered -> {
+                        val remaining = result.toMutableList()
+                        val reordered = mutableListOf<TodoChecklistItem>()
+                        for (id in change.orderedIds) {
+                            if (id.isEmpty()) continue
+                            val idx = remaining.indexOfFirst { it.id == id }
+                            if (idx != -1) {
+                                reordered.add(remaining.removeAt(idx))
+                            }
+                        }
+                        reordered.addAll(remaining)
+                        result.clear()
+                        result.addAll(reordered)
+                    }
+                }
+            }
+            return result
         }
 
         fun sortTasksForWidget(

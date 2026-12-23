@@ -128,6 +128,52 @@ export function verifyImport(mutations, destination) {
   }
 }
 
+function parseChecklistCreatedSortKey(raw) {
+  if (typeof raw !== 'string')
+    return null
+  const trimmed = raw.trim()
+  if (!trimmed)
+    return null
+  const epochMs = Date.parse(trimmed)
+  if (!Number.isFinite(epochMs))
+    return null
+  const fracMatch = /\.(\d+)/.exec(trimmed)
+  const frac = fracMatch
+    ? fracMatch[1].padEnd(7, '0')
+    : '0000000'
+  const subMs = Number.parseInt(frac.slice(3, 7), 10)
+  return {
+    epochMs,
+    subMs: Number.isFinite(subMs)
+      ? subMs
+      : 0,
+  }
+}
+
+function sortMicrosoftChecklistItems(items) {
+  return items
+    .map((item, originalIndex) => ({
+      item,
+      originalIndex,
+      sortKey: parseChecklistCreatedSortKey(item?.createdDateTime),
+    }))
+    .sort((a, b) => {
+      if (a.sortKey && b.sortKey) {
+        if (a.sortKey.epochMs !== b.sortKey.epochMs)
+          return a.sortKey.epochMs - b.sortKey.epochMs
+        if (a.sortKey.subMs !== b.sortKey.subMs)
+          return a.sortKey.subMs - b.sortKey.subMs
+        return a.originalIndex - b.originalIndex
+      }
+      if (a.sortKey && !b.sortKey)
+        return -1
+      if (!a.sortKey && b.sortKey)
+        return 1
+      return a.originalIndex - b.originalIndex
+    })
+    .map(({ item }) => item)
+}
+
 function importMicrosoft(backup) {
   if (!Array.isArray(backup.lists))
     throw new TypeError('Backup has no Microsoft task lists')
@@ -164,7 +210,9 @@ function importMicrosoft(backup) {
         recurrence: task.recurrence,
         isReminderOn: task.isReminderOn,
         reminderDateTime: task.reminderDateTime,
-        checklistItems: task.checklistItems,
+        checklistItems: Array.isArray(task.checklistItems)
+          ? sortMicrosoftChecklistItems(task.checklistItems)
+          : task.checklistItems,
         linkedResources: task.linkedResources,
       }
       records.push({

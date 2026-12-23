@@ -2,6 +2,10 @@ package `fun`.yunle.todo.ui.shared
 
 import `fun`.yunle.todo.ui.tagAccent
 import `fun`.yunle.todo.ui.EditableTagChip
+import `fun`.yunle.todo.ui.checklistHandleReorder
+import `fun`.yunle.todo.ui.checklistLongPressReorder
+import `fun`.yunle.todo.ui.checklistReorderContainer
+import `fun`.yunle.todo.ui.rememberChecklistDragReorderState
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
@@ -44,17 +48,23 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -536,42 +546,140 @@ fun SharedTaskDetailSheet(
 
             HorizontalDivider()
 
-            Text("子步骤 (${checklistItems.size})", style = MaterialTheme.typography.titleSmall)
+            val dragState = rememberChecklistDragReorderState(
+                scopeKey = task.id,
+                spacing = 12.dp,
+                defaultRowHeightPx = 112f,
+            )
+            val latestSharedSteps by rememberUpdatedState(checklistItems)
+
+            fun swapSharedStepAtomically(stepId: String, delta: Int): Boolean {
+                val current = checklistItems
+                val fromIdx = current.indexOfFirst { it.id == stepId }
+                val toIdx = fromIdx + delta
+                if (fromIdx == -1 || toIdx !in current.indices || fromIdx == toIdx) return false
+                val mutable = current.toMutableList()
+                val moved = mutable.removeAt(fromIdx)
+                mutable.add(toIdx, moved)
+                checklistItems = mutable
+                isDirty = true
+                return true
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text("子步骤 (${checklistItems.size})", style = MaterialTheme.typography.titleSmall)
+                if (checklistItems.size > 1) {
+                    Text(
+                        text = "拖动排序",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                    )
+                }
+            }
             checklistItems.forEachIndexed { idx, item ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    IconButton(onClick = {
-                        checklistItems = checklistItems.toMutableList().apply {
-                            set(idx, item.copy(isChecked = !item.isChecked))
+                key(item.id) {
+                    val currentKeysProvider = { checklistItems.map { it.id } }
+                    val accessibilityActions = buildList {
+                        if (idx > 0) {
+                            add(
+                                CustomAccessibilityAction("上移步骤") {
+                                    swapSharedStepAtomically(item.id, -1)
+                                },
+                            )
                         }
-                        isDirty = true
-                    }) {
-                        Icon(
-                            painter = painterResource(
-                                if (item.isChecked) R.drawable.ic_checkbox_checked else R.drawable.ic_checkbox_unchecked,
-                            ),
-                            contentDescription = null,
-                        )
+                        if (idx < checklistItems.lastIndex) {
+                            add(
+                                CustomAccessibilityAction("下移步骤") {
+                                    swapSharedStepAtomically(item.id, +1)
+                                },
+                            )
+                        }
                     }
-                    OutlinedTextField(
-                        value = item.displayName,
-                        onValueChange = { nextName ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("shared_checklist_step_${item.id}")
+                            .checklistReorderContainer(
+                                state = dragState,
+                                rowKey = item.id,
+                                draggingContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                shadowElevationPx = 8f,
+                            )
+                            .semantics {
+                                if (accessibilityActions.isNotEmpty()) {
+                                    customActions = accessibilityActions
+                                }
+                            }
+                            .checklistLongPressReorder(
+                                enabled = checklistItems.size > 1,
+                                state = dragState,
+                                rowKey = item.id,
+                                currentKeys = currentKeysProvider,
+                                onSwap = ::swapSharedStepAtomically,
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (checklistItems.size > 1) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .testTag("shared_checklist_drag_${item.id}")
+                                    .checklistHandleReorder(
+                                        enabled = true,
+                                        state = dragState,
+                                        rowKey = item.id,
+                                        currentKeys = currentKeysProvider,
+                                        onSwap = ::swapSharedStepAtomically,
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_drag_handle),
+                                    contentDescription = "拖动调整步骤顺序",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        IconButton(onClick = {
+                            val liveIdx = latestSharedSteps.indexOfFirst { it.id == item.id }
+                            if (liveIdx == -1) return@IconButton
                             checklistItems = checklistItems.toMutableList().apply {
-                                set(idx, item.copy(displayName = nextName))
+                                set(liveIdx, item.copy(isChecked = !item.isChecked))
                             }
                             isDirty = true
-                        },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    IconButton(onClick = {
-                        checklistItems = checklistItems.filterNot { it.id == item.id }
-                        isDirty = true
-                    }) {
-                        Icon(painterResource(R.drawable.ic_delete), contentDescription = "删除子步骤")
+                        }) {
+                            Icon(
+                                painter = painterResource(
+                                    if (item.isChecked) R.drawable.ic_checkbox_checked else R.drawable.ic_checkbox_unchecked,
+                                ),
+                                contentDescription = null,
+                            )
+                        }
+                        OutlinedTextField(
+                            value = item.displayName,
+                            onValueChange = { nextName ->
+                                val liveIdx = latestSharedSteps.indexOfFirst { it.id == item.id }
+                                if (liveIdx == -1) return@OutlinedTextField
+                                checklistItems = checklistItems.toMutableList().apply {
+                                    set(liveIdx, item.copy(displayName = nextName))
+                                }
+                                isDirty = true
+                            },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(onClick = {
+                            checklistItems = checklistItems.filterNot { it.id == item.id }
+                            isDirty = true
+                        }) {
+                            Icon(painterResource(R.drawable.ic_delete), contentDescription = "删除子步骤")
+                        }
                     }
                 }
             }

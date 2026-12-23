@@ -7,7 +7,7 @@ import { createServerApp } from '../app.js'
 import { createCosAttachmentClient } from '../attachments/cos-client.js'
 import { resolveServerConfig } from '../config.js'
 import { decryptSecret, encryptSecret, sha256Hex } from '../crypto.js'
-import { MS_TODO_UUID_NAMESPACE, uuidv5 } from '../integrations/microsoft-todo.js'
+import { MS_TODO_UUID_NAMESPACE, sortMicrosoftChecklistItems, uuidv5 } from '../integrations/microsoft-todo.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 
 const MIGRATION_0001 = readFileSync(
@@ -1653,5 +1653,36 @@ describe('server Microsoft To Do integration', () => {
     finally {
       db.close()
     }
+  })
+
+  it('sorts Microsoft checklist items chronologically ascending by createdDateTime with sub-ms precision', () => {
+    const sorted = sortMicrosoftChecklistItems([
+      { id: 'c', displayName: '第三步', createdDateTime: '2026-01-10T08:00:00.1234569Z' },
+      { id: 'missing-1', displayName: '无时间1' },
+      { id: 'a', displayName: '第一步', createdDateTime: '2026-01-09T23:59:59.0000000Z' },
+      { id: 'b', displayName: '第二步', createdDateTime: '2026-01-10T08:00:00.1234561Z' },
+      { id: 'missing-2', displayName: '无时间2' },
+      { id: 'tie-1', displayName: '同时间A', createdDateTime: '2026-01-10T09:00:00Z' },
+      { id: 'tie-2', displayName: '同时间B', createdDateTime: '2026-01-10T09:00:00.0000000Z' },
+    ])
+
+    expect(sorted.map(entry => entry.item.displayName)).toEqual([
+      '第一步',
+      '第二步',
+      '第三步',
+      '同时间A',
+      '同时间B',
+      '无时间1',
+      '无时间2',
+    ])
+    expect(sorted.map(entry => entry.originalIndex)).toEqual([2, 3, 0, 5, 6, 1, 4])
+
+    // When all timestamps are absent, exact input order is preserved.
+    const noTimestamps = sortMicrosoftChecklistItems([
+      { id: '1', displayName: 'A' },
+      { id: '2', displayName: 'B' },
+      { id: '3', displayName: 'C' },
+    ])
+    expect(noTimestamps.map(entry => entry.item.displayName)).toEqual(['A', 'B', 'C'])
   })
 })

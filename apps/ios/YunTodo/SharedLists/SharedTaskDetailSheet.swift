@@ -221,12 +221,22 @@ struct SharedTaskDetailSheet: View {
                     removeTag: removeTag
                 )
 
-                Section("子步骤") {
-                    ForEach($checklistItems) { $item in
-                        HStack {
+                Section {
+                    ForEach(checklistItems) { item in
+                        let rowIndex = checklistItems.firstIndex(where: { $0.id == item.id })
+                        HStack(spacing: 8) {
+                            if checklistItems.count > 1 {
+                                Image(systemName: "line.3.horizontal")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                                    .accessibilityHidden(true)
+                            }
+
                             Button {
-                                item.isChecked.toggle()
-                                isDirty = true
+                                if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
+                                    checklistItems[idx].isChecked.toggle()
+                                    isDirty = true
+                                }
                             } label: {
                                 Image(systemName: item.isChecked ? "checkmark.square.fill" : "square")
                                     .foregroundStyle(item.isChecked ? TodoColors.todayGreen : .secondary)
@@ -234,8 +244,15 @@ struct SharedTaskDetailSheet: View {
                             .buttonStyle(.plain)
 
                             TextField("子步骤", text: Binding(
-                                get: { item.displayName },
-                                set: { item.displayName = $0; isDirty = true }
+                                get: {
+                                    checklistItems.first(where: { $0.id == item.id })?.displayName ?? item.displayName
+                                },
+                                set: { next in
+                                    if let idx = checklistItems.firstIndex(where: { $0.id == item.id }) {
+                                        checklistItems[idx].displayName = next
+                                        isDirty = true
+                                    }
+                                }
                             ))
                             .strikethrough(item.isChecked)
 
@@ -248,6 +265,52 @@ struct SharedTaskDetailSheet: View {
                             }
                             .buttonStyle(.plain)
                         }
+                        .accessibilityIdentifier("shared_checklist_row_\(item.id)")
+                        .accessibilityAction(named: "上移") {
+                            if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx > 0 {
+                                checklistItems.swapAt(idx, idx - 1)
+                                isDirty = true
+                            }
+                        }
+                        .accessibilityAction(named: "下移") {
+                            if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx < checklistItems.count - 1 {
+                                checklistItems.swapAt(idx, idx + 1)
+                                isDirty = true
+                            }
+                        }
+                        .contextMenu {
+                            if checklistItems.count > 1 {
+                                Button {
+                                    if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx > 0 {
+                                        checklistItems.swapAt(idx, idx - 1)
+                                        isDirty = true
+                                    }
+                                } label: {
+                                    Label("上移", systemImage: "arrow.up")
+                                }
+                                .disabled((rowIndex ?? 0) <= 0)
+
+                                Button {
+                                    if let idx = checklistItems.firstIndex(where: { $0.id == item.id }), idx < checklistItems.count - 1 {
+                                        checklistItems.swapAt(idx, idx + 1)
+                                        isDirty = true
+                                    }
+                                } label: {
+                                    Label("下移", systemImage: "arrow.down")
+                                }
+                                .disabled((rowIndex ?? checklistItems.count - 1) >= checklistItems.count - 1)
+                            }
+                            Button(role: .destructive) {
+                                checklistItems.removeAll { $0.id == item.id }
+                                isDirty = true
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                        }
+                    }
+                    .onMove { source, destination in
+                        checklistItems.move(fromOffsets: source, toOffset: destination)
+                        isDirty = true
                     }
 
                     HStack {
@@ -257,6 +320,16 @@ struct SharedTaskDetailSheet: View {
                         Button("添加") { appendChecklistItem() }
                             .disabled(newChecklistTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
+                } header: {
+                    HStack(spacing: 8) {
+                        Text("子步骤")
+                        if checklistItems.count > 1 {
+                            Text("长按拖动排序")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                    .textCase(nil)
                 }
 
                 Section("纯文本备注") {

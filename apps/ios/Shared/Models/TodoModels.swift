@@ -78,6 +78,7 @@ nonisolated enum TodoChecklistChange: Sendable, Equatable {
     case added(TodoChecklistItem)
     case setChecked(id: String, isChecked: Bool)
     case removed(id: String)
+    case reordered(orderedIds: [String])
 }
 
 nonisolated struct TodoCloudAttachment: Codable, Equatable, Hashable, Sendable, Identifiable {

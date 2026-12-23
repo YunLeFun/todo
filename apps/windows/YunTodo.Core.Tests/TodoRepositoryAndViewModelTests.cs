@@ -4,6 +4,7 @@ using Yunle.Auth;
 using YunTodo.Core.Config;
 using YunTodo.Core.Models;
 using YunTodo.Core.Repository;
+using YunTodo.Core.SharedLists;
 using YunTodo.Core.Storage;
 using YunTodo.Core.Sync;
 using YunTodo.Core.ViewModels;
@@ -224,5 +225,78 @@ public sealed class TodoRepositoryAndViewModelTests : IAsyncLifetime
         Assert.True(cleared);
         Assert.Equal(yesterday, clearedPrev);
         Assert.Null(vm.GetAllTasksSnapshot().Single(t => t.Id == overdue1Id).DueDate);
+    }
+
+    [Fact]
+    public async Task MoveAndCommitChecklistOrder_PersistOrderAndPreserveMetadata()
+    {
+        var today = new DateOnly(2026, 12, 23);
+        await using var repo = new TodoRepository(_tempDir);
+        var vm = new TodoWorkspaceViewModel(repo, () => null, () => today);
+        await vm.InitializeAsync(TodoDeploymentConfig.Official, AuthSnapshot.Guest);
+
+        var taskId = await repo.CreateTaskAsync("步骤重排任务", today: today);
+        using var extraDoc = JsonDocument.Parse("""{"createdDateTime":"2026-01-01T00:00:00Z"}""");
+        var extra = extraDoc.RootElement.Clone();
+        var initialSteps = new List<TodoChecklistItem>
+        {
+            new() { Id = "s1", DisplayName = "一", IsChecked = true, AdditionalProperties = new() { ["createdDateTime"] = extra.GetProperty("createdDateTime") } },
+            new() { Id = "s2", DisplayName = "二", IsChecked = false },
+            new() { Id = "s3", DisplayName = "三", IsChecked = false },
+        };
+        await repo.UpdateTaskDetailsAsync(taskId, checklistItems: initialSteps, today: today);
+        await vm.ReloadSnapshotAsync();
+        vm.SelectTask(vm.GetAllTasksSnapshot().Single(t => t.Id == taskId));
+
+        // No-op commit does not write
+        Assert.False(await vm.CommitChecklistOrderAsync());
+
+        // Move last step to front
+        Assert.True(await vm.MoveChecklistStepAsync(2, 0));
+        Assert.Equal(new[] { "三", "一", "二" }, vm.SelectedChecklistItems.Select(s => s.DisplayName));
+        Assert.True(vm.SelectedChecklistItems[1].IsChecked);
+        Assert.Equal("2026-01-01T00:00:00Z", vm.SelectedChecklistItems[1].AdditionalProperties?["createdDateTime"].GetString());
+
+        // Move first step to end (clamped)
+        Assert.True(await vm.MoveChecklistStepAsync(0, 99));
+        Assert.Equal(new[] { "一", "二", "三" }, vm.SelectedChecklistItems.Select(s => s.DisplayName));
+
+        // Bounds / no-op guards
+        Assert.False(await vm.MoveChecklistStepAsync(1, 1));
+        Assert.False(await vm.MoveChecklistStepAsync(-1, 0));
+
+        // Simulate ListView in-place drag reorder + CommitChecklistOrderAsync
+        var moved = vm.SelectedChecklistItems[0];
+        vm.SelectedChecklistItems.RemoveAt(0);
+        vm.SelectedChecklistItems.Insert(2, moved);
+        Assert.True(await vm.CommitChecklistOrderAsync());
+        Assert.Equal(new[] { "二", "三", "一" }, vm.GetAllTasksSnapshot().Single(t => t.Id == taskId).ChecklistItems.Select(s => s.DisplayName));
+
+        // Simulate concurrent remote step addition & toggle before VM reloads, then reorder locally
+        var persistedBeforeReorder = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId).ChecklistItems.ToList();
+        var s2Idx = persistedBeforeReorder.FindIndex(s => s.Id == "s2");
+        persistedBeforeReorder[s2Idx] = persistedBeforeReorder[s2Idx] with { IsChecked = true };
+        persistedBeforeReorder.Add(new TodoChecklistItem { Id = "remote-4", DisplayName = "远程四", IsChecked = false });
+        await repo.UpdateTaskDetailsAsync(taskId, checklistItems: persistedBeforeReorder, today: today);
+        // VM still holds stale 3-item snapshot ([s2, s3, s1]); move s1 to front -> [s1, s2, s3, remote-4]
+        var s1VmIdx = vm.SelectedChecklistItems.ToList().FindIndex(s => s.Id == "s1");
+        var s1VmItem = vm.SelectedChecklistItems[s1VmIdx];
+        vm.SelectedChecklistItems.RemoveAt(s1VmIdx);
+        vm.SelectedChecklistItems.Insert(0, s1VmItem);
+        Assert.True(await vm.CommitChecklistOrderAsync());
+        await vm.ReloadSnapshotAsync();
+        var mergedSteps = vm.GetAllTasksSnapshot().Single(t => t.Id == taskId).ChecklistItems;
+        Assert.Equal(new[] { "一", "二", "三", "远程四" }, mergedSteps.Select(s => s.DisplayName));
+        Assert.True(mergedSteps.Single(s => s.Id == "s1").IsChecked);
+        Assert.True(mergedSteps.Single(s => s.Id == "s2").IsChecked);
+
+        // Verify shared checklist reorder helper
+        var sharedReordered = SharedChecklistHelper.MoveStep(initialSteps, 2, 0);
+        Assert.NotNull(sharedReordered);
+        Assert.Equal(new[] { "三", "一", "二" }, sharedReordered!.Select(s => s.DisplayName));
+        Assert.Null(SharedChecklistHelper.MoveStep(initialSteps, 1, 1));
+        Assert.Null(SharedChecklistHelper.MoveStep(initialSteps, -1, 0));
+        Assert.True(SharedChecklistHelper.HasOrderOrContentChanged(initialSteps, sharedReordered!));
+        Assert.False(SharedChecklistHelper.HasOrderOrContentChanged(initialSteps, initialSteps));
     }
 }

@@ -1135,7 +1135,7 @@ fun TodoHomeScreen(
                 lists = snapshot.lists,
                 availableTags = availableTags,
                 onDismiss = { editingTaskId = null },
-                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems ->
+                onSave = { title, completed, important, listId, dueDateKey, reminderDateTime, isReminderOn, recurrence, myDayDate, tags, noteText, checklistItems, checklistChanges ->
                     val saved = repository.updateTask(
                         taskId = editingTask.id,
                         title = title,
@@ -1150,6 +1150,7 @@ fun TodoHomeScreen(
                         tags = tags,
                         noteText = noteText,
                         checklistItems = checklistItems,
+                        checklistChanges = checklistChanges,
                     )
                     if (saved != null) {
                         editingTaskId = null

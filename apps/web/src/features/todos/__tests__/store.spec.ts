@@ -1672,4 +1672,97 @@ describe('useTodoStore', () => {
     // Restore default strategy for subsequent tests
     store.setMyDayDisplayStrategy('includeOverdue')
   })
+
+  it('reorders checklist items by selector while preserving checked state and metadata', async () => {
+    const store = useTodoStore()
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: {
+        getAccessToken: async () => 'unused',
+      },
+      fetchImpl: async () => Response.json({ records: [], cursor: '0', hasMore: false }),
+    })
+    const syncEngine = createSyncEngine({ storage, apiClient })
+    store.configureDeps({
+      storage,
+      syncEngine,
+      getAuthSnapshot: () => ({ status: 'guest', uid: null }),
+    })
+    await storage.putRecords('guest', [
+      {
+        id: 'task-reorder-steps',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '步骤重排任务',
+          status: 'notStarted',
+          checklistItems: [
+            {
+              id: 's1',
+              displayName: '第一步',
+              isChecked: true,
+              createdDateTime: '2026-01-01T00:00:00Z',
+            } as any,
+            {
+              id: 's2',
+              displayName: '第二步',
+              isChecked: false,
+              createdDateTime: '2026-01-02T00:00:00Z',
+            } as any,
+            {
+              id: 's3',
+              displayName: '第三步',
+              isChecked: false,
+              createdDateTime: '2026-01-03T00:00:00Z',
+            } as any,
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await store.switchPartition(null)
+
+    // Move last item to front
+    expect(await store.reorderChecklistItems('task-reorder-steps', { id: 's3', displayName: '第三步' }, 0)).toBe(true)
+    let task = store.tasks.find(t => t.id === 'task-reorder-steps')!
+    expect(task.value.checklistItems?.map(s => s.displayName)).toEqual(['第三步', '第一步', '第二步'])
+    expect(task.value.checklistItems?.[1]?.isChecked).toBe(true)
+    expect((task.value.checklistItems?.[1] as any)?.createdDateTime).toBe('2026-01-01T00:00:00Z')
+
+    // Move first item to end (clamped past end)
+    expect(await store.reorderChecklistItems('task-reorder-steps', { id: 's3', displayName: '第三步' }, 99)).toBe(true)
+    task = store.tasks.find(t => t.id === 'task-reorder-steps')!
+    expect(task.value.checklistItems?.map(s => s.displayName)).toEqual(['第一步', '第二步', '第三步'])
+
+    // No-op move returns false
+    expect(await store.reorderChecklistItems('task-reorder-steps', { id: 's1', displayName: '第一步' }, 0)).toBe(false)
+    // Out-of-range/unknown selector returns false
+    expect(await store.reorderChecklistItems('task-reorder-steps', { id: 'missing', displayName: '不存在' }, 1)).toBe(false)
+
+    // Also works for legacy checklist items without IDs
+    await storage.putRecords('guest', [
+      {
+        id: 'task-reorder-no-id',
+        kind: 'task',
+        version: 1,
+        value: {
+          title: '无ID步骤',
+          status: 'notStarted',
+          checklistItems: [
+            { displayName: '甲', isChecked: false },
+            { displayName: '甲', isChecked: true },
+            { displayName: '乙', isChecked: false },
+          ],
+        },
+        updatedAt: new Date().toISOString(),
+        deletedAt: null,
+      },
+    ])
+    await store.refreshFromStorage()
+    expect(await store.reorderChecklistItems('task-reorder-no-id', { displayName: '甲', occurrence: 1 }, 0)).toBe(true)
+    const noIdTask = store.tasks.find(t => t.id === 'task-reorder-no-id')!
+    expect(noIdTask.value.checklistItems?.map(s => s.isChecked)).toEqual([true, false, false])
+  })
 })
