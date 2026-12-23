@@ -34,10 +34,11 @@ Web 下载弹窗支持通过 `VITE_TODO_WINDOWS_STORE_URL` 和 `VITE_TODO_WINDOW
 需配置 JDK 21 与 Android SDK（`ANDROID_HOME`），已内置 3 个可拉伸 Jetpack Glance 桌面小组件（待办清单 / 我的一天 / 快速添加，支持应用内一键固定）、我的一天、重复任务、本地提醒通知、系统分享接收与 JSON 备份导出：
 
 ```bash
-pnpm android:build         # 构建 Debug APK (apps/android/app/build/outputs/apk/debug/app-debug.apk)
-pnpm android:build:release # 构建启用 R8 + 资源压缩的 Release APK
-pnpm android:test          # 运行 Android 本地单元测试 (Robolectric)
-pnpm android:install       # 安装 Debug APK 到已连接的设备或模拟器
+pnpm android:build         # 构建 direct / store 双渠道 Debug APK (direct: apps/android/app/build/outputs/apk/direct/debug/app-direct-debug.apk)
+pnpm android:build:release # 构建 direct 直装版 Release APK（启用 R8 + 资源压缩）
+pnpm android:build:store-release # 构建 store 商店版 Release AAB（无 REQUEST_INSTALL_PACKAGES）
+pnpm android:test          # 运行 Android direct / store 双渠道单元测试 (Robolectric)
+pnpm android:install       # 安装 direct Debug APK 到已连接的设备或模拟器
 ```
 
 > 注：Android 端已接入基于 Custom Tabs OAuth2 S256 PKCE（`todo-android` / `fun.yunle.todo:/oauth/callback`）+ Android Keystore AES-GCM 密钥存储 + `/v1/todos` 增量同步的完整云同步链路，未登录时也可纯本地离线使用。

@@ -94,6 +94,21 @@ android {
         }
     }
 
+    flavorDimensions += "distribution"
+    productFlavors {
+        create("direct") {
+            dimension = "distribution"
+            isDefault = true
+            buildConfigField("String", "DISTRIBUTION_CHANNEL", "\"direct\"")
+            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "true")
+        }
+        create("store") {
+            dimension = "distribution"
+            buildConfigField("String", "DISTRIBUTION_CHANNEL", "\"store\"")
+            buildConfigField("Boolean", "SELF_UPDATE_ENABLED", "false")
+        }
+    }
+
     buildTypes {
         debug {
             applicationIdSuffix = ".dev"

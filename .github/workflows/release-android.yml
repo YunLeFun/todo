@@ -84,14 +84,14 @@ jobs:
           echo "YUNLE_ANDROID_KEYSTORE_PATH=${KEYSTORE_PATH}" >> "${GITHUB_ENV}"
 
       - name: Run Android unit tests
-        run: ./apps/android/gradlew -p apps/android testDebugUnitTest
+        run: ./apps/android/gradlew -p apps/android :app:testDirectDebugUnitTest :app:testStoreDebugUnitTest
 
       - name: Build signed Release APK
         env:
           YUNLE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.YUNLE_ANDROID_KEYSTORE_PASSWORD }}
           YUNLE_ANDROID_KEY_ALIAS: ${{ secrets.YUNLE_ANDROID_KEY_ALIAS }}
           YUNLE_ANDROID_KEY_PASSWORD: ${{ secrets.YUNLE_ANDROID_KEY_PASSWORD }}
-        run: ./apps/android/gradlew -p apps/android assembleRelease
+        run: ./apps/android/gradlew -p apps/android :app:assembleDirectRelease
 
       - name: Clean up keystore & prepare release assets
         if: always()
@@ -101,7 +101,7 @@ jobs:
       - name: Package release assets
         run: |
           mkdir -p release-assets
-          APK_PATH="apps/android/app/build/outputs/apk/release/app-release.apk"
+          APK_PATH="apps/android/app/build/outputs/apk/direct/release/app-direct-release.apk"
           if [ ! -f "${APK_PATH}" ]; then
             echo "Signed release APK not found at ${APK_PATH}" >&2
             exit 1

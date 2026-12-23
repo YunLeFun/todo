@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="smart_add_camera"
+        path="smart_add_camera/" />
+    <cache-path
+        name="app_updates"
+        path="app_updates/" />
+</paths>

@@ -57,15 +57,23 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Run Android unit tests
-        run: ./apps/android/gradlew -p apps/android testDebugUnitTest
+        run: ./apps/android/gradlew -p apps/android :app:testDirectDebugUnitTest :app:testStoreDebugUnitTest
 
       - name: Build Android Debug APK
-        run: ./apps/android/gradlew -p apps/android assembleDebug
+        run: ./apps/android/gradlew -p apps/android :app:assembleDirectDebug :app:assembleStoreDebug
+
+      - name: Verify store flavor omits REQUEST_INSTALL_PACKAGES
+        run: |
+          DIRECT_MANIFEST="apps/android/app/build/intermediates/merged_manifest/directDebug/processDirectDebugMainManifest/AndroidManifest.xml"
+          STORE_MANIFEST="apps/android/app/build/intermediates/merged_manifest/storeDebug/processStoreDebugMainManifest/AndroidManifest.xml"
+          test -f "${DIRECT_MANIFEST}" && test -f "${STORE_MANIFEST}"
+          grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "${DIRECT_MANIFEST}"
+          ! grep -q "android.permission.REQUEST_INSTALL_PACKAGES" "${STORE_MANIFEST}"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: yunle-todo-debug-apk
-          path: apps/android/app/build/outputs/apk/debug/app-debug.apk
+          path: apps/android/app/build/outputs/apk/direct/debug/app-direct-debug.apk
           if-no-files-found: error
           retention-days: 7

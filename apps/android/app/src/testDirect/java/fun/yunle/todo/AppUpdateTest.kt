@@ -1,10 +1,12 @@
 package `fun`.yunle.todo
 
 import android.content.Context
+import android.content.pm.PackageManager
 import com.sun.net.httpserver.HttpServer
 import `fun`.yunle.todo.update.ApkInstallLauncher
 import `fun`.yunle.todo.update.AppUpdateDownloadState
 import `fun`.yunle.todo.update.AppUpdateFetcher
+import `fun`.yunle.todo.update.AppUpdateManagerFactory
 import `fun`.yunle.todo.update.AppUpdateParser
 import `fun`.yunle.todo.update.AppUpdatePreferences
 import `fun`.yunle.todo.update.AppUpdateRelease
@@ -495,5 +497,26 @@ class AppUpdateTest {
         } finally {
             tempDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun directFlavorEnablesSelfUpdaterAndDeclaresInstallPermission() {
+        val context = RuntimeEnvironment.getApplication()
+        val scope = CoroutineScope(SupervisorJob())
+
+        assertEquals("direct", BuildConfig.DISTRIBUTION_CHANNEL)
+        assertTrue(BuildConfig.SELF_UPDATE_ENABLED)
+        assertNotNull(AppUpdateManagerFactory.create(context, scope))
+
+        @Suppress("DEPRECATION")
+        val pkgInfo = context.packageManager.getPackageInfo(
+            context.packageName,
+            PackageManager.GET_PERMISSIONS,
+        )
+        val requested = pkgInfo.requestedPermissions?.toSet().orEmpty()
+        assertTrue(
+            "direct flavor must request REQUEST_INSTALL_PACKAGES",
+            requested.contains("android.permission.REQUEST_INSTALL_PACKAGES"),
+        )
     }
 }

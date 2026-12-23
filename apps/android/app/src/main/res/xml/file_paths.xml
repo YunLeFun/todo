@@ -3,7 +3,4 @@
     <cache-path
         name="smart_add_camera"
         path="smart_add_camera/" />
-    <cache-path
-        name="app_updates"
-        path="app_updates/" />
 </paths>

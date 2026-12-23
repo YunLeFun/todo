@@ -21,8 +21,7 @@ import `fun`.yunle.todo.data.sync.TodoSyncEngine
 import `fun`.yunle.todo.data.sync.TodoSyncScheduler
 import `fun`.yunle.todo.notifications.TodoReminderScheduler
 import `fun`.yunle.todo.update.AppUpdateManager
-import `fun`.yunle.todo.update.DirectAppUpdateManager
-import `fun`.yunle.todo.update.SharedPrefsUpdatePreferencesStore
+import `fun`.yunle.todo.update.AppUpdateManagerFactory
 import `fun`.yunle.todo.widget.TodoWidgetUpdater
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
@@ -62,14 +61,8 @@ class TodoApplication : Application() {
         TodoReminderScheduler(this)
     }
 
-    val updateManager: AppUpdateManager by lazy {
-        DirectAppUpdateManager(
-            currentVersionCode = BuildConfig.VERSION_CODE,
-            currentVersionName = BuildConfig.VERSION_NAME,
-            cacheDir = cacheDir,
-            preferencesStore = SharedPrefsUpdatePreferencesStore(this),
-            scope = appScope,
-        )
+    val updateManager: AppUpdateManager? by lazy {
+        AppUpdateManagerFactory.create(this, appScope)
     }
 
     val repository: TodoRepository by lazy {

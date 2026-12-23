@@ -29,7 +29,7 @@ class MainActivity : ComponentActivity() {
 
         val app = application as TodoApplication
         handleIncomingIntent(intent, app)
-        app.updateManager.scheduleAutomaticCheckIfDue()
+        app.updateManager?.scheduleAutomaticCheckIfDue()
 
         setContent {
             TodoTheme {
@@ -73,7 +73,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val app = application as TodoApplication
         app.refreshWidgets()
-        app.updateManager.onHostResumed(this)
+        app.updateManager?.onHostResumed(this)
         if (app.authManager.snapshot.value.status == AuthStatus.AUTHENTICATED) {
             app.triggerBackgroundSync(debounceMs = 0L)
         }
