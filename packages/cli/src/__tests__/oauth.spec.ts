@@ -292,10 +292,14 @@ describe('oauth', () => {
         const state = new URL(rawUrl).searchParams.get('state')!
         const stale = await fetch(`${redirectUri}?code=old&state=stale-state&iss=${encodeURIComponent('http://127.0.0.1:19999/api/auth')}`)
         expect(stale.status).toBe(400)
+        expect(stale.headers.get('content-security-policy')).toContain('default-src \'none\'')
         // Malformed request without matching state must also be ignored.
         const malformed = await fetch(`${redirectUri}?foo=bar`)
         expect(malformed.status).toBe(400)
-        await fetch(`${redirectUri}?code=new&state=${encodeURIComponent(state)}&iss=${encodeURIComponent('http://127.0.0.1:19999/api/auth')}`)
+        const okRes = await fetch(`${redirectUri}?code=new&state=${encodeURIComponent(state)}&iss=${encodeURIComponent('http://127.0.0.1:19999/api/auth')}`)
+        expect(okRes.status).toBe(200)
+        expect(okRes.headers.get('content-security-policy')).toContain('default-src \'none\'')
+        expect(await okRes.text()).toContain('云待办 CLI 授权成功')
       },
     })
     expect(session.uid).toBe('uid-ok')

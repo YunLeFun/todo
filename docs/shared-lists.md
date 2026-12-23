@@ -95,5 +95,6 @@
 
 更多技术细节、接口规范与存储清理窗口请查阅：
 - [API 协议与 OpenAPI 接入指南](./api.md)（含 `/v1/shared-lists/*` 与 `/v1/shared-invites/*`）
+- [命令行与 AI 协作 CLI (`@yunlefun/todo` / `ylf-todo`)](../packages/cli/README.md)
 - [权益分级与运维上限说明](./membership.md)
 - [自建部署指南](./self-hosting.md)

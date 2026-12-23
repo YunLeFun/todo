@@ -30,6 +30,7 @@ import {
 import {
   BindingStore,
   createDefaultCredentialStore,
+  detectGitRemote,
   resolveBinding,
   writeRepoBindingFile,
 } from './storage.js'
@@ -57,7 +58,8 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
   logout                                 退出当前环境登录态
   whoami                                 查看当前登录主体 (UID) 与配置
   lists                                  列出可访问的共享项目清单
-  bind [listId] [--tag <tag>] [--repo]   绑定当前目录到共享清单（默认仅存本机）
+  bind [listId] [--tag <tag>] [--repo] [--no-git-remote]
+                                         绑定当前目录到共享清单（默认仅存本机，可选记录 Git remote）
   unbind [--repo]                        解除当前目录绑定
 
 待办操作:
@@ -292,6 +294,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         'tag-add': { type: 'string', multiple: true },
         'tag-remove': { type: 'string', multiple: true },
         'repo': { type: 'boolean', default: false },
+        'no-git-remote': { type: 'boolean', default: false },
         'trust-repo': { type: 'boolean', default: false },
         'all': { type: 'boolean', default: false },
         'status': { type: 'string' },
@@ -437,11 +440,17 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const matched = lists.find(l => l.id === listId)
       if (!matched)
         throw new YunleTodoError(404, 'list_not_found', `当前账号无法访问共享清单: ${listId}`)
+      const gitRemote = values['no-git-remote']
+        ? null
+        : detectGitRemote(cwd)
       const canonicalDir = await bindingStore.set(cwd, {
         sharedListId: matched.id,
         sharedListTitle: matched.title,
         ...(tag
           ? { tag }
+          : {}),
+        ...(gitRemote
+          ? { gitRemote }
           : {}),
         apiOrigin: authConfig.apiOrigin,
         authOrigin: authConfig.authOrigin,
@@ -457,10 +466,13 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           sharedListId: matched.id,
           sharedListTitle: matched.title,
           tag: tag ?? null,
+          gitRemote: gitRemote ?? null,
           repoFilePath: repoFilePath ?? null,
         },
         `已绑定目录 ${canonicalDir} -> ${matched.title} (${matched.id})${tag
           ? ` #${tag}`
+          : ''}${gitRemote
+          ? `\n已记录 Git remote: ${gitRemote}`
           : ''}${repoFilePath
           ? `\n已写入仓库建议文件: ${repoFilePath}`
           : ''}`,

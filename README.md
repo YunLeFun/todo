@@ -12,6 +12,7 @@
 - `apps/macos`：原生独立 macOS 客户端（Swift 6 + SwiftUI 三栏与右侧 Inspector + App Sandbox / Hardened Runtime，直接共享 `apps/ios/Shared` 核心与 SQLite3 离线存储），支持未登录本机离线使用、登录后自动提示合并去重、**共享项目清单**、轻量标签、自定义重复任务、图片附件、快捷键、本地提醒通知、JSON 备份导出/导入与 `YunleApple` 统一账号/注销流程
 - `apps/windows`：原生 Windows 客户端（.NET 10 LTS + WinUI 3 Single-Project MSIX，支持 x64 / ARM64，应用名 `YunTodo` / `YunTodo.exe`）：核心业务分层为平台无关的 `YunTodo.Core`（可在 macOS / Linux / Windows 运行 `dotnet test`）与原生桌面壳 `YunTodo.App`，支持个人待办离线 WAL SQLite 同步、**共享项目清单**、COS 图片附件、**我的一天与智能建议**、轻量标签、自定义重复任务、`yunlefun/todo-backup` v1 导出/导入、本地 Toast 提醒（完成/推迟 15 分钟）、Win11 Adaptive Card 桌面小组件、系统托盘 + `Ctrl+Alt+T` 全局快捷键 + 可选开机自启动，并复用 `YunLeFun/ylf` 的 `Yunle.Auth` / `Yunle.Auth.WinUI`（DPAPI 本机存储、OAuth2 PKCE `todo-windows` 与 RFC 9470 Step-Up 账号注销）
 - `apps/server`：统一的可复用 TypeScript 后端（Hono + Web Crypto + `jose`），支持三种运行组合：**Node 24 + `node:sqlite` + 静态 Web（Docker All-in-One 单域名自建）**、**Cloudflare Workers + D1（无服务器边缘自建）**，以及 **`AUTH_MODE=external` + PostgreSQL（直连 `todo_sync.*` 存储过程与 RLS，可直接承接官方 `todo-api.yunle.fun`）**，提供个人同步 (`/v1/todos/*`)、共享项目清单 (`/v1/shared-lists/*`) 与外部集成调度层（如 Dot. Text API 墨水屏推送，凭据经 AES-256-GCM 加密存储）
+- `packages/cli`：零运行时依赖的 `@yunlefun/todo`（`ylf-todo`）CLI 与 TypeScript SDK（Node `>=24.15.0`），用于把共享项目清单衔接至本地仓库与 AI 编程 Agent，详见 [`packages/cli/README.md`](packages/cli/README.md)
 
 ## 自定义标签颜色
 
@@ -98,6 +99,20 @@ Windows 通过 Microsoft Store 免费上架和 GitHub Releases 双渠道分发�
 
 iOS 的 `yunzhan://draft/<UUID>` 和 macOS 的 `yunzhan://article/<64 位十六进制标识>` 仍仅在原设备有效。旧任务不会自动改成云端回链。两边的完成、修改、删除互不影响。
 
+## 命令行与 AI 协作（`@yunlefun/todo` / `ylf-todo`）
+
+面向开发者与 AI 编程 Agent 的共享项目清单 CLI，复用现有 OAuth2 S256 PKCE（`todo-cli`）与 macOS Keychain 安全存储，支持将本地项目目录（及可选 Git `origin` remote）绑定到指定共享清单与标签（如 `#saier`），并随包附带通用 AI Skill：
+
+```bash
+ylf-todo login                                 # 浏览器 OAuth2 PKCE 登录
+ylf-todo lists                                 # 查看可访问的共享项目清单
+ylf-todo bind <sharedListId> --tag saier       # 本机绑定当前目录（默认记录 Git remote，--no-git-remote 可关闭）
+ylf-todo skill --install                       # 安装 AI Skill 到 ~/.agents/skills/ylf-todo/
+ylf-todo tasks                                 # 拉取当前项目未完成待办
+```
+
+完整命令说明、环境变量与安全设计见 [`packages/cli/README.md`](packages/cli/README.md)。
+
 ## 质量校验与文档生成
 
 ```bash
@@ -118,6 +133,7 @@ pnpm windows:test           # Windows Core 单元测试（需 .NET 10 SDK）
 - [在线交互式 API 文档 (`todo-api.yunle.fun/docs`)](https://todo-api.yunle.fun/docs) · [线上实时 OpenAPI 3.1 规范 (`todo-api.yunle.fun/openapi.json`)](https://todo-api.yunle.fun/openapi.json)
 - [API 协议与 OpenAPI 接入指南](docs/api.md) · [OpenAPI 3.1 静态规范 (openapi.json)](docs/openapi.json)
 - [共享项目清单使用与协作指南](docs/shared-lists.md)
+- [命令行与 AI 协作 CLI (`@yunlefun/todo` / `ylf-todo`)](packages/cli/README.md)
 - [会员与普通用户权益设计规范](docs/membership.md)
 - [自建部署指南（Docker / Cloudflare Workers + D1 / 五端接入与切换 / 官方生产配置）](docs/self-hosting.md)
 

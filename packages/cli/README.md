@@ -18,8 +18,11 @@ ylf-todo login
 ylf-todo lists
 
 # 3. 在项目根目录建立本机绑定（不修改仓库文件）
+#    默认会检测并记录规范化后的 Git origin remote（如 github.com/yunyoujun/saier），
+#    以便同一账号在 git worktree 或其他克隆目录中自动匹配；不想记录可加 --no-git-remote
 cd /path/to/saier
 ylf-todo bind <sharedListId> --tag saier
+# ylf-todo bind <sharedListId> --tag saier --no-git-remote
 
 # 4. 安装通用 AI Skill（默认安装到 ~/.agents/skills/ylf-todo/SKILL.md）
 ylf-todo skill --install

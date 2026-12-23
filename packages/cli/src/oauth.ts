@@ -265,6 +265,67 @@ export function openBrowser(url: string): void {
   })
 }
 
+function escapeHtml(text: string): string {
+  return text.replace(/[<>&"']/g, c => ({
+    '<': '&lt;',
+    '>': '&gt;',
+    '&': '&amp;',
+    '"': '&quot;',
+    '\'': '&#39;',
+  }[c]!))
+}
+
+function renderCallbackPage(input: {
+  ok: boolean
+  title: string
+  message: string
+  detail?: string
+}): string {
+  const title = escapeHtml(input.title)
+  const message = escapeHtml(input.message)
+  const detailHtml = input.detail
+    ? `<p class="detail">${escapeHtml(input.detail)}</p>`
+    : ''
+  const iconSvg = input.ok
+    ? '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>'
+    : '<svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>'
+  const badgeClass = input.ok
+    ? 'badge ok'
+    : 'badge err'
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${title}</title>
+<style>
+:root{color-scheme:light dark;--bg:#f5f7fb;--card:#ffffff;--border:rgba(15,23,42,.08);--text:#0f172a;--muted:#475569;--subtle:#64748b;--ok-bg:#dcfce7;--ok-fg:#15803d;--err-bg:#fee2e2;--err-fg:#b91c1c;--shadow:0 20px 45px -24px rgba(15,23,42,.22),0 4px 12px -4px rgba(15,23,42,.06)}
+@media (prefers-color-scheme:dark){:root{--bg:#0b1120;--card:#111827;--border:rgba(255,255,255,.1);--text:#f1f5f9;--muted:#cbd5e1;--subtle:#94a3b8;--ok-bg:rgba(22,163,74,.2);--ok-fg:#4ade80;--err-bg:rgba(220,38,38,.2);--err-fg:#f87171;--shadow:0 24px 54px -20px rgba(0,0,0,.65)}}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+.card{width:min(100%,420px);padding:36px 32px;border-radius:20px;border:1px solid var(--border);background:var(--card);box-shadow:var(--shadow);text-align:center}
+.badge{display:inline-flex;align-items:center;justify-content:center;width:56px;height:56px;margin-bottom:20px;border-radius:999px}
+.badge.ok{background:var(--ok-bg);color:var(--ok-fg)}
+.badge.err{background:var(--err-bg);color:var(--err-fg)}
+h1{margin:0 0 10px;font-size:20px;font-weight:650;letter-spacing:-.01em}
+p{margin:0;font-size:14px;line-height:1.6;color:var(--muted)}
+.detail{margin-top:14px;padding:10px 12px;border-radius:10px;background:rgba(100,116,139,.1);font-size:12.5px;color:var(--subtle);word-break:break-word}
+.brand{margin-top:24px;font-size:12px;color:var(--subtle)}
+</style>
+</head>
+<body>
+<main class="card" role="status">
+  <div class="${badgeClass}">${iconSvg}</div>
+  <h1>${title}</h1>
+  <p>${message}</p>
+  ${detailHtml}
+  <div class="brand">云待办 CLI · ylf-todo</div>
+</main>
+</body>
+</html>`
+}
+
 export async function loginWithPkce(options: {
   config: AuthConfig
   store: CredentialStore
@@ -324,7 +385,12 @@ export async function loginWithPkce(options: {
         res.statusCode = 200
         res.setHeader('Content-Type', 'text/html; charset=utf-8')
         res.setHeader('Cache-Control', 'no-store')
-        res.end('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>授权成功</title><body style="font-family:system-ui;padding:48px;text-align:center"><h2>✅ 云待办 CLI 授权成功</h2><p>你可以关闭此页面并返回终端。</p></body></html>')
+        res.setHeader('Content-Security-Policy', 'default-src \'none\'; style-src \'unsafe-inline\'')
+        res.end(renderCallbackPage({
+          ok: true,
+          title: '云待办 CLI 授权成功',
+          message: '你可以关闭此标签页并返回终端。',
+        }))
         cleanup()
         resolve(result.code)
       }
@@ -334,15 +400,20 @@ export async function loginWithPkce(options: {
         res.statusCode = 400
         res.setHeader('Content-Type', 'text/html; charset=utf-8')
         res.setHeader('Cache-Control', 'no-store')
+        res.setHeader('Content-Security-Policy', 'default-src \'none\'; style-src \'unsafe-inline\'')
         const msg = error instanceof Error
           ? error.message
           : '授权失败'
-        res.end(`<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>授权失败</title><body style="font-family:system-ui;padding:48px;text-align:center"><h2>❌ ${isUnrelated ? '回调已过期或不匹配' : '授权失败'}</h2><p>${msg.replace(/[<>&"]/g, c => ({
-          '<': '&lt;',
-          '>': '&gt;',
-          '&': '&amp;',
-          '"': '&quot;',
-        }[c]!))}</p></body></html>`)
+        res.end(renderCallbackPage({
+          ok: false,
+          title: isUnrelated
+            ? '回调已过期或不匹配'
+            : '授权失败',
+          message: isUnrelated
+            ? '可关闭此旧标签页，当前终端仍在等待最新的授权回调。'
+            : '请返回终端查看详情，或重新执行 ylf-todo login。',
+          detail: msg,
+        }))
         if (isUnrelated) {
           // Keep waiting for the active authorization callback rather than letting a stale tab kill login.
           return

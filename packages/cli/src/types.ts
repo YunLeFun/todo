@@ -160,6 +160,7 @@ export interface LocalBinding {
   sharedListId: string
   sharedListTitle?: string
   tag?: string
+  gitRemote?: string
   apiOrigin: string
   authOrigin: string
   expectedUid: string
@@ -167,11 +168,12 @@ export interface LocalBinding {
 }
 
 export interface ResolvedBinding {
-  source: 'flag' | 'local' | 'repo-untrusted'
+  source: 'flag' | 'local' | 'local-git-remote' | 'repo-untrusted'
   directory?: string
   sharedListId: string
   sharedListTitle?: string
   tag?: string
+  gitRemote?: string
   apiOrigin?: string
   authOrigin?: string
   expectedUid?: string

@@ -11,6 +11,7 @@ import {
   getKeychainLockDir,
   getRefreshLockPath,
   MacKeychainCredentialStore,
+  normalizeGitRemoteUrl,
   resolveBinding,
   withFileLock,
   writeRepoBindingFile,
@@ -226,5 +227,93 @@ describe('storage', () => {
     const p2 = getRefreshLockPath('prof', { YLF_TODO_CONFIG_DIR: '/tmp/dir-b' }, kc)
     expect(p1).toBe(p2)
     expect(p1.startsWith(getKeychainLockDir('fun.yunle.todo.cli.test'))).toBe(true)
+  })
+
+  it('normalizes git remote URLs and resolves worktree/sibling bindings safely', async () => {
+    expect(normalizeGitRemoteUrl('git@github.com:YunYouJun/saier.git')).toBe('github.com/yunyoujun/saier')
+    expect(normalizeGitRemoteUrl('ssh://git@github.com/YunYouJun/saier.git/')).toBe('github.com/yunyoujun/saier')
+    expect(normalizeGitRemoteUrl('https://user:token@github.com/YunYouJun/saier.git')).toBe('github.com/yunyoujun/saier')
+    expect(normalizeGitRemoteUrl('http://gitlab.internal/team/app')).toBe('gitlab.internal/team/app')
+    expect(normalizeGitRemoteUrl('/tmp/local-repo')).toBeNull()
+    expect(normalizeGitRemoteUrl('file:///tmp/local-repo')).toBeNull()
+    expect(normalizeGitRemoteUrl('C:\\work\\repo')).toBeNull()
+    expect(normalizeGitRemoteUrl('')).toBeNull()
+
+    const { mkdirSync, realpathSync } = await import('node:fs')
+    const dir = makeTempDir()
+    const mainDir = join(dir, 'saier')
+    const worktreeDir = join(dir, 'saier-wt')
+    const siblingDir = join(dir, 'saier-alt')
+    mkdirSync(mainDir, { recursive: true })
+    mkdirSync(worktreeDir, { recursive: true })
+    mkdirSync(siblingDir, { recursive: true })
+
+    const listA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+    const listB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+
+    await bindingStore.set(mainDir, {
+      sharedListId: listA,
+      sharedListTitle: '一起做项目！',
+      tag: 'saier',
+      gitRemote: 'github.com/yunyoujun/saier',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      authOrigin: 'https://auth.yunle.fun',
+      expectedUid: 'u1',
+      updatedAt: new Date().toISOString(),
+    })
+
+    // Matches sibling/worktree via normalized remote when origin & uid match.
+    const matched = await resolveBinding({
+      cwd: worktreeDir,
+      bindingStore,
+      apiOrigin: 'https://todo-api.yunle.fun',
+      expectedUid: 'u1',
+      gitRemote: 'https://github.com/YunYouJun/saier.git',
+    })
+    expect(matched).toMatchObject({
+      source: 'local-git-remote',
+      directory: realpathSync(mainDir),
+      sharedListId: listA,
+      tag: 'saier',
+      gitRemote: 'github.com/yunyoujun/saier',
+    })
+
+    // Ignores remote match for mismatched uid or apiOrigin.
+    expect(await resolveBinding({
+      cwd: worktreeDir,
+      bindingStore,
+      apiOrigin: 'https://todo-api.yunle.fun',
+      expectedUid: 'u2',
+      gitRemote: 'git@github.com:YunYouJun/saier.git',
+    })).toBeNull()
+    expect(await resolveBinding({
+      cwd: worktreeDir,
+      bindingStore,
+      apiOrigin: 'https://other.example',
+      expectedUid: 'u1',
+      gitRemote: 'git@github.com:YunYouJun/saier.git',
+    })).toBeNull()
+
+    // Rejects conflicting multi-destination bindings for the same git remote.
+    await bindingStore.set(siblingDir, {
+      sharedListId: listB,
+      tag: 'other',
+      gitRemote: 'github.com/yunyoujun/saier',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      authOrigin: 'https://auth.yunle.fun',
+      expectedUid: 'u1',
+      updatedAt: new Date().toISOString(),
+    })
+    await expect(resolveBinding({
+      cwd: worktreeDir,
+      bindingStore,
+      apiOrigin: 'https://todo-api.yunle.fun',
+      expectedUid: 'u1',
+      gitRemote: 'git@github.com:YunYouJun/saier.git',
+    })).rejects.toMatchObject({ status: 409, code: 'ambiguous_git_remote_binding' })
   })
 })

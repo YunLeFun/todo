@@ -598,9 +598,104 @@ export function readRepoBindingSuggestion(dir: string): { sharedListId: string, 
   return { sharedListId, tag, filePath }
 }
 
+function hasWhitespaceOrControl(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= 0x20 || code === 0x7F || /\s/.test(value[i]))
+      return true
+  }
+  return false
+}
+
+export function normalizeGitRemoteUrl(raw: string): string | null {
+  const trimmed = raw.trim()
+  if (!trimmed || hasWhitespaceOrControl(trimmed))
+    return null
+
+  let host: string
+  let repoPath: string
+
+  if (trimmed.includes('://')) {
+    let parsed: URL
+    try {
+      parsed = new URL(trimmed)
+    }
+    catch {
+      return null
+    }
+    if (!['https:', 'http:', 'ssh:', 'git:'].includes(parsed.protocol))
+      return null
+    if (!parsed.host)
+      return null
+    host = parsed.host.toLowerCase()
+    repoPath = parsed.pathname
+  }
+  else {
+    // SCP-like syntax: e.g. git@github.com:YunYouJun/saier.git
+    const match = trimmed.match(/^(?:[^@/\s]+@)?([A-Z0-9.-]+):(.+)$/i)
+    if (!match)
+      return null
+    const rawHost = match[1]
+    const rawPath = match[2]
+    // Reject Windows drive paths like C:\repo or C:/repo and bare non-hostname tokens.
+    if (rawPath.includes('\\') || (rawHost.length === 1 && !rawHost.includes('.')))
+      return null
+    host = rawHost.toLowerCase()
+    repoPath = rawPath
+  }
+
+  const normalizedPath = repoPath
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/i, '')
+    .replace(/\/+$/g, '')
+    .toLowerCase()
+  if (!normalizedPath)
+    return null
+  const segments = normalizedPath.split('/')
+  if (segments.some(seg => !seg || seg === '.' || seg === '..'))
+    return null
+  return `${host}/${normalizedPath}`
+}
+
+function canonicalizeStoredGitRemote(raw: string): string | null {
+  const fromUrl = normalizeGitRemoteUrl(raw)
+  if (fromUrl)
+    return fromUrl
+  const trimmed = raw.trim().toLowerCase().replace(/\/+$/g, '').replace(/\.git$/i, '')
+  if (!trimmed || hasWhitespaceOrControl(trimmed) || trimmed.startsWith('/') || trimmed.includes('\\') || trimmed.includes(':'))
+    return null
+  const parts = trimmed.split('/')
+  if (parts.length < 2 || parts.some(p => !p || p === '.' || p === '..'))
+    return null
+  const host = parts[0]
+  if (!host.includes('.') && host !== 'localhost')
+    return null
+  return trimmed
+}
+
+export function detectGitRemote(dir: string): string | null {
+  try {
+    const raw = execFileSync('git', [
+      '-C',
+      dir,
+      'remote',
+      'get-url',
+      'origin',
+    ], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    }).trim()
+    return normalizeGitRemoteUrl(raw)
+  }
+  catch {
+    return null
+  }
+}
+
 /**
  * Resolve binding for `cwd` walking up parent directories.
- * Priority: explicit flags > trusted local binding > untrusted repo suggestion (`.yunle-todo.json`).
+ * Priority: explicit flags > trusted local binding > trusted local git-remote match > untrusted repo suggestion (`.yunle-todo.json`).
  */
 export async function resolveBinding(options: {
   cwd?: string
@@ -609,6 +704,7 @@ export async function resolveBinding(options: {
   flagTag?: string
   apiOrigin?: string
   expectedUid?: string
+  gitRemote?: string | null
 }): Promise<ResolvedBinding | null> {
   if (options.flagListId) {
     return {
@@ -642,6 +738,9 @@ export async function resolveBinding(options: {
           tag: options.flagTag
             ? normalizeTag(options.flagTag)
             : local.tag,
+          ...(local.gitRemote
+            ? { gitRemote: local.gitRemote }
+            : {}),
           apiOrigin: local.apiOrigin,
           authOrigin: local.authOrigin,
           expectedUid: local.expectedUid,
@@ -652,6 +751,50 @@ export async function resolveBinding(options: {
     if (parent === current)
       break
     current = parent
+  }
+
+  // Fallback to trusted local bindings sharing the same normalized Git origin remote (e.g. worktrees / sibling clones).
+  const targetRemote = options.gitRemote !== undefined
+    ? (options.gitRemote
+        ? normalizeGitRemoteUrl(options.gitRemote)
+        : null)
+    : detectGitRemote(startDir)
+  if (targetRemote) {
+    const matches = Object.entries(all).filter(([, local]) => {
+      const originMatches = !options.apiOrigin || local.apiOrigin === options.apiOrigin
+      const uidMatches = !options.expectedUid || local.expectedUid === options.expectedUid
+      const remoteMatches = Boolean(local.gitRemote) && canonicalizeStoredGitRemote(local.gitRemote!) === targetRemote
+      return originMatches && uidMatches && remoteMatches
+    })
+    if (matches.length > 0) {
+      const uniqueTargets = new Set(matches.map(([, local]) => `${local.sharedListId}|${local.tag ?? ''}`))
+      if (uniqueTargets.size > 1) {
+        const conflictSummary = matches
+          .map(([dir, local]) => `${dir} -> ${local.sharedListId}${local.tag
+            ? ` #${local.tag}`
+            : ''}`)
+          .join('; ')
+        throw new YunleTodoError(
+          409,
+          'ambiguous_git_remote_binding',
+          `检测到多个指向不同目标的 Git remote 绑定 (${targetRemote}): ${conflictSummary}。请在当前目录显式运行 ylf-todo bind <listId> [--tag <tag>] 或传入 --list。`,
+        )
+      }
+      const [matchedDir, matched] = matches[0]
+      return {
+        source: 'local-git-remote',
+        directory: matchedDir,
+        sharedListId: matched.sharedListId,
+        sharedListTitle: matched.sharedListTitle,
+        tag: options.flagTag
+          ? normalizeTag(options.flagTag)
+          : matched.tag,
+        gitRemote: targetRemote,
+        apiOrigin: matched.apiOrigin,
+        authOrigin: matched.authOrigin,
+        expectedUid: matched.expectedUid,
+      }
+    }
   }
 
   // Fallback to untrusted repo suggestion (read-only notice; writes MUST refuse without explicit local bind).
