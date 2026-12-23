@@ -1,16 +1,11 @@
+import type { TaskTarget } from './adapter.js'
 import type {
   AuthConfig,
   CredentialStore,
   PersonalListSummary,
-  PersonalSnapshot,
-  PersonalTaskRecord,
-  PersonalTaskValue,
   ResolvedBinding,
   SafeLinkInput,
   SharedListSummary,
-  SharedTaskRecord,
-  SharedTaskValue,
-  TodoStatus,
 } from './types.js'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs'
@@ -20,15 +15,18 @@ import process from 'node:process'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
-  filterPersonalTasksByTag,
-  filterTasksByTag,
+  createTaskAdapter,
+  formatUnifiedTaskDetail,
+  formatUnifiedTaskSummary,
+} from './adapter.js'
+import {
   findPersonalListByIdOrPrefix,
-  findPersonalTaskByIdOrPrefix,
-  findTaskByIdOrPrefix,
-  resolvePersonalStepTarget,
-  resolveStepId,
   YunleTodoClient,
 } from './client.js'
+import {
+  buildSharedCopyTitle,
+  projectPersonalTasksForSharedCopy,
+} from './copy-projection.js'
 import {
   clearSession,
   ensureValidSession,
@@ -47,9 +45,7 @@ import {
   assertUuid,
   deterministicUuid,
   isValidUuid,
-  normalizePersonalTags,
   normalizeTag,
-  normalizeTags,
   parseTodoStatus,
 } from './validation.js'
 
@@ -80,6 +76,13 @@ const HELP_TEXT = `ylf-todo — 云待办 CLI（@yunlefun/todo）
                                          重命名个人清单或共享清单
   list delete <id> [--personal | --shared]
                                          删除个人清单（需为空）或解散共享清单（别名: rm）
+  list share <personalListId> [--preview] [--title <title>] [--include-completed] [--list-id <uuid>]
+                                         将个人清单按白名单复制为共享清单（始终保留原清单，不自动签发邀请）
+  invite list [sharedListId]             查看共享清单的有效邀请链接
+  invite create [sharedListId] [--expires-hours <n>] [--max-uses <n>]
+                                         显式生成共享邀请链接（不自动重试）
+  invite revoke [sharedListId] <inviteId>
+                                         撤销共享邀请链接
   bind [listId] [--tag <tag>] [--shared | --personal] [--inbox] [--repo] [--no-git-remote]
                                          绑定当前目录到共享清单、个人清单或收件箱（默认仅存本机）
   unbind [--repo]                        解除当前目录绑定
@@ -111,6 +114,10 @@ AI Skill:
   --shared                               操作共享清单或共享待办
   --inbox                                操作个人收件箱待办
   --list-id <uuid>                       创建清单时显式指定 UUID
+  --preview                              仅预览个人清单转共享的裁剪结果（不写入）
+  --include-completed                    复制为共享清单时包含已完成待办
+  --expires-hours <n>                    邀请链接有效期（1-720 小时）
+  --max-uses <n>                         邀请链接最大使用次数（1-50 次）
   --tag <tag>                            临时指定/筛选标签（自动兼容 #saier / saier）
   --auth-origin <origin>                 覆盖认证服务地址（默认 https://auth.yunle.fun）
   --api-origin <origin>                  覆盖同步 API 地址（默认 https://todo-api.yunle.fun）
@@ -120,13 +127,7 @@ AI Skill:
   -h, --help                             显示帮助信息
 `
 
-const STATUS_LABELS: Record<TodoStatus, string> = {
-  notStarted: '未开始',
-  inProgress: '进行中',
-  waitingOnOthers: '待验收',
-  deferred: '已延期',
-  completed: '已完成',
-}
+const DEFAULT_WEB_ORIGIN = 'https://todo.yunle.fun'
 
 function getBundledSkillPath(): string {
   const here = dirname(fileURLToPath(import.meta.url))
@@ -166,145 +167,51 @@ function buildLinks(
   }))
 }
 
-function formatTaskSummary(task: SharedTaskRecord): string {
-  const v = task.value
-  if (!v)
-    return `${task.id.slice(0, 8)} [已删除]`
-  const status = STATUS_LABELS[v.status] ?? v.status
-  const tags = v.tags?.length
-    ? ` ${v.tags.map(t => `#${t}`).join(' ')}`
-    : ''
-  const steps = v.checklistItems?.length
-    ? ` [${v.checklistItems.filter(s => s.isChecked).length}/${v.checklistItems.length}]`
-    : ''
-  const star = v.importance === 'high'
-    ? ' ★'
-    : ''
-  return `${task.id.slice(0, 8)} [${status}]${star} ${v.title}${tags}${steps}`
-}
-
-function formatTaskDetail(task: SharedTaskRecord): string {
-  const v = task.value
-  if (!v)
-    return `ID: ${task.id}\n状态: 已删除`
-  const lines = [
-    `ID: ${task.id} (v${task.version})`,
-    `标题: ${v.title}`,
-    `状态: ${STATUS_LABELS[v.status] ?? v.status} (${v.status})`,
-    `重要度: ${v.importance ?? 'normal'}`,
-  ]
-  if (v.tags?.length)
-    lines.push(`标签: ${v.tags.map(t => `#${t}`).join(' ')}`)
-  if (v.assigneeUid)
-    lines.push(`负责人: ${v.assigneeUid}`)
-  if (v.dueDateTime?.dateTime)
-    lines.push(`截止: ${v.dueDateTime.dateTime}`)
-  if (v.body?.content)
-    lines.push(`\n备注:\n${v.body.content}`)
-  if (v.checklistItems?.length) {
-    lines.push('\n子步骤:')
-    v.checklistItems.forEach((step, idx) => {
-      lines.push(`  ${idx + 1}. [${step.isChecked ? 'x' : ' '}] ${step.displayName} (${step.id.slice(0, 8)})`)
-    })
-  }
-  if (v.linkedResources?.length) {
-    lines.push('\n参考链接:')
-    for (const link of v.linkedResources) {
-      lines.push(`  - ${link.displayName
-        ? `${link.displayName}: `
-        : ''}${link.webUrl}`)
-    }
-  }
-  return lines.join('\n')
-}
-
-function formatPersonalTaskSummary(task: PersonalTaskRecord, listTitleMap?: Map<string, string>): string {
-  const v = task.value
-  if (!v)
-    return `${task.id.slice(0, 8)} [已删除]`
-  const status = STATUS_LABELS[v.status] ?? v.status
-  const tags = v.tags?.length
-    ? ` ${v.tags.map(t => `#${t.replace(/^[\s#＃]+/, '')}`).join(' ')}`
-    : ''
-  const steps = v.checklistItems?.length
-    ? ` [${v.checklistItems.filter(s => s.isChecked).length}/${v.checklistItems.length}]`
-    : ''
-  const star = v.importance === 'high'
-    ? ' ★'
-    : ''
-  const listLabel = listTitleMap
-    ? (v.listId && listTitleMap.has(v.listId)
-        ? ` [${listTitleMap.get(v.listId)}]`
-        : ' [收件箱]')
-    : ''
-  return `${task.id.slice(0, 8)} [${status}]${star} ${v.title}${listLabel}${tags}${steps}`
-}
-
-function formatPersonalTaskDetail(task: PersonalTaskRecord, listTitleMap?: Map<string, string>): string {
-  const v = task.value
-  if (!v)
-    return `ID: ${task.id}\n状态: 已删除`
-  const listLabel = v.listId
-    ? (listTitleMap?.get(v.listId) ?? v.listId)
-    : '收件箱'
-  const lines = [
-    `ID: ${task.id} (v${task.version})`,
-    `标题: ${v.title}`,
-    `清单: ${listLabel}`,
-    `状态: ${STATUS_LABELS[v.status] ?? v.status} (${v.status})`,
-    `重要度: ${v.importance ?? 'normal'}`,
-  ]
-  if (v.tags?.length)
-    lines.push(`标签: ${v.tags.map(t => `#${t.replace(/^[\s#＃]+/, '')}`).join(' ')}`)
-  if (v.dueDateTime?.dateTime)
-    lines.push(`截止: ${v.dueDateTime.dateTime}`)
-  if (v.completedDateTime?.dateTime)
-    lines.push(`完成于: ${v.completedDateTime.dateTime}`)
-  const bodyContent = typeof v.body === 'string'
-    ? v.body
-    : v.body?.content
-  if (bodyContent)
-    lines.push(`\n备注:\n${bodyContent}`)
-  if (v.checklistItems?.length) {
-    lines.push('\n子步骤:')
-    v.checklistItems.forEach((step, idx) => {
-      const idSuffix = step.id
-        ? ` (${step.id.slice(0, 8)})`
-        : ''
-      lines.push(`  ${idx + 1}. [${step.isChecked ? 'x' : ' '}] ${step.displayName}${idSuffix}`)
-    })
-  }
-  if (v.linkedResources?.length) {
-    lines.push('\n参考链接:')
-    for (const link of v.linkedResources) {
-      if (!link.webUrl && !link.displayName)
-        continue
-      const label = link.displayName
-        ? (link.webUrl
-            ? `${link.displayName}: `
-            : link.displayName)
-        : ''
-      lines.push(`  - ${label}${link.webUrl ?? ''}`)
-    }
-  }
-  return lines.join('\n')
-}
-
-function scopePersonalTasks(
-  snapshot: PersonalSnapshot,
-  target: { inbox?: boolean, listId?: string },
-): PersonalTaskRecord[] {
-  if (target.inbox)
-    return snapshot.tasks.filter(t => !t.value?.listId)
-  if (target.listId)
-    return snapshot.tasks.filter(t => t.value?.listId === target.listId)
-  return snapshot.tasks
-}
-
 function isSharedListsUnavailableError(error: unknown): boolean {
   return error instanceof YunleTodoError
     && error.status === 503
     && (error.code === 'shared_lists_unavailable' || error.code === 'shared_storage_not_ready')
+}
+
+function buildJoinUrl(apiOrigin: string, token: string): string {
+  const webOrigin = apiOrigin === 'https://todo-api.yunle.fun'
+    ? DEFAULT_WEB_ORIGIN
+    : apiOrigin
+  return `${webOrigin.replace(/\/+$/, '')}/join#token=${token}`
+}
+
+function formatCopyOmittedLines(summary: ReturnType<typeof projectPersonalTasksForSharedCopy>['omittedSummary'], truncatedCount: number): string[] {
+  const lines: string[] = []
+  if (summary.completedSkipped > 0)
+    lines.push(`跳过 ${summary.completedSkipped} 条已完成待办`)
+  if (truncatedCount > 0)
+    lines.push(`超出单次 50 项复制上限，剩余 ${truncatedCount} 项未纳入本次复制`)
+  if (summary.htmlNotesConverted > 0)
+    lines.push(`${summary.htmlNotesConverted} 条 HTML 备注已转为纯文本`)
+  if (summary.attachmentsStripped > 0)
+    lines.push(`${summary.attachmentsStripped} 条待办的私有图片附件不会复制`)
+  if (summary.recurrenceStripped > 0)
+    lines.push(`${summary.recurrenceStripped} 条重复规则不会复制`)
+  if (summary.remindersStripped > 0 || summary.myDayStripped > 0)
+    lines.push('个人提醒与「我的一天」标记不会复制')
+  if (summary.invalidLinksDropped > 0)
+    lines.push(`${summary.invalidLinksDropped} 个非 http/https 或超限链接已过滤`)
+  if (summary.tagsTrimmed > 0)
+    lines.push(`${summary.tagsTrimmed} 条待办的超限标签已按共享规范裁剪`)
+  if (summary.oversizedTrimmed > 0)
+    lines.push(`${summary.oversizedTrimmed} 条待办备注超长，已自动截断`)
+  if (summary.oversizedSkipped > 0)
+    lines.push(`${summary.oversizedSkipped} 条待办超出 32 KiB 限制，已略过`)
+  return lines
+}
+
+function parsePositiveIntFlag(raw: string | undefined, label: string, min: number, max: number): number | undefined {
+  if (raw === undefined)
+    return undefined
+  const num = Number(raw.trim())
+  if (!Number.isInteger(num) || num < min || num > max)
+    throw new YunleTodoError(400, 'invalid_args', `${label} 必须是 ${min} 到 ${max} 之间的整数`)
+  return num
 }
 
 async function resolveBindingForCommand(options: {
@@ -410,6 +317,10 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         'personal': { type: 'boolean', default: false },
         'shared': { type: 'boolean', default: false },
         'inbox': { type: 'boolean', default: false },
+        'preview': { type: 'boolean', default: false },
+        'include-completed': { type: 'boolean', default: false },
+        'expires-hours': { type: 'string' },
+        'max-uses': { type: 'string' },
         'tag': { type: 'string', multiple: true },
         'tag-add': { type: 'string', multiple: true },
         'tag-remove': { type: 'string', multiple: true },
@@ -641,7 +552,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           return 0
         }
 
-        // Auto-detect scope: try shared lists on valid UUID, otherwise personal snapshot.
+        // Auto-detect scope: reject cross-scope UUID ambiguity instead of silently preferring shared.
         const { snapshot } = await client.getPersonalSnapshot()
         if (isValidUuid(rawListId)) {
           const canonicalId = rawListId.trim().toLowerCase()
@@ -650,7 +561,16 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
               return { lists: [] as SharedListSummary[] }
             throw error
           })
-          if (sharedRes.lists.some(l => l.id === canonicalId)) {
+          const matchedShared = sharedRes.lists.some(l => l.id === canonicalId)
+          const matchedPersonal = snapshot.lists.some(l => l.id === canonicalId)
+          if (matchedShared && matchedPersonal) {
+            throw new YunleTodoError(
+              409,
+              'ambiguous_list_id',
+              `ID ${canonicalId} 同时存在于个人清单与共享清单，请显式指定 --personal 或 --shared`,
+            )
+          }
+          if (matchedShared) {
             const result = await client.updateSharedList(canonicalId, { title: newTitle })
             emit({ scope: 'shared', list: result.list }, `已重命名共享清单: ${result.list.title} (${result.list.id})`)
             return 0
@@ -691,7 +611,16 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
               return { lists: [] as SharedListSummary[] }
             throw error
           })
-          if (sharedRes.lists.some(l => l.id === canonicalId)) {
+          const matchedShared = sharedRes.lists.some(l => l.id === canonicalId)
+          const matchedPersonal = snapshot.lists.some(l => l.id === canonicalId)
+          if (matchedShared && matchedPersonal) {
+            throw new YunleTodoError(
+              409,
+              'ambiguous_list_id',
+              `ID ${canonicalId} 同时存在于个人清单与共享清单，请显式指定 --personal 或 --shared`,
+            )
+          }
+          if (matchedShared) {
             const result = await client.deleteSharedList(canonicalId)
             emit({ scope: 'shared', ok: result.ok, listId: canonicalId }, `已解散共享清单: ${canonicalId}`)
             return 0
@@ -708,7 +637,191 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         return 0
       }
 
-      throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo list create|rename|delete [...]')
+      if (subCommand === 'share') {
+        const rawListId = positionals[2]
+        if (!rawListId)
+          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo list share <personalListId> [--preview] [--title <title>] [--include-completed] [--list-id <uuid>]')
+        const { snapshot } = await client.getPersonalSnapshot()
+        const sourceList = findPersonalListByIdOrPrefix(snapshot, rawListId)
+        const sourceTitle = sourceList.value?.title ?? ''
+        const targetTitle = values.title?.trim() || buildSharedCopyTitle(sourceTitle)
+        const sourceTasks = snapshot.tasks.filter(t => t.value?.listId === sourceList.id)
+        const targetListId = values['list-id']
+          ? assertUuid(values['list-id'], 'listId')
+          : randomUUID()
+        const projection = projectPersonalTasksForSharedCopy(sourceTasks, {
+          includeCompleted: Boolean(values['include-completed']),
+          copySeed: targetListId,
+        })
+        const omittedLines = formatCopyOmittedLines(projection.omittedSummary, projection.truncatedCount)
+
+        if (values.preview) {
+          const textLines = [
+            `预览复制个人清单「${sourceTitle}」-> 共享清单「${targetTitle}」`,
+            `预计带入: ${projection.projectedTasks.length} 项（原个人清单将完整保留，不会自动签发邀请）`,
+            ...omittedLines.map(line => `· ${line}`),
+          ]
+          emit({
+            preview: true,
+            sourceListId: sourceList.id,
+            sourceTitle,
+            targetTitle,
+            targetListId: values['list-id']
+              ? targetListId
+              : null,
+            includedCount: projection.projectedTasks.length,
+            truncatedCount: projection.truncatedCount,
+            omittedSummary: projection.omittedSummary,
+            sourcePreserved: true,
+          }, textLines.join('\n'))
+          return 0
+        }
+
+        const created = await client.createSharedList(targetTitle, { listId: targetListId })
+        const succeeded: Array<{ taskId: string, title: string }> = []
+        const failed: Array<{ taskId: string, mutationId: string, title: string, error: string, code: string }> = []
+        for (const item of projection.projectedTasks) {
+          try {
+            await client.mutateSharedTask(created.list.id, {
+              mutationId: item.mutationId,
+              taskId: item.taskId,
+              membershipInstanceId: created.list.membershipInstanceId,
+              expectedVersion: 0,
+              value: item.value,
+            })
+            succeeded.push({ taskId: item.taskId, title: item.value.title })
+          }
+          catch (error) {
+            const code = error instanceof YunleTodoError
+              ? error.code
+              : 'unknown_error'
+            const message = error instanceof Error
+              ? error.message
+              : String(error)
+            failed.push({
+              taskId: item.taskId,
+              mutationId: item.mutationId,
+              title: item.value.title,
+              error: message,
+              code,
+            })
+          }
+        }
+        const statusLines = [
+          `已创建共享清单: ${created.list.title} (${created.list.id})`,
+          `原个人清单已完整保留: ${sourceTitle} (${sourceList.id})`,
+          `任务复制进度: 成功 ${succeeded.length}/${projection.projectedTasks.length} 项${failed.length > 0
+            ? `，失败 ${failed.length} 项`
+            : ''}`,
+          ...omittedLines.map(line => `· ${line}`),
+          ...failed.map(f => `× 失败 [${f.code}] ${f.title}: ${f.error}`),
+          `如需邀请协作者，请显式运行: ylf-todo invite create ${created.list.id}`,
+        ]
+        emit({
+          scope: 'shared',
+          list: created.list,
+          sourceListId: sourceList.id,
+          sourcePreserved: true,
+          succeededCount: succeeded.length,
+          failedCount: failed.length,
+          succeeded,
+          failed,
+          truncatedCount: projection.truncatedCount,
+          omittedSummary: projection.omittedSummary,
+        }, statusLines.join('\n'))
+        return failed.length > 0
+          ? 1
+          : 0
+      }
+
+      throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo list create|rename|delete|share [...]')
+    }
+
+    if (command === 'invite') {
+      const subCommand = positionals[1]
+      const session = await ensureValidSession({
+        config: authConfig,
+        store,
+        env,
+        fetchImpl: options.fetchImpl,
+      })
+      const client = createClientForAuth(authConfig, store, env, options.fetchImpl, session.uid)
+      const isInviteWrite = subCommand === 'create' || subCommand === 'revoke' || subCommand === 'rm'
+
+      const resolveSharedListForInvite = async (explicitId?: string): Promise<string> => {
+        if (explicitId)
+          return assertUuid(explicitId, 'sharedListId')
+        const resolved = await resolveBindingForCommand({
+          cwd,
+          bindingStore,
+          flagListId: values.list,
+          apiOrigin: authConfig.apiOrigin,
+          uid: session.uid,
+          write: isInviteWrite,
+          trustRepo: Boolean(values['trust-repo']),
+        })
+        if (resolved.scope === 'personal') {
+          throw new YunleTodoError(
+            400,
+            'binding_scope_mismatch',
+            '当前目录绑定的是个人清单，不能管理共享邀请。请显式传入共享清单 ID。',
+          )
+        }
+        return resolved.sharedListId
+      }
+
+      if (subCommand === 'list') {
+        const listId = await resolveSharedListForInvite(positionals[2])
+        const result = await client.listSharedInvites(listId)
+        const text = result.invites.length === 0
+          ? '当前无有效邀请链接。'
+          : result.invites.map(inv => `${inv.id}  已用 ${inv.useCount}/${inv.maxUses}  过期 ${inv.expiresAt}`).join('\n')
+        emit({ listId, invites: result.invites }, text)
+        return 0
+      }
+
+      if (subCommand === 'create') {
+        const listId = await resolveSharedListForInvite(positionals[2])
+        const expiresInHours = parsePositiveIntFlag(values['expires-hours'], '--expires-hours', 1, 720)
+        const maxUses = parsePositiveIntFlag(values['max-uses'], '--max-uses', 1, 50)
+        const result = await client.createSharedInvite(listId, {
+          ...(expiresInHours !== undefined
+            ? { expiresInHours }
+            : {}),
+          ...(maxUses !== undefined
+            ? { maxUses }
+            : {}),
+        })
+        const joinUrl = buildJoinUrl(authConfig.apiOrigin, result.token)
+        emit(
+          {
+            listId,
+            invite: result.invite,
+            token: result.token,
+            joinUrl,
+          },
+          `已生成邀请链接（仅显示一次，请妥善发送）:\n${joinUrl}\n邀请 ID: ${result.invite.id}  可用次数: ${result.invite.maxUses}  过期: ${result.invite.expiresAt}`,
+        )
+        return 0
+      }
+
+      if (subCommand === 'revoke' || subCommand === 'rm') {
+        const hasTwoArgs = Boolean(positionals[2] && positionals[3])
+        const listId = await resolveSharedListForInvite(hasTwoArgs
+          ? positionals[2]
+          : undefined)
+        const rawInviteId = hasTwoArgs
+          ? positionals[3]
+          : positionals[2]
+        if (!rawInviteId)
+          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo invite revoke [sharedListId] <inviteId>')
+        const inviteId = assertUuid(rawInviteId, 'inviteId')
+        const result = await client.revokeSharedInvite(listId, inviteId)
+        emit({ listId, inviteId, ok: result.ok }, `已撤销邀请链接: ${inviteId}`)
+        return 0
+      }
+
+      throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo invite list|create|revoke [...]')
     }
 
     if (command === 'bind') {
@@ -808,7 +921,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         return 0
       }
 
-      // Shared explicitly, or auto-detect (try shared lists first, then personal lists).
+      // Shared explicitly, or auto-detect (reject cross-scope UUID ambiguity).
       const canTryShared = values.shared || isValidUuid(rawListId)
       if (canTryShared) {
         const listId = assertUuid(rawListId, 'listId')
@@ -819,6 +932,16 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         })
         const matched = sharedRes.lists.find(l => l.id === listId)
         if (matched) {
+          if (!values.shared) {
+            const { snapshot: personalCheck } = await client.getPersonalSnapshot()
+            if (personalCheck.lists.some(l => l.id === listId)) {
+              throw new YunleTodoError(
+                409,
+                'ambiguous_list_id',
+                `ID ${listId} 同时存在于个人清单与共享清单，请显式指定 --personal 或 --shared`,
+              )
+            }
+          }
           const uid = sharedRes.uid!
           const canonicalDir = await bindingStore.set(cwd, {
             sharedListId: matched.id,
@@ -938,12 +1061,12 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
     ].includes(command)
     const flagTag = values.tag?.[0]
 
-    // Determine whether this command targets personal or shared mode.
-    let personalTarget: { inbox?: boolean, listId?: string, listTitle?: string, tag?: string } | null = null
-    let sharedBinding: Extract<ResolvedBinding, { scope?: 'shared' }> | null = null
+    // Resolve a unified TaskTarget and delegate all task commands through TaskAdapter.
+    let target: TaskTarget
 
     if (values.inbox) {
-      personalTarget = {
+      target = {
+        scope: 'personal',
         inbox: true,
         ...(flagTag
           ? {
@@ -956,7 +1079,8 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       if (values.list) {
         const { snapshot } = await client.getPersonalSnapshot()
         const matched = findPersonalListByIdOrPrefix(snapshot, values.list)
-        personalTarget = {
+        target = {
+          scope: 'personal',
           listId: matched.id,
           listTitle: matched.value?.title,
           ...(flagTag
@@ -975,7 +1099,8 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           expectedUid: session.uid,
         })
         if (existing && existing.scope === 'personal') {
-          personalTarget = {
+          target = {
+            scope: 'personal',
             ...(existing.personalListId
               ? { listId: existing.personalListId }
               : { inbox: true }),
@@ -988,7 +1113,8 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           }
         }
         else {
-          personalTarget = {
+          target = {
+            scope: 'personal',
             ...(flagTag
               ? {
                   tag: normalizeTag(flagTag),
@@ -1016,7 +1142,14 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           '当前目录绑定的是个人清单，如需操作共享清单请传入 --list <sharedListId>。',
         )
       }
-      sharedBinding = resolved
+      target = {
+        scope: 'shared',
+        listId: resolved.sharedListId,
+        listTitle: resolved.sharedListTitle,
+        ...(resolved.tag
+          ? { tag: resolved.tag }
+          : {}),
+      }
     }
     else {
       const resolved = await resolveBindingForCommand({
@@ -1029,7 +1162,8 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         trustRepo: Boolean(values['trust-repo']),
       })
       if (resolved.scope === 'personal') {
-        personalTarget = {
+        target = {
+          scope: 'personal',
           ...(resolved.personalListId
             ? { listId: resolved.personalListId }
             : { inbox: true }),
@@ -1042,347 +1176,31 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
         }
       }
       else {
-        sharedBinding = resolved
+        target = {
+          scope: 'shared',
+          listId: resolved.sharedListId,
+          listTitle: resolved.sharedListTitle,
+          ...(resolved.tag
+            ? { tag: resolved.tag }
+            : {}),
+        }
       }
     }
 
-    if (personalTarget !== null) {
-      if (command === 'tasks') {
-        const { snapshot } = await client.getPersonalSnapshot()
-        const listTitleMap = new Map(snapshot.listSummaries.map(l => [l.id, l.title]))
-        let tasks = scopePersonalTasks(snapshot, personalTarget)
-        if (personalTarget.tag)
-          tasks = filterPersonalTasksByTag(tasks, personalTarget.tag)
-        if (!values.all && !values.status)
-          tasks = tasks.filter(t => t.value?.status !== 'completed')
-        if (values.status) {
-          const statuses = new Set(values.status.split(',').map(parseTodoStatus))
-          tasks = tasks.filter(t => t.value && statuses.has(t.value.status))
-        }
-        if (values.assignee)
-          throw new YunleTodoError(400, 'invalid_args', '个人待办不支持 --assignee 筛选')
-
-        const scopeTitle = personalTarget.inbox
-          ? '收件箱'
-          : personalTarget.listId
-            ? (listTitleMap.get(personalTarget.listId) ?? personalTarget.listTitle ?? personalTarget.listId)
-            : '个人待办'
-        const showListLabel = !personalTarget.inbox && !personalTarget.listId
-        const header = `${scopeTitle}${personalTarget.tag
-          ? ` (#${personalTarget.tag})`
-          : ''} · ${tasks.length} 项`
-        const text = tasks.length === 0
-          ? `${header}\n(无匹配待办)`
-          : `${header}\n${tasks.map(t => formatPersonalTaskSummary(t, showListLabel ? listTitleMap : undefined)).join('\n')}`
-        emit({
-          scope: 'personal',
-          inbox: Boolean(personalTarget.inbox),
-          listId: personalTarget.listId ?? null,
-          tag: personalTarget.tag ?? null,
-          tasks,
-        }, text)
-        return 0
-      }
-
-      if (command === 'show') {
-        const idOrPrefix = positionals[1]
-        if (!idOrPrefix)
-          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo show <id>')
-        const { snapshot } = await client.getPersonalSnapshot()
-        const listTitleMap = new Map(snapshot.listSummaries.map(l => [l.id, l.title]))
-        const scopedTasks = scopePersonalTasks(snapshot, personalTarget)
-        const task = findPersonalTaskByIdOrPrefix(scopedTasks, idOrPrefix)
-        emit({ scope: 'personal', task }, formatPersonalTaskDetail(task, listTitleMap))
-        return 0
-      }
-
-      if (command === 'add') {
-        const title = positionals.slice(1).join(' ').trim()
-        if (!title)
-          throw new YunleTodoError(400, 'invalid_title', '用法: ylf-todo add <title> [...]')
-        if (values['assign-me'])
-          throw new YunleTodoError(400, 'invalid_args', '个人待办不支持 --assign-me')
-        const tagInputs: string[] = []
-        if (personalTarget.tag)
-          tagInputs.push(personalTarget.tag)
-        if (values.tag)
-          tagInputs.push(...values.tag)
-        const tags = tagInputs.length > 0
-          ? normalizePersonalTags(tagInputs)
-          : undefined
-        const explicitMutationId = values['mutation-id']
-          ? assertUuid(values['mutation-id'], 'mutationId')
-          : undefined
-        const explicitTaskId = values['task-id']
-          ? assertUuid(values['task-id'], 'taskId')
-          : undefined
-        const stableTaskId = explicitTaskId ?? (explicitMutationId
-          ? deterministicUuid(`${explicitMutationId}:task`)
-          : undefined)
-        const links = buildLinks(values.link, values['link-title'], explicitMutationId)
-        const steps = values.step?.map((displayName, idx) => ({
-          id: explicitMutationId
-            ? deterministicUuid(`${explicitMutationId}:step:${idx}:${displayName.trim()}`)
-            : randomUUID(),
-          displayName: displayName.trim(),
-          isChecked: false,
-        }))
-        const taskValue: PersonalTaskValue = {
-          title,
-          status: 'notStarted',
-          ...(personalTarget.listId
-            ? { listId: personalTarget.listId }
-            : {}),
-          ...(values.important
-            ? { importance: 'high' }
-            : values.low
-              ? { importance: 'low' }
-              : {}),
-          ...(values.note
-            ? {
-                body: { content: values.note, contentType: 'text' },
-              }
-            : {}),
-          ...(values.due
-            ? {
-                dueDateTime: {
-                  dateTime: values.due.trim(),
-                },
-              }
-            : {}),
-          ...(steps?.length
-            ? { checklistItems: steps }
-            : {}),
-          ...(links.length
-            ? { linkedResources: links }
-            : {}),
-          ...(tags?.length
-            ? { tags }
-            : {}),
-        }
-        const result = await client.createPersonalTask(taskValue, {
-          ...(stableTaskId
-            ? { taskId: stableTaskId }
-            : {}),
-          ...(explicitMutationId
-            ? { mutationId: explicitMutationId }
-            : {}),
-        })
-        emit(
-          { scope: 'personal', record: result.record },
-          `已创建个人待办: ${formatPersonalTaskSummary(result.record)}`,
-        )
-        return 0
-      }
-
-      if (command === 'start') {
-        const idOrPrefix = positionals[1]
-        if (!idOrPrefix)
-          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo start <id>')
-        const { snapshot } = await client.getPersonalSnapshot()
-        const scopedTasks = scopePersonalTasks(snapshot, personalTarget)
-        const result = await client.updatePersonalTask(idOrPrefix, { status: 'inProgress' }, { scopedTasks })
-        emit({ scope: 'personal', record: result.record }, `已开始: ${formatPersonalTaskSummary(result.record)}`)
-        return 0
-      }
-
-      if (command === 'wait') {
-        const idOrPrefix = positionals[1]
-        if (!idOrPrefix)
-          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo wait <id> [--note-append ...] [--link ...]')
-        const links = buildLinks(values.link, values['link-title'])
-        const { snapshot } = await client.getPersonalSnapshot()
-        const scopedTasks = scopePersonalTasks(snapshot, personalTarget)
-        const result = await client.updatePersonalTask(idOrPrefix, {
-          status: 'waitingOnOthers',
-          ...(values['note-append']
-            ? { noteAppend: values['note-append'] }
-            : {}),
-          ...(links.length
-            ? { addLinks: links }
-            : {}),
-        }, { scopedTasks })
-        emit({ scope: 'personal', record: result.record }, `已提交待验收: ${formatPersonalTaskSummary(result.record)}`)
-        return 0
-      }
-
-      if (command === 'done') {
-        const idOrPrefix = positionals[1]
-        if (!idOrPrefix)
-          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo done <id> [--note-append ...] [--link ...]')
-        const links = buildLinks(values.link, values['link-title'])
-        const { snapshot } = await client.getPersonalSnapshot()
-        const scopedTasks = scopePersonalTasks(snapshot, personalTarget)
-        const result = await client.updatePersonalTask(idOrPrefix, {
-          status: 'completed',
-          ...(values['note-append']
-            ? { noteAppend: values['note-append'] }
-            : {}),
-          ...(links.length
-            ? { addLinks: links }
-            : {}),
-        }, { scopedTasks })
-        emit({ scope: 'personal', record: result.record }, `已完成: ${formatPersonalTaskSummary(result.record)}`)
-        return 0
-      }
-
-      if (command === 'update') {
-        const idOrPrefix = positionals[1]
-        if (!idOrPrefix)
-          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo update <id> [...]')
-        if (values.assign !== undefined)
-          throw new YunleTodoError(400, 'invalid_args', '个人待办不支持 --assign')
-        const links = buildLinks(values.link, values['link-title'])
-        const importance = values.important
-          ? 'high'
-          : values.low
-            ? 'low'
-            : values.normal
-              ? 'normal'
-              : undefined
-        const dueDateTime = values.due !== undefined
-          ? (values.due === 'none'
-              ? null
-              : {
-                  dateTime: values.due.trim(),
-                })
-          : undefined
-        const { snapshot } = await client.getPersonalSnapshot()
-        const scopedTasks = scopePersonalTasks(snapshot, personalTarget)
-        const result = await client.updatePersonalTask(idOrPrefix, {
-          ...(values.title !== undefined
-            ? { title: values.title }
-            : {}),
-          ...(values.status !== undefined
-            ? {
-                status: parseTodoStatus(values.status),
-              }
-            : {}),
-          ...(importance !== undefined
-            ? { importance }
-            : {}),
-          ...(values['note-append'] !== undefined
-            ? { noteAppend: values['note-append'] }
-            : {}),
-          ...(values['note-replace'] !== undefined
-            ? { noteReplace: values['note-replace'] }
-            : {}),
-          ...(dueDateTime !== undefined
-            ? { dueDateTime }
-            : {}),
-          ...(links.length
-            ? { addLinks: links }
-            : {}),
-          ...(values['tag-add']?.length
-            ? { addTags: values['tag-add'] }
-            : {}),
-          ...(values['tag-remove']?.length
-            ? { removeTags: values['tag-remove'] }
-            : {}),
-        }, { scopedTasks })
-        emit({ scope: 'personal', record: result.record }, `已更新: ${formatPersonalTaskSummary(result.record)}`)
-        return 0
-      }
-
-      if (command === 'step') {
-        const idOrPrefix = positionals[1]
-        const action = positionals[2]
-        const arg = positionals.slice(3).join(' ').trim()
-        if (!idOrPrefix || !action || !arg)
-          throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo step <id> add|check|uncheck|remove <text|stepIdOrIndex>')
-        const { snapshot } = await client.getPersonalSnapshot()
-        const scopedTasks = scopePersonalTasks(snapshot, personalTarget)
-        if (action === 'add') {
-          const result = await client.updatePersonalTask(idOrPrefix, {
-            addSteps: [arg],
-          }, { scopedTasks })
-          emit({ scope: 'personal', record: result.record }, `已添加子步骤: ${formatPersonalTaskSummary(result.record)}`)
-          return 0
-        }
-        if (action !== 'check' && action !== 'uncheck' && action !== 'remove')
-          throw new YunleTodoError(400, 'invalid_args', `未知的子步骤操作: ${action}（可选: add | check | uncheck | remove）`)
-        const task = findPersonalTaskByIdOrPrefix(scopedTasks, idOrPrefix)
-        const targetStep = resolvePersonalStepTarget(task, arg)
-        const result = await client.updatePersonalTask(
-          task.id,
-          action === 'remove'
-            ? (targetStep.stepId
-                ? {
-                    removeStepIds: [targetStep.stepId],
-                  }
-                : {
-                    removeStepIndices: [targetStep.stepIndex],
-                  })
-            : {
-                toggleSteps: [
-                  {
-                    ...(targetStep.stepId
-                      ? { stepId: targetStep.stepId }
-                      : { stepIndex: targetStep.stepIndex }),
-                    isChecked: action === 'check',
-                  },
-                ],
-              },
-          {
-            scopedTasks: [task],
-          },
-        )
-        emit({ scope: 'personal', record: result.record }, `已更新子步骤: ${formatPersonalTaskSummary(result.record)}`)
-        return 0
-      }
-
-      if (command === 'delete' || command === 'rm') {
-        const idOrPrefix = positionals[1]
-        if (!idOrPrefix)
-          throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo delete <id> [--mutation-id <uuid>]')
-        const { snapshot } = await client.getPersonalSnapshot()
-        const scopedTasks = scopePersonalTasks(snapshot, personalTarget)
-        const result = await client.deletePersonalTask(idOrPrefix, {
-          scopedTasks,
-          ...(values['mutation-id']
-            ? { mutationId: values['mutation-id'] }
-            : {}),
-        })
-        const deletedTitle = result.deletedTask.value?.title ?? result.deletedTask.id
-        emit(
-          { scope: 'personal', record: result.record, deletedTask: result.deletedTask },
-          `已删除个人待办: ${deletedTitle} (${result.deletedTask.id})`,
-        )
-        return 0
-      }
-
-      throw new YunleTodoError(400, 'unknown_command', `未知命令: ${command}。运行 ylf-todo --help 查看帮助。`)
-    }
-
-    const binding = sharedBinding!
+    const adapter = createTaskAdapter(client, target)
+    const showListLabel = target.scope === 'personal' && !target.inbox && !target.listId
 
     if (command === 'tasks') {
-      const snapResult = await client.getSharedListSnapshot(binding.sharedListId)
-      if (!snapResult.modified)
-        throw new YunleTodoError(500, 'unexpected_not_modified', '未能获取共享清单快照')
-      const snapshot = snapResult.snapshot
-      let tasks = snapshot.tasks.filter(t => t.value !== null && t.deletedAt === null)
-      if (binding.tag)
-        tasks = filterTasksByTag(tasks, binding.tag)
-      if (!values.all && !values.status)
-        tasks = tasks.filter(t => t.value?.status !== 'completed')
-      if (values.status) {
-        const statuses = new Set(values.status.split(',').map(parseTodoStatus))
-        tasks = tasks.filter(t => t.value && statuses.has(t.value.status))
-      }
-      if (values.assignee) {
-        const targetUid = values.assignee === 'me'
-          ? session.uid
-          : values.assignee.trim()
-        tasks = tasks.filter(t => t.value?.assigneeUid === targetUid)
-      }
-      const header = `${snapshot.list.title}${binding.tag
-        ? ` (#${binding.tag})`
-        : ''} · ${tasks.length} 项`
-      const text = tasks.length === 0
-        ? `${header}\n(无匹配待办)`
-        : `${header}\n${tasks.map(formatTaskSummary).join('\n')}`
-      emit({ list: snapshot.list, tag: binding.tag ?? null, tasks }, text)
+      const result = await adapter.listTasks({
+        all: Boolean(values.all),
+        statusCsv: values.status,
+        assignee: values.assignee,
+        currentUid: session.uid,
+      })
+      const text = result.tasks.length === 0
+        ? `${result.header}\n(无匹配待办)`
+        : `${result.header}\n${result.tasks.map(t => formatUnifiedTaskSummary(t, { showListLabel })).join('\n')}`
+      emit(result.json, text)
       return 0
     }
 
@@ -1390,11 +1208,8 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo show <id>')
-      const snapResult = await client.getSharedListSnapshot(binding.sharedListId)
-      if (!snapResult.modified)
-        throw new YunleTodoError(500, 'unexpected_not_modified', '未能获取共享清单快照')
-      const task = findTaskByIdOrPrefix(snapResult.snapshot, idOrPrefix)
-      emit({ list: snapResult.snapshot.list, task }, formatTaskDetail(task))
+      const result = await adapter.getTask(idOrPrefix)
+      emit(result.json, formatUnifiedTaskDetail(result.task))
       return 0
     }
 
@@ -1402,73 +1217,52 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const title = positionals.slice(1).join(' ').trim()
       if (!title)
         throw new YunleTodoError(400, 'invalid_title', '用法: ylf-todo add <title> [...]')
-      const tagInputs: string[] = []
-      if (binding.tag)
-        tagInputs.push(binding.tag)
-      if (values.tag)
-        tagInputs.push(...values.tag)
-      const tags = tagInputs.length > 0
-        ? normalizeTags(tagInputs)
-        : undefined
       const explicitMutationId = values['mutation-id']
         ? assertUuid(values['mutation-id'], 'mutationId')
         : undefined
       const explicitTaskId = values['task-id']
         ? assertUuid(values['task-id'], 'taskId')
         : undefined
-      const stableTaskId = explicitTaskId ?? (explicitMutationId
-        ? deterministicUuid(`${explicitMutationId}:task`)
-        : undefined)
+      const importance = values.important
+        ? 'high'
+        : values.low
+          ? 'low'
+          : undefined
       const links = buildLinks(values.link, values['link-title'], explicitMutationId)
-      const steps = values.step?.map((displayName, idx) => ({
-        id: explicitMutationId
-          ? deterministicUuid(`${explicitMutationId}:step:${idx}:${displayName.trim()}`)
-          : randomUUID(),
-        displayName: displayName.trim(),
-        isChecked: false,
-      }))
-      const taskValue: SharedTaskValue = {
+      const result = await adapter.addTask({
         title,
-        status: 'notStarted',
-        ...(values.important
-          ? { importance: 'high' }
-          : values.low
-            ? { importance: 'low' }
-            : {}),
         ...(values.note
-          ? {
-              body: { content: values.note, contentType: 'text' },
-            }
+          ? { note: values.note }
           : {}),
-        ...(values.due
-          ? {
-              dueDateTime: {
-                dateTime: values.due.trim(),
-              },
-            }
-          : {}),
-        ...(steps?.length
-          ? { checklistItems: steps }
+        ...(values.step?.length
+          ? { steps: values.step }
           : {}),
         ...(links.length
-          ? { linkedResources: links }
+          ? { links }
           : {}),
-        ...(tags?.length
-          ? { tags }
+        ...(values.tag?.length
+          ? { tags: values.tag }
+          : {}),
+        ...(importance
+          ? { importance }
+          : {}),
+        ...(values.due
+          ? { due: values.due }
           : {}),
         ...(values['assign-me']
-          ? { assigneeUid: session.uid }
+          ? { assignMeUid: session.uid }
           : {}),
-      }
-      const result = await client.createSharedTask(binding.sharedListId, taskValue, {
-        ...(stableTaskId
-          ? { taskId: stableTaskId }
+        ...(explicitTaskId
+          ? { taskId: explicitTaskId }
           : {}),
         ...(explicitMutationId
           ? { mutationId: explicitMutationId }
           : {}),
       })
-      emit(result, `已创建待办: ${formatTaskSummary(result.task)}`)
+      const prefix = target.scope === 'personal'
+        ? '已创建个人待办'
+        : '已创建待办'
+      emit(result.json, `${prefix}: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
@@ -1476,13 +1270,13 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo start <id>')
-      const result = await client.updateSharedTask(binding.sharedListId, idOrPrefix, {
+      const result = await adapter.updateTask(idOrPrefix, {
         status: 'inProgress',
-        ...(!values['no-assign']
+        ...(adapter.features.supportsAssignee && !values['no-assign']
           ? { assignUid: session.uid }
           : {}),
       })
-      emit(result, `已开始: ${formatTaskSummary(result.task)}`)
+      emit(result.json, `已开始: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
@@ -1491,7 +1285,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo wait <id> [--note-append ...] [--link ...]')
       const links = buildLinks(values.link, values['link-title'])
-      const result = await client.updateSharedTask(binding.sharedListId, idOrPrefix, {
+      const result = await adapter.updateTask(idOrPrefix, {
         status: 'waitingOnOthers',
         ...(values['note-append']
           ? { noteAppend: values['note-append'] }
@@ -1500,7 +1294,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ? { addLinks: links }
           : {}),
       })
-      emit(result, `已提交待验收: ${formatTaskSummary(result.task)}`)
+      emit(result.json, `已提交待验收: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
@@ -1509,7 +1303,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo done <id> [--note-append ...] [--link ...]')
       const links = buildLinks(values.link, values['link-title'])
-      const result = await client.updateSharedTask(binding.sharedListId, idOrPrefix, {
+      const result = await adapter.updateTask(idOrPrefix, {
         status: 'completed',
         ...(values['note-append']
           ? { noteAppend: values['note-append'] }
@@ -1518,7 +1312,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ? { addLinks: links }
           : {}),
       })
-      emit(result, `已完成: ${formatTaskSummary(result.task)}`)
+      emit(result.json, `已完成: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
@@ -1548,7 +1342,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
                 dateTime: values.due.trim(),
               })
         : undefined
-      const result = await client.updateSharedTask(binding.sharedListId, idOrPrefix, {
+      const result = await adapter.updateTask(idOrPrefix, {
         ...(values.title !== undefined
           ? { title: values.title }
           : {}),
@@ -1582,7 +1376,7 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
           ? { removeTags: values['tag-remove'] }
           : {}),
       })
-      emit(result, `已更新: ${formatTaskSummary(result.task)}`)
+      emit(result.json, `已更新: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
@@ -1592,37 +1386,13 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const arg = positionals.slice(3).join(' ').trim()
       if (!idOrPrefix || !action || !arg)
         throw new YunleTodoError(400, 'invalid_args', '用法: ylf-todo step <id> add|check|uncheck|remove <text|stepIdOrIndex>')
-      if (action === 'add') {
-        const result = await client.updateSharedTask(binding.sharedListId, idOrPrefix, {
-          addSteps: [arg],
-        })
-        emit(result, `已添加子步骤: ${formatTaskSummary(result.task)}`)
-        return 0
-      }
-      if (action !== 'check' && action !== 'uncheck' && action !== 'remove')
+      if (action !== 'add' && action !== 'check' && action !== 'uncheck' && action !== 'remove')
         throw new YunleTodoError(400, 'invalid_args', `未知的子步骤操作: ${action}（可选: add | check | uncheck | remove）`)
-
-      // Resolve positional step index to immutable step.id before issuing the mutation (prevents M4 index shift bug).
-      const snapResult = await client.getSharedListSnapshot(binding.sharedListId)
-      if (!snapResult.modified)
-        throw new YunleTodoError(500, 'unexpected_not_modified', '未能获取共享清单快照')
-      const task = findTaskByIdOrPrefix(snapResult.snapshot, idOrPrefix)
-      const stepId = resolveStepId(task, arg)
-      const result = await client.updateSharedTask(
-        binding.sharedListId,
-        task.id,
-        action === 'remove'
-          ? {
-              removeStepIds: [stepId],
-            }
-          : {
-              toggleSteps: [
-                { stepId, isChecked: action === 'check' },
-              ],
-            },
-        { baseSnapshot: snapResult.snapshot },
-      )
-      emit(result, `已更新子步骤: ${formatTaskSummary(result.task)}`)
+      const result = await adapter.stepTask(idOrPrefix, action, arg)
+      const prefix = action === 'add'
+        ? '已添加子步骤'
+        : '已更新子步骤'
+      emit(result.json, `${prefix}: ${formatUnifiedTaskSummary(result.task)}`)
       return 0
     }
 
@@ -1630,13 +1400,15 @@ export async function runCli(options: RunCliOptions = {}): Promise<number> {
       const idOrPrefix = positionals[1]
       if (!idOrPrefix)
         throw new YunleTodoError(400, 'invalid_id', '用法: ylf-todo delete <id> [--mutation-id <uuid>]')
-      const result = await client.deleteSharedTask(binding.sharedListId, idOrPrefix, {
+      const result = await adapter.deleteTask(idOrPrefix, {
         ...(values['mutation-id']
           ? { mutationId: values['mutation-id'] }
           : {}),
       })
-      const deletedTitle = result.deletedTask.value?.title ?? result.deletedTask.id
-      emit(result, `已删除待办: ${deletedTitle} (${result.deletedTask.id})`)
+      const prefix = target.scope === 'personal'
+        ? '已删除个人待办'
+        : '已删除待办'
+      emit(result.json, `${prefix}: ${result.deletedTask.title} (${result.deletedTask.id})`)
       return 0
     }
 

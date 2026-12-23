@@ -257,32 +257,44 @@ export function projectPersonalTasksForSharedCopy(
 
   for (const item of slice) {
     const src = item.value
+    const cleanTitle = src.title.replaceAll('\u0000', '').trim()
     const projected: SharedTaskValue = {
-      title: src.title.trim().slice(0, 512) || '未命名待办',
+      title: Array.from(cleanTitle).slice(0, 512).join('') || '未命名待办',
       status: src.status,
     }
 
     if (src.importance === 'low' || src.importance === 'normal' || src.importance === 'high')
       projected.importance = src.importance
 
-    const plainNote = extractPlainTextNote(src.body)
+    const plainNote = extractPlainTextNote(src.body).replaceAll('\u0000', '')
     if (typeof src.body === 'object' && src.body?.contentType === 'html' && plainNote)
       omittedSummary.htmlNotesConverted += 1
+    let bodyTrimmed = false
     if (plainNote.trim()) {
+      const noteChars = Array.from(plainNote)
+      let content = plainNote
+      if (noteChars.length > 20_000) {
+        content = `${noteChars.slice(0, 19_999).join('')}…`
+        bodyTrimmed = true
+      }
       projected.body = {
-        content: plainNote.slice(0, 20_000),
+        content,
         contentType: 'text',
       }
     }
 
-    if (src.dueDateTime?.dateTime && !Number.isNaN(Date.parse(src.dueDateTime.dateTime))) {
-      projected.dueDateTime = {
-        dateTime: src.dueDateTime.dateTime,
-        ...(src.dueDateTime.timeZone?.trim()
-          ? {
-              timeZone: src.dueDateTime.timeZone.trim().slice(0, 100),
-            }
-          : {}),
+    if (src.dueDateTime?.dateTime) {
+      const cleanDateTime = src.dueDateTime.dateTime.replaceAll('\u0000', '').trim()
+      if (cleanDateTime && cleanDateTime.length <= 64 && !Number.isNaN(Date.parse(cleanDateTime))) {
+        const cleanTimeZone = src.dueDateTime.timeZone?.replaceAll('\u0000', '').trim()
+        projected.dueDateTime = {
+          dateTime: cleanDateTime,
+          ...(cleanTimeZone
+            ? {
+                timeZone: Array.from(cleanTimeZone).slice(0, 100).join(''),
+              }
+            : {}),
+        }
       }
     }
 
@@ -366,7 +378,7 @@ export function projectPersonalTasksForSharedCopy(
     }
     if (taskTagsTrimmed || fit.tagsDropped)
       omittedSummary.tagsTrimmed += 1
-    if (fit.trimmed)
+    if (bodyTrimmed || fit.trimmed)
       omittedSummary.oversizedTrimmed += 1
 
     projectedTasks.push(fit.fitted)

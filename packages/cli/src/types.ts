@@ -364,6 +364,74 @@ export class YunleTodoError extends Error {
   }
 }
 
+export interface SharedInviteSummary {
+  id: string
+  expiresAt: string
+  maxUses: number
+  useCount: number
+  createdAt: string
+}
+
+export interface CreatedSharedInvite {
+  invite: SharedInviteSummary
+  token: string
+}
+
+export interface ListFeatures {
+  supportsAssignee: boolean
+  supportsAttachments: boolean
+  supportsReminders: boolean
+  supportsRecurrence: boolean
+  supportsMyDay: boolean
+  supportsGroupTags: boolean
+}
+
+export interface TaskPermissions {
+  canEdit: boolean
+  canDelete: boolean
+}
+
+export interface UnifiedTaskPresentation {
+  scope: TodoListScope
+  id: string
+  version: number
+  title: string
+  status: TodoStatus
+  importance: SharedTaskImportance
+  listTitle?: string
+  tags?: string[]
+  assigneeUid?: string | null
+  dueDateTime?: string
+  completedDateTime?: string
+  bodyContent?: string
+  checklistItems?: Array<{ id?: string, displayName: string, isChecked: boolean }>
+  linkedResources?: Array<{ webUrl?: string, displayName?: string }>
+  permissions: TaskPermissions
+}
+
+export interface SharedProjectedTaskItem {
+  taskId: string
+  mutationId: string
+  value: SharedTaskValue
+}
+
+export interface SharedCopyProjectionResult {
+  projectedTasks: SharedProjectedTaskItem[]
+  truncatedCount: number
+  omittedSummary: {
+    completedSkipped: number
+    htmlNotesConverted: number
+    attachmentsStripped: number
+    recurrenceStripped: number
+    remindersStripped: number
+    myDayStripped: number
+    invalidLinksDropped: number
+    tagsTrimmed: number
+    oversizedTrimmed: number
+    oversizedSkipped: number
+  }
+}
+
 export const DEFAULT_AUTH_ORIGIN = 'https://auth.yunle.fun'
 export const DEFAULT_API_ORIGIN = 'https://todo-api.yunle.fun'
 export const DEFAULT_CLIENT_ID = 'todo-cli'

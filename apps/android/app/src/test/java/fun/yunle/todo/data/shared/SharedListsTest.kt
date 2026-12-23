@@ -2,6 +2,7 @@ package `fun`.yunle.todo.data.shared
 
 import `fun`.yunle.todo.data.model.TodoBody
 import `fun`.yunle.todo.data.model.TodoChecklistItem
+import `fun`.yunle.todo.data.model.TodoCloudAttachment
 import `fun`.yunle.todo.data.model.TodoDateTime
 import `fun`.yunle.todo.data.model.TodoImportance
 import `fun`.yunle.todo.data.model.TodoLinkedResource
@@ -493,7 +494,7 @@ class SharedListsTest {
             ),
             updatedAt = "2026-12-14T00:00:00Z",
         )
-        val bodyJustNearLimit = "x".repeat(32580)
+        val bodyJustNearLimit = "中".repeat(10860)
         val nearLimitTask = TodoTaskItem(
             id = "t-near-limit",
             version = 1,
@@ -779,6 +780,68 @@ class SharedListsTest {
         }
         assertEquals("membership_changed", thrown?.code)
         assertFalse(networkCalled)
+    }
+
+    @Test
+    fun copyProjectionPreservesStatusesDueDateTimeAndReportsBodyTruncation() {
+        val tasks = listOf(
+            TodoTaskItem(
+                id = "t-in-progress",
+                version = 1,
+                value = TodoTaskValue(
+                    title = "进行中",
+                    status = TodoStatus.IN_PROGRESS,
+                    dueDateTime = TodoDateTime(dateTime = "2026-12-25T14:30:00", timeZone = "Asia/Shanghai"),
+                    body = TodoBody(content = "a".repeat(20_001), contentType = "text"),
+                    attachments = listOf(
+                        TodoCloudAttachment(
+                            id = "att-1",
+                            name = "secret.png",
+                            contentType = "image/png",
+                            size = 100,
+                            sha256 = "abc",
+                        ),
+                    ),
+                    rawJson = "{}",
+                ),
+                updatedAt = "2026-12-24T00:00:00Z",
+            ),
+            TodoTaskItem(
+                id = "t-waiting",
+                version = 1,
+                value = TodoTaskValue(
+                    title = "待验收",
+                    status = TodoStatus.WAITING_ON_OTHERS,
+                    dueDateTime = TodoDateTime(dateTime = "2026-12-26T09:15:00Z", timeZone = "UTC"),
+                    rawJson = "{}",
+                ),
+                updatedAt = "2026-12-24T00:00:00Z",
+            ),
+            TodoTaskItem(
+                id = "t-deferred",
+                version = 1,
+                value = TodoTaskValue(
+                    title = "已延期",
+                    status = TodoStatus.DEFERRED,
+                    rawJson = "{}",
+                ),
+                updatedAt = "2026-12-24T00:00:00Z",
+            ),
+        )
+
+        val result = SharedCopyProjection.projectPersonalTasks(tasks, timeZoneId = "Asia/Tokyo")
+        assertEquals(listOf("inProgress", "waitingOnOthers", "deferred"), result.included.map { it.value.status })
+        assertEquals("2026-12-25T14:30:00", result.included[0].value.dueDateTime?.dateTime)
+        assertEquals("Asia/Shanghai", result.included[0].value.dueDateTime?.timeZone)
+        assertEquals("2026-12-26T09:15:00Z", result.included[1].value.dueDateTime?.dateTime)
+        assertEquals("UTC", result.included[1].value.dueDateTime?.timeZone)
+        val body = result.included[0].value.body?.content.orEmpty()
+        assertEquals(20_000, body.codePointCount(0, body.length))
+        assertTrue(body.endsWith("…"))
+        assertEquals(1, result.truncatedBodyCount)
+        assertEquals(1, result.droppedAttachmentsCount)
+        assertTrue(result.downgradeSummaryLines.any { it.contains("20,000") })
+        assertTrue(result.downgradeSummaryLines.any { it.contains("附件") })
     }
 
     private class FakeHttpURLConnection(

@@ -12,7 +12,8 @@ Use `ylf-todo` to collaborate on YunLeFun Todo shared project lists without copy
 Always pass `--json` when parsing results programmatically.
 
 - **List accessible shared & personal lists**: `ylf-todo lists --json` (filter with `--shared` or `--personal`)
-- **Create / rename / delete a list**: `ylf-todo list create "<title>" [--personal | --shared]`, `ylf-todo list rename <listId> "<newTitle>"`, `ylf-todo list delete <listId>`
+- **Create / rename / delete / share a list**: `ylf-todo list create "<title>" [--personal | --shared]`, `ylf-todo list rename <listId> "<newTitle>"`, `ylf-todo list delete <listId>`, `ylf-todo list share <personalListId> [--preview]` (always keeps source personal list; never auto-mints invites)
+- **Manage shared invites (explicit request only)**: `ylf-todo invite list [sharedListId]`, `ylf-todo invite create [sharedListId]`, `ylf-todo invite revoke [sharedListId] <inviteId>` (never auto-retry `invite create` on timeout; never paste invite tokens into tasks or repo files)
 - **Bind current repo locally (never commits list IDs)**: `ylf-todo bind <listId> --tag <tag>` (or `--personal` / `--inbox` for personal scope)
 - **Check project todos**: `ylf-todo tasks --json` (add `--all` to include completed, or `--personal` / `--inbox`)
 - **Inspect one task**: `ylf-todo show <idPrefix> --json`

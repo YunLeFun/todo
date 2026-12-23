@@ -19,11 +19,18 @@ ylf-todo lists
 ylf-todo lists --shared
 ylf-todo lists --personal
 
-# 3. 创建 / 管理清单
+# 3. 创建 / 管理 / 分享清单
 ylf-todo list create "个人灵感"
 ylf-todo list create "合作项目" --shared
 ylf-todo list rename <listId> "新名称"
 ylf-todo list delete <listId>
+# 将个人清单按白名单投影复制为共享清单（始终保留原个人清单，不自动签发邀请）：
+ylf-todo list share <personalListId> --preview
+ylf-todo list share <personalListId>
+# 显式管理共享清单邀请链接（签发不自动重试）：
+ylf-todo invite list [sharedListId]
+ylf-todo invite create [sharedListId] --expires-hours 168 --max-uses 20
+ylf-todo invite revoke [sharedListId] <inviteId>
 
 # 4. 在项目根目录建立本机绑定（不修改仓库文件）
 #    默认会检测并记录规范化后的 Git origin remote（如 github.com/yunyoujun/saier），

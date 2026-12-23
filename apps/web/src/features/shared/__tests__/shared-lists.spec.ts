@@ -1106,4 +1106,118 @@ describe('useSharedListsStore', () => {
     sharedStore.setCurrentViewMode('byTag')
     expect(sharedStore.currentViewMode).toBe('byTag')
   })
+
+  it('matches canonical cross-client copy-projection fixtures (statuses, exact dueDateTime, 20k body truncation)', async () => {
+    const fs = await import('node:fs')
+    const path = await import('node:path')
+    const fixturePath = path.resolve(process.cwd(), '../../shared/shared-copy-projection-fixtures.json')
+    const fixtures = JSON.parse(fs.readFileSync(fixturePath, 'utf8')) as {
+      cases: Array<{
+        name: string
+        includeCompleted: boolean
+        input: Array<Record<string, unknown>>
+        expectedStatuses?: string[]
+        expectedDueDateTimes?: Array<{ dateTime: string, timeZone?: string } | null>
+        expectedCompletedSkipped?: number
+        expectedBodyLength?: number
+        expectedBodyEndsWithEllipsis?: boolean
+        expectedOversizedTrimmed?: number
+        expectedCounts?: Record<string, number>
+        expectedTagCount?: number
+        expectedLinkCount?: number
+        expectedChecklistCount?: number
+      }>
+    }
+
+    const toTodoTask = (raw: Record<string, unknown>): TodoTaskItem => ({
+      id: String(raw.id),
+      version: 1,
+      createdAt: null,
+      updatedAt: '2026-12-24T00:00:00Z',
+      value: {
+        title: String(raw.title),
+        status: raw.status as TodoTaskItem['value']['status'],
+        ...(raw.importance
+          ? { importance: raw.importance as TodoTaskItem['value']['importance'] }
+          : {}),
+        ...(raw.dueDateTime
+          ? { dueDateTime: raw.dueDateTime as TodoTaskItem['value']['dueDateTime'] }
+          : {}),
+        ...(raw.body
+          ? { body: raw.body as TodoTaskItem['value']['body'] }
+          : {}),
+        ...(raw.bodyRepeatChar && raw.bodyRepeatCount
+          ? {
+              body: {
+                content: String(raw.bodyRepeatChar).repeat(Number(raw.bodyRepeatCount)),
+                contentType: 'text' as const,
+              },
+            }
+          : {}),
+        ...(raw.attachments
+          ? { attachments: raw.attachments as TodoTaskItem['value']['attachments'] }
+          : {}),
+        ...(raw.recurrence
+          ? { recurrence: raw.recurrence as TodoTaskItem['value']['recurrence'] }
+          : {}),
+        ...(raw.isReminderOn !== undefined
+          ? {
+              isReminderOn: Boolean(raw.isReminderOn),
+            }
+          : {}),
+        ...(raw.reminderDateTime
+          ? { reminderDateTime: raw.reminderDateTime as TodoTaskItem['value']['reminderDateTime'] }
+          : {}),
+        ...(raw.myDayDate
+          ? {
+              myDayDate: String(raw.myDayDate),
+            }
+          : {}),
+        ...(raw.checklistItems
+          ? { checklistItems: raw.checklistItems as TodoTaskItem['value']['checklistItems'] }
+          : {}),
+        ...(raw.linkedResources
+          ? { linkedResources: raw.linkedResources as TodoTaskItem['value']['linkedResources'] }
+          : {}),
+        ...(raw.tags
+          ? { tags: raw.tags as string[] }
+          : {}),
+      },
+    })
+
+    for (const testCase of fixtures.cases) {
+      const res = projectPersonalTasksForSharedCopy(
+        testCase.input.map(toTodoTask),
+        { includeCompleted: testCase.includeCompleted },
+      )
+      if (testCase.expectedStatuses)
+        expect(res.projectedTasks.map(t => t.status), testCase.name).toEqual(testCase.expectedStatuses)
+      if (testCase.expectedDueDateTimes) {
+        expect(
+          res.projectedTasks.map(t => t.dueDateTime ?? null),
+          testCase.name,
+        ).toEqual(testCase.expectedDueDateTimes)
+      }
+      if (testCase.expectedCompletedSkipped !== undefined)
+        expect(res.omittedSummary.completedSkipped, testCase.name).toBe(testCase.expectedCompletedSkipped)
+      if (testCase.expectedBodyLength !== undefined) {
+        const content = res.projectedTasks[0].body?.content ?? ''
+        expect(Array.from(content).length, testCase.name).toBe(testCase.expectedBodyLength)
+        if (testCase.expectedBodyEndsWithEllipsis)
+          expect(content.endsWith('…'), testCase.name).toBe(true)
+      }
+      if (testCase.expectedOversizedTrimmed !== undefined)
+        expect(res.omittedSummary.oversizedTrimmed, testCase.name).toBe(testCase.expectedOversizedTrimmed)
+      if (testCase.expectedCounts) {
+        for (const [k, v] of Object.entries(testCase.expectedCounts))
+          expect(res.omittedSummary[k as keyof typeof res.omittedSummary], `${testCase.name}.${k}`).toBe(v)
+      }
+      if (testCase.expectedTagCount !== undefined)
+        expect(res.projectedTasks[0].tags?.length, testCase.name).toBe(testCase.expectedTagCount)
+      if (testCase.expectedLinkCount !== undefined)
+        expect(res.projectedTasks[0].linkedResources?.length, testCase.name).toBe(testCase.expectedLinkCount)
+      if (testCase.expectedChecklistCount !== undefined)
+        expect(res.projectedTasks[0].checklistItems?.length, testCase.name).toBe(testCase.expectedChecklistCount)
+    }
+  })
 })

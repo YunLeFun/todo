@@ -448,11 +448,16 @@ nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
     var truncatedLinkCount: Int = 0
     var truncatedChecklistCount: Int
     var tagsTrimmedCount: Int = 0
+    var truncatedBodyCount: Int = 0
+    var droppedAttachmentsCount: Int = 0
 
     var downgradeSummaryLines: [String] {
         var lines: [String] = []
         if truncatedTaskCount > 0 {
             lines.append("超出单次 \(SharedCopyProjection.maxCopyTasks) 项复制上限，剩余 \(truncatedTaskCount) 项未纳入本次复制")
+        }
+        if droppedAttachmentsCount > 0 {
+            lines.append("\(droppedAttachmentsCount) 项任务的私有图片附件不会带入共享清单")
         }
         if droppedRecurrenceCount > 0 {
             lines.append("\(droppedRecurrenceCount) 项任务的重复规则与本地提醒不会带入共享清单")
@@ -462,6 +467,9 @@ nonisolated struct SharedCopyProjectionResult: Equatable, Sendable {
         }
         if droppedHtmlBodyCount > 0 {
             lines.append("\(droppedHtmlBodyCount) 项任务的 HTML 备注已转为纯文本")
+        }
+        if truncatedBodyCount > 0 {
+            lines.append("\(truncatedBodyCount) 项任务的备注超过 20,000 个字符，已自动截断")
         }
         if droppedInvalidLinkCount > 0 {
             lines.append("\(droppedInvalidLinkCount) 个非 HTTP(S) 链接或不支持的资源已过滤")
@@ -575,6 +583,7 @@ nonisolated enum SharedCopyProjection {
     static let maxLinkedResources = 20
     static let maxListTitleCodePoints = 200
     static let maxLinkDisplayNameCodePoints = 256
+    static let maxBodyCodePoints = 20_000
 
     static func prefixCodePoints(_ raw: String, limit: Int) -> String {
         guard limit > 0 else { return "" }
@@ -609,9 +618,14 @@ nonisolated enum SharedCopyProjection {
         var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
         var tagsTrimmedCount = 0
+        var truncatedBodyCount = 0
+        var droppedAttachmentsCount = 0
 
         for task in batch {
             let v = task.value
+            if !v.attachments.isEmpty {
+                droppedAttachmentsCount += 1
+            }
             if v.recurrence != nil || v.isReminderOn || v.reminderDateTime != nil {
                 droppedRecurrenceCount += 1
             }
@@ -621,7 +635,7 @@ nonisolated enum SharedCopyProjection {
 
             let rawTitle = sanitizeControlFree(v.title).trimmingCharacters(in: .whitespacesAndNewlines)
             let safeTitle = rawTitle.isEmpty ? "未命名待办" : prefixCodePoints(rawTitle, limit: 512)
-            let status = v.status == .completed ? "completed" : "notStarted"
+            let status = v.status.rawValue
             let importance: String = switch v.importance {
             case .low: "low"
             case .normal: "normal"
@@ -631,17 +645,30 @@ nonisolated enum SharedCopyProjection {
             var bodyValue: SharedTaskBody?
             if let body = v.body {
                 let isHtml = body.contentType.caseInsensitiveCompare("html") == .orderedSame
-                let plain = sanitizeControlFree(extractPlainText(body))
+                var plain = sanitizeControlFree(extractPlainText(body))
                 if !plain.isEmpty {
                     if isHtml {
                         droppedHtmlBodyCount += 1
+                    }
+                    if plain.unicodeScalars.count > maxBodyCodePoints {
+                        plain = prefixCodePoints(plain, limit: maxBodyCodePoints - 1) + "…"
+                        truncatedBodyCount += 1
                     }
                     bodyValue = SharedTaskBody(content: plain, contentType: "text")
                 }
             }
 
             var dueValue: SharedTaskDueDate?
-            if let dueKey = v.dueDateKey {
+            if let rawDue = v.dueDateTime {
+                let cleanDateTime = sanitizeControlFree(rawDue.dateTime).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanDateTime.isEmpty, cleanDateTime.count <= 64, TodoDateUtils.parseLocalDateTime(rawDue) != nil {
+                    let cleanTz = rawDue.timeZone.map { sanitizeControlFree($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                    let safeTz = (cleanTz?.isEmpty == false) ? prefixCodePoints(cleanTz!, limit: 100) : nil
+                    dueValue = SharedTaskDueDate(dateTime: cleanDateTime, timeZone: safeTz)
+                } else if let dueKey = v.dueDateKey {
+                    dueValue = SharedTaskDueDate(dateTime: "\(dueKey)T00:00:00", timeZone: timeZoneIdentifier)
+                }
+            } else if let dueKey = v.dueDateKey {
                 dueValue = SharedTaskDueDate(dateTime: "\(dueKey)T00:00:00", timeZone: timeZoneIdentifier)
             }
 
@@ -753,7 +780,9 @@ nonisolated enum SharedCopyProjection {
             droppedInvalidLinkCount: droppedInvalidLinkCount,
             truncatedLinkCount: truncatedLinkCount,
             truncatedChecklistCount: truncatedChecklistCount,
-            tagsTrimmedCount: tagsTrimmedCount
+            tagsTrimmedCount: tagsTrimmedCount,
+            truncatedBodyCount: truncatedBodyCount,
+            droppedAttachmentsCount: droppedAttachmentsCount
         )
     }
 

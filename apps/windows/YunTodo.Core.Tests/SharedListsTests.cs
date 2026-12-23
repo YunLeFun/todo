@@ -497,4 +497,56 @@ public sealed class SharedListsTests : IAsyncLifetime
             Assert.Equal("产品需求", renameDoc.RootElement.GetProperty("toTag").GetString());
         }
     }
+
+    [Fact]
+    public void CopyProjectionPreservesStatusesDueDateTimeStripsPrivateFieldsAndReportsBodyTruncation()
+    {
+        var tasks = new List<YunTodo.Core.Repository.TodoTaskItem>
+        {
+            new(
+                Id: "t-1",
+                Value: new TodoTaskValue
+                {
+                    Title = "进行中任务",
+                    Status = TodoStatus.InProgress,
+                    Importance = TodoImportance.High,
+                    DueDateTime = new TodoDateTime { DateTime = "2026-12-25T14:30:00", TimeZone = "Asia/Shanghai" },
+                    Body = new TodoBody { Content = new string('a', 20_001), ContentType = "text" },
+                    Attachments = [new TodoCloudAttachment { Id = "att-1", Name = "a.png", ContentType = "image/png", Size = 100, Sha256 = "abc" }],
+                    IsReminderOn = true,
+                    MyDayDate = "2026-12-24",
+                    LinkedResources = [new TodoLinkedResource { Id = "l1", WebUrl = "https://example.com/ok" }, new TodoLinkedResource { Id = "l2", WebUrl = "javascript:alert(1)" }],
+                    ChecklistItems = [new TodoChecklistItem { Id = "dup", DisplayName = "步骤1" }, new TodoChecklistItem { Id = "dup", DisplayName = "步骤2" }],
+                    Tags = ["#t1", "t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11"],
+                },
+                Version: 1,
+                UpdatedAt: "2026-12-24T00:00:00Z"),
+            new(
+                Id: "t-2",
+                Value: new TodoTaskValue { Title = "已完成", Status = TodoStatus.Completed },
+                Version: 1,
+                UpdatedAt: "2026-12-24T00:00:00Z"),
+        };
+
+        var result = SharedCopyProjection.ProjectPersonalTasks(tasks, includeCompleted: false);
+        Assert.Single(result.Included);
+        Assert.Equal(1, result.CompletedSkippedCount);
+        Assert.Equal(1, result.DroppedAttachmentsCount);
+        Assert.Equal(1, result.DroppedRecurrenceCount);
+        Assert.Equal(1, result.DroppedMyDayCount);
+        Assert.Equal(1, result.DroppedInvalidLinkCount);
+        Assert.Equal(1, result.TruncatedBodyCount);
+        Assert.Equal(1, result.TagsTrimmedCount);
+
+        var projected = result.Included[0].Value;
+        Assert.Equal(TodoStatus.InProgress, projected.Status);
+        Assert.Equal("2026-12-25T14:30:00", projected.DueDateTime?.DateTime);
+        Assert.Equal("Asia/Shanghai", projected.DueDateTime?.TimeZone);
+        Assert.Equal(20_000, SharedCopyProjection.CountCodePoints(projected.Body?.Content ?? ""));
+        Assert.EndsWith("…", projected.Body?.Content);
+        Assert.Equal(10, projected.Tags?.Count);
+        Assert.Single(projected.LinkedResources!);
+        Assert.Equal(2, projected.ChecklistItems!.Count);
+        Assert.NotEqual(projected.ChecklistItems[0].Id, projected.ChecklistItems[1].Id);
+    }
 }

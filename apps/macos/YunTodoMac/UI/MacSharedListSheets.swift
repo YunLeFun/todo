@@ -16,6 +16,18 @@ struct MacCreateSharedListSheet: View {
     @State private var includeCompleted: Bool = false
     @State private var isSubmitting: Bool = false
     @State private var errorMessage: String?
+    @State private var pendingCreateId: String = UUID().uuidString.lowercased()
+    @State private var retryPlan: RetryPlan?
+
+    private struct RetryPlan {
+        let uid: String
+        let sessionId: String?
+        let listId: String
+        var listCreated: Bool
+        let title: String
+        let tasks: [SharedProjectedTask]
+        var nextTaskIndex: Int
+    }
 
     init(
         store: SharedListsStore,
@@ -39,6 +51,20 @@ struct MacCreateSharedListSheet: View {
             _selectedSourceListId = State(initialValue: "")
             _title = State(initialValue: "")
         }
+    }
+
+    private var inputsLocked: Bool {
+        isSubmitting || retryPlan?.listCreated == true
+    }
+
+    private var submitButtonTitle: String {
+        if isSubmitting {
+            return "创建中…"
+        }
+        if retryPlan?.listCreated == true {
+            return "重试未完成复制"
+        }
+        return selectedSourceListId.isEmpty ? "创建" : "复制并创建"
     }
 
     var body: some View {
@@ -68,6 +94,13 @@ struct MacCreateSharedListSheet: View {
 
             Form {
                 TextField("共享清单名称", text: $title)
+                    .disabled(inputsLocked)
+                    .onChange(of: title) { _, _ in
+                        if !inputsLocked && retryPlan?.listCreated != true {
+                            retryPlan = nil
+                            pendingCreateId = UUID().uuidString.lowercased()
+                        }
+                    }
 
                 if !personalLists.isEmpty {
                     Picker("从个人清单复制", selection: $selectedSourceListId) {
@@ -76,9 +109,23 @@ struct MacCreateSharedListSheet: View {
                             Text(list.value.title).tag(list.id)
                         }
                     }
+                    .disabled(inputsLocked)
+                    .onChange(of: selectedSourceListId) { _, _ in
+                        if !inputsLocked && retryPlan?.listCreated != true {
+                            retryPlan = nil
+                            pendingCreateId = UUID().uuidString.lowercased()
+                        }
+                    }
 
                     if !selectedSourceListId.isEmpty {
                         Toggle("包含已完成待办", isOn: $includeCompleted)
+                            .disabled(inputsLocked)
+                            .onChange(of: includeCompleted) { _, _ in
+                                if !inputsLocked && retryPlan?.listCreated != true {
+                                    retryPlan = nil
+                                    pendingCreateId = UUID().uuidString.lowercased()
+                                }
+                            }
                         Text("将复制 \(projection.included.count) 项任务（原个人清单保持不变）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -87,6 +134,18 @@ struct MacCreateSharedListSheet: View {
                                 .font(.caption)
                                 .foregroundStyle(TodoColors.importantAmber)
                         }
+                    }
+                }
+
+                if let plan = retryPlan, plan.listCreated, plan.nextTaskIndex < plan.tasks.count {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("共享清单已创建，已复制 \(plan.nextTaskIndex)/\(plan.tasks.count) 项，剩余 \(plan.tasks.count - plan.nextTaskIndex) 项可重试。")
+                            .font(.caption)
+                            .foregroundStyle(TodoColors.importantAmber)
+                        Button("打开已创建的清单") {
+                            Task { await openPartiallyCreated(plan: plan) }
+                        }
+                        .disabled(isSubmitting)
                     }
                 }
 
@@ -101,44 +160,132 @@ struct MacCreateSharedListSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
-                Button(isSubmitting ? "创建中…" : "创建") {
+                    .disabled(isSubmitting)
+                Button(submitButtonTitle) {
                     Task { await submit(tasks: projection.included) }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(isSubmitting || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(
+                    isSubmitting
+                        || (title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && retryPlan?.listCreated != true)
+                )
             }
         }
         .padding(20)
         .frame(width: 460)
     }
 
+    private func isExpectedSessionValid(uid: String, sessionId: String?) -> Bool {
+        store.activeUid == uid && store.activeSessionId == sessionId
+    }
+
+    private func openPartiallyCreated(plan: RetryPlan) async {
+        guard !isSubmitting else { return }
+        guard isExpectedSessionValid(uid: plan.uid, sessionId: plan.sessionId) else {
+            errorMessage = "当前登录账号已变更，无法打开原账号刚创建的清单"
+            return
+        }
+        isSubmitting = true
+        defer { isSubmitting = false }
+        await store.refreshSnapshot(listId: plan.listId, force: true)
+        guard isExpectedSessionValid(uid: plan.uid, sessionId: plan.sessionId) else {
+            errorMessage = "当前登录账号已变更，已取消跳转"
+            return
+        }
+        onCreated(plan.listId)
+        dismiss()
+    }
+
     private func submit(tasks: [SharedProjectedTask]) async {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !isSubmitting else { return }
+        guard !isSubmitting else { return }
+        if let req = request, !isExpectedSessionValid(uid: req.uid, sessionId: req.sessionId) {
+            errorMessage = "当前登录状态已变更，请关闭后重试"
+            return
+        }
+        guard let uid = store.activeUid else {
+            errorMessage = "请先登录云乐坊账号后再创建共享清单"
+            return
+        }
+        let sessionId = store.activeSessionId
+
+        var plan: RetryPlan
+        if let existing = retryPlan, existing.listCreated {
+            guard isExpectedSessionValid(uid: existing.uid, sessionId: existing.sessionId) else {
+                errorMessage = "当前登录账号已变更，已中止重试以免跨账号写入"
+                return
+            }
+            plan = existing
+        } else {
+            let trimmed = title.replacingOccurrences(of: "\u{0000}", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            guard trimmed.unicodeScalars.count <= SharedCopyProjection.maxListTitleCodePoints else {
+                errorMessage = "共享清单名称不能超过 \(SharedCopyProjection.maxListTitleCodePoints) 个字符"
+                return
+            }
+            plan = RetryPlan(
+                uid: uid,
+                sessionId: sessionId,
+                listId: pendingCreateId,
+                listCreated: false,
+                title: trimmed,
+                tasks: tasks,
+                nextTaskIndex: 0
+            )
+            retryPlan = plan
+        }
+
         isSubmitting = true
         defer { isSubmitting = false }
         errorMessage = nil
 
         do {
-            let listId = UUID().uuidString.lowercased()
-            let created = try await store.createSharedListIdempotent(
-                id: listId,
-                title: trimmed
-            )
-            for item in tasks {
-                _ = try? await store.mutateTask(
-                    listId: created.id,
+            if !plan.listCreated {
+                guard isExpectedSessionValid(uid: plan.uid, sessionId: plan.sessionId) else {
+                    errorMessage = "当前登录账号已变更，已中止创建"
+                    return
+                }
+                _ = try await store.createSharedListIdempotent(
+                    id: plan.listId,
+                    title: plan.title,
+                    expectedUid: plan.uid,
+                    expectedSessionId: plan.sessionId
+                )
+                plan.listCreated = true
+                retryPlan = plan
+            }
+
+            while plan.nextTaskIndex < plan.tasks.count {
+                guard isExpectedSessionValid(uid: plan.uid, sessionId: plan.sessionId) else {
+                    errorMessage = "当前登录账号已变更，已中止复制以免写入其他账号"
+                    return
+                }
+                let item = plan.tasks[plan.nextTaskIndex]
+                _ = try await store.mutateTask(
+                    listId: plan.listId,
                     taskId: item.taskId,
                     expectedVersion: 0,
                     value: item.value,
                     mutationId: item.mutationId,
-                    allowVersionConflictQuickRetry: true
+                    expectedUid: plan.uid,
+                    expectedSessionId: plan.sessionId
                 )
+                plan.nextTaskIndex += 1
+                retryPlan = plan
             }
-            onCreated(created.id)
+
+            await store.refreshSnapshot(listId: plan.listId, force: true)
+            guard isExpectedSessionValid(uid: plan.uid, sessionId: plan.sessionId) else {
+                errorMessage = "当前登录账号已变更，已取消跳转"
+                return
+            }
+            onCreated(plan.listId)
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            if plan.listCreated && plan.nextTaskIndex < plan.tasks.count {
+                errorMessage = "共享清单已创建，已复制 \(plan.nextTaskIndex)/\(plan.tasks.count) 项，失败原因：\(error.localizedDescription)"
+            } else {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 }

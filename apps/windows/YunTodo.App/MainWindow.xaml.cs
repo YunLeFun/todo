@@ -6229,10 +6229,78 @@ public sealed partial class MainWindow : Window
         }
 
         var box = new TextBox { Header = "共享清单名称", PlaceholderText = "周末采买 / 项目协同" };
+        var personalLists = ViewModel.CustomLists.ToList();
+        var allPersonalTasks = ViewModel.GetAllTasksSnapshot();
+        var sourceCombo = new ComboBox { Header = "从个人清单复制（可选）", HorizontalAlignment = HorizontalAlignment.Stretch };
+        sourceCombo.Items.Add(new ComboBoxItem { Content = "创建空白共享清单", Tag = "" });
+        foreach (var list in personalLists)
+            sourceCombo.Items.Add(new ComboBoxItem { Content = list.Title, Tag = list.Id });
+        sourceCombo.SelectedIndex = 0;
+
+        var includeCompletedBox = new CheckBox { Content = "包含已完成待办", Visibility = Visibility.Collapsed };
+        var previewText = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap,
+            Opacity = 0.85,
+            FontSize = 12,
+            Visibility = Visibility.Collapsed,
+        };
+        var lastAutoTitle = "";
+        SharedCopyProjectionResult? currentProjection = null;
+
+        void RefreshPreview()
+        {
+            var selectedId = (sourceCombo.SelectedItem as ComboBoxItem)?.Tag as string ?? "";
+            if (string.IsNullOrEmpty(selectedId))
+            {
+                includeCompletedBox.Visibility = Visibility.Collapsed;
+                previewText.Visibility = Visibility.Collapsed;
+                currentProjection = null;
+                if (string.Equals(box.Text, lastAutoTitle, StringComparison.Ordinal))
+                {
+                    box.Text = "";
+                    lastAutoTitle = "";
+                }
+                return;
+            }
+
+            includeCompletedBox.Visibility = Visibility.Visible;
+            var sourceList = personalLists.FirstOrDefault(l => string.Equals(l.Id, selectedId, StringComparison.OrdinalIgnoreCase));
+            if (sourceList is not null && (string.IsNullOrWhiteSpace(box.Text) || string.Equals(box.Text, lastAutoTitle, StringComparison.Ordinal)))
+            {
+                lastAutoTitle = SharedCopyProjection.BuildSharedCopyTitle(sourceList.Title);
+                box.Text = lastAutoTitle;
+            }
+
+            var sourceTasks = allPersonalTasks
+                .Where(t => string.Equals(t.ListId, selectedId, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            currentProjection = SharedCopyProjection.ProjectPersonalTasks(
+                sourceTasks,
+                includeCompleted: includeCompletedBox.IsChecked == true);
+            var lines = new List<string> { $"预计复制 {currentProjection.Included.Count} 项待办（原个人清单保持不变）" };
+            lines.AddRange(currentProjection.DowngradeSummaryLines.Select(line => $"· {line}"));
+            previewText.Text = string.Join("\n", lines);
+            previewText.Visibility = Visibility.Visible;
+        }
+
+        sourceCombo.SelectionChanged += (_, _) => RefreshPreview();
+        includeCompletedBox.Checked += (_, _) => RefreshPreview();
+        includeCompletedBox.Unchecked += (_, _) => RefreshPreview();
+
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(box);
+        if (personalLists.Count > 0)
+        {
+            panel.Children.Add(sourceCombo);
+            panel.Children.Add(includeCompletedBox);
+            panel.Children.Add(previewText);
+        }
+
         var dialog = new ContentDialog
         {
             Title = "新建共享协作清单",
-            Content = box,
+            Content = panel,
             PrimaryButtonText = "创建",
             CloseButtonText = "取消",
             DefaultButton = ContentDialogButton.Primary,
@@ -6242,9 +6310,12 @@ public sealed partial class MainWindow : Window
         if (await dialog.ShowAsync() == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(box.Text))
         {
             var deploymentKey = _app.Deployment.DeploymentKey;
+            var tasksToCopy = currentProjection?.Included ?? [];
+            SharedListSummary? created = null;
+            var copiedCount = 0;
             try
             {
-                var created = await _app.SharedApiClient.CreateSharedListAsync(
+                created = await _app.SharedApiClient.CreateSharedListAsync(
                     id: Guid.NewGuid().ToString("D").ToLowerInvariant(),
                     title: box.Text.Trim(),
                     displayName: ViewModel.AccountDisplayName,
@@ -6252,6 +6323,21 @@ public sealed partial class MainWindow : Window
                     avatarUrl: ViewModel.AccountAvatarUrl);
                 if (!IsCurrentPersonalAccount(deploymentKey, subject))
                     return;
+
+                foreach (var item in tasksToCopy)
+                {
+                    if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                        return;
+                    await _app.SharedApiClient.MutateTaskAsync(
+                        listId: created.Id,
+                        mutationId: item.MutationId,
+                        taskId: item.TaskId,
+                        membershipInstanceId: created.MembershipInstanceId,
+                        expectedVersion: 0,
+                        value: item.Value,
+                        expectedSubject: subject);
+                    copiedCount++;
+                }
 
                 await RefreshSharedListsAsync();
                 if (!IsCurrentPersonalAccount(deploymentKey, subject))
@@ -6276,8 +6362,17 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                if (IsCurrentPersonalAccount(deploymentKey, subject))
+                if (!IsCurrentPersonalAccount(deploymentKey, subject))
+                    return;
+                if (created is not null && copiedCount < tasksToCopy.Count)
+                {
+                    ViewModel.StatusBannerMessage = $"共享清单已创建，已复制 {copiedCount}/{tasksToCopy.Count} 项，失败原因：{ex.Message}";
+                    await RefreshSharedListsAsync();
+                }
+                else
+                {
                     ViewModel.StatusBannerMessage = $"创建共享清单失败：{ex.Message}";
+                }
             }
         }
     }

@@ -1,5 +1,7 @@
+export * from './adapter.js'
 export * from './cli.js'
 export * from './client.js'
+export * from './copy-projection.js'
 export * from './oauth.js'
 export * from './storage.js'
 export * from './types.js'

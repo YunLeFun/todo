@@ -1,0 +1,117 @@
+{
+  "version": 1,
+  "description": "Canonical cross-client copy-projection fixtures (personal tasks -> shared list allowlist).",
+  "cases": [
+    {
+      "name": "preserves-all-active-statuses-and-exact-due-datetime",
+      "includeCompleted": false,
+      "input": [
+        {
+          "id": "10000000-0000-4000-8000-000000000001",
+          "title": "未开始任务",
+          "status": "notStarted",
+          "importance": "low",
+          "dueDateTime": { "dateTime": "2026-12-25T14:30:00", "timeZone": "Asia/Shanghai" }
+        },
+        {
+          "id": "10000000-0000-4000-8000-000000000002",
+          "title": "进行中任务",
+          "status": "inProgress",
+          "importance": "high",
+          "dueDateTime": { "dateTime": "2026-12-26T09:15:00Z", "timeZone": "UTC" }
+        },
+        {
+          "id": "10000000-0000-4000-8000-000000000003",
+          "title": "待验收任务",
+          "status": "waitingOnOthers",
+          "importance": "normal"
+        },
+        {
+          "id": "10000000-0000-4000-8000-000000000004",
+          "title": "已延期任务",
+          "status": "deferred"
+        },
+        {
+          "id": "10000000-0000-4000-8000-000000000005",
+          "title": "已完成任务",
+          "status": "completed"
+        }
+      ],
+      "expectedStatuses": ["notStarted", "inProgress", "waitingOnOthers", "deferred"],
+      "expectedDueDateTimes": [
+        { "dateTime": "2026-12-25T14:30:00", "timeZone": "Asia/Shanghai" },
+        { "dateTime": "2026-12-26T09:15:00Z", "timeZone": "UTC" },
+        null,
+        null
+      ],
+      "expectedCompletedSkipped": 1
+    },
+    {
+      "name": "preserves-completed-when-included",
+      "includeCompleted": true,
+      "input": [
+        {
+          "id": "10000000-0000-4000-8000-000000000005",
+          "title": "已完成任务",
+          "status": "completed"
+        }
+      ],
+      "expectedStatuses": ["completed"],
+      "expectedCompletedSkipped": 0
+    },
+    {
+      "name": "truncates-20001-codepoint-body-and-reports-loss",
+      "includeCompleted": false,
+      "input": [
+        {
+          "id": "20000000-0000-4000-8000-000000000001",
+          "title": "超长纯文本备注",
+          "status": "notStarted",
+          "bodyRepeatChar": "a",
+          "bodyRepeatCount": 20001
+        }
+      ],
+      "expectedBodyLength": 20000,
+      "expectedBodyEndsWithEllipsis": true,
+      "expectedOversizedTrimmed": 1
+    },
+    {
+      "name": "strips-private-fields-converts-html-dedupes-steps-filters-links-and-trims-tags",
+      "includeCompleted": false,
+      "input": [
+        {
+          "id": "30000000-0000-4000-8000-000000000001",
+          "title": "混合降级任务",
+          "status": "inProgress",
+          "body": { "content": "<p>Hello<br>World</p>", "contentType": "html" },
+          "attachments": [{ "id": "att-1", "name": "secret.png" }],
+          "recurrence": { "pattern": { "type": "daily", "interval": 1 } },
+          "isReminderOn": true,
+          "reminderDateTime": { "dateTime": "2026-12-25T09:00:00Z", "timeZone": "UTC" },
+          "myDayDate": "2026-12-24",
+          "checklistItems": [
+            { "id": "dup", "displayName": "步骤 1", "isChecked": false },
+            { "id": "dup", "displayName": "步骤 2", "isChecked": true }
+          ],
+          "linkedResources": [
+            { "id": "l1", "webUrl": "https://example.com/ok", "displayName": "OK" },
+            { "id": "l2", "webUrl": "javascript:alert(1)", "displayName": "Bad" }
+          ],
+          "tags": ["#Tag1", "tag1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11"]
+        }
+      ],
+      "expectedCounts": {
+        "htmlNotesConverted": 1,
+        "attachmentsStripped": 1,
+        "recurrenceStripped": 1,
+        "remindersStripped": 1,
+        "myDayStripped": 1,
+        "invalidLinksDropped": 1,
+        "tagsTrimmed": 1
+      },
+      "expectedTagCount": 10,
+      "expectedLinkCount": 1,
+      "expectedChecklistCount": 2
+    }
+  ]
+}

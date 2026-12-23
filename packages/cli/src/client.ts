@@ -1,4 +1,5 @@
 import type {
+  CreatedSharedInvite,
   PersonalListGroupRef,
   PersonalListRecord,
   PersonalListSummary,
@@ -11,6 +12,7 @@ import type {
   PersonalTaskRecord,
   PersonalTaskValue,
   SafeTaskUpdateSpec,
+  SharedInviteSummary,
   SharedListSnapshot,
   SharedListSnapshotResult,
   SharedListSummary,
@@ -1014,6 +1016,57 @@ export class YunleTodoClient {
   async deleteSharedList(listId: string): Promise<{ ok: true }> {
     const id = assertUuid(listId, 'listId')
     const { response } = await this.request(`/v1/shared-lists/${id}`, {
+      method: 'DELETE',
+    })
+    if (!response.ok)
+      throw await this.parseError(response)
+    return await response.json() as { ok: true }
+  }
+
+  async listSharedInvites(listId: string): Promise<{ invites: SharedInviteSummary[] }> {
+    const id = assertUuid(listId, 'listId')
+    const { response } = await this.request(`/v1/shared-lists/${id}/invites`, {
+      method: 'GET',
+    })
+    if (!response.ok)
+      throw await this.parseError(response)
+    return await response.json() as { invites: SharedInviteSummary[] }
+  }
+
+  /**
+   * Create a shared list invite link. Intentionally NEVER auto-retried on errors/timeouts
+   * because each call mints a distinct random token (max 5 active invites per list).
+   */
+  async createSharedInvite(
+    listId: string,
+    options: { expiresInHours?: number, maxUses?: number } = {},
+  ): Promise<CreatedSharedInvite> {
+    const id = assertUuid(listId, 'listId')
+    const payload: Record<string, number> = {}
+    if (options.expiresInHours !== undefined) {
+      if (!Number.isInteger(options.expiresInHours) || options.expiresInHours < 1 || options.expiresInHours > 720)
+        throw new YunleTodoError(400, 'invalid_args', 'expiresInHours 必须是 1 到 720 之间的整数')
+      payload.expiresInHours = options.expiresInHours
+    }
+    if (options.maxUses !== undefined) {
+      if (!Number.isInteger(options.maxUses) || options.maxUses < 1 || options.maxUses > 50)
+        throw new YunleTodoError(400, 'invalid_args', 'maxUses 必须是 1 到 50 之间的整数')
+      payload.maxUses = options.maxUses
+    }
+    const { response } = await this.request(`/v1/shared-lists/${id}/invites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    })
+    if (!response.ok)
+      throw await this.parseError(response)
+    return await response.json() as CreatedSharedInvite
+  }
+
+  async revokeSharedInvite(listId: string, inviteId: string): Promise<{ ok: true }> {
+    const id = assertUuid(listId, 'listId')
+    const invId = assertUuid(inviteId, 'inviteId')
+    const { response } = await this.request(`/v1/shared-lists/${id}/invites/${invId}`, {
       method: 'DELETE',
     })
     if (!response.ok)

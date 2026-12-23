@@ -231,11 +231,16 @@ data class SharedCopyProjectionResult(
     val truncatedLinkCount: Int = 0,
     val truncatedChecklistCount: Int,
     val tagsTrimmedCount: Int = 0,
+    val truncatedBodyCount: Int = 0,
+    val droppedAttachmentsCount: Int = 0,
 ) {
     val downgradeSummaryLines: List<String>
         get() = buildList {
             if (truncatedTaskCount > 0) {
                 add("超出单次 ${SharedCopyProjection.MAX_COPY_TASKS} 项复制上限，剩余 $truncatedTaskCount 项未纳入本次复制")
+            }
+            if (droppedAttachmentsCount > 0) {
+                add("${droppedAttachmentsCount} 项任务的私有图片附件不会带入共享清单")
             }
             if (droppedRecurrenceCount > 0) {
                 add("${droppedRecurrenceCount} 项任务的重复规则与本地提醒不会带入共享清单")
@@ -245,6 +250,9 @@ data class SharedCopyProjectionResult(
             }
             if (droppedHtmlBodyCount > 0) {
                 add("${droppedHtmlBodyCount} 项任务的 HTML 备注已转为纯文本")
+            }
+            if (truncatedBodyCount > 0) {
+                add("${truncatedBodyCount} 项任务的备注超过 20,000 个字符，已自动截断")
             }
             if (droppedInvalidLinkCount > 0) {
                 add("${droppedInvalidLinkCount} 个非 HTTP(S) 链接或不支持的资源已过滤")
@@ -368,6 +376,7 @@ object SharedCopyProjection {
     const val MAX_LINKED_RESOURCES = 20
     const val MAX_LIST_TITLE_CODE_POINTS = 200
     const val MAX_LINK_DISPLAY_NAME_CODE_POINTS = 256
+    const val MAX_BODY_CODE_POINTS = 20_000
 
     fun prefixCodePoints(raw: String, limit: Int): String {
         if (limit <= 0 || raw.isEmpty()) return ""
@@ -404,9 +413,14 @@ object SharedCopyProjection {
         var truncatedLinkCount = 0
         var truncatedChecklistCount = 0
         var tagsTrimmedCount = 0
+        var truncatedBodyCount = 0
+        var droppedAttachmentsCount = 0
 
         for (task in batch) {
             val v = task.value
+            if (v.attachments.isNotEmpty()) {
+                droppedAttachmentsCount += 1
+            }
             if (v.recurrence != null || v.isReminderOn || v.reminderDateTime != null) {
                 droppedRecurrenceCount += 1
             }
@@ -416,7 +430,7 @@ object SharedCopyProjection {
 
             val rawTitle = v.title.replace("\u0000", "").trim()
             val safeTitle = if (rawTitle.isEmpty()) "未命名待办" else prefixCodePoints(rawTitle, 512)
-            val status = if (v.status == TodoStatus.COMPLETED) "completed" else "notStarted"
+            val status = v.status.wireValue
             val importance = when (v.importance) {
                 TodoImportance.LOW -> "low"
                 TodoImportance.NORMAL -> "normal"
@@ -425,16 +439,34 @@ object SharedCopyProjection {
 
             val bodyValue = v.body?.let { body ->
                 val isHtml = body.contentType.equals("html", ignoreCase = true)
-                val plain = extractPlainText(body.content, isHtml).replace("\u0000", "").trim()
+                var plain = extractPlainText(body.content, isHtml).replace("\u0000", "").trim()
                 if (plain.isEmpty()) {
                     null
                 } else {
                     if (isHtml) droppedHtmlBodyCount += 1
+                    if (plain.codePointCount(0, plain.length) > MAX_BODY_CODE_POINTS) {
+                        plain = prefixCodePoints(plain, MAX_BODY_CODE_POINTS - 1) + "…"
+                        truncatedBodyCount += 1
+                    }
                     SharedTaskBody(content = plain, contentType = "text")
                 }
             }
 
-            val dueValue = v.dueDateKey?.let { key ->
+            val dueValue = v.dueDateTime?.let { rawDue ->
+                val cleanDateTime = rawDue.dateTime.replace("\u0000", "").trim()
+                if (cleanDateTime.isNotEmpty() && cleanDateTime.length <= 64) {
+                    val cleanTz = rawDue.timeZone
+                        ?.replace("\u0000", "")
+                        ?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?.let { prefixCodePoints(it, 100) }
+                    SharedTaskDueDate(dateTime = cleanDateTime, timeZone = cleanTz)
+                } else {
+                    v.dueDateKey?.let { key ->
+                        SharedTaskDueDate(dateTime = "${key}T00:00:00", timeZone = timeZoneId)
+                    }
+                }
+            } ?: v.dueDateKey?.let { key ->
                 SharedTaskDueDate(dateTime = "${key}T00:00:00", timeZone = timeZoneId)
             }
 
@@ -553,6 +585,8 @@ object SharedCopyProjection {
             truncatedLinkCount = truncatedLinkCount,
             truncatedChecklistCount = truncatedChecklistCount,
             tagsTrimmedCount = tagsTrimmedCount,
+            truncatedBodyCount = truncatedBodyCount,
+            droppedAttachmentsCount = droppedAttachmentsCount,
         )
     }
 

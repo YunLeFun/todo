@@ -622,7 +622,7 @@ nonisolated final class SharedListsTests: XCTestCase {
             value: TodoTaskValue(
                 title: "临界体积",
                 status: .notStarted,
-                body: TodoBody(content: String(repeating: "x", count: 32580), contentType: "text"),
+                body: TodoBody(content: String(repeating: "中", count: 10860), contentType: "text"),
                 tags: [
                     "超长标签一二三四五六", "第二个标签名字很长", "第三个标签名字很长", "第四个标签",
                     "第五个标签", "第六个标签", "第七个标签", "第八个标签", "第九个标签", "第十个标签",
@@ -870,6 +870,58 @@ nonisolated final class SharedListsTests: XCTestCase {
             XCTAssertEqual(error.code, "membership_changed")
         }
         XCTAssertFalse(networkCalled)
+    }
+
+    func testCopyProjectionPreservesStatusesDueDateTimeAndReportsBodyTruncation() {
+        let tasks: [TodoTaskItem] = [
+            TodoTaskItem(
+                id: "t-in-progress",
+                version: 1,
+                value: TodoTaskValue(
+                    title: "进行中",
+                    status: .inProgress,
+                    body: TodoBody(content: String(repeating: "a", count: 20_001), contentType: "text"),
+                    dueDateTime: TodoDateTime(dateTime: "2026-12-25T14:30:00", timeZone: "Asia/Shanghai"),
+                    attachments: [TodoCloudAttachment(id: "att-1", name: "secret.png", contentType: "image/png", size: 100, sha256: "abc")],
+                    rawJson: "{}"
+                ),
+                updatedAt: "2026-12-24T00:00:00Z"
+            ),
+            TodoTaskItem(
+                id: "t-waiting",
+                version: 1,
+                value: TodoTaskValue(
+                    title: "待验收",
+                    status: .waitingOnOthers,
+                    dueDateTime: TodoDateTime(dateTime: "2026-12-26T09:15:00Z", timeZone: "UTC"),
+                    rawJson: "{}"
+                ),
+                updatedAt: "2026-12-24T00:00:00Z"
+            ),
+            TodoTaskItem(
+                id: "t-deferred",
+                version: 1,
+                value: TodoTaskValue(
+                    title: "已延期",
+                    status: .deferred,
+                    rawJson: "{}"
+                ),
+                updatedAt: "2026-12-24T00:00:00Z"
+            ),
+        ]
+
+        let result = SharedCopyProjection.projectPersonalTasks(tasks, timeZoneIdentifier: "Asia/Tokyo")
+        XCTAssertEqual(result.included.map(\.value.status), ["inProgress", "waitingOnOthers", "deferred"])
+        XCTAssertEqual(result.included[0].value.dueDateTime?.dateTime, "2026-12-25T14:30:00")
+        XCTAssertEqual(result.included[0].value.dueDateTime?.timeZone, "Asia/Shanghai")
+        XCTAssertEqual(result.included[1].value.dueDateTime?.dateTime, "2026-12-26T09:15:00Z")
+        XCTAssertEqual(result.included[1].value.dueDateTime?.timeZone, "UTC")
+        XCTAssertEqual(result.included[0].value.body?.content.unicodeScalars.count, 20_000)
+        XCTAssertTrue(result.included[0].value.body?.content.hasSuffix("…") == true)
+        XCTAssertEqual(result.truncatedBodyCount, 1)
+        XCTAssertEqual(result.droppedAttachmentsCount, 1)
+        XCTAssertTrue(result.downgradeSummaryLines.contains { $0.contains("20,000") })
+        XCTAssertTrue(result.downgradeSummaryLines.contains { $0.contains("附件") })
     }
 }
 

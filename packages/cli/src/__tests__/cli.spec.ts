@@ -674,4 +674,297 @@ describe('ylf-todo CLI', () => {
       stdout: () => {},
     })).toBe(0)
   })
+
+  it('rejects cross-scope UUID ambiguity, supports list share --preview/partial failure, and manages invites safely', async () => {
+    const dir = makeTempDir()
+    const repoDir = join(dir, 'untrusted-repo')
+    mkdirSync(repoDir, { recursive: true })
+    writeFileSync(join(repoDir, '.yunle-todo.json'), JSON.stringify({ sharedListId: LIST_ID }))
+
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-1',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const sharedInviteId = '99999999-9999-4999-8999-999999999999'
+    let mutateCount = 0
+    let inviteCreateCount = 0
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/v1/shared-lists') && init?.method === 'GET') {
+        return new Response(JSON.stringify({
+          lists: [
+            {
+              id: LIST_ID,
+              title: '同名共享',
+              ownerUid: 'u1',
+              role: 'owner',
+              membershipInstanceId: MEMBER_ID,
+              listRevision: '1',
+              allowCollaboratorDelete: false,
+              groupTags: [],
+              activeTaskCount: 0,
+              completedTaskCount: 0,
+              memberCount: 1,
+              membersPreview: [],
+              updatedAt: '2026-12-24T00:00:00.000Z',
+            },
+          ],
+        }), { status: 200 })
+      }
+      if (u.endsWith('/v1/shared-lists') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { id?: string, title: string }
+        return new Response(JSON.stringify({
+          list: {
+            id: body.id ?? '88888888-8888-4888-8888-888888888888',
+            title: body.title,
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: MEMBER_ID,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: [],
+            activeTaskCount: 0,
+            completedTaskCount: 0,
+            memberCount: 1,
+            membersPreview: [],
+            updatedAt: '2026-12-24T00:00:00.000Z',
+          },
+        }), { status: 201 })
+      }
+      if (u.includes('/v1/shared-lists/') && u.endsWith('/mutations')) {
+        mutateCount += 1
+        if (mutateCount === 2)
+          return new Response(JSON.stringify({ error: 'service_unavailable', message: 'boom' }), { status: 503 })
+        const body = JSON.parse(String(init?.body)) as { taskId: string, value: Record<string, unknown> }
+        return new Response(JSON.stringify({
+          task: {
+            id: body.taskId,
+            version: 1,
+            value: body.value,
+            createdByUid: 'u1',
+            updatedByUid: 'u1',
+            completedByUid: null,
+            completedAt: null,
+            createdAt: '2026-12-24T00:00:00.000Z',
+            updatedAt: '2026-12-24T00:00:00.000Z',
+            deletedAt: null,
+          },
+          listRevision: '2',
+        }), { status: 200 })
+      }
+      if (u.endsWith(`/v1/shared-lists/${LIST_ID}/invites`) && init?.method === 'POST') {
+        inviteCreateCount += 1
+        return new Response(JSON.stringify({
+          invite: {
+            id: sharedInviteId,
+            expiresAt: '2026-12-31T00:00:00.000Z',
+            maxUses: 10,
+            useCount: 0,
+            createdAt: '2026-12-24T00:00:00.000Z',
+          },
+          token: 'AbCdEfGhIjKlMnOpQrStUvWx',
+        }), { status: 201 })
+      }
+      if (u.endsWith(`/v1/shared-lists/${LIST_ID}/invites`) && init?.method === 'GET') {
+        return new Response(JSON.stringify({
+          invites: [
+            {
+              id: sharedInviteId,
+              expiresAt: '2026-12-31T00:00:00.000Z',
+              maxUses: 10,
+              useCount: 0,
+              createdAt: '2026-12-24T00:00:00.000Z',
+            },
+          ],
+        }), { status: 200 })
+      }
+      if (u.endsWith(`/v1/shared-lists/${LIST_ID}/invites/${sharedInviteId}`) && init?.method === 'DELETE')
+        return new Response(JSON.stringify({ ok: true }), { status: 200 })
+      if (u.endsWith('/v1/todos/export')) {
+        return new Response(JSON.stringify({
+          format: 'yunlefun/todo-backup',
+          version: 1,
+          exportedAt: '2026-12-24T00:00:00.000Z',
+          records: [
+            {
+              id: LIST_ID,
+              kind: 'list',
+              version: 1,
+              value: { title: '同名个人' },
+              updatedAt: '2026-12-24T00:00:00.000Z',
+              deletedAt: null,
+            },
+            {
+              id: 'aaaa1111-0000-4000-8000-000000000001',
+              kind: 'task',
+              version: 1,
+              value: { title: '任务 1', status: 'inProgress', listId: LIST_ID },
+              updatedAt: '2026-12-24T00:00:00.000Z',
+              deletedAt: null,
+            },
+            {
+              id: 'aaaa2222-0000-4000-8000-000000000002',
+              kind: 'task',
+              version: 1,
+              value: { title: '任务 2', status: 'waitingOnOthers', listId: LIST_ID },
+              updatedAt: '2026-12-24T00:00:00.000Z',
+              deletedAt: null,
+            },
+          ],
+        }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+    const out: string[] = []
+    const err: string[] = []
+
+    expect(await runCli({
+      argv: ['list', 'rename', LIST_ID, '新名'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('ambiguous_list_id')
+    err.length = 0
+    expect(await runCli({
+      argv: ['list', 'delete', LIST_ID],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('ambiguous_list_id')
+    err.length = 0
+    expect(await runCli({
+      argv: ['bind', LIST_ID],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('ambiguous_list_id')
+
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'list',
+        'share',
+        LIST_ID,
+        '--preview',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const previewJson = JSON.parse(out.join('\n')) as { preview: boolean, includedCount: number, sourcePreserved: boolean }
+    expect(previewJson.preview).toBe(true)
+    expect(previewJson.includedCount).toBe(2)
+    expect(previewJson.sourcePreserved).toBe(true)
+    expect(mutateCount).toBe(0)
+    expect(inviteCreateCount).toBe(0)
+
+    out.length = 0
+    expect(await runCli({
+      argv: ['list', 'share', LIST_ID, '--json'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(1)
+    const shareJson = JSON.parse(out.join('\n')) as { sourcePreserved: boolean, succeededCount: number, failedCount: number }
+    expect(shareJson.sourcePreserved).toBe(true)
+    expect(shareJson.succeededCount).toBe(1)
+    expect(shareJson.failedCount).toBe(1)
+    expect(inviteCreateCount).toBe(0)
+
+    err.length = 0
+    expect(await runCli({
+      argv: ['invite', 'create'],
+      cwd: repoDir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('untrusted_repo_binding')
+
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'invite',
+        'create',
+        LIST_ID,
+        '--expires-hours',
+        '24',
+        '--max-uses',
+        '10',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).joinUrl).toBe('https://todo.yunle.fun/join#token=AbCdEfGhIjKlMnOpQrStUvWx')
+    expect(await runCli({
+      argv: ['invite', 'list', LIST_ID, '--json'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(await runCli({
+      argv: [
+        'invite',
+        'revoke',
+        LIST_ID,
+        sharedInviteId,
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+  })
 })
