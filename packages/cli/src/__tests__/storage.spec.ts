@@ -316,4 +316,108 @@ describe('storage', () => {
       gitRemote: 'git@github.com:YunYouJun/saier.git',
     })).rejects.toMatchObject({ status: 409, code: 'ambiguous_git_remote_binding' })
   })
+
+  it('resolves personal list and inbox local bindings and detects cross-scope git-remote conflicts', async () => {
+    const { mkdirSync, realpathSync } = await import('node:fs')
+    const dir = makeTempDir()
+    const personalDir = join(dir, 'personal-repo')
+    const inboxDir = join(dir, 'inbox-repo')
+    const wtDir = join(dir, 'personal-wt')
+    const sharedDir = join(dir, 'shared-repo')
+    mkdirSync(personalDir, { recursive: true })
+    mkdirSync(inboxDir, { recursive: true })
+    mkdirSync(wtDir, { recursive: true })
+    mkdirSync(sharedDir, { recursive: true })
+
+    const personalListId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const sharedListId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+
+    await bindingStore.set(personalDir, {
+      scope: 'personal',
+      personalListId,
+      personalListTitle: '个人开发',
+      tag: 'cli',
+      gitRemote: 'github.com/yunyoujun/demo',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      authOrigin: 'https://auth.yunle.fun',
+      expectedUid: 'u1',
+      updatedAt: new Date().toISOString(),
+    })
+
+    await bindingStore.set(inboxDir, {
+      scope: 'personal',
+      personalListTitle: '收件箱',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      authOrigin: 'https://auth.yunle.fun',
+      expectedUid: 'u1',
+      updatedAt: new Date().toISOString(),
+    })
+
+    const resolvedInbox = await resolveBinding({
+      cwd: inboxDir,
+      bindingStore,
+      apiOrigin: 'https://todo-api.yunle.fun',
+      expectedUid: 'u1',
+    })
+    expect(resolvedInbox).toMatchObject({
+      scope: 'personal',
+      source: 'local',
+      inbox: true,
+    })
+
+    const matchedRemote = await resolveBinding({
+      cwd: wtDir,
+      bindingStore,
+      apiOrigin: 'https://todo-api.yunle.fun',
+      expectedUid: 'u1',
+      gitRemote: 'https://github.com/YunYouJun/demo.git',
+    })
+    expect(matchedRemote).toMatchObject({
+      scope: 'personal',
+      source: 'local-git-remote',
+      directory: realpathSync(personalDir),
+      personalListId,
+      tag: 'cli',
+    })
+
+    // Flag override for personal list and inbox
+    expect(await resolveBinding({
+      flagScope: 'personal',
+      flagListId: personalListId,
+    })).toEqual({
+      scope: 'personal',
+      source: 'flag',
+      personalListId,
+    })
+    expect(await resolveBinding({
+      flagInbox: true,
+      flagTag: '#ideas',
+    })).toEqual({
+      scope: 'personal',
+      source: 'flag',
+      inbox: true,
+      tag: 'ideas',
+    })
+
+    // Cross-scope conflict on same git remote must be rejected
+    await bindingStore.set(sharedDir, {
+      sharedListId,
+      gitRemote: 'github.com/yunyoujun/demo',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      authOrigin: 'https://auth.yunle.fun',
+      expectedUid: 'u1',
+      updatedAt: new Date().toISOString(),
+    })
+    await expect(resolveBinding({
+      cwd: wtDir,
+      bindingStore,
+      apiOrigin: 'https://todo-api.yunle.fun',
+      expectedUid: 'u1',
+      gitRemote: 'git@github.com:YunYouJun/demo.git',
+    })).rejects.toMatchObject({ status: 409, code: 'ambiguous_git_remote_binding' })
+  })
 })

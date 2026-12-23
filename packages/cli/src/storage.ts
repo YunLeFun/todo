@@ -1,4 +1,4 @@
-import type { CredentialStore, LocalBinding, ResolvedBinding, StoredSession } from './types.js'
+import type { CredentialStore, LocalBinding, ResolvedBinding, StoredSession, TodoListScope } from './types.js'
 import { Buffer } from 'node:buffer'
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
@@ -701,12 +701,39 @@ export async function resolveBinding(options: {
   cwd?: string
   bindingStore?: BindingStore
   flagListId?: string
+  flagScope?: TodoListScope
+  flagInbox?: boolean
   flagTag?: string
   apiOrigin?: string
   expectedUid?: string
   gitRemote?: string | null
 }): Promise<ResolvedBinding | null> {
+  if (options.flagInbox) {
+    return {
+      scope: 'personal',
+      source: 'flag',
+      inbox: true,
+      ...(options.flagTag
+        ? {
+            tag: normalizeTag(options.flagTag),
+          }
+        : {}),
+    }
+  }
+
   if (options.flagListId) {
+    if (options.flagScope === 'personal') {
+      return {
+        scope: 'personal',
+        source: 'flag',
+        personalListId: assertUuid(options.flagListId, 'listId'),
+        ...(options.flagTag
+          ? {
+              tag: normalizeTag(options.flagTag),
+            }
+          : {}),
+      }
+    }
     return {
       source: 'flag',
       sharedListId: assertUuid(options.flagListId, 'listId'),
@@ -730,14 +757,37 @@ export async function resolveBinding(options: {
       const originMatches = !options.apiOrigin || local.apiOrigin === options.apiOrigin
       const uidMatches = !options.expectedUid || local.expectedUid === options.expectedUid
       if (originMatches && uidMatches) {
+        const resolvedTag = options.flagTag
+          ? normalizeTag(options.flagTag)
+          : local.tag
+        if (local.scope === 'personal') {
+          return {
+            scope: 'personal',
+            source: 'local',
+            directory: current,
+            ...(local.personalListId
+              ? { personalListId: local.personalListId }
+              : { inbox: true }),
+            ...(local.personalListTitle
+              ? { personalListTitle: local.personalListTitle }
+              : {}),
+            ...(resolvedTag
+              ? { tag: resolvedTag }
+              : {}),
+            ...(local.gitRemote
+              ? { gitRemote: local.gitRemote }
+              : {}),
+            apiOrigin: local.apiOrigin,
+            authOrigin: local.authOrigin,
+            expectedUid: local.expectedUid,
+          }
+        }
         return {
           source: 'local',
           directory: current,
           sharedListId: local.sharedListId,
           sharedListTitle: local.sharedListTitle,
-          tag: options.flagTag
-            ? normalizeTag(options.flagTag)
-            : local.tag,
+          tag: resolvedTag,
           ...(local.gitRemote
             ? { gitRemote: local.gitRemote }
             : {}),
@@ -767,12 +817,21 @@ export async function resolveBinding(options: {
       return originMatches && uidMatches && remoteMatches
     })
     if (matches.length > 0) {
-      const uniqueTargets = new Set(matches.map(([, local]) => `${local.sharedListId}|${local.tag ?? ''}`))
+      const uniqueTargets = new Set(matches.map(([, local]) => {
+        if (local.scope === 'personal')
+          return `personal|${local.personalListId ?? 'inbox'}|${local.tag ?? ''}`
+        return `shared|${local.sharedListId}|${local.tag ?? ''}`
+      }))
       if (uniqueTargets.size > 1) {
         const conflictSummary = matches
-          .map(([dir, local]) => `${dir} -> ${local.sharedListId}${local.tag
-            ? ` #${local.tag}`
-            : ''}`)
+          .map(([dir, local]) => {
+            const label = local.scope === 'personal'
+              ? `personal:${local.personalListId ?? 'inbox'}`
+              : local.sharedListId
+            return `${dir} -> ${label}${local.tag
+              ? ` #${local.tag}`
+              : ''}`
+          })
           .join('; ')
         throw new YunleTodoError(
           409,
@@ -781,14 +840,35 @@ export async function resolveBinding(options: {
         )
       }
       const [matchedDir, matched] = matches[0]
+      const resolvedTag = options.flagTag
+        ? normalizeTag(options.flagTag)
+        : matched.tag
+      if (matched.scope === 'personal') {
+        return {
+          scope: 'personal',
+          source: 'local-git-remote',
+          directory: matchedDir,
+          ...(matched.personalListId
+            ? { personalListId: matched.personalListId }
+            : { inbox: true }),
+          ...(matched.personalListTitle
+            ? { personalListTitle: matched.personalListTitle }
+            : {}),
+          ...(resolvedTag
+            ? { tag: resolvedTag }
+            : {}),
+          gitRemote: targetRemote,
+          apiOrigin: matched.apiOrigin,
+          authOrigin: matched.authOrigin,
+          expectedUid: matched.expectedUid,
+        }
+      }
       return {
         source: 'local-git-remote',
         directory: matchedDir,
         sharedListId: matched.sharedListId,
         sharedListTitle: matched.sharedListTitle,
-        tag: options.flagTag
-          ? normalizeTag(options.flagTag)
-          : matched.tag,
+        tag: resolvedTag,
         gitRemote: targetRemote,
         apiOrigin: matched.apiOrigin,
         authOrigin: matched.authOrigin,

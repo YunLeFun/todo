@@ -257,4 +257,421 @@ describe('ylf-todo CLI', () => {
     expect(bodies).toHaveLength(2)
     expect(bodies[0]).toBe(bodies[1])
   })
+
+  it('supports shared task deletion, blocks delete on untrusted repo bindings, and fails on canDelete: false', async () => {
+    const dir = makeTempDir()
+    const repoDir = join(dir, 'saier')
+    mkdirSync(repoDir, { recursive: true })
+    writeFileSync(join(repoDir, '.yunle-todo.json'), JSON.stringify({ sharedListId: LIST_ID }))
+
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-1',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const sentMutations: Array<Record<string, unknown>> = []
+    let canDeleteFlag = true
+    const mockFetch: typeof fetch = async (url, init) => {
+      if (String(url).includes('/snapshot')) {
+        return new Response(JSON.stringify({
+          list: {
+            id: LIST_ID,
+            title: '一起做项目!',
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: MEMBER_ID,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: [],
+            updatedAt: '2026-12-23T00:00:00.000Z',
+          },
+          members: [],
+          tasks: [
+            {
+              id: 'aaaaaaaa-0000-4000-8000-000000000001',
+              version: 3,
+              value: { title: '待删任务', status: 'notStarted' },
+              createdByUid: 'u1',
+              updatedByUid: 'u1',
+              completedByUid: null,
+              completedAt: null,
+              createdAt: '2026-12-23T00:00:00.000Z',
+              updatedAt: '2026-12-23T00:00:00.000Z',
+              deletedAt: null,
+              canDelete: canDeleteFlag,
+            },
+          ],
+        }), { status: 200 })
+      }
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+      sentMutations.push(body)
+      return new Response(JSON.stringify({
+        task: {
+          id: body.taskId,
+          version: 4,
+          value: null,
+          createdByUid: 'u1',
+          updatedByUid: 'u1',
+          completedByUid: null,
+          completedAt: null,
+          createdAt: '2026-12-23T00:00:00.000Z',
+          updatedAt: '2026-12-23T00:01:00.000Z',
+          deletedAt: '2026-12-23T00:01:00.000Z',
+        },
+        listRevision: '2',
+      }), { status: 200 })
+    }
+
+    // Must block delete/rm on untrusted repo config
+    const err: string[] = []
+    expect(await runCli({
+      argv: ['delete', 'aaaaaaaa'],
+      cwd: repoDir,
+      env: { ...process.env, YLF_TODO_CONFIG_DIR: dir },
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('untrusted_repo_binding')
+
+    // Rejects when canDelete is false
+    err.length = 0
+    canDeleteFlag = false
+    expect(await runCli({
+      argv: [
+        'delete',
+        'aaaaaaaa',
+        '--list',
+        LIST_ID,
+      ],
+      cwd: repoDir,
+      env: { ...process.env, YLF_TODO_CONFIG_DIR: dir },
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('forbidden_delete')
+
+    // Succeeds via rm alias when allowed
+    canDeleteFlag = true
+    const out: string[] = []
+    expect(await runCli({
+      argv: [
+        'rm',
+        'aaaaaaaa',
+        '--list',
+        LIST_ID,
+        '--json',
+      ],
+      cwd: repoDir,
+      env: { ...process.env, YLF_TODO_CONFIG_DIR: dir },
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(sentMutations).toHaveLength(1)
+    expect(sentMutations[0].value).toBeNull()
+    expect(sentMutations[0].expectedVersion).toBe(3)
+    expect(JSON.parse(out.join('\n')).deletedTask.value.title).toBe('待删任务')
+  })
+
+  it('supports combined lists, personal list create/rename/delete, inbox bind, and personal task CRUD', async () => {
+    const dir = makeTempDir()
+    const store = new FileCredentialStore({
+      filePath: join(dir, 'creds.json'),
+      lockPath: join(dir, 'creds.lock'),
+    })
+    const bindingStore = new BindingStore({
+      filePath: join(dir, 'bindings.json'),
+      lockPath: join(dir, 'bindings.lock'),
+    })
+    const key = buildProfileKey('https://auth.yunle.fun', 'https://todo-api.yunle.fun', 'todo-cli')
+    await store.set(key, {
+      sessionId: 'sess-1',
+      uid: 'u1',
+      accessToken: 'valid-at',
+      refreshToken: 'valid-rt',
+      expiresAt: Date.now() + 300_000,
+      scope: 'openid offline_access todos:read todos:write',
+      issuer: 'https://auth.yunle.fun/api/auth',
+      authOrigin: 'https://auth.yunle.fun',
+      apiOrigin: 'https://todo-api.yunle.fun',
+      clientId: 'todo-cli',
+    })
+
+    const personalListId = 'cccccccc-0000-4000-8000-000000000001'
+    const records: Array<Record<string, unknown>> = [
+      {
+        id: personalListId,
+        kind: 'list',
+        version: 1,
+        value: { title: '个人开发' },
+        updatedAt: '2026-12-23T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+
+    let sharedUnavailable = true
+    const mockFetch: typeof fetch = async (url, init) => {
+      const u = String(url)
+      if (u.endsWith('/v1/shared-lists') && init?.method === 'GET') {
+        if (sharedUnavailable)
+          return new Response(JSON.stringify({ error: 'shared_lists_unavailable' }), { status: 503 })
+        return new Response(JSON.stringify({ lists: [] }), { status: 200 })
+      }
+      if (u.endsWith('/v1/shared-lists') && init?.method === 'POST') {
+        const body = JSON.parse(String(init.body)) as { title: string }
+        return new Response(JSON.stringify({
+          list: {
+            id: LIST_ID,
+            title: body.title,
+            ownerUid: 'u1',
+            role: 'owner',
+            membershipInstanceId: MEMBER_ID,
+            listRevision: '1',
+            allowCollaboratorDelete: false,
+            groupTags: [],
+            activeTaskCount: 0,
+            completedTaskCount: 0,
+            memberCount: 1,
+            membersPreview: [],
+            updatedAt: '2026-12-23T00:00:00.000Z',
+          },
+        }), { status: 201 })
+      }
+      if (u.endsWith('/v1/todos/export')) {
+        return new Response(JSON.stringify({
+          format: 'yunlefun/todo-backup',
+          version: 1,
+          exportedAt: '2026-12-23T00:00:00.000Z',
+          records,
+        }), { status: 200 })
+      }
+      if (u.endsWith('/v1/todos/mutations')) {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        const nextRecord = {
+          id: body.id,
+          kind: body.kind,
+          version: Number(body.version) + 1,
+          value: body.value,
+          updatedAt: '2026-12-23T00:05:00.000Z',
+          deletedAt: body.value === null
+            ? '2026-12-23T00:05:00.000Z'
+            : null,
+        }
+        const idx = records.findIndex(r => r.id === body.id)
+        if (idx >= 0)
+          records[idx] = nextRecord
+        else
+          records.push(nextRecord)
+        return new Response(JSON.stringify({ record: nextRecord }), { status: 200 })
+      }
+      return new Response('{}', { status: 404 })
+    }
+
+    const out: string[] = []
+    const err: string[] = []
+    const env = { ...process.env, YLF_TODO_CONFIG_DIR: dir }
+
+    // Combined lists gracefully falls back when shared lists return 503
+    expect(await runCli({
+      argv: ['lists', '--json'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+      stderr: s => err.push(s),
+    })).toBe(0)
+    const listsJson = JSON.parse(out.join('\n')) as { lists: unknown[], personalLists: Array<{ title: string }> }
+    expect(listsJson.lists).toEqual([])
+    expect(listsJson.personalLists.map(l => l.title)).toEqual(['个人开发'])
+
+    // Create personal list (default) and shared list (--shared)
+    out.length = 0
+    sharedUnavailable = false
+    expect(await runCli({
+      argv: ['list', 'create', '读书计划', '--json'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const createdPersonal = JSON.parse(out.join('\n')) as { scope: string, record: { id: string, value: { title: string } } }
+    expect(createdPersonal.scope).toBe('personal')
+    expect(createdPersonal.record.value.title).toBe('读书计划')
+
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'list',
+        'create',
+        '团队项目',
+        '--shared',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).scope).toBe('shared')
+
+    // Reject --repo on personal bind
+    err.length = 0
+    expect(await runCli({
+      argv: ['bind', '--inbox', '--repo'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stderr: s => err.push(s),
+    })).toBe(1)
+    expect(err.join('\n')).toContain('invalid_args')
+
+    // Bind personal list and run full add -> tasks -> step -> done -> delete flow
+    expect(await runCli({
+      argv: [
+        'bind',
+        personalListId,
+        '--personal',
+        '--no-git-remote',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+
+    out.length = 0
+    expect(await runCli({
+      argv: [
+        'add',
+        '写 CLI 文档',
+        '--step',
+        '补充示例',
+        '--json',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    const addedTask = JSON.parse(out.join('\n')) as { record: { id: string, value: { listId: string, checklistItems: Array<{ displayName: string }> } } }
+    expect(addedTask.record.value.listId).toBe(personalListId)
+
+    out.length = 0
+    expect(await runCli({
+      argv: ['tasks', '--json'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).tasks).toHaveLength(1)
+
+    const taskPrefix = addedTask.record.id.slice(0, 8)
+    expect(await runCli({
+      argv: ['step', taskPrefix, 'check', '1'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(await runCli({
+      argv: ['done', taskPrefix],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(await runCli({
+      argv: ['delete', taskPrefix],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+
+    out.length = 0
+    expect(await runCli({
+      argv: ['tasks', '--all', '--json'],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: s => out.push(s),
+    })).toBe(0)
+    expect(JSON.parse(out.join('\n')).tasks).toHaveLength(0)
+
+    // Rename & delete the newly created personal list
+    expect(await runCli({
+      argv: [
+        'list',
+        'rename',
+        createdPersonal.record.id.slice(0, 8),
+        '年度书单',
+        '--personal',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+    expect(await runCli({
+      argv: [
+        'list',
+        'delete',
+        createdPersonal.record.id.slice(0, 8),
+        '--personal',
+      ],
+      cwd: dir,
+      env,
+      store,
+      bindingStore,
+      fetchImpl: mockFetch,
+      stdout: () => {},
+    })).toBe(0)
+  })
 })

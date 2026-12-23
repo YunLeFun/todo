@@ -1,25 +1,27 @@
 ---
 name: ylf-todo
-description: Read and update YunLeFun Todo shared project lists via the `ylf-todo` CLI (`@yunlefun/todo`). Use when the user asks to check, break down, start, hand off for review, finish, or add project todos (such as `#saier`).
+description: Read and update YunLeFun Todo shared project lists and personal lists via the `ylf-todo` CLI (`@yunlefun/todo`). Use when the user asks to check, break down, start, hand off for review, finish, add, or manage project/personal todos (such as `#saier`).
 ---
 
-# ylf-todo — Shared Project Todo Workflow
+# ylf-todo — Shared & Personal Todo Workflow
 
-Use `ylf-todo` to collaborate on YunLeFun Todo shared project lists without copying tasks into GitHub Issues.
+Use `ylf-todo` to collaborate on YunLeFun Todo shared project lists without copying tasks into GitHub Issues, and to manage personal lists/inbox todos when explicitly requested.
 
 ## Quick Command Mapping
 
 Always pass `--json` when parsing results programmatically.
 
-- **List accessible shared lists**: `ylf-todo lists --json`
-- **Bind current repo locally (never commits list IDs)**: `ylf-todo bind <listId> --tag <tag>`
-- **Check project todos**: `ylf-todo tasks --json` (add `--all` to include completed)
+- **List accessible shared & personal lists**: `ylf-todo lists --json` (filter with `--shared` or `--personal`)
+- **Create / rename / delete a list**: `ylf-todo list create "<title>" [--personal | --shared]`, `ylf-todo list rename <listId> "<newTitle>"`, `ylf-todo list delete <listId>`
+- **Bind current repo locally (never commits list IDs)**: `ylf-todo bind <listId> --tag <tag>` (or `--personal` / `--inbox` for personal scope)
+- **Check project todos**: `ylf-todo tasks --json` (add `--all` to include completed, or `--personal` / `--inbox`)
 - **Inspect one task**: `ylf-todo show <idPrefix> --json`
 - **Break down an idea into collaborator-friendly steps**: `ylf-todo step <idPrefix> add "<plain-language step>"`
-- **Start working on a task**: `ylf-todo start <idPrefix>` (sets `inProgress`, assigns to you)
+- **Start working on a task**: `ylf-todo start <idPrefix>` (sets `inProgress`, assigns to you on shared lists)
 - **Hand off for collaborator review**: `ylf-todo wait <idPrefix> --note-append "<2-line plain-language verification note>" --link <url> --link-title "<label>"` (sets `waitingOnOthers`)
 - **Complete a task**: `ylf-todo done <idPrefix> --note-append "<summary>" --link <pr-or-commit-url> --link-title "<label>"`
-- **Capture a new idea from conversation**: `ylf-todo add "<concise title>" --note "<context>" [--step "<step>"]`
+- **Capture a new idea from conversation**: `ylf-todo add "<concise title>" --note "<context>" [--step "<step>"]` (supports `--personal` / `--inbox`)
+- **Delete a task (explicit user request only)**: `ylf-todo delete <idPrefix>` (alias `rm`; shared tasks respect server `canDelete` permissions)
 
 ## Four-Stage Collaboration Lifecycle
 
@@ -35,5 +37,5 @@ Always pass `--json` when parsing results programmatically.
 3. **Respect bindings and conflicts**:
    - Do not bypass `untrusted_repo_binding` errors on write commands; ask the user to run `ylf-todo bind <listId> --tag <tag>` explicitly.
    - If a command returns `409 version_conflict` or `409 membership_changed`, refresh with `ylf-todo show <id>` and ask the user before overwriting conflicting edits.
-4. **No destructive deletes**: Never delete shared tasks automatically.
+4. **No unrequested destructive deletes**: Never delete shared/personal tasks or lists automatically. Only run `ylf-todo delete` or `ylf-todo list delete` when the user explicitly requests deletion and after confirming the exact target title and ID.
 5. **No secrets in tasks**: Never paste tokens, API keys, phone numbers, or local credentials into task titles, notes, or links.

@@ -7,6 +7,122 @@ export type TodoStatus
 
 export type SharedListRole = 'owner' | 'editor'
 export type SharedTaskImportance = 'low' | 'normal' | 'high'
+export type TodoListScope = 'shared' | 'personal'
+export type PersonalRecordKind = 'list' | 'task'
+
+export interface PersonalListGroupRef {
+  id: string
+  name: string
+}
+
+export interface PersonalListValue {
+  title: string
+  group?: PersonalListGroupRef
+  [key: string]: unknown
+}
+
+export interface PersonalTaskBody {
+  content: string
+  contentType: 'text' | 'html'
+}
+
+export interface PersonalTaskChecklistItem {
+  id?: string
+  displayName: string
+  isChecked: boolean
+}
+
+export interface PersonalTaskLinkedResource {
+  id?: string
+  webUrl?: string
+  applicationName?: string
+  displayName?: string
+  externalId?: string
+}
+
+export interface PersonalTaskValue {
+  title: string
+  status: TodoStatus
+  listId?: string
+  importance?: SharedTaskImportance
+  sortOrder?: number
+  body?: PersonalTaskBody | string
+  dueDateTime?: SharedTaskDueDateTime
+  completedDateTime?: SharedTaskDueDateTime
+  startDateTime?: SharedTaskDueDateTime
+  reminderDateTime?: SharedTaskDueDateTime
+  isReminderOn?: boolean
+  myDayDate?: string
+  tags?: string[]
+  recurrence?: Record<string, unknown>
+  checklistItems?: PersonalTaskChecklistItem[]
+  linkedResources?: PersonalTaskLinkedResource[]
+  attachments?: unknown[]
+  [key: string]: unknown
+}
+
+export interface PersonalListRecord {
+  id: string
+  kind: 'list'
+  version: number
+  value: PersonalListValue | null
+  createdAt?: string | null
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export interface PersonalTaskRecord {
+  id: string
+  kind: 'task'
+  version: number
+  value: PersonalTaskValue | null
+  createdAt?: string | null
+  updatedAt: string
+  deletedAt: string | null
+}
+
+export type PersonalRecord = PersonalListRecord | PersonalTaskRecord
+
+export interface PersonalListSummary {
+  id: string
+  title: string
+  version: number
+  group?: PersonalListGroupRef
+  activeTaskCount: number
+  completedTaskCount: number
+  updatedAt: string
+}
+
+export interface PersonalInboxSummary {
+  activeTaskCount: number
+  completedTaskCount: number
+}
+
+export interface PersonalSnapshot {
+  lists: PersonalListRecord[]
+  tasks: PersonalTaskRecord[]
+  listSummaries: PersonalListSummary[]
+  inbox: PersonalInboxSummary
+}
+
+export interface PersonalMutationInput {
+  mutationId: string
+  id: string
+  kind: PersonalRecordKind
+  version: number
+  value: PersonalListValue | PersonalTaskValue | null
+  removeGroup?: boolean
+}
+
+export interface PersonalMutationResult {
+  record: PersonalRecord
+}
+
+export interface SyncPageResponse {
+  records: PersonalRecord[]
+  cursor: string
+  hasMore: boolean
+}
 
 export interface SharedMemberPreview {
   uid: string
@@ -156,7 +272,8 @@ export interface CredentialStore {
   delete: (profileKey: string) => Promise<void>
 }
 
-export interface LocalBinding {
+export interface LocalSharedBinding {
+  scope?: 'shared'
   sharedListId: string
   sharedListTitle?: string
   tag?: string
@@ -167,7 +284,22 @@ export interface LocalBinding {
   updatedAt: string
 }
 
-export interface ResolvedBinding {
+export interface LocalPersonalBinding {
+  scope: 'personal'
+  personalListId?: string
+  personalListTitle?: string
+  tag?: string
+  gitRemote?: string
+  apiOrigin: string
+  authOrigin: string
+  expectedUid: string
+  updatedAt: string
+}
+
+export type LocalBinding = LocalSharedBinding | LocalPersonalBinding
+
+export interface ResolvedSharedBinding {
+  scope?: 'shared'
   source: 'flag' | 'local' | 'local-git-remote' | 'repo-untrusted'
   directory?: string
   sharedListId: string
@@ -178,6 +310,22 @@ export interface ResolvedBinding {
   authOrigin?: string
   expectedUid?: string
 }
+
+export interface ResolvedPersonalBinding {
+  scope: 'personal'
+  source: 'flag' | 'local' | 'local-git-remote'
+  directory?: string
+  personalListId?: string
+  personalListTitle?: string
+  inbox?: boolean
+  tag?: string
+  gitRemote?: string
+  apiOrigin?: string
+  authOrigin?: string
+  expectedUid?: string
+}
+
+export type ResolvedBinding = ResolvedSharedBinding | ResolvedPersonalBinding
 
 export interface SafeLinkInput {
   id?: string
@@ -197,8 +345,9 @@ export interface SafeTaskUpdateSpec {
   removeTags?: string[]
   assignUid?: string | null
   addSteps?: string[]
-  toggleSteps?: Array<{ stepId: string, isChecked: boolean }>
+  toggleSteps?: Array<{ stepId?: string, stepIndex?: number, isChecked: boolean }>
   removeStepIds?: string[]
+  removeStepIndices?: number[]
 }
 
 export class YunleTodoError extends Error {

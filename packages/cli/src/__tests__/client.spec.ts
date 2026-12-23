@@ -315,4 +315,307 @@ describe('YunleTodoClient', () => {
     })
     expect(mutations).toBe(1)
   })
+
+  it('deletes shared tasks safely (respects canDelete and never retries 409 conflicts)', async () => {
+    const submitted: Array<Record<string, unknown>> = []
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession(),
+      fetchImpl: async (url, init) => {
+        if (String(url).includes('/snapshot'))
+          return new Response(JSON.stringify(makeSnapshot()), { status: 200 })
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+        submitted.push(body)
+        return new Response(JSON.stringify({
+          task: {
+            ...makeSnapshot().tasks[0],
+            version: 2,
+            value: null,
+            deletedAt: '2026-12-23T01:00:00.000Z',
+          },
+          listRevision: '6',
+        }), { status: 200 })
+      },
+    })
+
+    const deleted = await client.deleteSharedTask(LIST_ID, 'abcdef')
+    expect(deleted.deletedTask.id).toBe(TASK_ID)
+    expect(submitted).toHaveLength(1)
+    expect(submitted[0].value).toBeNull()
+    expect(submitted[0].expectedVersion).toBe(1)
+
+    // Fail fast when snapshot marks canDelete: false
+    let mutationCalls = 0
+    const forbiddenClient = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession(),
+      fetchImpl: async (url) => {
+        if (String(url).includes('/snapshot')) {
+          const snap = makeSnapshot()
+          snap.tasks[0].canDelete = false
+          return new Response(JSON.stringify(snap), { status: 200 })
+        }
+        mutationCalls += 1
+        return new Response('{}', { status: 200 })
+      },
+    })
+    await expect(forbiddenClient.deleteSharedTask(LIST_ID, TASK_ID)).rejects.toMatchObject({
+      status: 403,
+      code: 'forbidden_delete',
+    })
+    expect(mutationCalls).toBe(0)
+
+    // Never auto-retry 409 version_conflict on delete
+    let conflictCalls = 0
+    const conflictClient = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession(),
+      fetchImpl: async (url) => {
+        if (String(url).includes('/snapshot'))
+          return new Response(JSON.stringify(makeSnapshot()), { status: 200 })
+        conflictCalls += 1
+        return new Response(JSON.stringify({ error: 'version_conflict' }), { status: 409 })
+      },
+    })
+    await expect(conflictClient.deleteSharedTask(LIST_ID, TASK_ID)).rejects.toMatchObject({
+      status: 409,
+      code: 'version_conflict',
+    })
+    expect(conflictCalls).toBe(1)
+  })
+
+  it('supports shared list create/update/delete and personal snapshot export + sync fallback', async () => {
+    const calls: Array<{ method: string, url: string, body?: string }> = []
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession(),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        calls.push({
+          method: init?.method ?? 'GET',
+          url: u,
+          body: init?.body
+            ? String(init.body)
+            : undefined,
+        })
+        if (u.endsWith('/v1/shared-lists') && init?.method === 'POST')
+          return new Response(JSON.stringify({ list: makeSnapshot().list }), { status: 201 })
+        if (u.includes(`/v1/shared-lists/${LIST_ID}`) && init?.method === 'PATCH') {
+          return new Response(JSON.stringify({
+            list: {
+              ...makeSnapshot().list,
+              title: '新项目名',
+            },
+          }), { status: 200 })
+        }
+        if (u.includes(`/v1/shared-lists/${LIST_ID}`) && init?.method === 'DELETE')
+          return new Response(JSON.stringify({ ok: true }), { status: 200 })
+        if (u.endsWith('/v1/todos/export'))
+          return new Response(JSON.stringify({ error: 'export_conflict' }), { status: 503 })
+        if (u.includes('/v1/todos/sync?cursor=0')) {
+          return new Response(JSON.stringify({
+            records: [
+              {
+                id: '11111111-2222-4333-8444-555555555555',
+                kind: 'list',
+                version: 1,
+                value: {
+                  title: '学习',
+                  group: { id: 'g1', name: '日常' },
+                },
+                updatedAt: '2026-12-23T00:00:00.000Z',
+                deletedAt: null,
+              },
+              {
+                id: '22222222-2222-4333-8444-555555555555',
+                kind: 'task',
+                version: 1,
+                value: { title: '旧任务', status: 'notStarted' },
+                updatedAt: '2026-12-23T00:00:00.000Z',
+                deletedAt: null,
+              },
+            ],
+            cursor: '2',
+            hasMore: true,
+          }), { status: 200 })
+        }
+        if (u.includes('/v1/todos/sync?cursor=2')) {
+          return new Response(JSON.stringify({
+            records: [
+              {
+                id: '22222222-2222-4333-8444-555555555555',
+                kind: 'task',
+                version: 2,
+                value: null,
+                updatedAt: '2026-12-23T00:01:00.000Z',
+                deletedAt: '2026-12-23T00:01:00.000Z',
+              },
+              {
+                id: '33333333-2222-4333-8444-555555555555',
+                kind: 'task',
+                version: 1,
+                value: { title: '看书', status: 'notStarted', listId: '11111111-2222-4333-8444-555555555555' },
+                updatedAt: '2026-12-23T00:02:00.000Z',
+                deletedAt: null,
+              },
+            ],
+            cursor: '4',
+            hasMore: false,
+          }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    const created = await client.createSharedList('合作项目')
+    expect(created.list.id).toBe(LIST_ID)
+    const renamed = await client.updateSharedList(LIST_ID, { title: '新项目名' })
+    expect(renamed.list.title).toBe('新项目名')
+    expect(await client.deleteSharedList(LIST_ID)).toEqual({ ok: true })
+
+    // Falls back to paginated sync on 503 export_conflict and excludes tombstones
+    const { snapshot } = await client.getPersonalSnapshot()
+    expect(snapshot.listSummaries).toHaveLength(1)
+    expect(snapshot.listSummaries[0]).toMatchObject({
+      title: '学习',
+      activeTaskCount: 1,
+      completedTaskCount: 0,
+      group: { id: 'g1', name: '日常' },
+    })
+    expect(snapshot.tasks).toHaveLength(1)
+    expect(snapshot.tasks[0].value?.title).toBe('看书')
+    expect(snapshot.inbox).toEqual({ activeTaskCount: 0, completedTaskCount: 0 })
+  })
+
+  it('handles personal list/task CRUD, preserves unknown fields & group, strips attachments, and retries safe additive 409', async () => {
+    const personalListId = 'aaaaaaaa-1111-4111-8111-111111111111'
+    const personalTaskId = 'bbbbbbbb-1111-4111-8111-111111111111'
+    const mutations: Array<Record<string, unknown>> = []
+    let taskConflictOnce = true
+
+    const client = new YunleTodoClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      getSession: async () => makeSession(),
+      fetchImpl: async (url, init) => {
+        const u = String(url)
+        if (u.endsWith('/v1/todos/export')) {
+          return new Response(JSON.stringify({
+            format: 'yunlefun/todo-backup',
+            version: 1,
+            exportedAt: '2026-12-23T00:00:00.000Z',
+            records: [
+              {
+                id: personalListId,
+                kind: 'list',
+                version: 2,
+                value: {
+                  title: '工作',
+                  group: { id: 'grp-1', name: '项目' },
+                },
+                updatedAt: '2026-12-23T00:00:00.000Z',
+                deletedAt: null,
+              },
+              {
+                id: personalTaskId,
+                kind: 'task',
+                version: 1,
+                value: {
+                  title: '整理文档',
+                  status: 'notStarted',
+                  listId: personalListId,
+                  sortOrder: 42,
+                  myDayDate: '2026-12-23',
+                  body: { content: '原备注', contentType: 'text' },
+                  attachments: [
+                    { id: 'att-1', name: 'pic.png' },
+                  ],
+                  checklistItems: [
+                    { displayName: '旧步骤无ID', isChecked: false },
+                  ],
+                },
+                updatedAt: '2026-12-23T00:00:00.000Z',
+                deletedAt: null,
+              },
+            ],
+          }), { status: 200 })
+        }
+        if (u.endsWith('/v1/todos/mutations')) {
+          const body = JSON.parse(String(init?.body)) as Record<string, unknown>
+          mutations.push(body)
+          if (body.kind === 'task' && body.version === 1 && body.value !== null && taskConflictOnce) {
+            taskConflictOnce = false
+            return new Response(JSON.stringify({
+              error: 'version_conflict',
+              record: {
+                id: personalTaskId,
+                kind: 'task',
+                version: 2,
+                value: {
+                  title: '整理文档',
+                  status: 'notStarted',
+                  listId: personalListId,
+                  sortOrder: 42,
+                  myDayDate: '2026-12-23',
+                  body: { content: '手机端新增备注', contentType: 'text' },
+                },
+                updatedAt: '2026-12-23T00:05:00.000Z',
+                deletedAt: null,
+              },
+            }), { status: 409 })
+          }
+          return new Response(JSON.stringify({
+            record: {
+              id: body.id,
+              kind: body.kind,
+              version: Number(body.version) + 1,
+              value: body.value,
+              updatedAt: '2026-12-23T00:06:00.000Z',
+              deletedAt: body.value === null
+                ? '2026-12-23T00:06:00.000Z'
+                : null,
+            },
+          }), { status: 200 })
+        }
+        return new Response('{}', { status: 404 })
+      },
+    })
+
+    // Deterministic list creation with mutationId
+    const fixedMid = '55555555-5555-4555-8555-555555555555'
+    await client.createPersonalList('新清单', { mutationId: fixedMid })
+    await client.createPersonalList('新清单', { mutationId: fixedMid })
+    expect(mutations[0].id).toBe(mutations[1].id)
+
+    // Rename preserves group (native client rule)
+    await client.updatePersonalList(personalListId, { title: '工作改名' })
+    expect(mutations[2].value).toEqual({
+      title: '工作改名',
+      group: { id: 'grp-1', name: '项目' },
+    })
+
+    // Reject assignUid on personal task
+    await expect(client.updatePersonalTask(personalTaskId, { assignUid: 'user-1' })).rejects.toMatchObject({
+      status: 400,
+      code: 'invalid_args',
+    })
+
+    // Safe additive update: strips attachments, preserves sortOrder/myDayDate, sets completedDateTime, retries 409
+    const updated = await client.updatePersonalTask(personalTaskId, {
+      status: 'completed',
+      noteAppend: '已完成',
+    })
+    const firstAttempt = mutations[3].value as Record<string, unknown>
+    const retryAttempt = mutations[4].value as Record<string, unknown>
+    expect(firstAttempt.attachments).toBeUndefined()
+    expect(firstAttempt.sortOrder).toBe(42)
+    expect(firstAttempt.myDayDate).toBe('2026-12-23')
+    expect((firstAttempt.completedDateTime as { dateTime: string }).dateTime).toBeTruthy()
+    expect(retryAttempt.body).toEqual({ content: '手机端新增备注\n\n已完成', contentType: 'text' })
+    expect(updated.record.version).toBe(3)
+
+    // Delete personal task sends value: null
+    const deleted = await client.deletePersonalTask(personalTaskId)
+    expect(deleted.deletedTask.id).toBe(personalTaskId)
+    expect(mutations[5].value).toBeNull()
+  })
 })

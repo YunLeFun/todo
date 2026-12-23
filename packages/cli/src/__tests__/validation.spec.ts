@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import {
   appendNote,
+  assertPersonalListPayloadLimit,
+  assertPersonalTaskPayloadLimit,
   assertSharedTaskPayloadLimit,
+  MAX_PERSONAL_VALUE_BYTES,
   MAX_SHARED_TASK_VALUE_BYTES,
   measurePgJsonbTextBytes,
   mergeLinkedResources,
+  normalizePersonalTags,
   normalizeTag,
   normalizeTags,
+  validateListTitle,
   validateLoopbackRedirectUri,
 } from '../validation.js'
 
@@ -98,5 +103,43 @@ describe('validation', () => {
     }
     expect(measurePgJsonbTextBytes(oversized)).toBeGreaterThan(MAX_SHARED_TASK_VALUE_BYTES)
     expect(() => assertSharedTaskPayloadLimit(oversized)).toThrow(/32 KiB/)
+  })
+
+  it('validates personal list/task titles, string bodies, links without webUrl, and 64 KiB payload limits', () => {
+    expect(validateListTitle('  工作清单  ', 'personal')).toBe('工作清单')
+    expect(() => validateListTitle('', 'personal')).toThrow()
+    expect(() => validateListTitle('a'.repeat(201), 'shared')).toThrow()
+    expect(validateListTitle('a'.repeat(201), 'personal')).toHaveLength(201)
+    expect(() => validateListTitle('a'.repeat(513), 'personal')).toThrow()
+
+    expect(normalizePersonalTags(['#工作', '工作', '学习'])).toEqual(['工作', '学习'])
+
+    // Handles legacy string body safely
+    expect(appendNote('旧文本备注', '补充')).toEqual({
+      content: '旧文本备注\n\n补充',
+      contentType: 'text',
+    })
+
+    // Handles Microsoft-imported linked resources without webUrl
+    const merged = mergeLinkedResources(
+      [
+        { id: 'ext-1', displayName: 'Outlook 邮件' },
+      ],
+      [
+        { webUrl: 'https://example.com/pr', displayName: 'PR' },
+      ],
+    )
+    expect(merged).toHaveLength(2)
+    expect(merged[0].displayName).toBe('Outlook 邮件')
+
+    expect(() => assertPersonalListPayloadLimit({
+      title: '清单',
+      group: { id: 'g1', name: '分组' },
+    })).not.toThrow()
+    expect(() => assertPersonalTaskPayloadLimit({
+      title: '个人任务',
+      status: 'notStarted',
+      body: 'a'.repeat(MAX_PERSONAL_VALUE_BYTES),
+    })).toThrow(/64 KiB/)
   })
 })

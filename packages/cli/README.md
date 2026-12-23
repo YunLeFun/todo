@@ -14,24 +14,39 @@
 # 1. 登录云待办（浏览器确认授权）
 ylf-todo login
 
-# 2. 查看可访问的共享清单
+# 2. 查看可访问的共享清单与个人清单（含收件箱）
 ylf-todo lists
+ylf-todo lists --shared
+ylf-todo lists --personal
 
-# 3. 在项目根目录建立本机绑定（不修改仓库文件）
+# 3. 创建 / 管理清单
+ylf-todo list create "个人灵感"
+ylf-todo list create "合作项目" --shared
+ylf-todo list rename <listId> "新名称"
+ylf-todo list delete <listId>
+
+# 4. 在项目根目录建立本机绑定（不修改仓库文件）
 #    默认会检测并记录规范化后的 Git origin remote（如 github.com/yunyoujun/saier），
 #    以便同一账号在 git worktree 或其他克隆目录中自动匹配；不想记录可加 --no-git-remote
 cd /path/to/saier
 ylf-todo bind <sharedListId> --tag saier
 # ylf-todo bind <sharedListId> --tag saier --no-git-remote
+# 也可以绑定个人清单或个人收件箱（不支持 --repo）：
+# ylf-todo bind <personalListId> --personal
+# ylf-todo bind --inbox
 
-# 4. 安装通用 AI Skill（默认安装到 ~/.agents/skills/ylf-todo/SKILL.md）
+# 5. 安装通用 AI Skill（默认安装到 ~/.agents/skills/ylf-todo/SKILL.md）
 ylf-todo skill --install
 
-# 5. 日常使用
+# 6. 日常使用（默认作用于当前绑定；也可临时传 --personal / --inbox / --list <id>）
 ylf-todo tasks
+ylf-todo tasks --personal
+ylf-todo tasks --inbox
+ylf-todo add "买牛奶" --inbox
 ylf-todo start <id>
 ylf-todo wait <id> --note-append "已实现水印插件导出，请试用确认" --link https://...
 ylf-todo done <id> --link https://github.com/YunYouJun/saier/pull/123
+ylf-todo delete <id>   # 别名: rm；共享待办受服务端 canDelete 权限校验
 ```
 
 ## 环境变量

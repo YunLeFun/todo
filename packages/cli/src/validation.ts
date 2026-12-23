@@ -1,4 +1,8 @@
 import type {
+  PersonalListValue,
+  PersonalTaskBody,
+  PersonalTaskLinkedResource,
+  PersonalTaskValue,
   SafeLinkInput,
   SharedTaskBody,
   SharedTaskChecklistItem,
@@ -10,6 +14,9 @@ import { createHash, randomUUID } from 'node:crypto'
 import { YunleTodoError } from './types.js'
 
 export const MAX_SHARED_TASK_VALUE_BYTES = 32 * 1024
+export const MAX_PERSONAL_VALUE_BYTES = 65_536
+export const MAX_SHARED_LIST_TITLE_LENGTH = 200
+export const MAX_PERSONAL_LIST_TITLE_LENGTH = 512
 export const MAX_SHARED_CHECKLIST_ITEMS = 100
 export const MAX_SHARED_LINKED_RESOURCES = 20
 export const MAX_SHARED_TAGS = 10
@@ -152,6 +159,38 @@ export function normalizeTag(raw: string): string {
   return normalized
 }
 
+export function validateListTitle(raw: string, scope: 'personal' | 'shared'): string {
+  assertNoControlUnsafeText(raw, '清单名称')
+  const trimmed = raw.trim()
+  const maxLen = scope === 'shared'
+    ? MAX_SHARED_LIST_TITLE_LENGTH
+    : MAX_PERSONAL_LIST_TITLE_LENGTH
+  if (!trimmed || codePointLength(trimmed) > maxLen)
+    throw new YunleTodoError(400, 'invalid_title', `清单名称不能为空且不超过 ${maxLen} 个字符`)
+  return trimmed
+}
+
+export function normalizePersonalTags(tags: string[]): string[] {
+  const deduped: string[] = []
+  const seen = new Set<string>()
+  for (const raw of tags) {
+    assertNoControlUnsafeText(raw, '标签')
+    const clean = raw
+      .normalize('NFC')
+      .replace(/[\r\n\t]+/g, ' ')
+      .replace(/^[\s#＃]+/, '')
+      .trim()
+    if (!clean)
+      throw new YunleTodoError(400, 'invalid_tag', '标签不能为空')
+    const key = clean.toLowerCase()
+    if (seen.has(key))
+      continue
+    seen.add(key)
+    deduped.push(clean)
+  }
+  return deduped
+}
+
 export function normalizeTags(tags: string[]): string[] {
   const deduped: string[] = []
   const seen = new Set<string>()
@@ -209,15 +248,18 @@ function canonicalizeLinkUrl(raw: string): string {
 }
 
 export function mergeLinkedResources(
-  existing: SharedTaskLinkedResource[] | undefined,
+  existing: Array<SharedTaskLinkedResource | PersonalTaskLinkedResource> | undefined,
   additions: SafeLinkInput[],
 ): SharedTaskLinkedResource[] {
   const result = existing
     ? existing.map(item => ({ ...item }))
     : []
   const byUrl = new Map<string, number>()
-  for (let i = 0; i < result.length; i += 1)
-    byUrl.set(canonicalizeLinkUrl(result[i].webUrl), i)
+  for (let i = 0; i < result.length; i += 1) {
+    const webUrl = result[i].webUrl
+    if (webUrl)
+      byUrl.set(canonicalizeLinkUrl(webUrl), i)
+  }
 
   for (const input of additions) {
     const normalized = validateLinkedResource(input)
@@ -232,7 +274,7 @@ export function mergeLinkedResources(
     byUrl.set(normalized.webUrl, result.length)
     result.push(normalized)
   }
-  return result
+  return result as SharedTaskLinkedResource[]
 }
 
 export function validateChecklistItems(items: SharedTaskChecklistItem[]): SharedTaskChecklistItem[] {
@@ -259,12 +301,14 @@ export function validateChecklistItems(items: SharedTaskChecklistItem[]): Shared
   })
 }
 
-export function appendNote(existingBody: SharedTaskBody | undefined, addition: string): SharedTaskBody {
+export function appendNote(existingBody: SharedTaskBody | PersonalTaskBody | string | undefined, addition: string): SharedTaskBody {
   assertNoControlUnsafeText(addition, '备注')
   const trimmedAdd = addition.trim()
+  const existing = typeof existingBody === 'string'
+    ? existingBody
+    : (existingBody?.content ?? '')
   if (!trimmedAdd)
-    return existingBody ?? { content: '', contentType: 'text' }
-  const existing = existingBody?.content ?? ''
+    return { content: existing, contentType: 'text' }
   if (!existing.trim()) {
     if (codePointLength(trimmedAdd) > MAX_SHARED_BODY_LENGTH)
       throw new YunleTodoError(400, 'invalid_body', `备注长度不能超过 ${MAX_SHARED_BODY_LENGTH} 个字符`)
@@ -319,4 +363,37 @@ export function assertSharedTaskPayloadLimit(value: SharedTaskValue): void {
   const compactBytes = textEncoder.encode(JSON.stringify(value)).byteLength
   if (compactBytes > MAX_SHARED_TASK_VALUE_BYTES || measurePgJsonbTextBytes(value) > MAX_SHARED_TASK_VALUE_BYTES)
     throw new YunleTodoError(413, 'payload_too_large', '共享任务载荷超出 32 KiB 上限')
+}
+
+export function assertPersonalListPayloadLimit(value: PersonalListValue): void {
+  validateListTitle(value.title, 'personal')
+  if (value.group !== undefined) {
+    assertNoControlUnsafeText(value.group.id, '清单分组 ID')
+    assertNoControlUnsafeText(value.group.name, '清单分组名称')
+    if (!value.group.id.trim() || codePointLength(value.group.id) > 128)
+      throw new YunleTodoError(400, 'invalid_group', '清单分组 ID 长度必须在 1-128 个字符之间')
+    if (!value.group.name.trim() || codePointLength(value.group.name) > 512)
+      throw new YunleTodoError(400, 'invalid_group', '清单分组名称长度必须在 1-512 个字符之间')
+  }
+  const compactBytes = textEncoder.encode(JSON.stringify(value)).byteLength
+  if (compactBytes > MAX_PERSONAL_VALUE_BYTES || measurePgJsonbTextBytes(value) > MAX_PERSONAL_VALUE_BYTES)
+    throw new YunleTodoError(413, 'payload_too_large', '个人清单载荷超出 64 KiB 上限')
+}
+
+export function assertPersonalTaskPayloadLimit(value: PersonalTaskValue): void {
+  assertNoControlUnsafeText(value.title, '标题')
+  const trimmedTitle = value.title.trim()
+  if (!trimmedTitle || codePointLength(trimmedTitle) > MAX_SHARED_TITLE_LENGTH)
+    throw new YunleTodoError(400, 'invalid_title', `标题不能为空且不超过 ${MAX_SHARED_TITLE_LENGTH} 个字符`)
+  if (!VALID_STATUSES.has(value.status))
+    throw new YunleTodoError(400, 'invalid_status', `无效的任务状态: ${value.status}`)
+  if (value.listId !== undefined && value.listId !== null)
+    assertUuid(value.listId, 'listId')
+  if (value.tags !== undefined) {
+    for (const tag of value.tags)
+      assertNoControlUnsafeText(tag, '标签')
+  }
+  const compactBytes = textEncoder.encode(JSON.stringify(value)).byteLength
+  if (compactBytes > MAX_PERSONAL_VALUE_BYTES || measurePgJsonbTextBytes(value) > MAX_PERSONAL_VALUE_BYTES)
+    throw new YunleTodoError(413, 'payload_too_large', '个人待办载荷超出 64 KiB 上限')
 }
