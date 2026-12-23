@@ -10,6 +10,7 @@ shellEmulator: true
 packages:
   - apps/web
   - apps/server
+  - packages/cli
 
 overrides:
   glob: '>=13.0.7'

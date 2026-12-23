@@ -548,7 +548,7 @@ export function createSelfHostedAuthRoutes(options: {
       setHttpOnlySessionCookie(c, freshSid)
 
       const promptTokens = new Set((tx.prompt || '').split(/\s+/).filter(Boolean))
-      if (promptTokens.has('consent')) {
+      if (promptTokens.has('consent') || tx.clientId === 'todo-cli') {
         const nextTx = await reissueTx(freshSidHash)
         return c.html(renderConsentPage({
           txId: nextTx.txId,
@@ -687,6 +687,19 @@ export function createSelfHostedAuthRoutes(options: {
         }), 401)
       }
       setHttpOnlySessionCookie(c, freshSid)
+
+      if (tx.clientId === 'todo-cli') {
+        const nextTx = await reissueTx(freshSidHash)
+        return c.html(renderConsentPage({
+          txId: nextTx.txId,
+          csrfToken: nextTx.csrfToken,
+          clientDisplayName,
+          username: created.user.username,
+          displayName: created.user.displayName,
+          scopes: tx.scope,
+          actionPath: '/api/auth/oauth2/authorize',
+        }), 200)
+      }
 
       return issueCodeRedirect(c, {
         uid: created.user.id,

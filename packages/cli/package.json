@@ -1,0 +1,41 @@
+{
+  "name": "@yunlefun/todo",
+  "type": "module",
+  "version": "0.1.0",
+  "description": "云待办 CLI 与共享项目清单 SDK（ylf-todo）",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/YunLeFun/todo.git",
+    "directory": "packages/cli"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "ylf-todo": "./bin/ylf-todo.js"
+  },
+  "files": [
+    "README.md",
+    "bin",
+    "dist",
+    "skills"
+  ],
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "pnpm build && vitest run",
+    "prepack": "pnpm build"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "^6.0.3",
+    "vitest": "^5.1.2"
+  }
+}

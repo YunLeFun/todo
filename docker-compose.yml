@@ -49,6 +49,7 @@ services:
       MAX_USERS: ${MAX_USERS:-10}
       ANDROID_REDIRECT_URI: ${ANDROID_REDIRECT_URI:-fun.yunle.todo:/oauth/callback}
       IOS_REDIRECT_URI: ${IOS_REDIRECT_URI:-fun.yunle.todo:/oauth/callback}
+      CLI_REDIRECT_URI: ${CLI_REDIRECT_URI:-http://127.0.0.1:43821/oauth/callback}
       EXTERNAL_AUTH_ISSUER: ${EXTERNAL_AUTH_ISSUER:-https://auth.yunle.fun/api/auth}
       AUTH_ISSUER: ${AUTH_ISSUER:-}
       TODO_AUTH_ISSUER: ${TODO_AUTH_ISSUER:-}

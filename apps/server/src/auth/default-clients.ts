@@ -6,4 +6,5 @@ export const DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS = [
   'todo-ios',
   'todo-macos',
   'todo-windows',
+  'todo-cli',
 ] as const

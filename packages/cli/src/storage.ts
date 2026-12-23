@@ -1,0 +1,690 @@
+import type { CredentialStore, LocalBinding, ResolvedBinding, StoredSession } from './types.js'
+import { Buffer } from 'node:buffer'
+import { execFileSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import {
+  chmodSync,
+  existsSync,
+  linkSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import process from 'node:process'
+import { setTimeout as delay } from 'node:timers/promises'
+import { YunleTodoError } from './types.js'
+import { assertUuid, normalizeTag } from './validation.js'
+
+const KEYCHAIN_SERVICE_PREFIX = 'fun.yunle.todo.cli'
+const SECURITY_BIN = '/usr/bin/security'
+const LOCK_STALE_MS = 30_000
+const LOCK_TIMEOUT_MS = 15_000
+
+export function getConfigDir(env: NodeJS.ProcessEnv = process.env): string {
+  const custom = env.YLF_TODO_CONFIG_DIR?.trim()
+  if (custom)
+    return custom
+  const xdg = env.XDG_CONFIG_HOME?.trim()
+  if (xdg)
+    return join(xdg, 'ylf-todo')
+  return join(homedir(), '.config', 'ylf-todo')
+}
+
+export function ensurePrivateDir(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 })
+  try {
+    chmodSync(dirPath, 0o700)
+  }
+  catch {
+    // Ignore chmod failures on filesystems that do not support POSIX modes.
+  }
+}
+
+export function atomicWriteFile(filePath: string, content: string, mode?: number): void {
+  const dir = dirname(filePath)
+  const tmpPath = join(dir, `.${randomUUID()}.tmp`)
+  try {
+    writeFileSync(tmpPath, content, {
+      encoding: 'utf8',
+      ...(mode !== undefined
+        ? { mode }
+        : {}),
+    })
+    if (mode !== undefined) {
+      try {
+        chmodSync(tmpPath, mode)
+      }
+      catch {
+        // Ignore chmod failures on filesystems that do not support POSIX modes.
+      }
+    }
+    renameSync(tmpPath, filePath)
+  }
+  catch (error) {
+    try {
+      unlinkSync(tmpPath)
+    }
+    catch {
+      // Best-effort temp cleanup.
+    }
+    throw error
+  }
+}
+
+export function atomicWritePrivateFile(filePath: string, content: string): void {
+  ensurePrivateDir(dirname(filePath))
+  atomicWriteFile(filePath, content, 0o600)
+}
+
+export function buildProfileKey(authOrigin: string, apiOrigin: string, clientId: string): string {
+  const canonical = `${authOrigin.replace(/\/+$/, '')}|${apiOrigin.replace(/\/+$/, '')}|${clientId.trim()}`
+  return createHash('sha256').update(canonical).digest('hex').slice(0, 24)
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0)
+    return false
+  try {
+    process.kill(pid, 0)
+    return true
+  }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    return code === 'EPERM'
+  }
+}
+
+export interface FileLockOptions {
+  timeoutMs?: number
+  staleMs?: number
+  retryDelayMs?: number
+}
+
+function tryAtomicCreateLockFile(lockPath: string, payload: string): boolean {
+  const tmpPath = join(dirname(lockPath), `.lock-${randomUUID()}.tmp`)
+  writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
+  try {
+    // Hard-link publishes complete metadata atomically and fails with EEXIST if lock exists.
+    linkSync(tmpPath, lockPath)
+    return true
+  }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code
+    if (code === 'EEXIST')
+      return false
+    throw error
+  }
+  finally {
+    try {
+      unlinkSync(tmpPath)
+    }
+    catch {
+      // Best-effort temp cleanup.
+    }
+  }
+}
+
+function isLockStale(lockPath: string, staleMs: number): boolean {
+  let ageMs = 0
+  try {
+    const stat = statSync(lockPath)
+    ageMs = Date.now() - stat.mtimeMs
+  }
+  catch {
+    return false
+  }
+  try {
+    const raw = readFileSync(lockPath, 'utf8')
+    const parsed = JSON.parse(raw) as { pid?: number, createdAt?: number }
+    if (typeof parsed.createdAt === 'number')
+      ageMs = Math.max(ageMs, Date.now() - parsed.createdAt)
+    if (ageMs < staleMs)
+      return false
+    return typeof parsed.pid !== 'number' || !isPidAlive(parsed.pid)
+  }
+  catch {
+    // Recover from incomplete/corrupt lock files only after the stale window elapses.
+    return ageMs >= staleMs
+  }
+}
+
+/**
+ * Cross-process advisory lock using atomic hard-link creation with ownership-safe stale recovery.
+ */
+export async function withFileLock<T>(
+  lockPath: string,
+  fn: () => Promise<T> | T,
+  options: FileLockOptions = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? LOCK_TIMEOUT_MS
+  const staleMs = options.staleMs ?? LOCK_STALE_MS
+  const baseRetryMs = options.retryDelayMs ?? 25
+  ensurePrivateDir(dirname(lockPath))
+  const token = randomUUID()
+  const payload = JSON.stringify({
+    pid: process.pid,
+    token,
+    createdAt: Date.now(),
+  })
+  const deadline = Date.now() + timeoutMs
+  const reapPath = `${lockPath}.reap`
+
+  let acquired = false
+  while (!acquired) {
+    if (tryAtomicCreateLockFile(lockPath, payload)) {
+      acquired = true
+      break
+    }
+
+    if (isLockStale(lockPath, staleMs)) {
+      // Serialize stale-lock reclamation via a companion reap lock and inode/token check
+      // so two contenders cannot unlink a newly acquired lock.
+      const reapToken = randomUUID()
+      const reapPayload = JSON.stringify({
+        pid: process.pid,
+        token: reapToken,
+        createdAt: Date.now(),
+      })
+      let reapAcquired = false
+      try {
+        reapAcquired = tryAtomicCreateLockFile(reapPath, reapPayload)
+        if (!reapAcquired && isLockStale(reapPath, staleMs)) {
+          try {
+            renameSync(reapPath, `${reapPath}.dead.${randomUUID()}`)
+          }
+          catch {
+            // Another contender reclaimed it.
+          }
+        }
+        if (reapAcquired && isLockStale(lockPath, staleMs)) {
+          const movedPath = `${lockPath}.stale.${randomUUID()}`
+          try {
+            renameSync(lockPath, movedPath)
+            try {
+              unlinkSync(movedPath)
+            }
+            catch {
+              // Best-effort cleanup.
+            }
+          }
+          catch {
+            // Lock changed before rename; retry outer loop.
+          }
+          continue
+        }
+      }
+      finally {
+        if (reapAcquired) {
+          try {
+            const raw = readFileSync(reapPath, 'utf8')
+            const parsed = JSON.parse(raw) as { token?: string }
+            if (parsed.token === reapToken)
+              unlinkSync(reapPath)
+          }
+          catch {
+            // Best-effort reap lock cleanup.
+          }
+        }
+      }
+    }
+
+    if (Date.now() >= deadline)
+      throw new YunleTodoError(503, 'lock_timeout', '等待本机锁超时，请稍后重试')
+    const jitter = Math.floor(Math.random() * baseRetryMs)
+    await delay(baseRetryMs + jitter)
+  }
+
+  try {
+    return await fn()
+  }
+  finally {
+    try {
+      const raw = readFileSync(lockPath, 'utf8')
+      const parsed = JSON.parse(raw) as { token?: string }
+      if (parsed.token === token)
+        unlinkSync(lockPath)
+    }
+    catch {
+      // Lock already removed or replaced.
+    }
+  }
+}
+
+export function getKeychainLockDir(service = KEYCHAIN_SERVICE_PREFIX): string {
+  // Always derive macOS Keychain lock dir from the shared Keychain namespace (never YLF_TODO_CONFIG_DIR).
+  const key = createHash('sha256').update(service).digest('hex').slice(0, 16)
+  return join(homedir(), '.cache', 'ylf-todo', `keychain-locks-${key}`)
+}
+
+export function getRefreshLockPath(
+  profileKey: string,
+  env: NodeJS.ProcessEnv = process.env,
+  store?: CredentialStore,
+): string {
+  if (store?.lockNamespace)
+    return join(store.lockNamespace, `refresh-${profileKey}.lock`)
+  return join(getConfigDir(env), `refresh-${profileKey}.lock`)
+}
+
+export function getBindingsLockPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(getConfigDir(env), 'bindings.lock')
+}
+
+export interface FileCredentialStoreOptions {
+  filePath?: string
+  lockPath?: string
+  env?: NodeJS.ProcessEnv
+}
+
+export class FileCredentialStore implements CredentialStore {
+  readonly filePath: string
+  readonly lockPath: string
+  readonly lockNamespace: string
+
+  constructor(options: FileCredentialStoreOptions = {}) {
+    const configDir = getConfigDir(options.env)
+    this.filePath = options.filePath ?? join(configDir, 'credentials.json')
+    this.lockPath = options.lockPath ?? join(dirname(this.filePath), 'credentials.lock')
+    this.lockNamespace = dirname(this.filePath)
+  }
+
+  private readAll(): Record<string, StoredSession> {
+    if (!existsSync(this.filePath))
+      return {}
+    const raw = readFileSync(this.filePath, 'utf8').trim()
+    if (!raw)
+      return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return {}
+    return parsed as Record<string, StoredSession>
+  }
+
+  async get(profileKey: string): Promise<StoredSession | null> {
+    return withFileLock(this.lockPath, () => {
+      const map = this.readAll()
+      return map[profileKey] ?? null
+    })
+  }
+
+  async set(profileKey: string, session: StoredSession): Promise<void> {
+    await withFileLock(this.lockPath, () => {
+      const map = this.readAll()
+      map[profileKey] = session
+      atomicWritePrivateFile(this.filePath, JSON.stringify(map, null, 2))
+    })
+  }
+
+  async delete(profileKey: string): Promise<void> {
+    await withFileLock(this.lockPath, () => {
+      const map = this.readAll()
+      if (!(profileKey in map))
+        return
+      delete map[profileKey]
+      atomicWritePrivateFile(this.filePath, JSON.stringify(map, null, 2))
+    })
+  }
+}
+
+export type SecurityRunner = (args: string[], options?: { input?: string }) => string
+
+function defaultSecurityRunner(args: string[], options?: { input?: string }): string {
+  try {
+    return execFileSync(SECURITY_BIN, args, {
+      encoding: 'utf8',
+      input: options?.input,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: 10_000,
+    })
+  }
+  catch (error) {
+    // Never leak argv/stdin/stdout token contents in thrown error objects.
+    const err = error as { status?: number | null, stderr?: string | Buffer }
+    const status = typeof err.status === 'number'
+      ? err.status
+      : null
+    const stderrText = typeof err.stderr === 'string'
+      ? err.stderr
+      : Buffer.isBuffer(err.stderr)
+        ? err.stderr.toString('utf8')
+        : ''
+    const sanitized = stderrText.includes('could not be found') || status === 44
+      ? 'KEYCHAIN_ITEM_NOT_FOUND'
+      : status === 36 || /user interaction is not allowed|keychain is locked/i.test(stderrText)
+        ? 'KEYCHAIN_LOCKED'
+        : `KEYCHAIN_ERROR_${status ?? 'UNKNOWN'}`
+    const cleanError = new Error(sanitized) as Error & { code: string }
+    cleanError.code = sanitized
+    throw cleanError
+  }
+}
+
+/**
+ * Format stdin command for `/usr/bin/security -i` so credentials NEVER appear in argv (CWE-214).
+ * Guards against macOS `security -i`'s 4095-byte interactive line buffer limit.
+ */
+export const MAX_KEYCHAIN_INTERACTIVE_COMMAND_BYTES = 4000
+
+export function buildKeychainSetCommand(service: string, account: string, session: StoredSession): string {
+  if (!/^[\w.-]+$/.test(service) || !/^[\w.-]+$/.test(account))
+    throw new YunleTodoError(400, 'invalid_keychain_key', 'Keychain 标识格式无效')
+  const encoded = Buffer.from(JSON.stringify(session), 'utf8').toString('base64url')
+  const command = `add-generic-password -U -s ${service} -a ${account} -w ${encoded}\n`
+  if (Buffer.byteLength(command, 'utf8') > MAX_KEYCHAIN_INTERACTIVE_COMMAND_BYTES) {
+    throw new YunleTodoError(
+      413,
+      'keychain_payload_too_large',
+      '会话凭据超出 macOS security -i 交互行长度限制（4095 字节），已中止写入以避免截断。如需保存大体积令牌，请显式设置 YLF_TODO_TOKEN_STORE=file。',
+    )
+  }
+  return command
+}
+
+export function getProfileGenerationPath(
+  profileKey: string,
+  env: NodeJS.ProcessEnv = process.env,
+  store?: CredentialStore,
+): string {
+  const baseDir = store?.lockNamespace ?? getConfigDir(env)
+  return join(baseDir, `generation-${profileKey}.txt`)
+}
+
+export function readProfileGeneration(genPath: string): number {
+  try {
+    const raw = readFileSync(genPath, 'utf8').trim()
+    const num = Number(raw)
+    return Number.isSafeInteger(num) && num >= 0
+      ? num
+      : 0
+  }
+  catch {
+    return 0
+  }
+}
+
+export function bumpProfileGeneration(genPath: string): number {
+  const next = readProfileGeneration(genPath) + 1
+  atomicWritePrivateFile(genPath, `${next}\n`)
+  return next
+}
+
+export class MacKeychainCredentialStore implements CredentialStore {
+  readonly lockNamespace: string
+  private readonly service: string
+  private readonly runSecurity: SecurityRunner
+
+  constructor(options: { service?: string, runSecurity?: SecurityRunner } = {}) {
+    this.service = options.service ?? KEYCHAIN_SERVICE_PREFIX
+    this.lockNamespace = getKeychainLockDir(this.service)
+    this.runSecurity = options.runSecurity ?? defaultSecurityRunner
+  }
+
+  private wrapKeychainError(error: unknown, action: string): YunleTodoError {
+    const code = (error as { code?: string })?.code ?? ''
+    if (code === 'KEYCHAIN_LOCKED') {
+      return new YunleTodoError(
+        503,
+        'keychain_locked',
+        `macOS 钥匙串已锁定或不可交互，无法${action}凭据。请解锁钥匙串，或显式设置 YLF_TODO_TOKEN_STORE=file。`,
+      )
+    }
+    return new YunleTodoError(
+      503,
+      'keychain_unavailable',
+      `macOS 钥匙串不可用，无法${action}凭据（不会自动降级为明文文件）。如需改用本地文件存储，请显式设置 YLF_TODO_TOKEN_STORE=file。`,
+    )
+  }
+
+  async get(profileKey: string): Promise<StoredSession | null> {
+    let raw: string
+    try {
+      raw = this.runSecurity([
+        'find-generic-password',
+        '-s',
+        this.service,
+        '-a',
+        profileKey,
+        '-w',
+      ]).trim()
+    }
+    catch (error) {
+      const code = (error as { code?: string })?.code ?? ''
+      if (code === 'KEYCHAIN_ITEM_NOT_FOUND')
+        return null
+      throw this.wrapKeychainError(error, '读取')
+    }
+    if (!raw)
+      return null
+    try {
+      const decoded = Buffer.from(raw, 'base64url').toString('utf8')
+      const parsed = JSON.parse(decoded) as StoredSession
+      if (!parsed || typeof parsed.accessToken !== 'string' || typeof parsed.refreshToken !== 'string')
+        return null
+      return parsed
+    }
+    catch {
+      throw new YunleTodoError(500, 'invalid_stored_credentials', '钥匙串中的凭据格式已损坏，请重新执行 ylf-todo login')
+    }
+  }
+
+  async set(profileKey: string, session: StoredSession): Promise<void> {
+    const cmd = buildKeychainSetCommand(this.service, profileKey, session)
+    try {
+      this.runSecurity(['-i'], { input: cmd })
+    }
+    catch (error) {
+      throw this.wrapKeychainError(error, '写入')
+    }
+  }
+
+  async delete(profileKey: string): Promise<void> {
+    try {
+      this.runSecurity([
+        'delete-generic-password',
+        '-s',
+        this.service,
+        '-a',
+        profileKey,
+      ])
+    }
+    catch (error) {
+      const code = (error as { code?: string })?.code ?? ''
+      if (code === 'KEYCHAIN_ITEM_NOT_FOUND')
+        return
+      throw this.wrapKeychainError(error, '删除')
+    }
+  }
+}
+
+export function createDefaultCredentialStore(env: NodeJS.ProcessEnv = process.env): CredentialStore {
+  const mode = (env.YLF_TODO_TOKEN_STORE || '').trim().toLowerCase()
+  if (mode === 'file')
+    return new FileCredentialStore({ env })
+  if (mode === 'keychain') {
+    if (process.platform !== 'darwin')
+      throw new YunleTodoError(400, 'keychain_unsupported', 'YLF_TODO_TOKEN_STORE=keychain 仅支持 macOS')
+    return new MacKeychainCredentialStore()
+  }
+  if (mode && mode !== 'auto')
+    throw new YunleTodoError(400, 'invalid_token_store', `不支持的 YLF_TODO_TOKEN_STORE: ${mode}（可选: auto | keychain | file）`)
+  if (process.platform === 'darwin')
+    return new MacKeychainCredentialStore()
+  return new FileCredentialStore({ env })
+}
+
+export interface BindingStoreOptions {
+  filePath?: string
+  lockPath?: string
+  env?: NodeJS.ProcessEnv
+}
+
+export class BindingStore {
+  readonly filePath: string
+  readonly lockPath: string
+
+  constructor(options: BindingStoreOptions = {}) {
+    const configDir = getConfigDir(options.env)
+    this.filePath = options.filePath ?? join(configDir, 'bindings.json')
+    this.lockPath = options.lockPath ?? join(dirname(this.filePath), 'bindings.lock')
+  }
+
+  private readAll(): Record<string, LocalBinding> {
+    if (!existsSync(this.filePath))
+      return {}
+    const raw = readFileSync(this.filePath, 'utf8').trim()
+    if (!raw)
+      return {}
+    const parsed = JSON.parse(raw) as unknown
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+      return {}
+    return parsed as Record<string, LocalBinding>
+  }
+
+  async list(): Promise<Record<string, LocalBinding>> {
+    return withFileLock(this.lockPath, () => this.readAll())
+  }
+
+  async set(dir: string, binding: LocalBinding): Promise<string> {
+    const canonicalDir = realpathSync(dir)
+    await withFileLock(this.lockPath, () => {
+      const all = this.readAll()
+      all[canonicalDir] = binding
+      atomicWritePrivateFile(this.filePath, JSON.stringify(all, null, 2))
+    })
+    return canonicalDir
+  }
+
+  async delete(dir: string): Promise<boolean> {
+    const canonicalDir = realpathSync(dir)
+    return withFileLock(this.lockPath, () => {
+      const all = this.readAll()
+      if (!(canonicalDir in all))
+        return false
+      delete all[canonicalDir]
+      atomicWritePrivateFile(this.filePath, JSON.stringify(all, null, 2))
+      return true
+    })
+  }
+}
+
+export function readRepoBindingSuggestion(dir: string): { sharedListId: string, tag?: string, filePath: string } | null {
+  const filePath = join(dir, '.yunle-todo.json')
+  if (!existsSync(filePath))
+    return null
+  const raw = readFileSync(filePath, 'utf8')
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  }
+  catch {
+    throw new YunleTodoError(400, 'invalid_repo_binding', `仓库配置文件不是有效的 JSON: ${filePath}`)
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new YunleTodoError(400, 'invalid_repo_binding', `仓库配置文件必须是 JSON 对象: ${filePath}`)
+  const record = parsed as Record<string, unknown>
+  // Never honor authOrigin / apiOrigin / clientId / redirectUri from untrusted repo config.
+  if (typeof record.sharedListId !== 'string')
+    throw new YunleTodoError(400, 'invalid_repo_binding', `仓库配置缺少有效的 sharedListId: ${filePath}`)
+  const sharedListId = assertUuid(record.sharedListId, 'sharedListId')
+  const tag = typeof record.tag === 'string' && record.tag.trim()
+    ? normalizeTag(record.tag)
+    : undefined
+  return { sharedListId, tag, filePath }
+}
+
+/**
+ * Resolve binding for `cwd` walking up parent directories.
+ * Priority: explicit flags > trusted local binding > untrusted repo suggestion (`.yunle-todo.json`).
+ */
+export async function resolveBinding(options: {
+  cwd?: string
+  bindingStore?: BindingStore
+  flagListId?: string
+  flagTag?: string
+  apiOrigin?: string
+  expectedUid?: string
+}): Promise<ResolvedBinding | null> {
+  if (options.flagListId) {
+    return {
+      source: 'flag',
+      sharedListId: assertUuid(options.flagListId, 'listId'),
+      ...(options.flagTag
+        ? {
+            tag: normalizeTag(options.flagTag),
+          }
+        : {}),
+    }
+  }
+
+  const startDir = realpathSync(options.cwd ?? process.cwd())
+  const store = options.bindingStore ?? new BindingStore()
+  const all = await store.list()
+
+  // Walk upward to find the closest local binding matching the active origin/uid.
+  let current = startDir
+  while (true) {
+    const local = all[current]
+    if (local) {
+      const originMatches = !options.apiOrigin || local.apiOrigin === options.apiOrigin
+      const uidMatches = !options.expectedUid || local.expectedUid === options.expectedUid
+      if (originMatches && uidMatches) {
+        return {
+          source: 'local',
+          directory: current,
+          sharedListId: local.sharedListId,
+          sharedListTitle: local.sharedListTitle,
+          tag: options.flagTag
+            ? normalizeTag(options.flagTag)
+            : local.tag,
+          apiOrigin: local.apiOrigin,
+          authOrigin: local.authOrigin,
+          expectedUid: local.expectedUid,
+        }
+      }
+    }
+    const parent = dirname(current)
+    if (parent === current)
+      break
+    current = parent
+  }
+
+  // Fallback to untrusted repo suggestion (read-only notice; writes MUST refuse without explicit local bind).
+  current = startDir
+  while (true) {
+    const suggestion = readRepoBindingSuggestion(current)
+    if (suggestion) {
+      return {
+        source: 'repo-untrusted',
+        directory: current,
+        sharedListId: suggestion.sharedListId,
+        tag: options.flagTag
+          ? normalizeTag(options.flagTag)
+          : suggestion.tag,
+      }
+    }
+    const parent = dirname(current)
+    if (parent === current)
+      break
+    current = parent
+  }
+
+  return null
+}
+
+export function writeRepoBindingFile(dir: string, sharedListId: string, tag?: string): string {
+  const canonicalDir = realpathSync(dir)
+  const filePath = join(canonicalDir, '.yunle-todo.json')
+  const payload: Record<string, string> = {
+    sharedListId: assertUuid(sharedListId, 'sharedListId'),
+  }
+  if (tag)
+    payload.tag = normalizeTag(tag)
+  atomicWriteFile(filePath, `${JSON.stringify(payload, null, 2)}\n`)
+  return filePath
+}

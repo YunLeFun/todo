@@ -1,0 +1,220 @@
+export type TodoStatus
+  = | 'notStarted'
+    | 'inProgress'
+    | 'completed'
+    | 'waitingOnOthers'
+    | 'deferred'
+
+export type SharedListRole = 'owner' | 'editor'
+export type SharedTaskImportance = 'low' | 'normal' | 'high'
+
+export interface SharedMemberPreview {
+  uid: string
+  displayName: string
+  avatarUrl: string | null
+  role: SharedListRole
+}
+
+export interface SharedMemberView {
+  isAdmin?: boolean
+  uid: string
+  displayName: string
+  avatarUrl: string | null
+  role: SharedListRole | null
+  active: boolean
+  joinedAt: string | null
+}
+
+export interface SharedListSummary {
+  id: string
+  title: string
+  ownerUid: string
+  role: SharedListRole
+  isAdmin?: boolean
+  membershipInstanceId: string
+  listRevision: string
+  allowCollaboratorDelete: boolean
+  groupTags: string[]
+  activeTaskCount: number
+  completedTaskCount: number
+  memberCount: number
+  membersPreview: SharedMemberPreview[]
+  updatedAt: string
+}
+
+export interface SharedTaskBody {
+  content: string
+  contentType: 'text'
+}
+
+export interface SharedTaskChecklistItem {
+  id: string
+  displayName: string
+  isChecked: boolean
+}
+
+export interface SharedTaskLinkedResource {
+  id?: string
+  webUrl: string
+  displayName?: string
+}
+
+export interface SharedTaskDueDateTime {
+  dateTime: string
+  timeZone?: string
+}
+
+export interface SharedTaskValue {
+  title: string
+  status: TodoStatus
+  importance?: SharedTaskImportance
+  body?: SharedTaskBody
+  dueDateTime?: SharedTaskDueDateTime
+  checklistItems?: SharedTaskChecklistItem[]
+  linkedResources?: SharedTaskLinkedResource[]
+  tags?: string[]
+  assigneeUid?: string | null
+}
+
+export interface SharedTaskRecord {
+  id: string
+  version: number
+  value: SharedTaskValue | null
+  createdByUid: string
+  updatedByUid: string
+  completedByUid: string | null
+  completedAt: string | null
+  createdAt: string
+  updatedAt: string
+  deletedAt: string | null
+  canDelete?: boolean
+}
+
+export interface SharedListSnapshotHeader {
+  id: string
+  title: string
+  ownerUid: string
+  role: SharedListRole
+  isAdmin?: boolean
+  membershipInstanceId: string
+  listRevision: string
+  allowCollaboratorDelete: boolean
+  groupTags: string[]
+  updatedAt: string
+}
+
+export interface SharedListSnapshot {
+  list: SharedListSnapshotHeader
+  members: SharedMemberView[]
+  tasks: SharedTaskRecord[]
+}
+
+export type SharedListSnapshotResult
+  = | { modified: false, listRevision: string }
+    | { modified: true, snapshot: SharedListSnapshot }
+
+export interface SharedTaskMutationInput {
+  mutationId: string
+  taskId: string
+  membershipInstanceId: string
+  expectedVersion: number
+  value: SharedTaskValue | null
+}
+
+export interface SharedTaskMutationResult {
+  task: SharedTaskRecord
+  listRevision: string
+}
+
+export interface AuthConfig {
+  authOrigin: string
+  apiOrigin: string
+  clientId: string
+  redirectUri: string
+  scope?: string
+}
+
+export interface StoredSession {
+  sessionId: string
+  uid: string
+  accessToken: string
+  refreshToken: string
+  expiresAt: number
+  scope: string
+  issuer: string
+  authOrigin: string
+  apiOrigin: string
+  clientId: string
+  requiresReauth?: boolean
+  reauthReason?: string
+}
+
+export interface CredentialStore {
+  readonly lockNamespace?: string
+  get: (profileKey: string) => Promise<StoredSession | null>
+  set: (profileKey: string, session: StoredSession) => Promise<void>
+  delete: (profileKey: string) => Promise<void>
+}
+
+export interface LocalBinding {
+  sharedListId: string
+  sharedListTitle?: string
+  tag?: string
+  apiOrigin: string
+  authOrigin: string
+  expectedUid: string
+  updatedAt: string
+}
+
+export interface ResolvedBinding {
+  source: 'flag' | 'local' | 'repo-untrusted'
+  directory?: string
+  sharedListId: string
+  sharedListTitle?: string
+  tag?: string
+  apiOrigin?: string
+  authOrigin?: string
+  expectedUid?: string
+}
+
+export interface SafeLinkInput {
+  id?: string
+  webUrl: string
+  displayName?: string
+}
+
+export interface SafeTaskUpdateSpec {
+  title?: string
+  status?: TodoStatus
+  importance?: SharedTaskImportance
+  noteAppend?: string
+  noteReplace?: string
+  dueDateTime?: SharedTaskDueDateTime | null
+  addLinks?: SafeLinkInput[]
+  addTags?: string[]
+  removeTags?: string[]
+  assignUid?: string | null
+  addSteps?: string[]
+  toggleSteps?: Array<{ stepId: string, isChecked: boolean }>
+  removeStepIds?: string[]
+}
+
+export class YunleTodoError extends Error {
+  readonly status: number
+  readonly code: string
+  readonly details?: Record<string, unknown>
+
+  constructor(status: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message)
+    this.name = 'YunleTodoError'
+    this.status = status
+    this.code = code
+    this.details = details
+  }
+}
+
+export const DEFAULT_AUTH_ORIGIN = 'https://auth.yunle.fun'
+export const DEFAULT_API_ORIGIN = 'https://todo-api.yunle.fun'
+export const DEFAULT_CLIENT_ID = 'todo-cli'
+export const DEFAULT_REDIRECT_URI = 'http://127.0.0.1:43821/oauth/callback'
+export const DEFAULT_SCOPE = 'openid offline_access todos:read todos:write'

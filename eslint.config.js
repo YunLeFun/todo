@@ -18,6 +18,7 @@ export default antfu({
     'dist',
     'apps/web/dist',
     'apps/server/dist',
+    'packages/cli/dist',
     'apps/server/.wrangler',
     'apps/server/worker-configuration.d.ts',
     'apps/android/**/build',

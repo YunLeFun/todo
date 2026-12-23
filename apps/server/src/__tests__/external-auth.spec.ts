@@ -213,6 +213,7 @@ describe('external OIDC/YunLeFun JWKS verifier', () => {
     expect(extCfg.externalAllowedClientIds).toContain('todo-macos')
     expect(extCfg.externalAllowedClientIds).toContain('augma-todo-macos')
     expect(DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS).toContain('todo-macos')
+    expect(DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS).toContain('todo-cli')
     expect(DEFAULT_EXTERNAL_ALLOWED_CLIENT_IDS).toContain('augma-todo-macos')
     expect(() => resolveServerConfig({
       AUTH_MODE: 'self-hosted',

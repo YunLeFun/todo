@@ -288,6 +288,33 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   const iosRedirectUri = (env.IOS_REDIRECT_URI || 'fun.yunle.todo:/oauth/callback').trim()
   const macosRedirectUri = (env.MACOS_REDIRECT_URI || 'fun.yunle.todo.macos:/oauth/callback').trim()
   const windowsRedirectUri = (env.WINDOWS_REDIRECT_URI || 'fun.yunle.todo.windows:/oauth/callback').trim()
+  const cliRedirectUri = (env.CLI_REDIRECT_URI || 'http://127.0.0.1:43821/oauth/callback').trim()
+  if (cliRedirectUri) {
+    if (/\s/.test(cliRedirectUri))
+      throw new Error('CLI_REDIRECT_URI must not contain whitespace')
+    let parsedCliRedirect: URL
+    try {
+      parsedCliRedirect = new URL(cliRedirectUri)
+    }
+    catch {
+      throw new Error('CLI_REDIRECT_URI must be a valid loopback HTTP URL')
+    }
+    const isLoopback = ['127.0.0.1', 'localhost', '[::1]'].includes(parsedCliRedirect.hostname)
+    const portNum = Number(parsedCliRedirect.port)
+    if (
+      parsedCliRedirect.protocol !== 'http:'
+      || !isLoopback
+      || !parsedCliRedirect.port
+      || !Number.isInteger(portNum)
+      || portNum < 1
+      || portNum > 65535
+      || parsedCliRedirect.username
+      || parsedCliRedirect.password
+      || parsedCliRedirect.hash
+    ) {
+      throw new Error('CLI_REDIRECT_URI must be an http:// loopback URL with an explicit port (1-65535) and no credentials or fragment')
+    }
+  }
   const devAllowLocalhost = parseBool(env.DEV_ALLOW_LOCALHOST, false)
   const trustProxy = parseBool(env.TRUST_PROXY, false)
   const allowIssuerSwitch = parseBool(env.ALLOW_ISSUER_SWITCH, false)
@@ -422,6 +449,11 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
       clientId: 'todo-windows',
       redirectUris: [windowsRedirectUri].filter(Boolean),
       displayName: '云待办 Windows',
+    },
+    {
+      clientId: 'todo-cli',
+      redirectUris: [cliRedirectUri].filter(Boolean),
+      displayName: '云待办 CLI',
     },
   ]
 

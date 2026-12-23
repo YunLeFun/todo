@@ -693,4 +693,158 @@ describe.each(['node-sqlite', 'd1'] as const)('self-hosted OAuth2 PKCE & family 
       cleanup()
     }
   })
+
+  it('supports todo-cli native OAuth PKCE with mandatory consent even when prompt is omitted and validates loopback CLI_REDIRECT_URI', async () => {
+    expect(() => resolveServerConfig({
+      AUTH_MODE: 'self-hosted',
+      JWT_SECRET: 'test-jwt-secret-that-is-over-32-bytes-long!!',
+      ADMIN_PASSWORD: 'admin-password-123',
+      CLI_REDIRECT_URI: 'https://evil.example/oauth/callback',
+    })).toThrow(/CLI_REDIRECT_URI/)
+    expect(() => resolveServerConfig({
+      AUTH_MODE: 'self-hosted',
+      JWT_SECRET: 'test-jwt-secret-that-is-over-32-bytes-long!!',
+      ADMIN_PASSWORD: 'admin-password-123',
+      CLI_REDIRECT_URI: 'http://127.0.0.1/oauth/callback',
+    })).toThrow(/CLI_REDIRECT_URI/)
+    expect(() => resolveServerConfig({
+      AUTH_MODE: 'self-hosted',
+      JWT_SECRET: 'test-jwt-secret-that-is-over-32-bytes-long!!',
+      ADMIN_PASSWORD: 'admin-password-123',
+      CLI_REDIRECT_URI: 'http://127.0.0.1:0/oauth/callback',
+    })).toThrow(/CLI_REDIRECT_URI/)
+
+    const { app, cleanup } = makeSelfHostedHarness(driver)
+    try {
+      const verifier = 'cli-pkce-verifier-string-at-least-43-characters-long'
+      const challenge = await sha256Base64Url(verifier)
+      const redirectUri = 'http://127.0.0.1:43821/oauth/callback'
+      // Omit prompt explicitly to confirm todo-cli still forces the consent page after password login.
+      const authRes = await app.request(
+        `/api/auth/oauth2/authorize?response_type=code&client_id=todo-cli&redirect_uri=${encodeURIComponent(redirectUri)}&resource=https://todo.home.arpa&scope=openid+offline_access+todos:read+todos:write&state=cli-st&code_challenge=${challenge}&code_challenge_method=S256`,
+      )
+      expect(authRes.status).toBe(200)
+      const cookie = extractCookieHeader(authRes.headers.getSetCookie())
+      const fields = extractHiddenFields(await authRes.text())
+
+      const loginRes = await app.request('/api/auth/oauth2/authorize', {
+        method: 'POST',
+        headers: {
+          'Origin': 'https://todo.home.arpa',
+          'Cookie': cookie,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          tx_id: fields.tx_id,
+          csrf_token: fields.csrf_token,
+          action: 'login',
+          username: 'admin',
+          password: 'admin-password-123',
+        }).toString(),
+      })
+      expect(loginRes.status).toBe(200)
+      const consentHtml = await loginRes.text()
+      expect(consentHtml).toContain('consent_approve')
+      const consentCookie = extractCookieHeader(loginRes.headers.getSetCookie())
+      const consentFields = extractHiddenFields(consentHtml)
+
+      const consentRes = await app.request('/api/auth/oauth2/authorize', {
+        method: 'POST',
+        headers: {
+          'Origin': 'https://todo.home.arpa',
+          'Cookie': consentCookie,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          tx_id: consentFields.tx_id,
+          csrf_token: consentFields.csrf_token,
+          action: 'consent_approve',
+        }).toString(),
+      })
+      expect(consentRes.status).toBe(302)
+      const location = new URL(consentRes.headers.get('Location')!)
+      expect(location.origin + location.pathname).toBe(redirectUri)
+      expect(location.searchParams.get('state')).toBe('cli-st')
+      expect(location.searchParams.get('iss')).toBe('https://todo.home.arpa/api/auth')
+
+      const code = location.searchParams.get('code')!
+      const tokenRes = await app.request('/api/auth/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'authorization_code',
+          client_id: 'todo-cli',
+          resource: 'https://todo.home.arpa',
+          redirect_uri: redirectUri,
+          code,
+          code_verifier: verifier,
+        }).toString(),
+      })
+      expect(tokenRes.status).toBe(200)
+      const tokens = await tokenRes.json() as { access_token: string, refresh_token: string }
+
+      // Verify refresh rotation returns a fresh pair and invalidates replay of the old refresh token.
+      const rotatedRes = await app.request('/api/auth/oauth2/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'refresh_token',
+          client_id: 'todo-cli',
+          resource: 'https://todo.home.arpa',
+          refresh_token: tokens.refresh_token,
+        }).toString(),
+      })
+      expect(rotatedRes.status).toBe(200)
+      const rotated = await rotatedRes.json() as { access_token: string, refresh_token: string }
+      expect(rotated.refresh_token).not.toBe(tokens.refresh_token)
+
+      const syncRes = await app.request('/v1/todos/sync?cursor=0&limit=1', {
+        headers: { Authorization: `Bearer ${rotated.access_token}` },
+      })
+      expect(syncRes.status).toBe(200)
+      expect(syncRes.headers.get('Yunle-Todo-Subject')).toBeTruthy()
+    }
+    finally {
+      cleanup()
+    }
+  })
+
+  it('requires explicit consent page after invite-code registration for todo-cli', async () => {
+    const { app, cleanup } = makeSelfHostedHarness(driver, { INVITE_CODE: 'family-invite-42' })
+    try {
+      const verifier = 'cli-register-pkce-verifier-string-at-least-43-chars'
+      const challenge = await sha256Base64Url(verifier)
+      const redirectUri = 'http://127.0.0.1:43821/oauth/callback'
+      const authRes = await app.request(
+        `/api/auth/oauth2/authorize?response_type=code&client_id=todo-cli&redirect_uri=${encodeURIComponent(redirectUri)}&resource=https://todo.home.arpa&scope=openid+offline_access+todos:read+todos:write&state=cli-reg&code_challenge=${challenge}&code_challenge_method=S256&prompt=consent`,
+      )
+      expect(authRes.status).toBe(200)
+      const cookie = extractCookieHeader(authRes.headers.getSetCookie())
+      const fields = extractHiddenFields(await authRes.text())
+
+      const regRes = await app.request('/api/auth/oauth2/authorize', {
+        method: 'POST',
+        headers: {
+          'Origin': 'https://todo.home.arpa',
+          'Cookie': cookie,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: new URLSearchParams({
+          tx_id: fields.tx_id,
+          csrf_token: fields.csrf_token,
+          action: 'register',
+          username: 'newmember',
+          display_name: '新成员',
+          password: 'member-password-123',
+          invite_code: 'family-invite-42',
+        }).toString(),
+      })
+      expect(regRes.status).toBe(200)
+      const consentHtml = await regRes.text()
+      expect(consentHtml).toContain('consent_approve')
+    }
+    finally {
+      cleanup()
+    }
+  })
 })
