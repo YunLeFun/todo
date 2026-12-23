@@ -61,19 +61,18 @@ jobs:
 
       - name: Validate R2 / S3 release configuration
         id: r2_config
+        uses: YunLeFun/ylf/.github/actions/publish-android-r2@android-r2-v0.1.0
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
           RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
           RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
           RELEASE_S3_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
           RELEASE_S3_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
           RELEASE_REQUIRE_R2: ${{ vars.RELEASE_REQUIRE_R2 }}
-        run: |
-          node scripts/publish-android-r2.mjs validate-r2-config \
-            --tag "${TAG}" \
-            --public-base-url https://dl.yunle.fun \
-            --app-prefix todo \
-            --github-output "${GITHUB_OUTPUT}"
+        with:
+          command: validate-r2-config
+          tag: ${{ steps.meta.outputs.tag }}
+          app-prefix: todo
+          public-base-url: https://dl.yunle.fun
 
       - name: Decode Android keystore
         env:
@@ -109,18 +108,19 @@ jobs:
           cp "${APK_PATH}" "release-assets/yunle-todo.apk"
           cp "${APK_PATH}" "release-assets/yunle-todo-${{ steps.meta.outputs.tag }}.apk"
           (cd release-assets && sha256sum *.apk > SHA256SUMS.txt)
-          EXTRA_ARGS=()
-          if [ "${{ steps.r2_config.outputs.r2_enabled }}" = "true" ]; then
-            EXTRA_ARGS+=(--r2-meta-dir r2-meta)
-          fi
-          node scripts/publish-android-r2.mjs generate-manifests \
-            --gradle apps/android/app/build.gradle.kts \
-            --assets-dir release-assets \
-            --tag "${{ steps.meta.outputs.tag }}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --public-base-url https://dl.yunle.fun \
-            --app-prefix todo \
-            "${EXTRA_ARGS[@]}"
+
+      - name: Generate Android update manifests
+        uses: YunLeFun/ylf/.github/actions/publish-android-r2@android-r2-v0.1.0
+        with:
+          command: generate-manifests
+          gradle-path: apps/android/app/build.gradle.kts
+          assets-dir: release-assets
+          tag: ${{ steps.meta.outputs.tag }}
+          repo: ${{ github.repository }}
+          app-prefix: todo
+          apk-prefix: yunle-todo
+          public-base-url: https://dl.yunle.fun
+          r2-meta-dir: ${{ steps.r2_config.outputs.r2_enabled == 'true' && 'r2-meta' || '' }}
 
       - name: Retain signed APK and checksums for this run
         uses: actions/upload-artifact@v4
@@ -145,22 +145,20 @@ jobs:
 
       - name: Publish release artifacts & manifest to R2
         if: steps.r2_config.outputs.r2_enabled == 'true'
+        uses: YunLeFun/ylf/.github/actions/publish-android-r2@android-r2-v0.1.0
         env:
-          TAG: ${{ steps.meta.outputs.tag }}
           AWS_ACCESS_KEY_ID: ${{ secrets.RELEASE_S3_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.RELEASE_S3_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-          RELEASE_S3_ENDPOINT: ${{ secrets.RELEASE_S3_ENDPOINT }}
-          RELEASE_S3_BUCKET: ${{ secrets.RELEASE_S3_BUCKET }}
-        run: |
-          node scripts/publish-android-r2.mjs publish-r2 \
-            --assets-dir release-assets \
-            --manifest r2-meta/android-latest.json \
-            --checksums r2-meta/SHA256SUMS.txt \
-            --tag "${TAG}" \
-            --bucket "${RELEASE_S3_BUCKET}" \
-            --endpoint "${RELEASE_S3_ENDPOINT}" \
-            --app-prefix todo \
-            --public-base-url https://dl.yunle.fun
+        with:
+          command: publish-r2
+          assets-dir: release-assets
+          manifest: r2-meta/android-latest.json
+          checksums: r2-meta/SHA256SUMS.txt
+          tag: ${{ steps.meta.outputs.tag }}
+          bucket: ${{ secrets.RELEASE_S3_BUCKET }}
+          endpoint: ${{ secrets.RELEASE_S3_ENDPOINT }}
+          app-prefix: todo
+          public-base-url: https://dl.yunle.fun
