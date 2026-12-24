@@ -95,6 +95,7 @@
 ### 3.6 统一五端 CI/CD 与平台合规
 
 - 复用 `YunLeFun/todo` 已验证的五端 GitHub Actions 流水线模式（Web/Server、`ci-apple.yml`、`ci-windows.yml`、Android 及各端 `release-*.yml`）。
+- 多端发布日志统一使用**单一根 `CHANGELOG.md` + 只读 CI**：发布 workflow 复用 `YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0` 提取对应平台条目或回退 git commits，并通过 `merge-body` 幂等更新 GitHub Release 受管区块，**不在 CI 中回推 `main`**，避免多端并发冲突与重复造轮子；发版前可本地运行 `node ../ylf/.github/actions/release-notes/prepare-release.mjs` 预填版本号与日志。
 - 严格遵循 Apple App Store / Mac App Store 审核规范（Guideline 3.1.1 / 3.1.3）：外链保持中性文案、无付费导流、应用内提供 `YunleAccountDeletionView` 账号注销入口。
 
 ---

@@ -24,7 +24,8 @@ on:
         description: New macOS release tag (e.g. macos-v1.0.3)
       notes:
         type: string
-        description: Test instructions or release notes (required to publish)
+        required: false
+        description: Optional release notes (leave blank to read from CHANGELOG.md / git commits)
 
 permissions:
   contents: read
@@ -36,30 +37,69 @@ concurrency:
 jobs:
   validate:
     runs-on: ubuntu-latest
+    outputs:
+      notes: ${{ steps.notes.outputs.notes }}
     env:
       MODE: ${{ inputs.mode }}
       PLATFORM: ${{ inputs.platform }}
       TAG: ${{ inputs.tag }}
-      NOTES: ${{ inputs.notes }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Check release inputs and target
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - name: Check release inputs and read Apple version
+        id: meta
         run: |
+          set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main ]] || { echo 'Select main to release'; exit 1; }
-          [[ "$MODE" == verify ]] && exit 0
-          [[ "$MODE" == publish && "$NOTES" =~ [^[:space:]] ]] || { echo 'Release notes required'; exit 1; }
-          if [[ "$PLATFORM" == macos ]]; then
-            [[ "$TAG" =~ ^macos-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid macOS tag'; exit 1; }
-            tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
-            jq -e --arg tag "refs/tags/$TAG" 'all(.[]; .ref != $tag)' <<< "$tags"
+          app_version=""
+          app_build=""
+          if [[ "$MODE" == publish ]]; then
+            if [[ "$PLATFORM" == macos ]]; then
+              [[ "$TAG" =~ ^macos-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid macOS tag'; exit 1; }
+              tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
+              jq -e --arg tag "refs/tags/$TAG" 'all(.[]; .ref != $tag)' <<< "$tags"
+              project_file="apps/macos/project.yml"
+            else
+              project_file="apps/ios/project.yml"
+            fi
+            app_version="$(awk -F': *' '/MARKETING_VERSION:/{print $2; exit}' "$project_file" | tr -d '\r')"
+            app_build="$(awk -F': *' '/CURRENT_PROJECT_VERSION:/{print $2; exit}' "$project_file" | tr -d '\r')"
           fi
+          {
+            echo "version=${app_version}"
+            echo "build=${app_build}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Resolve Apple release notes
+        id: notes
+        if: inputs.mode == 'publish'
+        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        with:
+          platform: ${{ inputs.platform }}
+          tag: ${{ inputs.tag }}
+          version: ${{ steps.meta.outputs.version }}
+          build: ${{ steps.meta.outputs.build }}
+          format: ${{ inputs.platform == 'ios' && 'plain' || 'markdown' }}
+          max-length: ${{ inputs.platform == 'ios' && '4000' || '' }}
+          override-notes: ${{ inputs.notes }}
+      - name: Ensure release notes are non-empty
+        if: inputs.mode == 'publish'
+        env:
+          NOTES: ${{ steps.notes.outputs.notes }}
+        run: |
+          [[ "$NOTES" =~ [^[:space:]] ]] || { echo 'Failed to resolve release notes'; exit 1; }
 
   tests:
     needs: validate
     uses: ./.github/workflows/ci-apple.yml
 
   archive:
-    needs: tests
+    needs: [validate, tests]
     runs-on: macos-latest
     timeout-minutes: 90
     environment: ${{ inputs.mode == 'publish' && format('apple-{0}', inputs.platform) || 'apple-verify' }}
@@ -112,7 +152,7 @@ jobs:
           ASC_PRIVATE_KEY_PATH: ${{ runner.temp }}/signing/AuthKey_${{ secrets.ASC_KEY_ID }}.p8
           ASC_KEY_TYPE: team
           ASC_BYPASS_KEYCHAIN: '1'
-          NOTES: ${{ inputs.notes }}
+          NOTES: ${{ needs.validate.outputs.notes }}
         run: |
           case "$PLATFORM" in
             ios) bash scripts/apple/ios.sh ;;
@@ -145,7 +185,7 @@ jobs:
           retention-days: 14
 
   publish-dmg:
-    needs: archive
+    needs: [validate, archive]
     if: inputs.mode == 'publish' && inputs.platform == 'macos'
     runs-on: ubuntu-latest
     permissions:
@@ -158,9 +198,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
-          NOTES: ${{ inputs.notes }}
+          NOTES: ${{ needs.validate.outputs.notes }}
         run: |
           sha256sum -c SHA256SUMS-macos.txt
+          notes_file="$RUNNER_TEMP/macos-release-notes.md"
+          printf '%s\n' "$NOTES" > "$notes_file"
           gh release create "$TAG" YunTodo-macOS-universal.dmg SHA256SUMS-macos.txt \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest=false \
-            --title "云待办 macOS $TAG" --notes "$NOTES"
+            --title "云待办 macOS $TAG" --notes-file "$notes_file"

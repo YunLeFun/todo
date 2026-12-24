@@ -36,6 +36,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       asset_version: ${{ steps.meta.outputs.asset_version }}
+      changelog: ${{ steps.notes.outputs.notes }}
     steps:
       - name: Resolve Windows package version and release tag
         id: meta
@@ -92,6 +93,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: todo
+          fetch-depth: 0
+
+      - name: Setup Node.js for release notes
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: todo/.node-version
+
+      - name: Generate Windows release notes
+        id: notes
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        with:
+          platform: windows
+          tag: ${{ steps.meta.outputs.tag }}
+          version: ${{ steps.meta.outputs.version }}
+          format: markdown
+          cwd: todo
 
       - name: Checkout sibling YunLeFun/ylf SDK
         uses: actions/checkout@v4
@@ -121,6 +140,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: todo
+          fetch-depth: 0
+
+      - name: Setup Node.js for release notes
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: todo/.node-version
+
+      - name: Generate Windows release notes
+        id: notes
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        with:
+          platform: windows
+          tag: ${{ steps.meta.outputs.tag }}
+          version: ${{ steps.meta.outputs.version }}
+          format: markdown
+          cwd: todo
 
       - name: Checkout sibling YunLeFun/ylf SDK
         uses: actions/checkout@v4
@@ -226,6 +263,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: todo
+          fetch-depth: 0
+
+      - name: Setup Node.js for release notes
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: todo/.node-version
+
+      - name: Generate Windows release notes
+        id: notes
+        if: github.event_name == 'push' || inputs.publish_release == true
+        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        with:
+          platform: windows
+          tag: ${{ steps.meta.outputs.tag }}
+          version: ${{ steps.meta.outputs.version }}
+          format: markdown
+          cwd: todo
 
       - name: Checkout sibling YunLeFun/ylf SDK
         uses: actions/checkout@v4
@@ -421,8 +476,15 @@ jobs:
           RELEASE_TAG: ${{ needs.windows-core.outputs.tag }}
           SOURCE_SHA: ${{ github.sha }}
           AUTHENTICODE_SIGNED: ${{ steps.sign.outputs.applied }}
+          CHANGELOG_NOTES: ${{ needs.windows-core.outputs.changelog }}
         run: |
           $tag = $env:RELEASE_TAG
+          $changelogText = if ([string]::IsNullOrWhiteSpace($env:CHANGELOG_NOTES)) { '' } else { $env:CHANGELOG_NOTES.Trim() }
+          $changelogBlock = if ($changelogText) {
+            "<!-- windows-changelog:start -->`n$changelogText`n<!-- windows-changelog:end -->"
+          } else {
+            ''
+          }
           $signingNotes = if ($env:AUTHENTICODE_SIGNED -eq 'true') {
             '本次 MSIX 与 MSIX Bundle 已进行 Authenticode 签名。侧载设备必须信任签名证书。'
           } else {
@@ -445,18 +507,28 @@ jobs:
           $existing = gh release view --json body -- $tag 2>$null
           if ($LASTEXITCODE -eq 0) {
             $body = ($existing | ConvertFrom-Json).body
-            $section = '(?s)<!-- windows-assets:start -->.*?<!-- windows-assets:end -->'
-            $updatedBody = if ($body -match $section) {
-              [regex]::Replace($body, $section, { param($m) $notes })
+            $changelogSection = '(?s)<!-- windows-changelog:start -->.*?<!-- windows-changelog:end -->'
+            $assetsSection = '(?s)<!-- windows-assets:start -->.*?<!-- windows-assets:end -->'
+            $updatedBody = $body
+            if ($changelogBlock) {
+              $updatedBody = if ($updatedBody -match $changelogSection) {
+                [regex]::Replace($updatedBody, $changelogSection, { param($m) $changelogBlock })
+              } else {
+                "$changelogBlock`n`n$updatedBody".Trim()
+              }
+            }
+            $updatedBody = if ($updatedBody -match $assetsSection) {
+              [regex]::Replace($updatedBody, $assetsSection, { param($m) $notes })
             } else {
-              "$body`n`n$notes".Trim()
+              "$updatedBody`n`n$notes".Trim()
             }
             gh release upload --clobber -- $tag @assets
             if ($LASTEXITCODE -ne 0) { throw "Could not upload Windows assets for $tag." }
             Set-Content -LiteralPath $notesFile -Value $updatedBody -Encoding utf8NoBOM
             gh release edit --notes-file $notesFile -- $tag
           } else {
-            Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8NoBOM
+            $newBody = if ($changelogBlock) { "$changelogBlock`n`n$notes" } else { $notes }
+            Set-Content -LiteralPath $notesFile -Value $newBody -Encoding utf8NoBOM
             gh release create --target $env:SOURCE_SHA --title "云待办 Windows $tag" `
               --notes-file $notesFile --latest=false -- $tag @assets
           }

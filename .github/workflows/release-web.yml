@@ -30,6 +30,7 @@ jobs:
       release_label: ${{ steps.meta.outputs.release_label }}
       should_promote: ${{ steps.meta.outputs.should_promote }}
       entry_asset: ${{ steps.build.outputs.entry_asset }}
+      changelog: ${{ steps.notes.outputs.notes }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -90,6 +91,15 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
 
+      - name: Generate Web release notes
+        id: notes
+        continue-on-error: true
+        uses: YunLeFun/ylf/.github/actions/release-notes@release-notes-v0.1.0
+        with:
+          platform: web
+          tag: ${{ steps.meta.outputs.release_label }}
+          format: markdown
+
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
@@ -142,6 +152,7 @@ jobs:
           TARGET_SHA: ${{ needs.validate.outputs.sha }}
           RELEASE_LABEL: ${{ needs.validate.outputs.release_label }}
           CI_ENTRY_ASSET: ${{ needs.validate.outputs.entry_asset }}
+          CHANGELOG_NOTES: ${{ needs.validate.outputs.changelog }}
         run: |
           git fetch --no-tags origin main
           if ! git merge-base --is-ancestor "${TARGET_SHA}" refs/remotes/origin/main; then
@@ -158,6 +169,10 @@ jobs:
             echo "- **Commit**: \`${TARGET_SHA}\`"
             echo "- **Target branch**: \`edgeone-release\` (fast-forward only)"
             echo "- **CI validation entry**: \`${CI_ENTRY_ASSET}\`"
+            if [ -n "${CHANGELOG_NOTES}" ]; then
+              echo ""
+              printf '%s\n' "${CHANGELOG_NOTES}"
+            fi
             echo ""
             echo "> **Status: Promoted (NOT yet verified live)**"
             echo "> EdgeOne Makers rebuilds and deploys \`edgeone-release\` asynchronously in China."
