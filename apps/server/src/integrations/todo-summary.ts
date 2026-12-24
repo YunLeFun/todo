@@ -78,7 +78,7 @@ export function formatTimeInTimeZone(now: Date, timeZone: string): string {
   return `${hour}:${minute}`
 }
 
-function extractDueDateKey(task: TodoTaskValue): string {
+export function extractDueDateKey(task: TodoTaskValue): string {
   const due = task.dueDateTime as { dateTime?: unknown } | undefined
   if (!due || typeof due.dateTime !== 'string')
     return ''
@@ -86,11 +86,147 @@ function extractDueDateKey(task: TodoTaskValue): string {
   return match ? match[1] : ''
 }
 
-function isTaskInToday(task: TodoTaskValue, todayKey: string): boolean {
+export function isTaskInToday(task: TodoTaskValue, todayKey: string): boolean {
   if (typeof task.myDayDate === 'string' && task.myDayDate.trim() === todayKey)
     return true
   const dueKey = extractDueDateKey(task)
   return Boolean(dueKey && dueKey <= todayKey)
+}
+
+function extractCompletedDateKey(task: TodoTaskValue): string {
+  const completed = task.completedDateTime as { dateTime?: unknown } | undefined
+  if (!completed || typeof completed.dateTime !== 'string')
+    return ''
+  const match = /^(\d{4}-\d{2}-\d{2})/.exec(completed.dateTime.trim())
+  return match ? match[1] : ''
+}
+
+function weekBoundsForDateKey(dateKey: string): { start: string, end: string } {
+  const [yearStr, monthStr, dayStr] = dateKey.split('-')
+  const utcDate = new Date(Date.UTC(Number(yearStr), Number(monthStr) - 1, Number(dayStr)))
+  const dayOfWeek = utcDate.getUTCDay()
+  const mondayOffset = dayOfWeek === 0
+    ? -6
+    : 1 - dayOfWeek
+  const startDate = new Date(Date.UTC(Number(yearStr), Number(monthStr) - 1, Number(dayStr) + mondayOffset))
+  const endDate = new Date(Date.UTC(startDate.getUTCFullYear(), startDate.getUTCMonth(), startDate.getUTCDate() + 6))
+  const fmt = (d: Date) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-${String(d.getUTCDate()).padStart(2, '0')}`
+  return {
+    start: fmt(startDate),
+    end: fmt(endDate),
+  }
+}
+
+export interface BotTodoSummaryTask {
+  id: string
+  title: string
+  dueDate: string | null
+  important: boolean
+}
+
+export interface BotTodoWeeklySummary {
+  total: number
+  completed: number
+  pending: number
+  overdue: number
+  summary: string
+}
+
+export interface BotTodoSummaryResult {
+  todayTasks: BotTodoSummaryTask[]
+  weekly: BotTodoWeeklySummary
+}
+
+/**
+ * Compute structured today-task and current-week summary metrics for the first-party YunBot delegation API.
+ */
+export function buildBotTodoSummary(
+  records: TodoRecord[],
+  options: { timeZone?: string, limit?: number } = {},
+  now: Date = new Date(),
+): BotTodoSummaryResult {
+  const tz = options.timeZone && isValidTimeZone(options.timeZone)
+    ? options.timeZone.trim()
+    : 'Asia/Shanghai'
+  const limit = Math.min(50, Math.max(1, Math.trunc(options.limit || 50)))
+  const todayKey = formatDateKeyInTimeZone(now, tz)
+  const { start: weekStart, end: weekEnd } = weekBoundsForDateKey(todayKey)
+
+  const liveTasks = records
+    .filter(r => r.deletedAt === null && r.kind === 'task' && r.value !== null)
+    .map(r => ({
+      id: r.id,
+      value: r.value as TodoTaskValue,
+      updatedAt: r.updatedAt,
+    }))
+
+  const openTasks = liveTasks.filter(item => item.value.status !== 'completed')
+  const todayTasks = openTasks
+    .filter(item => isTaskInToday(item.value, todayKey))
+    .sort((a, b) => {
+      const aHigh = a.value.importance === 'high'
+        ? 1
+        : 0
+      const bHigh = b.value.importance === 'high'
+        ? 1
+        : 0
+      if (aHigh !== bHigh)
+        return bHigh - aHigh
+
+      const aDue = extractDueDateKey(a.value)
+      const bDue = extractDueDateKey(b.value)
+      if (aDue && bDue && aDue !== bDue) {
+        return aDue < bDue
+          ? -1
+          : 1
+      }
+      if (Boolean(aDue) !== Boolean(bDue)) {
+        return aDue
+          ? -1
+          : 1
+      }
+
+      if (a.updatedAt !== b.updatedAt) {
+        return a.updatedAt > b.updatedAt
+          ? -1
+          : 1
+      }
+      return 0
+    })
+    .slice(0, limit)
+    .map(item => ({
+      id: item.id,
+      title: item.value.title,
+      dueDate: extractDueDateKey(item.value) || null,
+      important: item.value.importance === 'high',
+    }))
+
+  const completed = liveTasks.filter((item) => {
+    if (item.value.status !== 'completed')
+      return false
+    const completedKey = extractCompletedDateKey(item.value)
+    return Boolean(completedKey && completedKey >= weekStart && completedKey <= weekEnd)
+  }).length
+  const pending = openTasks.length
+  const overdue = openTasks.filter((item) => {
+    const dueKey = extractDueDateKey(item.value)
+    return Boolean(dueKey && dueKey < todayKey)
+  }).length
+  const total = completed + pending
+  const summary = total === 0
+    ? '当前暂无可汇总的云待办任务'
+    : `云待办汇总：共 ${total} 项（本周已完成 ${completed} / 待办 ${pending} / 逾期 ${overdue}）`
+
+  return {
+    todayTasks,
+    weekly: {
+      total,
+      completed,
+      pending,
+      overdue,
+      summary,
+    },
+  }
 }
 
 function truncateText(input: string, maxChars: number): string {

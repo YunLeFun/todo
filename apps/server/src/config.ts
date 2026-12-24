@@ -114,6 +114,10 @@ export interface ServerConfig {
   sharedListsMaxMembersPerList: number
   sharedListsMaxTasksPerList: number
   sharedListsMaxActiveInvitesPerList: number
+
+  // First-party YunBot delegation (external mode only, private network)
+  botDelegationSecret: string
+  botDelegationAllowedClients: string[]
 }
 
 const DEFAULT_PUBLIC_ORIGIN = 'http://localhost:8787'
@@ -530,6 +534,13 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
   const sharedListsMaxMembersPerList = parsePositiveInt(env.TODO_SHARED_MAX_MEMBERS_PER_LIST, 20)
   const sharedListsMaxTasksPerList = parsePositiveInt(env.TODO_SHARED_MAX_TASKS_PER_LIST, 300)
   const sharedListsMaxActiveInvitesPerList = parsePositiveInt(env.TODO_SHARED_MAX_ACTIVE_INVITES_PER_LIST, 5)
+  const botDelegationSecret = env.TODO_BOT_DELEGATION_SECRET?.trim() || env.BOT_TODO_INTERNAL_SECRET?.trim() || ''
+  if (botDelegationSecret && (botDelegationSecret.length < 32 || /\s/.test(botDelegationSecret)))
+    throw new Error('TODO_BOT_DELEGATION_SECRET must be at least 32 characters without whitespace')
+  const parsedBotDelegationClients = parseCsvList(env.TODO_BOT_DELEGATION_CLIENTS)
+  const botDelegationAllowedClients = parsedBotDelegationClients.length > 0
+    ? parsedBotDelegationClients
+    : ['bot-todo']
   const externalRequireStatusCheck = parseBool(
     env.EXTERNAL_REQUIRE_STATUS_CHECK,
     externalAuthIssuer === OFFICIAL_EXTERNAL_ISSUER
@@ -633,5 +644,7 @@ export function resolveServerConfig(env: Record<string, string | undefined>): Se
     sharedListsMaxMembersPerList,
     sharedListsMaxTasksPerList,
     sharedListsMaxActiveInvitesPerList,
+    botDelegationSecret,
+    botDelegationAllowedClients,
   }
 }

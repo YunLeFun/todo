@@ -21,6 +21,7 @@ import { createMembershipAuthorityChecker } from './entitlements/membership-auth
 import { createEntitlementResolver } from './entitlements/resolver.js'
 import { createEntitlementRoutes } from './entitlements/routes.js'
 import { BodyTooLargeError, InvalidBodyEncodingError } from './http-utils.js'
+import { createBotDelegationRoutes } from './integrations/bot-delegation-routes.js'
 import { createIntegrationDispatcher } from './integrations/dispatcher.js'
 import { createMicrosoftTodoRoutes } from './integrations/microsoft-todo-routes.js'
 import { createIntegrationRoutes } from './integrations/routes.js'
@@ -549,6 +550,25 @@ export function createServerApp(options: CreateServerAppOptions): Hono {
       now: options.now,
     })
     app.route('/internal/storage', internalStorageRoutes)
+  }
+
+  if (config.authMode === 'external' && config.botDelegationSecret) {
+    const botDelegationRoutes = createBotDelegationRoutes({
+      store,
+      secret: config.botDelegationSecret,
+      allowedClients: config.botDelegationAllowedClients,
+      allowedSubjects: config.allowedSubjects,
+      requireSubjectAllowlist: config.requireSubjectAllowlist,
+      requireAccountStatusCheck: config.externalRequireStatusCheck,
+      checkAccountStatus: options.checkAccountStatus ?? httpStatusChecker,
+      entitlementResolver: resolvedEntitlementResolver,
+      eventHub,
+      onTodosChanged: integrationDispatcher
+        ? (uid, waitUntil) => integrationDispatcher.schedulePushForUser(uid, waitUntil)
+        : undefined,
+      now: options.now,
+    })
+    app.route('/internal/bot/todos', botDelegationRoutes)
   }
 
   // Mount Microsoft To Do routes before `/v1/integrations/:provider` so `DELETE /v1/integrations/microsoft-todo` is not matched as a provider param.

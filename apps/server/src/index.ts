@@ -74,6 +74,7 @@ export {
   type TodoEntitlementsSnapshot,
   type TodoUsageSummary,
 } from './entitlements/types.js'
+export { createBotDelegationRoutes, type CreateBotDelegationRoutesOptions } from './integrations/bot-delegation-routes.js'
 export {
   createIntegrationDispatcher,
   type CreateIntegrationDispatcherOptions,
@@ -91,9 +92,15 @@ export {
 } from './integrations/providers/dot-text-api.js'
 export { createIntegrationRoutes, type CreateIntegrationRoutesOptions } from './integrations/routes.js'
 export {
+  type BotTodoSummaryResult,
+  type BotTodoSummaryTask,
+  type BotTodoWeeklySummary,
+  buildBotTodoSummary,
   buildTodoCardSummary,
+  extractDueDateKey,
   formatDateKeyInTimeZone,
   formatTimeInTimeZone,
+  isTaskInToday,
   isValidTimeZone,
   TODO_INTEGRATION_SCOPES,
   type TodoCardSummaryOptions,
