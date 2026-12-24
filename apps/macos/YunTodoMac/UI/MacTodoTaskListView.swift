@@ -44,6 +44,49 @@ struct MacTodoTaskListView: View {
         var id: PlannedHorizon { horizon }
     }
 
+    private struct TaskListViewState {
+        let snapshot: TodoUiSnapshot
+        let syncState: SyncUiState
+        let authSnapshot: AuthSnapshot
+        let today: Date
+        let listTitlesById: [String: String]
+        let currentViewTags: [TodoTagCount]
+        let uncategorizedCount: Int
+        let activeTasks: [TodoTaskItem]
+        let completedTasks: [TodoTaskItem]
+        let displayedActive: [TodoTaskItem]
+        let displayedCompleted: [TodoTaskItem]
+        let isTagGrouped: Bool
+        let groupedTagBuckets: [TodoTagGroupBucket<TodoTaskItem>]
+        let plannedBuckets: [PlannedBucket]
+        let todayOverdueTargets: [TodoTaskItem]
+        let isEmpty: Bool
+        let hasBanners: Bool
+        let showListChip: Bool
+        let currentCustomList: TodoListItem?
+        let visibleSelectableTaskIds: [String]
+        let allVisibleSelected: Bool
+        let batchWillComplete: Bool
+        let batchWillAddMyDay: Bool
+        let batchWillMarkImportant: Bool
+    }
+
+    private var batchDeleteDialogTitle: String {
+        "删除选中的 \(selectedTaskIds.count) 条待办？"
+    }
+
+    private var clearOverdueDialogTitle: String {
+        let count = pendingClearOverdueTaskIds?.count ?? 0
+        return "清除这 \(count) 项已逾期任务的截止日期？"
+    }
+
+    private var isClearOverdueDialogPresented: Binding<Bool> {
+        Binding(
+            get: { pendingClearOverdueTaskIds != nil },
+            set: { if !$0 { pendingClearOverdueTaskIds = nil } }
+        )
+    }
+
     private var myDayStrategy: MyDayDisplayStrategy {
         MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
     }
@@ -54,7 +97,7 @@ struct MacTodoTaskListView: View {
         "personal:\(filter.storageKey)"
     }
 
-    var body: some View {
+    private func buildViewState() -> TaskListViewState {
         let repo = container.repository
         let snapshot = repo.snapshot
         let syncState = repo.syncState
@@ -164,116 +207,74 @@ struct MacTodoTaskListView: View {
         let batchWillAddMyDay = selectedTaskObjects.contains { !$0.value.isInMyDay(today: today) }
         let batchWillMarkImportant = selectedTaskObjects.contains { !$0.value.isImportant }
 
-        VStack(spacing: 0) {
+        return TaskListViewState(
+            snapshot: snapshot,
+            syncState: syncState,
+            authSnapshot: authSnapshot,
+            today: today,
+            listTitlesById: listTitlesById,
+            currentViewTags: currentViewTags,
+            uncategorizedCount: uncategorizedCount,
+            activeTasks: activeTasks,
+            completedTasks: completedTasks,
+            displayedActive: displayedActive,
+            displayedCompleted: displayedCompleted,
+            isTagGrouped: isTagGrouped,
+            groupedTagBuckets: groupedTagBuckets,
+            plannedBuckets: plannedBuckets,
+            todayOverdueTargets: todayOverdueTargets,
+            isEmpty: isEmpty,
+            hasBanners: hasBanners,
+            showListChip: showListChip,
+            currentCustomList: currentCustomList,
+            visibleSelectableTaskIds: visibleSelectableTaskIds,
+            allVisibleSelected: allVisibleSelected,
+            batchWillComplete: batchWillComplete,
+            batchWillAddMyDay: batchWillAddMyDay,
+            batchWillMarkImportant: batchWillMarkImportant
+        )
+    }
+
+    var body: some View {
+        let state = buildViewState()
+        let withLifecycle = applyLifecycleModifiers(to: mainContent(state), state: state)
+        return applyPresentationModifiers(to: withLifecycle, state: state)
+    }
+
+    private func mainContent(_ state: TaskListViewState) -> some View {
+        let showsTagBar = !state.currentViewTags.isEmpty || tagFilter != .all
+        return VStack(spacing: 0) {
             if isMultiSelectMode {
                 multiSelectBar(
-                    lists: snapshot.lists,
-                    visibleSelectableTaskIds: visibleSelectableTaskIds,
-                    allVisibleSelected: allVisibleSelected,
-                    batchWillComplete: batchWillComplete,
-                    batchWillAddMyDay: batchWillAddMyDay,
-                    batchWillMarkImportant: batchWillMarkImportant,
-                    today: today
+                    lists: state.snapshot.lists,
+                    visibleSelectableTaskIds: state.visibleSelectableTaskIds,
+                    allVisibleSelected: state.allVisibleSelected,
+                    batchWillComplete: state.batchWillComplete,
+                    batchWillAddMyDay: state.batchWillAddMyDay,
+                    batchWillMarkImportant: state.batchWillMarkImportant,
+                    today: state.today
                 )
             }
 
-            let showsTagBar = !currentViewTags.isEmpty || tagFilter != .all
             if showsTagBar {
                 tagFilterBar(
-                    currentViewTags: currentViewTags,
-                    uncategorizedCount: uncategorizedCount
+                    currentViewTags: state.currentViewTags,
+                    uncategorizedCount: state.uncategorizedCount
                 )
             }
 
-            List(selection: $selection) {
-            if hasBanners {
-                Section {
-                    bannersSection(
-                        authSnapshot: authSnapshot,
-                        syncState: syncState
-                    )
-                    .listRowSeparator(.hidden)
-                }
-            }
+            taskListView(state, showsTagBar: showsTagBar)
+        }
+    }
 
-            if !todayOverdueTargets.isEmpty {
-                Section {
-                    HStack(spacing: 10) {
-                        Label("有 \(todayOverdueTargets.count) 项已逾期", systemImage: "calendar.badge.exclamationmark")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(MacRowTint(color: TodoColors.overdueRed))
-                        Spacer()
-                        Button("全部顺延到今天") {
-                            rescheduleOverdueToToday(todayOverdueTargets)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .accessibilityIdentifier("mac_overdue_reschedule_today")
-
-                        Button("全部清除截止日期") {
-                            requestClearOverdueDueDates(todayOverdueTargets)
-                        }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .accessibilityIdentifier("mac_overdue_clear_due_date")
-                    }
-                    .padding(.vertical, 2)
-                }
-            }
-
-            if isEmpty {
-                if hasBanners {
-                    emptyState
-                        .padding(.vertical, 28)
-                        .listRowSeparator(.hidden)
-                }
-            } else if filter == .planned {
-                ForEach(plannedBuckets) { bucket in
-                    plannedBucketSection(
-                        bucket,
-                        listTitlesById: listTitlesById,
-                        showListChip: showListChip,
-                        deferredTaskErrors: snapshot.deferredTaskErrors
-                    )
-                }
-            } else if isTagGrouped && !groupedTagBuckets.isEmpty {
-                ForEach(groupedTagBuckets) { bucket in
-                    tagGroupedBucketSection(
-                        bucket,
-                        listTitlesById: listTitlesById,
-                        showListChip: showListChip,
-                        deferredTaskErrors: snapshot.deferredTaskErrors
-                    )
-                }
-            } else {
-                Section {
-                    ForEach(displayedActive) { task in
-                        taskRow(
-                            task,
-                            listTitlesById: listTitlesById,
-                            showListChip: showListChip,
-                            showMyDayBadge: filter != .today,
-                            displayedSlice: displayedActive,
-                            plannedHorizon: nil,
-                            deferredReason: snapshot.deferredTaskErrors[task.id]
-                        )
-                    }
-                }
-            }
-
-            if !displayedCompleted.isEmpty {
-                completedTasksSection(
-                    displayedCompleted: displayedCompleted,
-                    listTitlesById: listTitlesById,
-                    showListChip: showListChip,
-                    deferredTaskErrors: snapshot.deferredTaskErrors
-                )
-            }
+    private func taskListView(_ state: TaskListViewState, showsTagBar: Bool) -> some View {
+        List(selection: $selection) {
+            taskListSections(state)
         }
         .macTaskListStyle(showsTagBar: showsTagBar)
         .focused($isTaskListFocused)
         .overlay {
-            if isEmpty && !hasBanners {
+            if state.isEmpty && !state.hasBanners {
                 emptyState
             }
         }
@@ -282,124 +283,221 @@ struct MacTodoTaskListView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 10)
         }
-        .navigationTitle(filter.displayTitle(lists: snapshot.lists))
-        .navigationSubtitle("\(activeTasks.count) 项未完成")
+        .navigationTitle(filter.displayTitle(lists: state.snapshot.lists))
+        .navigationSubtitle("\(state.activeTasks.count) 项未完成")
         .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                if filter == .today {
-                    Button {
-                        isSuggestionsPopoverPresented.toggle()
-                    } label: {
-                        Label("今日建议", systemImage: "lightbulb")
-                    }
-                    .help("从其他清单挑选今日待办")
-                    .popover(isPresented: $isSuggestionsPopoverPresented, arrowEdge: .bottom) {
-                        MacMyDaySuggestionsPopover(
-                            tasks: snapshot.tasks,
-                            lists: snapshot.lists,
-                            myDayStrategy: myDayStrategy
-                        ) { task in
-                            _ = repo.toggleTaskMyDay(taskId: task.id)
-                        }
-                    }
+            listToolbar(state)
+        }
+    }
 
-                    Menu {
-                        Picker("我的一天展示规则", selection: Binding(
-                            get: { myDayStrategy },
-                            set: { myDayStrategyRaw = $0.rawValue }
-                        )) {
-                            ForEach(MyDayDisplayStrategy.allCases) { strategy in
-                                Text(strategy.displayTitle).tag(strategy)
-                            }
-                        }
-                    } label: {
-                        Label(myDayStrategy.shortTitle, systemImage: "slider.horizontal.3")
+    @ViewBuilder
+    private func taskListSections(_ state: TaskListViewState) -> some View {
+        if state.hasBanners {
+            Section {
+                bannersSection(
+                    authSnapshot: state.authSnapshot,
+                    syncState: state.syncState
+                )
+                .listRowSeparator(.hidden)
+            }
+        }
+
+        if !state.todayOverdueTargets.isEmpty {
+            Section {
+                HStack(spacing: 10) {
+                    Label("有 \(state.todayOverdueTargets.count) 项已逾期", systemImage: "calendar.badge.exclamationmark")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(MacRowTint(color: TodoColors.overdueRed))
+                    Spacer()
+                    Button("全部顺延到今天") {
+                        rescheduleOverdueToToday(state.todayOverdueTargets)
                     }
-                    .help("切换「我的一天」展示规则")
-                    .accessibilityIdentifier("mac_myday_strategy_menu")
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("mac_overdue_reschedule_today")
+
+                    Button("全部清除截止日期") {
+                        requestClearOverdueDueDates(state.todayOverdueTargets)
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .accessibilityIdentifier("mac_overdue_clear_due_date")
                 }
+                .padding(.vertical, 2)
+            }
+        }
 
-                if !visibleSelectableTaskIds.isEmpty || isMultiSelectMode {
-                    Button {
-                        if isMultiSelectMode {
-                            exitMultiSelect()
-                        } else {
-                            isMultiSelectMode = true
-                            selectedTaskIds.removeAll()
-                        }
-                    } label: {
-                        Label(isMultiSelectMode ? "取消多选" : "多选", systemImage: "checklist")
-                    }
-                    .help(isMultiSelectMode ? "退出多选模式" : "多选待办进行批量操作")
-                    .accessibilityIdentifier("mac_multiselect_button")
+        if state.isEmpty {
+            if state.hasBanners {
+                emptyState
+                    .padding(.vertical, 28)
+                    .listRowSeparator(.hidden)
+            }
+        } else if filter == .planned {
+            ForEach(state.plannedBuckets) { bucket in
+                plannedBucketSection(
+                    bucket,
+                    listTitlesById: state.listTitlesById,
+                    showListChip: state.showListChip,
+                    deferredTaskErrors: state.snapshot.deferredTaskErrors
+                )
+            }
+        } else if state.isTagGrouped && !state.groupedTagBuckets.isEmpty {
+            ForEach(state.groupedTagBuckets) { bucket in
+                tagGroupedBucketSection(
+                    bucket,
+                    listTitlesById: state.listTitlesById,
+                    showListChip: state.showListChip,
+                    deferredTaskErrors: state.snapshot.deferredTaskErrors
+                )
+            }
+        } else {
+            Section {
+                ForEach(state.displayedActive) { task in
+                    taskRow(
+                        task,
+                        listTitlesById: state.listTitlesById,
+                        showListChip: state.showListChip,
+                        showMyDayBadge: filter != .today,
+                        displayedSlice: state.displayedActive,
+                        plannedHorizon: nil,
+                        deferredReason: state.snapshot.deferredTaskErrors[task.id]
+                    )
                 }
+            }
+        }
 
-                if let currentCustomList {
-                    Menu {
-                        Button("添加已有待办…") { isAddExistingSheetPresented = true }
-                            .accessibilityIdentifier("mac_add_existing_button")
-                        Divider()
-                        Button("重命名清单") { onRenameList(currentCustomList) }
-                        if authSnapshot.status == .authenticated {
-                            Button("复制为共享清单…") { onCopyListToShared(currentCustomList) }
-                        }
-                        Divider()
-                        Button("删除清单", role: .destructive) { onDeleteList(currentCustomList) }
-                    } label: {
-                        Label("清单操作", systemImage: "ellipsis.circle")
-                    }
+        if !state.displayedCompleted.isEmpty {
+            completedTasksSection(
+                displayedCompleted: state.displayedCompleted,
+                listTitlesById: state.listTitlesById,
+                showListChip: state.showListChip,
+                deferredTaskErrors: state.snapshot.deferredTaskErrors
+            )
+        }
+    }
+
+    @ToolbarContentBuilder
+    private func listToolbar(_ state: TaskListViewState) -> some ToolbarContent {
+        let repo = container.repository
+        ToolbarItemGroup(placement: .primaryAction) {
+            if filter == .today {
+                Button {
+                    isSuggestionsPopoverPresented.toggle()
+                } label: {
+                    Label("今日建议", systemImage: "lightbulb")
                 }
-
-                if filter != .planned {
-                    Button {
-                        let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
-                        viewMode = next
-                        TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
-                    } label: {
-                        Label(
-                            viewMode == .byTag ? "按标签分组" : "平铺视图",
-                            systemImage: viewMode == .byTag ? "rectangle.3.group.fill" : "rectangle.3.group"
-                        )
+                .help("从其他清单挑选今日待办")
+                .popover(isPresented: $isSuggestionsPopoverPresented, arrowEdge: .bottom) {
+                    MacMyDaySuggestionsPopover(
+                        tasks: state.snapshot.tasks,
+                        lists: state.snapshot.lists,
+                        myDayStrategy: myDayStrategy
+                    ) { task in
+                        _ = repo.toggleTaskMyDay(taskId: task.id)
                     }
-                    .help(viewMode == .byTag ? "当前按标签分组展示，点击切换为平铺视图" : "切换为按标签分组展示")
                 }
 
                 Menu {
-                    Picker("排序方式", selection: $sortMode) {
-                        ForEach(TodoSortMode.allCases, id: \.self) { mode in
-                            Text(mode.label).tag(mode)
+                    Picker("我的一天展示规则", selection: Binding(
+                        get: { myDayStrategy },
+                        set: { myDayStrategyRaw = $0.rawValue }
+                    )) {
+                        ForEach(MyDayDisplayStrategy.allCases) { strategy in
+                            Text(strategy.displayTitle).tag(strategy)
                         }
                     }
                 } label: {
-                    Label("排序", systemImage: "arrow.up.arrow.down")
+                    Label(myDayStrategy.shortTitle, systemImage: "slider.horizontal.3")
                 }
-                .help("排序方式：\(sortMode.label)")
-
-                if authSnapshot.status == .authenticated,
-                   let issue = MacSyncIssue(offline: container.isOffline, state: syncState, snapshot: snapshot) {
-                    MacSyncStatusButton(issue: issue, pendingCount: snapshot.pendingMutationCount) {
-                        Task { await container.syncNow() }
-                    }
-                    .id(snapshot.activeUid)
-                }
-
-                Button {
-                    onToggleInspector()
-                } label: {
-                    Label("详情栏", systemImage: "sidebar.right")
-                }
-                .help("显示或隐藏右侧详情栏 (⌥⌘I)")
+                .help("切换「我的一天」展示规则")
+                .accessibilityIdentifier("mac_myday_strategy_menu")
             }
+
+            if !state.visibleSelectableTaskIds.isEmpty || isMultiSelectMode {
+                Button {
+                    if isMultiSelectMode {
+                        exitMultiSelect()
+                    } else {
+                        isMultiSelectMode = true
+                        selectedTaskIds.removeAll()
+                    }
+                } label: {
+                    Label(isMultiSelectMode ? "取消多选" : "多选", systemImage: "checklist")
+                }
+                .help(isMultiSelectMode ? "退出多选模式" : "多选待办进行批量操作")
+                .accessibilityIdentifier("mac_multiselect_button")
+            }
+
+            if let currentCustomList = state.currentCustomList {
+                Menu {
+                    Button("添加已有待办…") { isAddExistingSheetPresented = true }
+                        .accessibilityIdentifier("mac_add_existing_button")
+                    Divider()
+                    Button("重命名清单") { onRenameList(currentCustomList) }
+                    if state.authSnapshot.status == .authenticated {
+                        Button("复制为共享清单…") { onCopyListToShared(currentCustomList) }
+                    }
+                    Divider()
+                    Button("删除清单", role: .destructive) { onDeleteList(currentCustomList) }
+                } label: {
+                    Label("清单操作", systemImage: "ellipsis.circle")
+                }
+            }
+
+            if filter != .planned {
+                Button {
+                    let next: TodoTaskViewMode = viewMode == .byTag ? .flat : .byTag
+                    viewMode = next
+                    TodoTagHelper.setViewMode(next, forKey: viewModeStorageKey)
+                } label: {
+                    Label(
+                        viewMode == .byTag ? "按标签分组" : "平铺视图",
+                        systemImage: viewMode == .byTag ? "rectangle.3.group.fill" : "rectangle.3.group"
+                    )
+                }
+                .help(viewMode == .byTag ? "当前按标签分组展示，点击切换为平铺视图" : "切换为按标签分组展示")
+            }
+
+            Menu {
+                Picker("排序方式", selection: $sortMode) {
+                    ForEach(TodoSortMode.allCases, id: \.self) { mode in
+                        Text(mode.label).tag(mode)
+                    }
+                }
+            } label: {
+                Label("排序", systemImage: "arrow.up.arrow.down")
+            }
+            .help("排序方式：\(sortMode.label)")
+
+            if state.authSnapshot.status == .authenticated,
+               let issue = MacSyncIssue(offline: container.isOffline, state: state.syncState, snapshot: state.snapshot) {
+                MacSyncStatusButton(issue: issue, pendingCount: state.snapshot.pendingMutationCount) {
+                    Task { await container.syncNow() }
+                }
+                .id(state.snapshot.activeUid)
+            }
+
+            Button {
+                onToggleInspector()
+            } label: {
+                Label("详情栏", systemImage: "sidebar.right")
+            }
+            .help("显示或隐藏右侧详情栏 (⌥⌘I)")
         }
-        .onChange(of: quickAddFocusTrigger) { _, _ in
-            isQuickAddFocused = true
-        }
-        .onChange(of: completedTasks.map(\.id)) { _, completedIds in
-            coordinator.prune(
-                validCompletedTaskIds: Set(completedIds),
-                activeTaskIds: Set(activeTasks.map(\.id))
-            )
-        }
+    }
+
+    private func applyLifecycleModifiers<Content: View>(to content: Content, state: TaskListViewState) -> some View {
+        content
+            .onChange(of: quickAddFocusTrigger) { _, _ in
+                isQuickAddFocused = true
+            }
+            .onChange(of: state.completedTasks.map(\.id)) { _, completedIds in
+                coordinator.prune(
+                    validCompletedTaskIds: Set(completedIds),
+                    activeTaskIds: Set(state.activeTasks.map(\.id))
+                )
+            }
             .onAppear {
                 viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
             }
@@ -411,7 +509,7 @@ struct MacTodoTaskListView: View {
                 isAddExistingSheetPresented = false
                 viewMode = TodoTagHelper.viewMode(forKey: viewModeStorageKey)
             }
-            .onChange(of: snapshot.activeUid) { _, _ in
+            .onChange(of: state.snapshot.activeUid) { _, _ in
                 tagFilter = .all
                 activeGroupQuickAddId = nil
                 groupQuickAddTitle = ""
@@ -421,7 +519,7 @@ struct MacTodoTaskListView: View {
                 coordinator.clearAll()
                 externalCelebrationTriggers.removeAll()
             }
-            .onChange(of: visibleSelectableTaskIds) { _, nextVisible in
+            .onChange(of: state.visibleSelectableTaskIds) { _, nextVisible in
                 if isMultiSelectMode {
                     selectedTaskIds = selectedTaskIds.intersection(Set(nextVisible))
                 }
@@ -431,8 +529,13 @@ struct MacTodoTaskListView: View {
                     exitMultiSelect()
                 }
             }
+    }
+
+    private func applyPresentationModifiers<Content: View>(to content: Content, state: TaskListViewState) -> some View {
+        let repo = container.repository
+        return content
             .confirmationDialog(
-                "删除选中的 \(selectedTaskIds.count) 条待办？",
+                batchDeleteDialogTitle,
                 isPresented: $isBatchDeleteConfirmPresented,
                 titleVisibility: .visible
             ) {
@@ -452,11 +555,11 @@ struct MacTodoTaskListView: View {
                 Text("删除后将同步到其他设备，无法恢复。")
             }
             .sheet(isPresented: $isAddExistingSheetPresented) {
-                if let currentCustomList {
+                if let currentCustomList = state.currentCustomList {
                     MacAddExistingTasksSheet(
                         targetList: currentCustomList,
-                        tasks: snapshot.tasks,
-                        lists: snapshot.lists
+                        tasks: state.snapshot.tasks,
+                        lists: state.snapshot.lists
                     ) { ids in
                         guard !isBatchActionRunning else { return }
                         let targetId = currentCustomList.id
@@ -470,11 +573,8 @@ struct MacTodoTaskListView: View {
                 }
             }
             .confirmationDialog(
-                "清除这 \(pendingClearOverdueTaskIds?.count ?? 0) 项已逾期任务的截止日期？",
-                isPresented: Binding(
-                    get: { pendingClearOverdueTaskIds != nil },
-                    set: { if !$0 { pendingClearOverdueTaskIds = nil } }
-                ),
+                clearOverdueDialogTitle,
+                isPresented: isClearOverdueDialogPresented,
                 titleVisibility: .visible
             ) {
                 Button("确认清除") {
@@ -489,7 +589,6 @@ struct MacTodoTaskListView: View {
             } message: {
                 Text("清除后待办仍保留在原清单中，不会删除，也可撤销。")
             }
-        }
     }
 
     @ViewBuilder
