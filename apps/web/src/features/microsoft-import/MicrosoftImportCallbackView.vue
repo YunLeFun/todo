@@ -44,6 +44,7 @@ import { executeIncrementalSyncWithToken, notifyMsConnectionChanged } from './us
 type WizardPhase = 'loading' | 'preview' | 'importing' | 'done' | 'error'
 
 const TRANSFER_BATCH_SIZE = 50
+const REPAIR_LIST_BATCH_SIZE = 200
 const IMAGE_EXTENSIONS = new Set([
   'png',
   'jpg',
@@ -95,6 +96,7 @@ interface MigrationReportPayload {
   }
   oversizedTaskTitles: string[]
   skippedAttachments: MicrosoftAttachmentSkippedItem[]
+  timestampRepairError?: string
 }
 
 const router = useRouter()
@@ -133,6 +135,7 @@ const syncingCloud = ref(false)
 const transferringAttachments = ref(false)
 const repairingTimestamps = ref(false)
 const repairedTasksCount = ref(0)
+const timestampRepairError = ref<string | null>(null)
 const rejectedCount = ref(0)
 const cloudConfirmedCount = ref(0)
 const localOnlyCount = ref(0)
@@ -438,6 +441,7 @@ async function handleConfirmImport() {
     cloudConfirmedCount.value = 0
     localOnlyCount.value = 0
     repairedTasksCount.value = 0
+    timestampRepairError.value = null
     syncOutcome.value = null
     syncErrorMessages.value = []
     importedAttachmentsCount.value = 0
@@ -656,6 +660,7 @@ async function handleConfirmImport() {
     }
 
     // Losslessly backfill missing createdAt (and updatedAt for untouched version=1 tasks).
+    let timestampRepairCompleted = !canRepair
     if (canRepair && isFlowActive(targetUid, targetSessionId)) {
       repairingTimestamps.value = true
       try {
@@ -668,44 +673,68 @@ async function handleConfirmImport() {
               repairUpdatedAt: t.repairUpdatedAt,
             })),
           )
+          timestampRepairCompleted = true
         }
         else if (ephemeralMsAccessToken && isAuthenticated.value && !needsReauth.value) {
           const uniqueMsListIds = [
             ...new Set(latestPlan.repairTargets.map(t => t.msListId)),
-          ].slice(0, 200)
-          if (uniqueMsListIds.length > 0) {
+          ]
+          for (let i = 0; i < uniqueMsListIds.length; i += REPAIR_LIST_BATCH_SIZE) {
+            if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
+              return
             const accessToken = await sharedTokenManager.getAccessToken({
               expectedUid: targetUid,
               expectedSessionId: targetSessionId ?? undefined,
             })
-            if (!isFlowActive(targetUid, targetSessionId))
+            if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
               return
+            const listChunk = uniqueMsListIds.slice(i, i + REPAIR_LIST_BATCH_SIZE)
             const report = await repairMicrosoftTimestamps(
               getTodoConfig(),
               accessToken,
               {
                 msAccessToken: ephemeralMsAccessToken,
-                msListIds: uniqueMsListIds,
+                msListIds: listChunk,
               },
               fetch,
               operationController?.signal,
             )
-            if (!isFlowActive(targetUid, targetSessionId))
+            if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
               return
-            repairedTasksCount.value = report.repairedCount
-            if (report.repairedCount > 0) {
-              const pullOutcome = await store.syncNow()
-              if (!isFlowActive(targetUid, targetSessionId))
-                return
-              syncOutcome.value = pullOutcome
-            }
+            repairedTasksCount.value += report.repairedCount
           }
+          timestampRepairCompleted = true
+        }
+        else {
+          timestampRepairError.value = needsReauth.value || !isAuthenticated.value
+            ? '云乐坊账号登录授权已过期，未能补齐历史时间，请重新登录后重试（已导入的待办已保留）。'
+            : '微软短时只读凭证已失效，未能补齐历史时间，请重新授权后重试（已导入的待办已保留）。'
         }
       }
-      catch {
-        // Non-fatal: keep newly imported records and report partial success.
+      catch (error) {
+        if (importSignal.aborted || !isFlowActive(targetUid, targetSessionId))
+          return
+        timestampRepairError.value = error instanceof Error && error.message.trim()
+          ? error.message.trim()
+          : '历史创建/修改时间补齐失败，请稍后重试（已导入的待办已保留）。'
       }
       finally {
+        if (
+          targetUid !== GUEST_PARTITION
+          && repairedTasksCount.value > 0
+          && isFlowActive(targetUid, targetSessionId)
+          && !importSignal.aborted
+        ) {
+          try {
+            const pullOutcome = await store.syncNow()
+            if (isFlowActive(targetUid, targetSessionId))
+              syncOutcome.value = pullOutcome
+          }
+          catch {
+            if (isFlowActive(targetUid, targetSessionId))
+              syncOutcome.value = 'error'
+          }
+        }
         repairingTimestamps.value = false
       }
     }
@@ -784,9 +813,17 @@ async function handleConfirmImport() {
               }
             }
             if (totalImportedAtt > 0 && isFlowActive(targetUid, targetSessionId)) {
-              await store.syncNow()
-              if (!isFlowActive(targetUid, targetSessionId))
-                return
+              try {
+                const attSyncOutcome = await store.syncNow()
+                if (!isFlowActive(targetUid, targetSessionId))
+                  return
+                syncOutcome.value = attSyncOutcome
+              }
+              catch {
+                if (!isFlowActive(targetUid, targetSessionId))
+                  return
+                syncOutcome.value = 'error'
+              }
               void refreshEntitlements({ force: true })
             }
           }
@@ -852,8 +889,29 @@ async function handleConfirmImport() {
       },
       oversizedTaskTitles: latestPlan.oversizedTaskTitles,
       skippedAttachments: visibleSkippedAttachments.value,
+      ...(timestampRepairError.value
+        ? { timestampRepairError: timestampRepairError.value }
+        : {}),
     }
     latestReport.value = finalReport
+
+    const cloudSynced = targetUid === GUEST_PARTITION
+      ? (timestampRepairCompleted && !timestampRepairError.value)
+      : (
+          timestampRepairCompleted
+          && !timestampRepairError.value
+          && rejectedCount.value === 0
+          && localOnlyCount.value === 0
+          && (
+            syncOutcome.value === 'synced'
+            || (
+              syncOutcome.value === null
+              && latestPlan.items.length === 0
+              && repairedTasksCount.value === 0
+              && importedAttachmentsCount.value === 0
+            )
+          )
+        )
 
     recordMsSyncResult(targetUid, {
       syncedAt: Date.now(),
@@ -865,7 +923,7 @@ async function handleConfirmImport() {
       skippedDuplicates: latestPlan.skippedTasksCount + result.skipped,
       filteredCompleted: latestPlan.filteredCompletedCount,
       oversizedTasks: latestPlan.oversizedTasksCount,
-      cloudSynced: targetUid === GUEST_PARTITION || (syncOutcome.value === 'synced' && rejectedCount.value === 0 && localOnlyCount.value === 0),
+      cloudSynced,
       ...(importedAttachmentsCount.value > 0
         ? { importedAttachments: importedAttachmentsCount.value }
         : {}),
@@ -1119,7 +1177,20 @@ onMounted(async () => {
             目标空间：{{ destinationSummary }}
           </template>
           <template v-else-if="phase === 'importing'">
-            正在写入本地数据库（{{ importProgress.done }} / {{ importProgress.total }}），请保持页面开启
+            <template v-if="importProgress.total === 0">
+              <template v-if="repairingTimestamps">
+                正在无损补齐历史创建/修改时间，请保持页面开启
+              </template>
+              <template v-else-if="transferringAttachments">
+                正在转存微软图片附件至云端，请保持页面开启
+              </template>
+              <template v-else>
+                正在处理微软 To Do 同步任务，请保持页面开启
+              </template>
+            </template>
+            <template v-else>
+              正在写入本地数据库（{{ importProgress.done }} / {{ importProgress.total }}），请保持页面开启
+            </template>
           </template>
           <template v-else-if="phase === 'done'">
             目标空间：{{ destinationSummary }} · 临时授权令牌已销毁
@@ -1482,6 +1553,19 @@ onMounted(async () => {
             </p>
             <p v-if="commitResult.skipped > 0 || (plan && plan.skippedTasksCount > 0)" class="text-[13px] text-fg-muted">
               另有 {{ formatCount((plan?.skippedTasksCount ?? 0) + commitResult.skipped) }} 条已存在或曾删除的记录已自动跳过。
+            </p>
+          </div>
+
+          <div
+            v-if="timestampRepairError"
+            data-testid="ms_import.timestamp_repair_error"
+            class="text-[13px] text-danger-text pl-3 border-danger/60 border-l-2 space-y-1"
+          >
+            <p class="font-medium">
+              历史创建/修改时间补齐未完成（已导入的待办已保留）
+            </p>
+            <p class="text-xs opacity-90">
+              {{ timestampRepairError }}
             </p>
           </div>
 

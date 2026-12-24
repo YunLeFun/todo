@@ -52,6 +52,13 @@ struct TaskListView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
 
+    private struct PlannedDisplayBucket: Identifiable {
+        let horizon: PlannedHorizon
+        let tasks: [TodoTaskItem]
+        let overdueTargets: [TodoTaskItem]
+        var id: PlannedHorizon { horizon }
+    }
+
     private var myDayStrategy: MyDayDisplayStrategy {
         MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
     }
@@ -104,7 +111,7 @@ struct TaskListView: View {
                 tagFilter: tagFilter
             )
             : []
-        let plannedDisplayedBuckets: [(horizon: PlannedHorizon, tasks: [TodoTaskItem])] = filter == .planned
+        let plannedDisplayedBuckets: [PlannedDisplayBucket] = filter == .planned
             ? PlannedHorizon.allCases.compactMap { horizon in
                 let bucket = activeTasks.filter {
                     TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == horizon
@@ -115,7 +122,11 @@ struct TaskListView: View {
                     plannedHorizon: horizon,
                     matchAnyHorizon: false
                 )
-                return displayedBucket.isEmpty ? nil : (horizon, displayedBucket)
+                guard !displayedBucket.isEmpty else { return nil }
+                let overdueTargets = horizon == .overdue
+                    ? displayedBucket.filter { !$0.value.isCompleted && !coordinator.lingerStore.contains($0.id) }
+                    : []
+                return PlannedDisplayBucket(horizon: horizon, tasks: displayedBucket, overdueTargets: overdueTargets)
             }
             : []
         let todayOverdueTargets: [TodoTaskItem] = (filter == .today && myDayStrategy == .includeOverdue)
@@ -318,48 +329,14 @@ struct TaskListView: View {
                     .deleteDisabled(true)
                 }
             } else if filter == .planned {
-                ForEach(plannedDisplayedBuckets, id: \.horizon) { bucket in
-                    let overdueTargets = bucket.horizon == .overdue
-                        ? bucket.tasks.filter { !$0.value.isCompleted && !coordinator.lingerStore.contains($0.id) }
-                        : []
-                    Section {
-                        ForEach(bucket.tasks) { task in
-                            taskRow(
-                                task,
-                                listTitlesById: listTitlesById,
-                                showListChip: showListChip,
-                                showMyDayBadge: showMyDayBadge,
-                                displayedSlice: bucket.tasks,
-                                plannedHorizon: bucket.horizon
-                            )
-                            .moveDisabled(true)
-                        }
-                    } header: {
-                        HStack(spacing: 8) {
-                            Text(bucket.horizon.label)
-                                .foregroundStyle(bucket.horizon == .overdue ? TodoColors.overdueRed : .secondary)
-                            Text("\(bucket.tasks.count)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if !overdueTargets.isEmpty {
-                                Menu {
-                                    Button("全部顺延到今天", systemImage: "calendar") {
-                                        onBatchOverdueDueDate?(overdueTargets.map(\.id), TodoDateUtils.todayKey(today: today))
-                                    }
-                                    Button("全部清除截止日期", systemImage: "calendar.badge.minus") {
-                                        requestClearOverdueDueDates(overdueTargets)
-                                    }
-                                } label: {
-                                    Label("批量处理", systemImage: "ellipsis.circle")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(TodoColors.overdueRed)
-                                }
-                                .accessibilityIdentifier("ios_overdue_batch_menu")
-                            }
-                        }
-                        .textCase(nil)
-                    }
+                ForEach(plannedDisplayedBuckets) { bucket in
+                    plannedBucketSection(
+                        bucket,
+                        listTitlesById: listTitlesById,
+                        showListChip: showListChip,
+                        showMyDayBadge: showMyDayBadge,
+                        today: today
+                    )
                 }
             } else if isTagGrouped && !groupedTagBuckets.isEmpty {
                 ForEach(groupedTagBuckets) { bucket in
@@ -874,6 +851,54 @@ struct TaskListView: View {
                     .accessibilityIdentifier("ios_task_list_account_button")
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func plannedBucketSection(
+        _ bucket: PlannedDisplayBucket,
+        listTitlesById: [String: String],
+        showListChip: Bool,
+        showMyDayBadge: Bool,
+        today: Date
+    ) -> some View {
+        Section {
+            ForEach(bucket.tasks) { task in
+                taskRow(
+                    task,
+                    listTitlesById: listTitlesById,
+                    showListChip: showListChip,
+                    showMyDayBadge: showMyDayBadge,
+                    displayedSlice: bucket.tasks,
+                    plannedHorizon: bucket.horizon
+                )
+                .moveDisabled(true)
+            }
+        } header: {
+            HStack(spacing: 8) {
+                Text(bucket.horizon.label)
+                    .foregroundStyle(bucket.horizon == .overdue ? TodoColors.overdueRed : .secondary)
+                Text("\(bucket.tasks.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !bucket.overdueTargets.isEmpty {
+                    Menu {
+                        Button("全部顺延到今天", systemImage: "calendar") {
+                            onBatchOverdueDueDate?(bucket.overdueTargets.map(\.id), TodoDateUtils.todayKey(today: today))
+                        }
+                        Button("全部清除截止日期", systemImage: "calendar.badge.minus") {
+                            requestClearOverdueDueDates(bucket.overdueTargets)
+                        }
+                    } label: {
+                        Label("批量处理", systemImage: "ellipsis.circle")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(TodoColors.overdueRed)
+                    }
+                    .accessibilityIdentifier("ios_overdue_batch_menu")
+                }
+            }
+            .textCase(nil)
         }
     }
 

@@ -80,6 +80,9 @@ function sanitizeLastSyncSummary(raw: unknown): MsLastSyncSummary | null {
     filteredCompleted: candidate.filteredCompleted,
     oversizedTasks: candidate.oversizedTasks,
     cloudSynced: candidate.cloudSynced,
+    ...(typeof candidate.repairedTasks === 'number' && Number.isFinite(candidate.repairedTasks)
+      ? { repairedTasks: candidate.repairedTasks }
+      : {}),
     ...(typeof candidate.importedAttachments === 'number' && Number.isFinite(candidate.importedAttachments)
       ? { importedAttachments: candidate.importedAttachments }
       : {}),

@@ -436,6 +436,25 @@ export function normalizeMicrosoftIso(
   return new Date(Math.min(parsedMs, nowMs)).toISOString()
 }
 
+function timestampsEqual(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const trimmedA = typeof a === 'string'
+    ? a.trim()
+    : ''
+  const trimmedB = typeof b === 'string'
+    ? b.trim()
+    : ''
+  if (!trimmedA || !trimmedB)
+    return trimmedA === trimmedB
+  const msA = Date.parse(trimmedA)
+  const msB = Date.parse(trimmedB)
+  if (Number.isFinite(msA) && Number.isFinite(msB))
+    return msA === msB
+  return trimmedA === trimmedB
+}
+
 export interface BuildMicrosoftImportPlanOptions {
   selectedListIds: Set<string>
   includeCompleted: boolean
@@ -626,7 +645,7 @@ export async function buildMicrosoftImportPlan(
           const needsCreated = (existingLive.createdAt ?? null) === null && msCreatedAt !== null
           const needsUpdated = existingLive.version === 1
             && msUpdatedAt !== null
-            && Date.parse(msUpdatedAt) !== Date.parse(existingLive.updatedAt)
+            && !timestampsEqual(msUpdatedAt, existingLive.updatedAt)
           if (needsCreated || needsUpdated) {
             listRepairableTasks += 1
             repairTargets.push({

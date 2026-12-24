@@ -2110,4 +2110,978 @@ describe('microsoft-import one-click incremental sync', () => {
     }, undefined)
     expect(noTimestamps.checklistItems?.map(s => s.displayName)).toEqual(['A', 'B', 'C'])
   })
+
+  it('clamps skewed createdDateTime and skips equivalent epoch timestamps when planning repairs', async () => {
+    const idSkew = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-plan-skew')
+    const idEquiv = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-plan-equiv')
+    const existingRecords: TodoRecord[] = [
+      {
+        id: idSkew,
+        kind: 'task',
+        version: 1,
+        value: { title: '偏差任务', status: 'notStarted' },
+        createdAt: null,
+        updatedAt: '2026-12-24T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: idEquiv,
+        kind: 'task',
+        version: 1,
+        value: { title: '等价任务', status: 'notStarted' },
+        createdAt: '2021-01-02T03:04:05.000Z',
+        updatedAt: '2021-02-03T04:05:06Z',
+        deletedAt: null,
+      },
+    ]
+
+    const plan = await buildMicrosoftImportPlan(
+      {
+        fetchedAt: Date.parse('2026-12-24T02:00:00.000Z'),
+        lists: [
+          {
+            list: { id: 'ms-list-ts', displayName: 'Tasks', wellknownListName: 'defaultList' },
+            tasks: [
+              {
+                id: 'ms-plan-skew',
+                title: '偏差任务',
+                status: 'notStarted',
+                createdDateTime: '2021-05-01T00:00:00.0000000Z',
+                lastModifiedDateTime: '2021-04-01T00:00:00.0000000Z',
+              },
+              {
+                id: 'ms-plan-equiv',
+                title: '等价任务',
+                status: 'notStarted',
+                createdDateTime: '2021-01-02T03:04:05.0000000Z',
+                lastModifiedDateTime: '2021-02-03T04:05:06.0000000Z',
+              },
+            ],
+          },
+        ],
+      },
+      existingRecords,
+      {
+        selectedListIds: new Set(['ms-list-ts']),
+        includeCompleted: false,
+        nowMs: Date.parse('2026-12-24T02:00:00.000Z'),
+      },
+    )
+
+    expect(plan.repairTargets).toEqual([
+      {
+        targetTaskId: idSkew,
+        msListId: 'ms-list-ts',
+        msTaskId: 'ms-plan-skew',
+        createdAt: '2021-05-01T00:00:00.000Z',
+        updatedAt: '2021-04-01T00:00:00.000Z',
+        repairUpdatedAt: true,
+      },
+    ])
+    expect(plan.listSummaries[0]?.repairableTasks).toBe(1)
+  })
+
+  it('surfaces timestamp repair errors in MicrosoftImportCallbackView while preserving imported tasks', async () => {
+    const targetUid = 'uid-repair-err'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-repair-err',
+      refresh_token: 'yunle-rt-repair-err',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const existingId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-existing-err')
+    const newId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-new-err')
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: existingId,
+        kind: 'task',
+        version: 1,
+        value: { title: '历史任务', status: 'notStarted' },
+        createdAt: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ])
+
+    let syncedNewTask = false
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json({
+        records: syncedNewTask
+          ? [
+              {
+                id: newId,
+                kind: 'task',
+                version: 1,
+                value: { title: '新导入任务', status: 'notStarted' },
+                createdAt: '2026-12-20T00:00:00.000Z',
+                updatedAt: '2026-12-20T00:00:00.000Z',
+                deletedAt: null,
+              },
+            ]
+          : [],
+        cursor: syncedNewTask ? '2' : '1',
+        hasMore: false,
+      }, {
+        headers: { 'Yunle-Todo-Subject': targetUid },
+      }),
+    })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'repair-err-state',
+      codeVerifier: 'verifier-err',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-err&state=repair-err-state')
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-err',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: 'ms-inbox-err', displayName: 'Tasks', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-inbox-err/tasks')) {
+        return Response.json({
+          value: [
+            {
+              id: 'ms-existing-err',
+              title: '历史任务',
+              status: 'notStarted',
+              createdDateTime: '2021-01-02T03:04:05.000Z',
+              lastModifiedDateTime: '2021-02-03T04:05:06.000Z',
+              checklistItems: [],
+              linkedResources: [],
+            },
+            {
+              id: 'ms-new-err',
+              title: '新导入任务',
+              status: 'notStarted',
+              createdDateTime: '2026-12-20T00:00:00.000Z',
+              lastModifiedDateTime: '2026-12-20T00:00:00.000Z',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/v1/todos/import/apply')) {
+        syncedNewTask = true
+        return Response.json({
+          items: [
+            {
+              id: newId,
+              status: 'created',
+              version: 1,
+            },
+          ],
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/repair-timestamps')) {
+        return Response.json({
+          error: 'timestamp_repair_unavailable',
+          message: '当前存储后端不支持时间戳回填',
+        }, {
+          status: 501,
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url.includes('/v1/me/entitlements') || url.includes('/v1/entitlements')) {
+        return Response.json({}, { status: 404 })
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let confirmButton: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmButton = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('确认搬家'),
+        ) as HTMLButtonElement | undefined
+        if (confirmButton)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmButton, container.textContent ?? '').toBeTruthy()
+      confirmButton!.click()
+
+      let errEl: Element | null = null
+      for (let i = 0; i < 60; i++) {
+        errEl = container.querySelector('[data-testid="ms_import.timestamp_repair_error"]')
+        if (errEl)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(errEl, container.textContent ?? '').not.toBeNull()
+      expect(errEl!.textContent).toContain('当前存储后端不支持时间戳回填')
+      expect(container.textContent).toContain('搬家已完成')
+      expect(store.tasks.some(t => t.id === newId)).toBe(true)
+      expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.cloudSynced).toBe(false)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('chunks repair-timestamps calls into batches of 200 lists and syncs once after partial or full repair', async () => {
+    const targetUid = 'uid-repair-batch'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-repair-batch',
+      refresh_token: 'yunle-rt-repair-batch',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const listCount = 205
+    const msLists = Array.from({ length: listCount }, (_, i) => ({
+      id: `ms-list-${i}`,
+      displayName: `清单 ${i}`,
+    }))
+    const existingRecords: TodoRecord[] = []
+    for (let i = 0; i < listCount; i += 1) {
+      const listId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:ms-list-${i}`)
+      existingRecords.push({
+        id: listId,
+        kind: 'list',
+        version: 1,
+        value: { title: `清单 ${i}` },
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      })
+      const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:ms-task-${i}`)
+      existingRecords.push({
+        id: taskId,
+        kind: 'task',
+        version: 1,
+        value: { title: `任务 ${i}`, status: 'notStarted', listId },
+        createdAt: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      })
+    }
+
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, existingRecords)
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json(
+        { records: [], cursor: '1', hasMore: false },
+        {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        },
+      ),
+    })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+    const syncNowSpy = vi.spyOn(store, 'syncNow')
+    const getAccessTokenSpy = vi.spyOn(sharedTokenManager, 'getAccessToken')
+
+    savePendingMsImportFlow({
+      state: 'repair-batch-state',
+      codeVerifier: 'verifier-batch',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-batch&state=repair-batch-state')
+
+    const repairBatchSizes: number[] = []
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-batch',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({ value: msLists })
+      }
+      const listMatch = /\/lists\/(ms-list-\d+)\/tasks/.exec(url)
+      if (listMatch) {
+        const idx = listMatch[1].slice('ms-list-'.length)
+        return Response.json({
+          value: [
+            {
+              id: `ms-task-${idx}`,
+              title: `任务 ${idx}`,
+              status: 'notStarted',
+              createdDateTime: '2021-01-02T03:04:05.000Z',
+              lastModifiedDateTime: '2021-02-03T04:05:06.000Z',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/repair-timestamps')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { msListIds: string[] }
+        repairBatchSizes.push(body.msListIds.length)
+        return Response.json({
+          repairedCount: body.msListIds.length,
+          skippedCount: 0,
+          repairedTaskIds: [],
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let confirmButton: HTMLButtonElement | undefined
+      for (let i = 0; i < 120; i++) {
+        confirmButton = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('无损补齐'),
+        ) as HTMLButtonElement | undefined
+        if (confirmButton)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmButton, container.textContent ?? '').toBeTruthy()
+      const syncCallsBeforeRepair = syncNowSpy.mock.calls.length
+      const tokenCallsBeforeRepair = getAccessTokenSpy.mock.calls.length
+      confirmButton!.click()
+
+      for (let i = 0; i < 100; i++) {
+        if (container.textContent?.includes('搬家已完成'))
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(repairBatchSizes).toEqual([200, 5])
+      // 1 per repair batch (200 + 5) + 1 inside post-repair store.syncNow()
+      expect(getAccessTokenSpy.mock.calls.length - tokenCallsBeforeRepair).toBe(3)
+      expect(container.textContent).toContain('搬家已完成')
+      expect(container.textContent).toContain('205')
+      expect(syncNowSpy.mock.calls.length).toBe(syncCallsBeforeRepair + 1)
+      expect(container.querySelector('[data-testid="ms_import.timestamp_repair_error"]')).toBeNull()
+      expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.cloudSynced).toBe(true)
+      expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.repairedTasks).toBe(205)
+    }
+    finally {
+      getAccessTokenSpy.mockRestore()
+      syncNowSpy.mockRestore()
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('finishes wizard with visible error on unexpected AbortError during timestamp repair', async () => {
+    const targetUid = 'uid-repair-abort'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-repair-abort',
+      refresh_token: 'yunle-rt-repair-abort',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const listId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:list:ms-list-abort')
+    const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-task-abort')
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: listId,
+        kind: 'list',
+        version: 1,
+        value: { title: 'Abort 清单' },
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: taskId,
+        kind: 'task',
+        version: 1,
+        value: { title: 'Abort 任务', status: 'notStarted', listId },
+        createdAt: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ])
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json(
+        { records: [], cursor: '1', hasMore: false },
+        {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        },
+      ),
+    })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'repair-abort-state',
+      codeVerifier: 'verifier-abort',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-abort&state=repair-abort-state')
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-abort-repair',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: 'ms-list-abort', displayName: 'Abort 清单' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-list-abort/tasks')) {
+        return Response.json({
+          value: [
+            {
+              id: 'ms-task-abort',
+              title: 'Abort 任务',
+              status: 'notStarted',
+              createdDateTime: '2021-01-02T03:04:05.000Z',
+              lastModifiedDateTime: '2021-02-03T04:05:06.000Z',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/repair-timestamps'))
+        throw new DOMException('请求超时中断', 'AbortError')
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let confirmButton: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmButton = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('无损补齐'),
+        ) as HTMLButtonElement | undefined
+        if (confirmButton)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmButton, container.textContent ?? '').toBeTruthy()
+      confirmButton!.click()
+
+      let errEl: Element | null = null
+      for (let i = 0; i < 60; i++) {
+        errEl = container.querySelector('[data-testid="ms_import.timestamp_repair_error"]')
+        if (errEl)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(errEl, container.textContent ?? '').not.toBeNull()
+      expect(errEl!.textContent).toContain('请求超时中断')
+      expect(container.textContent).toContain('搬家已完成')
+      expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.cloudSynced).toBe(false)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('marks cloudSynced=false and surfaces error when repair-only import is skipped due to reauth_required', async () => {
+    const targetUid = 'uid-repair-reauth'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-repair-reauth',
+      refresh_token: 'yunle-rt-repair-reauth',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const listId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:list:ms-list-reauth')
+    const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-task-reauth')
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: listId,
+        kind: 'list',
+        version: 1,
+        value: { title: 'Reauth 清单' },
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: taskId,
+        kind: 'task',
+        version: 1,
+        value: { title: 'Reauth 任务', status: 'notStarted', listId },
+        createdAt: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ])
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json(
+        { records: [], cursor: '1', hasMore: false },
+        {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        },
+      ),
+    })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'repair-reauth-state',
+      codeVerifier: 'verifier-reauth',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-reauth&state=repair-reauth-state')
+
+    let repairCalled = false
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-reauth-repair',
+          expires_in: 3600,
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: 'ms-list-reauth', displayName: 'Reauth 清单' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-list-reauth/tasks')) {
+        return Response.json({
+          value: [
+            {
+              id: 'ms-task-reauth',
+              title: 'Reauth 任务',
+              status: 'notStarted',
+              createdDateTime: '2021-01-02T03:04:05.000Z',
+              lastModifiedDateTime: '2021-02-03T04:05:06.000Z',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/repair-timestamps')) {
+        repairCalled = true
+        return Response.json({
+          repairedCount: 1,
+          skippedCount: 0,
+          repairedTaskIds: [taskId],
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let confirmButton: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmButton = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('无损补齐'),
+        ) as HTMLButtonElement | undefined
+        if (confirmButton)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmButton, container.textContent ?? '').toBeTruthy()
+      sharedTokenManager.markReauthRequired(targetUid, pinnedSessionId)
+      await nextTick()
+      confirmButton!.click()
+
+      let errEl: Element | null = null
+      for (let i = 0; i < 60; i++) {
+        errEl = container.querySelector('[data-testid="ms_import.timestamp_repair_error"]')
+        if (errEl)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(repairCalled).toBe(false)
+      expect(errEl, container.textContent ?? '').not.toBeNull()
+      expect(errEl!.textContent).toContain('登录授权已过期')
+      expect(container.textContent).toContain('搬家已完成')
+      expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.cloudSynced).toBe(false)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('marks cloudSynced=false when attachment-only import succeeds but follow-up syncNow fails', async () => {
+    const targetUid = 'uid-att-sync-fail'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-att-sync',
+      refresh_token: 'yunle-rt-att-sync',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const listId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:list:ms-list-att')
+    const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, 'ms-todo:task:ms-task-att')
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: listId,
+        kind: 'list',
+        version: 1,
+        value: { title: '附件清单' },
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: taskId,
+        kind: 'task',
+        version: 1,
+        value: { title: '附件任务', status: 'notStarted', listId },
+        createdAt: '2021-01-02T03:04:05.000Z',
+        updatedAt: '2021-02-03T04:05:06.000Z',
+        deletedAt: null,
+      },
+    ])
+
+    let failSyncAfterUpload = false
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => {
+        if (failSyncAfterUpload) {
+          return Response.json(
+            { error: 'temporarily_unavailable', message: 'sync down' },
+            { status: 503 },
+          )
+        }
+        return Response.json(
+          { records: [], cursor: '1', hasMore: false },
+          {
+            headers: { 'Yunle-Todo-Subject': targetUid },
+          },
+        )
+      },
+    })
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'att-sync-fail-state',
+      codeVerifier: 'verifier-att',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-att&state=att-sync-fail-state')
+
+    let transferCalled = false
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-att',
+          expires_in: 3600,
+        })
+      }
+      if (url.endsWith('/v1/todos/entitlements')) {
+        return Response.json({
+          tier: 'member',
+          membershipActive: true,
+          membershipStatus: 'active',
+          limits: { maxTasks: null },
+          features: {
+            microsoftManagedSync: true,
+            microsoftAttachmentImport: true,
+            dotAutoPush: true,
+            dotManualPush: true,
+            dotManualPushCooldownSeconds: 0,
+          },
+          usage: { activeTasks: 1, totalLiveTasks: 1, totalLiveLists: 1 },
+          attachments: {
+            enabled: true,
+            maxUploadBytes: 10 * 1024 * 1024,
+            maxPerTask: 20,
+            quota: null,
+          },
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: 'ms-list-att', displayName: '附件清单' },
+          ],
+        })
+      }
+      if (url.includes('/lists/ms-list-att/tasks')) {
+        return Response.json({
+          value: [
+            {
+              id: 'ms-task-att',
+              title: '附件任务',
+              status: 'notStarted',
+              hasAttachments: true,
+              createdDateTime: '2021-01-02T03:04:05.000Z',
+              lastModifiedDateTime: '2021-02-03T04:05:06.000Z',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/transfer-attachments')) {
+        transferCalled = true
+        failSyncAfterUpload = true
+        return Response.json(
+          { importedCount: 1, skippedItems: [] },
+          {
+            headers: { 'Yunle-Todo-Subject': targetUid },
+          },
+        )
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let confirmButton: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmButton = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('补录图片附件'),
+        ) as HTMLButtonElement | undefined
+        if (confirmButton)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmButton, container.textContent ?? '').toBeTruthy()
+      confirmButton!.click()
+
+      for (let i = 0; i < 60; i++) {
+        if (container.textContent?.includes('搬家已完成'))
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(transferCalled).toBe(true)
+      expect(container.textContent).toContain('搬家已完成')
+      expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.importedAttachments).toBe(1)
+      expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.cloudSynced).toBe(false)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
 })

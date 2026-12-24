@@ -974,6 +974,60 @@ export function normalizeMicrosoftTimestamp(
   return new Date(clampedMs).toISOString()
 }
 
+export function timestampsEqual(
+  a: string | null | undefined,
+  b: string | null | undefined,
+): boolean {
+  const trimmedA = typeof a === 'string'
+    ? a.trim()
+    : ''
+  const trimmedB = typeof b === 'string'
+    ? b.trim()
+    : ''
+  if (!trimmedA || !trimmedB)
+    return trimmedA === trimmedB
+  const msA = Date.parse(trimmedA)
+  const msB = Date.parse(trimmedB)
+  if (Number.isFinite(msA) && Number.isFinite(msB))
+    return msA === msB
+  return trimmedA === trimmedB
+}
+
+export function resolveMicrosoftTaskTimestamps(
+  msTask: Pick<MsTodoTask, 'createdDateTime' | 'lastModifiedDateTime'>,
+  nowMs: number = Date.now(),
+): { createdAt: string | null, updatedAt: string | null } {
+  let createdAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
+  const updatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? createdAt
+  if (createdAt !== null && updatedAt !== null && Date.parse(createdAt) > Date.parse(updatedAt))
+    createdAt = updatedAt
+  return { createdAt, updatedAt }
+}
+
+export function planExistingTaskTimestampRepair(
+  existing: Pick<TodoRecord, 'id' | 'version' | 'createdAt' | 'updatedAt'>,
+  msTask: Pick<MsTodoTask, 'createdDateTime' | 'lastModifiedDateTime'>,
+  nowMs: number = Date.now(),
+): TodoTimestampRepairItem | null {
+  const msCreatedAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
+  const msUpdatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
+  const needsCreated = existing.createdAt === null && msCreatedAt !== null
+  const needsUpdated = existing.version === 1
+    && msUpdatedAt !== null
+    && !timestampsEqual(msUpdatedAt, existing.updatedAt)
+  if (!needsCreated && !needsUpdated)
+    return null
+  return {
+    id: existing.id.toLowerCase(),
+    ...(needsCreated
+      ? { createdAt: msCreatedAt }
+      : {}),
+    ...(needsUpdated
+      ? { updatedAt: msUpdatedAt, updateUpdatedAtOnlyIfVersion: 1 }
+      : {}),
+  }
+}
+
 export interface MicrosoftTimestampRepairReport {
   repairedCount: number
   skippedCount: number
@@ -1152,23 +1206,9 @@ export async function buildServerIncrementalImportPlan(
               ? existingLegacy
               : null)
         if (existingLive) {
-          const msCreatedAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
-          const msUpdatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
-          const needsCreated = existingLive.createdAt === null && msCreatedAt !== null
-          const needsUpdated = existingLive.version === 1
-            && msUpdatedAt !== null
-            && msUpdatedAt !== existingLive.updatedAt
-          if (needsCreated || needsUpdated) {
-            timestampRepairs.push({
-              id: existingLive.id.toLowerCase(),
-              ...(needsCreated
-                ? { createdAt: msCreatedAt }
-                : {}),
-              ...(needsUpdated
-                ? { updatedAt: msUpdatedAt, updateUpdatedAtOnlyIfVersion: 1 }
-                : {}),
-            })
-          }
+          const repair = planExistingTaskTimestampRepair(existingLive, msTask, nowMs)
+          if (repair)
+            timestampRepairs.push(repair)
           if (msTask.hasAttachments === true) {
             attachmentTargets.push({
               targetTaskId: existingLive.id.toLowerCase(),
@@ -1194,11 +1234,7 @@ export async function buildServerIncrementalImportPlan(
       scheduledTaskIds.add(taskId)
       listNewTasks += 1
       const mutationId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:server-import:${taskId}`)
-      const msCreatedAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
-      const msUpdatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
-      let effectiveCreatedAt = msCreatedAt
-      if (effectiveCreatedAt !== null && msUpdatedAt !== null && Date.parse(effectiveCreatedAt) > Date.parse(msUpdatedAt))
-        effectiveCreatedAt = msUpdatedAt
+      const { createdAt: effectiveCreatedAt, updatedAt: msUpdatedAt } = resolveMicrosoftTaskTimestamps(msTask, nowMs)
       tasksToCreate.push({
         id: taskId,
         mutationId,
@@ -1789,27 +1825,13 @@ export async function repairMicrosoftTimestampsWithToken(options: {
         continue
       seenTaskIds.add(normalizedId)
 
-      const msCreatedAt = normalizeMicrosoftTimestamp(msTask.createdDateTime, nowMs)
-      const msUpdatedAt = normalizeMicrosoftTimestamp(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
-      const needsCreated = existing.createdAt === null && msCreatedAt !== null
-      const needsUpdated = existing.version === 1
-        && msUpdatedAt !== null
-        && msUpdatedAt !== existing.updatedAt
-
-      if (!needsCreated && !needsUpdated) {
+      const repair = planExistingTaskTimestampRepair(existing, msTask, nowMs)
+      if (!repair) {
         skippedCount += 1
         continue
       }
 
-      repairs.push({
-        id: normalizedId,
-        ...(needsCreated
-          ? { createdAt: msCreatedAt }
-          : {}),
-        ...(needsUpdated
-          ? { updatedAt: msUpdatedAt, updateUpdatedAtOnlyIfVersion: 1 }
-          : {}),
-      })
+      repairs.push(repair)
     }
   }
 

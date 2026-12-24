@@ -37,6 +37,13 @@ struct MacTodoTaskListView: View {
     @Environment(\.openSettings) private var openSettings
     @Environment(MacSettingsNavigation.self) private var settingsNavigation: MacSettingsNavigation?
 
+    private struct PlannedBucket: Identifiable {
+        let horizon: PlannedHorizon
+        let tasks: [TodoTaskItem]
+        let overdueTargets: [TodoTaskItem]
+        var id: PlannedHorizon { horizon }
+    }
+
     private var myDayStrategy: MyDayDisplayStrategy {
         MyDayDisplayStrategy.fromRaw(myDayStrategyRaw)
     }
@@ -98,7 +105,7 @@ struct MacTodoTaskListView: View {
                 searchQuery: searchText
             )
             : []
-        let plannedBuckets: [(horizon: PlannedHorizon, tasks: [TodoTaskItem])] = filter == .planned
+        let plannedBuckets: [PlannedBucket] = filter == .planned
             ? PlannedHorizon.allCases.compactMap { horizon in
                 let bucket = activeTasks.filter {
                     TodoDateUtils.bucketForDueDate($0.value.dueDateKey, today: today) == horizon
@@ -109,7 +116,11 @@ struct MacTodoTaskListView: View {
                     plannedHorizon: horizon,
                     matchAnyHorizon: false
                 )
-                return displayedBucket.isEmpty ? nil : (horizon, displayedBucket)
+                guard !displayedBucket.isEmpty else { return nil }
+                let overdueTargets = horizon == .overdue
+                    ? displayedBucket.filter { !$0.value.isCompleted && !coordinator.lingerStore.contains($0.id) }
+                    : []
+                return PlannedBucket(horizon: horizon, tasks: displayedBucket, overdueTargets: overdueTargets)
             }
             : []
 
@@ -155,164 +166,23 @@ struct MacTodoTaskListView: View {
 
         VStack(spacing: 0) {
             if isMultiSelectMode {
-                HStack(spacing: 8) {
-                    Text(selectedTaskIds.isEmpty ? "请选择待办" : "已选 \(selectedTaskIds.count) 项")
-                        .font(.subheadline.weight(.semibold))
-                    Button(allVisibleSelected ? "取消全选" : "全选 (\(visibleSelectableTaskIds.count))") {
-                        if allVisibleSelected {
-                            selectedTaskIds.removeAll()
-                        } else {
-                            selectedTaskIds = Set(visibleSelectableTaskIds)
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .disabled(visibleSelectableTaskIds.isEmpty)
-                    .accessibilityIdentifier("mac_multiselect_select_all")
-
-                    Spacer()
-
-                    Button(batchWillComplete ? "标记完成" : "标为未完成") {
-                        guard !isBatchActionRunning else { return }
-                        let ids = Array(selectedTaskIds)
-                        let targetCompleted = batchWillComplete
-                        isBatchActionRunning = true
-                        Task {
-                            let count = await repo.batchSetTasksCompletedAsync(taskIds: ids, completed: targetCompleted, today: today)
-                            isBatchActionRunning = false
-                            if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
-                            exitMultiSelect()
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
-                    .accessibilityIdentifier("mac_batch_complete")
-
-                    Menu("移动到清单") {
-                        Button("收集箱") {
-                            guard !isBatchActionRunning else { return }
-                            let ids = Array(selectedTaskIds)
-                            isBatchActionRunning = true
-                            Task {
-                                let count = await repo.batchMoveTasksToListAsync(taskIds: ids, targetListId: nil)
-                                isBatchActionRunning = false
-                                if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
-                                exitMultiSelect()
-                            }
-                        }
-                        if !snapshot.lists.isEmpty {
-                            Divider()
-                        }
-                        ForEach(snapshot.lists) { list in
-                            Button(list.value.title) {
-                                guard !isBatchActionRunning else { return }
-                                let ids = Array(selectedTaskIds)
-                                let targetId = list.id
-                                isBatchActionRunning = true
-                                Task {
-                                    let count = await repo.batchMoveTasksToListAsync(taskIds: ids, targetListId: targetId)
-                                    isBatchActionRunning = false
-                                    if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
-                                    exitMultiSelect()
-                                }
-                            }
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
-                    .accessibilityIdentifier("mac_batch_move")
-
-                    Button(batchWillAddMyDay ? "加入今天" : "移出今天") {
-                        guard !isBatchActionRunning else { return }
-                        let ids = Array(selectedTaskIds)
-                        let targetMyDay = batchWillAddMyDay
-                        isBatchActionRunning = true
-                        Task {
-                            let count = await repo.batchSetTasksMyDayAsync(taskIds: ids, inMyDay: targetMyDay, today: today)
-                            isBatchActionRunning = false
-                            if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
-                            exitMultiSelect()
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
-                    .accessibilityIdentifier("mac_batch_myday")
-
-                    Button(batchWillMarkImportant ? "标为重要" : "取消重要") {
-                        guard !isBatchActionRunning else { return }
-                        let ids = Array(selectedTaskIds)
-                        let targetImportant = batchWillMarkImportant
-                        isBatchActionRunning = true
-                        Task {
-                            let count = await repo.batchSetTasksImportantAsync(taskIds: ids, important: targetImportant)
-                            isBatchActionRunning = false
-                            if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
-                            exitMultiSelect()
-                        }
-                    }
-                    .controlSize(.small)
-                    .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
-                    .accessibilityIdentifier("mac_batch_important")
-
-                    Button("删除", role: .destructive) {
-                        isBatchDeleteConfirmPresented = true
-                    }
-                    .controlSize(.small)
-                    .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
-                    .accessibilityIdentifier("mac_batch_delete")
-
-                    Button("取消") {
-                        exitMultiSelect()
-                    }
-                    .controlSize(.small)
-                    .accessibilityIdentifier("mac_multiselect_cancel")
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .background(.bar)
-                Divider()
+                multiSelectBar(
+                    lists: snapshot.lists,
+                    visibleSelectableTaskIds: visibleSelectableTaskIds,
+                    allVisibleSelected: allVisibleSelected,
+                    batchWillComplete: batchWillComplete,
+                    batchWillAddMyDay: batchWillAddMyDay,
+                    batchWillMarkImportant: batchWillMarkImportant,
+                    today: today
+                )
             }
 
             let showsTagBar = !currentViewTags.isEmpty || tagFilter != .all
             if showsTagBar {
-                let selectedTagKey = selectedTag.map { TodoTagHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
-                let chipsToRender: [TodoTagCount] = {
-                    if let selectedTag,
-                       let selectedTagKey,
-                       !currentViewTags.contains(where: { TodoTagHelper.tagKey($0.label) == selectedTagKey })
-                    {
-                        return [TodoTagCount(label: selectedTag, count: 0)] + currentViewTags
-                    }
-                    return currentViewTags
-                }()
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        macTagFilterChip(title: "全部", dotColor: nil, isSelected: tagFilter == .all) {
-                            tagFilter = .all
-                        }
-                        if uncategorizedCount > 0 || tagFilter == .uncategorized {
-                            macTagFilterChip(
-                                title: "未分类 \(uncategorizedCount)",
-                                dotColor: nil,
-                                isSelected: tagFilter == .uncategorized
-                            ) {
-                                tagFilter = tagFilter == .uncategorized ? .all : .uncategorized
-                            }
-                        }
-                        ForEach(chipsToRender, id: \.label) { item in
-                            let isSelected = selectedTagKey == TodoTagHelper.tagKey(item.label)
-                            macTagFilterChip(
-                                title: "#\(item.label) \(item.count)",
-                                dotColor: TodoColors.tagAccentColor(for: item.label),
-                                isSelected: isSelected
-                            ) {
-                                tagFilter = isSelected ? .all : .tag(item.label)
-                            }
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                }
-                Divider()
+                tagFilterBar(
+                    currentViewTags: currentViewTags,
+                    uncategorizedCount: uncategorizedCount
+                )
             }
 
             List(selection: $selection) {
@@ -358,124 +228,22 @@ struct MacTodoTaskListView: View {
                         .listRowSeparator(.hidden)
                 }
             } else if filter == .planned {
-                ForEach(plannedBuckets, id: \.horizon) { bucket in
-                    let overdueTargets = bucket.horizon == .overdue
-                        ? bucket.tasks.filter { !$0.value.isCompleted && !coordinator.lingerStore.contains($0.id) }
-                        : []
-                    Section {
-                        ForEach(bucket.tasks) { task in
-                            taskRow(
-                                task,
-                                listTitlesById: listTitlesById,
-                                showListChip: showListChip,
-                                showMyDayBadge: true,
-                                displayedSlice: bucket.tasks,
-                                plannedHorizon: bucket.horizon,
-                                deferredReason: snapshot.deferredTaskErrors[task.id]
-                            )
-                        }
-                    } header: {
-                        HStack(spacing: 8) {
-                            Text(bucket.horizon.label)
-                                .foregroundStyle(bucket.horizon == .overdue ? TodoColors.overdueRed : .secondary)
-                            Text("\(bucket.tasks.count)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            if !overdueTargets.isEmpty {
-                                Button("全部顺延到今天") {
-                                    rescheduleOverdueToToday(overdueTargets)
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(TodoColors.overdueRed)
-                                .accessibilityIdentifier("mac_overdue_reschedule_today")
-
-                                Button("全部清除截止日期") {
-                                    requestClearOverdueDueDates(overdueTargets)
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .accessibilityIdentifier("mac_overdue_clear_due_date")
-                            }
-                        }
-                    }
+                ForEach(plannedBuckets) { bucket in
+                    plannedBucketSection(
+                        bucket,
+                        listTitlesById: listTitlesById,
+                        showListChip: showListChip,
+                        deferredTaskErrors: snapshot.deferredTaskErrors
+                    )
                 }
             } else if isTagGrouped && !groupedTagBuckets.isEmpty {
                 ForEach(groupedTagBuckets) { bucket in
-                    Section {
-                        if activeGroupQuickAddId == bucket.id {
-                            HStack(spacing: 8) {
-                                SmartAddButton(container: container, text: $groupQuickAddTitle, origin: .personal(filter), preset: bucket.tag)
-                                TextField(
-                                    bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类待办…",
-                                    text: $groupQuickAddTitle
-                                )
-                                .textFieldStyle(.plain)
-                                .focused($focusedGroupQuickAdd)
-                                .onSubmit {
-                                    submitGroupQuickAdd(bucket)
-                                }
-                                Button("添加") {
-                                    submitGroupQuickAdd(bucket)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
-                                .disabled(groupQuickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                Button {
-                                    activeGroupQuickAddId = nil
-                                    groupQuickAddTitle = ""
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        ForEach(bucket.items) { task in
-                            taskRow(
-                                task,
-                                listTitlesById: listTitlesById,
-                                showListChip: showListChip,
-                                showMyDayBadge: filter != .today,
-                                displayedSlice: bucket.items,
-                                plannedHorizon: nil,
-                                deferredReason: snapshot.deferredTaskErrors[task.id]
-                            )
-                        }
-                    } header: {
-                        HStack(spacing: 6) {
-                            if let tag = bucket.tag {
-                                Circle()
-                                    .fill(TodoColors.tagAccentColor(for: tag))
-                                    .frame(width: 7, height: 7)
-                            }
-                            Text(bucket.label)
-                                .foregroundStyle(.primary)
-                            Text("\(bucket.items.count)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button {
-                                if activeGroupQuickAddId == bucket.id {
-                                    activeGroupQuickAddId = nil
-                                    groupQuickAddTitle = ""
-                                } else {
-                                    activeGroupQuickAddId = bucket.id
-                                    groupQuickAddTitle = ""
-                                    focusedGroupQuickAdd = true
-                                }
-                            } label: {
-                                Label("在此分组新建", systemImage: "plus")
-                                    .font(.caption.weight(.medium))
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(TodoColors.accent)
-                        }
-                    }
+                    tagGroupedBucketSection(
+                        bucket,
+                        listTitlesById: listTitlesById,
+                        showListChip: showListChip,
+                        deferredTaskErrors: snapshot.deferredTaskErrors
+                    )
                 }
             } else {
                 Section {
@@ -494,40 +262,12 @@ struct MacTodoTaskListView: View {
             }
 
             if !displayedCompleted.isEmpty {
-                Section {
-                    if showCompleted {
-                        ForEach(displayedCompleted) { task in
-                            taskRow(
-                                task,
-                                listTitlesById: listTitlesById,
-                                showListChip: showListChip,
-                                showMyDayBadge: filter != .today,
-                                displayedSlice: displayedCompleted,
-                                plannedHorizon: nil,
-                                deferredReason: snapshot.deferredTaskErrors[task.id]
-                            )
-                        }
-                    }
-                } header: {
-                    Button {
-                        withAnimation(.snappy) {
-                            showCompleted.toggle()
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                                .rotationEffect(.degrees(showCompleted ? 90 : 0))
-                            Text("已完成")
-                            Text("\(displayedCompleted.count)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                }
+                completedTasksSection(
+                    displayedCompleted: displayedCompleted,
+                    listTitlesById: listTitlesById,
+                    showListChip: showListChip,
+                    deferredTaskErrors: snapshot.deferredTaskErrors
+                )
             }
         }
         .macTaskListStyle(showsTagBar: showsTagBar)
@@ -749,6 +489,352 @@ struct MacTodoTaskListView: View {
             } message: {
                 Text("清除后待办仍保留在原清单中，不会删除，也可撤销。")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func multiSelectBar(
+        lists: [TodoListItem],
+        visibleSelectableTaskIds: [String],
+        allVisibleSelected: Bool,
+        batchWillComplete: Bool,
+        batchWillAddMyDay: Bool,
+        batchWillMarkImportant: Bool,
+        today: Date
+    ) -> some View {
+        let repo = container.repository
+        HStack(spacing: 8) {
+            Text(selectedTaskIds.isEmpty ? "请选择待办" : "已选 \(selectedTaskIds.count) 项")
+                .font(.subheadline.weight(.semibold))
+            Button(allVisibleSelected ? "取消全选" : "全选 (\(visibleSelectableTaskIds.count))") {
+                if allVisibleSelected {
+                    selectedTaskIds.removeAll()
+                } else {
+                    selectedTaskIds = Set(visibleSelectableTaskIds)
+                }
+            }
+            .buttonStyle(.borderless)
+            .disabled(visibleSelectableTaskIds.isEmpty)
+            .accessibilityIdentifier("mac_multiselect_select_all")
+
+            Spacer()
+
+            Button(batchWillComplete ? "标记完成" : "标为未完成") {
+                guard !isBatchActionRunning else { return }
+                let ids = Array(selectedTaskIds)
+                let targetCompleted = batchWillComplete
+                isBatchActionRunning = true
+                Task {
+                    let count = await repo.batchSetTasksCompletedAsync(taskIds: ids, completed: targetCompleted, today: today)
+                    isBatchActionRunning = false
+                    if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                    exitMultiSelect()
+                }
+            }
+            .controlSize(.small)
+            .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
+            .accessibilityIdentifier("mac_batch_complete")
+
+            Menu("移动到清单") {
+                Button("收集箱") {
+                    guard !isBatchActionRunning else { return }
+                    let ids = Array(selectedTaskIds)
+                    isBatchActionRunning = true
+                    Task {
+                        let count = await repo.batchMoveTasksToListAsync(taskIds: ids, targetListId: nil)
+                        isBatchActionRunning = false
+                        if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                        exitMultiSelect()
+                    }
+                }
+                if !lists.isEmpty {
+                    Divider()
+                }
+                ForEach(lists) { list in
+                    Button(list.value.title) {
+                        guard !isBatchActionRunning else { return }
+                        let ids = Array(selectedTaskIds)
+                        let targetId = list.id
+                        isBatchActionRunning = true
+                        Task {
+                            let count = await repo.batchMoveTasksToListAsync(taskIds: ids, targetListId: targetId)
+                            isBatchActionRunning = false
+                            if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                            exitMultiSelect()
+                        }
+                    }
+                }
+            }
+            .controlSize(.small)
+            .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
+            .accessibilityIdentifier("mac_batch_move")
+
+            Button(batchWillAddMyDay ? "加入今天" : "移出今天") {
+                guard !isBatchActionRunning else { return }
+                let ids = Array(selectedTaskIds)
+                let targetMyDay = batchWillAddMyDay
+                isBatchActionRunning = true
+                Task {
+                    let count = await repo.batchSetTasksMyDayAsync(taskIds: ids, inMyDay: targetMyDay, today: today)
+                    isBatchActionRunning = false
+                    if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                    exitMultiSelect()
+                }
+            }
+            .controlSize(.small)
+            .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
+            .accessibilityIdentifier("mac_batch_myday")
+
+            Button(batchWillMarkImportant ? "标为重要" : "取消重要") {
+                guard !isBatchActionRunning else { return }
+                let ids = Array(selectedTaskIds)
+                let targetImportant = batchWillMarkImportant
+                isBatchActionRunning = true
+                Task {
+                    let count = await repo.batchSetTasksImportantAsync(taskIds: ids, important: targetImportant)
+                    isBatchActionRunning = false
+                    if count > 0 { TodoFeedbackEngine.shared.playLightTap() }
+                    exitMultiSelect()
+                }
+            }
+            .controlSize(.small)
+            .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
+            .accessibilityIdentifier("mac_batch_important")
+
+            Button("删除", role: .destructive) {
+                isBatchDeleteConfirmPresented = true
+            }
+            .controlSize(.small)
+            .disabled(selectedTaskIds.isEmpty || isBatchActionRunning)
+            .accessibilityIdentifier("mac_batch_delete")
+
+            Button("取消") {
+                exitMultiSelect()
+            }
+            .controlSize(.small)
+            .accessibilityIdentifier("mac_multiselect_cancel")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(.bar)
+        Divider()
+    }
+
+    @ViewBuilder
+    private func tagFilterBar(
+        currentViewTags: [TodoTagCount],
+        uncategorizedCount: Int
+    ) -> some View {
+        let selectedTagKey = selectedTag.map { TodoTagHelper.tagKey($0) }.flatMap { $0.isEmpty ? nil : $0 }
+        let chipsToRender: [TodoTagCount] = {
+            if let selectedTag,
+               let selectedTagKey,
+               !currentViewTags.contains(where: { TodoTagHelper.tagKey($0.label) == selectedTagKey })
+            {
+                return [TodoTagCount(label: selectedTag, count: 0)] + currentViewTags
+            }
+            return currentViewTags
+        }()
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                macTagFilterChip(title: "全部", dotColor: nil, isSelected: tagFilter == .all) {
+                    tagFilter = .all
+                }
+                if uncategorizedCount > 0 || tagFilter == .uncategorized {
+                    macTagFilterChip(
+                        title: "未分类 \(uncategorizedCount)",
+                        dotColor: nil,
+                        isSelected: tagFilter == .uncategorized
+                    ) {
+                        tagFilter = tagFilter == .uncategorized ? .all : .uncategorized
+                    }
+                }
+                ForEach(chipsToRender, id: \.label) { item in
+                    let isSelected = selectedTagKey == TodoTagHelper.tagKey(item.label)
+                    macTagFilterChip(
+                        title: "#\(item.label) \(item.count)",
+                        dotColor: TodoColors.tagAccentColor(for: item.label),
+                        isSelected: isSelected
+                    ) {
+                        tagFilter = isSelected ? .all : .tag(item.label)
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+        Divider()
+    }
+
+    @ViewBuilder
+    private func plannedBucketSection(
+        _ bucket: PlannedBucket,
+        listTitlesById: [String: String],
+        showListChip: Bool,
+        deferredTaskErrors: [String: String]
+    ) -> some View {
+        Section {
+            ForEach(bucket.tasks) { task in
+                taskRow(
+                    task,
+                    listTitlesById: listTitlesById,
+                    showListChip: showListChip,
+                    showMyDayBadge: true,
+                    displayedSlice: bucket.tasks,
+                    plannedHorizon: bucket.horizon,
+                    deferredReason: deferredTaskErrors[task.id]
+                )
+            }
+        } header: {
+            HStack(spacing: 8) {
+                Text(bucket.horizon.label)
+                    .foregroundStyle(bucket.horizon == .overdue ? TodoColors.overdueRed : .secondary)
+                Text("\(bucket.tasks.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if !bucket.overdueTargets.isEmpty {
+                    Button("全部顺延到今天") {
+                        rescheduleOverdueToToday(bucket.overdueTargets)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(TodoColors.overdueRed)
+                    .accessibilityIdentifier("mac_overdue_reschedule_today")
+
+                    Button("全部清除截止日期") {
+                        requestClearOverdueDueDates(bucket.overdueTargets)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("mac_overdue_clear_due_date")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tagGroupedBucketSection(
+        _ bucket: TodoTagGroupBucket<TodoTaskItem>,
+        listTitlesById: [String: String],
+        showListChip: Bool,
+        deferredTaskErrors: [String: String]
+    ) -> some View {
+        Section {
+            if activeGroupQuickAddId == bucket.id {
+                HStack(spacing: 8) {
+                    SmartAddButton(container: container, text: $groupQuickAddTitle, origin: .personal(filter), preset: bucket.tag)
+                    TextField(
+                        bucket.tag.map { "添加到 #\($0)…" } ?? "添加未分类待办…",
+                        text: $groupQuickAddTitle
+                    )
+                    .textFieldStyle(.plain)
+                    .focused($focusedGroupQuickAdd)
+                    .onSubmit {
+                        submitGroupQuickAdd(bucket)
+                    }
+                    Button("添加") {
+                        submitGroupQuickAdd(bucket)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(groupQuickAddTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button {
+                        activeGroupQuickAddId = nil
+                        groupQuickAddTitle = ""
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            ForEach(bucket.items) { task in
+                taskRow(
+                    task,
+                    listTitlesById: listTitlesById,
+                    showListChip: showListChip,
+                    showMyDayBadge: filter != .today,
+                    displayedSlice: bucket.items,
+                    plannedHorizon: nil,
+                    deferredReason: deferredTaskErrors[task.id]
+                )
+            }
+        } header: {
+            HStack(spacing: 6) {
+                if let tag = bucket.tag {
+                    Circle()
+                        .fill(TodoColors.tagAccentColor(for: tag))
+                        .frame(width: 7, height: 7)
+                }
+                Text(bucket.label)
+                    .foregroundStyle(.primary)
+                Text("\(bucket.items.count)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button {
+                    if activeGroupQuickAddId == bucket.id {
+                        activeGroupQuickAddId = nil
+                        groupQuickAddTitle = ""
+                    } else {
+                        activeGroupQuickAddId = bucket.id
+                        groupQuickAddTitle = ""
+                        focusedGroupQuickAdd = true
+                    }
+                } label: {
+                    Label("在此分组新建", systemImage: "plus")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(TodoColors.accent)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func completedTasksSection(
+        displayedCompleted: [TodoTaskItem],
+        listTitlesById: [String: String],
+        showListChip: Bool,
+        deferredTaskErrors: [String: String]
+    ) -> some View {
+        Section {
+            if showCompleted {
+                ForEach(displayedCompleted) { task in
+                    taskRow(
+                        task,
+                        listTitlesById: listTitlesById,
+                        showListChip: showListChip,
+                        showMyDayBadge: filter != .today,
+                        displayedSlice: displayedCompleted,
+                        plannedHorizon: nil,
+                        deferredReason: deferredTaskErrors[task.id]
+                    )
+                }
+            }
+        } header: {
+            Button {
+                withAnimation(.snappy) {
+                    showCompleted.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .rotationEffect(.degrees(showCompleted ? 90 : 0))
+                    Text("已完成")
+                    Text("\(displayedCompleted.count)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
     }
 

@@ -4,7 +4,7 @@
 
 ## 云栈联合候选版
 
-本轮 iOS 1.0 (26) 和 macOS 1.0 (6) 使用[同一份更新说明](../CHANGELOG.md)。发布前按[双端回链验收步骤](https://github.com/YunLeFun/cms/blob/main/apps/ios/Distribution/simulator-acceptance.md#云待办跨设备回链)分别从 Mac 和 iOS 发起提醒，核对任务同步、草稿正文和续写结果。测试账号需先取得专用站点的编辑权限。
+本轮 iOS 1.0 (27) 和 macOS 1.0 (7) 使用[同一份更新说明](../CHANGELOG.md)。发布前按[双端回链验收步骤](https://github.com/YunLeFun/cms/blob/main/apps/ios/Distribution/simulator-acceptance.md#云待办跨设备回链)分别从 Mac 和 iOS 发起提醒，核对任务同步、草稿正文和续写结果。测试账号需先取得专用站点的编辑权限。
 
 ## 日常验证
 
