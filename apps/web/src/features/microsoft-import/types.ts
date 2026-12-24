@@ -175,7 +175,13 @@ export interface MsImportListSummary {
   completedTasks: number
   newTasks: number
   repairableTasks: number
+  reimportedDeletedTasks: number
   skippedDuplicates: number
+  skippedExistingDuplicates: number
+  skippedDeletedTasks: number
+  deletedTasks: number
+  skippedDeletedList?: boolean
+  reimportedDeletedList?: boolean
   oversizedTasks: number
 }
 
@@ -203,7 +209,15 @@ export interface MsImportPlan {
   items: MsImportRecordInput[]
   newListsCount: number
   newTasksCount: number
+  reimportedDeletedTasksCount: number
+  reimportedDeletedTaskIds: string[]
+  deletedListsCount: number
+  skippedDeletedListsCount: number
+  reimportedDeletedListsCount: number
   skippedTasksCount: number
+  skippedExistingTasksCount: number
+  skippedDeletedTasksCount: number
+  deletedTasksCount: number
   filteredCompletedCount: number
   oversizedTasksCount: number
   oversizedTaskTitles: string[]

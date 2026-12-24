@@ -207,7 +207,7 @@ async function copyCallbackUrl() {
             <div class="text-[13px] text-fg flex gap-2.5 items-start">
               <span class="i-lucide-layers text-brand mt-0.5 shrink-0 size-4" />
               <span class="leading-relaxed">
-                按任务 ID 自动去重，保留云待办侧已有修改或删除，支持随时重复补录。
+                按任务 ID 自动去重，保留云待办侧已有修改或删除，也支持在预览页重新导入已删除待办。
               </span>
             </div>
             <p class="text-xs text-fg-muted leading-relaxed pl-6.5">

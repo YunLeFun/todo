@@ -961,7 +961,7 @@ export function buildOpenApiSpec(options: BuildOpenApiSpecOptions = {}): Record<
         post: {
           tags: ['Integrations'],
           summary: '使用短时内存令牌无损回填已导入微软 To Do 任务的创建/修改时间',
-          description: '免费开放（无会员门禁）。服务端使用短时只读 Graph 访问令牌读取清单任务时间，自行派生主 ID 与旧 CLI 稳定 ID，仅推进 `change_seq` 不递增 `version`：`createdAt` 仅在为空时写入，`updatedAt` 仅在 `version === 1` 时修正，墓碑任务与无变更任务保持跳过。',
+          description: '免费开放（无会员门禁）。服务端使用短时只读 Graph 访问令牌读取清单任务时间，自行派生主 ID、旧 CLI 稳定 ID 及存活的重导代数 ID（`:r1`、`:r2`…），仅推进 `change_seq` 不递增 `version`：`createdAt` 仅在为空时写入，`updatedAt` 仅在 `version === 1` 时修正，墓碑任务与无变更任务保持跳过。',
           operationId: 'repairMicrosoftTodoTimestamps',
           security: [
             { bearerAuth: [] },

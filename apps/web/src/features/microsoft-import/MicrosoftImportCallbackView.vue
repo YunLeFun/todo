@@ -85,10 +85,12 @@ interface MigrationReportPayload {
     newLists: number
     newTasks: number
     repairedTasks: number
+    reimportedDeletedTasks?: number
     cloudConfirmed: number
     localOnly: number
     rejected: number
     skippedDuplicates: number
+    skippedDeletedTasks?: number
     filteredCompleted: number
     oversizedTasks: number
     importedAttachments: number
@@ -122,10 +124,12 @@ const expectedSessionId = ref<string | null>(null)
 const workspace = shallowRef<MsFetchedWorkspace | null>(null)
 const selectedListIds = ref<Set<string>>(new Set())
 const includeCompleted = ref(false)
+const reimportDeleted = ref(false)
 const transferAttachments = ref(true)
 const repairTimestamps = ref(true)
 const plan = shallowRef<BuiltMicrosoftImportPlan | null>(null)
 const planToken = ref(0)
+const recomputingPlan = ref(false)
 const confirming = ref(false)
 
 const importProgress = ref({ done: 0, total: 0 })
@@ -230,6 +234,38 @@ const showBoundaryDetails = ref(false)
 function formatCount(value: number): string {
   return value.toLocaleString('zh-CN')
 }
+
+function formatDeletedTargetLabel(tasks: number, lists: number): string {
+  if (tasks > 0 && lists > 0)
+    return `${formatCount(tasks)} 条待办与 ${formatCount(lists)} 个空清单`
+  if (tasks > 0)
+    return `${formatCount(tasks)} 条待办`
+  if (lists > 0)
+    return `${formatCount(lists)} 个空清单`
+  return '0 项'
+}
+
+const hasReimportableDeleted = computed(() =>
+  Boolean(plan.value && (plan.value.deletedTasksCount > 0 || plan.value.deletedListsCount > 0)),
+)
+
+const skippedDeletedLabel = computed(() =>
+  plan.value
+    ? formatDeletedTargetLabel(plan.value.skippedDeletedTasksCount, plan.value.skippedDeletedListsCount)
+    : '0 项',
+)
+
+const reimportedDeletedLabel = computed(() =>
+  plan.value
+    ? formatDeletedTargetLabel(plan.value.reimportedDeletedTasksCount, plan.value.reimportedDeletedListsCount)
+    : '0 项',
+)
+
+const deletedTotalCount = computed(() =>
+  plan.value
+    ? plan.value.deletedTasksCount + plan.value.deletedListsCount
+    : 0,
+)
 
 const quotaPrecheck = computed(() => {
   const target = expectedTargetUid.value
@@ -355,16 +391,24 @@ async function recomputePlan() {
   if (!currentWorkspace)
     return
   const token = ++planToken.value
-  const nextPlan = await buildMicrosoftImportPlan(currentWorkspace, store.getAllRecords(), {
-    selectedListIds: selectedListIds.value,
-    includeCompleted: includeCompleted.value,
-    listIdMapping: loadPersistedListMapping(targetUid),
-  })
-  if (token === planToken.value)
-    plan.value = nextPlan
+  recomputingPlan.value = true
+  try {
+    const nextPlan = await buildMicrosoftImportPlan(currentWorkspace, store.getAllRecords(), {
+      selectedListIds: selectedListIds.value,
+      includeCompleted: includeCompleted.value,
+      reimportDeleted: reimportDeleted.value,
+      listIdMapping: loadPersistedListMapping(targetUid),
+    })
+    if (token === planToken.value)
+      plan.value = nextPlan
+  }
+  finally {
+    if (token === planToken.value)
+      recomputingPlan.value = false
+  }
 }
 
-watch([selectedListIds, includeCompleted], () => {
+watch([selectedListIds, includeCompleted, reimportDeleted], () => {
   if (phase.value === 'preview')
     void recomputePlan()
 })
@@ -426,6 +470,7 @@ async function handleConfirmImport() {
     const latestPlan = await buildMicrosoftImportPlan(currentWorkspace, store.getAllRecords(), {
       selectedListIds: selectedListIds.value,
       includeCompleted: includeCompleted.value,
+      reimportDeleted: reimportDeleted.value,
       listIdMapping: loadPersistedListMapping(targetUid),
     })
     if (!isFlowActive(targetUid, targetSessionId) || importSignal.aborted)
@@ -455,6 +500,7 @@ async function handleConfirmImport() {
       skipped: 0,
       aborted: false,
     }
+    let skippedDeletedAtApply = 0
 
     const useCloudImportApi = targetUid !== GUEST_PARTITION
       && isAuthenticated.value
@@ -532,8 +578,13 @@ async function handleConfirmImport() {
               else
                 importedTasks += 1
             }
-            else if (entry.status === 'existing' || entry.status === 'deleted') {
+            else if (entry.status === 'existing') {
               skipped += 1
+            }
+            else if (entry.status === 'deleted') {
+              skipped += 1
+              if (orig?.kind === 'task')
+                skippedDeletedAtApply += 1
             }
             else if (entry.status === 'limit_exceeded' && orig) {
               overflowItems.push(orig)
@@ -868,6 +919,14 @@ async function handleConfirmImport() {
     if (!isFlowActive(targetUid, targetSessionId))
       return
 
+    const reimportedTaskIdSet = new Set(latestPlan.reimportedDeletedTaskIds.map(id => id.toLowerCase()))
+    const actualReimportedDeletedTasks = result.importedIds.reduce(
+      (acc, id) => acc + (reimportedTaskIdSet.has(id.toLowerCase())
+        ? 1
+        : 0),
+      0,
+    )
+
     const nonDuplicateSkippedAttachments = visibleSkippedAttachments.value.length
     const finalReport: MigrationReportPayload = {
       format: 'yunlefun/microsoft-todo-migration-report',
@@ -878,10 +937,12 @@ async function handleConfirmImport() {
         newLists: result.importedLists,
         newTasks: result.importedTasks,
         repairedTasks: repairedTasksCount.value,
+        reimportedDeletedTasks: actualReimportedDeletedTasks,
         cloudConfirmed: cloudConfirmedCount.value,
         localOnly: localOnlyCount.value,
         rejected: rejectedCount.value,
         skippedDuplicates: latestPlan.skippedTasksCount + result.skipped,
+        skippedDeletedTasks: latestPlan.skippedDeletedTasksCount + skippedDeletedAtApply,
         filteredCompleted: latestPlan.filteredCompletedCount,
         oversizedTasks: latestPlan.oversizedTasksCount,
         importedAttachments: importedAttachmentsCount.value,
@@ -944,7 +1005,8 @@ async function handleConfirmImport() {
     phase.value = 'error'
   }
   finally {
-    wipeEphemeralToken(targetUid)
+    if (phase.value !== 'preview')
+      wipeEphemeralToken(targetUid)
     confirming.value = false
   }
 }
@@ -1264,7 +1326,15 @@ onMounted(async () => {
               {{ formatCount(plan.skippedTasksCount) }}
             </div>
             <div class="text-xs text-fg-muted mt-1.5">
-              自动跳过重复
+              <template v-if="plan.skippedDeletedTasksCount > 0 && plan.skippedExistingTasksCount === 0">
+                曾删除已跳过
+              </template>
+              <template v-else-if="plan.skippedDeletedTasksCount > 0 && plan.skippedExistingTasksCount > 0">
+                跳过重复 / 已删
+              </template>
+              <template v-else>
+                自动跳过重复
+              </template>
             </div>
           </div>
         </div>
@@ -1327,6 +1397,53 @@ onMounted(async () => {
           </p>
         </div>
 
+        <!-- Re-import previously deleted tasks or empty lists callout -->
+        <div
+          v-if="hasReimportableDeleted"
+          data-testid="ms_import.reimport_deleted_banner"
+          class="px-6 py-3.5 border-b border-border bg-bg-soft/60 flex flex-wrap gap-3 items-center justify-between sm:px-8"
+        >
+          <template v-if="!reimportDeleted && (plan.skippedDeletedTasksCount > 0 || plan.skippedDeletedListsCount > 0)">
+            <div class="flex flex-1 gap-2.5 min-w-0 items-start">
+              <span class="i-lucide-rotate-ccw text-warning-text mt-0.5 shrink-0 size-4" />
+              <div class="text-[13px] min-w-0 space-y-0.5">
+                <p class="text-fg font-medium">
+                  检测到 {{ skippedDeletedLabel }}（此前曾导入后被删除），默认已跳过。
+                </p>
+                <p class="text-xs text-fg-muted leading-relaxed">
+                  若你清空了云待办并希望重新迁入，可开启重新导入。
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              :disabled="confirming"
+              data-testid="ms_import.reimport_deleted_action"
+              class="text-xs text-brand font-medium px-3 py-1.5 border border-brand/30 rounded-ylf-sm bg-surface shrink-0 cursor-pointer transition-colors hover:bg-brand/8 disabled:opacity-45 disabled:cursor-not-allowed"
+              @click="reimportDeleted = true"
+            >
+              重新导入已删除（{{ skippedDeletedLabel }}）
+            </button>
+          </template>
+          <template v-else-if="reimportDeleted">
+            <div class="flex flex-1 gap-2 min-w-0 items-center">
+              <span class="i-lucide-check-circle-2 text-accent-green-text shrink-0 size-4" />
+              <p class="text-[13px] text-fg leading-snug">
+                已开启重新导入：本次将重新迁入 <strong class="font-semibold tabular-nums">{{ reimportedDeletedLabel }}</strong>（已有记录仍会自动去重）。
+              </p>
+            </div>
+            <button
+              type="button"
+              :disabled="confirming"
+              data-testid="ms_import.reimport_deleted_action"
+              class="text-xs text-fg-muted font-medium shrink-0 cursor-pointer transition-colors hover:text-fg disabled:opacity-45 hover:underline disabled:cursor-not-allowed"
+              @click="reimportDeleted = false"
+            >
+              恢复默认跳过
+            </button>
+          </template>
+        </div>
+
         <!-- Core list selection section -->
         <div class="px-6 py-5 space-y-3.5 sm:px-8">
           <div class="flex flex-wrap gap-x-4 gap-y-2 items-center justify-between">
@@ -1344,12 +1461,27 @@ onMounted(async () => {
                 <input
                   v-model="includeCompleted"
                   type="checkbox"
-                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer"
+                  :disabled="confirming"
+                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                 <span>包含已完成</span>
                 <span v-if="!includeCompleted && plan.filteredCompletedCount > 0" class="text-fg-muted tabular-nums">
                   ({{ formatCount(plan.filteredCompletedCount) }} 已跳过)
                 </span>
+              </label>
+
+              <label
+                v-if="hasReimportableDeleted"
+                class="text-[13px] text-fg flex gap-1.5 cursor-pointer select-none items-center"
+              >
+                <input
+                  v-model="reimportDeleted"
+                  type="checkbox"
+                  :disabled="confirming"
+                  data-testid="ms_import.reimport_deleted_toggle"
+                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+                >
+                <span>重新导入已删除（{{ formatCount(deletedTotalCount) }}）</span>
               </label>
 
               <label
@@ -1359,7 +1491,8 @@ onMounted(async () => {
                 <input
                   v-model="repairTimestamps"
                   type="checkbox"
-                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer"
+                  :disabled="confirming"
+                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                 <span>补齐历史时间（{{ formatCount(plan.repairTargets.length) }}）</span>
               </label>
@@ -1371,14 +1504,16 @@ onMounted(async () => {
                 <input
                   v-model="transferAttachments"
                   type="checkbox"
-                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer"
+                  :disabled="confirming"
+                  class="accent-brand rounded-ylf-2xs h-3.5 w-3.5 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 >
                 <span>转存图片（{{ formatCount(plan.attachmentTargets.length) }}）</span>
               </label>
 
               <button
                 type="button"
-                class="text-[13px] text-brand font-medium cursor-pointer transition-colors hover:text-brand-hover"
+                :disabled="confirming"
+                class="text-[13px] text-brand font-medium cursor-pointer transition-colors hover:text-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
                 @click="toggleSelectAllLists"
               >
                 {{ workspace && selectedListCount === workspace.lists.length ? '取消全选' : '全选' }}
@@ -1395,7 +1530,8 @@ onMounted(async () => {
               <input
                 type="checkbox"
                 :checked="selectedListIds.has(item.msListId)"
-                class="accent-brand rounded-ylf-2xs shrink-0 h-4 w-4 cursor-pointer"
+                :disabled="confirming"
+                class="accent-brand rounded-ylf-2xs shrink-0 h-4 w-4 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
                 @change="toggleListSelection(item.msListId)"
               >
               <div class="flex-1 min-w-0">
@@ -1404,8 +1540,20 @@ onMounted(async () => {
                 </div>
                 <p class="text-xs text-fg-muted mt-0.5 tabular-nums">
                   未完成 {{ formatCount(item.activeTasks) }} · 已完成 {{ formatCount(item.completedTasks) }}
-                  <template v-if="item.skippedDuplicates > 0">
-                    · 跳过 {{ formatCount(item.skippedDuplicates) }} 重复
+                  <template v-if="item.skippedExistingDuplicates > 0">
+                    · 跳过 {{ formatCount(item.skippedExistingDuplicates) }} 重复
+                  </template>
+                  <template v-if="item.skippedDeletedTasks > 0">
+                    · 跳过 {{ formatCount(item.skippedDeletedTasks) }} 已删
+                  </template>
+                  <template v-if="item.reimportedDeletedTasks > 0">
+                    · 含 {{ formatCount(item.reimportedDeletedTasks) }} 重导
+                  </template>
+                  <template v-if="item.skippedDeletedList">
+                    · 空清单曾删除已跳过
+                  </template>
+                  <template v-if="item.reimportedDeletedList">
+                    · 重建曾删除空清单
                   </template>
                   <template v-if="item.isDefaultInbox">
                     · 并入收集箱
@@ -1480,7 +1628,7 @@ onMounted(async () => {
                 去重策略
               </dt>
               <dd class="text-fg-muted leading-relaxed">
-                按任务 ID 自动跳过已有或已删记录，保留云待办侧改动，不回溯覆盖
+                已有记录自动跳过并保留云待办侧改动；曾删除的记录默认跳过，可勾选「重新导入已删除」重新迁入
               </dd>
             </dl>
           </div>
@@ -1498,7 +1646,7 @@ onMounted(async () => {
           </button>
           <button
             type="button"
-            :disabled="(!plan.items.length && !plan.attachmentTargets.length && !(repairTimestamps && plan.repairTargets.length > 0)) || confirming"
+            :disabled="(!plan.items.length && !plan.attachmentTargets.length && !(repairTimestamps && plan.repairTargets.length > 0)) || confirming || recomputingPlan"
             class="text-[13px] text-fg-onAccent font-medium px-4.5 py-2 rounded-ylf-sm bg-brand inline-flex gap-1.5 cursor-pointer transition-colors items-center hover:bg-brand-hover disabled:opacity-45 disabled:cursor-not-allowed"
             @click="handleConfirmImport"
           >
@@ -1552,7 +1700,12 @@ onMounted(async () => {
               。
             </p>
             <p v-if="commitResult.skipped > 0 || (plan && plan.skippedTasksCount > 0)" class="text-[13px] text-fg-muted">
-              另有 {{ formatCount((plan?.skippedTasksCount ?? 0) + commitResult.skipped) }} 条已存在或曾删除的记录已自动跳过。
+              <template v-if="commitResult.skipped === 0 && plan && plan.skippedDeletedTasksCount > 0 && plan.skippedExistingTasksCount === 0">
+                另有 {{ formatCount(plan.skippedDeletedTasksCount) }} 条曾删除的记录已自动跳过（如需重新迁入，可再次进入预览页勾选「重新导入已删除」）。
+              </template>
+              <template v-else>
+                另有 {{ formatCount((plan?.skippedTasksCount ?? 0) + commitResult.skipped) }} 条已存在或曾删除的记录已自动跳过。
+              </template>
             </p>
           </div>
 

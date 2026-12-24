@@ -458,6 +458,7 @@ function timestampsEqual(
 export interface BuildMicrosoftImportPlanOptions {
   selectedListIds: Set<string>
   includeCompleted: boolean
+  reimportDeleted?: boolean
   tzOffsetMinutes?: number
   listIdMapping?: Record<string, string>
   skipEmptyNewLists?: boolean
@@ -468,6 +469,105 @@ export interface BuiltMicrosoftImportPlan extends MsImportPlan {
   resolvedListMappings: Record<string, string>
 }
 
+export const ORPHAN_REIMPORT_PROBE_LIMIT = 16
+export const ORPHAN_LIST_PROBE_LIMIT = 16
+
+const workspaceIdCache = new WeakMap<MsFetchedWorkspace, Map<string, string>>()
+
+async function cachedUuidv5(name: string, cache?: Map<string, string>): Promise<string> {
+  if (!cache)
+    return uuidv5(MS_TODO_UUID_NAMESPACE, name)
+  const key = `u5:${name}`
+  const hit = cache.get(key)
+  if (hit)
+    return hit
+  const derived = await uuidv5(MS_TODO_UUID_NAMESPACE, name)
+  cache.set(key, derived)
+  return derived
+}
+
+async function cachedLegacyCliId(
+  cacheKey: string,
+  input: unknown,
+  cache?: Map<string, string>,
+): Promise<string> {
+  if (!cache)
+    return legacyCliStableId(input)
+  const key = `lc:${cacheKey}`
+  const hit = cache.get(key)
+  if (hit)
+    return hit
+  const derived = await legacyCliStableId(input)
+  cache.set(key, derived)
+  return derived
+}
+
+export type ResolvedMicrosoftTaskSlot
+  = | { status: 'live', record: TodoRecord }
+    | { status: 'new', nextId: string }
+    | { status: 'deleted', nextId: string }
+
+/**
+ * Resolve the deterministic sync slot for a Microsoft Graph task.
+ * Tasks deleted after a prior import move onto `:r1`, `:r2`, ... only when re-imported explicitly.
+ * Also probes `:r1..:rN` when original tombstones are absent (e.g. after JSON backup restore).
+ */
+export async function resolveMicrosoftTaskSlot(
+  msListId: string,
+  msTaskId: string,
+  existingById: ReadonlyMap<string, TodoRecord>,
+  idCache?: Map<string, string>,
+): Promise<ResolvedMicrosoftTaskSlot> {
+  const primaryId = await cachedUuidv5(`ms-todo:task:${msTaskId}`, idCache)
+  const legacyId = await cachedLegacyCliId(
+    `task:${msListId}:${msTaskId}`,
+    [
+      LEGACY_CLI_BACKUP_FORMAT,
+      'task',
+      msListId,
+      msTaskId,
+    ],
+    idCache,
+  )
+  const existingPrimary = existingById.get(primaryId)
+  const existingLegacy = existingById.get(legacyId)
+
+  if (existingPrimary && existingPrimary.kind === 'task' && existingPrimary.deletedAt === null)
+    return { status: 'live', record: existingPrimary }
+  if (existingLegacy && existingLegacy.kind === 'task' && existingLegacy.deletedAt === null)
+    return { status: 'live', record: existingLegacy }
+  if (existingById.size === 0)
+    return { status: 'new', nextId: primaryId }
+
+  let sawTombstone = Boolean(existingPrimary || existingLegacy)
+  let firstFreeId: string | null = null
+  let lastOccupiedGen = 0
+
+  for (let generation = 1; ; generation += 1) {
+    const candidateId = await cachedUuidv5(`ms-todo:task:${msTaskId}:r${generation}`, idCache)
+    const existingCandidate = existingById.get(candidateId)
+    if (existingCandidate) {
+      if (existingCandidate.kind === 'task' && existingCandidate.deletedAt === null)
+        return { status: 'live', record: existingCandidate }
+      sawTombstone = true
+      lastOccupiedGen = generation
+      continue
+    }
+    if (firstFreeId === null)
+      firstFreeId = candidateId
+    if (generation >= Math.max(ORPHAN_REIMPORT_PROBE_LIMIT, lastOccupiedGen + 1))
+      break
+  }
+
+  if (!sawTombstone)
+    return { status: 'new', nextId: primaryId }
+
+  const nextId = lastOccupiedGen > 0
+    ? await cachedUuidv5(`ms-todo:task:${msTaskId}:r${lastOccupiedGen + 1}`, idCache)
+    : firstFreeId!
+  return { status: 'deleted', nextId }
+}
+
 /**
  * Determine whether a Microsoft Graph task already exists (active or tombstoned) in `existingIds`.
  */
@@ -476,6 +576,8 @@ export async function isExistingMicrosoftTask(
   msTaskId: string,
   existingIds: ReadonlySet<string>,
 ): Promise<boolean> {
+  if (existingIds.size === 0)
+    return false
   const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}`)
   if (existingIds.has(taskId))
     return true
@@ -485,7 +587,14 @@ export async function isExistingMicrosoftTask(
     msListId,
     msTaskId,
   ])
-  return existingIds.has(legacyTaskId)
+  if (existingIds.has(legacyTaskId))
+    return true
+  for (let generation = 1; generation <= ORPHAN_REIMPORT_PROBE_LIMIT; generation += 1) {
+    const replacementId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}:r${generation}`)
+    if (existingIds.has(replacementId))
+      return true
+  }
+  return false
 }
 
 /**
@@ -498,6 +607,11 @@ export async function buildMicrosoftImportPlan(
 ): Promise<BuiltMicrosoftImportPlan> {
   const existingById = new Map<string, TodoRecord>()
   const activeListsByTitle = new Map<string, TodoRecord[]>()
+  let idCache = workspaceIdCache.get(workspace)
+  if (!idCache) {
+    idCache = new Map<string, string>()
+    workspaceIdCache.set(workspace, idCache)
+  }
 
   for (const record of existingRecords) {
     const lowerId = record.id.toLowerCase()
@@ -526,7 +640,15 @@ export async function buildMicrosoftImportPlan(
   const resolvedListMappings: Record<string, string> = {}
   const nowMs = options.nowMs ?? Date.now()
 
+  let reimportedDeletedTasksCount = 0
+  const reimportedDeletedTaskIds: string[] = []
+  let deletedListsCount = 0
+  let skippedDeletedListsCount = 0
+  let reimportedDeletedListsCount = 0
   let skippedTasksCount = 0
+  let skippedExistingTasksCount = 0
+  let skippedDeletedTasksCount = 0
+  let deletedTasksCount = 0
   let filteredCompletedCount = 0
   let oversizedTasksCount = 0
   const oversizedTaskTitles: string[] = []
@@ -541,10 +663,15 @@ export async function buildMicrosoftImportPlan(
     let reusedExistingList = false
     let ambiguousTitleMatch = false
     let needsCreateList = false
+    let wasTombstonedList = false
 
     if (!isDefaultInbox) {
-      const derivedListId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}`)
-      const legacyListId = await legacyCliStableId([LEGACY_CLI_BACKUP_FORMAT, 'list', msList.id])
+      const derivedListId = await cachedUuidv5(`ms-todo:list:${msList.id}`, idCache)
+      const legacyListId = await cachedLegacyCliId(
+        `list:${msList.id}`,
+        [LEGACY_CLI_BACKUP_FORMAT, 'list', msList.id],
+        idCache,
+      )
       const mappedListId = options.listIdMapping?.[msList.id]?.toLowerCase()
 
       const existingAtMapped = mappedListId
@@ -553,6 +680,9 @@ export async function buildMicrosoftImportPlan(
       const existingAtDerived = existingById.get(derivedListId)
       const existingAtLegacy = existingById.get(legacyListId)
       const titleMatches = activeListsByTitle.get(listTitle) ?? []
+
+      let sawRestoredListTombstone = false
+      let lastOccupiedListVersion = 0
 
       if (existingAtMapped && existingAtMapped.deletedAt === null && existingAtMapped.kind === 'list') {
         targetListId = mappedListId
@@ -566,33 +696,64 @@ export async function buildMicrosoftImportPlan(
         targetListId = legacyListId
         reusedExistingList = true
       }
-      else if (titleMatches.length > 0) {
-        targetListId = titleMatches[0].id.toLowerCase()
-        reusedExistingList = true
-        ambiguousTitleMatch = titleMatches.length > 1
-      }
-      else if (existingAtDerived) {
-        // Tombstone exists at deterministic ID; derive a deterministic replacement ID so concurrent tabs converge.
-        let versionOffset = existingAtDerived.version
-        let candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
-        while (existingById.has(candidateId)) {
+      else if (!existingAtDerived && existingById.size > 0) {
+        // Probe restored replacement lists (:v2..:vN) even when original tombstones or list mappings are absent.
+        for (let versionOffset = 2; ; versionOffset += 1) {
+          const candidateId = await cachedUuidv5(`ms-todo:list:${msList.id}:v${versionOffset}`, idCache)
           const existingCandidate = existingById.get(candidateId)
-          if (existingCandidate && existingCandidate.deletedAt === null && existingCandidate.kind === 'list') {
-            reusedExistingList = true
-            break
+          if (existingCandidate) {
+            if (existingCandidate.deletedAt === null && existingCandidate.kind === 'list') {
+              targetListId = candidateId
+              reusedExistingList = true
+              break
+            }
+            sawRestoredListTombstone = true
+            lastOccupiedListVersion = versionOffset
+            continue
           }
-          versionOffset += 1
-          candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
+          if (versionOffset >= Math.max(ORPHAN_LIST_PROBE_LIMIT, lastOccupiedListVersion + 1))
+            break
         }
-        targetListId = candidateId
-        needsCreateList = !reusedExistingList
-      }
-      else {
-        targetListId = derivedListId
-        needsCreateList = true
       }
 
-      if (isSelected && targetListId && !(needsCreateList && options.skipEmptyNewLists))
+      if (!reusedExistingList) {
+        if (titleMatches.length > 0) {
+          targetListId = titleMatches[0].id.toLowerCase()
+          reusedExistingList = true
+          ambiguousTitleMatch = titleMatches.length > 1
+        }
+        else if (existingAtDerived) {
+          // Tombstone exists at deterministic ID; derive a deterministic replacement ID so concurrent tabs converge.
+          let versionOffset = existingAtDerived.version
+          let candidateId = await cachedUuidv5(`ms-todo:list:${msList.id}:v${versionOffset}`, idCache)
+          while (existingById.has(candidateId)) {
+            const existingCandidate = existingById.get(candidateId)
+            if (existingCandidate && existingCandidate.deletedAt === null && existingCandidate.kind === 'list') {
+              reusedExistingList = true
+              break
+            }
+            versionOffset += 1
+            candidateId = await cachedUuidv5(`ms-todo:list:${msList.id}:v${versionOffset}`, idCache)
+          }
+          targetListId = candidateId
+          needsCreateList = !reusedExistingList
+          if (!reusedExistingList)
+            wasTombstonedList = true
+        }
+        else if (sawRestoredListTombstone) {
+          targetListId = await cachedUuidv5(`ms-todo:list:${msList.id}:v${lastOccupiedListVersion + 1}`, idCache)
+          needsCreateList = true
+          wasTombstonedList = true
+        }
+        else {
+          targetListId = derivedListId
+          needsCreateList = true
+          if (existingAtLegacy || existingAtMapped)
+            wasTombstonedList = true
+        }
+      }
+
+      if (isSelected && targetListId && reusedExistingList)
         resolvedListMappings[msList.id] = targetListId
     }
 
@@ -600,7 +761,11 @@ export async function buildMicrosoftImportPlan(
     let activeTasks = 0
     let listNewTasks = 0
     let listRepairableTasks = 0
+    let listReimportedDeletedTasks = 0
     let listSkippedDuplicates = 0
+    let listSkippedExistingDuplicates = 0
+    let listSkippedDeletedTasks = 0
+    let listDeletedTasks = 0
     let listOversizedTasks = 0
 
     for (const msTask of bundle.tasks) {
@@ -618,58 +783,63 @@ export async function buildMicrosoftImportPlan(
         continue
       }
 
-      const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask.id}`)
-      const legacyTaskId = await legacyCliStableId([
-        LEGACY_CLI_BACKUP_FORMAT,
-        'task',
-        msList.id,
-        msTask.id,
-      ])
-      const existingPrimary = existingById.get(taskId)
-      const existingLegacy = existingById.get(legacyTaskId)
-      if (
-        existingPrimary
-        || existingLegacy
-        || scheduledTaskIds.has(taskId)
-      ) {
+      const slot = await resolveMicrosoftTaskSlot(msList.id, msTask.id, existingById, idCache)
+      if (slot.status === 'live') {
+        listSkippedExistingDuplicates += 1
         listSkippedDuplicates += 1
+        skippedExistingTasksCount += 1
         skippedTasksCount += 1
-        const existingLive = existingPrimary && existingPrimary.kind === 'task' && existingPrimary.deletedAt === null
-          ? existingPrimary
-          : (existingLegacy && existingLegacy.kind === 'task' && existingLegacy.deletedAt === null
-              ? existingLegacy
-              : null)
-        if (existingLive) {
-          const msCreatedAt = normalizeMicrosoftIso(msTask.createdDateTime, nowMs)
-          const msUpdatedAt = normalizeMicrosoftIso(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
-          const needsCreated = (existingLive.createdAt ?? null) === null && msCreatedAt !== null
-          const needsUpdated = existingLive.version === 1
-            && msUpdatedAt !== null
-            && !timestampsEqual(msUpdatedAt, existingLive.updatedAt)
-          if (needsCreated || needsUpdated) {
-            listRepairableTasks += 1
-            repairTargets.push({
-              targetTaskId: existingLive.id.toLowerCase(),
-              msListId: msList.id,
-              msTaskId: msTask.id,
-              createdAt: needsCreated ? msCreatedAt : null,
-              updatedAt: needsUpdated ? msUpdatedAt : null,
-              repairUpdatedAt: needsUpdated,
-            })
-          }
-          if (msTask.hasAttachments === true) {
-            attachmentTargets.push({
-              targetTaskId: existingLive.id.toLowerCase(),
-              msListId: msList.id,
-              msTaskId: msTask.id,
-              ...(msTask.title?.trim()
-                ? {
-                    taskTitle: msTask.title.trim().slice(0, 120),
-                  }
-                : {}),
-            })
-          }
+        const existingLive = slot.record
+        const msCreatedAt = normalizeMicrosoftIso(msTask.createdDateTime, nowMs)
+        const msUpdatedAt = normalizeMicrosoftIso(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
+        const needsCreated = (existingLive.createdAt ?? null) === null && msCreatedAt !== null
+        const needsUpdated = existingLive.version === 1
+          && msUpdatedAt !== null
+          && !timestampsEqual(msUpdatedAt, existingLive.updatedAt)
+        if (needsCreated || needsUpdated) {
+          listRepairableTasks += 1
+          repairTargets.push({
+            targetTaskId: existingLive.id.toLowerCase(),
+            msListId: msList.id,
+            msTaskId: msTask.id,
+            createdAt: needsCreated ? msCreatedAt : null,
+            updatedAt: needsUpdated ? msUpdatedAt : null,
+            repairUpdatedAt: needsUpdated,
+          })
         }
+        if (msTask.hasAttachments === true) {
+          attachmentTargets.push({
+            targetTaskId: existingLive.id.toLowerCase(),
+            msListId: msList.id,
+            msTaskId: msTask.id,
+            ...(msTask.title?.trim()
+              ? {
+                  taskTitle: msTask.title.trim().slice(0, 120),
+                }
+              : {}),
+          })
+        }
+        continue
+      }
+
+      if (slot.status === 'deleted') {
+        listDeletedTasks += 1
+        deletedTasksCount += 1
+        if (!options.reimportDeleted) {
+          listSkippedDeletedTasks += 1
+          listSkippedDuplicates += 1
+          skippedDeletedTasksCount += 1
+          skippedTasksCount += 1
+          continue
+        }
+      }
+
+      const taskId = slot.nextId
+      if (scheduledTaskIds.has(taskId)) {
+        listSkippedExistingDuplicates += 1
+        listSkippedDuplicates += 1
+        skippedExistingTasksCount += 1
+        skippedTasksCount += 1
         continue
       }
 
@@ -683,6 +853,11 @@ export async function buildMicrosoftImportPlan(
 
       scheduledTaskIds.add(taskId)
       listNewTasks += 1
+      if (slot.status === 'deleted') {
+        listReimportedDeletedTasks += 1
+        reimportedDeletedTasksCount += 1
+        reimportedDeletedTaskIds.push(taskId)
+      }
       let msCreatedAt = normalizeMicrosoftIso(msTask.createdDateTime, nowMs)
       const msUpdatedAt = normalizeMicrosoftIso(msTask.lastModifiedDateTime, nowMs) ?? msCreatedAt
       if (msCreatedAt !== null && msUpdatedAt !== null && Date.parse(msCreatedAt) > Date.parse(msUpdatedAt))
@@ -712,10 +887,35 @@ export async function buildMicrosoftImportPlan(
       }
     }
 
+    const isEligibleDeletedEmptyList = isSelected
+      && needsCreateList
+      && wasTombstonedList
+      && bundle.tasks.length === 0
+      && !options.skipEmptyNewLists
+    let skippedDeletedList = false
+    let reimportedDeletedList = false
+    if (isEligibleDeletedEmptyList) {
+      deletedListsCount += 1
+      if (options.reimportDeleted === true) {
+        reimportedDeletedListsCount += 1
+        reimportedDeletedList = true
+      }
+      else {
+        skippedDeletedListsCount += 1
+        skippedDeletedList = true
+      }
+    }
+
     const shouldCreateList = isSelected
       && needsCreateList
       && Boolean(targetListId)
       && (!options.skipEmptyNewLists || listNewTasks > 0)
+      && (
+        !wasTombstonedList
+        || listNewTasks > 0
+        || listOversizedTasks > 0
+        || (options.reimportDeleted === true && bundle.tasks.length === 0)
+      )
 
     if (shouldCreateList && targetListId) {
       resolvedListMappings[msList.id] = targetListId
@@ -739,7 +939,17 @@ export async function buildMicrosoftImportPlan(
       completedTasks,
       newTasks: listNewTasks,
       repairableTasks: listRepairableTasks,
+      reimportedDeletedTasks: listReimportedDeletedTasks,
       skippedDuplicates: listSkippedDuplicates,
+      skippedExistingDuplicates: listSkippedExistingDuplicates,
+      skippedDeletedTasks: listSkippedDeletedTasks,
+      deletedTasks: listDeletedTasks,
+      ...(skippedDeletedList
+        ? { skippedDeletedList }
+        : {}),
+      ...(reimportedDeletedList
+        ? { reimportedDeletedList }
+        : {}),
       oversizedTasks: listOversizedTasks,
     })
   }
@@ -751,7 +961,15 @@ export async function buildMicrosoftImportPlan(
     ],
     newListsCount: listsToCreate.length,
     newTasksCount: tasksToCreate.length,
+    reimportedDeletedTasksCount,
+    reimportedDeletedTaskIds,
+    deletedListsCount,
+    skippedDeletedListsCount,
+    reimportedDeletedListsCount,
     skippedTasksCount,
+    skippedExistingTasksCount,
+    skippedDeletedTasksCount,
+    deletedTasksCount,
     filteredCompletedCount,
     oversizedTasksCount,
     oversizedTaskTitles,

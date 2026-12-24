@@ -195,11 +195,72 @@ export async function legacyCliStableId(input: unknown): Promise<string> {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20)}`
 }
 
+export const ORPHAN_REIMPORT_PROBE_LIMIT = 16
+export const ORPHAN_LIST_PROBE_LIMIT = 16
+
+export type ResolvedMicrosoftTaskSlot
+  = | { status: 'live', record: TodoRecord }
+    | { status: 'new', nextId: string }
+    | { status: 'deleted', nextId: string }
+
+export async function resolveMicrosoftTaskSlot(
+  msListId: string,
+  msTaskId: string,
+  existingById: ReadonlyMap<string, TodoRecord>,
+): Promise<ResolvedMicrosoftTaskSlot> {
+  const primaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}`)
+  const legacyId = await legacyCliStableId([
+    LEGACY_CLI_BACKUP_FORMAT,
+    'task',
+    msListId,
+    msTaskId,
+  ])
+  const existingPrimary = existingById.get(primaryId)
+  const existingLegacy = existingById.get(legacyId)
+
+  if (existingPrimary && existingPrimary.kind === 'task' && existingPrimary.deletedAt === null)
+    return { status: 'live', record: existingPrimary }
+  if (existingLegacy && existingLegacy.kind === 'task' && existingLegacy.deletedAt === null)
+    return { status: 'live', record: existingLegacy }
+  if (existingById.size === 0)
+    return { status: 'new', nextId: primaryId }
+
+  let sawTombstone = Boolean(existingPrimary || existingLegacy)
+  let firstFreeId: string | null = null
+  let lastOccupiedGen = 0
+
+  for (let generation = 1; ; generation += 1) {
+    const candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}:r${generation}`)
+    const existingCandidate = existingById.get(candidateId)
+    if (existingCandidate) {
+      if (existingCandidate.kind === 'task' && existingCandidate.deletedAt === null)
+        return { status: 'live', record: existingCandidate }
+      sawTombstone = true
+      lastOccupiedGen = generation
+      continue
+    }
+    if (firstFreeId === null)
+      firstFreeId = candidateId
+    if (generation >= Math.max(ORPHAN_REIMPORT_PROBE_LIMIT, lastOccupiedGen + 1))
+      break
+  }
+
+  if (!sawTombstone)
+    return { status: 'new', nextId: primaryId }
+
+  const nextId = lastOccupiedGen > 0
+    ? await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}:r${lastOccupiedGen + 1}`)
+    : firstFreeId!
+  return { status: 'deleted', nextId }
+}
+
 export async function isExistingMicrosoftTask(
   msListId: string,
   msTaskId: string,
   existingIds: ReadonlySet<string>,
 ): Promise<boolean> {
+  if (existingIds.size === 0)
+    return false
   const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}`)
   if (existingIds.has(taskId))
     return true
@@ -209,7 +270,14 @@ export async function isExistingMicrosoftTask(
     msListId,
     msTaskId,
   ])
-  return existingIds.has(legacyTaskId)
+  if (existingIds.has(legacyTaskId))
+    return true
+  for (let generation = 1; generation <= ORPHAN_REIMPORT_PROBE_LIMIT; generation += 1) {
+    const replacementId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}:r${generation}`)
+    if (existingIds.has(replacementId))
+      return true
+  }
+  return false
 }
 
 export function buildMicrosoftServerAuthorizeUrl(
@@ -1141,6 +1209,9 @@ export async function buildServerIncrementalImportPlan(
       const existingAtLegacy = existingById.get(legacyListId)
       const titleMatches = activeListsByTitle.get(listTitle) ?? []
 
+      let sawRestoredListTombstone = false
+      let lastOccupiedListVersion = 0
+
       if (existingAtMapped && existingAtMapped.deletedAt === null && existingAtMapped.kind === 'list') {
         targetListId = mappedListId
         reusedExistingList = true
@@ -1153,28 +1224,53 @@ export async function buildServerIncrementalImportPlan(
         targetListId = legacyListId
         reusedExistingList = true
       }
-      else if (titleMatches.length > 0) {
-        targetListId = titleMatches[0].id.toLowerCase()
-        reusedExistingList = true
-      }
-      else if (existingAtDerived) {
-        let versionOffset = existingAtDerived.version
-        let candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
-        while (existingById.has(candidateId)) {
+      else if (!existingAtDerived && existingById.size > 0) {
+        for (let versionOffset = 2; ; versionOffset += 1) {
+          const candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
           const existingCandidate = existingById.get(candidateId)
-          if (existingCandidate && existingCandidate.deletedAt === null && existingCandidate.kind === 'list') {
-            reusedExistingList = true
-            break
+          if (existingCandidate) {
+            if (existingCandidate.deletedAt === null && existingCandidate.kind === 'list') {
+              targetListId = candidateId
+              reusedExistingList = true
+              break
+            }
+            sawRestoredListTombstone = true
+            lastOccupiedListVersion = versionOffset
+            continue
           }
-          versionOffset += 1
-          candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
+          if (versionOffset >= Math.max(ORPHAN_LIST_PROBE_LIMIT, lastOccupiedListVersion + 1))
+            break
         }
-        targetListId = candidateId
-        needsCreateList = !reusedExistingList
       }
-      else {
-        targetListId = derivedListId
-        needsCreateList = true
+
+      if (!reusedExistingList) {
+        if (titleMatches.length > 0) {
+          targetListId = titleMatches[0].id.toLowerCase()
+          reusedExistingList = true
+        }
+        else if (existingAtDerived) {
+          let versionOffset = existingAtDerived.version
+          let candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
+          while (existingById.has(candidateId)) {
+            const existingCandidate = existingById.get(candidateId)
+            if (existingCandidate && existingCandidate.deletedAt === null && existingCandidate.kind === 'list') {
+              reusedExistingList = true
+              break
+            }
+            versionOffset += 1
+            candidateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${versionOffset}`)
+          }
+          targetListId = candidateId
+          needsCreateList = !reusedExistingList
+        }
+        else if (sawRestoredListTombstone) {
+          targetListId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msList.id}:v${lastOccupiedListVersion + 1}`)
+          needsCreateList = true
+        }
+        else {
+          targetListId = derivedListId
+          needsCreateList = true
+        }
       }
 
       if (reusedExistingList && targetListId)
@@ -1189,23 +1285,11 @@ export async function buildServerIncrementalImportPlan(
         continue
       }
 
-      const taskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask.id}`)
-      const legacyTaskId = await legacyCliStableId([
-        LEGACY_CLI_BACKUP_FORMAT,
-        'task',
-        msList.id,
-        msTask.id,
-      ])
-      const existingPrimary = existingById.get(taskId)
-      const existingLegacy = existingById.get(legacyTaskId)
-      if (existingPrimary || existingLegacy || scheduledTaskIds.has(taskId)) {
+      const slot = await resolveMicrosoftTaskSlot(msList.id, msTask.id, existingById)
+      if (slot.status !== 'new' || scheduledTaskIds.has(slot.nextId)) {
         skippedDuplicates += 1
-        const existingLive = existingPrimary && existingPrimary.kind === 'task' && existingPrimary.deletedAt === null
-          ? existingPrimary
-          : (existingLegacy && existingLegacy.kind === 'task' && existingLegacy.deletedAt === null
-              ? existingLegacy
-              : null)
-        if (existingLive) {
+        if (slot.status === 'live') {
+          const existingLive = slot.record
           const repair = planExistingTaskTimestampRepair(existingLive, msTask, nowMs)
           if (repair)
             timestampRepairs.push(repair)
@@ -1224,6 +1308,8 @@ export async function buildServerIncrementalImportPlan(
         }
         continue
       }
+
+      const taskId = slot.nextId
 
       const taskValue = await mapMicrosoftTaskToValue(msTask, targetListId)
       if (textEncoder.encode(JSON.stringify(taskValue)).byteLength > MAX_IMPORT_RECORD_BYTES) {
@@ -1312,13 +1398,18 @@ function* chunkImportRecords(records: ServerImportRecordInput[]): Generator<Serv
 async function pullAllExistingRecords(uid: string, store: TodoStore): Promise<TodoRecord[]> {
   const all: TodoRecord[] = []
   let cursor = '0'
-  for (let pageIndex = 0; pageIndex < 200; pageIndex += 1) {
+  while (true) {
     const page = await store.syncPage(uid, cursor, 100)
     all.push(...page.records)
-    if (!page.hasMore)
+    if (!page.hasMore || page.cursor === cursor)
       break
-    if (page.cursor === cursor)
+    try {
+      if (BigInt(page.cursor) <= BigInt(cursor))
+        break
+    }
+    catch {
       break
+    }
     cursor = page.cursor
   }
   return all
@@ -1434,6 +1525,53 @@ export async function transferMicrosoftAttachmentsWithToken(options: {
       continue
     }
 
+    const primaryTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${target.msTaskId}`)
+    const legacyTaskId = await legacyCliStableId([
+      LEGACY_CLI_BACKUP_FORMAT,
+      'task',
+      target.msListId,
+      target.msTaskId,
+    ])
+    const isReplacementTaskSlot = normalizedTaskId !== primaryTaskId && normalizedTaskId !== legacyTaskId
+    const buildLegacyAttachmentId = async (seed: string): Promise<string> => {
+      return `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${target.msListId}:${target.msTaskId}:${seed}`)).replace(/-/g, '')}`
+    }
+    const buildAttachmentId = async (seed: string): Promise<string> => {
+      if (!isReplacementTaskSlot)
+        return buildLegacyAttachmentId(seed)
+      const idName = `ms-todo:att-id:${normalizedTaskId}:${target.msListId}:${target.msTaskId}:${seed}`
+      return `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, idName)).replace(/-/g, '')}`
+    }
+    const checkLegacyAttachment = async (
+      rawName: string,
+      seed: string,
+      meta: { contentType?: string, size?: number },
+    ): Promise<'proceed' | 'skip'> => {
+      let legacyRow
+      try {
+        legacyRow = await attachmentImporter.store.getAttachment(uid, await buildLegacyAttachmentId(seed))
+      }
+      catch {
+        pushSkipped(target, rawName, 'download_failed', meta)
+        return 'skip'
+      }
+      if (legacyRow && legacyRow.taskId === normalizedTaskId) {
+        if (legacyRow.status === 'committed' || legacyRow.status === 'deleted') {
+          pushSkipped(target, rawName, 'already_exists', meta)
+          return 'skip'
+        }
+        if (legacyRow.status === 'reserved') {
+          const isExpired = legacyRow.reservationExpiresAt !== null
+            && Date.parse(legacyRow.reservationExpiresAt) <= nowFn()
+          if (!isExpired) {
+            pushSkipped(target, rawName, 'download_failed', meta)
+            return 'skip'
+          }
+        }
+      }
+      return 'proceed'
+    }
+
     let rawAttachments: MsTodoTaskAttachment[] = []
     try {
       const attachmentsUrl = `${config.msTodoGraphOrigin}/v1.0/me/todo/lists/${encodeURIComponent(target.msListId)}/tasks/${encodeURIComponent(target.msTaskId)}/attachments`
@@ -1490,8 +1628,12 @@ export async function transferMicrosoftAttachmentsWithToken(options: {
 
       const msAttIdSeed = msAtt.id?.trim()
       const precomputedAttachmentId = msAttIdSeed
-        ? `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${target.msListId}:${target.msTaskId}:${msAttIdSeed}`)).replace(/-/g, '')}`
+        ? await buildAttachmentId(msAttIdSeed)
         : null
+      if (isReplacementTaskSlot && msAttIdSeed) {
+        if (await checkLegacyAttachment(rawName, msAttIdSeed, { contentType: declaredType, size: rawSize }) === 'skip')
+          continue
+      }
       const preExisting = precomputedAttachmentId
         ? await attachmentImporter.store.getAttachment(uid, precomputedAttachmentId).catch(() => null)
         : null
@@ -1558,8 +1700,12 @@ export async function transferMicrosoftAttachmentsWithToken(options: {
         const effectiveQuotaBytes = Math.max(0, resolvedQuota.quotaBytes - resolvedQuota.externalUsedBytes)
         const sha256 = await sha256Hex(bytes)
         const stableAttSeed = msAttIdSeed || `${idx}:${sha256}`
+        if (isReplacementTaskSlot && !msAttIdSeed) {
+          if (await checkLegacyAttachment(rawName, stableAttSeed, { contentType: detectedMime, size: bytes.byteLength }) === 'skip')
+            continue
+        }
         const attachmentId = precomputedAttachmentId
-          ?? `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${target.msListId}:${target.msTaskId}:${stableAttSeed}`)).replace(/-/g, '')}`
+          ?? await buildAttachmentId(stableAttSeed)
         const existing = preExisting ?? await attachmentImporter.store.getAttachment(uid, attachmentId).catch(() => null)
         if (existing && existing.taskId === normalizedTaskId && (existing.status === 'committed' || existing.status === 'deleted')) {
           pushSkipped(target, rawName, 'already_exists', { contentType: detectedMime, size: bytes.byteLength })
@@ -1817,7 +1963,12 @@ export async function repairMicrosoftTimestampsWithToken(options: {
         msListId,
         msTask.id,
       ])
-      const existing = liveTasksById.get(primaryId) ?? liveTasksById.get(legacyId)
+      let existing = liveTasksById.get(primaryId) ?? liveTasksById.get(legacyId)
+      if (!existing && seenTaskIds.size < liveTasksById.size) {
+        const liveSlot = await resolveMicrosoftTaskSlot(msListId, msTask.id, liveTasksById)
+        if (liveSlot.status === 'live')
+          existing = liveSlot.record
+      }
       if (!existing)
         continue
       const normalizedId = existing.id.toLowerCase()

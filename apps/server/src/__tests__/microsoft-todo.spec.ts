@@ -7,7 +7,16 @@ import { createServerApp } from '../app.js'
 import { createCosAttachmentClient } from '../attachments/cos-client.js'
 import { resolveServerConfig } from '../config.js'
 import { decryptSecret, encryptSecret, sha256Hex } from '../crypto.js'
-import { MS_TODO_UUID_NAMESPACE, sortMicrosoftChecklistItems, uuidv5 } from '../integrations/microsoft-todo.js'
+import {
+  buildServerIncrementalImportPlan,
+  isExistingMicrosoftTask,
+  MS_TODO_UUID_NAMESPACE,
+  repairMicrosoftTimestampsWithToken,
+  resolveMicrosoftTaskSlot,
+  sortMicrosoftChecklistItems,
+  transferMicrosoftAttachmentsWithToken,
+  uuidv5,
+} from '../integrations/microsoft-todo.js'
 import { createNodeSqliteStore, initNodeSqliteSchema } from '../storage/node-sqlite-store.js'
 
 const MIGRATION_0001 = readFileSync(
@@ -2013,5 +2022,1036 @@ describe('server Microsoft To Do integration', () => {
     finally {
       db.close()
     }
+  })
+
+  it('transfers attachments without PK collision to re-imported :r1 tasks and deduplicates retries', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const uid = 'member-user-reimport-att'
+    const msListId = 'ms-list-att-r1'
+    const msTaskId = 'ms-task-att-r1'
+    const primaryTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}`)
+    const r1TaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}:r1`)
+    const cosObjects = new Map<string, Uint8Array>()
+
+    const pngBytes = Buffer.from([
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x0C,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ])
+
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      TODO_COS_BUCKET: 'yunlefun-todo-prod-1325586649',
+      TODO_COS_REGION: 'ap-guangzhou',
+      TODO_COS_SECRET_ID: 'cos-id',
+      TODO_COS_SECRET_KEY: 'cos-key',
+    })
+    const cosClient = createCosAttachmentClient({
+      bucket: config.attachmentCosBucket,
+      region: config.attachmentCosRegion,
+      secretId: config.attachmentCosSecretId,
+      secretKey: config.attachmentCosSecretKey,
+      fetchImpl: async (input, init) => {
+        const url = new URL(String(input))
+        const key = decodeURIComponent(url.pathname.replace(/^\/+/, ''))
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'PUT') {
+          cosObjects.set(key, new Uint8Array(init?.body as Uint8Array))
+          return new Response(null, { status: 200 })
+        }
+        if (method === 'DELETE') {
+          cosObjects.delete(key)
+          return new Response(null, { status: 204 })
+        }
+        return new Response(null, { status: 204 })
+      },
+    })
+
+    const mockGraphFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith(`/lists/${msListId}/tasks/${msTaskId}/attachments`)) {
+        return Response.json({
+          value: [
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'ms-att-1',
+              'name': 'photo.png',
+              'contentType': 'image/png',
+              'size': pngBytes.byteLength,
+              'contentBytes': pngBytes.toString('base64'),
+            },
+          ],
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }
+
+    try {
+      await store.applyMutation(uid, {
+        mutationId: '44444444-4444-4444-8444-000000000001',
+        id: primaryTaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: '原始带图任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'att-r1-1',
+        preserveGroupWhenOmitted: false,
+      })
+
+      const attachmentImporter = {
+        store,
+        cosClient,
+        quotaResolver: async () => ({
+          quotaBytes: 1024 * 1024,
+          externalUsedBytes: 0,
+          membershipActive: true,
+          source: 'membership' as const,
+        }),
+      }
+
+      const firstTransfer = await transferMicrosoftAttachmentsWithToken({
+        uid,
+        msAccessToken: 'ms-token-1',
+        items: [
+          {
+            targetTaskId: primaryTaskId,
+            msListId,
+            msTaskId,
+            taskTitle: '原始带图任务',
+          },
+        ],
+        store,
+        config,
+        attachmentImporter,
+        fetchImpl: mockGraphFetch,
+      })
+      expect(firstTransfer.importedCount).toBe(1)
+
+      // Tombstone original slot(0) task (marks its attachment deleted in DB)
+      await store.applyMutation(uid, {
+        mutationId: '44444444-4444-4444-8444-000000000002',
+        id: primaryTaskId,
+        kind: 'task',
+        version: 1,
+        value: null,
+        removeGroup: false,
+        listId: null,
+        requestHash: 'att-r1-2',
+        preserveGroupWhenOmitted: false,
+      })
+
+      // Re-import task at :r1
+      await store.applyMutation(uid, {
+        mutationId: '44444444-4444-4444-8444-000000000003',
+        id: r1TaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: '重导带图任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'att-r1-3',
+        preserveGroupWhenOmitted: false,
+      })
+
+      const reimportTransfer = await transferMicrosoftAttachmentsWithToken({
+        uid,
+        msAccessToken: 'ms-token-2',
+        items: [
+          {
+            targetTaskId: r1TaskId,
+            msListId,
+            msTaskId,
+            taskTitle: '重导带图任务',
+          },
+        ],
+        store,
+        config,
+        attachmentImporter,
+        fetchImpl: mockGraphFetch,
+      })
+      expect(reimportTransfer.importedCount).toBe(1)
+      expect(reimportTransfer.skippedCount).toBe(0)
+
+      const duplicateRetry = await transferMicrosoftAttachmentsWithToken({
+        uid,
+        msAccessToken: 'ms-token-3',
+        items: [
+          {
+            targetTaskId: r1TaskId,
+            msListId,
+            msTaskId,
+            taskTitle: '重导带图任务',
+          },
+        ],
+        store,
+        config,
+        attachmentImporter,
+        fetchImpl: mockGraphFetch,
+      })
+      expect(duplicateRetry.importedCount).toBe(0)
+      expect(duplicateRetry.skippedItems).toEqual([
+        expect.objectContaining({ reason: 'already_exists' }),
+      ])
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('repairs timestamps and plans incremental sync against a live :r1 task without resurrecting tombstoned slot(0)', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const uid = 'user-r1-sync-and-repair'
+    const msListId = 'ms-list-r1-sync'
+    const msLiveR1TaskId = 'ms-task-live-r1'
+    const msTombstonedTaskId = 'ms-task-dead-only'
+    const livePrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLiveR1TaskId}`)
+    const liveR1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLiveR1TaskId}:r1`)
+    const deadPrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTombstonedTaskId}`)
+
+    try {
+      // Seed tombstoned slot(0) + live :r1 task (missing createdAt)
+      await store.applyMutation(uid, {
+        mutationId: '55555555-5555-4555-8555-000000000001',
+        id: livePrimaryId,
+        kind: 'task',
+        version: 0,
+        value: { title: '旧版任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r1-s1',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-01T00:00:00.000Z')
+      await store.applyMutation(uid, {
+        mutationId: '55555555-5555-4555-8555-000000000002',
+        id: livePrimaryId,
+        kind: 'task',
+        version: 1,
+        value: null,
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r1-s2',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-02T00:00:00.000Z')
+      await store.applyMutation(uid, {
+        mutationId: '55555555-5555-4555-8555-000000000003',
+        id: liveR1Id,
+        kind: 'task',
+        version: 0,
+        value: { title: '重导任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r1-s3',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-10T00:00:00.000Z')
+      db.prepare(`UPDATE todo_records SET created_at = NULL WHERE uid = ? AND id = ?`).run(uid, liveR1Id)
+
+      // Seed dead-only tombstoned task
+      await store.applyMutation(uid, {
+        mutationId: '55555555-5555-4555-8555-000000000004',
+        id: deadPrimaryId,
+        kind: 'task',
+        version: 0,
+        value: { title: '仅已删任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r1-s4',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-01T00:00:00.000Z')
+      await store.applyMutation(uid, {
+        mutationId: '55555555-5555-4555-8555-000000000005',
+        id: deadPrimaryId,
+        kind: 'task',
+        version: 1,
+        value: null,
+        removeGroup: false,
+        listId: null,
+        requestHash: 'r1-s5',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-02T00:00:00.000Z')
+
+      const allRecords = (await store.syncPage(uid, '0', 100)).records
+      const recordMap = new Map(allRecords.map(r => [
+        r.id.toLowerCase(),
+        r,
+      ]))
+      expect((await resolveMicrosoftTaskSlot(msListId, msLiveR1TaskId, recordMap)).status).toBe('live')
+      expect((await resolveMicrosoftTaskSlot(msListId, msTombstonedTaskId, recordMap)).status).toBe('deleted')
+
+      const plan = await buildServerIncrementalImportPlan(
+        {
+          fetchedAt: Date.parse('2026-12-24T00:00:00.000Z'),
+          lists: [
+            {
+              list: { id: msListId, displayName: '默认', wellknownListName: 'defaultList' },
+              tasks: [
+                {
+                  id: msLiveR1TaskId,
+                  title: '重导任务',
+                  status: 'notStarted',
+                  hasAttachments: true,
+                  createdDateTime: '2023-03-04T05:06:07.000Z',
+                  lastModifiedDateTime: '2023-03-05T06:07:08.000Z',
+                },
+                {
+                  id: msTombstonedTaskId,
+                  title: '仅已删任务',
+                  status: 'notStarted',
+                  createdDateTime: '2023-01-01T00:00:00.000Z',
+                },
+              ],
+            },
+          ],
+        },
+        allRecords,
+        {
+          includeCompleted: false,
+          nowMs: Date.parse('2026-12-24T00:00:00.000Z'),
+        },
+      )
+      expect(plan.tasksToCreate).toHaveLength(0)
+      expect(plan.skippedDuplicates).toBe(2)
+      expect(plan.attachmentTargets).toEqual([
+        expect.objectContaining({ targetTaskId: liveR1Id, msListId, msTaskId: msLiveR1TaskId }),
+      ])
+      expect(plan.timestampRepairs).toEqual([
+        {
+          id: liveR1Id,
+          createdAt: '2023-03-04T05:06:07.000Z',
+          updatedAt: '2023-03-05T06:07:08.000Z',
+          updateUpdatedAtOnlyIfVersion: 1,
+        },
+      ])
+
+      const repairReport = await repairMicrosoftTimestampsWithToken({
+        uid,
+        msAccessToken: 'ms-repair-r1-token',
+        msListIds: [msListId],
+        store,
+        config: { msTodoGraphOrigin: 'https://graph.microsoft.com' },
+        now: () => Date.parse('2026-12-24T00:00:00.000Z'),
+        fetchImpl: async () => Response.json({
+          value: [
+            {
+              id: msLiveR1TaskId,
+              createdDateTime: '2023-03-04T05:06:07.000Z',
+              lastModifiedDateTime: '2023-03-05T06:07:08.000Z',
+            },
+            {
+              id: msTombstonedTaskId,
+              createdDateTime: '2023-01-01T00:00:00.000Z',
+              lastModifiedDateTime: '2023-01-02T00:00:00.000Z',
+            },
+          ],
+        }),
+      })
+      expect(repairReport.repairedCount).toBe(1)
+      expect(repairReport.repairedTaskIds).toEqual([liveR1Id])
+
+      const afterPage = (await store.syncPage(uid, '0', 100)).records
+      const liveR1After = afterPage.find(r => r.id === liveR1Id)!
+      const deadPrimaryAfter = afterPage.find(r => r.id === livePrimaryId)!
+      expect(liveR1After.createdAt).toBe('2023-03-04T05:06:07.000Z')
+      expect(liveR1After.updatedAt).toBe('2023-03-05T06:07:08.000Z')
+      expect(liveR1After.version).toBe(1)
+      expect(deadPrimaryAfter.deletedAt).toBe('2026-12-02T00:00:00.000Z')
+      expect(deadPrimaryAfter.createdAt).toBe('2026-12-01T00:00:00.000Z')
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('deduplicates backup-restored :r1 tasks without original tombstones on the server', async () => {
+    const msListId = 'ms-list-orphan-server'
+    const msTaskId = 'ms-task-orphan-server'
+    const r1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskId}:r1`)
+    const restoredRecords = [
+      {
+        id: r1Id,
+        kind: 'task' as const,
+        version: 1,
+        value: { title: '恢复的 R1 任务', status: 'notStarted' as const },
+        createdAt: null,
+        updatedAt: '2026-12-10T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ]
+    const byId = new Map(restoredRecords.map(r => [
+      r.id.toLowerCase(),
+      r,
+    ]))
+    const idSet = new Set(byId.keys())
+
+    expect(await isExistingMicrosoftTask(msListId, msTaskId, idSet)).toBe(true)
+    expect((await resolveMicrosoftTaskSlot(msListId, msTaskId, byId)).status).toBe('live')
+
+    const plan = await buildServerIncrementalImportPlan(
+      {
+        fetchedAt: Date.parse('2026-12-24T00:00:00.000Z'),
+        lists: [
+          {
+            list: { id: msListId, displayName: '默认', wellknownListName: 'defaultList' },
+            tasks: [
+              {
+                id: msTaskId,
+                title: '恢复的 R1 任务',
+                status: 'notStarted',
+                createdDateTime: '2023-06-01T00:00:00.000Z',
+                lastModifiedDateTime: '2023-06-02T00:00:00.000Z',
+              },
+            ],
+          },
+        ],
+      },
+      restoredRecords,
+      {
+        includeCompleted: false,
+        nowMs: Date.parse('2026-12-24T00:00:00.000Z'),
+      },
+    )
+    expect(plan.tasksToCreate).toHaveLength(0)
+    expect(plan.skippedDuplicates).toBe(1)
+    expect(plan.timestampRepairs).toEqual([
+      {
+        id: r1Id,
+        createdAt: '2023-06-01T00:00:00.000Z',
+        updatedAt: '2023-06-02T00:00:00.000Z',
+        updateUpdatedAtOnlyIfVersion: 1,
+      },
+    ])
+  })
+
+  it('deduplicates pre-upgrade unscoped legacy attachments (committed and deleted, with or without msAtt.id) on non-primary task UUIDs', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const store = createNodeSqliteStore(db)
+    const uid = 'member-user-legacy-att-upgrade'
+    const msListId = 'ms-list-custom-att'
+    const msTaskId = 'ms-task-custom-att'
+    const customTaskId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+    const pngBytes = Buffer.from([
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x0C,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ])
+    const sha256 = await sha256Hex(pngBytes)
+    const legacyCommittedId = `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${msListId}:${msTaskId}:ms-att-with-id`)).replace(/-/g, '')}`
+    const legacyDeletedNoId = `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${msListId}:${msTaskId}:1:${sha256}`)).replace(/-/g, '')}`
+
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      TODO_COS_BUCKET: 'yunlefun-todo-prod-1325586649',
+      TODO_COS_REGION: 'ap-guangzhou',
+      TODO_COS_SECRET_ID: 'cos-id',
+      TODO_COS_SECRET_KEY: 'cos-key',
+    })
+    let putCalls = 0
+    const cosClient = createCosAttachmentClient({
+      bucket: config.attachmentCosBucket,
+      region: config.attachmentCosRegion,
+      secretId: config.attachmentCosSecretId,
+      secretKey: config.attachmentCosSecretKey,
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT')
+          putCalls += 1
+        return new Response(null, { status: 200 })
+      },
+    })
+
+    try {
+      await store.applyMutation(uid, {
+        mutationId: '66666666-6666-4666-8666-000000000001',
+        id: customTaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: '升级前已绑图任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'legacy-att-1',
+        preserveGroupWhenOmitted: false,
+      })
+
+      const nowIso = '2026-12-24T00:00:00.000Z'
+      // Seed pre-upgrade unscoped committed attachment and deleted fallback-seed attachment on the same customTaskId.
+      await store.reserveAttachment(
+        uid,
+        {
+          id: legacyCommittedId,
+          taskId: customTaskId,
+          mutationId: '66666666-6666-4666-8666-000000000002',
+          name: 'existing.png',
+          contentType: 'image/png',
+          sizeBytes: pngBytes.byteLength,
+          sha256,
+          width: 12,
+          height: 10,
+          objectKey: `todo/test/${legacyCommittedId}.png`,
+          stagingKey: null,
+          reservationExpiresAt: '2026-12-24T01:00:00.000Z',
+        },
+        1024 * 1024,
+        nowIso,
+      )
+      await store.commitAttachment(
+        uid,
+        customTaskId,
+        legacyCommittedId,
+        '66666666-6666-4666-8666-000000000002',
+        nowIso,
+        { width: 12, height: 10 },
+      )
+      await store.reserveAttachment(
+        uid,
+        {
+          id: legacyDeletedNoId,
+          taskId: customTaskId,
+          mutationId: '66666666-6666-4666-8666-000000000003',
+          name: 'deleted.png',
+          contentType: 'image/png',
+          sizeBytes: pngBytes.byteLength,
+          sha256,
+          width: 12,
+          height: 10,
+          objectKey: `todo/test/${legacyDeletedNoId}.png`,
+          stagingKey: null,
+          reservationExpiresAt: '2026-12-24T01:00:00.000Z',
+        },
+        1024 * 1024,
+        nowIso,
+      )
+      await store.commitAttachment(
+        uid,
+        customTaskId,
+        legacyDeletedNoId,
+        '66666666-6666-4666-8666-000000000003',
+        nowIso,
+        { width: 12, height: 10 },
+      )
+      await store.deleteAttachment(uid, customTaskId, legacyDeletedNoId, nowIso)
+
+      const report = await transferMicrosoftAttachmentsWithToken({
+        uid,
+        msAccessToken: 'ms-token-legacy-upgrade',
+        items: [
+          {
+            targetTaskId: customTaskId,
+            msListId,
+            msTaskId,
+            taskTitle: '升级前已绑图任务',
+          },
+        ],
+        store,
+        config,
+        attachmentImporter: {
+          store,
+          cosClient,
+          quotaResolver: async () => ({
+            quotaBytes: 1024 * 1024,
+            externalUsedBytes: 0,
+            membershipActive: true,
+            source: 'membership' as const,
+          }),
+        },
+        fetchImpl: async () => Response.json({
+          value: [
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'id': 'ms-att-with-id',
+              'name': 'existing.png',
+              'contentType': 'image/png',
+              'size': pngBytes.byteLength,
+              'contentBytes': pngBytes.toString('base64'),
+            },
+            {
+              '@odata.type': '#microsoft.graph.taskFileAttachment',
+              'name': 'deleted.png',
+              'contentType': 'image/png',
+              'size': pngBytes.byteLength,
+              'contentBytes': pngBytes.toString('base64'),
+            },
+          ],
+        }),
+      })
+
+      expect(report.importedCount).toBe(0)
+      expect(report.skippedCount).toBe(2)
+      expect(report.skippedItems.map(item => item.reason)).toEqual([
+        'already_exists',
+        'already_exists',
+      ])
+      expect(putCalls).toBe(0)
+      const attCount = db.prepare(`SELECT COUNT(*) AS cnt FROM todo_attachments WHERE uid = ? AND task_id = ?`).get(uid, customTaskId) as { cnt: number }
+      expect(attCount.cnt).toBe(2)
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('repairs :r1 and :r16 tasks without calling syncPage even when unrelated live tasks remain unmatched', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const baseStore = createNodeSqliteStore(db)
+    const uid = 'user-large-account-repair'
+    const msListId = 'ms-list-large'
+    const msTaskR1 = 'ms-task-large-r1'
+    const msTaskR16 = 'ms-task-large-r16'
+    const idR1 = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskR1}:r1`)
+    const idR16 = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskR16}:r16`)
+    const unrelatedLiveId = '99999999-9999-4999-8999-000000000001'
+
+    try {
+      await baseStore.applyMutation(uid, {
+        mutationId: '77777777-7777-4777-8777-000000000001',
+        id: idR1,
+        kind: 'task',
+        version: 0,
+        value: { title: '大规模账号 R1', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'large-r1',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-10T00:00:00.000Z')
+      await baseStore.applyMutation(uid, {
+        mutationId: '77777777-7777-4777-8777-000000000002',
+        id: idR16,
+        kind: 'task',
+        version: 0,
+        value: { title: '大规模账号 R16', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'large-r16',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-10T00:00:00.000Z')
+      await baseStore.applyMutation(uid, {
+        mutationId: '77777777-7777-4777-8777-000000000003',
+        id: unrelatedLiveId,
+        kind: 'task',
+        version: 0,
+        value: { title: '已完成本地任务', status: 'completed' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'large-unrelated',
+        preserveGroupWhenOmitted: false,
+      }, '2026-12-10T00:00:00.000Z')
+      db.prepare(`UPDATE todo_records SET created_at = NULL WHERE uid = ? AND id IN (?, ?)`).run(uid, idR1, idR16)
+
+      let syncPageCalls = 0
+      const wrappedStore: typeof baseStore = {
+        ...baseStore,
+        async syncPage() {
+          syncPageCalls += 1
+          throw new Error('syncPage must not be called during timestamp repair')
+        },
+      }
+
+      const report = await repairMicrosoftTimestampsWithToken({
+        uid,
+        msAccessToken: 'ms-token-large',
+        msListIds: [msListId],
+        store: wrappedStore,
+        config: { msTodoGraphOrigin: 'https://graph.microsoft.com' },
+        now: () => Date.parse('2026-12-24T00:00:00.000Z'),
+        fetchImpl: async () => Response.json({
+          value: [
+            {
+              id: msTaskR1,
+              createdDateTime: '2023-07-01T00:00:00.000Z',
+              lastModifiedDateTime: '2023-07-02T00:00:00.000Z',
+            },
+            {
+              id: msTaskR16,
+              createdDateTime: '2023-08-01T00:00:00.000Z',
+              lastModifiedDateTime: '2023-08-02T00:00:00.000Z',
+            },
+            {
+              id: 'ms-unmatched-completed',
+              createdDateTime: '2023-09-01T00:00:00.000Z',
+              lastModifiedDateTime: '2023-09-02T00:00:00.000Z',
+            },
+          ],
+        }),
+      })
+
+      expect(syncPageCalls).toBe(0)
+      expect(report.repairedCount).toBe(2)
+      expect(report.repairedTaskIds.sort()).toEqual([
+        idR1,
+        idR16,
+      ].sort())
+
+      const live = await baseStore.exportLiveRecords(uid)
+      expect(live.find(r => r.id === idR1)?.createdAt).toBe('2023-07-01T00:00:00.000Z')
+      expect(live.find(r => r.id === idR16)?.createdAt).toBe('2023-08-01T00:00:00.000Z')
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('fails closed on legacy attachment read errors and respects active legacy reservations', async () => {
+    const db = new DatabaseSync(':memory:')
+    initNodeSqliteSchema(db, MIGRATION_SQL)
+    const baseStore = createNodeSqliteStore(db)
+    const uid = 'member-user-legacy-att-safety'
+    const msListId = 'ms-list-legacy-safety'
+    const msTaskId = 'ms-task-legacy-safety'
+    const customTaskId = 'cccccccc-dddd-4eee-8fff-000000000001'
+    const pngBytes = Buffer.from([
+      0x89,
+      0x50,
+      0x4E,
+      0x47,
+      0x0D,
+      0x0A,
+      0x1A,
+      0x0A,
+      0x00,
+      0x00,
+      0x00,
+      0x0D,
+      0x49,
+      0x48,
+      0x44,
+      0x52,
+      0x00,
+      0x00,
+      0x00,
+      0x0C,
+      0x00,
+      0x00,
+      0x00,
+      0x0A,
+      0x08,
+      0x06,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x00,
+      0x49,
+      0x45,
+      0x4E,
+      0x44,
+      0xAE,
+      0x42,
+      0x60,
+      0x82,
+    ])
+    const sha256 = await sha256Hex(pngBytes)
+    const legacyWithId = `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${msListId}:${msTaskId}:ms-att-safe-1`)).replace(/-/g, '')}`
+    const legacyNoId = `att_${(await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:att-id:${msListId}:${msTaskId}:1:${sha256}`)).replace(/-/g, '')}`
+    const config = resolveServerConfig({
+      AUTH_MODE: 'external',
+      PUBLIC_ORIGIN: 'https://todo-api.example.com',
+      CORS_ORIGINS: 'https://todo.example.com',
+      TODO_COS_BUCKET: 'yunlefun-todo-prod-1325586649',
+      TODO_COS_REGION: 'ap-guangzhou',
+      TODO_COS_SECRET_ID: 'cos-id',
+      TODO_COS_SECRET_KEY: 'cos-key',
+    })
+    let putCalls = 0
+    const cosClient = createCosAttachmentClient({
+      bucket: config.attachmentCosBucket,
+      region: config.attachmentCosRegion,
+      secretId: config.attachmentCosSecretId,
+      secretKey: config.attachmentCosSecretKey,
+      fetchImpl: async (_input, init) => {
+        if ((init?.method ?? 'GET').toUpperCase() === 'PUT')
+          putCalls += 1
+        return new Response(null, { status: 200 })
+      },
+    })
+    const graphFetch: typeof fetch = async () => Response.json({
+      value: [
+        {
+          '@odata.type': '#microsoft.graph.taskFileAttachment',
+          'id': 'ms-att-safe-1',
+          'name': 'with-id.png',
+          'contentType': 'image/png',
+          'size': pngBytes.byteLength,
+          'contentBytes': pngBytes.toString('base64'),
+        },
+        {
+          '@odata.type': '#microsoft.graph.taskFileAttachment',
+          'name': 'no-id.png',
+          'contentType': 'image/png',
+          'size': pngBytes.byteLength,
+          'contentBytes': pngBytes.toString('base64'),
+        },
+      ],
+    })
+
+    try {
+      await baseStore.applyMutation(uid, {
+        mutationId: '88888888-8888-4888-8888-000000000001',
+        id: customTaskId,
+        kind: 'task',
+        version: 0,
+        value: { title: '兼容校验任务', status: 'notStarted' },
+        removeGroup: false,
+        listId: null,
+        requestHash: 'legacy-safe-1',
+        preserveGroupWhenOmitted: false,
+      })
+
+      // 1. Transient read failure on legacy IDs must fail closed without uploading.
+      const failingStore: typeof baseStore = {
+        ...baseStore,
+        async getAttachment(targetUid, attId) {
+          if (attId === legacyWithId || attId === legacyNoId)
+            throw new Error('transient db timeout')
+          return baseStore.getAttachment(targetUid, attId)
+        },
+      }
+      const errReport = await transferMicrosoftAttachmentsWithToken({
+        uid,
+        msAccessToken: 'ms-token-safe-err',
+        items: [
+          {
+            targetTaskId: customTaskId,
+            msListId,
+            msTaskId,
+            taskTitle: '兼容校验任务',
+          },
+        ],
+        store: baseStore,
+        config,
+        attachmentImporter: {
+          store: failingStore,
+          cosClient,
+          quotaResolver: async () => ({
+            quotaBytes: 1024 * 1024,
+            externalUsedBytes: 0,
+            membershipActive: true,
+            source: 'membership' as const,
+          }),
+        },
+        fetchImpl: graphFetch,
+        now: () => Date.parse('2026-12-24T00:00:00.000Z'),
+      })
+      expect(errReport.importedCount).toBe(0)
+      expect(errReport.skippedItems.map(item => item.reason)).toEqual([
+        'download_failed',
+        'download_failed',
+      ])
+      expect(putCalls).toBe(0)
+
+      // 2. Active unexpired legacy reservations must block duplicate uploads under scoped keys.
+      await baseStore.reserveAttachment(
+        uid,
+        {
+          id: legacyWithId,
+          taskId: customTaskId,
+          mutationId: '88888888-8888-4888-8888-000000000002',
+          name: 'with-id.png',
+          contentType: 'image/png',
+          sizeBytes: pngBytes.byteLength,
+          sha256,
+          width: 12,
+          height: 10,
+          objectKey: `todo/test/${legacyWithId}.png`,
+          stagingKey: null,
+          reservationExpiresAt: '2026-12-24T01:00:00.000Z',
+        },
+        1024 * 1024,
+        '2026-12-24T00:00:00.000Z',
+      )
+      await baseStore.reserveAttachment(
+        uid,
+        {
+          id: legacyNoId,
+          taskId: customTaskId,
+          mutationId: '88888888-8888-4888-8888-000000000003',
+          name: 'no-id.png',
+          contentType: 'image/png',
+          sizeBytes: pngBytes.byteLength,
+          sha256,
+          width: 12,
+          height: 10,
+          objectKey: `todo/test/${legacyNoId}.png`,
+          stagingKey: null,
+          reservationExpiresAt: '2026-12-24T01:00:00.000Z',
+        },
+        1024 * 1024,
+        '2026-12-24T00:00:00.000Z',
+      )
+      const reservedReport = await transferMicrosoftAttachmentsWithToken({
+        uid,
+        msAccessToken: 'ms-token-safe-reserved',
+        items: [
+          {
+            targetTaskId: customTaskId,
+            msListId,
+            msTaskId,
+            taskTitle: '兼容校验任务',
+          },
+        ],
+        store: baseStore,
+        config,
+        attachmentImporter: {
+          store: baseStore,
+          cosClient,
+          quotaResolver: async () => ({
+            quotaBytes: 1024 * 1024,
+            externalUsedBytes: 0,
+            membershipActive: true,
+            source: 'membership' as const,
+          }),
+        },
+        fetchImpl: graphFetch,
+        now: () => Date.parse('2026-12-24T00:30:00.000Z'),
+      })
+      expect(reservedReport.importedCount).toBe(0)
+      expect(reservedReport.skippedItems.map(item => item.reason)).toEqual([
+        'download_failed',
+        'download_failed',
+      ])
+      expect(putCalls).toBe(0)
+    }
+    finally {
+      db.close()
+    }
+  })
+
+  it('reuses a backup-restored renamed live :v2 list without original tombstone in server incremental planning', async () => {
+    const msListId = 'ms-list-server-restored-v2'
+    const v2ListId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msListId}:v2`)
+    const plan = await buildServerIncrementalImportPlan(
+      {
+        fetchedAt: Date.parse('2026-12-24T00:00:00.000Z'),
+        lists: [
+          {
+            list: { id: msListId, displayName: '微软旧标题' },
+            tasks: [
+              { id: 'ms-task-into-v2', title: '新任务', status: 'notStarted' },
+            ],
+          },
+        ],
+      },
+      [
+        {
+          id: v2ListId,
+          kind: 'list',
+          version: 1,
+          value: { title: '用户重命名后的 V2 清单' },
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-02T00:00:00.000Z',
+          deletedAt: null,
+        },
+      ],
+      {
+        includeCompleted: false,
+        nowMs: Date.parse('2026-12-24T00:00:00.000Z'),
+      },
+    )
+    expect(plan.listsToCreate).toHaveLength(0)
+    expect(plan.tasksToCreate).toHaveLength(1)
+    expect((plan.tasksToCreate[0].value as { listId?: string }).listId).toBe(v2ListId)
   })
 })

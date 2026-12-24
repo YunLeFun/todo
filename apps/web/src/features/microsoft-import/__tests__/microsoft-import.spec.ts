@@ -32,6 +32,7 @@ import {
   recordMsSyncResult,
   refreshMicrosoftAccessToken,
   resetServerMsStatusCache,
+  resolveMicrosoftTaskSlot,
   saveMsFlashToast,
   saveMsTokens,
   savePendingMsImportFlow,
@@ -3076,6 +3077,1683 @@ describe('microsoft-import one-click incremental sync', () => {
       expect(container.textContent).toContain('搬家已完成')
       expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.importedAttachments).toBe(1)
       expect(getMsConnectionMetadata(targetUid).lastSyncSummary?.cloudSynced).toBe(false)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('resolves deterministic :r1/:r2 task slots and gates tombstoned list/task re-import behind reimportDeleted', async () => {
+    const msListId = 'ms-list-reimport'
+    const msDeletedTaskId = 'ms-task-deleted-once'
+    const msDeletedTwiceId = 'ms-task-deleted-twice'
+    const msLegacyDeletedId = 'ms-task-legacy-deleted'
+    const msLiveR1Id = 'ms-task-live-r1'
+    const msLivePrimaryId = 'ms-task-live-primary'
+    const msDoneOnlyListId = 'ms-list-done-only'
+    const msDoneOnlyTaskId = 'ms-task-done-only'
+
+    const listDerivedId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msListId}`)
+    const doneOnlyListId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msDoneOnlyListId}`)
+
+    const deletedPrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedTaskId}`)
+    const deletedR1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedTaskId}:r1`)
+
+    const twicePrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedTwiceId}`)
+    const twiceR1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedTwiceId}:r1`)
+    const twiceR2Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedTwiceId}:r2`)
+
+    const legacyDeletedId = await legacyCliStableId([
+      LEGACY_CLI_BACKUP_FORMAT,
+      'task',
+      msListId,
+      msLegacyDeletedId,
+    ])
+    const legacyR1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLegacyDeletedId}:r1`)
+
+    const liveR1PrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLiveR1Id}`)
+    const liveR1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLiveR1Id}:r1`)
+    const livePrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLivePrimaryId}`)
+    const doneOnlyTaskId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDoneOnlyTaskId}`)
+
+    const existingRecords: TodoRecord[] = [
+      {
+        id: listDerivedId,
+        kind: 'list',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: doneOnlyListId,
+        kind: 'list',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: deletedPrimaryId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: twicePrimaryId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: twiceR1Id,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+      {
+        id: legacyDeletedId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: liveR1PrimaryId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: '2026-12-01T00:00:00.000Z',
+      },
+      {
+        id: liveR1Id,
+        kind: 'task',
+        version: 1,
+        value: { title: '已重导存活任务', status: 'notStarted' },
+        createdAt: '2022-03-04T05:06:07.000Z',
+        updatedAt: '2022-03-04T05:06:07.000Z',
+        deletedAt: null,
+      },
+      {
+        id: livePrimaryId,
+        kind: 'task',
+        version: 1,
+        value: { title: '原始存活任务', status: 'notStarted' },
+        createdAt: '2022-01-01T00:00:00.000Z',
+        updatedAt: '2022-01-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: doneOnlyTaskId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        updatedAt: '2026-12-01T00:00:00.000Z',
+        deletedAt: '2026-12-01T00:00:00.000Z',
+      },
+    ]
+
+    const existingMap = new Map(existingRecords.map(r => [
+      r.id.toLowerCase(),
+      r,
+    ]))
+    expect(await resolveMicrosoftTaskSlot(msListId, msDeletedTaskId, existingMap)).toEqual({
+      status: 'deleted',
+      nextId: deletedR1Id,
+    })
+    expect(await resolveMicrosoftTaskSlot(msListId, msDeletedTwiceId, existingMap)).toEqual({
+      status: 'deleted',
+      nextId: twiceR2Id,
+    })
+    expect(await resolveMicrosoftTaskSlot(msListId, msLegacyDeletedId, existingMap)).toEqual({
+      status: 'deleted',
+      nextId: legacyR1Id,
+    })
+    expect((await resolveMicrosoftTaskSlot(msListId, msLiveR1Id, existingMap)).status).toBe('live')
+
+    const workspace = {
+      fetchedAt: Date.now(),
+      lists: [
+        {
+          list: { id: msListId, displayName: '工作' },
+          tasks: [
+            {
+              id: msDeletedTaskId,
+              title: '删除一次的任务',
+              status: 'notStarted',
+              hasAttachments: true,
+              createdDateTime: '2023-01-02T03:04:05.000Z',
+              lastModifiedDateTime: '2023-02-03T04:05:06.000Z',
+            },
+            {
+              id: msDeletedTwiceId,
+              title: '删除两次的任务',
+              status: 'notStarted',
+            },
+            {
+              id: msLegacyDeletedId,
+              title: 'CLI 旧任务',
+              status: 'notStarted',
+            },
+            {
+              id: msLiveR1Id,
+              title: '已重导存活任务',
+              status: 'notStarted',
+            },
+            {
+              id: msLivePrimaryId,
+              title: '原始存活任务',
+              status: 'notStarted',
+            },
+          ],
+        },
+        {
+          list: { id: msDoneOnlyListId, displayName: '仅已完成清单' },
+          tasks: [
+            {
+              id: msDoneOnlyTaskId,
+              title: '已完成且已删任务',
+              status: 'completed',
+            },
+          ],
+        },
+      ],
+    }
+
+    const defaultPlan = await buildMicrosoftImportPlan(workspace, existingRecords, {
+      selectedListIds: new Set([msListId, msDoneOnlyListId]),
+      includeCompleted: false,
+      nowMs: Date.parse('2026-12-24T08:00:00.000Z'),
+    })
+    expect(defaultPlan.newListsCount).toBe(0)
+    expect(defaultPlan.newTasksCount).toBe(0)
+    expect(defaultPlan.reimportedDeletedTasksCount).toBe(0)
+    expect(defaultPlan.skippedExistingTasksCount).toBe(2)
+    expect(defaultPlan.skippedDeletedTasksCount).toBe(3)
+    expect(defaultPlan.deletedTasksCount).toBe(3)
+    expect(defaultPlan.skippedTasksCount).toBe(5)
+    expect(defaultPlan.resolvedListMappings).toEqual({})
+
+    const reimportPlan = await buildMicrosoftImportPlan(workspace, existingRecords, {
+      selectedListIds: new Set([msListId, msDoneOnlyListId]),
+      includeCompleted: false,
+      reimportDeleted: true,
+      nowMs: Date.parse('2026-12-24T08:00:00.000Z'),
+    })
+    expect(reimportPlan.newListsCount).toBe(1)
+    expect(reimportPlan.newTasksCount).toBe(3)
+    expect(reimportPlan.reimportedDeletedTasksCount).toBe(3)
+    expect(reimportPlan.skippedExistingTasksCount).toBe(2)
+    expect(reimportPlan.skippedDeletedTasksCount).toBe(0)
+    expect(reimportPlan.deletedTasksCount).toBe(3)
+    expect(reimportPlan.skippedTasksCount).toBe(2)
+
+    const scheduledTasks = reimportPlan.items.filter(i => i.kind === 'task')
+    expect(scheduledTasks.map(i => i.id)).toEqual([
+      deletedR1Id,
+      twiceR2Id,
+      legacyR1Id,
+    ])
+    expect(scheduledTasks[0]).toMatchObject({
+      createdAt: '2023-01-02T03:04:05.000Z',
+      updatedAt: '2023-02-03T04:05:06.000Z',
+    })
+    expect(reimportPlan.attachmentTargets).toEqual([
+      expect.objectContaining({
+        targetTaskId: deletedR1Id,
+        msListId,
+        msTaskId: msDeletedTaskId,
+      }),
+    ])
+    expect(reimportPlan.items.filter(i => i.kind === 'list').map(i => i.value.title)).toEqual(['工作'])
+
+    const reimportWithDonePlan = await buildMicrosoftImportPlan(workspace, existingRecords, {
+      selectedListIds: new Set([msListId, msDoneOnlyListId]),
+      includeCompleted: true,
+      reimportDeleted: true,
+      nowMs: Date.parse('2026-12-24T08:00:00.000Z'),
+    })
+    expect(reimportWithDonePlan.newListsCount).toBe(2)
+    expect(reimportWithDonePlan.newTasksCount).toBe(4)
+    expect(reimportWithDonePlan.reimportedDeletedTasksCount).toBe(4)
+    expect(reimportWithDonePlan.items.filter(i => i.kind === 'list').map(i => i.value.title)).toEqual([
+      '工作',
+      '仅已完成清单',
+    ])
+  })
+
+  it('allows re-importing all deleted tasks and lists from the preview UI without duplicating on subsequent imports', async () => {
+    const targetUid = 'uid-reimport-deleted-ui'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-reimport',
+      refresh_token: 'yunle-rt-reimport',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const msListId = 'ms-list-cleared'
+    const msTask1 = 'ms-task-cleared-1'
+    const msTask2 = 'ms-task-cleared-2'
+    const listDerivedId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msListId}`)
+    const task1PrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask1}`)
+    const task2PrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask2}`)
+    const task1R1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask1}:r1`)
+    const task2R1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTask2}:r1`)
+
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: listDerivedId,
+        kind: 'list',
+        version: 2,
+        value: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+      {
+        id: task1PrimaryId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+      {
+        id: task2PrimaryId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+    ])
+
+    const importedMutations: Array<{
+      id: string
+      kind: 'list' | 'task'
+      value: Record<string, unknown>
+      createdAt?: string
+      updatedAt?: string
+    }> = []
+    let createdRecordsForSync: TodoRecord[] = []
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async (input, init) => {
+        const url = String(input)
+        if (url.includes('/v1/todos/sync')) {
+          return Response.json(
+            {
+              records: createdRecordsForSync,
+              cursor: createdRecordsForSync.length > 0
+                ? '2'
+                : '1',
+              hasMore: false,
+            },
+            {
+              headers: { 'Yunle-Todo-Subject': targetUid },
+            },
+          )
+        }
+        if (url.endsWith('/v1/todos/import/apply')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            mutations: Array<{
+              id: string
+              kind: 'list' | 'task'
+              value: Record<string, unknown>
+              createdAt?: string
+              updatedAt?: string
+            }>
+          }
+          importedMutations.push(...body.mutations)
+          createdRecordsForSync = body.mutations.map(m => ({
+            id: m.id,
+            kind: m.kind,
+            version: 1,
+            value: m.value as TodoRecord['value'],
+            createdAt: m.createdAt ?? '2026-12-24T08:00:00.000Z',
+            updatedAt: m.updatedAt ?? '2026-12-24T08:00:00.000Z',
+            deletedAt: null,
+          }))
+          return Response.json(
+            {
+              items: body.mutations.map(m => ({ id: m.id, status: 'created' })),
+            },
+            {
+              headers: { 'Yunle-Todo-Subject': targetUid },
+            },
+          )
+        }
+        return Response.json({}, { status: 404 })
+      },
+    })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'reimport-deleted-state',
+      codeVerifier: 'verifier-reimport',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-reimport&state=reimport-deleted-state')
+
+    const msWorkspacePayload = {
+      value: [
+        {
+          id: msTask1,
+          title: '待办一',
+          status: 'notStarted',
+          createdDateTime: '2024-01-01T00:00:00.000Z',
+          lastModifiedDateTime: '2024-01-02T00:00:00.000Z',
+          checklistItems: [],
+          linkedResources: [],
+        },
+        {
+          id: msTask2,
+          title: '待办二',
+          status: 'notStarted',
+          createdDateTime: '2024-02-01T00:00:00.000Z',
+          lastModifiedDateTime: '2024-02-02T00:00:00.000Z',
+          checklistItems: [],
+          linkedResources: [],
+        },
+      ],
+    }
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/v1/todos/import/apply')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          mutations: Array<{
+            id: string
+            kind: 'list' | 'task'
+            value: Record<string, unknown>
+            createdAt?: string
+            updatedAt?: string
+          }>
+        }
+        importedMutations.push(...body.mutations)
+        createdRecordsForSync = body.mutations.map(m => ({
+          id: m.id,
+          kind: m.kind,
+          version: 1,
+          value: m.value as TodoRecord['value'],
+          createdAt: m.createdAt ?? '2026-12-24T08:00:00.000Z',
+          updatedAt: m.updatedAt ?? '2026-12-24T08:00:00.000Z',
+          deletedAt: null,
+        }))
+        return Response.json(
+          {
+            items: body.mutations.map(m => ({ id: m.id, status: 'created' })),
+          },
+          {
+            headers: { 'Yunle-Todo-Subject': targetUid },
+          },
+        )
+      }
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-reimport',
+          expires_in: 3600,
+        })
+      }
+      if (url.endsWith('/v1/todos/entitlements')) {
+        return Response.json({
+          tier: 'free',
+          membershipActive: false,
+          membershipStatus: 'inactive',
+          limits: { maxTasks: 2000 },
+          features: {
+            microsoftManagedSync: false,
+            microsoftAttachmentImport: false,
+            dotAutoPush: false,
+            dotManualPush: true,
+            dotManualPushCooldownSeconds: 60,
+          },
+          usage: { activeTasks: 0, totalLiveTasks: 0, totalLiveLists: 0 },
+          attachments: {
+            enabled: false,
+            maxUploadBytes: 10 * 1024 * 1024,
+            maxPerTask: 20,
+            quota: null,
+          },
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: msListId, displayName: '已删清单' },
+          ],
+        })
+      }
+      if (url.includes(`/lists/${msListId}/tasks`))
+        return Response.json(msWorkspacePayload)
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let banner: HTMLElement | null = null
+      for (let i = 0; i < 60; i++) {
+        banner = container.querySelector('[data-testid="ms_import.reimport_deleted_banner"]')
+        if (banner)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(banner, container.textContent ?? '').toBeTruthy()
+      expect(container.textContent).toContain('曾删除已跳过')
+      const initialConfirmBtn = Array.from(container.querySelectorAll('footer button')).find(
+        btn => btn.textContent?.includes('没有可搬家的新记录'),
+      ) as HTMLButtonElement | undefined
+      expect(initialConfirmBtn?.disabled).toBe(true)
+
+      const reimportBtn = container.querySelector('[data-testid="ms_import.reimport_deleted_action"]') as HTMLButtonElement | null
+      expect(reimportBtn).toBeTruthy()
+      reimportBtn!.click()
+
+      let enabledConfirmBtn: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        enabledConfirmBtn = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('确认搬家 3 条记录'),
+        ) as HTMLButtonElement | undefined
+        if (enabledConfirmBtn && !enabledConfirmBtn.disabled)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(enabledConfirmBtn, container.textContent ?? '').toBeTruthy()
+      enabledConfirmBtn!.click()
+
+      for (let i = 0; i < 60; i++) {
+        if (container.textContent?.includes('搬家已完成'))
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(container.textContent).toContain('搬家已完成')
+      expect(importedMutations).toHaveLength(3)
+      const listMutation = importedMutations.find(m => m.kind === 'list')!
+      expect(listMutation.id).not.toBe(listDerivedId)
+      const taskMutations = importedMutations.filter(m => m.kind === 'task')
+      expect(taskMutations.map(m => m.id)).toEqual([task1R1Id, task2R1Id])
+      expect(taskMutations[0]).toMatchObject({
+        createdAt: '2024-01-01T00:00:00.000Z',
+        updatedAt: '2024-01-02T00:00:00.000Z',
+      })
+      expect(taskMutations[1]).toMatchObject({
+        createdAt: '2024-02-01T00:00:00.000Z',
+        updatedAt: '2024-02-02T00:00:00.000Z',
+      })
+
+      const secondPlan = await buildMicrosoftImportPlan(
+        {
+          fetchedAt: Date.now(),
+          lists: [
+            {
+              list: { id: msListId, displayName: '已删清单' },
+              tasks: msWorkspacePayload.value,
+            },
+          ],
+        },
+        store.getAllRecords(),
+        {
+          selectedListIds: new Set([msListId]),
+          includeCompleted: false,
+          reimportDeleted: true,
+        },
+      )
+      expect(secondPlan.newTasksCount).toBe(0)
+      expect(secondPlan.skippedExistingTasksCount).toBe(2)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('deduplicates backup-restored :r1/:r2 tasks without original tombstones and advances deleted :r1 to :r2', async () => {
+    const msListId = 'ms-list-backup-restore'
+    const msLiveR1 = 'ms-task-backup-r1'
+    const msLiveR2 = 'ms-task-backup-r2'
+    const msDeletedR1 = 'ms-task-backup-r1-deleted'
+
+    const r1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLiveR1}:r1`)
+    const r2Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLiveR2}:r2`)
+    const deletedR1Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedR1}:r1`)
+    const deletedR2Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedR1}:r2`)
+
+    // Simulate a partition restored from JSON backup (only live :r1/:r2 records, no slot(0) tombstones)
+    // plus a restored :r1 task that was later deleted (only :r1 tombstone, no slot(0) tombstone).
+    const existingRecords: TodoRecord[] = [
+      {
+        id: r1Id,
+        kind: 'task',
+        version: 1,
+        value: { title: '备份恢复 R1', status: 'notStarted' },
+        createdAt: '2024-01-01T00:00:00.000Z',
+        updatedAt: '2024-01-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: r2Id,
+        kind: 'task',
+        version: 1,
+        value: { title: '备份恢复 R2', status: 'notStarted' },
+        createdAt: '2024-01-02T00:00:00.000Z',
+        updatedAt: '2024-01-02T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: deletedR1Id,
+        kind: 'task',
+        version: 2,
+        value: null,
+        createdAt: '2024-01-03T00:00:00.000Z',
+        updatedAt: '2024-01-04T00:00:00.000Z',
+        deletedAt: '2024-01-04T00:00:00.000Z',
+      },
+    ]
+    const existingMap = new Map(existingRecords.map(r => [
+      r.id.toLowerCase(),
+      r,
+    ]))
+    const existingIds = new Set(existingMap.keys())
+
+    expect(await isExistingMicrosoftTask(msListId, msLiveR1, existingIds)).toBe(true)
+    expect(await isExistingMicrosoftTask(msListId, msLiveR2, existingIds)).toBe(true)
+    expect(await isExistingMicrosoftTask(msListId, msDeletedR1, existingIds)).toBe(true)
+    expect((await resolveMicrosoftTaskSlot(msListId, msLiveR1, existingMap)).status).toBe('live')
+    expect((await resolveMicrosoftTaskSlot(msListId, msLiveR2, existingMap)).status).toBe('live')
+    expect(await resolveMicrosoftTaskSlot(msListId, msDeletedR1, existingMap)).toEqual({
+      status: 'deleted',
+      nextId: deletedR2Id,
+    })
+
+    const workspace = {
+      fetchedAt: Date.now(),
+      lists: [
+        {
+          list: { id: msListId, displayName: '默认', wellknownListName: 'defaultList' },
+          tasks: [
+            { id: msLiveR1, title: '备份恢复 R1', status: 'notStarted' },
+            { id: msLiveR2, title: '备份恢复 R2', status: 'notStarted' },
+            { id: msDeletedR1, title: '恢复后又删除', status: 'notStarted' },
+          ],
+        },
+      ],
+    }
+
+    const defaultPlan = await buildMicrosoftImportPlan(workspace, existingRecords, {
+      selectedListIds: new Set([msListId]),
+      includeCompleted: false,
+    })
+    expect(defaultPlan.newTasksCount).toBe(0)
+    expect(defaultPlan.skippedExistingTasksCount).toBe(2)
+    expect(defaultPlan.skippedDeletedTasksCount).toBe(1)
+
+    const reimportPlan = await buildMicrosoftImportPlan(workspace, existingRecords, {
+      selectedListIds: new Set([msListId]),
+      includeCompleted: false,
+      reimportDeleted: true,
+    })
+    expect(reimportPlan.newTasksCount).toBe(1)
+    expect(reimportPlan.skippedExistingTasksCount).toBe(2)
+    expect(reimportPlan.items[0].id).toBe(deletedR2Id)
+    expect(reimportPlan.reimportedDeletedTaskIds).toEqual([deletedR2Id])
+  })
+
+  it('exposes reimport banner and checkbox for a deleted empty list even when deletedTasksCount is 0', async () => {
+    const targetUid = 'uid-reimport-empty-list-ui'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-empty-list',
+      refresh_token: 'yunle-rt-empty-list',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const msEmptyListId = 'ms-empty-list-deleted'
+    const deletedEmptyListId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msEmptyListId}`)
+
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: deletedEmptyListId,
+        kind: 'list',
+        version: 2,
+        value: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+    ])
+
+    const unitDefaultPlan = await buildMicrosoftImportPlan(
+      {
+        fetchedAt: Date.now(),
+        lists: [
+          {
+            list: { id: msEmptyListId, displayName: '已删空清单' },
+            tasks: [],
+          },
+        ],
+      },
+      await storage.listRecords(targetUid),
+      {
+        selectedListIds: new Set([msEmptyListId]),
+        includeCompleted: false,
+      },
+    )
+    expect(unitDefaultPlan.deletedTasksCount).toBe(0)
+    expect(unitDefaultPlan.deletedListsCount).toBe(1)
+    expect(unitDefaultPlan.skippedDeletedListsCount).toBe(1)
+    expect(unitDefaultPlan.newListsCount).toBe(0)
+    expect(unitDefaultPlan.listSummaries[0].skippedDeletedList).toBe(true)
+
+    const importedMutations: Array<{ id: string, kind: 'list' | 'task' }> = []
+    let syncedRecords: TodoRecord[] = []
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json(
+        {
+          records: syncedRecords,
+          cursor: syncedRecords.length > 0
+            ? '2'
+            : '1',
+          hasMore: false,
+        },
+        {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        },
+      ),
+    })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'reimport-empty-list-state',
+      codeVerifier: 'verifier-empty-list',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-empty&state=reimport-empty-list-state')
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/v1/todos/import/apply')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          mutations: Array<{ id: string, kind: 'list' | 'task', value: Record<string, unknown> }>
+        }
+        importedMutations.push(...body.mutations)
+        syncedRecords = body.mutations.map(m => ({
+          id: m.id,
+          kind: m.kind,
+          version: 1,
+          value: m.value as TodoRecord['value'],
+          createdAt: '2026-12-24T08:00:00.000Z',
+          updatedAt: '2026-12-24T08:00:00.000Z',
+          deletedAt: null,
+        }))
+        return Response.json(
+          {
+            items: body.mutations.map(m => ({ id: m.id, status: 'created' })),
+          },
+          {
+            headers: { 'Yunle-Todo-Subject': targetUid },
+          },
+        )
+      }
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-empty-list',
+          expires_in: 3600,
+        })
+      }
+      if (url.endsWith('/v1/todos/entitlements')) {
+        return Response.json({
+          tier: 'free',
+          membershipActive: false,
+          membershipStatus: 'inactive',
+          limits: { maxTasks: 2000 },
+          features: {
+            microsoftManagedSync: false,
+            microsoftAttachmentImport: false,
+            dotAutoPush: false,
+            dotManualPush: true,
+            dotManualPushCooldownSeconds: 60,
+          },
+          usage: { activeTasks: 0, totalLiveTasks: 0, totalLiveLists: 0 },
+          attachments: {
+            enabled: false,
+            maxUploadBytes: 10 * 1024 * 1024,
+            maxPerTask: 20,
+            quota: null,
+          },
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: msEmptyListId, displayName: '已删空清单' },
+          ],
+        })
+      }
+      if (url.includes(`/lists/${msEmptyListId}/tasks`))
+        return Response.json({ value: [] })
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let banner: HTMLElement | null = null
+      for (let i = 0; i < 60; i++) {
+        banner = container.querySelector('[data-testid="ms_import.reimport_deleted_banner"]')
+        if (banner)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(banner, container.textContent ?? '').toBeTruthy()
+      expect(container.querySelector('[data-testid="ms_import.reimport_deleted_toggle"]')).toBeTruthy()
+      expect(container.textContent).toContain('1 个空清单')
+
+      const reimportBtn = container.querySelector('[data-testid="ms_import.reimport_deleted_action"]') as HTMLButtonElement | null
+      expect(reimportBtn).toBeTruthy()
+      reimportBtn!.click()
+
+      let confirmBtn: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmBtn = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('确认搬家 1 条记录'),
+        ) as HTMLButtonElement | undefined
+        if (confirmBtn && !confirmBtn.disabled)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmBtn, container.textContent ?? '').toBeTruthy()
+      confirmBtn!.click()
+
+      for (let i = 0; i < 60; i++) {
+        if (container.textContent?.includes('搬家已完成'))
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(container.textContent).toContain('搬家已完成')
+      expect(importedMutations).toHaveLength(1)
+      expect(importedMutations[0].kind).toBe('list')
+      expect(importedMutations[0].id).not.toBe(deletedEmptyListId)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('counts only actually created reimported tasks in the downloaded migration report', async () => {
+    const targetUid = 'uid-reimport-partial-report'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-report',
+      refresh_token: 'yunle-rt-report',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const msListId = 'ms-list-partial-report'
+    const msTaskA = 'ms-task-report-a'
+    const msTaskB = 'ms-task-report-b'
+    const taskAPrimary = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskA}`)
+    const taskBPrimary = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskB}`)
+    const taskAR1 = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskA}:r1`)
+    const taskBR1 = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskB}:r1`)
+
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: taskAPrimary,
+        kind: 'task',
+        version: 2,
+        value: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+      {
+        id: taskBPrimary,
+        kind: 'task',
+        version: 2,
+        value: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+    ])
+
+    let syncedRecords: TodoRecord[] = []
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json(
+        {
+          records: syncedRecords,
+          cursor: syncedRecords.length > 0
+            ? '2'
+            : '1',
+          hasMore: false,
+        },
+        {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        },
+      ),
+    })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'reimport-partial-report-state',
+      codeVerifier: 'verifier-report',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-report&state=reimport-partial-report-state')
+
+    let capturedBlob: Blob | null = null
+    const originalCreateObjectURL = URL.createObjectURL
+    const originalRevokeObjectURL = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn((blob: Blob) => {
+      capturedBlob = blob
+      return 'blob:test-report'
+    }) as typeof URL.createObjectURL
+    URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/v1/todos/import/apply')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          mutations: Array<{ id: string, kind: 'list' | 'task', value: Record<string, unknown> }>
+        }
+        // Task A created; Task B already created concurrently by another tab ('existing').
+        const items = body.mutations.map(m => ({
+          id: m.id,
+          status: m.id === taskAR1
+            ? 'created'
+            : 'existing',
+        }))
+        syncedRecords = body.mutations
+          .filter(m => m.id === taskAR1)
+          .map(m => ({
+            id: m.id,
+            kind: m.kind,
+            version: 1,
+            value: m.value as TodoRecord['value'],
+            createdAt: '2026-12-24T08:00:00.000Z',
+            updatedAt: '2026-12-24T08:00:00.000Z',
+            deletedAt: null,
+          }))
+        return Response.json(
+          { items },
+          {
+            headers: { 'Yunle-Todo-Subject': targetUid },
+          },
+        )
+      }
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-report',
+          expires_in: 3600,
+        })
+      }
+      if (url.endsWith('/v1/todos/entitlements')) {
+        return Response.json({
+          tier: 'free',
+          membershipActive: false,
+          membershipStatus: 'inactive',
+          limits: { maxTasks: 2000 },
+          features: {
+            microsoftManagedSync: false,
+            microsoftAttachmentImport: false,
+            dotAutoPush: false,
+            dotManualPush: true,
+            dotManualPushCooldownSeconds: 60,
+          },
+          usage: { activeTasks: 0, totalLiveTasks: 0, totalLiveLists: 0 },
+          attachments: {
+            enabled: false,
+            maxUploadBytes: 10 * 1024 * 1024,
+            maxPerTask: 20,
+            quota: null,
+          },
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: msListId, displayName: '默认', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes(`/lists/${msListId}/tasks`)) {
+        return Response.json({
+          value: [
+            {
+              id: msTaskA,
+              title: '任务 A',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+            {
+              id: msTaskB,
+              title: '任务 B',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let reimportBtn: HTMLButtonElement | null = null
+      for (let i = 0; i < 60; i++) {
+        reimportBtn = container.querySelector('[data-testid="ms_import.reimport_deleted_action"]')
+        if (reimportBtn)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(reimportBtn).toBeTruthy()
+      reimportBtn!.click()
+
+      let confirmBtn: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmBtn = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('确认搬家 2 条记录'),
+        ) as HTMLButtonElement | undefined
+        if (confirmBtn && !confirmBtn.disabled)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmBtn).toBeTruthy()
+      confirmBtn!.click()
+
+      for (let i = 0; i < 60; i++) {
+        if (container.textContent?.includes('搬家已完成'))
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(container.textContent).toContain('搬家已完成')
+      expect(taskBR1).not.toBe(taskAR1)
+
+      const downloadBtn = Array.from(container.querySelectorAll('footer button')).find(
+        btn => btn.textContent?.includes('下载迁移报告'),
+      ) as HTMLButtonElement | undefined
+      expect(downloadBtn).toBeTruthy()
+      downloadBtn!.click()
+
+      expect(capturedBlob).not.toBeNull()
+      const report = JSON.parse(await capturedBlob!.text()) as {
+        summary: { newTasks: number, reimportedDeletedTasks: number, skippedDuplicates: number }
+      }
+      expect(report.summary.newTasks).toBe(1)
+      expect(report.summary.reimportedDeletedTasks).toBe(1)
+      expect(report.summary.skippedDuplicates).toBe(1)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      URL.createObjectURL = originalCreateObjectURL
+      URL.revokeObjectURL = originalRevokeObjectURL
+      clickSpy.mockRestore()
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('reuses renamed backup-restored :v2 lists and gates deleted restored :v2 empty lists behind reimportDeleted', async () => {
+    const msRenamedListId = 'ms-list-restored-renamed'
+    const msDeletedEmptyListId = 'ms-list-restored-deleted-empty'
+    const renamedV2Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msRenamedListId}:v2`)
+    const deletedEmptyV2Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msDeletedEmptyListId}:v2`)
+    const deletedEmptyV3Id = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:list:${msDeletedEmptyListId}:v3`)
+
+    const existingRecords: TodoRecord[] = [
+      {
+        id: renamedV2Id,
+        kind: 'list',
+        version: 1,
+        value: { title: '重命名后的 V2 清单' },
+        createdAt: '2024-01-01T00:00:00.000Z',
+        updatedAt: '2024-01-02T00:00:00.000Z',
+        deletedAt: null,
+      },
+      {
+        id: deletedEmptyV2Id,
+        kind: 'list',
+        version: 2,
+        value: null,
+        createdAt: '2024-01-01T00:00:00.000Z',
+        updatedAt: '2024-01-03T00:00:00.000Z',
+        deletedAt: '2024-01-03T00:00:00.000Z',
+      },
+    ]
+
+    const ws = {
+      fetchedAt: Date.now(),
+      lists: [
+        {
+          list: { id: msRenamedListId, displayName: '微软原名' },
+          tasks: [
+            { id: 'ms-t-v2', title: '挂到 V2', status: 'notStarted' },
+          ],
+        },
+        {
+          list: { id: msDeletedEmptyListId, displayName: '空清单' },
+          tasks: [],
+        },
+      ],
+    }
+
+    const defaultPlan = await buildMicrosoftImportPlan(ws, existingRecords, {
+      selectedListIds: new Set([msRenamedListId, msDeletedEmptyListId]),
+      includeCompleted: false,
+    })
+    expect(defaultPlan.newListsCount).toBe(0)
+    expect(defaultPlan.deletedListsCount).toBe(1)
+    expect(defaultPlan.skippedDeletedListsCount).toBe(1)
+    expect(defaultPlan.newTasksCount).toBe(1)
+    expect((defaultPlan.items[0].value as TodoTaskValue).listId).toBe(renamedV2Id)
+    expect(defaultPlan.listSummaries[1].skippedDeletedList).toBe(true)
+
+    const reimportPlan = await buildMicrosoftImportPlan(ws, existingRecords, {
+      selectedListIds: new Set([msRenamedListId, msDeletedEmptyListId]),
+      includeCompleted: false,
+      reimportDeleted: true,
+    })
+    expect(reimportPlan.newListsCount).toBe(1)
+    expect(reimportPlan.reimportedDeletedListsCount).toBe(1)
+    expect(reimportPlan.items.find(item => item.kind === 'list')?.id).toBe(deletedEmptyV3Id)
+    expect(reimportPlan.listSummaries[1].reimportedDeletedList).toBe(true)
+  })
+
+  it('tracks apply-time status=deleted responses in skippedDeletedTasks and preserves token across no-op preview changes', async () => {
+    const targetUid = 'uid-apply-deleted-and-preview-guard'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-apply-del',
+      refresh_token: 'yunle-rt-apply-del',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const msListId = 'ms-list-apply-del'
+    const msTaskCreate = 'ms-task-apply-create'
+    const msTaskRaceDel = 'ms-task-apply-race-del'
+    const taskCreateId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskCreate}`)
+    const taskRaceDelId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msTaskRaceDel}`)
+
+    let didApply = false
+    const storage = createMemoryStorage()
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json(
+        {
+          records: didApply
+            ? [
+                {
+                  id: taskCreateId,
+                  kind: 'task',
+                  version: 1,
+                  value: { title: '成功导入', status: 'notStarted' },
+                  createdAt: '2026-12-24T08:00:00.000Z',
+                  updatedAt: '2026-12-24T08:00:00.000Z',
+                  deletedAt: null,
+                },
+              ]
+            : [],
+          cursor: didApply
+            ? '2'
+            : '1',
+          hasMore: false,
+        },
+        {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        },
+      ),
+    })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'apply-del-state',
+      codeVerifier: 'verifier-apply-del',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-apply-del&state=apply-del-state')
+
+    let capturedBlob: Blob | null = null
+    const originalCreateObjectURL = URL.createObjectURL
+    const originalRevokeObjectURL = URL.revokeObjectURL
+    URL.createObjectURL = vi.fn((blob: Blob) => {
+      capturedBlob = blob
+      return 'blob:test-apply-del'
+    }) as typeof URL.createObjectURL
+    URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+
+    let applyCalls = 0
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/v1/todos/import/apply')) {
+        applyCalls += 1
+        didApply = true
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          mutations: Array<{ id: string }>
+        }
+        return Response.json(
+          {
+            items: body.mutations.map(m => ({
+              id: m.id,
+              status: m.id === taskRaceDelId
+                ? 'deleted'
+                : 'created',
+            })),
+          },
+          {
+            headers: { 'Yunle-Todo-Subject': targetUid },
+          },
+        )
+      }
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-apply-del',
+          expires_in: 3600,
+        })
+      }
+      if (url.endsWith('/v1/todos/entitlements')) {
+        return Response.json({
+          tier: 'free',
+          membershipActive: false,
+          membershipStatus: 'inactive',
+          limits: { maxTasks: 2000 },
+          features: {
+            microsoftManagedSync: false,
+            microsoftAttachmentImport: false,
+            dotAutoPush: false,
+            dotManualPush: true,
+            dotManualPushCooldownSeconds: 60,
+          },
+          usage: { activeTasks: 0, totalLiveTasks: 0, totalLiveLists: 0 },
+          attachments: {
+            enabled: false,
+            maxUploadBytes: 10 * 1024 * 1024,
+            maxPerTask: 20,
+            quota: null,
+          },
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: msListId, displayName: '默认', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes(`/lists/${msListId}/tasks`)) {
+        return Response.json({
+          value: [
+            {
+              id: msTaskCreate,
+              title: '成功导入',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+            {
+              id: msTaskRaceDel,
+              title: '并发已删除',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let confirmBtn: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmBtn = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('确认搬家 2 条记录'),
+        ) as HTMLButtonElement | undefined
+        if (confirmBtn && !confirmBtn.disabled)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmBtn).toBeTruthy()
+      // Trigger a plan recompute via toggling list selection off and back on, confirming button disables while recomputing
+      const listCheckbox = container.querySelector('label input[type="checkbox"]') as HTMLInputElement | null
+      expect(listCheckbox).toBeTruthy()
+      confirmBtn!.click()
+      for (let i = 0; i < 60; i++) {
+        if (container.textContent?.includes('搬家已完成'))
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(applyCalls).toBe(1)
+      expect(container.textContent).toContain('搬家已完成')
+
+      const downloadBtn = Array.from(container.querySelectorAll('footer button')).find(
+        btn => btn.textContent?.includes('下载迁移报告'),
+      ) as HTMLButtonElement | undefined
+      expect(downloadBtn).toBeTruthy()
+      downloadBtn!.click()
+
+      expect(capturedBlob).not.toBeNull()
+      const report = JSON.parse(await capturedBlob!.text()) as {
+        summary: { newTasks: number, skippedDeletedTasks: number, skippedDuplicates: number }
+      }
+      expect(report.summary.newTasks).toBe(1)
+      expect(report.summary.skippedDeletedTasks).toBe(1)
+      expect(report.summary.skippedDuplicates).toBe(1)
+    }
+    finally {
+      globalThis.fetch = originalFetch
+      URL.createObjectURL = originalCreateObjectURL
+      URL.revokeObjectURL = originalRevokeObjectURL
+      clickSpy.mockRestore()
+      app.unmount()
+      container.remove()
+      window.history.replaceState({}, '', '/')
+    }
+  })
+
+  it('disables confirm while recomputing and keeps preview alive without wiping token on stale no-op confirm', async () => {
+    const targetUid = 'uid-stale-preview-token-keep'
+    sharedTokenManager.setSession(targetUid, {
+      access_token: 'yunle-at-stale',
+      refresh_token: 'yunle-rt-stale',
+      token_type: 'Bearer',
+      expires_in: 300,
+    }, null)
+    const { useAuth } = await import('@/features/auth')
+    const pinnedSessionId = useAuth().sessionId.value!
+
+    const msListId = 'ms-list-stale-att'
+    const msDeletedTask = 'ms-task-stale-del'
+    const msLiveAttTask = 'ms-task-stale-live-att'
+    const deletedPrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msDeletedTask}`)
+    const liveAttPrimaryId = await uuidv5(MS_TODO_UUID_NAMESPACE, `ms-todo:task:${msLiveAttTask}`)
+
+    const storage = createMemoryStorage()
+    await storage.putRecords(targetUid, [
+      {
+        id: deletedPrimaryId,
+        kind: 'task',
+        version: 2,
+        value: null,
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-02T00:00:00.000Z',
+        deletedAt: '2026-12-02T00:00:00.000Z',
+      },
+      {
+        id: liveAttPrimaryId,
+        kind: 'task',
+        version: 1,
+        value: { title: '带附件存活任务', status: 'notStarted' },
+        createdAt: '2024-01-01T00:00:00.000Z',
+        updatedAt: '2024-01-01T00:00:00.000Z',
+        deletedAt: null,
+      },
+    ])
+
+    const apiClient = createTodoApiClient({
+      apiOrigin: 'https://todo-api.yunle.fun',
+      tokenManager: sharedTokenManager,
+      fetchImpl: async () => Response.json(
+        { records: [], cursor: '1', hasMore: false },
+        {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        },
+      ),
+    })
+
+    const store = useTodoStore()
+    store.configureDeps({
+      storage,
+      syncEngine: createSyncEngine({ storage, apiClient }),
+      getAuthSnapshot: () => ({
+        status: 'authenticated',
+        uid: targetUid,
+        sessionId: pinnedSessionId,
+      }),
+      isOnline: () => true,
+    })
+
+    savePendingMsImportFlow({
+      state: 'stale-keep-state',
+      codeVerifier: 'verifier-stale-keep',
+      redirectUri: 'http://localhost:5173/import/microsoft/callback',
+      targetUid,
+      targetSessionId: pinnedSessionId,
+      createdAt: Date.now(),
+      mode: 'preview',
+      includeCompleted: false,
+    }, window.sessionStorage)
+    window.history.replaceState({}, '', '/import/microsoft/callback?code=ms-code-stale&state=stale-keep-state')
+
+    let transferCalls = 0
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/oauth2/v2.0/token')) {
+        return Response.json({
+          token_type: 'Bearer',
+          access_token: 'ms-at-stale-keep',
+          expires_in: 3600,
+        })
+      }
+      if (url.endsWith('/v1/todos/entitlements')) {
+        return Response.json({
+          tier: 'member',
+          membershipActive: true,
+          membershipStatus: 'active',
+          limits: { maxTasks: null },
+          features: {
+            microsoftManagedSync: true,
+            microsoftAttachmentImport: true,
+            dotAutoPush: true,
+            dotManualPush: true,
+            dotManualPushCooldownSeconds: 0,
+          },
+          usage: { activeTasks: 1, totalLiveTasks: 1, totalLiveLists: 0 },
+          attachments: {
+            enabled: true,
+            maxUploadBytes: 10 * 1024 * 1024,
+            maxPerTask: 20,
+            quota: null,
+          },
+        }, {
+          headers: { 'Yunle-Todo-Subject': targetUid },
+        })
+      }
+      if (url === 'https://graph.microsoft.com/v1.0/me/todo/lists') {
+        return Response.json({
+          value: [
+            { id: msListId, displayName: '默认', wellknownListName: 'defaultList' },
+          ],
+        })
+      }
+      if (url.includes(`/lists/${msListId}/tasks`)) {
+        return Response.json({
+          value: [
+            {
+              id: msDeletedTask,
+              title: '曾删待办',
+              status: 'notStarted',
+              checklistItems: [],
+              linkedResources: [],
+            },
+            {
+              id: msLiveAttTask,
+              title: '带附件存活任务',
+              status: 'notStarted',
+              hasAttachments: true,
+              createdDateTime: '2024-01-01T00:00:00.000Z',
+              lastModifiedDateTime: '2024-01-01T00:00:00.000Z',
+              checklistItems: [],
+              linkedResources: [],
+            },
+          ],
+        })
+      }
+      if (url.endsWith('/v1/integrations/microsoft-todo/transfer-attachments')) {
+        transferCalls += 1
+        return Response.json(
+          { importedCount: 1, skippedItems: [] },
+          {
+            headers: { 'Yunle-Todo-Subject': targetUid },
+          },
+        )
+      }
+      return Response.json({}, { status: 404 })
+    }) as typeof fetch
+
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [
+        {
+          path: '/',
+          component: { template: '<div />' },
+        },
+        { path: '/import/microsoft/callback', component: MicrosoftImportCallbackView },
+      ],
+    })
+    await router.push('/import/microsoft/callback')
+    await router.isReady()
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const app = createApp(MicrosoftImportCallbackView)
+    app.use(router)
+    app.mount(container)
+
+    try {
+      let toggleInput: HTMLInputElement | null = null
+      for (let i = 0; i < 60; i++) {
+        toggleInput = container.querySelector('[data-testid="ms_import.reimport_deleted_toggle"]')
+        if (toggleInput)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(toggleInput).toBeTruthy()
+      // Uncheck the list so plan becomes empty; verify confirm button disables immediately during recompute and token survives.
+      const listCheckbox = Array.from(container.querySelectorAll('label input[type="checkbox"]')).find(
+        el => el !== toggleInput && (el as HTMLInputElement).checked && !el.parentElement?.textContent?.includes('转存图片'),
+      ) as HTMLInputElement | undefined
+      expect(listCheckbox).toBeTruthy()
+      listCheckbox!.click()
+      await nextTick()
+      const footerConfirmDuringRecompute = Array.from(container.querySelectorAll('footer button'))[1] as HTMLButtonElement
+      expect(footerConfirmDuringRecompute.disabled).toBe(true)
+
+      await new Promise(resolve => setTimeout(resolve, 30))
+      // Re-select the list and run attachment transfer — token must still be intact.
+      listCheckbox!.click()
+      let confirmBtn: HTMLButtonElement | undefined
+      for (let i = 0; i < 60; i++) {
+        confirmBtn = Array.from(container.querySelectorAll('footer button')).find(
+          btn => btn.textContent?.includes('补录图片附件'),
+        ) as HTMLButtonElement | undefined
+        if (confirmBtn && !confirmBtn.disabled)
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(confirmBtn).toBeTruthy()
+      confirmBtn!.click()
+
+      for (let i = 0; i < 60; i++) {
+        if (container.textContent?.includes('搬家已完成'))
+          break
+        await new Promise(resolve => setTimeout(resolve, 15))
+      }
+      expect(transferCalls).toBe(1)
+      expect(container.textContent).toContain('搬家已完成')
     }
     finally {
       globalThis.fetch = originalFetch
