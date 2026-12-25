@@ -140,7 +140,7 @@ private fun QuickAddWidgetContent(
                 modifier = GlanceModifier
                     .fillMaxSize()
                     .background(palette.primary)
-                    .cornerRadius(20.dp)
+                    .cornerRadius(16.dp)
                     .clickable(addAction)
                     .padding(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -168,122 +168,66 @@ private fun QuickAddWidgetContent(
         }
 
         QuickAddLayoutMode.COMPACT_PILL -> {
-            Row(
+            Box(
                 modifier = GlanceModifier
                     .fillMaxSize()
-                    .background(palette.surface)
+                    .background(palette.cardBorder)
                     .cornerRadius(22.dp)
-                    .clickable(addAction)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                    .padding(1.dp),
             ) {
-                Box(
+                Row(
                     modifier = GlanceModifier
-                        .size(28.dp)
-                        .cornerRadius(14.dp)
-                        .background(palette.primary),
-                    contentAlignment = Alignment.Center,
+                        .fillMaxSize()
+                        .background(palette.surface)
+                        .cornerRadius(21.dp)
+                        .clickable(addAction)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Image(
-                        provider = ImageProvider(R.drawable.ic_add),
-                        contentDescription = "快速添加",
-                        colorFilter = ColorFilter.tint(palette.onPrimary),
-                        modifier = GlanceModifier.size(16.dp),
+                    Box(
+                        modifier = GlanceModifier
+                            .size(28.dp)
+                            .cornerRadius(14.dp)
+                            .background(palette.primary),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_add),
+                            contentDescription = "快速添加",
+                            colorFilter = ColorFilter.tint(palette.onPrimary),
+                            modifier = GlanceModifier.size(16.dp),
+                        )
+                    }
+                    Spacer(GlanceModifier.width(8.dp))
+                    Text(
+                        text = "添加到 ${resolvedView.title}",
+                        style = TextStyle(
+                            color = palette.onSurface,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                        ),
+                        maxLines = 1,
+                        modifier = GlanceModifier.defaultWeight(),
                     )
                 }
-                Spacer(GlanceModifier.width(8.dp))
-                Text(
-                    text = "添加到 ${resolvedView.title}",
-                    style = TextStyle(
-                        color = palette.onSurface,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                    ),
-                    maxLines = 1,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
             }
         }
 
         QuickAddLayoutMode.WIDE_BAR -> {
-            Row(
+            Box(
                 modifier = GlanceModifier
                     .fillMaxSize()
-                    .background(palette.surface)
+                    .background(palette.cardBorder)
                     .cornerRadius(24.dp)
-                    .clickable(addAction)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Image(
-                    provider = ImageProvider(resolveFilterIconRes(resolvedView.filterKey)),
-                    contentDescription = resolvedView.title,
-                    colorFilter = ColorFilter.tint(filterAccent),
-                    modifier = GlanceModifier.size(18.dp),
-                )
-                Spacer(GlanceModifier.width(8.dp))
-                Text(
-                    text = "快速添加到「${resolvedView.title}」…",
-                    style = TextStyle(
-                        color = palette.onSurfaceVariant,
-                        fontSize = 14.sp,
-                    ),
-                    maxLines = 1,
-                    modifier = GlanceModifier.defaultWeight(),
-                )
-                if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                    Box(
-                        modifier = GlanceModifier
-                            .size(28.dp)
-                            .clickable(
-                                actionStartActivity(
-                                    WidgetIntents.configureWidget(
-                                        context = context,
-                                        appWidgetId = appWidgetId,
-                                        kind = WidgetKind.QUICK_ADD,
-                                    ),
-                                ),
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Image(
-                            provider = ImageProvider(R.drawable.ic_tune),
-                            contentDescription = "配置快速添加",
-                            colorFilter = ColorFilter.tint(palette.onSurfaceVariant),
-                            modifier = GlanceModifier.size(16.dp),
-                        )
-                    }
-                    Spacer(GlanceModifier.width(4.dp))
-                }
-                Box(
-                    modifier = GlanceModifier
-                        .size(30.dp)
-                        .cornerRadius(15.dp)
-                        .background(palette.primary)
-                        .clickable(addAction),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Image(
-                        provider = ImageProvider(R.drawable.ic_add),
-                        contentDescription = "添加待办",
-                        colorFilter = ColorFilter.tint(palette.onPrimary),
-                        modifier = GlanceModifier.size(16.dp),
-                    )
-                }
-            }
-        }
-
-        QuickAddLayoutMode.CARD -> {
-            Column(
-                modifier = GlanceModifier
-                    .fillMaxSize()
-                    .background(palette.surface)
-                    .cornerRadius(20.dp)
-                    .clickable(addAction)
-                    .padding(12.dp),
+                    .padding(1.dp),
             ) {
                 Row(
-                    modifier = GlanceModifier.fillMaxWidth(),
+                    modifier = GlanceModifier
+                        .fillMaxSize()
+                        .background(palette.surface)
+                        .cornerRadius(23.dp)
+                        .clickable(addAction)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Image(
@@ -292,13 +236,12 @@ private fun QuickAddWidgetContent(
                         colorFilter = ColorFilter.tint(filterAccent),
                         modifier = GlanceModifier.size(18.dp),
                     )
-                    Spacer(GlanceModifier.width(6.dp))
+                    Spacer(GlanceModifier.width(8.dp))
                     Text(
-                        text = resolvedView.title,
+                        text = "快速添加到「${resolvedView.title}」…",
                         style = TextStyle(
-                            color = palette.onSurface,
+                            color = palette.onSurfaceVariant,
                             fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
                         ),
                         maxLines = 1,
                         modifier = GlanceModifier.defaultWeight(),
@@ -306,7 +249,7 @@ private fun QuickAddWidgetContent(
                     if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
                         Box(
                             modifier = GlanceModifier
-                                .size(26.dp)
+                                .size(28.dp)
                                 .clickable(
                                     actionStartActivity(
                                         WidgetIntents.configureWidget(
@@ -322,40 +265,121 @@ private fun QuickAddWidgetContent(
                                 provider = ImageProvider(R.drawable.ic_tune),
                                 contentDescription = "配置快速添加",
                                 colorFilter = ColorFilter.tint(palette.onSurfaceVariant),
-                                modifier = GlanceModifier.size(15.dp),
+                                modifier = GlanceModifier.size(16.dp),
                             )
                         }
+                        Spacer(GlanceModifier.width(4.dp))
+                    }
+                    Box(
+                        modifier = GlanceModifier
+                            .size(30.dp)
+                            .cornerRadius(15.dp)
+                            .background(palette.primary)
+                            .clickable(addAction),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_add),
+                            contentDescription = "添加待办",
+                            colorFilter = ColorFilter.tint(palette.onPrimary),
+                            modifier = GlanceModifier.size(16.dp),
+                        )
                     }
                 }
+            }
+        }
 
-                Spacer(GlanceModifier.defaultWeight())
-
-                Row(
+        QuickAddLayoutMode.CARD -> {
+            Box(
+                modifier = GlanceModifier
+                    .fillMaxSize()
+                    .background(palette.cardBorder)
+                    .cornerRadius(16.dp)
+                    .padding(1.dp),
+            ) {
+                Column(
                     modifier = GlanceModifier
-                        .fillMaxWidth()
-                        .cornerRadius(14.dp)
-                        .background(palette.primary)
+                        .fillMaxSize()
+                        .background(palette.surface)
+                        .cornerRadius(15.dp)
                         .clickable(addAction)
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalAlignment = Alignment.CenterHorizontally,
+                        .padding(12.dp),
                 ) {
-                    Image(
-                        provider = ImageProvider(R.drawable.ic_add),
-                        contentDescription = "添加待办",
-                        colorFilter = ColorFilter.tint(palette.onPrimary),
-                        modifier = GlanceModifier.size(18.dp),
-                    )
-                    Spacer(GlanceModifier.width(6.dp))
-                    Text(
-                        text = "添加待办",
-                        style = TextStyle(
-                            color = palette.onPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        maxLines = 1,
-                    )
+                    Row(
+                        modifier = GlanceModifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Image(
+                            provider = ImageProvider(resolveFilterIconRes(resolvedView.filterKey)),
+                            contentDescription = resolvedView.title,
+                            colorFilter = ColorFilter.tint(filterAccent),
+                            modifier = GlanceModifier.size(18.dp),
+                        )
+                        Spacer(GlanceModifier.width(6.dp))
+                        Text(
+                            text = resolvedView.title,
+                            style = TextStyle(
+                                color = palette.onSurface,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                            ),
+                            maxLines = 1,
+                            modifier = GlanceModifier.defaultWeight(),
+                        )
+                        if (appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
+                            Box(
+                                modifier = GlanceModifier
+                                    .size(26.dp)
+                                    .clickable(
+                                        actionStartActivity(
+                                            WidgetIntents.configureWidget(
+                                                context = context,
+                                                appWidgetId = appWidgetId,
+                                                kind = WidgetKind.QUICK_ADD,
+                                            ),
+                                        ),
+                                    ),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Image(
+                                    provider = ImageProvider(R.drawable.ic_tune),
+                                    contentDescription = "配置快速添加",
+                                    colorFilter = ColorFilter.tint(palette.onSurfaceVariant),
+                                    modifier = GlanceModifier.size(15.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(GlanceModifier.defaultWeight())
+
+                    Row(
+                        modifier = GlanceModifier
+                            .fillMaxWidth()
+                            .cornerRadius(14.dp)
+                            .background(palette.primary)
+                            .clickable(addAction)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_add),
+                            contentDescription = "添加待办",
+                            colorFilter = ColorFilter.tint(palette.onPrimary),
+                            modifier = GlanceModifier.size(18.dp),
+                        )
+                        Spacer(GlanceModifier.width(6.dp))
+                        Text(
+                            text = "添加待办",
+                            style = TextStyle(
+                                color = palette.onPrimary,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Medium,
+                            ),
+                            maxLines = 1,
+                        )
+                    }
                 }
             }
         }

@@ -609,13 +609,20 @@ private fun WidgetLivePreviewCard(
         WidgetThemeMode.LIGHT -> false
         WidgetThemeMode.DARK -> true
     }
-    val surfaceColor = (if (previewDark) Color(0xFF1D2024) else Color(0xFFFFFFFF)).copy(alpha = opacity.alpha)
+    val surfaceColor = (if (previewDark) Color(0xFF1C1F24) else Color(0xFFFFFFFF)).copy(alpha = opacity.alpha)
     val onSurface = if (previewDark) Color(0xFFE2E2E9) else Color(0xFF0F172A)
     val onSurfaceVariant = if (previewDark) Color(0xFFC4C6D0) else Color(0xFF64748B)
+    val cardBorder = if (previewDark) Color(0x2EFFFFFF) else Color(0x260F172A)
+    val dividerColor = if (previewDark) Color(0x24FFFFFF) else Color(0x220F172A)
+    val headerDividerColor = if (previewDark) Color(0x29FFFFFF) else Color(0x1F0F172A)
     val primary = if (previewDark) Color(0xFFA8C7FA) else Color(0xFF2563EB)
     val onPrimary = if (previewDark) Color(0xFF062E6F) else Color.White
-    val headerAccent = Color(if (previewDark) accentPreset.darkHex else accentPreset.lightHex)
-        .copy(alpha = maxOf(opacity.alpha, 0.78f))
+    val headerAlpha = maxOf(opacity.alpha, 0.88f)
+    val myDayHeaderColor = Color(if (previewDark) accentPreset.darkHex else accentPreset.lightHex)
+        .copy(alpha = headerAlpha)
+    val (listLightHex, listDarkHex) = resolveFilterHeaderHex(filterKey)
+    val listHeaderColor = Color(if (previewDark) listDarkHex else listLightHex)
+        .copy(alpha = headerAlpha)
 
     Box(
         modifier = Modifier
@@ -635,6 +642,7 @@ private fun WidgetLivePreviewCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(22.dp))
                         .background(surfaceColor)
+                        .border(1.dp, cardBorder, RoundedCornerShape(22.dp))
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -674,14 +682,15 @@ private fun WidgetLivePreviewCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(surfaceColor),
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(surfaceColor)
+                        .border(1.dp, cardBorder, RoundedCornerShape(16.dp)),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(headerAccent)
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                            .background(myDayHeaderColor)
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
@@ -710,7 +719,7 @@ private fun WidgetLivePreviewCard(
                             modifier = Modifier
                                 .size(26.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.22f)),
+                                .background(Color.White.copy(alpha = 0.18f)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
@@ -721,10 +730,23 @@ private fun WidgetLivePreviewCard(
                             )
                         }
                     }
+                    HorizontalDivider(thickness = 1.dp, color = headerDividerColor)
                     PreviewSampleRow(
                         title = "晨间计划整理",
                         meta = "今天 · 1/3",
                         important = true,
+                        onSurface = onSurface,
+                        onSurfaceVariant = onSurfaceVariant,
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        thickness = 1.dp,
+                        color = dividerColor,
+                    )
+                    PreviewSampleRow(
+                        title = "回复团队设计评审意见",
+                        meta = "工作",
+                        important = false,
                         onSurface = onSurface,
                         onSurfaceVariant = onSurfaceVariant,
                     )
@@ -735,51 +757,72 @@ private fun WidgetLivePreviewCard(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(18.dp))
+                        .clip(RoundedCornerShape(16.dp))
                         .background(surfaceColor)
-                        .padding(14.dp),
+                        .border(1.dp, cardBorder, RoundedCornerShape(16.dp)),
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(listHeaderColor)
+                            .padding(horizontal = 14.dp, vertical = 11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
                             painter = painterResource(resolveFilterIconRes(filterKey)),
                             contentDescription = null,
-                            tint = primary,
+                            tint = Color.White,
                             modifier = Modifier.size(17.dp),
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = title,
-                            color = onSurface,
+                            color = Color.White,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "2",
+                            color = Color.White.copy(alpha = 0.85f),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
                             modifier = Modifier.weight(1f),
                         )
                         Box(
                             modifier = Modifier
                                 .size(26.dp)
                                 .clip(CircleShape)
-                                .background(primary),
+                                .background(Color.White.copy(alpha = 0.18f)),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_add),
                                 contentDescription = null,
-                                tint = onPrimary,
+                                tint = Color.White,
                                 modifier = Modifier.size(15.dp),
                             )
                         }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    HorizontalDivider(color = onSurfaceVariant.copy(alpha = 0.18f))
+                    HorizontalDivider(thickness = 1.dp, color = headerDividerColor)
                     PreviewSampleRow(
                         title = "准备项目周报",
                         meta = "今天 · 2/4",
                         important = true,
+                        onSurface = onSurface,
+                        onSurfaceVariant = onSurfaceVariant,
+                    )
+                    HorizontalDivider(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        thickness = 1.dp,
+                        color = dividerColor,
+                    )
+                    PreviewSampleRow(
+                        title = "买牛奶和咖啡豆",
+                        meta = "生活",
+                        important = false,
                         onSurface = onSurface,
                         onSurfaceVariant = onSurfaceVariant,
                     )
@@ -800,7 +843,7 @@ private fun PreviewSampleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(

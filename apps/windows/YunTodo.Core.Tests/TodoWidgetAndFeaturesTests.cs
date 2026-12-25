@@ -103,6 +103,10 @@ public sealed class TodoWidgetAndFeaturesTests : IAsyncLifetime
         var templateJson = TodoWidgetCardBuilder.BuildAdaptiveCardTemplateJson();
         using var templateDoc = JsonDocument.Parse(templateJson);
         Assert.Equal("AdaptiveCard", templateDoc.RootElement.GetProperty("type").GetString());
+        var tasksContainer = templateDoc.RootElement.GetProperty("body")
+            .EnumerateArray()
+            .Single(el => el.TryGetProperty("$data", out var dataProp) && dataProp.GetString() == "${tasks}");
+        Assert.True(tasksContainer.GetProperty("separator").GetBoolean());
 
         var today = new DateOnly(2026, 12, 14);
         await using var repo = new TodoRepository(_tempDir);

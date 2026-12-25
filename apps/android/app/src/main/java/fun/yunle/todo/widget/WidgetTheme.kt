@@ -12,7 +12,13 @@ data class WidgetPalette(
     val surfaceVariant: ColorProvider,
     val onSurface: ColorProvider,
     val onSurfaceVariant: ColorProvider,
+    val cardBorder: ColorProvider,
+    val headerDivider: ColorProvider,
     val divider: ColorProvider,
+    val checkboxStroke: ColorProvider,
+    val starOutline: ColorProvider,
+    val headerButtonBg: ColorProvider,
+    val sectionHeaderSurface: ColorProvider,
     val primary: ColorProvider,
     val onPrimary: ColorProvider,
     val error: ColorProvider,
@@ -23,15 +29,26 @@ data class WidgetPalette(
 )
 
 private val LightSurface = Color(0xFFFFFFFF)
-private val DarkSurface = Color(0xFF1D2024)
+private val DarkSurface = Color(0xFF1C1F24)
 private val LightSurfaceVariant = Color(0xFFF1F5F9)
 private val DarkSurfaceVariant = Color(0xFF282A2F)
+private val LightSectionHeaderSurface = Color(0xFFF8FAFC)
+private val DarkSectionHeaderSurface = Color(0xFF242830)
 private val LightOnSurface = Color(0xFF0F172A)
 private val DarkOnSurface = Color(0xFFE2E2E9)
 private val LightOnSurfaceVariant = Color(0xFF64748B)
 private val DarkOnSurfaceVariant = Color(0xFFC4C6D0)
-private val LightDivider = Color(0xFFE2E8F0)
-private val DarkDivider = Color(0xFF33353A)
+private val LightCardBorder = Color(0x260F172A)
+private val DarkCardBorder = Color(0x2EFFFFFF)
+private val LightHeaderDivider = Color(0x1F0F172A)
+private val DarkHeaderDivider = Color(0x29FFFFFF)
+private val LightDivider = Color(0x220F172A)
+private val DarkDivider = Color(0x24FFFFFF)
+private val LightCheckboxStroke = Color(0xFF64748B)
+private val DarkCheckboxStroke = Color(0xFF9CA3AF)
+private val LightStarOutline = Color(0xFF94A3B8)
+private val DarkStarOutline = Color(0xFF6B7280)
+private val HeaderButtonBgColor = Color(0x2EFFFFFF)
 private val LightPrimary = Color(0xFF2563EB)
 private val DarkPrimary = Color(0xFFA8C7FA)
 private val LightOnPrimary = Color(0xFFFFFFFF)
@@ -60,7 +77,7 @@ fun resolveWidgetPalette(
     accentPreset: MyDayAccentPreset = MyDayAccentPreset.BLUE,
 ): WidgetPalette {
     val alpha = opacity.alpha
-    val headerAlpha = maxOf(alpha, 0.78f)
+    val headerAlpha = maxOf(alpha, 0.88f)
     return WidgetPalette(
         surface = themedColor(themeMode, LightSurface.copy(alpha = alpha), DarkSurface.copy(alpha = alpha)),
         surfaceVariant = themedColor(
@@ -70,7 +87,17 @@ fun resolveWidgetPalette(
         ),
         onSurface = themedColor(themeMode, LightOnSurface, DarkOnSurface),
         onSurfaceVariant = themedColor(themeMode, LightOnSurfaceVariant, DarkOnSurfaceVariant),
-        divider = themedColor(themeMode, LightDivider.copy(alpha = 0.7f), DarkDivider.copy(alpha = 0.7f)),
+        cardBorder = themedColor(themeMode, LightCardBorder, DarkCardBorder),
+        headerDivider = themedColor(themeMode, LightHeaderDivider, DarkHeaderDivider),
+        divider = themedColor(themeMode, LightDivider, DarkDivider),
+        checkboxStroke = themedColor(themeMode, LightCheckboxStroke, DarkCheckboxStroke),
+        starOutline = themedColor(themeMode, LightStarOutline, DarkStarOutline),
+        headerButtonBg = FixedColorProvider(HeaderButtonBgColor),
+        sectionHeaderSurface = themedColor(
+            themeMode,
+            LightSectionHeaderSurface.copy(alpha = alpha),
+            DarkSectionHeaderSurface.copy(alpha = alpha),
+        ),
         primary = themedColor(themeMode, LightPrimary, DarkPrimary),
         onPrimary = themedColor(themeMode, LightOnPrimary, DarkOnPrimary),
         error = themedColor(themeMode, LightError, DarkError),
@@ -82,6 +109,27 @@ fun resolveWidgetPalette(
         ),
         onHeaderAccent = FixedColorProvider(Color.White),
         headerSubtle = FixedColorProvider(Color.White.copy(alpha = 0.85f)),
+    )
+}
+
+fun resolveFilterHeaderHex(filterKey: String): Pair<Long, Long> = when {
+    filterKey == "important" -> 0xFFC4314BL to 0xFF9F1239L
+    filterKey == "planned" -> 0xFF0E7C7BL to 0xFF0F6B6AL
+    filterKey == "all" -> 0xFF4F55B8L to 0xFF3E4499L
+    else -> 0xFF2563EBL to 0xFF1D4ED8L
+}
+
+fun resolveFilterHeaderColor(
+    filterKey: String,
+    themeMode: WidgetThemeMode,
+    opacity: WidgetOpacity,
+): ColorProvider {
+    val (lightHex, darkHex) = resolveFilterHeaderHex(filterKey)
+    val headerAlpha = maxOf(opacity.alpha, 0.88f)
+    return themedColor(
+        themeMode,
+        Color(lightHex).copy(alpha = headerAlpha),
+        Color(darkHex).copy(alpha = headerAlpha),
     )
 }
 

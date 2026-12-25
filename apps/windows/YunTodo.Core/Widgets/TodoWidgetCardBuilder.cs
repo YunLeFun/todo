@@ -67,11 +67,14 @@ public static class TodoWidgetCardBuilder
               "text": "${emptyText}",
               "isSubtle": true,
               "wrap": true,
+              "separator": true,
+              "spacing": "Medium",
               "isVisible": "${showEmpty}"
             },
             {
               "type": "Container",
               "$data": "${tasks}",
+              "separator": true,
               "spacing": "Small",
               "items": [
                 {

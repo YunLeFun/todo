@@ -1,6 +1,7 @@
 <resources>
-    <color name="widget_preview_surface">#1D2024</color>
+    <color name="widget_preview_surface">#1C1F24</color>
     <color name="widget_preview_border">#33353A</color>
+    <color name="widget_preview_divider">#343942</color>
     <color name="widget_preview_text">#E2E2E9</color>
     <color name="widget_preview_muted">#C4C6D0</color>
     <color name="widget_preview_primary">#A8C7FA</color>

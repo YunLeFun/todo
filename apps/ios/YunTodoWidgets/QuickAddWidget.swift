@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import WidgetKit
 
 struct QuickAddWidget: Widget {
@@ -7,7 +8,9 @@ struct QuickAddWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: TodoWidgetTimelineProvider()) { entry in
             QuickAddWidgetView(entry: entry)
-                .containerBackground(.fill.tertiary, for: .widget)
+                .containerBackground(for: .widget) {
+                    Color(uiColor: .secondarySystemGroupedBackground)
+                }
                 .widgetURL(URL(string: "\(TodoConfig.widgetScheme)://quick-add"))
         }
         .configurationDisplayName("快速添加待办")
@@ -20,7 +23,9 @@ struct SmartAddWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "fun.yunle.todo.widget.smartadd", provider: TodoWidgetTimelineProvider()) { entry in
             QuickAddWidgetView(entry: entry, smart: true)
-                .containerBackground(.fill.tertiary, for: .widget)
+                .containerBackground(for: .widget) {
+                    Color(uiColor: .secondarySystemGroupedBackground)
+                }
                 .widgetURL(URL(string: "\(TodoConfig.widgetScheme)://smart-add"))
         }
         .configurationDisplayName("智能添加")

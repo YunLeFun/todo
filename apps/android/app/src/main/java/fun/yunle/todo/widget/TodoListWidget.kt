@@ -81,7 +81,11 @@ class TodoListWidget internal constructor(
                 val size = LocalSize.current
                 val layout = resolveListWidgetLayoutSpec(size)
                 val palette = resolveWidgetPalette(directInput.config.themeMode, directInput.config.opacity)
-                val filterAccent = resolveFilterAccent(directInput.query.view.filterKey, directInput.config.themeMode)
+                val headerColor = resolveFilterHeaderColor(
+                    filterKey = directInput.query.view.filterKey,
+                    themeMode = directInput.config.themeMode,
+                    opacity = directInput.config.opacity,
+                )
 
                 TodoListWidgetContent(
                     context = context,
@@ -89,7 +93,7 @@ class TodoListWidget internal constructor(
                     snapshot = directInput.snapshot,
                     query = directInput.query,
                     palette = palette,
-                    filterAccent = filterAccent,
+                    headerColor = headerColor,
                     layout = layout,
                     canSync = directInput.canSync,
                     today = directInput.today,
@@ -124,7 +128,11 @@ class TodoListWidget internal constructor(
                 myDayDisplayMode = myDayDisplayMode,
             )
             val palette = resolveWidgetPalette(config.themeMode, config.opacity)
-            val filterAccent = resolveFilterAccent(query.view.filterKey, config.themeMode)
+            val headerColor = resolveFilterHeaderColor(
+                filterKey = query.view.filterKey,
+                themeMode = config.themeMode,
+                opacity = config.opacity,
+            )
             val canSync = authSnapshot.status == AuthStatus.AUTHENTICATED
 
             TodoListWidgetContent(
@@ -133,7 +141,7 @@ class TodoListWidget internal constructor(
                 snapshot = snapshot,
                 query = query,
                 palette = palette,
-                filterAccent = filterAccent,
+                headerColor = headerColor,
                 layout = layout,
                 canSync = canSync,
                 today = today,
@@ -149,211 +157,217 @@ private fun TodoListWidgetContent(
     snapshot: TodoUiSnapshot,
     query: WidgetTaskQueryResult,
     palette: WidgetPalette,
-    filterAccent: androidx.glance.unit.ColorProvider,
+    headerColor: androidx.glance.unit.ColorProvider,
     layout: ListWidgetLayoutSpec,
     canSync: Boolean,
     today: LocalDate,
 ) {
-    Column(
+    Box(
         modifier = GlanceModifier
             .fillMaxSize()
-            .background(palette.surface)
-            .cornerRadius(20.dp)
-            .padding(layout.paddingDp.dp),
+            .background(palette.cardBorder)
+            .cornerRadius(16.dp)
+            .padding(1.dp),
     ) {
-        Row(
-            modifier = GlanceModifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+        Column(
+            modifier = GlanceModifier
+                .fillMaxSize()
+                .background(palette.surface)
+                .cornerRadius(15.dp),
         ) {
             Row(
                 modifier = GlanceModifier
-                    .defaultWeight()
-                    .clickable(
-                        actionStartActivity(
-                            WidgetIntents.openFilter(
-                                context = context,
-                                filterKey = query.view.filterKey,
-                                appWidgetId = appWidgetId,
-                            ),
-                        ),
+                    .fillMaxWidth()
+                    .background(headerColor)
+                    .padding(
+                        horizontal = layout.paddingDp.dp,
+                        vertical = if (layout.isCompactHeight) 8.dp else 11.dp,
                     ),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Image(
-                    provider = ImageProvider(resolveFilterIconRes(query.view.filterKey)),
-                    contentDescription = query.view.title,
-                    colorFilter = ColorFilter.tint(filterAccent),
-                    modifier = GlanceModifier.size(18.dp),
-                )
-                Spacer(GlanceModifier.width(6.dp))
-                Column(modifier = GlanceModifier.defaultWeight()) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = query.view.title,
-                            style = TextStyle(
-                                color = palette.onSurface,
-                                fontSize = if (layout.isCompactWidth) 14.sp else 15.sp,
-                                fontWeight = FontWeight.Bold,
+                Row(
+                    modifier = GlanceModifier
+                        .defaultWeight()
+                        .clickable(
+                            actionStartActivity(
+                                WidgetIntents.openFilter(
+                                    context = context,
+                                    filterKey = query.view.filterKey,
+                                    appWidgetId = appWidgetId,
+                                ),
                             ),
-                            maxLines = 1,
-                        )
-                        if (query.totalActiveCount > 0) {
-                            Spacer(GlanceModifier.width(6.dp))
+                        ),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Image(
+                        provider = ImageProvider(resolveFilterIconRes(query.view.filterKey)),
+                        contentDescription = query.view.title,
+                        colorFilter = ColorFilter.tint(palette.onHeaderAccent),
+                        modifier = GlanceModifier.size(18.dp),
+                    )
+                    Spacer(GlanceModifier.width(6.dp))
+                    Column(modifier = GlanceModifier.defaultWeight()) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(
-                                text = "${query.totalActiveCount}",
+                                text = query.view.title,
                                 style = TextStyle(
-                                    color = palette.onSurfaceVariant,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    color = palette.onHeaderAccent,
+                                    fontSize = if (layout.isCompactWidth) 14.sp else 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                ),
+                                maxLines = 1,
+                            )
+                            if (query.totalActiveCount > 0) {
+                                Spacer(GlanceModifier.width(6.dp))
+                                Text(
+                                    text = "${query.totalActiveCount}",
+                                    style = TextStyle(
+                                        color = palette.headerSubtle,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    ),
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                        val subtitle = query.view.subtitle
+                        if (subtitle != null && (layout.showSubtitle || query.view.isFallback)) {
+                            Text(
+                                text = if (query.view.isFallback) "! $subtitle" else subtitle,
+                                style = TextStyle(
+                                    color = if (query.view.isFallback) palette.onHeaderAccent else palette.headerSubtle,
+                                    fontSize = 11.sp,
                                 ),
                                 maxLines = 1,
                             )
                         }
                     }
-                    val subtitle = query.view.subtitle
-                    if (subtitle != null && (layout.showSubtitle || query.view.isFallback)) {
-                        Text(
-                            text = subtitle,
-                            style = TextStyle(
-                                color = if (query.view.isFallback) palette.error else palette.onSurfaceVariant,
-                                fontSize = 11.sp,
-                            ),
-                            maxLines = 1,
+                }
+
+                if (layout.showSyncButton && canSync) {
+                    Box(
+                        modifier = GlanceModifier
+                            .size(28.dp)
+                            .clickable(actionRunCallback<SyncNowAction>()),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_sync),
+                            contentDescription = "立即同步",
+                            colorFilter = ColorFilter.tint(palette.onHeaderAccent),
+                            modifier = GlanceModifier.size(16.dp),
                         )
                     }
+                    Spacer(GlanceModifier.width(2.dp))
                 }
-            }
 
-            if (layout.showSyncButton && canSync) {
-                Box(
-                    modifier = GlanceModifier
-                        .size(28.dp)
-                        .clickable(actionRunCallback<SyncNowAction>()),
-                    contentAlignment = Alignment.Center,
+                if ((layout.showSettingsButton || query.view.isFallback) &&
+                    appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID
                 ) {
-                    Image(
-                        provider = ImageProvider(R.drawable.ic_sync),
-                        contentDescription = "立即同步",
-                        colorFilter = ColorFilter.tint(palette.onSurfaceVariant),
-                        modifier = GlanceModifier.size(16.dp),
-                    )
+                    Box(
+                        modifier = GlanceModifier
+                            .size(28.dp)
+                            .clickable(
+                                actionStartActivity(
+                                    WidgetIntents.configureWidget(
+                                        context = context,
+                                        appWidgetId = appWidgetId,
+                                        kind = WidgetKind.LIST,
+                                    ),
+                                ),
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Image(
+                            provider = ImageProvider(R.drawable.ic_tune),
+                            contentDescription = "配置小部件",
+                            colorFilter = ColorFilter.tint(palette.onHeaderAccent),
+                            modifier = GlanceModifier.size(16.dp),
+                        )
+                    }
+                    Spacer(GlanceModifier.width(4.dp))
                 }
-                Spacer(GlanceModifier.width(2.dp))
-            }
 
-            if ((layout.showSettingsButton || query.view.isFallback) &&
-                appWidgetId != AppWidgetManager.INVALID_APPWIDGET_ID
-            ) {
+                val addBtnSize = if (layout.isCompactHeight) 28.dp else 30.dp
                 Box(
                     modifier = GlanceModifier
-                        .size(28.dp)
+                        .size(addBtnSize)
+                        .cornerRadius(15.dp)
+                        .background(palette.headerButtonBg)
                         .clickable(
                             actionStartActivity(
-                                WidgetIntents.configureWidget(
+                                WidgetIntents.quickAdd(
                                     context = context,
+                                    filterKey = query.view.filterKey,
                                     appWidgetId = appWidgetId,
-                                    kind = WidgetKind.LIST,
                                 ),
                             ),
                         ),
                     contentAlignment = Alignment.Center,
                 ) {
                     Image(
-                        provider = ImageProvider(R.drawable.ic_tune),
-                        contentDescription = "配置小部件",
-                        colorFilter = ColorFilter.tint(palette.onSurfaceVariant),
+                        provider = ImageProvider(R.drawable.ic_add),
+                        contentDescription = "快速添加",
+                        colorFilter = ColorFilter.tint(palette.onHeaderAccent),
                         modifier = GlanceModifier.size(16.dp),
                     )
                 }
-                Spacer(GlanceModifier.width(4.dp))
             }
 
-            val addBtnSize = if (layout.isCompactHeight) 28.dp else 30.dp
-            Box(
-                modifier = GlanceModifier
-                    .size(addBtnSize)
-                    .cornerRadius(15.dp)
-                    .background(palette.primary)
-                    .clickable(
-                        actionStartActivity(
-                            WidgetIntents.quickAdd(
-                                context = context,
-                                filterKey = query.view.filterKey,
-                                appWidgetId = appWidgetId,
-                            ),
-                        ),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    provider = ImageProvider(R.drawable.ic_add),
-                    contentDescription = "快速添加",
-                    colorFilter = ColorFilter.tint(palette.onPrimary),
-                    modifier = GlanceModifier.size(16.dp),
-                )
-            }
-        }
-
-        Spacer(GlanceModifier.height(if (layout.isCompactHeight) 6.dp else 10.dp))
-
-        if (query.activeTasks.isEmpty() && query.completedTasks.isEmpty()) {
             Box(
                 modifier = GlanceModifier
                     .fillMaxWidth()
-                    .defaultWeight()
-                    .clickable(
-                        actionStartActivity(
-                            WidgetIntents.quickAdd(
-                                context = context,
-                                filterKey = query.view.filterKey,
-                                appWidgetId = appWidgetId,
+                    .height(1.dp)
+                    .background(palette.headerDivider),
+            ) {}
+
+            if (query.activeTasks.isEmpty() && query.completedTasks.isEmpty()) {
+                Box(
+                    modifier = GlanceModifier
+                        .fillMaxWidth()
+                        .defaultWeight()
+                        .padding(horizontal = layout.paddingDp.dp)
+                        .clickable(
+                            actionStartActivity(
+                                WidgetIntents.quickAdd(
+                                    context = context,
+                                    filterKey = query.view.filterKey,
+                                    appWidgetId = appWidgetId,
+                                ),
                             ),
                         ),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "暂无待办 · 点 + 快速记录",
-                    style = TextStyle(
-                        color = palette.onSurfaceVariant,
-                        fontSize = 13.sp,
-                    ),
-                    maxLines = 1,
-                )
-            }
-        } else {
-            LazyColumn(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
-                items(
-                    query.activeTasks,
-                    itemId = { stableWidgetTaskItemId(it.id, completedSection = false) },
-                ) { task ->
-                    WidgetTaskRow(
-                        context = context,
-                        task = task,
-                        snapshot = snapshot,
-                        resolvedFilterKey = query.view.filterKey,
-                        showListBadge = query.view.showListBadge,
-                        palette = palette,
-                        layout = layout,
-                        today = today,
-                    )
-                }
-
-                if (query.completedTasks.isNotEmpty()) {
-                    item(itemId = -100L) {
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = "已完成 (${query.completedTasks.size})",
+                            text = "暂无待办",
                             style = TextStyle(
-                                color = palette.onSurfaceVariant,
-                                fontSize = 11.sp,
+                                color = palette.onSurface,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Medium,
                             ),
-                            modifier = GlanceModifier.padding(top = 6.dp, bottom = 2.dp),
+                            maxLines = 1,
                         )
+                        if (!layout.isCompactHeight) {
+                            Spacer(GlanceModifier.height(2.dp))
+                            Text(
+                                text = "点右上角 + 快速记录",
+                                style = TextStyle(
+                                    color = palette.onSurfaceVariant,
+                                    fontSize = 12.sp,
+                                ),
+                                maxLines = 1,
+                            )
+                        }
                     }
+                }
+            } else {
+                val lastActiveId = query.activeTasks.lastOrNull()?.id
+                val lastCompletedId = query.completedTasks.lastOrNull()?.id
+                LazyColumn(modifier = GlanceModifier.fillMaxWidth().defaultWeight()) {
                     items(
-                        query.completedTasks,
-                        itemId = { stableWidgetTaskItemId(it.id, completedSection = true) },
+                        query.activeTasks,
+                        itemId = { stableWidgetTaskItemId(it.id, completedSection = false) },
                     ) { task ->
                         WidgetTaskRow(
                             context = context,
@@ -364,7 +378,35 @@ private fun TodoListWidgetContent(
                             palette = palette,
                             layout = layout,
                             today = today,
+                            showDivider = task.id != lastActiveId,
                         )
+                    }
+
+                    if (query.completedTasks.isNotEmpty()) {
+                        item(itemId = -100L) {
+                            WidgetCompletedSectionHeader(
+                                count = query.completedTasks.size,
+                                hasPrecedingActiveTasks = query.activeTasks.isNotEmpty(),
+                                palette = palette,
+                                layout = layout,
+                            )
+                        }
+                        items(
+                            query.completedTasks,
+                            itemId = { stableWidgetTaskItemId(it.id, completedSection = true) },
+                        ) { task ->
+                            WidgetTaskRow(
+                                context = context,
+                                task = task,
+                                snapshot = snapshot,
+                                resolvedFilterKey = query.view.filterKey,
+                                showListBadge = query.view.showListBadge,
+                                palette = palette,
+                                layout = layout,
+                                today = today,
+                                showDivider = task.id != lastCompletedId,
+                            )
+                        }
                     }
                 }
             }

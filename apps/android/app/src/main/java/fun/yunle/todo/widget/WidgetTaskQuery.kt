@@ -216,7 +216,7 @@ fun resolveListWidgetLayoutSpec(size: DpSize): ListWidgetLayoutSpec {
         showSyncButton = size.width >= 260.dp && !isCompactHeight,
         showSettingsButton = size.width >= 165.dp,
         paddingDp = if (isCompactWidth || isCompactHeight) 10 else 14,
-        rowVerticalPaddingDp = if (isCompactHeight) 3 else 5,
+        rowVerticalPaddingDp = if (isCompactHeight) 7 else 10,
     )
 }
 

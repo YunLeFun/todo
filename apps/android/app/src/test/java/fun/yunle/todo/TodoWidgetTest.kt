@@ -1659,4 +1659,128 @@ class TodoWidgetTest {
             assertRemoteViewsSafe(darkRoot)
         }
     }
+
+    @Test
+    fun layoutSpecRowPaddingMatchesMicrosoftCadence() {
+        val compact = resolveListWidgetLayoutSpec(DpSize(220.dp, 120.dp))
+        assertEquals(7, compact.rowVerticalPaddingDp)
+
+        val regular = resolveListWidgetLayoutSpec(DpSize(260.dp, 220.dp))
+        assertEquals(10, regular.rowVerticalPaddingDp)
+    }
+
+    @Test
+    fun filterHeaderHexProvidesDistinctSemanticColors() {
+        val todayHex = `fun`.yunle.todo.widget.resolveFilterHeaderHex("today")
+        val importantHex = `fun`.yunle.todo.widget.resolveFilterHeaderHex("important")
+        val plannedHex = `fun`.yunle.todo.widget.resolveFilterHeaderHex("planned")
+        val inboxHex = `fun`.yunle.todo.widget.resolveFilterHeaderHex("inbox")
+        val allHex = `fun`.yunle.todo.widget.resolveFilterHeaderHex("all")
+        val customHex = `fun`.yunle.todo.widget.resolveFilterHeaderHex("list:work")
+
+        assertEquals(0xFF2563EBL to 0xFF1D4ED8L, todayHex)
+        assertEquals(0xFFC4314BL to 0xFF9F1239L, importantHex)
+        assertEquals(0xFF0E7C7BL to 0xFF0F6B6AL, plannedHex)
+        assertEquals(0xFF4F55B8L to 0xFF3E4499L, allHex)
+        assertEquals(todayHex, inboxHex)
+        assertEquals(todayHex, customHex)
+        assertEquals(4, setOf(todayHex, importantHex, plannedHex, allHex).size)
+    }
+
+    @Test
+    fun multiTaskDirectComposeWithCompletedSectionRendersHeadersAndTasks() = runTest {
+        TodoWidgetUpdater.clearAllCaches()
+        val app = RuntimeEnvironment.getApplication() as TodoApplication
+        val appWidgetManager = AppWidgetManager.getInstance(app)
+        val shadowManager = shadowOf(appWidgetManager)
+        shadowManager.setAlwaysRecreateViewsDuringUpdate(true)
+        val todayLocal = LocalDate.now()
+        val todayKey = TodoDateUtils.todayKey()
+        val options = Bundle().apply {
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 280)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 260)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, 280)
+            putInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, 260)
+        }
+
+        fun bindWidget(receiverClass: Class<out android.appwidget.AppWidgetProvider>): Int {
+            val widgetId = shadowManager.createWidget(receiverClass, R.layout.widget_loading)
+            @Suppress("DEPRECATION")
+            shadowManager.putWidgetInfo(
+                widgetId,
+                AppWidgetProviderInfo().apply {
+                    provider = ComponentName(app, receiverClass)
+                },
+            )
+            appWidgetManager.updateAppWidgetOptions(widgetId, options)
+            return widgetId
+        }
+
+        fun collectTexts(view: View?): List<String> {
+            if (view == null) return emptyList()
+            val out = mutableListOf<String>()
+            if (view is TextView) {
+                view.text?.toString()?.takeIf { it.isNotBlank() }?.let(out::add)
+            }
+            if (view is android.widget.AdapterView<*>) {
+                val adapter = view.adapter
+                if (adapter != null) {
+                    for (i in 0 until adapter.count) {
+                        val itemView = runCatching { adapter.getView(i, null, view) }.getOrNull()
+                        out.addAll(collectTexts(itemView))
+                    }
+                }
+            }
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) {
+                    out.addAll(collectTexts(view.getChildAt(i)))
+                }
+            }
+            return out
+        }
+
+        val listWidgetId = bindWidget(TodoListWidgetReceiver::class.java)
+        val myDayWidgetId = bindWidget(MyDayWidgetReceiver::class.java)
+        TodoWidgetUpdater.awaitIdle()
+        WidgetPrefsStore.saveListConfig(app, listWidgetId, TodoListWidgetConfig(filterKey = "today", showCompleted = true))
+        WidgetPrefsStore.saveMyDayConfig(app, myDayWidgetId, MyDayWidgetConfig(showCompleted = true))
+
+        val active1 = app.repository.createTask(title = "分割线验证一", dueDateKey = todayKey, myDayDate = todayKey, important = true)
+        val active2 = app.repository.createTask(title = "分割线验证二", dueDateKey = todayKey, myDayDate = todayKey)
+        val active3 = app.repository.createTask(title = "分割线验证三", dueDateKey = todayKey, myDayDate = todayKey)
+        val done1 = app.repository.createTask(title = "已完成任务甲", dueDateKey = todayKey, myDayDate = todayKey)
+        assertNotNull(active1)
+        assertNotNull(active2)
+        assertNotNull(active3)
+        assertNotNull(done1)
+        try {
+            app.repository.setTaskStatusWithResult(done1!!.id, TodoStatus.COMPLETED)
+            val snapshot = app.repository.snapshot.value
+            val query = queryTasksForWidget(
+                snapshot = snapshot,
+                filterKey = "today",
+                showCompleted = true,
+                today = todayLocal,
+            )
+            assertEquals(3, query.activeTasks.size)
+            assertEquals(1, query.completedTasks.size)
+
+            TodoWidgetUpdater.updateWidget(app, listWidgetId, WidgetKind.LIST, force = true)
+            TodoWidgetUpdater.updateWidget(app, myDayWidgetId, WidgetKind.MY_DAY, force = true)
+            org.robolectric.shadows.ShadowLooper.idleMainLooper()
+
+            val listTexts = collectTexts(shadowManager.getViewFor(listWidgetId))
+            val myDayTexts = collectTexts(shadowManager.getViewFor(myDayWidgetId))
+            val expectedTexts = listOf("分割线验证一", "分割线验证二", "分割线验证三", "已完成 (1)", "已完成任务甲")
+            for (expected in expectedTexts) {
+                assertTrue("TodoListWidget missing '$expected', got $listTexts", listTexts.any { it.contains(expected) })
+                assertTrue("MyDayWidget missing '$expected', got $myDayTexts", myDayTexts.any { it.contains(expected) })
+            }
+        } finally {
+            listOfNotNull(active1, active2, active3, done1).forEach { app.repository.deleteTask(it.id) }
+            TodoWidgetUpdater.awaitIdle()
+            TodoWidgetUpdater.clearAllCaches()
+            shadowManager.setAlwaysRecreateViewsDuringUpdate(false)
+        }
+    }
 }
